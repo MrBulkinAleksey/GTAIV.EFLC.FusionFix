@@ -2008,22 +2008,21 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
     float sourceAir = air.a;
     if (distanceHit > 0.0 && distanceHit < reach)
         sourceAir = SegmentAir(ray,distanceHit,fastDiffuse,true).a;
-    // Only the guided estimate has entered sum so far. Observe the same
-    // cosine draw without MIS for a high-sample control. Keep the same
-    // lobe, direction and random stream for the two reference passes.
-    [branch] if (!k && CameraOutput() >= CameraEmitterMis)
-    {
-        if (!glossy && CameraOutput() == CameraEmitterCosine)
-            WriteCameraOutput(p,throughput*(emission.rgb+cosineOnly)*sourceTint*sourceAir);
-        if ((!glossy && CameraOutput() == CameraEmitterMis) || (glossy && CameraOutput() == CameraEmitterGlossy))
-            WriteCameraOutput(p,(sum-priorSum)+throughput*emitted*sourceAir);
-    }
     // The independently drawn emitter has already contributed with its
     // original weight. Only the BSDF sample and its continuation change PDF.
     if (guideSample.key)
     {
         TrainGuide(guideSample,attenuation*light+emitted*sourceAir+surfaceLight*air.a+air.rgb);
         throughput /= guideSample.ratio;
+    }
+    // The mesh proposal is already in sum. Both diagnostics below use
+    // the same corrected BSDF throughput as the final camera signal.
+    [branch] if (!k && CameraOutput() >= CameraEmitterMis)
+    {
+        if (!glossy && CameraOutput() == CameraEmitterCosine)
+            WriteCameraOutput(p,throughput*(emission.rgb+cosineOnly)*sourceTint*sourceAir);
+        if ((!glossy && CameraOutput() == CameraEmitterMis) || (glossy && CameraOutput() == CameraEmitterGlossy))
+            WriteCameraOutput(p,(sum-priorSum)+throughput*emitted*sourceAir);
     }
     sum += throughput*(attenuation*light+emitted*sourceAir+surfaceLight*air.a+air.rgb);
     // Limit only the new contribution. A rare later event must not

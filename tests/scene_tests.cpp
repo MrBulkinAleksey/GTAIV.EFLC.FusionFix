@@ -1542,6 +1542,25 @@ TEST(scene_emitter_balance_preserves_overlapping_proposals)
         }
 }
 
+TEST(scene_guided_emitter_diagnostics_preserve_directional_energy)
+{
+    using namespace DxrReflections;
+    // The independent mesh proposal has density q. Only the BSDF sample
+    // changes density when the sector distribution is nonuniform.
+    for (float mass : {0.f,0.125f,1.f})
+        for (float q : {0.f,0.01f,0.3f,100.f})
+            for (bool power : {false,true})
+            {
+                const float p=CosineDensity(0.7f);
+                const float ratio=SectorRatio(mass,1.f);
+                const float sampled=p*ratio;
+                const float control=sampled/ratio;
+                const float mis=sampled*EmitterBalance(p,q,power)/ratio+q*GuideFactor(p,q,true,power);
+                CHECK(std::abs(control-p)<1e-6f*p);
+                CHECK(std::abs(mis-p)<1e-6f*p);
+            }
+}
+
 TEST(scene_pt_depth_and_roulette_are_atomic_and_compensated)
 {
     using namespace DxrReflections;

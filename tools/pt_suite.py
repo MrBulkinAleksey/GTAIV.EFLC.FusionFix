@@ -53,6 +53,8 @@ def studies(mode):
 def channels(name, mode):
     if mode == 21:
         return ["beauty"]
+    if name == "guiding":
+        return ["beauty", "emitter-mis", "emitter-cosine"]
     if name == "emitters":
         return ["beauty", "emitter-mis", "emitter-cosine", "emitter-glossy", "glass", "film"]
     if name in ("visibility", "direct", "proposals"):

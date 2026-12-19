@@ -162,6 +162,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **10b prerequisites** Require measured second-pass cost per accepted diffuse connection and paired linear errors on beauty and segment 2 in `pt_suite.py`. A positive counter alone cannot open the glossy study. Selection of a production policy remains a separate decision.
 
+**7a guided emitter channels** Apply the cosine-to-sector density ratio before exporting either emitter diagnostic in `dxrgbuffer.hlsli`. The independently sampled mesh term already has its own MIS weight. The final camera estimate keeps its existing calculation. Include both controls in the PT guiding case.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -211,5 +213,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 4b motion error | Added signed error, zero energy, dimensions and cut checks | Pending | Compare motion, repetition and recovery at matched camera levels |
 | 10a coarse masonry | Added material threshold and archive flag checks | Pending | Verify nonzero diffuse storage and acceptance before glossy comparisons |
 | 10b prerequisites | Added zero acceptance, invalid cost, missing channel and mismatched reference cases | Pending | Await matched diffuse work, timings and energy data |
+| 7a guided emitter channels | Added sector and emitter weight identities and PT channel selection checks | Pending | Compare integrated energy with and without sector training on matched views |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

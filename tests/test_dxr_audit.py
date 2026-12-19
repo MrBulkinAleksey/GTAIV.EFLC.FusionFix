@@ -8,7 +8,7 @@ from pathlib import Path
 
 from tools.dxr_audit import PT_ENDS, cache_report
 from tools.rr_compare import compare_plane
-from tools.pt_suite import diffuse_evidence, studies
+from tools.pt_suite import channels, diffuse_evidence, studies
 from tools.pt_compare import Sampling, bracket_report, emitter_comparison, energy_report, motion_report, parse_sampling, series_report, stability_report
 
 
@@ -181,6 +181,10 @@ class SamplingComparison(unittest.TestCase):
                 self.assertEqual(len(masks), len(options), name)
                 if mode == 21:
                     self.assertTrue(all(not s.path_depth for s in masks))
+
+    def test_guided_transport_exports_both_emitter_controls_in_pt(self):
+        self.assertEqual(channels("guiding", 22), ["beauty", "emitter-mis", "emitter-cosine"])
+        self.assertEqual(channels("guiding", 21), ["beauty"])
 
     def test_glossy_suite_requires_actual_diffuse_reuse(self):
         with tempfile.TemporaryDirectory() as folder:
