@@ -34,10 +34,17 @@ namespace RenderScene::Archive
         return text && ParseMaskDigits(text,allowed,result);
     }
 
-    // MASK[:DOMAINS[:DEPTH[:RR2:RR3]]]. Commit only after validating every field.
+    // MASK[:DOMAINS[:DEPTH[:RR2:RR3]]][+STUDY]. Commit only after validating every field.
     constexpr bool ParseSampling(std::wstring_view text, uint32_t allowedDomains, uint32_t& sampling,
         uint32_t& domains, CameraPathPolicy& policy)
     {
+        uint32_t study = 0;
+        const auto suffix=text.find(L'+');
+        if (suffix!=text.npos)
+        {
+            if (!ParseMaskDigits(text.substr(suffix+1),CameraStudy::Allowed,study)) return false;
+            text=text.substr(0,suffix);
+        }
         uint32_t words[5] = {0,domains};
         unsigned count = 0;
         for (;;)
@@ -48,7 +55,7 @@ namespace RenderScene::Archive
             if (split == text.npos) break;
             text.remove_prefix(split+1);
         }
-        const CameraPathPolicy candidate{words[2],words[3],words[4]};
+        const CameraPathPolicy candidate{words[2],words[3],words[4],study};
         if (count == 4 || (words[0] & ~CameraSampling::Allowed) || (words[1] & ~allowedDomains) ||
             !candidate.Valid(words[0])) return false;
         sampling = words[0];

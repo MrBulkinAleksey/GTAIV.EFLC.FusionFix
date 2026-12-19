@@ -157,7 +157,7 @@ float3 MatteEndpoint(HitInfo h, float3 at, float3 weight, float3 sky, bool direc
     LightDraws draws = BeginDraws(it,n,sampled,false,rng);
     uint id;
     float correction;
-    [loop] while (NextDraw(it,draws,id,correction))
+    [loop] while (NextDraw(it,draws,id,correction,n))
     {
         ProfileEvent(45u);
         LightSample(id,1u);

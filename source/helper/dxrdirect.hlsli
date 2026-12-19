@@ -355,7 +355,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
 #else
     LightDraws draws = BeginDraws(iter,normal,sampled,primary,state);
     float correction;
-    [loop] while (NextDraw(iter,draws,i,correction,guidedLamp))
+    [loop] while (NextDraw(iter,draws,i,correction,normal,guidedLamp))
 #endif
     {
         const LocalLight light = lights[i];
@@ -494,6 +494,13 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
             {
                 score *= 0.25;
                 SamplingEvent(LampDiscount);
+            }
+            if (CameraStudyEnabled(StudyMaterialRis))
+            {
+                float3 response = saturate(albedo)*(1.0-f0)*(1.0-hit.metallic)
+                    + GgxHighlight(normal,viewDir,dir,f0,hitRoughness);
+                score *= clamp(RadiancePeak(response),0.125,4.0);
+                SamplingEvent(MaterialOffers);
             }
             OfferLight(state,i,score,atten,correction,reservoirTotal,chosen,chosenScore,chosenAtten);
             continue;
@@ -645,7 +652,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         // Load spatial records only after checking the temporal candidate.
         // Never skip the final visibility test on the selected connection.
         uint4 candidates = uint4(gLampHistory.x,0u,0u,0u);
-        uint taps = gLampHistory.w ? 4u : 0u;
+        uint taps = gLampHistory.w && !CameraStudyEnabled(StudyFreshDi) ? 4u : 0u;
         uint agreement = 0u;
         const float freshTotal = reservoirTotal;
         // Each candidate represents M previous tail estimates. Re-evaluate the

@@ -144,7 +144,7 @@ cbuffer NeeGuides : register(b1)
     uint4 reflectorTiles[18]; // two rows of 64 tiles per register
     float4 heightFog;
     uint4 secondaryDistant;
-    uint4 hybridInfo; // runtime features, camera sampling mask, sampling domains, packed PT path policy
+    uint4 hybridInfo; // runtime features, camera sampling mask, sampling domains and studies, packed PT path policy
     uint4 irradianceCells[1024];
     uint4 heightMasks[192];
     uint4 guideBands[256];
@@ -257,6 +257,14 @@ static const uint LightFlagOutdoorFill = 128u;
 static const uint LightFlagDxrContact = 256u;
 #include "dxrinstance.hlsli"
 #include "dxrflags.hlsli"
+bool CameraStudyEnabled(uint bit)
+{
+#ifdef DXR_RASTER
+    return ((hybridInfo.z >> 8u) & bit) != 0u;
+#else
+    return false;
+#endif
+}
 #include "dxrmis.hlsli"
 #include "dxrconfidence.hlsli"
 #include "dxrsampling.hlsli"
@@ -3576,7 +3584,7 @@ float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float atten
 
 float3 WeightGuide(float3 pairedLight, float3 guideOnly, float cosine, float density, bool companion)
 {
-    return pairedLight*GuideFactor(cosine,density,companion) + guideOnly*GuideFactor(cosine,density,false);
+    return pairedLight*GuideFactor(cosine,density,companion,CameraStudyEnabled(StudyPowerMis)) + guideOnly*GuideFactor(cosine,density,false);
 }
 
 // Project the most important nearby emitter onto a rectangle perpendicular to the
@@ -3621,7 +3629,7 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     float cosD = dot(diffuseDir, axis);
     if (needWeight && cosD > 0.0 && all(abs(float2(dot(diffuseDir,u), dot(diffuseDir,v))) <= halfSize * cosD))
     {
-        diffuseWeight = EmitterBalance(CosineDensity(saturate(dot(diffuseDir,n))),SignDensity(area,cosD));
+        diffuseWeight = EmitterBalance(CosineDensity(saturate(dot(diffuseDir,n))),SignDensity(area,cosD),CameraStudyEnabled(StudyPowerMis));
     }
     float x = Random(state);
     float y = Random(state);
@@ -3727,7 +3735,7 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     [branch] if (companion && needWeight)
     {
         float cosine = CosineDensity(saturate(dot(n,diffuseDir)));
-        diffuseWeight = EmitterBalance(cosine,NeePdf(ids,weights,origin,diffuseDir));
+        diffuseWeight = EmitterBalance(cosine,NeePdf(ids,weights,origin,diffuseDir),CameraStudyEnabled(StudyPowerMis));
     }
 
     if (dot(n,delta) <= 0.0) return 0.0;

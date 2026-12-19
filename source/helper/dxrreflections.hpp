@@ -1102,13 +1102,13 @@ namespace DxrReflections
                 const float cameraTarget = cameraRays && !(cameraSampling & Protocol::CameraSampling::Reference) &&
                     !(scene.RasterDisabled() & Protocol::RasterDisable::Adaptive) && frame->CameraBudgetMs <= 100u ?
                     float(frame->CameraBudgetMs) : 0.f;
-                const auto policy = cameraRays && frame->Fx.Debug == 22u &&
+                const auto policy = cameraRays && (frame->Fx.Debug == 22u || !pathPolicy.Pack()) &&
                     !(cameraSampling & Protocol::CameraSampling::Reference) && pathPolicy.Valid(cameraSampling) ?
                     pathPolicy : Protocol::CameraPathPolicy{};
                 const bool sameBudget = cameraTarget > 0 && raster.windowMode == frame->Fx.Debug &&
                     raster.window.cameraRays && raster.window.budget == cameraTarget &&
                     raster.window.width == width && raster.window.height == height &&
-                    raster.window.pathPolicy.Pack() == policy.Pack() &&
+                    raster.window.pathPolicy == policy &&
                     raster.window.sampling == cameraSampling && raster.window.domains == samplingDomains &&
                     raster.window.options == scene.RasterDisabled() && raster.window.perf == disabled &&
                     raster.window.epoch == frame->SceneEpoch;
@@ -1116,7 +1116,7 @@ namespace DxrReflections
                 const bool rasterConsecutive = sceneView && rasterView && !resetCache && (frame->Flags & F::HistoryValid) &&
                     raster.lastQuality == cb.qualityFlags && raster.lastPerf == disabled &&
                     raster.lastCameraTarget == cameraTarget &&
-                    raster.lastPathPolicy == policy.Pack() &&
+                    raster.lastPathPolicy == policy &&
                     raster.lastSampling == cameraSampling && raster.lastDomains == samplingDomains &&
                     raster.lastMode == frame->Fx.Debug && raster.lastDisabled == scene.RasterDisabled() &&
                     raster.lastFrame+1u == cb.frame && raster.lastWidth == width && raster.lastHeight == height;
@@ -1529,7 +1529,7 @@ namespace DxrReflections
                     static_assert(sizeof(nee.bands)==4096);
                     std::memcpy(bytes+GuideHeightOffset,nee.bands,sizeof(nee.bands));
                 }
-                const UINT cameraOptions[4] = {hybridInfo.features,cameraSampling,samplingDomains,policy.Pack()};
+                const UINT cameraOptions[4] = {hybridInfo.features,cameraSampling,policy.Domains(samplingDomains),policy.Pack()};
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + HybridOffset,
                     cameraOptions,sizeof(cameraOptions));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride+SunOffset,
@@ -2411,7 +2411,7 @@ namespace DxrReflections
                         raster.lastCameraTarget = cameraTarget;
                         raster.lastSampling = cameraSampling;
                         raster.lastDomains = samplingDomains;
-                        raster.lastPathPolicy = policy.Pack();
+                        raster.lastPathPolicy = policy;
                         raster.lastGiMode = cb.giMode;
                         raster.lastDisabled = scene.RasterDisabled();
                         raster.lastWidth = width;

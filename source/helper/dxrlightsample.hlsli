@@ -57,7 +57,16 @@ LightDraws BeginDraws(inout LightIterator it, float3 n, bool enabled, bool prima
     return d;
 }
 
-bool NextDraw(inout LightIterator it, inout LightDraws d, out uint id, out float correction, uint blockedLamp = 256u)
+float PairScore(uint id, float3 position, float3 normal)
+{
+    LocalLight lamp = lights[id];
+    float3 delta = lamp.position-position;
+    float d2 = max(0.04,dot(delta,delta));
+    float range = saturate(1.0-d2*lamp.inverseRadius*lamp.inverseRadius);
+    return RadiancePeak(lamp.color)*range*range*saturate(dot(delta,normal)*rsqrt(d2))/d2;
+}
+
+bool NextDraw(inout LightIterator it, inout LightDraws d, out uint id, out float correction, float3 normal, uint blockedLamp = 256u)
 {
     correction = 1.0;
     if (NextLight(it,id)) return true;
@@ -83,7 +92,7 @@ bool NextDraw(inout LightIterator it, inout LightDraws d, out uint id, out float
     uint k = min(count-1u,uint(draw));
     // Keep the leaf mass and number of draws. Pair consecutive live slots
     // inside it. The odd final slot and all unrelated pairs stay uniform.
-    bool paired = blockedLamp < 256u && (k^1u) < count;
+    bool paired = (blockedLamp < 256u || CameraStudyEnabled(StudyPairLights)) && (k^1u) < count;
     if (paired) k &= ~1u;
     float within = (draw-float(k))*0.5;
     [loop] while (k>0u) { bits &= bits-1u; --k; }
@@ -100,6 +109,14 @@ bool NextDraw(inout LightIterator it, inout LightDraws d, out uint id, out float
             if (within >= LampPairProbability(id == blockedLamp)) id = other;
             correction *= LampPairCorrection(id == blockedLamp);
             if (id == blockedLamp) SamplingEvent(LampRetry);
+        }
+        else if (CameraStudyEnabled(StudyPairLights))
+        {
+            SamplingEvent(ScoredPair);
+            float p = PairProbability(PairScore(id,it.position,normal),PairScore(other,it.position,normal));
+            bool takeSecond = within >= p;
+            if (takeSecond) id = other;
+            correction *= 0.5/(takeSecond ? 1.0-p : p);
         }
         else if (within >= 0.5) id = other;
     }

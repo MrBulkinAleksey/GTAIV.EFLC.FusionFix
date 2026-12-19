@@ -125,9 +125,9 @@ class SamplingComparison(unittest.TestCase):
                 parse_sampling(value)
 
     def test_path_policy_roundtrip_and_grouping(self):
-        for text in ("95:7:1", "95:7:2:100:0", "95:64:0:25:10", "31:7:3:0:100", "95:7:3:75:90"):
+        for text in ("95+15", "95:7:3:75:90+4", "95:7:1", "95:7:2:100:0", "95:64:0:25:10", "31:7:3:0:100", "95:7:3:75:90"):
             self.assertEqual(str(parse_sampling(text)), text)
-        for text in ("95:7:3:25", "95:7:3:24:0", "95:7:3:0:91", "31:7:3:50:0", "95:7:2:0:10",
+        for text in ("95+", "95++1", "95+16777216", "1+2", "0+4", "95:7:3:25", "95:7:3:24:0", "95:7:3:0:91", "31:7:3:50:0", "95:7:2:0:10",
                      "95:7:1:50:0", "95:7:0:101:10", "95:7:3:0:9", "95:7:3:0:0:0"):
             with self.assertRaises(argparse.ArgumentTypeError):
                 parse_sampling(text)
@@ -139,7 +139,7 @@ class SamplingComparison(unittest.TestCase):
         rows = []
         for i in range(128):
             row = dict(source=5, mode=21, path_depth=0, rr_second=0, rr_third=0, width=9, height=7, pixels=6, sampling=95, sampling_domains=128,
-                       frame=(0xfffffff0 + i) % (1 << 32), camera_budget_ms=0, camera_level=0, mean_luma=1)
+                       frame=(0xfffffff0 + i) % (1 << 32), camera_budget_ms=0, camera_level=0, mean_luma=1, log_variance=i/127, spikes=int(i == 16))
             for lag in (1, 4, 8, 64):
                 row[f"log_rms_{lag}"] = "" if i < lag else int(i >= 96)
             rows.append(row)
@@ -154,6 +154,9 @@ class SamplingComparison(unittest.TestCase):
                 return stability_report(path, Sampling(95, 128), 5, 21, 0)
 
             result = report()
+            self.assertEqual(result["log_variance"], 1)
+            self.assertAlmostEqual(result["spikes_per_million"], 1e6/(112*6))
+            self.assertIsNone(result["variance_per_ms"])
             self.assertAlmostEqual(result["log_rms_64"], 0.5**0.5)
             self.assertEqual(result["log_rms_64_p95"], 1)
             for key, changed in (("frame", 42), ("sampling_domains", 7), ("camera_budget_ms", 20),

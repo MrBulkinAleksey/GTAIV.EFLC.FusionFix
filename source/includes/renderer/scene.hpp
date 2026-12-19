@@ -842,17 +842,30 @@ namespace RenderScene
         constexpr uint32_t Reference=32u; // frozen scene, raw camera output for offline averaging
     }
 
-    // Standalone PT experiments only. Keep the recorded frame layout unchanged.
+    // Standalone camera experiments. Keep the recorded frame layout unchanged.
+    namespace CameraStudy
+    {
+        constexpr uint32_t PowerMis=1u, PairLights=2u, MaterialRis=4u, FreshDi=8u;
+        constexpr uint32_t Allowed=PowerMis|PairLights|MaterialRis|FreshDi;
+    }
+
     struct CameraPathPolicy
     {
-        uint32_t depth = 0, second = 0, third = 0;
+        uint32_t depth = 0, second = 0, third = 0, study = 0;
+        constexpr bool operator==(const CameraPathPolicy&) const = default;
         constexpr bool Valid(uint32_t sampling) const
         {
+            using namespace CameraSampling;
+            if ((study & ~CameraStudy::Allowed) ||
+                ((study & CameraStudy::PairLights) && !(sampling & Tree)) ||
+                ((study & (CameraStudy::PairLights|CameraStudy::MaterialRis)) && !(sampling & (Direct|Secondary))))
+                return false;
             return depth <= 3u &&
                 (!second || (depth != 1u && (sampling & CameraSampling::DiffuseContinuation) &&
                     second >= 25u && second <= 100u)) &&
                 (!third || ((!depth || depth == 3u) && ((third >= 10u && third <= 90u) || third == 100u)));
         }
+        constexpr uint32_t Domains(uint32_t domains) const { return domains | (study << 8u); }
         constexpr uint32_t Pack() const { return depth | (second << 8u) | (third << 16u); }
     };
 

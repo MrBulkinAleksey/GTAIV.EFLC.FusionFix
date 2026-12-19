@@ -96,6 +96,12 @@ DXR_FLAG DomainRoulette = 64u;
 DXR_FLAG DomainChecker = 128u;
 DXR_FLAG AllowedDomains = DefaultDomains | DomainArea | DomainDi | DomainGi | DomainRoulette | DomainChecker;
 
+// The low byte of hybridInfo.z remains the sampling domain mask.
+DXR_FLAG StudyPowerMis = 1u;
+DXR_FLAG StudyPairLights = 2u;
+DXR_FLAG StudyMaterialRis = 4u;
+DXR_FLAG StudyFreshDi = 8u;
+
 // Two generations of uint4 records in a single GPU buffer.
 DXR_FLAG WorldSlots = 1048576u;
 DXR_FLAG FilmLightingSlots = 262144u;
@@ -294,7 +300,9 @@ uint CameraPhase(uint serial, bool lastX, bool lastY, bool reverseOrder)
     X(CosineBeyond,145,cosine_beyond) \
     X(AreaSamples,146,area_samples) \
     X(AreaTrace,147,area_trace) \
-    X(AreaLit,148,area_lit)
+    X(AreaLit,148,area_lit) \
+    X(ScoredPair,149,scored_pair) \
+    X(MaterialOffers,150,material_offers)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

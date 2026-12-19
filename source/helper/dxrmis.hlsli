@@ -88,14 +88,31 @@ DXR_MIS DXR_MIS_UINT InsertControlBit(DXR_MIS_UINT mask, DXR_MIS_UINT slot, bool
 // With p = cos/pi and guide density q, the cosine sample carries p/(p+q).
 // The guide carries (p/q) * q/(p+q), the same multiplier. A guide without
 // a companion retains the bounded p/q estimate used by terminal lighting.
-DXR_MIS float EmitterBalance(float cosine, float density)
+// Normalize before squaring for tiny or grazing light sources.
+DXR_MIS float PowerFactor(float p, float q, bool guide)
 {
+    if (q <= 0.0f) return guide ? 0.0f : 1.0f;
+    float ratio = p > q ? q/p : p/q;
+    float square = ratio*ratio;
+    return (guide ? ratio : (p > q ? 1.0f : square))/(1.0f+square);
+}
+
+DXR_MIS float PairProbability(float first, float second)
+{
+    float sum = first+second;
+    return sum > 0.0f ? 0.125f+0.75f*(first/sum) : 0.5f;
+}
+
+DXR_MIS float EmitterBalance(float cosine, float density, bool power = false)
+{
+    if (power) return PowerFactor(cosine,density,false);
     return density > 0.0f ? cosine/(cosine+density) : 1.0f;
 }
 
-DXR_MIS float GuideFactor(float cosine, float density, bool paired)
+DXR_MIS float GuideFactor(float cosine, float density, bool paired, bool power = false)
 {
     if (density <= 0.0f) return 0.0f;
+    if (paired && power) return PowerFactor(cosine,density,true);
     if (paired) return EmitterBalance(cosine,density);
     return cosine >= density ? 1.0f : cosine/density;
 }

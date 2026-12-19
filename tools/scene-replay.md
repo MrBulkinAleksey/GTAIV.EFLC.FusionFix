@@ -117,6 +117,12 @@ Each traced path should have one exit. `pt_exit_delta` subtracts all `pt_end_*` 
 
 `pt_trace_*_ns` divides summed wavefront pass time by the matching number of traces, including launch, shading, rejection and queue overhead. Inline runs lack separate intervals. Use regular-frame times in `summary.csv` for performance decisions.
 
+### Replay studies
+
+Append a decimal study word to a sampling selection with a plus sign. For example, compare `95`, `95+1`, `95+2` and `95+4` separately. Bit 1 uses the power heuristic for paired diffuse emitter samples. Bit 2 importance-samples adjacent tree slots with a 1/8 floor per member. Bit 4 adjusts the reservoir target with the receiver material. Bit 8 removes DI history candidates, so compare `94` with `94+8` with direct history available. Study flags are replay-only and combine by addition of distinct bits.
+
+With `--stability` the final running sample variance is averaged over fixed pixel locations in log2(1 + luminance). Count positive excursions above both two stops and six prior standard deviations after 16 observations. These are output spikes, including any temporal filter artefacts. Compare variance at equal time and inspect the variance × milliseconds product alongside the requested ratio. Time comes from separate uncensused runs at the same fixed camera level. Mixed levels leave time-normalized fields blank. See `census.csv` for aggregate work by level.
+
 ### Compare camera budgets
 
 For an independent camera, append a GPU target in milliseconds after the sampling mask on `--scene-benchmark`. Omitting the argument retains the recorded target. Zero disables the controller. Use the same recording and frame to compare [camera load levels](dxr-scene.md#independent-camera-gpu-targets).

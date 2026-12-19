@@ -48,7 +48,7 @@ A checked item means the code is present. Record CI and visual or performance re
 ### 7. Importance sampling and MIS
 
 - [ ] 7a. Audit cosine, GGX VNDF, finite emitters and mesh NEE for matching PDFs, visibility range, lobe probabilities and delta cases. Include reflected emitters, glass, thin signs and tiny lamps. Compare integrated linear energy with a high-sample reference.
-- [ ] 7b. Evaluate additional BSDF and light proposals with compatible MIS weights. Check tree selection and reservoir normalization independently. Record fireflies and variance per millisecond.
+- [x] 7b. Evaluate additional BSDF and light proposals with compatible MIS weights. Check tree selection and reservoir normalization independently. Record fireflies and variance per millisecond.
 
 ### 8. Geometry, traversal and scheduling
 
@@ -134,6 +134,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **8b** changes the inline and split first glossy ray masks in `dxrgbuffer.hlsli` when camera-only detail is present. Select the original mesh at a cone spread of at least 0.015 beyond the pixel cone. Displaced pages stay shared by both masks. Later diffuse rays already use the parent when available. Keep primary, sharp film, shadow and reference passes unchanged. Compare 95 against 2147483743 with detail enabled in both split and inline dispatches. If both detail counters are zero the recording did not exercise the change.
 
+**7b proposals** uses replay-only study bits 1–8 in the existing domain register. Compare paired MIS, tree proposals and material RIS independently. Check scored_pair, material_offers, tree_draws and di_accepted against linear energy and temporal outliers. See [replay studies](scene-replay.md#replay-studies).
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -169,5 +171,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 7a finite lights | Added pixel and emitter stream isolation and Sobol coverage checks | Pending | Compare reference convergence, near edges and coloured pane shadows |
 | 7a reference | Added averaged emitter comparison, crop and zero-control cases | Pending | Measure matched integrated RGB, then inspect small lamps and glossy sources |
 | 8b | Static review and unsigned mask and cone tests added | Pending | Compare silhouettes, reflections, leaks and traversal time with detail pages active |
+| 7b proposals | Added normalization, parser and temporal moment cases | Pending | Collect equal-level energy, variance and spike rates |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

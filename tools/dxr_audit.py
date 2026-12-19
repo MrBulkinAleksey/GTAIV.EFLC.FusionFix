@@ -242,7 +242,7 @@ def path_work(batch, result):
 
 def cache_report(rows):
     """Keep write contention separate from acceptance on the following frame."""
-    columns = ("mode", "width", "height", "path_depth", "rr_second", "rr_third", "capacity_width", "capacity_height", "disable", "perf",
+    columns = ("mode", "width", "height", "path_depth", "rr_second", "rr_third", "study", "capacity_width", "capacity_height", "disable", "perf",
                "sampling", "sampling_domains", "split_mask", "hit_batches", "film_queue", "film_slots", "world_cache_bytes",
                "camera_budget_ms", "camera_level")
     groups = defaultdict(list)
@@ -253,7 +253,8 @@ def cache_report(rows):
     for key, batch in groups.items():
         result = dict(zip(columns, key))
         result["frames"] = len(batch)
-        for metric in ("film_guides", "film_collisions", "film_reused", "rain_queries",
+        for metric in ("ris_primary", "ris_secondary", "tree_receivers", "tree_draws", "scored_pair", "material_offers",
+                       "film_guides", "film_collisions", "film_reused", "rain_queries",
                        "hiz_candidates", "hiz_oversize", "gi_fresh", "gi_above_legacy", "zero_hemisphere",
                        "zero_throughput", "zero_face", "zero_diffuse_avoided", "refresh_diffuse", "refresh_glossy",
                        "reflected_dominant", "reflected_tail", "glass_water", "world_empty", "world_other_key",
@@ -300,7 +301,7 @@ def cache_report(rows):
 
 def queue_report(rows, registers):
     columns = ("mode", "width", "height", "disable", "perf", "sampling", "sampling_domains",
-               "path_depth", "rr_second", "rr_third", "split_mask", "camera_budget_ms", "camera_level")
+               "path_depth", "rr_second", "rr_third", "study", "split_mask", "camera_budget_ms", "camera_level")
     groups = defaultdict(list)
     for row in rows:
         if row.get("split_mask") in ("", None) or str(row.get("census", 1)) == "0":

@@ -23,8 +23,12 @@ class Sampling:
     path_depth: int = 0
     rr_second: int = 0
     rr_third: int = 0
+    study: int = 0
 
     def __str__(self):
+        return self.mask_text() + (f"+{self.study}" if self.study else "")
+
+    def mask_text(self):
         if self.rr_second or self.rr_third:
             return f"{self.mask}:{self.domains}:{self.path_depth}:{self.rr_second}:{self.rr_third}"
         if self.path_depth:
@@ -38,10 +42,16 @@ class Sampling:
 
 
 def parse_sampling(text):
+    text, separator, suffix = text.partition("+")
+    if separator and not (suffix.isascii() and suffix.isdecimal()):
+        raise argparse.ArgumentTypeError("expected decimal study flags after +")
     parts = text.split(":")
     if len(parts) not in (1, 2, 3, 5) or not all(p.isascii() and p.isdecimal() for p in parts):
         raise argparse.ArgumentTypeError("expected MASK[:DOMAINS[:DEPTH[:RR2:RR3]]]")
-    selection = Sampling(*map(int, parts))
+    selection = Sampling(*map(int, parts), study=int(suffix or 0))
+    flags = selection.study
+    if flags & ~15 or (flags & 2 and not selection.mask & 4) or (flags & 6 and not selection.mask & 3):
+        raise argparse.ArgumentTypeError("invalid study flags or missing sampling prerequisite")
     if selection.mask >= (1 << 32) or selection.mask & 32 or selection.domains > 255:
         raise argparse.ArgumentTypeError("invalid interactive sampling mask or domain bits")
     depth, second, third = selection.path_depth, selection.rr_second, selection.rr_third
@@ -75,7 +85,7 @@ def camera_metadata(rows, path, selection, frame, mode, budget, extra=()):
     if any(int(r.get("sampling_domains", 7)) != selection.domains for r in rows):
         raise ValueError(f"{path}: unexpected sampling domains")
     metadata["sampling_domains"] = selection.domains
-    for key in ("path_depth", "rr_second", "rr_third"):
+    for key in ("path_depth", "rr_second", "rr_third", "study"):
         if any(int(r.get(key, 0)) != getattr(selection, key) for r in rows):
             raise ValueError(f"{path}: unexpected {key}")
         metadata[key] = getattr(selection, key)
@@ -108,7 +118,7 @@ def measure(path, selection, frame, profile, mode=22, budget=None):
                 p50_ms=median(times), p95_ms=times[math.ceil(0.95 * len(times))-1])
 
 
-def stability_report(path, selection, frame, mode, budget):
+def stability_report(path, selection, frame, mode, budget, timings=()):
     rows = read_samples(path, stability=True)
     metadata = camera_metadata(rows, path, selection, frame, mode, budget, ("camera_budget_ms", "pixels"))
     expected = ((metadata["width"] + 3) // 4) * ((metadata["height"] + 3) // 4)
@@ -133,6 +143,21 @@ def stability_report(path, selection, frame, mode, budget):
             result[key + "_p95"] = values[math.ceil(0.95 * len(values))-1]
         else:
             result[key] = math.fsum(values) / len(values)
+    if "log_variance" in rows[0]:
+        variances = [float(row["log_variance"]) for row in rows]
+        spikes = [int(row["spikes"]) for row in rows]
+        if (any(not math.isfinite(v) or v < 0 for v in variances) or variances[0] or
+                any(spikes[:16]) or any(s < 0 or s > expected for s in spikes)):
+            raise ValueError(f"{path}: invalid running variance or spike count")
+        result["log_variance"] = variances[-1]
+        result["spikes_per_million"] = sum(spikes) * 1e6 / ((len(rows) - 16) * expected)
+        # Readbacks stall the device. Join only independent uncensused timings.
+        matching = [t["p50_ms"] for t in timings if not t["census"] and len(levels) == 1
+                    and t["camera_levels"] == result["camera_levels"]
+                    and all(t[k] == v for k, v in metadata.items() if k != "pixels")]
+        ms = median(matching) if matching else None
+        result.update(p50_ms=ms, variance_per_ms=variances[-1] / ms if ms else None,
+                      variance_times_ms=variances[-1] * ms if ms else None)
     return result
 
 
@@ -219,7 +244,7 @@ def main():
     parser.add_argument("--budget", type=int, help="override timing, stability and replay GPU target in ms, zero disables")
     parser.add_argument("--stability", action="store_true", help="add an untimed 128-frame luminance study")
     parser.add_argument("--base", type=parse_sampling, default=Sampling(95))
-    parser.add_argument("--variants", type=parse_sampling, nargs="+", metavar="MASK[:DOMAINS[:DEPTH[:RR2:RR3]]]",
+    parser.add_argument("--variants", type=parse_sampling, nargs="+", metavar="MASK[:DOMAINS[:DEPTH[:RR2:RR3]]][+STUDY]",
                         default=[Sampling(m) for m in (223, 351, 607, 8287)])
     parser.add_argument("--resubmit", type=int, choices=(0, 1), default=1)
     parser.add_argument("--channels", nargs="+", default=[], help="optional linear outputs, e.g. beauty sun-specular")
@@ -267,13 +292,14 @@ def main():
         budget = [] if args.budget is None else [args.budget]
         return run(command, name, args.mode, args.frame, 0, profile, args.resubmit, selection, *budget)
 
-    paths = []
+    paths, timings, census = [], [], []
     writer = None
     with (output / "summary.csv").open("x", encoding="utf-8", newline="") as stream:
         for variant in args.variants:
             for index, mask in enumerate((args.base, variant, args.base, variant, args.base, variant)):
                 path = capture("benchmark", f"v{variant.tag}-{index}-{mask.tag}.csv", mask, 0)
                 result = measure(path, mask, args.frame, 0, args.mode, args.budget)
+                timings.append(result)
                 if writer is None:
                     writer = csv.DictWriter(stream, fieldnames=result.keys())
                     writer.writeheader()
@@ -282,20 +308,21 @@ def main():
         for mask in masks:
             path = capture("benchmark", f"census-{mask.tag}.csv", mask, 1)
             writer.writerow(measure(path, mask, args.frame, 1, args.mode, args.budget))
-            if args.mode == 22:
-                for group in cache_report(read_samples(path)):
-                    if "pt_trace_one" in group:
-                        keys = ("sampling", "sampling_domains", "path_depth", "rr_second", "rr_third", "camera_level",
-                                "camera_budget_ms", "frames", "split_mask", "bounce_p50_ms", "bounce_p95_ms")
-                        paths.append({"file": path.name, **{k: v for k, v in group.items()
-                                                           if k.startswith("pt_") or k in keys}})
+            for group in cache_report(read_samples(path)):
+                census.append({"file": path.name, **group})
+                if args.mode == 22 and "pt_trace_one" in group:
+                    keys = ("sampling", "sampling_domains", "path_depth", "rr_second", "rr_third", "study", "camera_level",
+                            "camera_budget_ms", "frames", "split_mask", "bounce_p50_ms", "bounce_p95_ms")
+                    paths.append({"file": path.name, **{k: v for k, v in group.items()
+                                                       if k.startswith("pt_") or k in keys}})
     write(output / "paths.csv", paths)
+    write(output / "census.csv", census)
 
     if args.stability:
         with (output / "stability.csv").open("x", encoding="utf-8", newline="") as stream:
             for index, mask in enumerate(masks):
                 path = capture("stability", f"stability-{mask.tag}.csv", mask, 0)
-                result = stability_report(path, mask, args.frame, args.mode, args.budget)
+                result = stability_report(path, mask, args.frame, args.mode, args.budget, timings)
                 if not index:
                     writer = csv.DictWriter(stream, fieldnames=result.keys())
                     writer.writeheader()

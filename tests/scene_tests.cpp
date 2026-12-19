@@ -963,6 +963,10 @@ TEST(scene_camera_stability_tracks_lags_across_wrap_and_clips_edge_blocks)
         CHECK(sample.rms[3]==(frame>=64 ? 2.0 : 0.0));
     }
     const auto reset=study.Observe(1,1,[](unsigned,unsigned){return 1.f;});
+    CHECK(reset.logVariance==0 && !reset.spikes);
+    for (unsigned i=1;i<16;++i) study.Observe(1,1,[](unsigned,unsigned){return 1.f;});
+    auto bright=study.Observe(1,1,[](unsigned,unsigned){return 15.f;});
+    CHECK(bright.spikes==1 && std::abs(bright.logVariance-9.0/17)<1.e-10);
     CHECK(reset.samples==1 && reset.rms[0]==0.0 && reset.rms[3]==0.0);
 }
 
@@ -1333,7 +1337,9 @@ TEST(scene_sampling_domains_preserve_plain_masks_and_reject_partial_overrides)
     CHECK(mask==95 && domains==7);
     CHECK(RS::Archive::ParseSampling(L"2147483743:1",AllowedDomains,mask,domains,policy));
     CHECK(mask==2147483743u && domains==DomainDiffuse);
-    for (auto bad : {L"95:",L":1",L"1:2:4",L"32:1",L"95:256",L"95:-1",L"95:4294967296"})
+    CHECK(RS::Archive::ParseSampling(L"2147483743:1+7",AllowedDomains,mask,domains,policy));
+    CHECK(policy.study==7 && policy.Domains(domains)==1793 && !policy.Pack());
+    for (auto bad : {L"95+",L"95++1",L"1+2",L"0+4",L"95+4294967296",L"95:",L":1",L"1:2:4",L"32:1",L"95:256",L"95:-1",L"95:4294967296"})
     {
         CHECK(!RS::Archive::ParseSampling(bad,AllowedDomains,mask,domains,policy));
         CHECK(mask==2147483743u && domains==DomainDiffuse);
@@ -1409,6 +1415,11 @@ TEST(scene_emitter_balance_preserves_overlapping_proposals)
         for (float nl : {1e-8f,0.01f,0.35f,1.f})
         {
             const float p=CosineDensity(nl);
+            const float power=p*EmitterBalance(p,q,true)+q*GuideFactor(p,q,true,true);
+            CHECK(std::abs(power-p)<1e-6f*p);
+            const float pair=PairProbability(p,q);
+            CHECK(pair>=0.125f && pair<=0.875f);
+            CHECK(std::abs(pair*(0.5f/pair)+(1.f-pair)*(0.5f/(1.f-pair))-1.f)<1e-6f);
             const float expected=p*EmitterBalance(p,q)+q*GuideFactor(p,q,true);
             CHECK(std::abs(expected-p)<1e-6f*p);
         }

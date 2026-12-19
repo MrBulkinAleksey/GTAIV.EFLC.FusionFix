@@ -16,7 +16,8 @@ namespace RenderScene
         struct Result
         {
             unsigned samples = 0;
-            double mean = 0;
+            double mean = 0, logVariance = 0;
+            unsigned spikes = 0;
             std::array<double,Lags.size()> rms{};
         };
 
@@ -33,6 +34,7 @@ namespace RenderScene
             if (!w || !h) return result;
             auto& current=history[count%history.size()];
             current.resize(std::size_t((w+3)/4)*((h+3)/4));
+            if (!count) moments.assign(current.size(),Moment{});
             for (unsigned y=0;y<h;y+=4)
                 for (unsigned x=0;x<w;x+=4)
                 {
@@ -40,9 +42,18 @@ namespace RenderScene
                     bits^=bits>>16u;
                     const float value=read(x+(bits&3u)%(w-x),y+((bits>>2u)&3u)%(h-y));
                     result.mean+=value;
-                    current[result.samples++]=std::log2(1.f+value);
+                    const double logValue=std::log2(1.0+value);
+                    auto& m=moments[result.samples];
+                    const double delta=logValue-m.mean;
+                    // Use only previous observations for the threshold.
+                    if (count>=16 && delta>2.0 && delta*delta>36.0*m.m2/(count-1)) ++result.spikes;
+                    m.mean+=delta/(count+1);
+                    m.m2+=delta*(logValue-m.mean);
+                    result.logVariance+=m.m2;
+                    current[result.samples++]=float(logValue);
                 }
             result.mean/=result.samples;
+            if (count) result.logVariance/=double(result.samples)*count;
             for (std::size_t j=0;j<Lags.size() && count>=Lags[j];++j)
             {
                 const auto& previous=history[(count-Lags[j])%history.size()];
@@ -59,6 +70,8 @@ namespace RenderScene
         }
 
     private:
+        struct Moment { double mean=0, m2=0; };
+        std::vector<Moment> moments;
         unsigned w=0, h=0, count=0;
         // The extra slot keeps the oldest lag intact until comparison.
         std::array<std::vector<float>,Lags.back()+1> history;
