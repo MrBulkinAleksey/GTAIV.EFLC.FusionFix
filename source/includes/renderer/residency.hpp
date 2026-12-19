@@ -5,11 +5,44 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
 namespace RenderScene
 {
+    // Slots belong to the shared instance table. Sorting the input snapshot
+    // remaps indices to slots without changing the last payload for each slot.
+    template<class Matrix>
+    class PublishedPoses
+    {
+        static_assert(std::is_trivially_copyable_v<Matrix>);
+        using Palette = std::shared_ptr<const std::vector<Matrix>>;
+        struct Entry { uint64_t mesh; Palette palette; };
+        std::vector<Entry> slots;
+
+    public:
+        void Reset(size_t count)
+        {
+            slots.clear();
+            slots.resize(count);
+        }
+
+        void Record(size_t slot, uint64_t mesh, const Palette& palette)
+        {
+            if (slot < slots.size()) slots[slot] = {mesh,palette};
+        }
+
+        bool Matches(size_t slot, uint64_t mesh, const Palette& palette) const
+        {
+            if (slot >= slots.size() || slots[slot].mesh != mesh || !palette || palette->empty()) return false;
+            const auto& last = slots[slot].palette;
+            return last == palette || (last && last->size() == palette->size() &&
+                !std::memcmp(last->data(),palette->data(),palette->size() * sizeof(Matrix)));
+        }
+    };
+
     // Compare the visible sequence in place. Avoid allocating a replacement
     // snapshot and incrementing every mesh reference when nothing changed.
     template<class T, class Keep>

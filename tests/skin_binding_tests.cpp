@@ -3,6 +3,27 @@
 #include "renderer/scene.hpp"
 #include <limits>
 
+TEST(skin_gather_strided_positions_checks_the_whole_range)
+{
+    unsigned char records[2 * 0xE0]{};
+    const SceneSkin::Float3 first{1.f,-2.f,3.f}, last{-4.f,5.f,6.f};
+    std::memcpy(records + 0x60,first.data(),12);
+    std::memcpy(records + 0xE0 + 0x60,last.data(),12);
+    const auto base = reinterpret_cast<uintptr_t>(records);
+    SceneSkin::Float3 out[2]{};
+    CHECK(SceneSkin::GatherPositions(out,base,0x60,0xE0,2));
+    CHECK(out[0] == first && out[1] == last);
+
+    std::memcpy(records + 7,last.data(),12);
+    std::memcpy(records + 27,first.data(),12);
+    CHECK(SceneSkin::GatherPositions(out,base,7,20,2));
+    CHECK(out[0] == last && out[1] == first);
+    CHECK(!SceneSkin::GatherPositions(out,base,9,20,2));
+    CHECK(!SceneSkin::GatherPositions(out,base,0,20,0));
+    CHECK(!SceneSkin::GatherPositions(out,UINTPTR_MAX-24,0,20,2));
+    CHECK(out[0] == last && out[1] == first);
+}
+
 TEST(skin_decode_respects_independent_declarations)
 {
     uint8_t weights[]{ 0, 0, 255, 0 }, indices[]{ 1, 0, 2, 0 };

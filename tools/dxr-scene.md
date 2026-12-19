@@ -34,6 +34,8 @@ For a night-time regression check, face a shop sign and watch the shadow under t
 - Compare `DXR early exits per frame` with `DXR selective per frame` and the classify GPU duration. A material rejection skips unprojection for a pixel that previously could fail later. It does not imply a saved DXR traversal.
 - Compare first blockers against single emitter queries. Check dimmer-controlled lenses and layered signs in front of opaque walls. Keep exposure, budget and camera position consistent.
 - For periodic CPU spikes compare `DXR.Collect.Static` with `DXR.Static.Scan`, `DXR.Static.Rank`, `DXR.Static.LodMeshes` and `DXR.Static.Instances`. The latter four measure pool traversal, visibility and sorting, parent selection and model resolution, and placement assembly. These are nested timings. Use a capture long enough for several refreshes and compare p95 and p99 frame times.
+- `DXR.Pose.Skeleton` covers skeleton reads and conversion within `DXR.Collect.Poses`. Compare similar pedestrian counts and nearby traffic. The adapter batches matrix and translation reads without changing the pose cadence or LOD thresholds.
+- `DXR.Publish.Motion` measures the attempt to reuse the instance table. A rejected attempt can be followed by `DXR.Publish.Full` in the same frame. Both are part of `DXR.Publish`. With scene logging enabled, `unchanged motion poses` counts skipped records out of due motion updates. Saved bytes refer to the shared packet. The helper already filters duplicate poses before GPU work.
 
 ### Static scene collection
 

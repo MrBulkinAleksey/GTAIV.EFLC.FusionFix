@@ -611,6 +611,8 @@ namespace
         uint32_t newMeshLimit = StartupMeshBatchStep;
         std::shared_ptr<const Snapshot> sent;
         std::vector<uint32_t> dynamicSlots, remappedSlots;
+        RenderScene::PublishedPoses<SkinMatrix> publishedPoses;
+        uint64_t motionPoses = 0, skippedPoses = 0, savedPoseBytes = 0;
         DxrScene::InstanceIndex motionIndex, poseIndex;
         std::vector<SignBinding> signs;
         std::vector<DisplayBinding> displays;
@@ -656,6 +658,7 @@ namespace
             newMeshLimit = StartupMeshBatchStep;
             sent.reset();
             dynamicSlots.clear();
+            publishedPoses.Reset(0);
             signs.clear();
             displays.clear();
             signTextures.fill(0);
@@ -718,6 +721,19 @@ namespace
         {
             std::memcpy(out, reinterpret_cast<const void*>(address), bytes);
             return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    bool CopyPositions(SceneSkin::Float3* out, uintptr_t base, uint32_t offset, uint32_t stride, uint32_t count)
+    {
+        if (base < 0x10000) return false;
+        __try
+        {
+            return SceneSkin::GatherPositions(out,base,offset,stride,count);
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
@@ -1517,7 +1533,37 @@ namespace
         return !_stricmp(base, "dc_tickertape_off") || !_stricmp(base, "dc_tickertape_off.dds");
     }
 
-    bool EffectNamed(uintptr_t shader, const char* effect, bool allowAlpha);
+    // Read each native name once per shader run. All preset tests use the
+    // same local snapshot even when streaming replaces a shader.
+    struct EffectNames
+    {
+        char names[2][64]{};
+
+        explicit EffectNames(uintptr_t shader)
+        {
+            for (unsigned i = 0; i < 2; ++i)
+                if (!Copy(names[i], Read<uintptr_t>(shader + 0x44 + 4*i), sizeof(names[i])-1))
+                    names[i][0] = 0;
+        }
+
+        bool Matches(const char* effect, bool allowAlpha = false) const
+        {
+            const size_t length = std::strlen(effect);
+            for (const auto& name : names)
+            {
+                if (length >= sizeof(name) || _strnicmp(name, effect, length)) continue;
+                const char* suffix = name + length;
+                if (allowAlpha && !_strnicmp(suffix, "_alpha", 6)) suffix += 6;
+                if (!*suffix || !_stricmp(suffix, ".sps") || !_stricmp(suffix, ".fxc")) return true;
+            }
+            return false;
+        }
+    };
+
+    bool EffectNamed(uintptr_t shader, const char* effect, bool allowAlpha = false)
+    {
+        return EffectNames(shader).Matches(effect,allowAlpha);
+    }
 
     void FindMaterialTextures(uintptr_t shader, Mesh& mesh)
     {
@@ -1994,11 +2040,11 @@ namespace
         return MeshStatus::Layout;
     }
 
-    bool LayerPreset(uintptr_t shader)
+    bool LayerPreset(const EffectNames& names)
     {
-        return EffectNamed(shader,"gta_decal",true) || EffectNamed(shader,"gta_decal_dirt",true) ||
-            EffectNamed(shader,"gta_decal_glue",true) || EffectNamed(shader,"gta_normal_decal",true) ||
-            EffectNamed(shader,"gta_spec_decal",true) || EffectNamed(shader,"gta_normal_spec_decal",true);
+        return names.Matches("gta_decal",true) || names.Matches("gta_decal_dirt",true) ||
+            names.Matches("gta_decal_glue",true) || names.Matches("gta_normal_decal",true) ||
+            names.Matches("gta_spec_decal",true) || names.Matches("gta_normal_spec_decal",true);
     }
 
     uint32_t ReadDirtDecalMask(uintptr_t shader)
@@ -2021,10 +2067,10 @@ namespace
         return 0;
     }
 
-    bool AlphaPreset(uintptr_t shader)
+    bool AlphaPreset(const EffectNames& names)
     {
-        return EffectNamed(shader,"gta_alpha",false) || EffectNamed(shader,"gta_normal_alpha",false) ||
-            EffectNamed(shader,"gta_spec_alpha",false) || EffectNamed(shader,"gta_normal_spec_alpha",false);
+        return names.Matches("gta_alpha",false) || names.Matches("gta_normal_alpha",false) ||
+            names.Matches("gta_spec_alpha",false) || names.Matches("gta_normal_spec_alpha",false);
     }
 
     struct TextureRule { uint32_t family = 0, flags = 0, pbr = 0, slice = 0; };
@@ -2224,7 +2270,7 @@ namespace
         return std::ranges::any_of(names,[&](const char* name){ return !_stricmp(name,effect); });
     }
 
-    void ApplyFinish(const FinishParameters& f, uintptr_t shader, Mesh& mesh)
+    void ApplyFinish(const FinishParameters& f, uintptr_t shader, const EffectNames& names, Mesh& mesh)
     {
         namespace S = Protocol::SurfaceFlags;
         if (mesh.normalTexture && f.bumpSampler && ((mesh.surface & S::Skin) || UsesPackedNormal(shader)))
@@ -2247,17 +2293,17 @@ namespace
         mesh.specularWeightExponent = uint8_t(weights.exponent);
         mesh.tint = weights.rgb | (uint32_t(std::sqrt(f.power / 2048.f)*255.f + 0.5f) << 24);
         // A strong mask on a broad highlight does not indicate polished glass.
-        mesh.maskedFinish = f.power >= 64.f && (EffectNamed(shader,"gta_spec",true) ||
-            EffectNamed(shader,"gta_normal_spec",true) || EffectNamed(shader,"gta_normal_spec_reflect",true) ||
-            EffectNamed(shader,"gta_normal_spec_cubemap_reflect",true));
+        mesh.maskedFinish = f.power >= 64.f && (names.Matches("gta_spec",true) ||
+            names.Matches("gta_normal_spec",true) || names.Matches("gta_normal_spec_reflect",true) ||
+            names.Matches("gta_normal_spec_cubemap_reflect",true));
     }
 
-    void SurfaceProperties(uintptr_t shader, Mesh& mesh)
+    void SurfaceProperties(uintptr_t shader, const EffectNames& names, Mesh& mesh)
     {
         namespace S = Protocol::SurfaceFlags;
         namespace I = Protocol::InstanceFlags;
         const auto finish = (mesh.normalTexture || mesh.specTexture) ? ReadFinish(shader) : FinishParameters{};
-        if (EffectNamed(shader,"gta_vehicle_interior",true) || EffectNamed(shader,"gta_vehicle_interior2",true))
+        if (names.Matches("gta_vehicle_interior",true) || names.Matches("gta_vehicle_interior2",true))
             mesh.surface |= S::Dry | S::Interior;
         if (mesh.materialFlags & I::CarPaint)
         {
@@ -2282,25 +2328,25 @@ namespace
                 }
             }
         }
-        if (EffectNamed(shader,"gta_vehicle_paint3",true)) mesh.surface |= S::Livery;
-        if (EffectNamed(shader,"gta_ped_skin",true) || EffectNamed(shader,"gta_ped_skin_blendshape",true))
+        if (names.Matches("gta_vehicle_paint3",true)) mesh.surface |= S::Livery;
+        if (names.Matches("gta_ped_skin",true) || names.Matches("gta_ped_skin_blendshape",true))
             mesh.surface |= S::Skin | S::Opaque | (1u << S::NormalLayoutShift) | S::GlossInAlpha |
                 (finish.Channel() << S::ReflectanceShift);
-        if (EffectNamed(shader,"gta_wire",true)) mesh.surface |= S::Dry;
-        if (EffectNamed(shader,"gta_mirror",true))
+        if (names.Matches("gta_wire",true)) mesh.surface |= S::Dry;
+        if (names.Matches("gta_mirror",true))
         {
             mesh.materialFlags |= I::Metal;
             mesh.surface |= S::Pbr | S::Dry | S::Opaque;
             mesh.pbr = 1u | (255u << 8u) | (255u << 16u);
         }
-        if (EffectNamed(shader,"gta_terrain",false))
+        if (names.Matches("gta_terrain",false))
             mesh.surface |= S::Livery;
-        mesh.emitterCover = EffectNamed(shader,"gta_vehicle_lights",true);
-        const bool wheel = EffectNamed(shader,"gta_vehicle_tire",true);
-        if (wheel || mesh.surface & S::Interior || mesh.plate || EffectNamed(shader,"gta_vehicle_badges",true) ||
-            EffectNamed(shader,"gta_vehicle_shuts",true) || EffectNamed(shader,"gta_vehicle_mesh",true) ||
-            mesh.emitterCover || EffectNamed(shader,"gta_vehicle_nosplash",true) ||
-            EffectNamed(shader,"gta_vehicle_vehglass",true))
+        mesh.emitterCover = names.Matches("gta_vehicle_lights",true);
+        const bool wheel = names.Matches("gta_vehicle_tire",true);
+        if (wheel || mesh.surface & S::Interior || mesh.plate || names.Matches("gta_vehicle_badges",true) ||
+            names.Matches("gta_vehicle_shuts",true) || names.Matches("gta_vehicle_mesh",true) ||
+            mesh.emitterCover || names.Matches("gta_vehicle_nosplash",true) ||
+            names.Matches("gta_vehicle_vehglass",true))
         {
             const auto hashes = Read<uintptr_t>(shader+0x34), params = Read<uintptr_t>(shader+0x14);
             const auto count = Read<uint8_t>(shader+0x1c);
@@ -2327,7 +2373,7 @@ namespace
                 break;
             }
         }
-        ApplyFinish(finish,shader,mesh);
+        ApplyFinish(finish,shader,names,mesh);
         if ((!atlasMode && materialRules.empty()) || !mesh.grcTexture || mesh.emissive || mesh.storefront) return;
         const auto rule = MaterialRule(mesh.grcTexture, shader);
         mesh.surface |= rule.flags;
@@ -2342,22 +2388,22 @@ namespace
 
     // Name hints apply only to unambiguous texture families. The real normal
     // and gloss maps stay authoritative for mixed and unclassified surfaces.
-    uint32_t MaterialFamily(uintptr_t shader, uintptr_t texture, bool cutout)
+    uint32_t MaterialFamily(const EffectNames& names, uintptr_t texture, bool cutout)
     {
         namespace I = Protocol::InstanceFlags;
-        if (EffectNamed(shader, "gta_vehicle_lightsemissive", true)) return I::VehicleLamp;
-        if (EffectNamed(shader, "gta_vehicle_paint1", true) || EffectNamed(shader, "gta_vehicle_paint2", true) ||
-            EffectNamed(shader, "gta_vehicle_paint3", true)) return I::CarPaint;
-        if (EffectNamed(shader, "gta_glass", true) || EffectNamed(shader, "gta_vehicle_vehglass", true) ||
-            EffectNamed(shader, "gta_glass_spec", true) || EffectNamed(shader, "gta_glass_normal_spec_reflect", true) ||
-            EffectNamed(shader, "gta_glass_reflect", true) || EffectNamed(shader, "gta_alpha", true) ||
-            EffectNamed(shader, "gta_normal_alpha", true) || EffectNamed(shader, "gta_spec_alpha", true) ||
-            EffectNamed(shader, "gta_normal_spec_alpha", true))
+        if (names.Matches("gta_vehicle_lightsemissive", true)) return I::VehicleLamp;
+        if (names.Matches("gta_vehicle_paint1", true) || names.Matches("gta_vehicle_paint2", true) ||
+            names.Matches("gta_vehicle_paint3", true)) return I::CarPaint;
+        if (names.Matches("gta_glass", true) || names.Matches("gta_vehicle_vehglass", true) ||
+            names.Matches("gta_glass_spec", true) || names.Matches("gta_glass_normal_spec_reflect", true) ||
+            names.Matches("gta_glass_reflect", true) || names.Matches("gta_alpha", true) ||
+            names.Matches("gta_normal_alpha", true) || names.Matches("gta_spec_alpha", true) ||
+            names.Matches("gta_normal_spec_alpha", true))
             return I::ThinGlass;
-        if (EffectNamed(shader, "gta_hair_sorted_alpha", true) || EffectNamed(shader, "gta_hair_sorted_alpha_exp", true)) return I::Hair;
-        if (EffectNamed(shader, "gta_cutout_fence", true)) return I::Fence;
-        if (EffectNamed(shader, "gta_grass", true)) return I::Grass;
-        if (cutout && (EffectNamed(shader, "gta_trees", true) || EffectNamed(shader, "gta_trees_extended", true))) return I::Foliage;
+        if (names.Matches("gta_hair_sorted_alpha", true) || names.Matches("gta_hair_sorted_alpha_exp", true)) return I::Hair;
+        if (names.Matches("gta_cutout_fence", true)) return I::Fence;
+        if (names.Matches("gta_grass", true)) return I::Grass;
+        if (cutout && (names.Matches("gta_trees", true) || names.Matches("gta_trees_extended", true))) return I::Foliage;
         char name[96]{};
         if (!texture || !Copy(name, Read<uintptr_t>(texture + 0x14), sizeof(name)-1)) return 0;
         for (auto& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
@@ -2427,20 +2473,21 @@ namespace
         if (source.captureNormals) mesh->normals.resize(source.vertexCount);
         if (source.uvType)
             mesh->uvs.resize(source.vertexCount);
+        const EffectNames names(source.shader);
         mesh->plate = source.uvType && !source.emissive && !source.decal &&
-            EffectNamed(source.shader,"gta_vehicle_licenseplate_ext",true);
+            names.Matches("gta_vehicle_licenseplate_ext",true);
         const bool texturedTrim = mesh->plate || (source.uvType && !source.emissive && !source.decal &&
-            EffectNamed(source.shader,"gta_vehicle_mesh",true));
+            names.Matches("gta_vehicle_mesh",true));
         const bool secondUV = source.uv1Type && source.uvType && !source.emissive && !source.decal &&
-            (EffectNamed(source.shader,"gta_vehicle_paint1",true) || EffectNamed(source.shader,"gta_vehicle_paint2",true) ||
-             EffectNamed(source.shader,"gta_vehicle_paint3",true) || texturedTrim);
+            (names.Matches("gta_vehicle_paint1",true) || names.Matches("gta_vehicle_paint2",true) ||
+             names.Matches("gta_vehicle_paint3",true) || texturedTrim);
         mesh->vertexTint = source.hasColor && !source.emissive && !source.decal &&
-            (texturedTrim || EffectNamed(source.shader,"gta_vehicle_badges",true));
+            (texturedTrim || names.Matches("gta_vehicle_badges",true));
         if (secondUV) mesh->surface |= Protocol::SurfaceFlags::SecondUV;
         if (source.damageWeights) mesh->surface |= Protocol::SurfaceFlags::DamageWeights;
         // The glass VS passes vertex RGB but replaces the channel index in A with one.
         if (secondUV || mesh->vertexTint || source.damageWeights || (source.hasColor &&
-            (source.emissive || source.decal || EffectNamed(source.shader,"gta_vehicle_vehglass",true))))
+            (source.emissive || source.decal || names.Matches("gta_vehicle_vehglass",true))))
             mesh->colors.resize(source.vertexCount);
         if (source.hasSkinning) mesh->skin.resize(source.vertexCount);
         const size_t last = size_t(source.vertexCount) * source.stride;
@@ -2770,17 +2817,17 @@ namespace
             }
         }
         mesh->cutout = source.cutout;
-        mesh->materialFlags = MaterialFamily(source.shader, mesh->grcTexture, source.cutout);
+        mesh->materialFlags = MaterialFamily(names, mesh->grcTexture, source.cutout);
         // Freestanding alpha artwork uses coverage, not glass absorption.
         // Projected overlays still use the receiver's decal path.
         mesh->printedSheet = !source.decal && !source.emissive && source.uvType &&
-            (mesh->materialFlags & Protocol::InstanceFlags::ThinGlass) && AlphaPreset(source.shader);
-        if (!source.emissive && !source.storefront && source.shader) SurfaceProperties(source.shader,*mesh);
+            (mesh->materialFlags & Protocol::InstanceFlags::ThinGlass) && AlphaPreset(names);
+        if (!source.emissive && !source.storefront && source.shader) SurfaceProperties(source.shader,names,*mesh);
         if (source.decal && !source.emissive && source.uvType && source.shader &&
-            (LayerPreset(source.shader) || AlphaPreset(source.shader)))
+            (LayerPreset(names) || AlphaPreset(names)))
         {
             mesh->materialFlags |= Protocol::InstanceFlags::Layer;
-            if (EffectNamed(source.shader,"gta_decal_dirt",true))
+            if (names.Matches("gta_decal_dirt",true))
             {
                 mesh->vertexTint = true;
                 mesh->tint = ReadDirtDecalMask(source.shader);
@@ -2804,10 +2851,10 @@ namespace
         }
         if (source.emissive)
         {
-            mesh->window = EffectNamed(source.shader, "gta_glass_emissivenight", true) ||
-                EffectNamed(source.shader, "gta_glass_emissive", true);
-            mesh->facade = !mesh->ticker && (EffectNamed(source.shader,"gta_emissive",true) ||
-                EffectNamed(source.shader,"gta_emissivenight",true));
+            mesh->window = names.Matches("gta_glass_emissivenight", true) ||
+                names.Matches("gta_glass_emissive", true);
+            mesh->facade = !mesh->ticker && (names.Matches("gta_emissive",true) ||
+                names.Matches("gta_emissivenight",true));
             // grmShaderFx +0x34 holds hashes in the same order as the material parameter pointers at +0x14.
             // A missing parameter can use the observed draw gain. An explicit
             // zero is a valid unlit material, even if a sibling lens is lit.
@@ -2834,7 +2881,7 @@ namespace
                 }
             }
         }
-        if (source.trafficSignal && EffectNamed(source.shader, "gta_normal_spec_reflect_emissive", true))
+        if (source.trafficSignal && names.Matches("gta_normal_spec_reflect_emissive", true))
         {
             // PS 11B writes a peak of 12 for all three phases. The underlying
             // fixture carries baked lighting in vertex RGB, not the disc tint.
@@ -2884,42 +2931,10 @@ namespace
 
     enum class DrawableMeshes { World, WorldAndStorefronts, GroundAndStorefronts, Storefronts, PedProp, Ped };
 
-    // Read each native name once per geometry. All preset tests use the
-    // same local snapshot even when streaming replaces a shader.
-    struct EffectNames
-    {
-        char names[2][64]{};
-
-        explicit EffectNames(uintptr_t shader)
-        {
-            for (unsigned i = 0; i < 2; ++i)
-                if (!Copy(names[i], Read<uintptr_t>(shader + 0x44 + 4*i), sizeof(names[i])-1))
-                    names[i][0] = 0;
-        }
-
-        bool Matches(const char* effect, bool allowAlpha = false) const
-        {
-            const size_t length = std::strlen(effect);
-            for (const auto& name : names)
-            {
-                if (length >= sizeof(name) || _strnicmp(name, effect, length)) continue;
-                const char* suffix = name + length;
-                if (allowAlpha && !_strnicmp(suffix, "_alpha", 6)) suffix += 6;
-                if (!*suffix || !_stricmp(suffix, ".sps") || !_stricmp(suffix, ".fxc")) return true;
-            }
-            return false;
-        }
-    };
-
-    bool EffectNamed(uintptr_t shader, const char* effect, bool allowAlpha = false)
-    {
-        return EffectNames(shader).Matches(effect,allowAlpha);
-    }
-
     // Other strong emitters on the same lamp assembly use different textures.
-    bool IsSignalLens(uintptr_t shader)
+    bool IsSignalLens(uintptr_t shader, const EffectNames& names)
     {
-        if (!EffectNamed(shader, "gta_emissivestrong") && !EffectNamed(shader, "gta_normal_spec_reflect_emissive", true))
+        if (!names.Matches("gta_emissivestrong") && !names.Matches("gta_normal_spec_reflect_emissive", true))
             return false;
         const auto params = Read<uintptr_t>(shader + 0x14);
         const auto types = Read<uintptr_t>(shader + 0x24);
@@ -2968,6 +2983,25 @@ namespace
         return found == collectedAdditive.end() ? 0u : found->second.blend;
     }
 
+    // Batch short native tables. Preserve per-element guarded reads for
+    // unusually large lists and for tables crossing an unreadable page.
+    template<class T>
+    class DrawableTable
+    {
+        T values[32];
+        uintptr_t address;
+        bool copied;
+
+    public:
+        DrawableTable(uintptr_t base, size_t count) : address(base),
+            copied(count <= std::size(values) && Copy(values,base,count * sizeof(T))) {}
+
+        T operator[](size_t i) const
+        {
+            return copied ? values[i] : Read<T>(address + i * sizeof(T));
+        }
+    };
+
     // Each drawable is visited once per collection even if hundreds of entities use it. LOD slot zero is often
     // the highest detail; when it is absent the first resident list is used.
     // Opaque, decals and cutouts are scene geometry. Reflective storefronts in bucket 1 are only ray receivers.
@@ -2983,6 +3017,8 @@ namespace
         // Preserve the detailed slot for nearby vehicles. Prefer the
         // intermediate streamed models in the extended camera range.
         constexpr int trafficOrder[] = {1,2,0,3};
+        uintptr_t lastShader = 0;
+        std::optional<EffectNames> cachedNames;
         for (int slot = 0; slot < 4; ++slot)
         {
             const int lod = distantVehicle ? trafficOrder[slot] : slot;
@@ -2991,9 +3027,10 @@ namespace
             const auto count = Read<uint16_t>(list + 4);
             if (!models || !count || count > 32)
                 continue;
+            const DrawableTable<uintptr_t> modelTable(models,count);
             for (uint16_t i = 0; i < count; ++i)
             {
-                const auto model = Read<uintptr_t>(models + i * sizeof(uintptr_t));
+                const auto model = modelTable[i];
                 const auto geometries = Read<uintptr_t>(model + 4);
                 const auto shaderIds = Read<uintptr_t>(model + 0x10);
                 const auto geometryCount = Read<uint16_t>(model + 0x1a);
@@ -3002,13 +3039,20 @@ namespace
                 const auto bone = animatedBuilding ? Read<uint8_t>(model + 0x17) : uint8_t(0);
                 if (!geometries || !shaderIds || geometryCount > 4096)
                     continue;
+                const DrawableTable<uint16_t> shaderTable(shaderIds,geometryCount);
+                const DrawableTable<uintptr_t> geometryTable(geometries,geometryCount);
                 for (uint16_t j = 0; j < geometryCount; ++j)
                 {
-                    const auto shaderId = Read<uint16_t>(shaderIds + j * 2);
+                    const auto shaderId = shaderTable[j];
                     const auto shader = shaderId < shaderCount ? Read<uintptr_t>(shaders + shaderId * sizeof(uintptr_t)) : 0;
-                    const auto geometry = Read<uintptr_t>(geometries + j * sizeof(uintptr_t));
+                    const auto geometry = geometryTable[j];
                     if (!geometry || !shader) continue;
-                    const EffectNames names(shader);
+                    if (lastShader != shader)
+                    {
+                        cachedNames.emplace(shader);
+                        lastShader = shader;
+                    }
+                    const auto& names = *cachedNames;
                     const auto bucket = Read<uint8_t>(shader + 9);
                     const bool storefront = selection != DrawableMeshes::World && bucket == 1 && names.Matches("gta_glass_reflect");
                     // Standalone poles and fragment fixtures write opaque depth before their bucket 4
@@ -3021,7 +3065,7 @@ namespace
                     const bool nightEmission = names.Matches("gta_emissivenight", true) ||
                         names.Matches("gta_glass_emissivenight", true) ||
                         names.Matches("gta_normal_spec_reflect_emissivenight");
-                    const bool signalAtlas = bucket == 4 && IsSignalLens(shader);
+                    const bool signalAtlas = bucket == 4 && IsSignalLens(shader,names);
                     const bool signal = signalAtlas && !reflectiveFixture;
                     // BM_NYtraflite6d has an opaque lens underneath the late signal disc.
                     // Keep that surface for unlit rows and trace the phased layer separately.
@@ -3037,7 +3081,7 @@ namespace
                     const bool alphaDraw = additiveBlend == ObservedAlpha;
                     if (alphaDraw) additiveBlend = 0;
                     const bool badge = names.Matches("gta_vehicle_badges",true);
-                    const bool overlay = (bucket == 2 || alphaDraw) && (LayerPreset(shader) || AlphaPreset(shader));
+                    const bool overlay = (bucket == 2 || alphaDraw) && (LayerPreset(names) || AlphaPreset(names));
                     if (strong && !additiveBlend) additiveBlend = Protocol::Additive;
                     const bool vehicleLamp = names.Matches("gta_vehicle_lightsemissive", true);
                     // Lens colour uses texture coverage. Vertex alpha selects
@@ -3053,7 +3097,7 @@ namespace
                     if (selection == DrawableMeshes::Storefronts && !storefront && !lightLayer)
                         continue;
                     if (forward && !badge && !storefront && !keepFixture && !emissive && !overlay && !pedPropForward &&
-                        !(MaterialFamily(shader, 0, true) & (Protocol::InstanceFlags::ThinGlass | Protocol::InstanceFlags::Hair)))
+                        !(MaterialFamily(names, 0, true) & (Protocol::InstanceFlags::ThinGlass | Protocol::InstanceFlags::Hair)))
                     {
                         ++skipped;
                         continue;
@@ -3574,22 +3618,28 @@ namespace
                 }
                 if (source.storefront)
                     source.uvType = 0;
-                source.damageWeights = source.hasSkinning && source.uvType && !source.emissive && !source.decal &&
-                    (EffectNamed(source.shader,"gta_ped",true) || EffectNamed(source.shader,"gta_ped_skin",true) ||
-                     EffectNamed(source.shader,"gta_ped_reflect",true) || EffectNamed(source.shader,"gta_ped_skin_blendshape",true));
+                const bool checkDamage = source.hasSkinning && source.uvType && !source.emissive && !source.decal;
+                const bool checkMorph = source.morphOffset && source.hasSkinning && source.vertexCount <= 8192;
+                bool blendShape = false;
+                if (checkDamage || checkMorph)
+                {
+                    const EffectNames names(source.shader);
+                    blendShape = names.Matches("gta_ped_skin_blendshape",true);
+                    source.damageWeights = checkDamage && (blendShape || names.Matches("gta_ped",true) ||
+                        names.Matches("gta_ped_skin",true) || names.Matches("gta_ped_reflect",true));
+                }
                 // Hash a bounded snapshot of POSITION1. Use that same snapshot for copying
                 // so a live morph update cannot put a different pose under this key.
                 std::vector<std::array<float,3>> morph;
-                if (source.morphOffset && source.hasSkinning && source.vertexCount <= 8192 &&
-                    EffectNamed(source.shader,"gta_ped_skin_blendshape",true))
+                if (checkMorph && blendShape)
                 {
                     uint32_t hash = 2166136261u;
                     morph.resize(source.vertexCount);
+                    if (!CopyPositions(morph.data(),source.vertices,source.morphOffset,source.stride,source.vertexCount))
+                        morph.clear();
                     for (size_t i = 0; i < morph.size(); ++i)
                     {
-                        const auto offset = uint64_t(source.vertices) + i * uint64_t(source.stride) + source.morphOffset;
-                        if (offset > UINTPTR_MAX - 12 || !Copy(morph[i].data(),uintptr_t(offset),12) ||
-                            !std::ranges::all_of(morph[i],[](float v){ return std::abs(v) <= 0.25f; }))
+                        if (!std::ranges::all_of(morph[i],[](float v){ return std::abs(v) <= 0.25f; }))
                         {
                             morph.clear();
                             break;
@@ -4106,6 +4156,13 @@ namespace
         }
     }
 
+    struct SkeletonInputs
+    {
+        float world[SceneSkin::MaxBones][4][4];
+        float inverse[SceneSkin::MaxBones][4][4];
+        SceneSkin::Float3 bind[SceneSkin::MaxBones];
+    };
+
     // Row-vector 4x3 affine skinning matrix (rows 0..2 = linear 3x3, row 3 = translation).
     // Read live world-space skinning matrices (relative to the entity for FP32 precision).
     // CPed +0x7B4 or CVehicle +0xDC4 -> fragInst, +0x64 -> fragCacheEntry, +0x160 -> crSkeleton (fallback CPed +0x100).
@@ -4115,6 +4172,8 @@ namespace
     bool ReadSkinMatrices(uintptr_t entity, const float position[3], std::vector<SkinMatrix>& out, BoneMask* movingParts = nullptr, PedPose* pedPose = nullptr,
         uintptr_t vehicleModel = 0)
     {
+        static const CpuScopes::Id skeletonId("DXR.Pose.Skeleton");
+        const CpuScopes::Scope skeletonScope(skeletonId);
         const bool vehicle = movingParts != nullptr;
         out.clear();
         const auto fragInst = Read<uintptr_t>(entity + (vehicle ? 0xDC4 : 0x7B4));
@@ -4127,7 +4186,7 @@ namespace
         const auto skelData = Read<uintptr_t>(skeleton + 0x04);
         const auto worldMats = Read<uintptr_t>(skeleton + 0x14);
         const auto boneCount = Read<uint32_t>(skeleton + 0x10);
-        if (skelData <= 0x10000 || worldMats <= 0x10000 || !boneCount || boneCount > 192)
+        if (skelData <= 0x10000 || worldMats <= 0x10000 || !boneCount || boneCount > SceneSkin::MaxBones)
             return false;
         const auto boneData = Read<uintptr_t>(skelData + 0x00);
         // Vehicles with identity bind rotations omit this table (e.g. Habanero).
@@ -4137,9 +4196,14 @@ namespace
             (invRot <= 0x10000 && !(vehicle && invRot == 0)))
             return false;
 
-        float root[3];
-        if (!Copy(root, worldMats + 0x30, sizeof(root)))
+        // The game-thread collector consumes each pose before reading the next.
+        static SkeletonInputs inputs;
+        const size_t matrixBytes = boneCount * sizeof(inputs.world[0]);
+        if (!Copy(inputs.world,worldMats,matrixBytes) || (invRot && !Copy(inputs.inverse,invRot,matrixBytes)) ||
+            !CopyPositions(inputs.bind,boneData,0x60,0xE0,boneCount))
             return false;
+        float root[3];
+        std::copy_n(inputs.world[0][3],3,root);
         const Vector rootOffset{ root[0] - position[0], root[1] - position[1], root[2] - position[2] };
         const float rootDistanceSquared = Dot(rootOffset, rootOffset);
         if (!std::isfinite(rootDistanceSquared))
@@ -4170,14 +4234,9 @@ namespace
         out.resize(boneCount);
         for (uint32_t b = 0; b < boneCount; ++b)
         {
-            float bt[3]{}, ir[4][4]{}, wm[4][4]{};
-            if (!Copy(bt, boneData + size_t(b) * 0xE0 + 0x60, sizeof(bt)) ||
-                (invRot && !Copy(ir, invRot + size_t(b) * 0x40, sizeof(ir))) ||
-                !Copy(wm, worldMats + size_t(b) * 0x40, sizeof(wm)))
-            {
-                out.clear();
-                return false;
-            }
+            const auto& bt = inputs.bind[b];
+            const auto& wm = inputs.world[b];
+            const auto& ir = inputs.inverse[b];
             // Test before removing the chassis origin. Zero in local space
             // also describes intact rigid parts. Never collapse the root.
             if (vehicle && b && wm[3][0] == 0.f && wm[3][1] == 0.f && wm[3][2] == 0.f)
@@ -6527,8 +6586,12 @@ namespace
         std::unordered_set<uintptr_t> lodParents;
         static const CpuScopes::Id modelsId("DXR.Collect.Models");
         std::optional<CpuScopes::Scope> modelsScope(std::in_place,modelsId);
-        for (const auto& candidate : candidates)
+        // byModel owns the lists through both passes. Rehash preserves references.
+        static std::vector<const MeshList*> resolved;
+        resolved.assign(candidates.size(),nullptr);
+        for (size_t i = 0; i < candidates.size(); ++i)
         {
+            const auto& candidate = candidates[i];
             if (candidate.flags & Protocol::InstanceFlags::Ped)
             {
                 auto& parts = byPed[candidate.entity];
@@ -6538,6 +6601,7 @@ namespace
                 continue;
             }
             const auto& meshes = resolveModelMeshes(candidate);
+            resolved[i] = &meshes;
             if (candidate.parent && hasWorldGeometry(meshes))
                 lodParents.insert(candidate.parent);
         }
@@ -6553,8 +6617,9 @@ namespace
         std::vector<SkinMatrix> skinMats;
         static const CpuScopes::Id posesId("DXR.Collect.Poses");
         std::optional<CpuScopes::Scope> posesScope(std::in_place,posesId);
-        for (const auto& candidate : candidates)
+        for (size_t candidateIndex = 0; candidateIndex < candidates.size(); ++candidateIndex)
         {
+            const auto& candidate = candidates[candidateIndex];
             if (lodParents.contains(candidate.entity))
             {
                 ++stats.lodParents;
@@ -6696,17 +6761,17 @@ namespace
                 markGroup(!skinThisPed && std::ranges::any_of(pedMeshes, [](const auto& pm) { return !pm.mesh->skin.empty(); }));
                 continue;
             }
+            const auto& modelMeshes = *resolved[candidateIndex];
             BoneMask movingParts;
             std::shared_ptr<const std::vector<SkinMatrix>> carBones;
             if (isCar && candidate.distanceSquared < 35*35 && movingCars < 8 &&
-                std::ranges::any_of(resolveModelMeshes(candidate), [](const auto& m) { return !m->skin.empty(); }) &&
+                std::ranges::any_of(modelMeshes, [](const auto& m) { return !m->skin.empty(); }) &&
                 ReadSkinMatrices(candidate.entity, xyz, skinMats, &movingParts, nullptr, models[candidate.model].info))
             {
                 ++movingCars;
                 if (movingParts.any())
                     carBones = std::make_shared<std::vector<SkinMatrix>>(std::move(skinMats));
             }
-            const auto& modelMeshes = resolveModelMeshes(candidate);
             for (const auto& mesh : modelMeshes)
             {
                 if ((mesh->decal && candidate.distanceSquared > decalRadiusSquared) ||
@@ -6766,6 +6831,7 @@ namespace
                 markGroup(!hasWorldGeometry(modelMeshes));
             }
         }
+        resolved.clear();
         posesScope.reset();
         // Warm streamed CPU meshes after the visible scene has had first
         // claim on the copy budget. Never request game streaming or force LODs.
@@ -7717,6 +7783,8 @@ namespace
     // and poses change. Validate the entire dynamic prefix before touching shared memory.
     bool PublishMotion(Protocol::Shared& shared, const Snapshot& next)
     {
+        static const CpuScopes::Id motionId("DXR.Publish.Motion");
+        const CpuScopes::Scope motionScope(motionId);
         const auto& old = *link.sent;
         if (next.missingOwners != old.missingOwners || next.world != old.world || next.instances.size() != old.instances.size() ||
             next.instances.size() != link.dynamicSlots.size() || next.includeBuildings != old.includeBuildings ||
@@ -7822,9 +7890,10 @@ namespace
         size_t written = 0;
         for (size_t i = 0; i < next.instances.size(); ++i)
         {
-            if (link.dynamicSlots[i] == UINT32_MAX) continue;
+            const auto slot = link.dynamicSlots[i];
+            if (slot == UINT32_MAX) continue;
             const auto& inst = next.instances[i];
-            auto& out = shared.Instances[link.dynamicSlots[i]];
+            auto& out = shared.Instances[slot];
             if (out.ResidencyOnly()) continue;
             if (std::memcmp(out.Transform, inst.objectToWorld, sizeof(out.Transform)))
                 std::memcpy(out.Transform, inst.objectToWorld, sizeof(out.Transform));
@@ -7834,12 +7903,24 @@ namespace
             auto cost = link.meshCosts.find(inst.dynamicMeshId);
             if (cost != link.meshCosts.end() &&
                 !poseCadence.Due(shared.Frame,inst.objectToWorld,PosePhase(inst),cost->second.lastPoseFrame)) continue;
+            // The producer waits for SeenSerial before publishing a delta.
+            // Compare against the last upload, even across cadence gaps and reordering.
+            ++link.motionPoses;
+            if (!(shared.Frame.Flags & Protocol::ReflectionFlags::ResetCache) &&
+                link.publishedPoses.Matches(slot,inst.dynamicMeshId,inst.palette))
+            {
+                ++link.skippedPoses;
+                link.savedPoseBytes += sizeof(Protocol::Geometry) + inst.palette->size() * sizeof(SkinMatrix);
+                if (cost != link.meshCosts.end()) cost->second.lastPoseFrame = shared.Frame.FrameIndex;
+                continue;
+            }
             const Protocol::Geometry record{ inst.dynamicMeshId, uint32_t(inst.mesh->positions.size()),
                 uint32_t(inst.mesh->indices.size()), Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate |
                 (inst.deform ? Protocol::GeometryFlags::Deform : 0u), uint32_t(inst.palette->size()) };
             RenderScene::MeshView source;
             source.palette = RenderScene::Raw(*inst.palette);
             if (!RenderScene::AppendGeometry(shared,written,record,source)) return false;
+            link.publishedPoses.Record(slot,inst.dynamicMeshId,inst.palette);
             if (cost != link.meshCosts.end()) cost->second.lastPoseFrame = shared.Frame.FrameIndex;
         }
         shared.GeometryBytes = static_cast<uint32_t>(written);
@@ -7984,6 +8065,10 @@ namespace
             if (debugSceneLog)
                 FusionLog::Write("RayTracing", "Transfers", "motion-only %llu, full %llu, remapped %llu/%llu\n",
                     link.fastPackets, link.fullPackets, link.remapSuccesses, link.remapAttempts);
+            if (debugSceneLog && link.motionPoses)
+                FusionLog::Write("RayTracing","Transfers","unchanged motion poses %llu/%llu, skipped %llu bytes\n",
+                    link.skippedPoses,link.motionPoses,link.savedPoseBytes);
+            link.skippedPoses = link.motionPoses = link.savedPoseBytes = 0;
             if (debugSceneLog && link.lookupRequests)
                 FusionLog::Write("RayTracing", "Transfers", "texture slots reused in packet %llu/%llu\n",
                     link.lookupHits, link.lookupRequests);
@@ -8053,6 +8138,8 @@ namespace
             link.sent = std::move(snapshot);
             return;
         }
+        static const CpuScopes::Id fullId("DXR.Publish.Full");
+        const CpuScopes::Scope fullScope(fullId);
         ++link.fullPackets;
         link.refresh.clear();
         link.refreshEffects = false;
@@ -8064,6 +8151,7 @@ namespace
         link.signs.clear();
         link.windowSlots.clear();
         link.dynamicSlots.assign(snapshot ? snapshot->instances.size() : 0, UINT32_MAX);
+        link.publishedPoses.Reset(link.dynamicSlots.size());
         const auto serial = shared.Serial + 1;
         link.nextTextureRetry = 0;
         TextureDecodeBudget decodeBudget;
@@ -8199,6 +8287,7 @@ namespace
                     }
                 }
                 const bool newMesh = known == link.meshCosts.end() || known->second.admitted != link.fullGeneration;
+                bool uploadedPose = false;
                 if (firstInstance && newMesh)
                 {
                     const bool hasUvs = mesh.uvs.size() == posVec.size() && !mesh.uvs.empty();
@@ -8252,6 +8341,7 @@ namespace
                         ++counts.invalid;
                         continue;
                     }
+                    uploadedPose = isDynamic;
                     ++newMeshes;
                 }
                 else if (isDynamic && firstInstance &&
@@ -8272,6 +8362,7 @@ namespace
                         link.moreToSend = true;
                         continue;
                     }
+                    uploadedPose = true;
                     known->second.lastPoseFrame = shared.Frame.FrameIndex;
                 }
                 uint32_t diffuseSlot = 0;
@@ -8330,7 +8421,11 @@ namespace
                     }
                 }
                 if (group) group->slots.push_back(instances);
-                if (index < link.dynamicSlots.size()) link.dynamicSlots[index] = instances;
+                if (index < link.dynamicSlots.size())
+                {
+                    link.dynamicSlots[index] = instances;
+                    if (uploadedPose) link.publishedPoses.Record(instances,meshId,instance.palette);
+                }
                 auto& destination = shared.Instances[instances++];
                 Protocol::Instance out{};
                 out.Id = meshId;

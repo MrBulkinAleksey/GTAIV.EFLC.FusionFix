@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +12,22 @@
 namespace SceneSkin
 {
     constexpr unsigned MaxBones = 192;
+
+    using Float3 = std::array<float,3>;
+
+    // Native crBoneData translations and POSITION1 share the same strided
+    // layout. Validate the entire address range before touching the first row.
+    // The adapter guards against pages disappearing during the copy.
+    inline bool GatherPositions(Float3* out, uintptr_t base, uint32_t offset, uint32_t stride, uint32_t count)
+    {
+        constexpr uint32_t bytes = 3 * sizeof(float);
+        if (!base || !count || offset > stride || stride - offset < bytes ||
+            uint64_t(count-1) * stride + offset + bytes > UINTPTR_MAX - base)
+            return false;
+        for (uint32_t i = 0; i < count; ++i)
+            std::memcpy(out[i].data(), reinterpret_cast<const void*>(base + uintptr_t(i)*stride + offset), bytes);
+        return true;
+    }
 
     // Actor meshes can borrow the ordinary allowance too. Charging the
     // reserved portion separately keeps a full actor cache from blocking

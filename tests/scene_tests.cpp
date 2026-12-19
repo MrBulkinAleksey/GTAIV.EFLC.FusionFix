@@ -276,6 +276,33 @@ TEST(scene_staged_pool_scan_preserves_order_and_invalidates_changed_layout)
     CHECK(!scan.Consume(static_cast<ScanPool*>(nullptr),visit));
 }
 
+TEST(scene_motion_reuses_only_uploaded_palettes_in_shared_slot_order)
+{
+    RS::PublishedPoses<uint32_t> poses;
+    using Palette = std::vector<uint32_t>;
+    const auto a = std::make_shared<const Palette>(Palette{1,2,3});
+    const auto same = std::make_shared<const Palette>(*a);
+    const auto b = std::make_shared<const Palette>(Palette{1,2,4});
+    poses.Reset(2);
+    poses.Record(1,42,a);
+    CHECK(poses.Matches(1,42,same));
+    CHECK(!poses.Matches(0,42,a));
+    CHECK(!poses.Matches(1,43,a));
+    CHECK(!poses.Matches(1,42,std::make_shared<const Palette>(Palette{1,2})));
+    CHECK(!poses.Matches(1,42,{}));
+    // A cadence skip leaves the first upload in place.
+    CHECK(!poses.Matches(1,42,b));
+    CHECK(poses.Matches(1,42,a));
+    poses.Record(1,42,b);
+    poses.Record(0,43,a);
+    CHECK(poses.Matches(1,42,b) && poses.Matches(0,43,same));
+    CHECK(!poses.Matches(1,42,a));
+    poses.Reset(2);
+    CHECK(!poses.Matches(1,42,b));
+    poses.Reset(0);
+    CHECK(!poses.Matches(0,43,a));
+}
+
 TEST(scene_filtered_snapshot_checks_order_additions_and_removals)
 {
     const std::vector<int> previous{1,2};
