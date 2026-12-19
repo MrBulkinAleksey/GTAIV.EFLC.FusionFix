@@ -1049,6 +1049,10 @@ TEST(scene_glass_clips_crossing_boxes_without_disabling_offscreen_culling)
 TEST(scene_selective_lighting_limits_plane_reuse_and_sampling_weights)
 {
     using namespace DxrReflections;
+    CHECK(ReceiverRequest(0u,242u) == 0u);
+    CHECK(ReceiverRequest(LightSurface,242u) == LightSurface);
+    CHECK(ReceiverRequest(ReflectSurface | LightSurface,17u) ==
+        (ReflectSurface | LightSurface | (17u << 22u)));
     CHECK(SameReceiverPlane(1.f,0.01f,0.04f));
     CHECK(!SameReceiverPlane(0.98f,0.f,0.f));
     CHECK(!SameReceiverPlane(1.f,0.02f,0.f));

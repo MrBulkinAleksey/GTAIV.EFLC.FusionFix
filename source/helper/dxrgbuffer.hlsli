@@ -66,7 +66,7 @@ uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 ho
         if (sun || local || (flags & (FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive | FlagProbes)))
             consumers |= LightSurface;
     }
-    return consumers ? consumers | (uint(round(rough*255.0)) << 22u) : 0u;
+    return ReceiverRequest(consumers,uint(round(rough*255.0)));
 }
 
 uint ConfirmReceiver(uint request, float3 relative, float3 host, out bool planar)

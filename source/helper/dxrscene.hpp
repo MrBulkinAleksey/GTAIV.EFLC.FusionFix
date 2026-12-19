@@ -3644,9 +3644,11 @@ namespace DxrScene
                     }
                 }
                 const auto tris = static_cast<uint32_t>(bottom.normals.size());
-                // The static tail survives motion packets. Exclude banded emitters and moving lights.
+                // Only propose emitters reachable by GatherEmission. A layer,
+                // thin sheet or detail page can retain the material flag after
+                // its instance mask has excluded it from the emitter TLAS.
                 const auto band = instance.MaterialSlots & Protocol::EmissionBandMask;
-                if (!motion && i >= dynamic && !bottom.dynamic && emissive && texSlot && !storefront &&
+                if (!motion && i >= dynamic && !bottom.dynamic && (desc.InstanceMask & 4u) && texSlot &&
                     !(instance.Flags & (Protocol::MaterialTraits::DynamicRigid | Protocol::MaterialTraits::DynamicSkinned |
                         Protocol::MaterialTraits::ControlledEmitter)) &&
                     !(emissiveOnly && band && band <= Protocol::MaxEmissionBands))

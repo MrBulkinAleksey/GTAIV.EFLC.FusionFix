@@ -291,6 +291,7 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Reflected fog lookups, accepted lookups, fresh reservoirs, successful merges.
 // Secondary shadow segments in the grid and verified opaque blockers.
 // Slots 64..67 count receiver queries, matches and screen hits for reflections and sun.
+// Slots 68..71 count plane reuse, rejected guides, diffuse screen hits and fog guides.
 #define WATER_TILE_COUNT 52
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
 #define LENS_START EventCount
@@ -3133,6 +3134,15 @@ float3 WeightGuide(float3 pairedLight, float3 guideOnly, float cosine, float den
     return pairedLight*GuideFactor(cosine,density,companion,false) + guideOnly*GuideFactor(cosine,density,false);
 }
 
+bool KeepGuide(float importance, inout uint state, out float survival)
+{
+    survival = GuideSurvival(importance,budgetPressure);
+    if (survival >= 1.0) return true;
+    if (Random(state) < survival) return true;
+    CountEvent(69);
+    return false;
+}
+
 // Project the most important nearby emitter onto a rectangle perpendicular to the
 // receiver-to-centre direction. This proposal never substitutes for the actual mesh.
 float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight,
@@ -3187,8 +3197,8 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     ray.TMax = guideReach;
     float nl = dot(n,ray.Direction);
     if (nl <= 0.0) return 0.0;
-    float survival = GuideSurvival(best,budgetPressure);
-    if (survival < 1.0) if (Random(state) >= survival) { CountEvent(69); return 0.0; }
+    float survival;
+    if (!KeepGuide(best,state,survival)) return 0.0;
     CountEvent(22);
     float t;
     float3 guideOnly;
@@ -3287,8 +3297,8 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     }
 
     if (dot(n,delta) <= 0.0) return 0.0;
-    float survival = GuideSurvival(total,budgetPressure);
-    if (survival < 1.0) if (Random(state) >= survival) { CountEvent(69); return 0.0; }
+    float survival;
+    if (!KeepGuide(total,state,survival)) return 0.0;
     emitterScale /= survival;
     RayDesc ray;
     ray.Origin = origin;
@@ -4310,8 +4320,8 @@ float3 FogSign(float3 p, inout uint seed)
         }
     }
     if (best < 0.01) return 0.0;
-    float survival = GuideSurvival(best,budgetPressure);
-    if (survival < 1.0) if (Random(seed) >= survival) { CountEvent(69); return 0.0; }
+    float survival;
+    if (!KeepGuide(best,seed,survival)) return 0.0;
     CountEvent(71);
     RayDesc ray;
     ray.Origin = p;

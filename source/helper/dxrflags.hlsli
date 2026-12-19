@@ -33,6 +33,13 @@ DXR_SHARED DXR_UINT ReceiverMask(float distanceToEye, float pressure, bool refle
            (lighting && distanceToEye < 100.0f - 40.0f * pressure ? LightSurface : 0u);
 }
 
+// Keep lighting-only requests independent of host gloss. In particular
+// SSR-covered pixels may have evaluated roughness without needing DXR.
+DXR_SHARED DXR_UINT ReceiverRequest(DXR_UINT consumers, DXR_UINT roughnessByte)
+{
+    return (consumers & ReflectSurface) ? consumers | ((roughnessByte & 255u) << 22u) : consumers;
+}
+
 // A plane witness is only valid on a small, well aligned patch.
 DXR_SHARED bool SameReceiverPlane(float alignment, float separation, float radiusSquared)
 {
