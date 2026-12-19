@@ -1788,6 +1788,7 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
 #include "dxrguiding.hlsli"
 #include "dxrbsdf.hlsli"
 
+#include "dxrtail.hlsli"
 #include "dxrpathqueue.hlsli"
 #include "dxrbouncesignal.hlsli"
 
@@ -1863,7 +1864,7 @@ uint BounceGeometryMask(bool firstGlossy, float spread)
 
 bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, float spread, inout float width, float confidence,
     bool reuse, uint2 p, float3 relative, float3 n, inout uint seed, inout float3 throughput,
-    inout float3 sum, out HitInfo h, out float reach, GuideDraw guideSample, uint queuedJob = 0u)
+    inout float3 sum, out HitInfo h, out float reach, GuideDraw guideSample, uint tailReceiver, uint queuedJob = 0u)
 {
     float3 priorSum = sum;
     float cosineReach = ray.TMax;
@@ -1951,6 +1952,8 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
         light = ResampleGi(p>>1u,p,relative,ray.Origin,n,ray,h,light,seed,fraction,connection,measuredLuma);
         if (fraction > 0.0) RasterCount(12u);
     }
+    [branch] if (tailReceiver && !glossy && found && !cached && k == 1u && steps == 2u)
+        light = ReconnectTail(tailReceiver,p,n,ray,h,light,seed,connection);
     // Keep analytic fog on the fast path. Attenuate the endpoint and any
     // continuation by all intervening panes and emissive surface coverage.
     float4 air = SegmentAir(ray,reach,fastDiffuse);
@@ -2122,13 +2125,14 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
 #else
         if (!SampleRasterRay(h,n,pixelIndex,k,previousGlossy,seed,throughput,ray,glossy,spread,confidence,draw)) break;
 #endif
+        uint tailReceiver = TailReceiver(h,k,previousGlossy);
         previousGlossy = glossy;
         // A polished next surface preserves the angular extent of the
         // incoming cone, including any earlier diffuse scatter.
         spread = max(incomingSpread,spread);
         incomingSpread = spread;
         bool more = TraceSegment(ray,k,steps,glossy,glossy && (giMode & RasterCompact),spread,width,confidence,reuse,p,camera.Direction*firstHit.t,n,
-            seed,throughput,sum,h,reach,draw,queuedJob);
+            seed,throughput,sum,h,reach,draw,tailReceiver,queuedJob);
         if (!k) firstDistance = reach;
 #if defined(DXR_COMPACT_KIND) && DXR_COMPACT_KIND == 1
         // Mirror the moving endpoint across the receiver plane. The current
@@ -3255,8 +3259,15 @@ void TraceContinuation(uint3 tid : SV_DispatchThreadID)
     float3 receiverNormal = 0.0;
     if (!glossy && (flags & FlagEmissive) && (flags & FlagHasEmissive))
         receiverNormal = UnpackOctNormal(CurrentMoments(p).zw);
+    uint tailReceiver = 0u;
+    if (CameraStudyEnabled(StudyDiffuseTail) && k == 1u && !glossy && !specular)
+    {
+        float4 scratch = CurrentMoments(p);
+        receiverNormal = UnpackOctNormal(scratch.zw);
+        if (scratch.x > 0.0) tailReceiver = uint(scratch.x)+(uint(scratch.y)<<10u);
+    }
     bool more = TraceSegment(ray,k,steps,glossy,specular,spread,width,confidence,false,p,
-        0.0,receiverNormal,seed,throughput,sum,hit,reach,(GuideDraw)0,job);
+        0.0,receiverNormal,seed,throughput,sum,hit,reach,(GuideDraw)0,tailReceiver,job);
     if (!all(isfinite(sum)))
     {
         if (more) SamplingEvent(PtEndSignal);

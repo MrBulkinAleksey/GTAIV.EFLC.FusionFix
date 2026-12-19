@@ -1346,6 +1346,27 @@ TEST(scene_sampling_domains_preserve_plain_masks_and_reject_partial_overrides)
     }
 }
 
+TEST(scene_tail_reservoir_rejects_mismatched_paths_and_bounds_jacobians)
+{
+    using namespace DxrReflections;
+    CHECK(StudyDiffuseTail==RS::CameraStudy::DiffuseTail);
+    RS::CameraPathPolicy p{};
+    p.study=StudyDiffuseTail;
+    CHECK(!p.Valid(1048671));
+    p.depth=2;
+    CHECK(!p.Valid(95) && p.Valid(1048671));
+    p.study|=StudyPathGuide;
+    CHECK(!p.Valid(1048671));
+    CHECK(TailJacobian(0,0)==0 && TailJacobian(1,0.49f)==0 && TailJacobian(1,2.01f)==0);
+    CHECK(TailJacobian(1,0.5f)==0.5f && TailJacobian(1,2)==2);
+    for (float j : {0.5f,1.f,2.f})
+    {
+        float a=3.f,b=7.f,total=a+b*j;
+        float expected=(a/total)*(total/(2*a))+(b*j/total)*(total/(2*b));
+        CHECK(std::abs(expected-0.5f*(1.f+j))<1.e-6f);
+    }
+}
+
 TEST(scene_guiding_keeps_every_sector_reachable_and_normalizes_the_mixture)
 {
     using namespace DxrReflections;

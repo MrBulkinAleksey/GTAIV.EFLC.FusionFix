@@ -268,6 +268,7 @@ def cache_report(rows):
                        "di_taps", "di_accepted", "di_reduced", "di_remapped",
                        "rate_full", "rate_half", "rate_quarter", "rate_deferred", "rate_reassigned",
                        "guide_observed", "guide_trained", "guide_sampled",
+                       "tail_stored", "tail_tested", "tail_visible", "tail_accepted",
                        "sun_served", "sun_queries", "primary_queries", "diffuse_queries", "glossy_queries",
                        "fill_queries", "mesh_nee_trace", "mesh_nee_lit",
                        "area_samples", "area_trace", "area_lit",

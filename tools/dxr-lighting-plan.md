@@ -63,7 +63,7 @@ A checked item means the code is present. Record CI and visual or performance re
 
 ### 10. Multi-bounce ReSTIR PT
 
-- [ ] 10a. Store a bounded second diffuse vertex and validate complete connections, visibility, geometry factors and weights. Reject invalid tails after motion. Compare against fresh paths and existing single-vertex GI.
+- [x] 10a. Store a bounded second diffuse vertex and validate complete connections, visibility, geometry factors and weights. Reject invalid tails after motion. Compare against fresh paths and existing single-vertex GI.
 - [ ] 10b. Extend to rough glossy paths after measuring diffuse reuse. Evaluate memory, temporal correlation, bias and cost per accepted path. Keep a direct path to the existing integrator.
 
 ### 11. Reconstruction and optional neural methods
@@ -140,6 +140,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **9a** adds dxrguiding.hlsli and an opt-in 4 MiB suffix on the world buffer. The previous bank supplies a per-sector moving mean and bounded confidence. History expires after an unobserved frame or a revision change. Both camera paths invert the same mixture CDF. The independent emitter sample keeps its original partition weight. Only the sampled ray and continuation carry the inverse mixture correction.
 
+**10a** adds a replay-only two-proposal diffuse tail reservoir in dxrtail.hlsli. Only fresh terminal vertices persist for the next frame. The first segment stays fresh, the second tests the previous point against current geometry and the selected light uses the matching connection transmission. Compare with and without GI reuse. Hold 10b until the diffuse study establishes energy error and cost per accepted path.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -178,5 +180,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 7b proposals | Added normalization, parser and temporal moment cases | Pending | Collect equal-level energy, variance and spike rates |
 | 2c and 8c | Static scheduling review and option cases | Pending | Check NRD error at equal cost, occupancy, spills and queue padding at 4K |
 | 9a | Added sector normalization and storage checks | Pending | Measure warmup, stale directions, black regions and split agreement |
+| 10a | Added geometry, normalization and mode isolation checks | Pending | Measure tail rejection, energy, motion and cost |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

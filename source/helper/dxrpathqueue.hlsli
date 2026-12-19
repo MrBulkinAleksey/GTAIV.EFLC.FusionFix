@@ -100,12 +100,15 @@ void QueueSegment(uint index, uint k, uint steps, bool specular, bool previousGl
     pathStates[index] = state;
     // The current moment ZW channels are free until AccumulateRaster.
     // Carry the actual sampling normal for the cosine/NEE balance heuristic.
-    if (!glossy && (flags & FlagEmissive) && (flags & FlagHasEmissive))
+    if (!glossy && (((flags & FlagEmissive) && (flags & FlagHasEmissive)) ||
+        CameraStudyEnabled(StudyDiffuseTail)))
     {
         uint2 pixel = uint2(index%renderSize.x,index/renderSize.x);
         float2 packedNormal = PackOctNormal(h.worldNormal);
         // Only a glossy first segment can carry virtual motion in XY.
         float2 motion = 0.0;
+        uint tag = TailReceiver(h,k,previousGlossy);
+        if (tag) motion = float2(1u+((tag-1u)&1023u),(tag-1u)>>10u);
         if (specular) motion = (frame&1u) ? momentsB[pixel].xy : momentsA[pixel].xy;
         if (frame&1u) momentsB[pixel] = float4(motion,packedNormal);
         else momentsA[pixel] = float4(motion,packedNormal);

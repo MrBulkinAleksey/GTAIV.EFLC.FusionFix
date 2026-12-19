@@ -104,6 +104,13 @@ DXR_MIS float SectorRatio(float mass, float total)
     return total > 0.0f ? 0.5f+4.0f*mass/total : 1.0f;
 }
 
+DXR_MIS float TailJacobian(float previous, float current)
+{
+    if (previous < 0.00001f || current < 0.00001f) return 0.0f;
+    float ratio = current/previous;
+    return ratio >= 0.5f && ratio <= 2.0f ? ratio : 0.0f;
+}
+
 DXR_MIS float PairProbability(float first, float second)
 {
     float sum = first+second;
