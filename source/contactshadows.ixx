@@ -164,7 +164,7 @@ export void RenderContactShadows()
     rage::grcViewport* vp = rage::GetCurrentViewport();
     auto& h = R.SSREffectHandles;
     ID3DXEffect* effect = R.SSREffect;
-    if (!R.ContactShadowsEnabled() || R.fContactShadowIntensity <= 0.0f || !pDevice || !vp || !effect ||
+    if (R.HelperScreenEffect(R.ScreenSun) || !R.ContactShadowsEnabled() || R.fContactShadowIntensity <= 0.0f || !pDevice || !vp || !effect ||
         !h.techContactShadows || !R.mDepthRT || !R.ContactRawSurf || !R.ContactSurf)
         return;
 

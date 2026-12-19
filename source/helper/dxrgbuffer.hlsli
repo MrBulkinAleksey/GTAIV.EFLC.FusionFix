@@ -26,20 +26,21 @@ float ReceiverGlossRoughness(uint packed)
     return float((packed >> 22u) & 255u) / 255.0;
 }
 
-uint ResolveVisibility(uint2 p, bool sharedMask)
+uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 host)
 {
+    relative = host = 0.0;
     const bool lighting = (flags & (FlagSunShadows | FlagLocalShadows | FlagAmbientOcclusion |
         FlagDiffuseGI | FlagEmissive | FlagProbes)) && all(p == LightingPixel(p >> 1u));
     if (!lighting && !(flags & FlagReflections)) return 0u;
     if (waterFlags && waterGuide[p].z > 0.0) return 0u;
     bool valid;
-    float3 relative = RelativeWorldAt(int2(p),valid);
+    relative = RelativeWorldAt(int2(p),valid);
     float d2 = dot(relative, relative);
     if (!valid || !(d2 > 0.0001 && d2 < 10000.0)) return 0u;
     float distanceToEye = sqrt(d2);
     const uint possible = ReceiverMask(distanceToEye,budgetPressure,(flags & FlagReflections) != 0u,lighting);
     if (!possible) return 0u;
-    float3 host = DecodeGBufferNormal(gbufferNormal[p]);
+    host = DecodeGBufferNormal(gbufferNormal[p]);
     if (dot(host, relative) > 0.0) host = -host;
 
     uint consumers = 0u;
@@ -65,7 +66,13 @@ uint ResolveVisibility(uint2 p, bool sharedMask)
         if (sun || local || (flags & (FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive | FlagProbes)))
             consumers |= LightSurface;
     }
-    if (!consumers) return 0u;
+    return consumers ? consumers | (uint(round(rough*255.0)) << 22u) : 0u;
+}
+
+uint ConfirmReceiver(uint request, float3 relative, float3 host, out bool planar)
+{
+    planar = false;
+    float distanceToEye = length(relative);
 
     // The host has already resolved visibility. Only query its depth interval
     // in the existing TLAS. Reuse the same alpha and vertex-normal streams
@@ -88,19 +95,78 @@ uint ResolveVisibility(uint2 p, bool sharedMask)
     if (!(dot(n,host) > 0.45)) return 0u;
     CountEvent(65);
     uint2 oct = uint2(round(saturate(PackOctNormal(n)*0.5+0.5)*2047.0));
-    return consumers | (uint(round(rough*255.0)) << 22u) | (oct.y << 11u) | oct.x;
+    planar = (instanceMeta.Load(address + MetaBlockerInfo) & 1u) &&
+        dot(face,n) > 0.999 && dot(face,host) > 0.992 && abs(surface.t-distanceToEye) < 0.012;
+    return request | (oct.y << 11u) | oct.x;
+}
+
+// One rotating lighting owner in each 4x4 patch can confirm nearby
+// lighting-only pixels. Reflections, dynamic geometry and edges always
+// retain their own query. All lanes participate, including partial tiles.
+groupshared float3 patchPosition[4];
+groupshared uint patchNormal[4], patchMaterial[4];
+
+uint ResolveVisibility(uint2 p, bool inside, bool sharedMask)
+{
+    float3 relative = 0.0, host = 0.0;
+    uint request = 0u;
+    if (inside) request = SelectReceiver(p,sharedMask,relative,host);
+    bool planar;
+    if (!(flags & (FlagSunShadows | FlagLocalShadows | FlagAmbientOcclusion |
+        FlagDiffuseGI | FlagEmissive | FlagProbes)) || debugView)
+    {
+        if (!request) return 0u;
+        return ConfirmReceiver(request,relative,host,planar);
+    }
+    uint patchIndex = ((p.x >> 2u) & 1u) + ((p.y >> 1u) & 2u);
+    uint2 offset = uint2(frame & 1u,(frame >> 1u) & 1u);
+    bool anchor = all((p & 3u) == offset);
+    uint result = 0u;
+    if (anchor)
+    {
+        patchNormal[patchIndex] = 0u;
+        patchPosition[patchIndex] = relative;
+        patchMaterial[patchIndex] = 0u;
+        if (request)
+        {
+            result = ConfirmReceiver(request,relative,host,planar);
+            if (planar && (request & LightSurface) && receiverReactive[p] < 0.02)
+            {
+                patchNormal[patchIndex] = result;
+                patchMaterial[patchIndex] = uint(materialId[p]*255.0+0.5);
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (anchor || !request) return result;
+    uint witness = patchNormal[patchIndex];
+    if (request == LightSurface && witness && receiverReactive[p] < 0.02)
+    {
+        uint material = uint(materialId[p]*255.0+0.5);
+        float3 delta = relative - patchPosition[patchIndex];
+        float3 planeNormal = UnpackOctNormal(float2(witness & 2047u,(witness >> 11u) & 2047u)*(2.0/2047.0)-1.0);
+        if (material == patchMaterial[patchIndex] && (material & 7u) != 2u &&
+            SameReceiverPlane(dot(planeNormal,host),abs(dot(planeNormal,delta)),dot(delta,delta)))
+        {
+            CountEvent(68);
+            return LightSurface | (witness & 0x3fffffu);
+        }
+    }
+    return ConfirmReceiver(request,relative,host,planar);
 }
 
 // A screen hit needs a continuous front-to-back crossing, a small metric
 // residual and a facing surface. Give ambiguous edges and misses to DXR.
-bool ScreenContact(float3 start, float3 dir, float reach, out uint2 samplePixel, out float travel)
+bool ScreenContact(float3 start, float3 dir, float reach, out uint2 samplePixel, out float travel, uint steps = 8u)
 {
     samplePixel = 0u;
     travel = 0.0;
-    float lastGap = 0.0;
-    [loop] for (uint i = 1u; i <= 8u; ++i)
+    float lo = 0.0, hi = reach;
+    uint refinement = 0u;
+    [loop] for (uint i = 1u; i <= steps + 3u; ++i)
     {
-        float t = reach * (float(i*i) / 64.0);
+        if (!refinement && i > steps) break;
+        float t = refinement ? 0.5*(lo+hi) : reach * (float(i*i) / float(steps*steps));
         float3 at = start + dir*t;
         float4 clip = mul(worldToClip, float4(at,0.0));
         if (clip.w <= 0.01) return false;
@@ -114,7 +180,14 @@ bool ScreenContact(float3 start, float3 dir, float reach, out uint2 samplePixel,
         if (gap <= 0.0)
         {
             float thickness = clamp(0.003*clip.w,0.018,0.065);
-            if (lastGap <= 0.0 || -gap > thickness || t < 0.09) return false;
+            if (lo <= 0.0 || t < 0.09) return false;
+            if (-gap > thickness)
+            {
+                if (refinement >= 3u || -gap > 2.0*(t-lo)+thickness) return false;
+                hi = t;
+                ++refinement;
+                continue;
+            }
             if (waterFlags && waterGuide[q].z > 0.0) return false;
             float3 n = DecodeGBufferNormal(gbufferNormal[q]);
             if (dot(n,seen) > 0.0) n = -n;
@@ -123,7 +196,9 @@ bool ScreenContact(float3 start, float3 dir, float reach, out uint2 samplePixel,
             travel = t;
             return true;
         }
-        lastGap = gap;
+        lo = t;
+        if (refinement) ++refinement;
+        if (refinement > 3u) return false;
     }
     return false;
 }

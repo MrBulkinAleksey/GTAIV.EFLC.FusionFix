@@ -1065,6 +1065,19 @@ public:
         static auto p = FusionFixSettings.GetRef("PREF_PLAYER_MESH_SHADOWS");
         return p && p->get() != 0;
     }
+    // The D3D9 passes run before this frame's DX12 submission. Require a
+    // successful, consecutive frame with the same consumer before yielding.
+    enum ScreenEffect : uint32_t { ScreenReflection = 1, ScreenOcclusion = 2, ScreenBounce = 4, ScreenSun = 8 };
+    bool HelperScreenEffect(ScreenEffect effect) const
+    {
+        if (!(nRTScreenEffects & effect) || SSRDebugMode() || Upscaler::RayReflectionView.load() ||
+            !Upscaler::ConfirmedScreenEffects || !FrameHistory::CanReproject(nRTGlassReflectionFrame)) return false;
+        namespace F = RayTracingSceneProtocol::ReflectionFlags;
+        const auto required = effect == ScreenReflection ? F::Reflections : effect == ScreenOcclusion ?
+            F::AmbientOcclusion : effect == ScreenBounce ? F::DiffuseGI : F::SunShadows;
+        return (RTFeatureFlags() & required) &&
+            (Upscaler::ConfirmedScreenEffects(FrameHistory::Frame()) & required);
+    }
     uint32_t RTFeatureFlags() const
     {
         static auto pAmbientOcclusion = FusionFixSettings.GetRef("PREF_RT_AO");
@@ -1318,6 +1331,7 @@ public:
     float fSSRIntensity = 1.35f;
     float fSSRGlossBoost = 2.0f;
     float fSSRGlossCutoff = 0.5f;
+    int32_t nRTScreenEffects = 15;
     bool bRTReflectionsFast = true;
     float fRTReflectionsFullRoughness = 0.28f;
     float fRTReflectionsRadius = 300.0f;
@@ -2319,6 +2333,7 @@ public:
             IniFloat("REFLECTIONS", "SSREdgeFade", &PostFxResource::fSSREdgeFade, 0.1f, 0.001f, 0.5f),
             IniFloat("REFLECTIONS", "SSRGlossBoost", &PostFxResource::fSSRGlossBoost, 2.0f, 0.0f, 8.0f),
             IniFloat("REFLECTIONS", "SSRGlossCutoff", &PostFxResource::fSSRGlossCutoff, 0.5f, 0.0f, 1.0f),
+            IniInt("REFLECTIONS", "RayTracedScreenEffects", &PostFxResource::nRTScreenEffects, 15, 0, 15),
             IniFlag("REFLECTIONS", "RayTracedEnvironment", &PostFxResource::bRTEnvironment, 1),
             IniFlag("REFLECTIONS", "RayTracedReflectionsFast", &PostFxResource::bRTReflectionsFast, 1),
             IniFloat("REFLECTIONS", "RayTracedReflectionsFullRoughness", &PostFxResource::fRTReflectionsFullRoughness, 0.28f, 0.05f, 1.0f),

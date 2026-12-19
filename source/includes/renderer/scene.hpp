@@ -912,7 +912,7 @@ namespace RenderScene
         uint8_t TextureData[TextureCapacity];
         uint32_t RecordFrames; // optional bounded recording request, zero disables
         uint32_t RasterDisabled;
-        uint32_t RasterSerial; // last successfully submitted reduced raster frame
+        uint32_t ScreenSerial; // last packet with selective screen effects recorded
         uint32_t LocalShadowSerial; // last packet with a recorded local lighting pass
         uint32_t BillboardCount;
         uint32_t BillboardPad;

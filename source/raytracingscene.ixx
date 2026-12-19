@@ -2877,22 +2877,36 @@ namespace
 
     enum class DrawableMeshes { World, WorldAndStorefronts, GroundAndStorefronts, Storefronts, PedProp, Ped };
 
+    // Read each native name once per geometry. All preset tests use the
+    // same local snapshot even when streaming replaces a shader.
+    struct EffectNames
+    {
+        char names[2][64]{};
+
+        explicit EffectNames(uintptr_t shader)
+        {
+            for (unsigned i = 0; i < 2; ++i)
+                if (!Copy(names[i], Read<uintptr_t>(shader + 0x44 + 4*i), sizeof(names[i])-1))
+                    names[i][0] = 0;
+        }
+
+        bool Matches(const char* effect, bool allowAlpha = false) const
+        {
+            const size_t length = std::strlen(effect);
+            for (const auto& name : names)
+            {
+                if (length >= sizeof(name) || _strnicmp(name, effect, length)) continue;
+                const char* suffix = name + length;
+                if (allowAlpha && !_strnicmp(suffix, "_alpha", 6)) suffix += 6;
+                if (!*suffix || !_stricmp(suffix, ".sps") || !_stricmp(suffix, ".fxc")) return true;
+            }
+            return false;
+        }
+    };
+
     bool EffectNamed(uintptr_t shader, const char* effect, bool allowAlpha = false)
     {
-        // grmShaderFx holds the effect name and preset name at +0x44 and +0x48.
-        const size_t length = std::strlen(effect);
-        for (const uintptr_t offset : { 0x44u, 0x48u })
-        {
-            char name[64]{};
-            const auto address = Read<uintptr_t>(shader + offset);
-            if (length >= sizeof(name) || !Copy(name, address, sizeof(name) - 1) || _strnicmp(name, effect, length))
-                continue;
-            const char* suffix = name + length;
-            // ProLaps lettering and SHARK text use separate _alpha presets over an emissive backing.
-            if (allowAlpha && !_strnicmp(suffix, "_alpha", 6)) suffix += 6;
-            if (!*suffix || !_stricmp(suffix, ".sps") || !_stricmp(suffix, ".fxc")) return true;
-        }
-        return false;
+        return EffectNames(shader).Matches(effect,allowAlpha);
     }
 
     // Other strong emitters on the same lamp assembly use different textures.
@@ -2985,22 +2999,23 @@ namespace
                 {
                     const auto shaderId = Read<uint16_t>(shaderIds + j * 2);
                     const auto shader = shaderId < shaderCount ? Read<uintptr_t>(shaders + shaderId * sizeof(uintptr_t)) : 0;
-                    const auto bucket = shader ? Read<uint8_t>(shader + 9) : uint8_t(255);
-                    const bool storefront = selection != DrawableMeshes::World && bucket == 1 && EffectNamed(shader, "gta_glass_reflect");
-                    // Standalone poles and fragment fixtures write opaque depth before their bucket 4
-                    // glow pass. Only the explicit alpha preset needs the usual forward handling.
-                    const bool reflectiveFixture = bucket == 4 && EffectNamed(shader, "gta_normal_spec_reflect_emissive", true);
-                    const bool opaqueFixture = reflectiveFixture &&
-                        (selection == DrawableMeshes::WorldAndStorefronts || selection == DrawableMeshes::PedProp) &&
-                        !EffectNamed(shader, "gta_normal_spec_reflect_emissive_alpha");
-                    const bool keepFixture = opaqueFixture || (includeOpaqueFragment && reflectiveFixture);
-                    const bool nightEmission = EffectNamed(shader, "gta_emissivenight", true) ||
-                        EffectNamed(shader, "gta_glass_emissivenight", true) ||
-                        EffectNamed(shader, "gta_normal_spec_reflect_emissivenight");
-                    const bool signalAtlas = bucket == 4 && IsSignalLens(shader);
-                    const bool signal = signalAtlas && !reflectiveFixture;
                     const auto geometry = Read<uintptr_t>(geometries + j * sizeof(uintptr_t));
                     if (!geometry || !shader) continue;
+                    const EffectNames names(shader);
+                    const auto bucket = Read<uint8_t>(shader + 9);
+                    const bool storefront = selection != DrawableMeshes::World && bucket == 1 && names.Matches("gta_glass_reflect");
+                    // Standalone poles and fragment fixtures write opaque depth before their bucket 4
+                    // glow pass. Only the explicit alpha preset needs the usual forward handling.
+                    const bool reflectiveFixture = bucket == 4 && names.Matches("gta_normal_spec_reflect_emissive", true);
+                    const bool opaqueFixture = reflectiveFixture &&
+                        (selection == DrawableMeshes::WorldAndStorefronts || selection == DrawableMeshes::PedProp) &&
+                        !names.Matches("gta_normal_spec_reflect_emissive_alpha");
+                    const bool keepFixture = opaqueFixture || (includeOpaqueFragment && reflectiveFixture);
+                    const bool nightEmission = names.Matches("gta_emissivenight", true) ||
+                        names.Matches("gta_glass_emissivenight", true) ||
+                        names.Matches("gta_normal_spec_reflect_emissivenight");
+                    const bool signalAtlas = bucket == 4 && IsSignalLens(shader);
+                    const bool signal = signalAtlas && !reflectiveFixture;
                     // BM_NYtraflite6d has an opaque lens underneath the late signal disc.
                     // Keep that surface for unlit rows and trace the phased layer separately.
                     if (signalAtlas && reflectiveFixture)
@@ -3008,21 +3023,21 @@ namespace
                     // Strong neon (including 60 Diner) also works before the first visible draw.
                     // Reflective lamp housings share their shader with bulbs, so require a live
                     // positive additive pass for those instead of making entire poles glow.
-                    const bool strong = !signal && EffectNamed(shader, "gta_emissivestrong", true);
+                    const bool strong = !signal && names.Matches("gta_emissivestrong", true);
                     const bool forward = bucket != 0 && bucket != 2 && bucket != 3;
                     uint32_t additiveBlend = !signalAtlas && !storefront && (forward || bucket == 2 || bucket == 3) ?
                         ObservedBlend(modelId, geometry, shader) : 0u;
                     const bool alphaDraw = additiveBlend == ObservedAlpha;
                     if (alphaDraw) additiveBlend = 0;
-                    const bool badge = EffectNamed(shader,"gta_vehicle_badges",true);
+                    const bool badge = names.Matches("gta_vehicle_badges",true);
                     const bool overlay = (bucket == 2 || alphaDraw) && (LayerPreset(shader) || AlphaPreset(shader));
                     if (strong && !additiveBlend) additiveBlend = Protocol::Additive;
-                    const bool vehicleLamp = EffectNamed(shader, "gta_vehicle_lightsemissive", true);
+                    const bool vehicleLamp = names.Matches("gta_vehicle_lightsemissive", true);
                     // Lens colour uses texture coverage. Vertex alpha selects
                     // dimmerSet and is never itself a coverage multiplier.
                     if (vehicleLamp) additiveBlend = Protocol::Additive;
-                    const bool emissive = signal || additiveBlend || nightEmission || EffectNamed(shader, "gta_emissive", true) ||
-                        EffectNamed(shader, "gta_glass_emissive", true);
+                    const bool emissive = signal || additiveBlend || nightEmission || names.Matches("gta_emissive", true) ||
+                        names.Matches("gta_glass_emissive", true);
                     // Keep vehicle lens meshes in the opaque world TLAS as well as the emissive
                     // TLAS so unlit headlight/taillight reflectors still render their lens textures.
                     const bool lightLayer = emissive && (forward || strong || additiveBlend) && !reflectiveFixture && !vehicleLamp;
@@ -5750,7 +5765,8 @@ namespace
             return now - entry.second.lastUsed >= UnusedLifetime;
         });
         Stats stats;
-        std::vector<Candidate> candidates;
+        static std::vector<Candidate> candidates;
+        candidates.clear();
         // Main-thread scratch. Never reuse model pointers across collections:
         // streaming can replace a drawable even when the model index is stable.
         static std::vector<Candidate> staticCandidates;
@@ -6023,7 +6039,24 @@ namespace
 
         bool buildings = true;
         bool dummyObjects = true;
-        std::unordered_map<uint32_t, std::vector<std::shared_ptr<const Mesh>>> byModel;
+        using MeshList = std::vector<std::shared_ptr<const Mesh>>;
+        // Reuse only immutable decoded meshes. Re-read native identity, LOD
+        // lists and skeleton every frame. Stagger deeper inspections to
+        // catch in-place changes, including fragment children and materials.
+        struct ModelIdentity
+        {
+            uintptr_t info, drawable, fragment, group, skeleton, lod[4];
+            bool operator==(const ModelIdentity&) const = default;
+        };
+        struct ModelBatch
+        {
+            ModelIdentity identity;
+            uint64_t expires;
+            MeshList meshes;
+        };
+        static std::unordered_map<uint32_t, ModelBatch> batches;
+        if (refreshStatic) batches.clear();
+        std::unordered_map<uint32_t, MeshList> byModel;
         auto hasWorldGeometry = [](const auto& meshes)
         {
             return std::ranges::any_of(meshes, [](const auto& mesh) { return !mesh->storefront && !mesh->emissiveOnly; });
@@ -6056,15 +6089,30 @@ namespace
             if (added)
             {
                 const auto drawable = ReadDrawable(modelIndex);
-                if (!drawable)
-                    ++stats.unloaded;
+                if (!drawable) ++stats.unloaded;
+                const auto info = models[modelIndex].info;
+                ModelIdentity identity{info,drawable,Read<uintptr_t>(info+8),Read<uintptr_t>(drawable+8),
+                    Read<uintptr_t>(drawable+0x0c),{}};
+                const bool cacheable = (object || allowSkinned) && !animated && drawable && identity.group &&
+                    Copy(identity.lod,drawable+0x40,sizeof(identity.lod));
+                if (cacheable)
+                {
+                    auto saved = batches.find(key);
+                    if (saved != batches.end() && now < saved->second.expires && saved->second.identity == identity)
+                    {
+                        entry->second = saved->second.meshes;
+                        stats.meshes[size_t(MeshStatus::Ready)] += uint32_t(entry->second.size());
+                        return entry->second;
+                    }
+                    batches.erase(key);
+                }
+                const auto before = stats.meshes;
                 entry->second = ReadMeshes(drawable, modelIndex, now, stats, allowSkinned, selection, false, nullptr, animated, distantVehicle, object);
                 if (distantVehicle && !hasWorldGeometry(entry->second))
                     entry->second = ReadMeshes(drawable, modelIndex, now, stats, true, selection);
                 // Breakable fragment props (CDummyObject/CObject) often have an empty root drawable at frag+0xB4
                 // and store the undamaged component drawables at fragTypeChild +0x90.
                 const bool missingRoot = selection == DrawableMeshes::Storefronts ? entry->second.empty() : !hasWorldGeometry(entry->second);
-                const auto info = models[modelIndex].info;
                 const bool traffic = selection == DrawableMeshes::WorldAndStorefronts && info &&
                     Read<uint8_t>(info + 0x43) == 3;
                 const auto signalLens = [](const auto& mesh) { return mesh->IsSignal(); };
@@ -6110,6 +6158,10 @@ namespace
                         }
                     }
                 }
+                if (cacheable && !entry->second.empty() && !stats.incompleteModels.test(modelIndex) &&
+                    before[size_t(MeshStatus::Buffers)] == stats.meshes[size_t(MeshStatus::Buffers)] &&
+                    before[size_t(MeshStatus::Invalid)] == stats.meshes[size_t(MeshStatus::Invalid)])
+                    batches.emplace(key,ModelBatch{identity,now + 48u + (modelIndex*17u % 48u),entry->second});
             }
             return entry->second;
         };
@@ -6390,6 +6442,8 @@ namespace
         std::vector<Instance> storefronts;
         std::unordered_map<uintptr_t, std::vector<PedMesh>> byPed;
         std::unordered_set<uintptr_t> lodParents;
+        static const CpuScopes::Id modelsId("DXR.Collect.Models");
+        std::optional<CpuScopes::Scope> modelsScope(std::in_place,modelsId);
         for (const auto& candidate : candidates)
         {
             if (candidate.flags & Protocol::InstanceFlags::Ped)
@@ -6404,6 +6458,7 @@ namespace
             if (candidate.parent && hasWorldGeometry(meshes))
                 lodParents.insert(candidate.parent);
         }
+        modelsScope.reset();
         uint32_t animatedPeds = 0;
         unsigned vehicleBudget = 4, contactBudget = 48, objectBudget = 16, movingCars = 0;
         std::erase_if(vehicleStates, [now](const auto& entry) { return now - entry.second.sampled > 3000; });
@@ -6413,6 +6468,8 @@ namespace
         constexpr size_t poseCapacity = Protocol::GeometryCapacity * 3 / 4;
         size_t poseBudget = poseCapacity;
         std::vector<SkinMatrix> skinMats;
+        static const CpuScopes::Id posesId("DXR.Collect.Poses");
+        std::optional<CpuScopes::Scope> posesScope(std::in_place,posesId);
         for (const auto& candidate : candidates)
         {
             if (lodParents.contains(candidate.entity))
@@ -6626,6 +6683,7 @@ namespace
                 markGroup(!hasWorldGeometry(modelMeshes));
             }
         }
+        posesScope.reset();
         // Warm streamed CPU meshes after the visible scene has had first
         // claim on the copy budget. Never request game streaming or force LODs.
         if (!prefetch.empty())
@@ -8674,6 +8732,15 @@ namespace
 
                     if (sceneRadius >= 25.0f && sceneRadius <= 2000.0f)
                         activeRadius.store(sceneRadius);
+                };
+                Upscaler::ConfirmedScreenEffects = [](uint32_t frame) -> uint32_t
+                {
+                    const auto* packet = link.shared;
+                    if (!packet || !helperReady.load() || packet->Result != Protocol::Status::Ready ||
+                        !packet->FrameSerial || packet->ScreenSerial != packet->FrameSerial ||
+                        packet->Frame.FrameIndex + 1u != frame || packet->Frame.Fx.Debug)
+                        return 0;
+                    return packet->Frame.Flags;
                 };
                 Upscaler::IsRayTracingReady = []() -> bool
                 {

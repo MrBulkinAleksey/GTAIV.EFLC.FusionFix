@@ -5,12 +5,25 @@ Use the ASI and DX12 helper from the same package. The game supplies colour, dep
 ## How a surface is selected
 
 1. The helper classifies 8×8 tiles. It considers specular or wet pixels within 45 m where the host SSR mask leaves a gap. Surface lighting uses one rotating pixel per 2×2 block within 100 m. Budget pressure narrows that range to 60 m. Water with its own guide uses a separate pass.
-2. For each candidate, the helper casts a camera ray through a narrow interval around the host depth. The half-width is 0.3% of eye distance clamped to 2.5–15 cm. The query checks alpha coverage and rejects disagreeing normals. Both effects share one result. A mismatched pixel cannot launch a reflection or supply a lighting sample.
+2. For a candidate requiring independent confirmation, the helper casts a camera ray through a narrow interval around the host depth. The half-width is 0.3% of eye distance clamped to 2.5–15 cm. The query checks alpha coverage and rejects disagreeing normals. Both effects share one result. For lighting alone a flat, opaque building can also confirm nearby pixels in the same 4×4 patch. They must agree on material and normal, lie within 25 cm of the sample and stay within 1.2 cm of its plane. This is approximate at coplanar seams. Reflection candidates always need their own confirmation.
 3. The compact G-buffer uses four bytes per allocated pixel. It holds a normal from the scene, host roughness and two eligibility bits. The host supplies fine normal detail and depth. The scene must still include off-screen objects to provide shadow casters and reflection hits.
-4. Within 20 m, sharp reflections can use an eight-step full-resolution screen search up to 2 m. Near sun shadows try the same depth crossing within 1.25 m for receivers closer than 18 m. Invalid crossings, disocclusions and screen edges leave the regular environment and DXR paths available. These searches run in the helper.
+4. Sharp reflections use eight full-resolution depth steps and up to three refinements. With host SSR coverage the search reaches 2 m for receivers within 20 m. Without a mask it reaches 3–6 m within 35 m. Ambient occlusion and diffuse GI share a short screen segment within 18 m. A screen hit skips diffuse traversal and stays out of the GI reservoirs. Near sun shadows try the same depth crossing within 1.25 m for receivers closer than 18 m. Invalid crossings, disocclusions and screen edges leave the regular environment and DXR paths available. These searches run in the helper.
 5. The helper resolves lighting differences using depth and normals and exports reflection colour and confidence. FusionFix's SSR shader composites reflections with the game frame. Strong SSR hits retain priority. DXR fades between 35 and 45 m. The existing glass, water, fog and mirror passes have their own coverage rules.
 
 The visibility check adds work even on pixels that later reuse history. Scene collection, acceleration structure updates, screen classification and composition also have a cost. Compare GPU time on the same route before drawing conclusions about performance.
+
+## Screen effects and fallback
+
+`[REFLECTIONS] RayTracedScreenEffects` controls which overlapping FusionFix passes yield to DX12. The default 15 enables all four handoffs. Add the desired bits or set 0 to keep all enabled D3D9 passes.
+
+| Bit | D3D9 work skipped | Required DXR effect |
+| --- | --- | --- |
+| 1 | SSR march, fill and SSR history | Reflections with a valid reflection copy |
+| 2 | Screen AO | Ambient occlusion |
+| 4 | SSGI | Diffuse GI |
+| 8 | Sun contact shadows | Sun shadows |
+
+Each handoff requires the same effect on the preceding evaluated frame, a matching helper acknowledgement, usable camera history and normal display mode. Camera cuts and missed acknowledgements restore the enabled host passes. A failure during submission can leave a one-frame gap. The mask only controls host work. DX12 retains its own distance limits, sampling and response. AO is applied during the lighting resolve, so the result can differ from host material modulation. Local light contacts keep their own per-light checks. The D3D9 reflection composite stays in place.
 
 ## Controls and verification
 
@@ -19,7 +32,7 @@ Use the graphics menu to enable individual effects. Ctrl+Shift+F1 cycles reflect
 - Hold weather, resolution and camera position fixed. Capture the host frame with DXR off, then try reflections alone, sun shadows alone, local shadows alone and the combined configuration.
 - Move past a parked car, wet pavement, railings and a shop window. Check edges in motion, missing geometry, the 35–45 m transition, screen exits, camera cuts and changes to render resolution. Repeat with SSR disabled and with direct dispatch.
 - With reflections off, check that sun and local shadows remain visible. Check water-only and fog-only sessions for stale lighting. Watch the HUD and menus across toggles.
-- Set `RayTracingRayCounters = 1` under `[DEBUG]` for diagnostics. In the helper log, `DXR selective per frame` reports candidate queries, matched surfaces, screen reflections and sun blockers averaged over 300 profiled frames. Matches should never exceed queries. Compare these with the reflection and shadow ray counts. Disable counters for timing, allow pipeline warmup and record frame-time percentiles, CPU scene time and GPU time.
+- Set `RayTracingRayCounters = 1` under `[DEBUG]` for diagnostics. In the helper log, `DXR selective per frame` reports candidate queries, matched surfaces, screen reflections and sun blockers averaged over 300 profiled frames. Matches should never exceed queries. Compare these with the reflection and shadow ray counts. The additional `DXR selection per frame` line counts shared plane confirmations, skipped weak emitter proposals, diffuse screen hits and fog guide attempts. Under budget pressure weak proposals can be sampled at one quarter rate with reciprocal compensation. Check dark scenes for noise. `DXR trace GPU avg ms` splits the aggregate trace time into preparation, classification and reflection work. CPU scopes `DXR.Collect.Models` and `DXR.Collect.Poses` measure dynamic model resolution and instance assembly. Immutable object and vehicle batches expire in 48–95 ms, sooner on resource identity changes or static refresh. Transforms and pose updates still run each frame. Disable counters for timing, allow pipeline warmup and record frame-time percentiles, CPU scene time and GPU time.
 
 ## Wet reflections and animated signs
 

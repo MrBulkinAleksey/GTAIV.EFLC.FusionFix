@@ -3187,6 +3187,8 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     ray.TMax = guideReach;
     float nl = dot(n,ray.Direction);
     if (nl <= 0.0) return 0.0;
+    float survival = GuideSurvival(best,budgetPressure);
+    if (survival < 1.0) if (Random(state) >= survival) { CountEvent(69); return 0.0; }
     CountEvent(22);
     float t;
     float3 guideOnly;
@@ -3195,7 +3197,7 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     CountEvent(23);
     float c = saturate(dot(ray.Direction,axis));
     guide = float4(ray.Direction,t);
-    return WeightGuide(emitted,guideOnly,CosineDensity(saturate(nl)),SignDensity(area,c),any(diffuseDir != 0.0));
+    return WeightGuide(emitted,guideOnly,CosineDensity(saturate(nl)),SignDensity(area,c),any(diffuseDir != 0.0)) / survival;
 }
 
 // Convert the area density to solid angle for every proposal covering this
@@ -3285,6 +3287,9 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     }
 
     if (dot(n,delta) <= 0.0) return 0.0;
+    float survival = GuideSurvival(total,budgetPressure);
+    if (survival < 1.0) if (Random(state) >= survival) { CountEvent(69); return 0.0; }
+    emitterScale /= survival;
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = normalize(delta);
@@ -4277,7 +4282,7 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
 
 // Choose a nearby sign by projected area. The guided ray resolves its
 // animated texture, colour and occlusion, including cutouts in front of it.
-float3 FogSign(float3 p)
+float3 FogSign(float3 p, inout uint seed)
 {
     if (!(flags & FlagEmissive) || !(flags & FlagHasEmissive)) return 0.0;
     int2 cell = int2(floor((p.xy - gridOrigin.xy - 64.0) / 8.0));
@@ -4305,6 +4310,9 @@ float3 FogSign(float3 p)
         }
     }
     if (best < 0.01) return 0.0;
+    float survival = GuideSurvival(best,budgetPressure);
+    if (survival < 1.0) if (Random(seed) >= survival) { CountEvent(69); return 0.0; }
+    CountEvent(71);
     RayDesc ray;
     ray.Origin = p;
     ray.TMin = 0.035;
@@ -4315,7 +4323,7 @@ float3 FogSign(float3 p)
     float3 emitted = TraceLightingEmission(ray,ray.TMax,t,true).rgb;
     if (t <= 0.0 || !any(emitted > 0.0)) return 0.0;
     CountEvent(21);
-    return emitted * (solidAngle / 3.141593);
+    return emitted * (solidAngle / (3.141593 * survival));
 }
 
 // Only integrate from the reflector to the reflected object. The camera
@@ -4567,12 +4575,8 @@ void Classify(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 g
     GroupMemoryBarrierWithGroupSync();
     const uint2 p = id.xy;
     const bool inside = all(p < renderSize);
-    uint receiver = 0u;
-    if (inside)
-    {
-        receiver = ResolveVisibility(p,sharedMask);
-        rasterSurfaces[SurfaceIndex(p)] = receiver;
-    }
+    uint receiver = ResolveVisibility(p,inside,sharedMask);
+    if (inside) rasterSurfaces[SurfaceIndex(p)] = receiver;
     // Uniform exit. Direct trace and lighting still consume the same buffer.
     if (!(flags & FlagReflections) || !(flags & FlagTiles)) return;
     uint tileFlags = 0u;
@@ -5158,9 +5162,12 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         // still find small nearby objects missed at half resolution.
         bool mappedHit = false;
         uint2 samplePixel;
-        [branch] if (!debugView && dist < 20.0 && rough < 0.35 && budgetPressure < 0.75)
+        bool mainSearch = !(flags & FlagHasSsrMask);
+        [branch] if (!debugView && dist < (mainSearch ? 35.0 : 20.0) && rough < 0.35 &&
+            (mainSearch || budgetPressure < 0.75))
         {
-            if (ScreenContact(ray.Origin-eye,reflDir,min(ray.TMax,2.0),samplePixel,remote))
+            float reach = mainSearch ? lerp(6.0,3.0,budgetPressure) : 2.0;
+            if (ScreenContact(ray.Origin-eye,reflDir,min(ray.TMax,reach),samplePixel,remote))
             {
                 // This path has no independent hit motion. Leave animated
                 // sources to the regular query and its temporal guides.
@@ -6648,7 +6655,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
             float3 scattered;
             lamp = SampleFogLights(p,seed,lampHint,meta,history,hasHistory,scattered);
             if (!(meta.x & 0x8000u)) lamp += scattered;
-            lamp += FogSign(p);
+            lamp += FogSign(p,seed);
             if (probeHistory && endDistance < 32.0)
                 lamp += 0.08 * (1.0 - smoothstep(20.0,32.0,endDistance)) * CachedBounce(p,-dir);
             // A sign can light a cell without an ordinary lamp reservoir.
@@ -7417,6 +7424,28 @@ struct PreparedReceiver
 };
 RWStructuredBuffer<PreparedReceiver> preparedReceivers : register(u35);
 static const uint InvalidDiffuseTag = 1u << 18;
+static const uint ScreenDiffuseTag = 1u << 19;
+
+// Share one short connection between ambient visibility and diffuse light.
+// Keep the full query for missing depth, moving sources and emissive-only
+// paths, which need an independent occluder for the light stack.
+bool ScreenDiffuse(RayDesc ray, out uint2 q, out float travel)
+{
+    q = 0u;
+    travel = 0.0;
+    bool gi = (flags & FlagDiffuseGI) != 0u;
+    if (debugView || (gi ? (flags & FlagScreenGI) != 0u :
+        !(flags & FlagAmbientOcclusion) || (flags & FlagScreenAO))) return false;
+    float3 start = ray.Origin - EyePosition();
+    if (dot(start,start) > 18.0*18.0) return false;
+    float reach = gi ? clamp(screenGIRayLength,1.8,3.0) : 1.8;
+    if (!ScreenContact(start,ray.Direction,min(ray.TMax,reach),q,travel,6u)) return false;
+    float2 motion = receiverMotion[q] * float2(renderSize);
+    if (receiverReactive[q] > 0.05 || dot(motion,motion) > 1.0) return false;
+    CountEvent(70);
+    return true;
+}
+
 uint ReceiverIndex(uint2 cell)
 {
     return cell.x + cell.y * ((renderSize.x + 1u) >> 1u);
@@ -7527,6 +7556,16 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     }
     else if (!live) return;
     uint2 at = cell * uint2(4,2);
+    uint2 screenPixel;
+    float travel;
+    if (ScreenDiffuse(ray,screenPixel,travel))
+    {
+        giReservoirs[at] = asuint(travel);
+        giReservoirs[at+uint2(1,0)] = screenPixel.x;
+        giReservoirs[at+uint2(2,0)] = screenPixel.y;
+        giReservoirs[at+uint2(3,0)] = ScreenDiffuseTag;
+        return;
+    }
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(scene,RAY_FLAG_NONE,WorldMask,ray);
     while (q.Proceed())
@@ -7713,16 +7752,33 @@ bool WriteLightingSample(uint3 id)
         RayDesc ray = DiffuseRay(id.xy,origin,n);
         CountEvent(4);
         HitInfo hit = (HitInfo)0;
-        bool solid;
+        bool solid = true;
+        uint2 screenPixel = 0u;
 #ifdef DEFERRED_DIFFUSE
-        solid = ShadeDiffuseHit(id.xy, ray, budgetPressure > 0.0 || (flags & FlagAdaptive), hit);
-        giReservoirs[id.xy * uint2(4,2) + uint2(3,0)] = 0u;
+        bool screenHit = tag == ScreenDiffuseTag;
+        if (screenHit)
+        {
+            uint2 at = id.xy * uint2(4,2);
+            hit.t = asfloat(giReservoirs[at]);
+            screenPixel = uint2(giReservoirs[at+uint2(1,0)],giReservoirs[at+uint2(2,0)]);
+        }
+        else solid = ShadeDiffuseHit(id.xy, ray, budgetPressure > 0.0 || (flags & FlagAdaptive), hit);
+        giReservoirs[hitTag] = 0u;
 #else
-        if (flags & FlagDiffuseGI)
-            solid = TraceMaterial(ray, RAY_FLAG_NONE, budgetPressure > 0.0 || (flags & FlagAdaptive), hit);
-        else
-            solid = TraceDistance(ray, hit.t);
+        bool screenHit = ScreenDiffuse(ray,screenPixel,hit.t);
+        if (!screenHit)
+        {
+            if (flags & FlagDiffuseGI)
+                solid = TraceMaterial(ray, RAY_FLAG_NONE, budgetPressure > 0.0 || (flags & FlagAdaptive), hit);
+            else
+                solid = TraceDistance(ray, hit.t);
+        }
 #endif
+        if (screenHit)
+        {
+            hit.worldNormal = DecodeGBufferNormal(gbufferNormal[screenPixel]);
+            if (dot(hit.worldNormal,ray.Direction) > 0.0) hit.worldNormal = -hit.worldNormal;
+        }
         if (solid && (flags & FlagAmbientOcclusion))
         {
             // The blue G-buffer channel already includes material and screen-space visibility.
@@ -7741,8 +7797,14 @@ bool WriteLightingSample(uint3 id)
         if (solid && (flags & FlagDiffuseGI))
         {
             const float3 at = origin + ray.Direction * hit.t;
-            float confidence;
-            float3 bounce = ShadeHit(hit, at, eye, -ray.Direction, 0.08, false, confidence);
+            float confidence = 1.0;
+            float3 bounce;
+            if (screenHit)
+            {
+                bounce = (flags & FlagHasGlassSceneColor) ? glassSceneColor[screenPixel].rgb : sceneColor[screenPixel].rgb;
+                bounce = all(isfinite(bounce)) ? max(bounce,0.0) : 0.0;
+            }
+            else bounce = ShadeHit(hit, at, eye, -ray.Direction, 0.08, false, confidence);
             // SSGI covers only visible, nearby hits. Keep the off-screen and longer paths.
             if (flags & FlagScreenGI)
             {
@@ -7758,7 +7820,7 @@ bool WriteLightingSample(uint3 id)
                 attenuation *= 1.0 + 0.22*contact;
             }
             indirect = LimitRadiance(bounce, GiIncidentLimit) * attenuation;
-            glossy = GlossyTransfer(hit,at,ray.Direction,bounce)*attenuation;
+            if (!screenHit) glossy = GlossyTransfer(hit,at,ray.Direction,bounce)*attenuation;
 
         }
         float3 directEmission = 0.0;
@@ -7781,7 +7843,7 @@ bool WriteLightingSample(uint3 id)
         }
         // Only the diffuse bounce participates. Emissive sampling and native
         // storefront corrections stay current even when the bounce is reused.
-        if (giMode && solid)
+        if (giMode && solid && !screenHit)
         {
             float4 unusedConnection;
             indirect = ResampleGi(id.xy, pixel, relativePos, origin, n, ray, hit, indirect, state, giReuse, unusedConnection);

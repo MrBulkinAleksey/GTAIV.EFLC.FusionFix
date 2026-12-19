@@ -97,6 +97,7 @@ export namespace Upscaler
     inline bool (*ObserveRayTracingLight)(const rage::CLightSource&, float twinSpacing) = nullptr;
     // Returns true when the camera needs only scene data for the current frame.
     inline void (*SetRayTracingFrame)(const RayTracingSceneProtocol::FrameData& frame, float sceneRadius, bool waterGuide) = nullptr;
+    inline uint32_t (*ConfirmedScreenEffects)(uint32_t frame) = nullptr;
     inline bool (*IsRayTracingReady)() = nullptr;
     inline bool (*RayTracingRequested)() = nullptr;
     inline void (*NotifyRayTracingEvaluated)(bool valid, uint32_t frame) = nullptr;

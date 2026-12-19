@@ -30,6 +30,7 @@
 #include "renderer/acceleration.hpp"
 #include "effectorder.hpp"
 #include "dxrbuildplan.hpp"
+#include "dxrglassbounds.hpp"
 #include "dxrlightbudget.hpp"
 #include "dxrinstance.hlsli"
 #include "dxremissionhistory.hpp"
@@ -468,41 +469,15 @@ namespace DxrScene
         uint32_t BindlessVersion() const { return bindlessVersion; }
         uint32_t BindlessSlotVersion(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessSlotVersions[i] : 0u; }
         uint32_t PlacedInstances() const { return placedInstances; }
-        // Conservative lower bounds on view depth. A box crossing the camera plane
-        // covers the screen, since projecting just its positive-w corners would clip it.
+        // Conservative lower bounds on view depth, including clipped boxes.
         bool ProjectGlass(float (&depth)[36][64]) const
         {
-            if (movingGlass || glassBounds.size() != placedStorefronts) return false;
+            if (glassBounds[0].size() + glassBounds[1].size() != placedStorefronts) return false;
             for (auto& row : depth) std::fill_n(row, 64, 1e20f);
-            const auto& frame = shared->Frame;
-            for (const auto& box : glassBounds)
-            {
-                float x0 = 64, y0 = 36, x1 = -1, y1 = -1, nearW = 1e20f, farW = -1e20f;
-                for (const auto& p : box.corners)
-                {
-                    const auto project = [&](int row)
-                    {
-                        const auto& m = frame.WorldToClip[row];
-                        return m[0]*p[0] + m[1]*p[1] + m[2]*p[2] + m[3];
-                    };
-                    const float w = project(3);
-                    if (!std::isfinite(w)) return false;
-                    nearW = std::min(nearW, w);
-                    farW = std::max(farW, w);
-                    if (w <= 0.001f) continue;
-                    const float x = 32.f * (1.f + project(0) / w);
-                    const float y = 18.f * (1.f - project(1) / w);
-                    if (!std::isfinite(x) || !std::isfinite(y)) return false;
-                    x0 = std::min(x0, x); x1 = std::max(x1, x);
-                    y0 = std::min(y0, y); y1 = std::max(y1, y);
-                }
-                if (farW <= 0.f || nearW > Protocol::StorefrontRange + 1.f) continue;
-                if (nearW <= 0.001f) return false;
-                if (x1 < -1 || y1 < -1 || x0 > 65 || y0 > 37) continue;
-                for (int y = int(std::max(0.f, y0 - 1)); y <= int(std::min(35.f, y1 + 1)); ++y)
-                    for (int x = int(std::max(0.f, x0 - 1)); x <= int(std::min(63.f, x1 + 1)); ++x)
-                        depth[y][x] = std::min(depth[y][x], nearW);
-            }
+            for (const auto& batch : glassBounds)
+                for (const auto& box : batch)
+                    if (!box.Project(shared->Frame.WorldToClip,Protocol::StorefrontRange+1.f,depth))
+                        return false;
             return true;
         }
 
@@ -722,6 +697,7 @@ namespace DxrScene
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
         uint32_t TexturePoolWords() const { return static_cast<uint32_t>((TextureTableBytes + texturePoolBytes) / 4); }
         uint32_t RasterDisabled() const { return shared->RasterDisabled; }
+        void ConfirmScreenEffects() const { shared->ScreenSerial = shared->FrameSerial; }
         void ConfirmLocalShadows() const { shared->LocalShadowSerial = shared->FrameSerial; }
         const Protocol::FrameData* Frame() const
         {
@@ -776,11 +752,7 @@ namespace DxrScene
         mutable uint32_t geometryCells[256]{};
         mutable bool staticGridValid = false;
         mutable unsigned visibilityHits = 0, visibilityBuilds = 0;
-        struct GlassBounds
-        {
-            float corners[8][3]{};
-        };
-        std::vector<GlassBounds> glassBounds;
+        std::vector<GlassBounds> glassBounds[2]; // fixed tail, refreshed prefix
         std::vector<SignBounds> signs;
         std::vector<EmitterTriangle> emitters;
         uint64_t emitterRevision = 0;
@@ -793,7 +765,6 @@ namespace DxrScene
         };
         std::vector<EmitterInput> emitterInputs;
         unsigned emitterRebuilds = 0, emitterHits = 0;
-        bool movingGlass = false;
         struct Bottom : PoseState
         {
             float bounds[2][3]{};
@@ -3422,8 +3393,7 @@ namespace DxrScene
             if (!reuseStatic)
             {
                 if (disabled & Protocol::PerfDisable::StableVisibility) staticGridValid = false;
-                glassBounds.clear();
-                movingGlass = false;
+                glassBounds[0].clear();
                 fullRevision = revision;
                 previousStaticPins = 0;
                 previousDescs.resize(total);
@@ -3478,7 +3448,7 @@ namespace DxrScene
                 fixedReceivers.valid=false;
                 gridCached = false;
             }
-            else movingGlass = false;
+            glassBounds[1].clear();
             emissionControls.Begin(reuseStatic);
             const auto writeCount = reuseStatic ? dynamic : total;
             for (uint32_t slotNumber = 0; slotNumber < writeCount; ++slotNumber)
@@ -3555,22 +3525,21 @@ namespace DxrScene
                 else if (page && detail.roles[i]==1) desc.InstanceMask = CameraMask;
                 else if ((desc.InstanceMask & 1u) && instance.CameraVisible()) desc.InstanceMask |= CameraMask;
                 storefronts += storefront;
-                if (storefront)
+                // A rigid pane may be in the motion packet. Refresh its box
+                // with its transform. Deforming BLASes lack safe bind bounds
+                // and deliberately fail the completeness check in ProjectGlass.
+                if (storefront && !found->second.dynamic)
                 {
-                    if (i < dynamic || found->second.dynamic) movingGlass = true;
-                    else if (!motion)
-                    {
-                        auto& box = glassBounds.emplace_back();
-                        for (int j = 0; j < 8; ++j)
-                            for (int r = 0; r < 3; ++r)
-                            {
-                                const auto& m = desc.Transform[r];
-                                float x = m[3];
-                                for (int k = 0; k < 3; ++k)
-                                    x += m[k] * found->second.bounds[(j >> k) & 1][k];
-                                box.corners[j][r] = x;
-                            }
-                    }
+                    auto& box = glassBounds[i < dynamic].emplace_back();
+                    for (int j = 0; j < 8; ++j)
+                        for (int r = 0; r < 3; ++r)
+                        {
+                            const auto& m = desc.Transform[r];
+                            float x = m[3];
+                            for (int k = 0; k < 3; ++k)
+                                x += m[k] * found->second.bounds[(j >> k) & 1][k];
+                            box.corners[j][r] = x;
+                        }
                 }
                 if (storefront || emissive || found->second.cutout ||
                     (instance.Flags & (Protocol::InstanceFlags::StaticArchitecture | Protocol::InstanceFlags::StaticProp)) == 0)

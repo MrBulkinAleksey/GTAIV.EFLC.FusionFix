@@ -76,6 +76,11 @@ static bool AOTargetsReady()
 export void RenderAmbientOcclusion()
 {
     static auto AO = FusionFixSettings.GetRef("PREF_SAO");
+    if (PostFxResources.HelperScreenEffect(PostFxResources.ScreenOcclusion))
+    {
+        PostFxResources.nAOAccumFrame = PostFxResources.nAOAppliedFrame = 0;
+        return;
+    }
     if (PostFxResources.AOEffect && PostFxResources.AOEnabled && AO->get() && AOTargetsReady())
     { // AO
         IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();

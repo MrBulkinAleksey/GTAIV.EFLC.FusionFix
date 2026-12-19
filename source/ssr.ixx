@@ -177,9 +177,9 @@ export void RenderScreenSpaceReflections()
         }
     };
 
-    const bool ssrOn = R.SSREnabled();
     const bool rtOn = R.RTReflectionsEnabled() && R.bRTReflectionValid && R.RTReflectionTex &&
                       R.RTReflectionTex->mD3DTexture && FrameHistory::CanReproject(R.nRTReflectionFrame);
+    const bool ssrOn = R.SSREnabled() && !(rtOn && R.HelperScreenEffect(R.ScreenReflection));
     if (R.bSSRHistorySuspended)
     {
         // The lighting pass can bind the existing 1x1 transparent fallback

@@ -9,6 +9,7 @@
 #include "helper/effectstudy.hpp"
 #include "helper/lightingstudy.hpp"
 #include "helper/dxrflags.hlsli"
+#include "helper/dxrglassbounds.hpp"
 #include "helper/dxrbuildplan.hpp"
 #include "helper/transmissionstudy.hpp"
 #include "helper/dxrspritegroups.hpp"
@@ -1019,4 +1020,41 @@ TEST(scene_effect_instances_remap_shared_faces_after_depth_sort_and_texture_filt
     CHECK(upload[0].Colors[0] == 3 && upload[1].Colors[0] == 3);
     CHECK(upload[2].Flags == B::MeshFace);
     CHECK(upload[3].Corners[0].UV == 42);
+}
+
+TEST(scene_glass_clips_crossing_boxes_without_disabling_offscreen_culling)
+{
+    const float matrix[4][4]{{1,0,0,0},{0,1,0,0},{0,0,1,0},{0,0,1,0}};
+    float depth[36][64];
+    for (auto& row : depth) std::fill_n(row,64,1000.f);
+    DxrScene::GlassBounds pane{};
+    for (unsigned i = 0; i < 8; ++i)
+    {
+        pane.corners[i][0] = 4.f + float(i&1);
+        pane.corners[i][1] = (i&2) ? 0.1f : -0.1f;
+        pane.corners[i][2] = (i&4) ? 2.f : -1.f;
+    }
+    CHECK(pane.Project(matrix,81.f,depth));
+    for (auto& row : depth) for (float d : row) CHECK(d == 1000.f);
+    for (auto& v : pane.corners) v[0] = 1.f;
+    CHECK(pane.Project(matrix,81.f,depth));
+    CHECK(depth[18][62] < 0.01f && depth[18][32] == 1000.f);
+    for (auto& v : pane.corners) { v[0] = 0.f; v[2] = 3.f; }
+    CHECK(pane.Project(matrix,81.f,depth));
+    CHECK(depth[18][32] == 3.f);
+    pane.corners[0][2] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!pane.Project(matrix,81.f,depth));
+}
+
+TEST(scene_selective_lighting_limits_plane_reuse_and_sampling_weights)
+{
+    using namespace DxrReflections;
+    CHECK(SameReceiverPlane(1.f,0.01f,0.04f));
+    CHECK(!SameReceiverPlane(0.98f,0.f,0.f));
+    CHECK(!SameReceiverPlane(1.f,0.02f,0.f));
+    CHECK(!SameReceiverPlane(1.f,0.f,0.09f));
+    CHECK(GuideSurvival(0.f,0.f) == 1.f);
+    CHECK(GuideSurvival(0.1f,1.f) == 1.f);
+    CHECK(GuideSurvival(0.f,1.f) == 0.25f);
+    CHECK(GuideSurvival(0.02f,0.5f) > GuideSurvival(0.02f,1.f));
 }

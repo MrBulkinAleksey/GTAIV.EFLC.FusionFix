@@ -16,7 +16,7 @@ static DXR_SHARED const DXR_UINT RasterGiReuse = 2u;
 static DXR_SHARED const DXR_UINT ReflectSurface = 1u << 30;
 static DXR_SHARED const DXR_UINT LightSurface = 1u << 31;
 static DXR_SHARED const DXR_UINT MirrorSlots = 262144u;
-static DXR_SHARED const DXR_UINT EventCount = 68u;
+static DXR_SHARED const DXR_UINT EventCount = 72u;
 
 // Distances are in metres. Clamp both the depth search and its growth
 // with distance so neighbouring sheets cannot share a broad interval.
@@ -31,6 +31,21 @@ DXR_SHARED DXR_UINT ReceiverMask(float distanceToEye, float pressure, bool refle
     if (!(distanceToEye > 0.01f)) return 0u;
     return (reflection && distanceToEye < 45.0f ? ReflectSurface : 0u) |
            (lighting && distanceToEye < 100.0f - 40.0f * pressure ? LightSurface : 0u);
+}
+
+// A plane witness is only valid on a small, well aligned patch.
+DXR_SHARED bool SameReceiverPlane(float alignment, float separation, float radiusSquared)
+{
+    return alignment > 0.992f && separation < 0.012f && radiusSquared < 0.0625f;
+}
+
+// Thin only low-energy proposals. The surviving estimate is divided by
+// this probability, independently of the conditional directional MIS PDF.
+DXR_SHARED float GuideSurvival(float importance, float pressure)
+{
+    if (!(pressure > 0.0f) || importance >= 0.08f) return 1.0f;
+    float p = importance > 0.0f ? importance * 12.5f : 0.0f;
+    return 1.0f - (pressure < 1.0f ? pressure : 1.0f) * 0.75f * (1.0f - p);
 }
 
 #undef DXR_UINT
