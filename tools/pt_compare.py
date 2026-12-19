@@ -6,6 +6,7 @@ import json
 import math
 import struct
 import subprocess
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
@@ -224,36 +225,48 @@ def helper_pfm(stream):
     return width, height, start
 
 
-def energy_report(reference, image, region=None):
-    """Compare the same top-left pixel rectangle in two bottom-up linear images."""
-    with reference.open("rb") as ref, image.open("rb") as src:
-        width, height, ref_start = helper_pfm(ref)
-        w, h, start = helper_pfm(src)
-        if (w, h) != (width, height):
+def energy_report(reference, image, region=None, previous=None):
+    """Compare linear RGB. Optionally compare residuals at the same pixels one frame apart."""
+    with ExitStack() as stack:
+        paths = (reference, image) if previous is None else (reference, image, *previous)
+        streams = [stack.enter_context(path.open("rb")) for path in paths]
+        headers = [helper_pfm(stream) for stream in streams]
+        width, height, _ = headers[0]
+        if any(header[:2] != (width, height) for header in headers):
             raise ValueError(f"{image}: reference dimensions differ")
         x, y, w, h = region if region is not None else (0, 0, width, height)
         if min(x, y) < 0 or min(w, h) <= 0 or x+w > width or y+h > height:
             raise ValueError(f"{image}: region outside image")
         row = struct.Struct(f"<{3*w}f")
         rgb, target = [0.0]*3, [0.0]*3
-        squared = peak = 0.0
+        squared = peak = change = prior_squared = product = 0.0
         for line in range(height-y-h, height-y):
             offset = (line*width + x)*12
-            src.seek(start + offset)
-            ref.seek(ref_start + offset)
-            values = row.unpack(src.read(row.size))
-            baseline = row.unpack(ref.read(row.size))
+            rows = []
+            for stream, (_, _, start) in zip(streams, headers):
+                stream.seek(start + offset)
+                rows.append(row.unpack(stream.read(row.size)))
+            baseline, values = rows[:2]
             for i in range(3):
                 rgb[i] += math.fsum(values[i::3])
                 target[i] += math.fsum(baseline[i::3])
-            errors = [abs(a-b) for a, b in zip(values, baseline)]
+            errors = [a-b for a, b in zip(values, baseline)]
             squared += math.fsum(e*e for e in errors)
-            peak = max(peak, max(errors))
-        if not math.isfinite(squared):
+            peak = max(peak, max(map(abs, errors)))
+            if previous is not None:
+                prior = [a-b for a, b in zip(rows[3], rows[2])]
+                change += math.fsum((a-b)**2 for a, b in zip(errors, prior))
+                prior_squared += math.fsum(e*e for e in prior)
+                product += math.fsum(a*b for a, b in zip(errors, prior))
+        if not all(map(math.isfinite, (squared, change, prior_squared, product))):
             raise ValueError(f"{image}: non-finite RGB input")
         pixels = w*h
         result = dict(file=image.name, reference=reference.name, x=x, y=y, width=w, height=h,
                       rgb_rmse=math.sqrt(squared / (3*pixels)), max_abs_error=peak)
+        if previous is not None:
+            result["residual_change_rmse"] = math.sqrt(change / (3*pixels))
+            if squared and prior_squared:
+                result["residual_cosine"] = product / math.sqrt(squared * prior_squared)
         for key, actual, expected in zip("rgb", rgb, target):
             result["mean_" + key] = actual / pixels
             result["reference_" + key] = expected / pixels
@@ -262,6 +275,27 @@ def energy_report(reference, image, region=None):
             if sum(rgb) > 0 and sum(target) > 0:
                 result["share_delta_" + key] = actual / sum(rgb) - expected / sum(target)
         return result
+
+
+def motion_report(records, directory, references, region=None):
+    previous = None
+    size = None
+    for row in records:
+        source = row["source"]
+        current = (row["width"], row["height"])
+        if not row["history"] or size != current:
+            previous = None
+        image = directory / f"{source}.pfm"
+        reference = references[source]
+        with image.open("rb") as stream:
+            if helper_pfm(stream)[:2] != current:
+                raise ValueError(f"{image}: wrong camera dimensions")
+        result = energy_report(reference, image, region, previous)
+        yield dict(source=source, frame=row["frame"], selection=row["selection"], history=row["history"],
+                   camera_level=row["camera_level"], camera_budget_ms=row["camera_budget_ms"],
+                   **result)
+        previous = reference, image
+        size = current
 
 
 def emitter_comparison(references, region=None):
@@ -294,6 +328,7 @@ def main():
     parser.add_argument("--budget", type=int, help="override timing, stability and replay GPU target in ms, zero disables")
     parser.add_argument("--startup", action="store_true", help="capture the first 60 frozen frames separately")
     parser.add_argument("--trajectory", action="store_true", help="capture every recorded camera through --frame")
+    parser.add_argument("--motion", type=int, default=0, help="compare the last 2..32 moving frames with PT references")
     parser.add_argument("--converged", action="store_true", help="use warmed frozen images for linear comparisons")
     parser.add_argument("--stability", action="store_true", help="add an untimed 128-frame luminance study")
     parser.add_argument("--base", type=parse_sampling, default=Sampling(95))
@@ -312,6 +347,8 @@ def main():
     masks = [args.base, *args.variants]
     if args.budget is not None and not 0 <= args.budget <= 100:
         parser.error("camera budget must be 0..100")
+    if args.motion and (args.budget is None or not 2 <= args.motion <= min(32, args.frame or 600)):
+        parser.error("--motion requires --budget and 2..32 available frames")
     if args.converged and not args.resubmit:
         parser.error("--converged requires the same resubmission policy as the benchmark")
     if args.mode == 21 and any(m.path_depth or m.rr_second or m.rr_third for m in masks):
@@ -320,8 +357,8 @@ def main():
         parser.error("Hybrid exports support only beauty")
     if len(set(masks)) != len(masks):
         parser.error("specify distinct interactive or diagnostic masks")
-    if args.region and (not args.channels or min(args.region[:2]) < 0 or min(args.region[2:]) <= 0):
-        parser.error("--region requires --channels, nonnegative coordinates and positive size")
+    if args.region and (not (args.channels or args.motion) or min(args.region[:2]) < 0 or min(args.region[2:]) <= 0):
+        parser.error("--region requires --channels or --motion, nonnegative coordinates and positive size")
     if len(set(args.channels)) != len(args.channels) or any(
             not c.replace("-", "").isalnum() for c in args.channels):
         parser.error("specify distinct channel names")
@@ -332,7 +369,7 @@ def main():
                     scene=str(scene), frame=args.frame, label=args.label, resubmit=args.resubmit,
                     masks=[m.mask if m == Sampling(m.mask) else str(m) for m in masks], mode=args.mode,
                     budget=args.budget, stability=args.stability, startup=args.startup,
-                    trajectory=args.trajectory, converged=args.converged)
+                    trajectory=args.trajectory, converged=args.converged, motion=args.motion)
     (output / "run.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     def run(command, name, *options):
@@ -414,6 +451,26 @@ def main():
             energy.append(dict(channel=channel, selection=str(mask), **energy_report(reference, image, args.region)))
     write(output / "energy.csv", energy)
     write(output / "emitter-reference.csv", emitter_comparison(references, args.region))
+
+    if args.motion:
+        sequence_refs, motion = {}, []
+        for mask in masks:
+            path = run("trajectory", f"motion-{mask.tag}.csv", args.mode, args.frame, 0, 0, args.resubmit,
+                       mask, args.budget, args.motion)
+            records = series_report(path, mask, args.frame, args.mode, args.budget, 0, True)[-args.motion:]
+            if len(records) != args.motion:
+                raise ValueError(f"{path}: missing motion frames")
+            sources = [r["source"] for r in records]
+            if not sequence_refs:
+                for source in sources:
+                    if source == sources[-1] and "beauty" in references:
+                        sequence_refs[source] = references["beauty"]
+                    else:
+                        sequence_refs[source] = run("reference", f"motion-ref-{source}.pfm", args.samples, source)
+            elif list(sequence_refs) != sources:
+                raise ValueError(f"{path}: mismatched motion frames")
+            motion.extend(motion_report(records, path.with_suffix(".frames"), sequence_refs, args.region))
+        write(output / "motion.csv", motion)
 
 
 if __name__ == "__main__":

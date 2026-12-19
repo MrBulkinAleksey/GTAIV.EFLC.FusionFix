@@ -83,6 +83,7 @@ def main():
     parser.add_argument("--samples", type=int, default=128)
     parser.add_argument("--cases", nargs="+", help="default runs every applicable study")
     parser.add_argument("--trajectory", action="store_true")
+    parser.add_argument("--motion", type=int, default=0, help="compare the last 2..32 moving frames in each case")
     parser.add_argument("--geometry", action="store_true")
     parser.add_argument("--size-queries", action="store_true")
     args = parser.parse_args()
@@ -93,6 +94,8 @@ def main():
         parser.error("select unique cases from " + ", ".join(cases))
     if not 0 <= args.budget <= 100 or not 1 <= args.samples <= 600 or not 0 <= args.frame <= 600:
         parser.error("invalid budget, reference sample count or source frame")
+    if args.motion and not 2 <= args.motion <= min(32, args.frame or 600):
+        parser.error("--motion requires 2..32 available frames")
     if "glossy-prefix" in selected:
         selected = [k for k in selected if k != "glossy-prefix"]
         if "tail" not in selected:
@@ -103,7 +106,7 @@ def main():
     label = " / ".join([args.revision, args.adapter, args.driver])
     meta = dict(adapter=args.adapter, driver=args.driver, revision=args.revision, mode=args.mode,
                 budget=args.budget, frame=args.frame, helper=file_hash(helper), scene=file_hash(scene),
-                upscaler="native", cases={k: cases[k] for k in selected}, trajectory=args.trajectory,
+                upscaler="native", cases={k: cases[k] for k in selected}, trajectory=args.trajectory, motion=args.motion,
                 samples=args.samples, geometry=args.geometry, size_queries=args.size_queries)
     (root/"manifest.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     if args.geometry or args.size_queries:
@@ -123,6 +126,8 @@ def main():
                    str(root/name), "--mode", str(args.mode), "--budget", str(args.budget), "--frame", str(args.frame),
                    "--samples", str(args.samples), "--label", label, "--base", base, "--variants", *variants,
                    "--channels", *channels(name, args.mode), "--stability", "--converged"]
+        if args.motion:
+            command.extend(["--motion", str(args.motion)])
         if args.trajectory:
             command.append("--trajectory")
         if name in ("guiding", "network", "tail", "tail-fresh", "glossy-prefix"):

@@ -156,6 +156,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **9b lighting archive** Added a deterministic three-shot route in `lightingstudy.hpp` and the scene viewer. Generate it with `--scene-demo lighting` and follow the [frame guide](scene-replay.md#start-without-game-assets). Camera cuts, motion and a moving light are separated for replay. Use recorded game paths for the remaining vehicle and traffic checks.
 
+**4b motion error** Added bounded native trajectory exports to `scenereplay.inl` and [motion comparisons](scene-replay.md#compare-moving-images) in both runners. Reuse each source reference across variants, exclude history cuts and keep readback runs separate from timing. The measurements also apply to 9b and 10b.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -202,5 +204,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | Matched comparisons | Added series, option and baseline-drift cases | Pending | No matched DXR archive or hardware results available here |
 | 10b comparison | Reviewed motion scratch bounds and added a diffuse evidence test | Pending | Await diffuse data before running the glossy case |
 | 9b lighting archive | Added archive round-trip, cut, upload and light transition checks | Pending | Measure both modes and compare against game archives |
+| 4b motion error | Added signed error, zero energy, dimensions and cut checks | Pending | Compare motion, repetition and recovery at matched camera levels |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

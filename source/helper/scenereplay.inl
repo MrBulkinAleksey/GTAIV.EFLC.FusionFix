@@ -899,7 +899,7 @@ namespace SceneReplay
         const bool startup = argc>=2 && std::wstring_view(argv[1])==L"--scene-startup";
         const bool benchmark = trajectory || startup || stability || (argc>=2 && std::wstring_view(argv[1])==L"--scene-benchmark");
         const bool reference = argc>=2 && std::wstring_view(argv[1])==L"--scene-reference";
-        Require(argc>=4 && argc<=(replay ? 12 : benchmark ? 11 : reference ? 7 : 9),"expected input, output, optional mode, frame, history, overrides, settings");
+        Require(argc>=4 && argc<=((replay || trajectory) ? 12 : benchmark ? 11 : reference ? 7 : 9),"expected input, output, optional mode, frame, history, overrides, settings");
         const Path output(argv[3]);
         if (std::wstring_view(argv[1])==L"--scene-demo")
         {
@@ -954,8 +954,14 @@ namespace SceneReplay
         if (!last) last = reader.Count();
         Require(last<=reader.Count(),"scene frame out of range");
         Require(!(benchmark || study || blas) || mode==21u || mode==22u,"measurement requires mode 21 or 22");
-        const bool overrideBudget = (benchmark && argc==11) || (replay && argc==12);
-        const uint32_t cameraBudget = overrideBudget ? Number(argv[argc-1]) : 0u;
+        // The optional trajectory readbacks serialize the queue. Keep them out
+        // of timing comparisons and retain the whole history before the window.
+        const bool exportMotion = trajectory && argc==12;
+        const uint32_t motionFrames = exportMotion ? Number(argv[11]) : 0u;
+        Require(!exportMotion || (motionFrames>=2 && motionFrames<=32 && motionFrames<=last),
+            "motion export needs 2 to 32 available frames");
+        const bool overrideBudget = (benchmark && argc>=11) || (replay && argc==12);
+        const uint32_t cameraBudget = overrideBudget ? Number(argv[benchmark ? 10 : 11]) : 0u;
         Require(cameraBudget<=100u,"camera GPU budget must be 0 to 100 ms");
         const bool overrideSampling = (benchmark || replay) && argc>9;
         uint32_t sampling = 0, domains = DxrReflections::DefaultDomains;
@@ -976,6 +982,13 @@ namespace SceneReplay
         auto materials = !benchmark && argc>7 && std::wstring_view(argv[7])!=L"-" ? LoadOverrides(argv[7]) : RS::MaterialLibrary{};
         const auto settings = !benchmark && argc>8 && std::wstring_view(argv[8])!=L"-" ?
             LoadSettings(argv[8]) : Settings{};
+        auto motionDir = output;
+        if (exportMotion)
+        {
+            motionDir.replace_extension(".frames");
+            Require(!census && std::filesystem::create_directory(motionDir),
+                "motion export needs an unprofiled run and a new output directory");
+        }
         RS::ViewSequence sequence;
         auto player = std::make_unique<Player>();
         SelectDevice(player->device,player->camera);
@@ -1098,6 +1111,8 @@ namespace SceneReplay
                     if (i>1u) collectPrevious(i-1u,before);
                     previousRecord=r;
                     previousFrame=f.FrameIndex;
+                    if (i>last-motionFrames)
+                        Save(player->device,player->OutputTarget(),motionDir/(std::to_string(i)+".pfm"),mode,settings.exposure);
                 }
                 if (guides)
                 {

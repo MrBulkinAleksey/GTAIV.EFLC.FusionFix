@@ -9,7 +9,7 @@ from pathlib import Path
 from tools.dxr_audit import PT_ENDS, cache_report
 from tools.rr_compare import compare_plane
 from tools.pt_suite import diffuse_evidence, studies
-from tools.pt_compare import Sampling, bracket_report, emitter_comparison, energy_report, parse_sampling, series_report, stability_report
+from tools.pt_compare import Sampling, bracket_report, emitter_comparison, energy_report, motion_report, parse_sampling, series_report, stability_report
 
 
 class EndpointReport(unittest.TestCase):
@@ -73,6 +73,30 @@ class LinearReference(unittest.TestCase):
             self.assertEqual(report["reference"], control.name)
             dark, = emitter_comparison(references, (0, 0, 1, 1))
             self.assertNotIn("rgb_sum_ratio", dark)
+
+    def test_motion_compares_signed_residuals_and_skips_cuts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            rows, refs = [], {}
+            for i, error in enumerate((1, 1, -1, 0, 2), 1):
+                header = b"PF\n1 1\n-1.0\n"
+                refs[i] = root / f"ref-{i}.pfm"
+                refs[i].write_bytes(header + struct.pack("<3f", *([10*i]*3)))
+                (root / f"{i}.pfm").write_bytes(header + struct.pack("<3f", *([10*i+error]*3)))
+                rows.append(dict(source=i, frame=i, width=1, height=1, history=int(i!=4),
+                                 selection="95", camera_level=0, camera_budget_ms=0))
+            a, b, c, d, e = motion_report(rows, root, refs)
+            self.assertNotIn("residual_change_rmse", a)
+            self.assertEqual(b["residual_change_rmse"], 0)
+            self.assertEqual(b["residual_cosine"], 1)
+            self.assertEqual(c["residual_change_rmse"], 2)
+            self.assertEqual(c["residual_cosine"], -1)
+            self.assertNotIn("residual_change_rmse", d)
+            self.assertEqual(e["residual_change_rmse"], 2)
+            self.assertNotIn("residual_cosine", e)
+            rows[0]["width"] = 2
+            with self.assertRaises(ValueError):
+                list(motion_report(rows, root, refs))
 
     def test_reject_incomplete_nonfinite_and_mismatched_images(self):
         with tempfile.TemporaryDirectory() as folder:

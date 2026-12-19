@@ -183,6 +183,12 @@ The unified study disables compacted bounces with bit 65536. Compare with the fa
 
 `pt_compare.py --startup` retains the first frozen draw and the next 59 observations. `--trajectory` records each source through the specified frame. These use separate instrumented and ordinary runs. Read the actual census column and inspect history resets. The trajectory needs fixed dimensions and camera options so that every fenced slot is readable. `--converged` exports the first frozen sample after warmup. This keeps the image at the same phase as the benchmark. `pairs.csv` measures drift between adjacent baselines and reports a timing delta only for a common fixed level. The second-pass time per accepted tail includes all work in the pass.
 
+### Compare moving images
+
+Pass `--motion 8 --frame 188 --budget 0` to `pt_compare.py` or `pt_suite.py` for the last four moving beam frames and the first four dark frames of the lighting demo. Use `--frame 32` for camera motion in the garage. The helper draws the complete path, then exports only the requested window of 2–32 native RGB images. The final optional argument of `--scene-trajectory` after the budget selects this window. Image readback stalls the queue. Use separate `--trajectory` captures for timing.
+
+For each source frame `motion.csv` compares filtered beauty against an independently averaged PT reference at that camera and lighting state. `residual_change_rmse` measures the RMS change of signed RGB error at fixed screen pixels. `residual_cosine` gives the normalized dot product of successive error images, blank for zero error. A persistent bias can have low change and high cosine. Read both alongside `rgb_rmse` and inspect the saved images. Pairs spanning a history reset are omitted. The comparison includes disocclusions and noise in the reference. Increase `--samples` to check sensitivity. At 720p each saved frame needs about 10.5 MiB per selection plus one shared reference per case. A region limits the comparison only.
+
 ### Compare camera budgets
 
 For an independent camera, append a GPU target in milliseconds after the sampling mask on `--scene-benchmark`. Omitting the argument retains the recorded target. Zero disables the controller. Use the same recording and frame to compare [camera load levels](dxr-scene.md#independent-camera-gpu-targets).
