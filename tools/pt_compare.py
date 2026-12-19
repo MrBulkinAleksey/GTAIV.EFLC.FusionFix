@@ -50,8 +50,9 @@ def parse_sampling(text):
         raise argparse.ArgumentTypeError("expected MASK[:DOMAINS[:DEPTH[:RR2:RR3]]]")
     selection = Sampling(*map(int, parts), study=int(suffix or 0))
     flags = selection.study
-    if (flags & ~255 or (flags & 16 and not selection.mask & (1 << 26)) or
-             (flags & 2 and not selection.mask & 4) or (flags & 6 and not selection.mask & 3)):
+    if (flags & ~511 or (flags & 256 and not selection.mask & (1 << 20)) or
+            (flags & 16 and not selection.mask & (1 << 26)) or
+            (flags & 2 and not selection.mask & 4) or (flags & 6 and not selection.mask & 3)):
         raise argparse.ArgumentTypeError("invalid study flags or missing sampling prerequisite")
     if selection.mask >= (1 << 32) or selection.mask & 32 or selection.domains > 255:
         raise argparse.ArgumentTypeError("invalid interactive sampling mask or domain bits")

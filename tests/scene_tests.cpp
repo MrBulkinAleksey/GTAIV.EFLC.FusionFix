@@ -1346,6 +1346,17 @@ TEST(scene_sampling_domains_preserve_plain_masks_and_reject_partial_overrides)
     }
 }
 
+TEST(scene_guiding_keeps_every_sector_reachable_and_normalizes_the_mixture)
+{
+    using namespace DxrReflections;
+    CHECK(StudyPathGuide==RS::CameraStudy::PathGuide && StudyStorage==RS::CameraStudy::Storage);
+    CHECK(StudyBytes==4u*1024u*1024u && (StudySlots&(StudySlots-1))==0);
+    CHECK(SectorRatio(0,0)==1.f && SectorRatio(0,1)==0.5f);
+    float sum=0.f;
+    for (unsigned i=0;i<8;++i) sum+=SectorRatio(float(i),28.f);
+    CHECK(std::abs(sum-8.f)<1e-5f);
+}
+
 TEST(scene_ggx_visible_normals_match_uncapped_direct_transport)
 {
     using namespace DxrReflections;

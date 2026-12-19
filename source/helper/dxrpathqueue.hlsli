@@ -81,7 +81,8 @@ void QueueSegment(uint index, uint k, uint steps, bool specular, bool previousGl
 {
     bool glossy;
     float raySpread;
-    if (!SampleRasterRay(h,h.worldNormal,index,k,previousGlossy,seed,throughput,ray,glossy,raySpread,confidence)) return;
+    GuideDraw unusedDraw;
+    if (!SampleRasterRay(h,h.worldNormal,index,k,previousGlossy,seed,throughput,ray,glossy,raySpread,confidence,unusedDraw)) return;
     if (!all(isfinite(throughput)) || any(throughput>65504.0))
     {
         SamplingEvent(PtEndPacking);

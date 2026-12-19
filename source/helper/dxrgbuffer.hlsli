@@ -353,7 +353,7 @@ void ResolveVisibility(uint3 tid : SV_DispatchThreadID)
     // Age-stamped banks need clearing only across a discontinuity. No
     // readers run until this dispatch completes, including on tiny targets.
     if ((giMode & RasterWorldCache) && !(giMode & RasterHistoryValid))
-        for (uint j = p.y*renderSize.x+p.x; j<2u*(WorldSlots+FilmLightingSlots); j+=renderSize.x*renderSize.y)
+        for (uint j = p.y*renderSize.x+p.x; j<WorldCacheBytes/16u+(CameraStudyEnabled(StudyStorage) ? StudyBytes/16u : 0u); j+=renderSize.x*renderSize.y)
             worldBounce[j] = uint4(0u,0u,0u,frame-8u);
     if ((giMode & RasterCompact) && p.x == 0u && p.y == 0u)
     {
@@ -1785,6 +1785,7 @@ bool CachedRasterEndpoint(RayDesc ray, SurfaceHit surface, out HitInfo hit, out 
 
 #include "dxrendpoint.hlsli"
 
+#include "dxrguiding.hlsli"
 #include "dxrbsdf.hlsli"
 
 #include "dxrpathqueue.hlsli"
@@ -1862,7 +1863,7 @@ uint BounceGeometryMask(bool firstGlossy, float spread)
 
 bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, float spread, inout float width, float confidence,
     bool reuse, uint2 p, float3 relative, float3 n, inout uint seed, inout float3 throughput,
-    inout float3 sum, out HitInfo h, out float reach, uint queuedJob = 0u)
+    inout float3 sum, out HitInfo h, out float reach, GuideDraw guideSample, uint queuedJob = 0u)
 {
     float3 priorSum = sum;
     float cosineReach = ray.TMax;
@@ -2012,6 +2013,13 @@ bool TraceSegment(RayDesc ray, uint k, uint steps, bool glossy, bool specular, f
         if ((!glossy && CameraOutput() == CameraEmitterMis) || (glossy && CameraOutput() == CameraEmitterGlossy))
             WriteCameraOutput(p,(sum-priorSum)+throughput*emitted*sourceAir);
     }
+    // The independently drawn emitter has already contributed with its
+    // original weight. Only the BSDF sample and its continuation change PDF.
+    if (guideSample.key)
+    {
+        TrainGuide(guideSample,attenuation*light+emitted*sourceAir+surfaceLight*air.a+air.rgb);
+        throughput /= guideSample.ratio;
+    }
     sum += throughput*(attenuation*light+emitted*sourceAir+surfaceLight*air.a+air.rgb);
     // Limit only the new contribution. A rare later event must not
     // attenuate a valid mirror image or earlier direct illumination.
@@ -2090,6 +2098,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         float3 n = h.worldNormal;
         bool glossy;
         float reach, spread;
+        GuideDraw draw = (GuideDraw)0;
 #ifdef DXR_SPLIT_FIRST
         if (splitHits[queuedJob].flags & PacketSkip) break;
 #endif
@@ -2100,7 +2109,9 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         glossy = false;
         throughput = splitHits[queuedJob].shift;
         spread = PixelCone()+0.08;
-        ray.Direction = DiffuseDirection(n,CameraPair(pixelIndex,0u,DomainDiffuse,false));
+        float2 diffuseUV = CameraPair(pixelIndex,0u,DomainDiffuse,false);
+        draw = ChooseSector(h,camera.Origin+camera.Direction*h.t,pixelIndex,diffuseUV);
+        ray.Direction = DiffuseDirection(n,diffuseUV);
         confidence = DiffuseConfidence(n,ray.Direction,1.0);
         SetBounceSegment(h,camera.Origin+camera.Direction*h.t,RayFace(h),false,0.0,ray);
 #elif defined(DXR_SPLIT_FIRST)
@@ -2109,7 +2120,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         float range = (splitHits[queuedJob].flags & PacketLongRange) ? SharpReflectionRange : 64.0;
         SetBounceSegment(h,camera.Origin+camera.Direction*h.t,RayFace(h),true,range,ray);
 #else
-        if (!SampleRasterRay(h,n,pixelIndex,k,previousGlossy,seed,throughput,ray,glossy,spread,confidence)) break;
+        if (!SampleRasterRay(h,n,pixelIndex,k,previousGlossy,seed,throughput,ray,glossy,spread,confidence,draw)) break;
 #endif
         previousGlossy = glossy;
         // A polished next surface preserves the angular extent of the
@@ -2117,7 +2128,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
         spread = max(incomingSpread,spread);
         incomingSpread = spread;
         bool more = TraceSegment(ray,k,steps,glossy,glossy && (giMode & RasterCompact),spread,width,confidence,reuse,p,camera.Direction*firstHit.t,n,
-            seed,throughput,sum,h,reach,queuedJob);
+            seed,throughput,sum,h,reach,draw,queuedJob);
         if (!k) firstDistance = reach;
 #if defined(DXR_COMPACT_KIND) && DXR_COMPACT_KIND == 1
         // Mirror the moving endpoint across the receiver plane. The current
@@ -3138,7 +3149,8 @@ void IntersectFirst(uint3 tid : SV_DispatchThreadID)
     HitPacket packet = (HitPacket)0;
     packet.flags = PacketSkip;
     packet.record = record;
-    if (SampleRasterRay(h,h.worldNormal,index,0u,false,seed,throughput,ray,glossy,spread,confidence))
+    GuideDraw draw;
+    if (SampleRasterRay(h,h.worldNormal,index,0u,false,seed,throughput,ray,glossy,spread,confidence,draw))
     {
         float waterT;
         bool water = IntersectWater(ray,waterT);
@@ -3244,7 +3256,7 @@ void TraceContinuation(uint3 tid : SV_DispatchThreadID)
     if (!glossy && (flags & FlagEmissive) && (flags & FlagHasEmissive))
         receiverNormal = UnpackOctNormal(CurrentMoments(p).zw);
     bool more = TraceSegment(ray,k,steps,glossy,specular,spread,width,confidence,false,p,
-        0.0,receiverNormal,seed,throughput,sum,hit,reach,job);
+        0.0,receiverNormal,seed,throughput,sum,hit,reach,(GuideDraw)0,job);
     if (!all(isfinite(sum)))
     {
         if (more) SamplingEvent(PtEndSignal);

@@ -1102,7 +1102,10 @@ namespace DxrReflections
                 const float cameraTarget = cameraRays && !(cameraSampling & Protocol::CameraSampling::Reference) &&
                     !(scene.RasterDisabled() & Protocol::RasterDisable::Adaptive) && frame->CameraBudgetMs <= 100u ?
                     float(frame->CameraBudgetMs) : 0.f;
-                const auto policy = cameraRays && (frame->Fx.Debug == 22u || !pathPolicy.Pack()) &&
+                const bool storageReady = !(pathPolicy.study & StudyStorage) ||
+                    (raster.worldCache && raster.worldBytes >= WorldCacheBytes+StudyBytes &&
+                        (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache));
+                const auto policy = storageReady && cameraRays && (frame->Fx.Debug == 22u || !pathPolicy.Pack()) &&
                     !(cameraSampling & Protocol::CameraSampling::Reference) && pathPolicy.Valid(cameraSampling) ?
                     pathPolicy : Protocol::CameraPathPolicy{};
                 const bool sameBudget = cameraTarget > 0 && raster.windowMode == frame->Fx.Debug &&
@@ -2362,7 +2365,7 @@ namespace DxrReflections
                             splitMask,raster.shadows.sun.dormant,raster.shadows.sun.changedKeys,
                             raster.shadows.sun.rebuilt,raster.shadows.sun.deferred,
                             raster.shadows.sun.late,raster.shadows.sun.rotated,filmSlots,measureThreads,batches,
-                            raster.worldCache ? WorldCacheBytes : 0u,samplingDomains,policy};
+                            raster.worldBytes,samplingDomains,policy};
                         if (measureThreads)
                             for (UINT j=0;j<SplitTicks;++j) if (splitMask&(1u<<j))
                                 cmd->ResolveQueryData(invocationHeap.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS,

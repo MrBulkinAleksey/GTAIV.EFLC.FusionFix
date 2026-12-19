@@ -110,8 +110,9 @@ float DiffuseConfidence(float3 n, float3 direction, float selection)
 }
 
 bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previousGlossy, inout uint seed,
-    inout float3 throughput, inout RayDesc ray, out bool glossy, out float spread, inout float confidence)
+    inout float3 throughput, inout RayDesc ray, out bool glossy, out float spread, inout float confidence, out GuideDraw guideDraw)
 {
+    guideDraw = (GuideDraw)0;
     spread = PixelCone()+0.08;
     float3 f0, diffuse;
     bool coated;
@@ -182,6 +183,7 @@ bool SampleRasterRay(HitInfo h, float3 n, uint pixelIndex, uint k, bool previous
     }
     else
     {
+        if (!k) guideDraw = ChooseSector(h,origin,pixelIndex,xi);
         ray.Direction = DiffuseDirection(n,xi);
         confidence *= DiffuseConfidence(n,ray.Direction,separate ? 1.0 : 1.0-chance);
         // Match the analytic fraction in ShadeRaster for both Hybrid profiles.

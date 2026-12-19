@@ -97,6 +97,13 @@ DXR_MIS float PowerFactor(float p, float q, bool guide)
     return (guide ? ratio : (p > q ? 1.0f : square))/(1.0f+square);
 }
 
+// Density relative to the original cosine distribution. The azimuth
+// sectors have equal cosine mass, so the ratios average to exactly one.
+DXR_MIS float SectorRatio(float mass, float total)
+{
+    return total > 0.0f ? 0.5f+4.0f*mass/total : 1.0f;
+}
+
 DXR_MIS float PairProbability(float first, float second)
 {
     float sum = first+second;

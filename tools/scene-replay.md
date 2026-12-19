@@ -123,6 +123,8 @@ Append a decimal study word to a sampling selection with a plus sign. For exampl
 
 Study bit 16 spends deferred Hybrid owners on held half-rate pixels of the same wave. Compare `67108959` and `67108959+16` with NRD, adaptive GI reuse and a budget that reaches level 6. Check that `rate_reassigned` never exceeds `rate_deferred`. Bits 32, 64 and 128 disable sorting by direction, material and continuation lobe respectively. With 224, continuation waves append in lane order. Separate first-hit lobe queues remain mandatory. Inspect `queues.csv` by split mask and camera level. Attach per-variant hardware counters through `dxr_audit.py --registers`.
 
+Compare `1048671` with `1048671+256` to train eight diffuse azimuth sectors on static buildings. Use an archive with world caching enabled. The additional 4 MiB holds two generations of 65,536 cells. Training starts after eight observations. The sampler retains half of the cosine density in every direction. Monitor `guide_observed`, `guide_trained` and `guide_sampled`. GI reservoir owners retain their cosine proposal.
+
 With `--stability` the final running sample variance is averaged over fixed pixel locations in log2(1 + luminance). Count positive excursions above both two stops and six prior standard deviations after 16 observations. These are output spikes, including any temporal filter artefacts. Compare variance at equal time and inspect the variance × milliseconds product alongside the requested ratio. Time comes from separate uncensused runs at the same fixed camera level. Mixed levels leave time-normalized fields blank. See `census.csv` for aggregate work by level.
 
 ### Compare camera budgets

@@ -99,6 +99,7 @@ struct RasterState
     bool compactFailed = false;
     bool useCompact = false, useWave = false;
     bool worldFailed = false;
+    UINT worldBytes = 0;
     ComPtr<ID3D12PipelineState> hierarchy;
     ComPtr<ID3D12Resource> visibility, depth, gbuffer, args, upload, readback, history[2], specHistory[2], filterScratch, moments[2];
     ComPtr<ID3D12DescriptorHeap> rtv, dsv;
@@ -1085,7 +1086,12 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
         if (cameraRays && (scene.RasterDisabled() & Protocol::RasterExperiment::WorldCache) &&
             !r.worldCache && !r.worldFailed)
         {
-            try { r.worldCache = MakeBuffer(WorldCacheBytes); }
+            try
+            {
+                const UINT bytes = WorldCacheBytes + ((pathPolicy.study & StudyStorage) ? StudyBytes : 0u);
+                r.worldCache = MakeBuffer(bytes);
+                r.worldBytes = bytes;
+            }
             catch (const std::exception& ex)
             {
                 r.worldFailed = true;

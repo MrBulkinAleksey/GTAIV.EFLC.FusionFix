@@ -847,7 +847,9 @@ namespace RenderScene
     {
         constexpr uint32_t PowerMis=1u, PairLights=2u, MaterialRis=4u, FreshDi=8u;
         constexpr uint32_t Redistribute=16u, SkipDirection=32u, SkipMaterial=64u, SkipLobe=128u;
-        constexpr uint32_t Allowed=PowerMis|PairLights|MaterialRis|FreshDi|Redistribute|SkipDirection|SkipMaterial|SkipLobe;
+        constexpr uint32_t PathGuide=256u;
+        constexpr uint32_t Storage=PathGuide;
+        constexpr uint32_t Allowed=PowerMis|PairLights|MaterialRis|FreshDi|Redistribute|SkipDirection|SkipMaterial|SkipLobe|Storage;
     }
 
     struct CameraPathPolicy
@@ -858,6 +860,7 @@ namespace RenderScene
         {
             using namespace CameraSampling;
             if ((study & ~CameraStudy::Allowed) ||
+                ((study & CameraStudy::Storage) && !(sampling & ConfidenceCache)) ||
                 ((study & CameraStudy::Redistribute) && !(sampling & VariableGiRate)) ||
                 ((study & CameraStudy::PairLights) && !(sampling & Tree)) ||
                 ((study & (CameraStudy::PairLights|CameraStudy::MaterialRis)) && !(sampling & (Direct|Secondary))))

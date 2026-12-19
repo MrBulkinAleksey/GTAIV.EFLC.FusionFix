@@ -105,11 +105,16 @@ DXR_FLAG StudyRedistribute = 16u;
 DXR_FLAG StudySkipDirection = 32u;
 DXR_FLAG StudySkipMaterial = 64u;
 DXR_FLAG StudySkipLobe = 128u;
+DXR_FLAG StudyPathGuide = 256u;
+DXR_FLAG StudyStorage = StudyPathGuide;
 
 // Two generations of uint4 records in a single GPU buffer.
 DXR_FLAG WorldSlots = 1048576u;
 DXR_FLAG FilmLightingSlots = 262144u;
 DXR_FLAG WorldCacheBytes = 2u*(WorldSlots+FilmLightingSlots)*16u;
+DXR_FLAG StudySlots = 65536u;
+DXR_FLAG StudyBankRecords = 2u*StudySlots;
+DXR_FLAG StudyBytes = 2u*StudyBankRecords*16u;
 
 // ExecuteIndirect for visibility and shadow casters. Root slots 2, 3, 4
 // supply two GPU addresses and two constants before the Draw arguments.
@@ -307,7 +312,10 @@ uint CameraPhase(uint serial, bool lastX, bool lastY, bool reverseOrder)
     X(AreaLit,148,area_lit) \
     X(ScoredPair,149,scored_pair) \
     X(MaterialOffers,150,material_offers) \
-    X(RateReassigned,151,rate_reassigned)
+    X(RateReassigned,151,rate_reassigned) \
+    X(GuideObserved,152,guide_observed) \
+    X(GuideTrained,153,guide_trained) \
+    X(GuideSampled,154,guide_sampled)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID
