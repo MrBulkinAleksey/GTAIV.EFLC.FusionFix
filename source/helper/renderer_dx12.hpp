@@ -66,6 +66,7 @@ namespace RenderScene::DX12
         ID3D12CommandQueue* direct = nullptr;
         bool independent = false;
         bool allowStableTop = true;
+        bool measureCompact = false;
 
     public:
         void SetAdapter(UINT vendor, UINT id, bool radv, const wchar_t* cacheFolder = nullptr)
@@ -79,6 +80,8 @@ namespace RenderScene::DX12
         void SetCameraDiagnostic(UINT channel) { pass.SetCameraDiagnostic(channel); }
         ID3D12Resource* CameraDiagnostic() const { return pass.CameraDiagnostic(); }
         const RasterTimings& LastRasterTimings() const { return pass.LastRasterTimings(); }
+        void EnableOfflineSizeQueries(bool enable) { measureCompact = enable; }
+        void WriteBlasStats(std::FILE* out) { if (scene && out) scene->WriteBlasStats(out); }
         void SetDetailScale(float scale) { if (scene) scene->SetDetailScale(scale); }
         DxrScene::Scene::GeometryStats GeometryTimings() const
         {
@@ -119,6 +122,7 @@ namespace RenderScene::DX12
             if (!scene)
             {
                 scene = std::make_unique<DxrScene::Scene>(allowStableTop);
+                scene->EnableOfflineSizeQueries(measureCompact);
                 if (!allowStableTop) log("DXR scene: using exact TLAS counts and motion-only refits on this adapter");
             }
             adapter = device;

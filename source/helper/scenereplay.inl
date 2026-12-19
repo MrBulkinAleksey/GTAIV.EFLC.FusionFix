@@ -822,6 +822,7 @@ namespace SceneReplay
 
     int Run(int argc, wchar_t** argv, RS::Archive::LegacyUpgrade upgrade, uint32_t legacyDisplay)
     {
+        const bool blas = argc>=2 && std::wstring_view(argv[1])==L"--scene-blas-study";
         const bool sweep = argc>=2 && std::wstring_view(argv[1])==L"--scene-lod-sweep";
         const bool study = sweep || (argc>=2 && std::wstring_view(argv[1])==L"--scene-geometry");
         const bool replay = argc>=2 && std::wstring_view(argv[1])==L"--scene-replay";
@@ -870,6 +871,7 @@ namespace SceneReplay
             Inspect(reader,*packet,output);
             return 0;
         }
+        Require(!blas || (argc<=7 && (argc<7 || Number(argv[6])<=1)), "BLAS study expects optional mode, frame and size query flag");
         Require(!study || argc<=7,"geometry expects input, CSV, optional mode, frame and samples or scale");
         const unsigned parameter=study && argc>6?Number(argv[6]):(sweep?30u:1u);
         Require(!study || (parameter>0 && parameter<=(sweep?600u:32u)),"invalid geometry study setting");
@@ -880,7 +882,7 @@ namespace SceneReplay
         uint32_t last = argc>5 ? Number(argv[5]) : 0;
         if (!last) last = reader.Count();
         Require(last<=reader.Count(),"scene frame out of range");
-        Require(!(benchmark || study) || mode==21u || mode==22u,"measurement requires mode 21 or 22");
+        Require(!(benchmark || study || blas) || mode==21u || mode==22u,"measurement requires mode 21 or 22");
         const bool overrideBudget = (benchmark && argc==11) || (replay && argc==12);
         const uint32_t cameraBudget = overrideBudget ? Number(argv[argc-1]) : 0u;
         Require(cameraBudget<=100u,"camera GPU budget must be 0 to 100 ms");
@@ -890,7 +892,7 @@ namespace SceneReplay
         Require(!overrideSampling || RS::Archive::ParseSampling(argv[9],DxrReflections::AllowedDomains,sampling,domains,policy),
             "invalid sampling mask, domains or path policy");
         Require(!policy.Pack() || mode==22u,"depth and roulette require PT");
-        const uint32_t history = !study && !benchmark && !reference && argc>6 ? Number(argv[6]) : 0;
+        const uint32_t history = !blas && !study && !benchmark && !reference && argc>6 ? Number(argv[6]) : 0;
         const bool overrideMask=benchmark && argc>6;
         uint32_t mask=0;
         Require(!overrideMask || RS::Archive::ParseMask(argv[6],RS::RasterDisable::UserMask,mask),
@@ -906,6 +908,13 @@ namespace SceneReplay
         RS::ViewSequence sequence;
         auto player = std::make_unique<Player>();
         SelectDevice(player->device,player->camera);
+        File blasFile(nullptr,&std::fclose);
+        if (blas)
+        {
+            blasFile=Open(output,L"wbx");
+            player->camera.EnableOfflineSizeQueries(argc==7 && Number(argv[6])!=0);
+            std::fprintf(blasFile.get(),"frame,built,refits,reused_poses,resident,dynamic,opaque,cutout,blas_bytes,resident_texture_bytes,tlas_rebuild,tlas_update,tlas_skip,queried,query_original_bytes,query_compact_bytes\n");
+        }
         player->camera.SetSamplingDomains(domains);
         player->camera.SetPathPolicy(policy);
         const wchar_t* channel = replay && argc>=11 ? argv[10] : reference && argc==7 ? argv[6] : nullptr;
@@ -980,8 +989,18 @@ namespace SceneReplay
             }
             Require(player->camera.Update(*packet,player->device.device.Get(),player->device.queue.Get(),Log),
                 "failed to restore scene");
+            if (blas)
+            {
+                player->camera.WriteBlasStats(blasFile.get());
+                continue;
+            }
             // Always consume preceding uploads, even for single-frame exports.
             if (i+history>=last) drawn = player->Draw(r,settings,!drawn);
+        }
+        if (blas)
+        {
+            Require(!std::ferror(blasFile.get()) && std::fclose(blasFile.release())==0,"cannot write BLAS study");
+            return 0;
         }
         Require(drawn,"no drawable geometry at selected frame");
         if (study)

@@ -52,7 +52,7 @@ A checked item means the code is present. Record CI and visual or performance re
 
 ### 8. Geometry, traversal and scheduling
 
-- [ ] 8a. Profile BLAS reuse, TLAS rebuild versus refit, alpha tests, opaque fast paths, residency and VRAM. Keep mid-stream compaction disabled during normal use given the recorded RDNA3 hangs. Investigate isolated offline/static compaction separately. DXR controls the internal BVH layout.
+- [x] 8a. Profile BLAS reuse, TLAS rebuild versus refit, alpha tests, opaque fast paths, residency and VRAM. Keep mid-stream compaction disabled during normal use given the recorded RDNA3 hangs. Investigate isolated offline/static compaction separately. DXR controls the internal BVH layout.
 - [x] 8b. Extend per-ray LOD and masks. Preserve primary silhouettes, mirror geometry and nearby shadows. Test simpler geometry for rough hits and later diffuse segments without introducing light leaks.
 - [ ] 8c. Measure Wavefront split versus inline traversal, launch padding, VGPR usage, occupancy and spills. Compare sorting by direction, material and lobe. Specialize common matte materials and retain a general fallback. Check multi-batch and high-resolution queues.
 
@@ -142,6 +142,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **10a** adds a replay-only two-proposal diffuse tail reservoir in dxrtail.hlsli. Only fresh terminal vertices persist for the next frame. The first segment stays fresh, the second tests the previous point against current geometry and the selected light uses the matching connection transmission. Compare with and without GI reuse. Hold 10b until the diffuse study establishes energy error and cost per accepted path.
 
+**8a** adds offline per-packet residency and TLAS statistics, shader alpha counters and an isolated compacted-size probe. No live BLAS moves. See [offline inspection](scene-replay.md#offline-blas-study). Also clear the 10a scratch tag before specular reprojection.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -181,5 +183,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 2c and 8c | Static scheduling review and option cases | Pending | Check NRD error at equal cost, occupancy, spills and queue padding at 4K |
 | 9a | Added sector normalization and storage checks | Pending | Measure warmup, stale directions, black regions and split agreement |
 | 10a | Added geometry, normalization and mode isolation checks | Pending | Measure tail rejection, energy, motion and cost |
+| 8a | Reviewed post-build flag order, readback fencing and scratch lifetime | Pending | Compare occupancy, refits and measured subset bytes on matched archives |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

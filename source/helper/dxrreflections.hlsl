@@ -938,6 +938,7 @@ float PixelCone();
 float MaterialLod(uint slot, float footprint);
 bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3 direction, float rayT = 0.0)
 {
+    SamplingEvent(AlphaCandidate);
     const uint4 meta = instanceMeta.Load4(instanceId * MetaStride);
     const uint diffuseSlot = meta.z;
     uint surfaceBits = instanceMeta.Load(instanceId * MetaStride + MetaSurface);
@@ -948,6 +949,7 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
     // not cut holes into the underlying housing for world and shadow rays.
     if (((meta.y >> 24) & 96u) == 32u && (instanceMeta.Load(instanceId * MetaStride + MetaMaterialSlots) & 0x8000u))
         return true;
+    SamplingEvent(AlphaTexture);
     const uint baseUV = instanceMeta.Load(instanceId * MetaStride + MetaUvOffset);
     float2 uv = SurfaceUV(baseUV,primitiveId,float3(1.0-bary.x-bary.y,bary));
     if ((meta.y >> 24) & 32u)

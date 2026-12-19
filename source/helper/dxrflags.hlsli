@@ -320,7 +320,9 @@ uint CameraPhase(uint serial, bool lastX, bool lastY, bool reverseOrder)
     X(TailStored,155,tail_stored) \
     X(TailTested,156,tail_tested) \
     X(TailVisible,157,tail_visible) \
-    X(TailAccepted,158,tail_accepted)
+    X(TailAccepted,158,tail_accepted) \
+    X(AlphaCandidate,159,alpha_candidate) \
+    X(AlphaTexture,160,alpha_texture)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

@@ -117,6 +117,10 @@ Each traced path should have one exit. `pt_exit_delta` subtracts all `pt_end_*` 
 
 `pt_trace_*_ns` divides summed wavefront pass time by the matching number of traces, including launch, shading, rejection and queue overhead. Inline runs lack separate intervals. Use regular-frame times in `summary.csv` for performance decisions.
 
+### Offline BLAS study
+
+Run `$helper --scene-blas-study street.ffscene blas.csv 22 0 0` to count builds, refits, resident mesh classes and TLAS decisions across the recording. The last argument enables an isolated size query when set to 1. Use a separate run. Up to 64 new static opaque BLAS per packet request compacted sizes. The helper waits for the build fence and records the sums for that subset only. No acceleration structure is copied or replaced. Build flags and stalls change, so exclude size probes from timings. The camera census counts software alpha candidates and texture lookups independently of resident geometry classification.
+
 ### Replay studies
 
 Append a decimal study word to a sampling selection with a plus sign. For example, compare `95`, `95+1`, `95+2` and `95+4` separately. Bit 1 uses the power heuristic for paired diffuse emitter samples. Bit 2 importance-samples adjacent tree slots with a 1/8 floor per member. Bit 4 adjusts the reservoir target with the receiver material. Bit 8 removes DI history candidates, so compare `94` with `94+8` with direct history available. Study flags are replay-only and combine by addition of distinct bits.

@@ -134,6 +134,9 @@ namespace DxrScene
             ID3D12Fence* waitBefore = nullptr, uint64_t waitBeforeValue = 0)
         {
             shared = &packet;
+            freshBottoms = poseRefits = poseReuse = frameCompactCount = 0;
+            queriedBytes = 0;
+            detail.tlas = 0;
             if (shared->Signature != Protocol::Magic ||
                 shared->Result == Protocol::Status::Unsupported || shared->Result == Protocol::Status::Failed)
                 return;
@@ -171,7 +174,11 @@ namespace DxrScene
                 QueryPerformanceCounter(&begin);
                 traceWriter=(shared->Frame.Flags & Protocol::ReflectionFlags::Profile) ? log : nullptr;
                 changedGroups={};
+                const auto oldRefits = updatedPoses, oldReuses = reusedPoses;
                 const auto built = Build(warmingUp);
+                freshBottoms = built;
+                poseRefits = updatedPoses-oldRefits;
+                poseReuse = reusedPoses-oldReuses;
                 QueryPerformanceCounter(&end);
                 detail.tlas=unsigned(rebuilt!=oldRebuild) | (unsigned(updated!=oldUpdate)<<1) | (unsigned(skipped!=oldSkip)<<2);
                 if (DetailEnabled())
@@ -305,6 +312,44 @@ namespace DxrScene
         {
             return shared && (shared->Result == Protocol::Status::Unsupported || shared->Result == Protocol::Status::Failed);
         }
+        void EnableOfflineSizeQueries(bool enable) { measureCompact = enable; }
+
+        void WriteBlasStats(std::FILE* out)
+        {
+            uint64_t compactBytes = 0;
+            if (frameCompactCount)
+            {
+                WaitForSceneFence(fenceValue);
+                if (fence->GetCompletedValue() != fenceValue)
+                    throw std::runtime_error("incomplete BLAS size query");
+                void* mapped = nullptr;
+                D3D12_RANGE range{0,frameCompactCount*sizeof(uint64_t)};
+                Check(compactInfoReadback->Map(0,&range,&mapped),"cannot read BLAS size queries");
+                const auto* sizes = static_cast<const uint64_t*>(mapped);
+                unsigned valid = 0;
+                for (uint32_t i=0;i<frameCompactCount;++i)
+                {
+                    valid += sizes[i]!=0;
+                    compactBytes += sizes[i];
+                }
+                D3D12_RANGE noWrites{};
+                compactInfoReadback->Unmap(0,&noWrites);
+                if (valid!=frameCompactCount) throw std::runtime_error("invalid BLAS size query");
+            }
+            unsigned dynamic=0,opaque=0,cutout=0;
+            for (const auto& pair:bottoms)
+            {
+                const auto& b = pair.second;
+                dynamic += b.dynamic;
+                cutout += b.cutout;
+                opaque += !b.cutout && !(b.sourceFlags & Protocol::GeometryFlags::Emissive);
+            }
+            std::fprintf(out,"%u,%u,%u,%u,%zu,%u,%u,%u,%llu,%llu,%u,%u,%u,%u,%llu,%llu\n",
+                shared->Frame.FrameIndex,freshBottoms,poseRefits,poseReuse,bottoms.size(),dynamic,opaque,cutout,
+                residentBytes,residentTextureBytes,detail.tlas&1u,(detail.tlas>>1u)&1u,(detail.tlas>>2u)&1u,
+                frameCompactCount,queriedBytes,compactBytes);
+        }
+
         struct GeometryStats
         {
             float buildMs,scale;
@@ -1181,12 +1226,13 @@ namespace DxrScene
         std::vector<Protocol::FarVertex> horizonVertices;
         std::vector<uint32_t> horizonIndices;
         uint32_t farHorizonSerial = 0, farHorizonIndexCount = 0;
-        // Static BLAS post-build compaction: shrinks static BVH VRAM ~45% and improves L2 cache hit rate.
+        // Offline size queries only. Never copy or replace a live BLAS.
         static constexpr uint32_t MaxCompactsPerFrame = 64;
-        struct PendingCompact { uint64_t meshId; uint32_t slot; uint64_t readyFence; };
+        bool measureCompact = false;
         ComPtr<ID3D12Resource> compactInfoGpu, compactInfoReadback;
-        std::vector<PendingCompact> pendingCompacts;
         uint32_t frameCompactCount = 0;
+        uint64_t queriedBytes = 0;
+        unsigned freshBottoms = 0, poseRefits = 0, poseReuse = 0;
 
         void EnsureCompactBuffers()
         {
@@ -1205,13 +1251,6 @@ namespace DxrScene
                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&compactInfoReadback));
         }
 
-        bool RunPendingCompactions()
-        {
-            // Disabled: BLAS compaction mid-stream is unnecessary with 512..2048 MiB budgets
-            // and risks AMD RDNA3 driver hangs (0x887A0006) under heavy TLAS churn.
-            pendingCompacts.clear();
-            return false;
-        }
         struct TextureSlab
         {
             struct FreeRange
@@ -2428,6 +2467,9 @@ namespace DxrScene
             build.Inputs.NumDescs = 1;
             build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
             build.Inputs.pGeometryDescs = &geometry;
+            const bool emitCompact = measureCompact && !dynamic && !detailPage && !cutout &&
+                !emissive && !storefront && frameCompactCount < MaxCompactsPerFrame;
+            if (emitCompact) build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
             uint32_t opacitySlot=0;
             auto* inputs=&geometry.Triangles;
 #ifdef FF_DXR_OMM
@@ -2650,7 +2692,6 @@ namespace DxrScene
             if (result) result->SetName(dynamic ? L"DxrBlasDynamic" : L"DxrBlasStatic");
             build.DestAccelerationStructureData = result->GetGPUVirtualAddress();
             build.ScratchAccelerationStructureData = (detailPage ? pageScratch.Get() : bottomScratch.Get())->GetGPUVirtualAddress();
-            const bool emitCompact = false;
             if (detailPage)
             {
                 detail.batch.list->BuildRaytracingAccelerationStructure(&build,0,nullptr);
@@ -2667,10 +2708,9 @@ namespace DxrScene
                     postDesc.DestBuffer = compactInfoGpu->GetGPUVirtualAddress() + uint64_t(cSlot) * sizeof(uint64_t);
                     postDesc.InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE;
                     list->BuildRaytracingAccelerationStructure(&build, 1, &postDesc);
-                    pendingCompacts.push_back({ mesh.Id, cSlot, fenceValue + 1 });
+                    queriedBytes += sizes.ResultDataMaxSizeInBytes;
                 }
-                else
-                    list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+                else throw std::runtime_error("cannot allocate BLAS size query buffers");
             }
             else
                 list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
@@ -3114,7 +3154,6 @@ namespace DxrScene
             horizonIndices.clear();
             farHorizonSerial = 0;
             farHorizonIndexCount = 0;
-            pendingCompacts.clear();
             frameCompactCount = 0;
             ++bindlessVersion;
             residentBytes = residentStorefrontBytes = 0;
@@ -3343,8 +3382,6 @@ namespace DxrScene
             Check(allocator->Reset(), "could not reset scene allocator");
             Check(list->Reset(allocator.Get(), nullptr), "could not reset scene list");
             frameCompactCount = 0;
-            const bool compacted = RunPendingCompactions();
-            if (compacted) evicted = true;
 
             const UINT queryBase = packetIndex * 3;
             if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase);
@@ -4029,7 +4066,7 @@ namespace DxrScene
             const uint32_t nextPoolSize = TopPlan::Capacity(count,options.stableTop && !warmingUp);
             // A compact main list and its subsets reside in GPU memory across
             // packet rotation. Pose-only refits do not need the upload heap.
-            const bool residentLists = gpuLists && worldCount && !membershipChanged && !changed && !compacted;
+            const bool residentLists = gpuLists && worldCount && !membershipChanged && !changed;
             if (!count)
             {
                 subsetCounts[0] = subsetCounts[1] = shadowCount = worldCount = shadowRefits = 0;
@@ -4152,7 +4189,7 @@ namespace DxrScene
             }
             if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase + 1);
             const bool layoutChanged = membershipChanged || priorWorldCount != worldCount ||
-                priorShadowCount != shadowCount || compacted;
+                priorShadowCount != shadowCount;
             const TopPlan plan(layoutChanged,changedMasks,poseMasks);
             const bool buildMain = dirty && plan.Main(worldCount != 0);
             if (placed && !buildMain)
@@ -4191,8 +4228,8 @@ namespace DxrScene
                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
                 // Removed, unreferenced BLAS do not change the descriptor layout.
                 // Keep the original descriptor count for PERFORM_UPDATE.
-                const bool canUpdate = !compacted && (stableTop ? sameLayout && !churn :
-                    motion && !membershipChanged && priorWorldCount == worldCount && previousSize == nextSize);
+                const bool canUpdate = stableTop ? sameLayout && !churn :
+                    motion && !membershipChanged && priorWorldCount == worldCount && previousSize == nextSize;
                 if (canUpdate && drift < 32.0f && refits < 120)
                 {
                     build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;

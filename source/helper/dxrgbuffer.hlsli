@@ -3325,6 +3325,9 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
         WriteCameraOutput(p,float3(HasBounce(signal.w) ? 1.0 : 0.0,
             HasBounce(specSignal.w) ? 1.0 : 0.0,refresh ? 1.0 : 0.0));
     float2 endpointMotion = splitSpec ? CurrentMoments(p).xy : 0.0;
+    // Diffuse tail tags occupy the otherwise unused virtual motion pair.
+    // True endpoint deltas are strictly smaller than 0.25 UV.
+    if (CameraStudyEnabled(StudyDiffuseTail) && endpointMotion.x >= 1.0) endpointMotion = 0.0;
     if (giMode & RasterNrd)
     {
         // RELAX shares one vector. Only steer it for specular-dominated surfaces.

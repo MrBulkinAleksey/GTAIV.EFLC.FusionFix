@@ -3138,6 +3138,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
                       std::wstring_view(argv[1]) == L"--scene-benchmark" ||
                       std::wstring_view(argv[1]) == L"--scene-stability" ||
                       std::wstring_view(argv[1]) == L"--scene-reference" ||
+                      std::wstring_view(argv[1]) == L"--scene-blas-study" ||
                       std::wstring_view(argv[1]) == L"--scene-lod-sweep" ||
                       std::wstring_view(argv[1]) == L"--scene-geometry" ||
                       std::wstring_view(argv[1]) == L"--scene-preview" ||
