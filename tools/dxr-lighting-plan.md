@@ -160,6 +160,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **10a coarse masonry** The diffuse traversal omits finish maps. Match the coarse masonry roughness floor at both vertices in `dxrtail.hlsli` and keep the normal broad receiver threshold elsewhere. Store the target instance in the unused fourth word of the origin record to reject a different placement of the same BLAS. Mark matte walls in the lighting archive as masonry and set the glossy floor above the prefix cutoff.
 
+**10b prerequisites** Require measured second-pass cost per accepted diffuse connection and paired linear errors on beauty and segment 2 in `pt_suite.py`. A positive counter alone cannot open the glossy study. Selection of a production policy remains a separate decision.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -208,5 +210,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 9b lighting archive | Added archive round-trip, cut, upload and light transition checks | Pending | Measure both modes and compare against game archives |
 | 4b motion error | Added signed error, zero energy, dimensions and cut checks | Pending | Compare motion, repetition and recovery at matched camera levels |
 | 10a coarse masonry | Added material threshold and archive flag checks | Pending | Verify nonzero diffuse storage and acceptance before glossy comparisons |
+| 10b prerequisites | Added zero acceptance, invalid cost, missing channel and mismatched reference cases | Pending | Await matched diffuse work, timings and energy data |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

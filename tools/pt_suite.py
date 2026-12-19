@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -62,11 +63,29 @@ def channels(name, mode):
 
 
 def diffuse_evidence(root):
-    """Only schedule the extension after a measured diffuse reconnection."""
+    """Require measured work and matched linear images before extending the path."""
+    base, variant = studies(22)["tail"]
+    selection = parse_sampling(variant)
     with (root/"tail"/"census.csv").open(newline="", encoding="utf-8") as stream:
-        return any(int(row["study"]) == 512 and int(row["path_depth"]) == 2 and
-                   0 < int(row["tail_accepted"]) <= int(row["tail_visible"]) <= int(row["tail_tested"])
-                   for row in csv.DictReader(stream))
+        measured = any(int(row["study"]) == selection.study and int(row["path_depth"]) == selection.path_depth and
+                       int(row["sampling"]) == selection.mask and
+                       0 < int(row["tail_accepted"]) <= int(row["tail_visible"]) <= int(row["tail_tested"]) and
+                       0 < float(row.get("second_ns_per_accepted") or 0) < math.inf
+                       for row in csv.DictReader(stream))
+    if not measured:
+        return False
+    # Compare both sides to the same reference for each channel. These checks
+    # establish data availability, not an acceptable amount of bias or cost.
+    with (root/"tail"/"energy.csv").open(newline="", encoding="utf-8") as stream:
+        images = {(r["channel"], r["selection"]): r for r in csv.DictReader(stream)}
+    for channel in ("beauty", "segment2"):
+        a, b = (images.get((channel, key)) for key in (base, variant))
+        if not a or not b or not a["reference"] or a["reference"] != b["reference"]:
+            return False
+        if not all(0 <= float(r["rgb_rmse"]) < math.inf and
+                   all(math.isfinite(float(r["delta_" + c])) for c in "rgb") for r in (a, b)):
+            return False
+    return True
 
 
 def main():
@@ -119,7 +138,7 @@ def main():
     for name in selected:
         if name == "glossy-prefix" and not diffuse_evidence(root):
             (root/"glossy-prefix-skipped.txt").write_text(
-                "No accepted diffuse tail in this recording. The glossy study was skipped.\n", encoding="utf-8")
+                "Missing diffuse reuse, measured cost or matched reference errors. The glossy study was skipped.\n", encoding="utf-8")
             continue
         base, *variants = [str(parse_sampling(v)) for v in cases[name]]
         command = [sys.executable, str(Path(__file__).with_name("pt_compare.py")), str(helper), str(scene),

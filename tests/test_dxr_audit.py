@@ -186,10 +186,20 @@ class SamplingComparison(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root/"tail").mkdir()
-            header = "study,path_depth,tail_accepted,tail_visible,tail_tested\n"
-            for accepted in (0, 1, 4):
-                (root/"tail"/"census.csv").write_text(header + f"512,2,{accepted},2,3\n", encoding="utf-8")
-                self.assertEqual(diffuse_evidence(root), accepted == 1)
+            energy = root/"tail"/"energy.csv"
+            images = "channel,selection,reference,rgb_rmse,delta_r,delta_g,delta_b\n" + "".join(
+                f"{channel},{mask},{channel}.pfm,0.2,0,0,0\n"
+                for channel in ("beauty", "segment2") for mask in studies(22)["tail"])
+            energy.write_text(images, encoding="utf-8")
+            header = "sampling,study,path_depth,tail_accepted,tail_visible,tail_tested,second_ns_per_accepted\n"
+            for accepted, cost in ((0, "4"), (4, "4"), (1, ""), (1, "nan"), (1, "4")):
+                (root/"tail"/"census.csv").write_text(
+                    header + f"1048671,512,2,{accepted},2,3,{cost}\n", encoding="utf-8")
+                self.assertEqual(diffuse_evidence(root), accepted == 1 and cost == "4")
+            for incomplete in (images.replace("segment2.pfm", "other.pfm", 1),
+                               images.replace("0.2", "inf"), images.split("segment2,")[0]):
+                energy.write_text(incomplete, encoding="utf-8")
+                self.assertFalse(diffuse_evidence(root))
 
     def test_bracket_requires_the_same_camera_level(self):
         rows = [dict(source=2, mode=22, width=8, height=8, camera_budget_ms=20, camera_levels="2",
