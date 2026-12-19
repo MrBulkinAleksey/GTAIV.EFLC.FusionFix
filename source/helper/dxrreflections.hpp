@@ -81,6 +81,7 @@
 #include "dxr_BinBillboards.h"
 #include "dxr_AccumulateRaster.h"
 #include "dxr_ShadeRasterFilm.h"
+#include "dxr_ResolveRasterOptics.h"
 #include "dxr_CompositeRaster.h"
 #include "dxr_FilterRaster.h"
 #include "dxr_FilterRasterWide.h"
@@ -678,8 +679,8 @@ namespace DxrReflections
                 // A reflection-only session still needs colour resolve when
                 // a front-facing inset projects into the current viewport.
                 const bool hasMedia = scene.HasMedia();
-                const bool resolveColour = hasMedia || (frame->Flags & F::Lighting) ||
-                    std::any_of(mirrorTiles.begin(),mirrorTiles.end(),[](uint32_t bits) { return bits != 0; });
+                const bool hasMirrors = std::any_of(mirrorTiles.begin(),mirrorTiles.end(),[](uint32_t bits) { return bits != 0; });
+                const bool resolveColour = hasMedia || hasMirrors || (frame->Flags & F::Lighting);
                 bool lighting = !sceneView && !lightingFailed && ((traceWater && !detectWater) || resolveColour);
                 const bool wantsSurface = (frame->Flags & (F::Lighting & ~F::Fog)) != 0;
                 if (lighting)
@@ -1641,7 +1642,7 @@ namespace DxrReflections
                 // Keep a superseded mirror-only allocation until the frame
                 // slot retires. Comparison masks only change addressing.
                 const bool layers = (rasterView && sceneView && frame->Fx.Debug >= 21u) ||
-                    (lighting && std::any_of(mirrorTiles.begin(),mirrorTiles.end(),[](uint32_t m){ return m != 0; }));
+                    (lighting && hasMirrors);
                 const UINT desiredFilm = LayerHistoryLayout::Film(texWidth,texHeight);
                 if (layers && cameraRays && layerHistory && !compactLayersOnly && filmCapacity < desiredFilm)
                 {
@@ -2350,7 +2351,17 @@ namespace DxrReflections
                                 UavBarrier(cmd,nativeOutput);
                             }
                             rasterStamp(18);
-                            if (layerHistory) UavBarrier(cmd,layerHistory.Get());
+                            if (hasMedia || hasMirrors)
+                            {
+                                // Retire the last surface readers before reusing the owner
+                                // word. Publish optical colour, distance and layer history
+                                // together before tracing foreground sheets.
+                                UavBarrier(cmd,nullptr);
+                                cmd->SetPipelineState(raster.optics.Get());
+                                cmd->Dispatch(gx,gy,1);
+                                UavBarrier(cmd,nullptr);
+                            }
+                            else if (layerHistory) UavBarrier(cmd,layerHistory.Get());
                             cmd->SetPipelineState(raster.composite.Get());
                             cmd->Dispatch(gx,gy,1);
                         }

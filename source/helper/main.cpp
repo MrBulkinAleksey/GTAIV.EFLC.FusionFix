@@ -2136,6 +2136,7 @@ namespace
         bool logFirstDxrEvaluate = false;
         enum class DxrStartup { Compiling, FirstGather, Ready };
         DxrStartup dxrStartup = DxrStartup::Ready;
+        ULONGLONG nextCameraProgress = 0;
 
         bool Duplicate(HANDLE source, uint64_t& target)
         {
@@ -2447,6 +2448,7 @@ namespace
             backend = shared.ConfigureBackend;
             logFirstDxrEvaluate = (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0;
             dxrStartup = logFirstDxrEvaluate ? DxrStartup::Compiling : DxrStartup::Ready;
+            nextCameraProgress = 0;
             device.asyncGeneration = fsr.HasFrameGeneration() && (flags & Protocol::ConfigureFlags::AsyncGeneration) != 0;
             connection.Message("%s ready at %ux%u -> %ux%u%s%s", backendName, width, height, outputWidth, outputHeight,
                 !fsr.HasFrameGeneration() ? "" : (flags & Protocol::ConfigureFlags::EightBitFrames) ? ", with frame generation (8-bit frames" : ", with frame generation (16-bit frames",
@@ -2750,6 +2752,19 @@ namespace
                 Log("DX12 helper_id=%llu frame=%u epoch=%u serial=%u camera_serial=%u input=%llu output=%llu received=%lld begin_slot=%lld acquired=%lld submitting=%lld submitted=%lld cpu_sync=%u success=%u",
                     frame.frameId,rtFrame->FrameIndex,rtFrame->SceneEpoch,serial,cameraSerial,shared.WaitValue,shared.SignalValue,
                     received,beginSlot,acquired,submitting,FrameQpc(),unsigned(device.cpuSync),unsigned(evaluated));
+            // A completed Evaluate acknowledges submission only. While switching
+            // cameras, sample the actual shared fences without waiting on either.
+            if (dxrFrame && independent && rendered.pending && !device.cpuSync)
+            {
+                if (submitStart >= nextCameraProgress)
+                {
+                    Log("DX12 camera pending mode %u frame %llu: input %llu/%llu output %llu/%llu",
+                        rtFrame->Fx.Debug,frame.frameId,device.inputFence->GetCompletedValue(),shared.WaitValue,
+                        device.outputFence->GetCompletedValue(),shared.SignalValue);
+                    nextCameraProgress = submitStart+1000;
+                }
+            }
+            else nextCameraProgress = 0;
             // A cleared reflection while PSOs compile is a successful upscale,
             // but the first actual dispatch still needs the startup watchdog.
             // During this handshake the game has not queued its output wait.

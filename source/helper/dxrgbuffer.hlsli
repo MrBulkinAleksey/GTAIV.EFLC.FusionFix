@@ -3431,6 +3431,60 @@ float3 SheetDirectLight(float3 pos, float3 n, float travel)
     return irradiance;
 }
 
+void StoreRasterLayerGuide(uint2 p, LayerGuide guide, bool mirror)
+{
+    rasterMotion[p] = guide.velocity;
+    // Keep physical depth for transmission and partially reflecting sheets.
+    if (mirror && (giMode & RasterIndependent))
+        rasterDepth[p] = saturate(farClip*(guide.depth-nearClip) /
+            max(1e-6,guide.depth*(farClip-nearClip)));
+    if (giMode & RasterExportGuides)
+    {
+        rasterDiffuseAlbedo[p] = float4(guide.diffuse,1.0);
+        rasterSpecularAlbedo[p] = float4(guide.specular,1.0);
+        rasterNormalRoughness[p] = float4(guide.normal,guide.roughness);
+    }
+}
+
+// Separate closed media and planar insets from glass, water and fog so
+// their full material and lighting paths do not share one driver pipeline.
+[numthreads(8,8,1)]
+void ResolveRasterOptics(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 p = tid.xy;
+    if (any(p >= renderSize)) return;
+    uint index = p.y*renderSize.x+p.x;
+    RasterSurface s = rasterSurfaces[index];
+    if (s.material.y & (1u<<31)) return;
+    float distanceHit = asfloat(s.geometry.x);
+    bool solid = distanceHit > 0.0;
+    bool water = (s.material.y & (1u<<28)) != 0u;
+    if ((!solid || water) && !(passOptions.w & 4u)) return;
+    RayDesc ray = CameraSegment(p);
+    float horizonDepth = solid ? 0.0 : farHorizonTex[p].a;
+    float reach = solid ? distanceHit : horizonDepth > 0.5 ? min(ray.TMax,horizonDepth) : ray.TMax;
+    float3 colour;
+    LayerGuide guide;
+    if (!OpticalPrimary(p,ray.Direction,reach,colour,guide)) return;
+
+    // Filter and film have consumed the original owner. Preserve full
+    // distance precision for emitter clipping and leave physical depth intact.
+    // Other shaded pixels have alpha 0 or 1. Composition consumes the tag.
+    rasterSurfaces[index].material.z = asuint(reach);
+    litComposite[p] = float4(clamp(colour,0.0,65504.0),-1.0);
+
+    // A nearer sheet owns the mixed motion. Only a mirror with a virtual
+    // guide needs the extra visibility check for foreground emission.
+    float paneDist = RasterPaneDistance(s);
+    [branch] if (guide.depth > 0.0 && (paneDist <= 0.0 || paneDist > reach))
+    {
+        float t;
+        uint tag;
+        ReflectionEmission(ray,reach,t,tag,0u,8u | StorefrontMask,false,true);
+        if (t < 0.0) StoreRasterLayerGuide(p,guide,true);
+    }
+}
+
 [numthreads(8,8,1)]
 void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
 {
@@ -3468,7 +3522,10 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
     RayDesc ray = CameraSegment(p);
     float horizonDepth = solid ? 0.0 : farHorizonTex[p].a;
     float reach = solid ? hit.t : horizonDepth > 0.5 ? min(ray.TMax,horizonDepth) : ray.TMax;
-    float3 colour = litComposite[p].rgb;
+    float4 base = litComposite[p];
+    bool optical = base.a < 0.0;
+    if (optical) reach = asfloat(s.material.z);
+    float3 colour = base.rgb;
     // Keep camera-only multi-bounce fill out of the endpoint cache.
     if (parity == 22u && solid && !water && !hit.ticker)
     {
@@ -3481,19 +3538,12 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         float3 multi = max(min(cached,hemi+hit.albedo*0.25),floorScale*(probeHistory ? 0.55 : 1.0)*hemi);
         float3 fill = multi*(1.0-f0)*(1.0-hit.metallic);
         if (CameraOutput() == CameraFill) WriteCameraOutput(p,fill);
-        colour += fill;
+        if (!optical) colour += fill;
     }
     {
         float t;
         uint tag;
-        float3 mirrorLight;
         LayerGuide imageGuide = (LayerGuide)0;
-        bool optical = false;
-        if ((solid && !water) || (passOptions.w & 4u))
-            optical = OpticalPrimary(p,ray.Direction,reach,mirrorLight,imageGuide);
-        // An optical primary replaces both the base and its film.
-        if (optical) colour = mirrorLight;
-        bool mirror = optical && imageGuide.depth > 0.0;
         float4 emission = ReflectionEmission(ray,reach,t,tag,optical ? 0u : EmitterCoverOwner(hit),8u | StorefrontMask,false,true);
         float paneWeight = float((s.material.x>>20u)&1023u)/1023.0;
         paneWeight *= paneWeight;
@@ -3509,7 +3559,6 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
         {
             // Foreground transmission and reflection share a pixel. Only
             // let a dominant sheet replace the mixed motion calculated earlier.
-            imageGuide = (LayerGuide)0;
             float3 transmission, pigment;
             UnpackPane(s.panes,transmission,pigment,n);
             float visibility = t > 0.0 && t < paneDist ? emission.a : 1.0;
@@ -3575,23 +3624,7 @@ void CompositeRaster(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, ui
                 colour += glassReflection;
             }
         }
-        // Replace the primary guides only on reflection-dominated pixels.
-        // Transmission keeps its own denoised background and depth tests.
-        if (imageGuide.depth > 0.0 && t < 0.0)
-        {
-            rasterMotion[p] = imageGuide.velocity;
-            // Keep the physical depth through visibility and composition.
-            // Export virtual depth for a fully reflective inset only.
-            if (mirror && paneDist <= 0.0 && (giMode & RasterIndependent))
-                rasterDepth[p] = saturate(farClip*(imageGuide.depth-nearClip) /
-                    max(1e-6,imageGuide.depth*(farClip-nearClip)));
-            if (giMode & RasterExportGuides)
-            {
-                rasterDiffuseAlbedo[p] = float4(imageGuide.diffuse,1.0);
-                rasterSpecularAlbedo[p] = float4(imageGuide.specular,1.0);
-                rasterNormalRoughness[p] = float4(imageGuide.normal,imageGuide.roughness);
-            }
-        }
+        if (imageGuide.depth > 0.0 && t < 0.0) StoreRasterLayerGuide(p,imageGuide,false);
         // A supplied background already includes its own aerial perspective.
         bool surface = optical || solid || water || horizonDepth > 0.5;
         float4 air = float4(0,0,0,1);

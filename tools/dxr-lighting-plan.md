@@ -164,6 +164,10 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **7a guided emitter channels** Apply the cosine-to-sector density ratio before exporting either emitter diagnostic in `dxrgbuffer.hlsli`. The independently sampled mesh term already has its own MIS weight. The final camera estimate keeps its existing calculation. Include both controls in the PT guiding case.
 
+**Live startup on ac88e761** The loaded plugin reported `ac88e76`. RX 7900 XT, RADV NAVI31, FSR 4.1.1 at 1920×1080 input and output, street facing an overpass at 16:49 (weather 0). The regular view had a 15.576 ms mean frame time, 15.548 ms median and 17.417 ms p95 over 60 frames. The separate 120-frame game GPU profile reported 15.67 ms. The camera was held in place at (-959.621, 896.583, 14.933). Mode 21 with hardware primary, experiment 114, disable 0, sampling 95 and target 20 ms stalled before any independent timing block. The last unmatched driver start was `CompositeRaster` (1,334,860 bytes). Frame 6153 remained stationary despite an OK response to Evaluate serial 6154. No GPU completion evidence or exact driver version was available. Mode 22 was not reached. Local captures are in `log/gta-test/ac88e761-live-1797665452881` in the main checkout.
+
+**Startup mitigation** Separate optical surfaces from the composite shader in `dxrgbuffer.hlsli`, `dxrraster.inl` and `dxrreflections.hpp`. Reuse the finished primary owner word for exact optical reach and tag the intermediate HDR pixel in alpha. The split adds an FP16 store for optical colour and a foreground visibility check on eligible mirror guides. See [startup checks](dxr-scene.md#clearcoat-and-sky-checks). Compare the new driver timings and shared fence samples before attributing the stall to pipeline creation.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -214,5 +218,7 @@ A checked item means the code is present. Record CI and visual or performance re
 | 10a coarse masonry | Added material threshold and archive flag checks | Pending | Verify nonzero diffuse storage and acceptance before glossy comparisons |
 | 10b prerequisites | Added zero acceptance, invalid cost, missing channel and mismatched reference cases | Pending | Await matched diffuse work, timings and energy data |
 | 7a guided emitter channels | Added sector and emitter weight identities and PT channel selection checks | Pending | Compare integrated energy with and without sector training on matched views |
+| ac88e761 live | Confirmed plugin revision and matching request and response serials | Unchecked | Regular view measured. Hybrid stalled before first timing. PT unavailable |
+| Optical split | Reviewed resource lifetime, dispatch order and guide conditions | Pending | Repeat cold startup on RADV, then compare panes, mirrors, fog and GPU cost |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

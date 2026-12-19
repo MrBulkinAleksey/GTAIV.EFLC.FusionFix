@@ -40,7 +40,7 @@ struct RasterState
     std::vector<DxrScene::Scene::RasterPacket> uploadedPackets[FrameSlots];
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12CommandSignature> draws;
-    ComPtr<ID3D12PipelineState> cull, graphics, farGraphics, unpack, shade, bounce, accumulate, film, composite, filter, filterWide, filterFinal;
+    ComPtr<ID3D12PipelineState> cull, graphics, farGraphics, unpack, shade, bounce, accumulate, film, optics, composite, filter, filterWide, filterFinal;
     ComPtr<ID3D12Resource> farTarget, farDepth;
     ComPtr<ID3D12DescriptorHeap> farRtv, farDsv;
     bool farFailed = false;
@@ -893,6 +893,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
     {
         if (!Pipeline(r.unpack,log,"ResolveVisibility",DxrResolveVisibilityShader)) return false;
         if (mode >= 21u && (!Pipeline(r.accumulate,log,"AccumulateRaster",DxrAccumulateRasterShader) ||
+                            !Pipeline(r.optics,log,"ResolveRasterOptics",DxrResolveRasterOpticsShader) ||
                             !Pipeline(r.composite,log,"CompositeRaster",DxrCompositeRasterShader))) return false;
         const auto options = scene.RasterDisabled();
         const bool filmList = cameraRays && indirect && !(options & Protocol::RasterDisable::HybridFilm) &&
