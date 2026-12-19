@@ -850,10 +850,10 @@ namespace RenderScene
         constexpr uint32_t PathGuide=256u, DiffuseTail=512u;
         constexpr uint32_t Responsive=1024u, Fallback=2048u, SurfaceMotion=4096u, NoDemod=8192u;
         constexpr uint32_t Neural=16384u, TrainOnly=32768u;
-        constexpr uint32_t Unified=65536u, General=131072u, NoShadowMaps=262144u;
+        constexpr uint32_t Unified=65536u, General=131072u, NoShadowMaps=262144u, GlossyPrefix=524288u;
         constexpr uint32_t Storage=PathGuide|DiffuseTail;
         constexpr uint32_t Allowed=PowerMis|PairLights|MaterialRis|FreshDi|Redistribute|SkipDirection|SkipMaterial|SkipLobe|Storage|
-            Responsive|Fallback|SurfaceMotion|NoDemod|Neural|TrainOnly|Unified|General|NoShadowMaps;
+            Responsive|Fallback|SurfaceMotion|NoDemod|Neural|TrainOnly|Unified|General|NoShadowMaps|GlossyPrefix;
     }
 
     struct CameraPathPolicy
@@ -868,6 +868,7 @@ namespace RenderScene
                 ((study & CameraStudy::TrainOnly) && !(study & CameraStudy::Neural)) ||
                 ((study & CameraStudy::Neural) && ((study & CameraStudy::Storage) ||
                     (sampling & (NoWorldDiffuse|PairedIrradiance|CoarseIrradiance)))) ||
+                ((study & CameraStudy::GlossyPrefix) && !(study & CameraStudy::DiffuseTail)) ||
                 ((study & CameraStudy::DiffuseTail) && (depth!=2u || (study & CameraStudy::PathGuide))) ||
                 ((study & CameraStudy::Redistribute) && !(sampling & VariableGiRate)) ||
                 ((study & CameraStudy::PairLights) && !(sampling & Tree)) ||

@@ -1384,6 +1384,10 @@ TEST(scene_tail_reservoir_rejects_mismatched_paths_and_bounds_jacobians)
     CHECK(!p.Valid(1048671));
     p.depth=2;
     CHECK(!p.Valid(95) && p.Valid(1048671));
+    p.study=StudyGlossyPrefix;
+    CHECK(!p.Valid(1048671));
+    p.study|=StudyDiffuseTail;
+    CHECK(p.Valid(1048671));
     p.study|=StudyPathGuide;
     CHECK(!p.Valid(1048671));
     CHECK(TailJacobian(0,0)==0 && TailJacobian(1,0.49f)==0 && TailJacobian(1,2.01f)==0);

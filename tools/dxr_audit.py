@@ -172,7 +172,7 @@ def shadow_work(batch, result):
     for count, total in (("lamp_hint_hit", "lamp_hint_test"), ("lamp_retry", "lamp_pair"),
                          ("mesh_nee_lit", "mesh_nee_trace"), ("area_lit", "area_trace"), ("di_accepted", "di_taps"),
                          ("gi_failed", "gi_trace"), ("tail_visible", "tail_tested"),
-                         ("tail_accepted", "tail_tested"), ("guide_sampled", "guide_observed"),
+                         ("tail_accepted", "tail_tested"), ("glossy_tail_hit", "glossy_tail_test"), ("guide_sampled", "guide_observed"),
                          ("network_reuse", "network_probe")):
         if result.get(total) and count in result:
             result[count + "_pct"] = round(100 * result[count] / result[total], 2)
@@ -270,7 +270,7 @@ def cache_report(rows):
                        "di_taps", "di_accepted", "di_reduced", "di_remapped",
                        "rate_full", "rate_half", "rate_quarter", "rate_deferred", "rate_reassigned",
                        "guide_observed", "guide_trained", "guide_sampled",
-                       "tail_stored", "tail_tested", "tail_visible", "tail_accepted", "alpha_candidate", "alpha_texture",
+                       "tail_stored", "tail_tested", "glossy_tail_test", "glossy_tail_hit", "tail_visible", "tail_accepted", "alpha_candidate", "alpha_texture",
                        "network_probe", "network_reuse", "network_train", "network_reset", "network_collision",
                        "nrd_missing", "nrd_spec_fill", "nrd_diff_repaired", "nrd_spec_repaired",
                        "black_diffuse", "black_specular", "invalid_lengths", "virtual_motion", "forced_disocclusion",

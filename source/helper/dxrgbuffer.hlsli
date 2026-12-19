@@ -2125,7 +2125,7 @@ float3 RasterTransport(RayDesc camera, HitInfo firstHit, uint pixelIndex, uint2 
 #else
         if (!SampleRasterRay(h,n,pixelIndex,k,previousGlossy,seed,throughput,ray,glossy,spread,confidence,draw)) break;
 #endif
-        uint tailReceiver = TailReceiver(h,k,previousGlossy);
+        uint tailReceiver = TailReceiver(h,k,previousGlossy,pixelIndex);
         previousGlossy = glossy;
         // A polished next surface preserves the angular extent of the
         // incoming cone, including any earlier diffuse scatter.
@@ -3262,11 +3262,11 @@ void TraceContinuation(uint3 tid : SV_DispatchThreadID)
     if (!glossy && (flags & FlagEmissive) && (flags & FlagHasEmissive))
         receiverNormal = UnpackOctNormal(CurrentMoments(p).zw);
     uint tailReceiver = 0u;
-    if (CameraStudyEnabled(StudyDiffuseTail) && k == 1u && !glossy && !specular)
+    if (CameraStudyEnabled(StudyDiffuseTail) && k == 1u && !glossy)
     {
         float4 scratch = CurrentMoments(p);
         receiverNormal = UnpackOctNormal(scratch.zw);
-        if (scratch.x > 0.0) tailReceiver = uint(scratch.x)+(uint(scratch.y)<<10u);
+        if (scratch.x >= 1.0) tailReceiver = uint(scratch.x)+(uint(scratch.y)<<10u);
     }
     bool more = TraceSegment(ray,k,steps,glossy,specular,spread,width,confidence,false,p,
         0.0,receiverNormal,seed,throughput,sum,hit,reach,(GuideDraw)0,tailReceiver,job);

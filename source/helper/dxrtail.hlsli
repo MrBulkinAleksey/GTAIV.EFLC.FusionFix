@@ -1,12 +1,24 @@
 // Bounded two-proposal reservoir at the second diffuse receiver. Only
 // fresh vertices enter the next bank, so a selected path cannot recirculate.
-uint TailReceiver(HitInfo h, uint k, bool previousGlossy)
+uint TailReceiver(HitInfo h, uint k, bool previousGlossy, uint index)
 {
-    if (!CameraStudyEnabled(StudyDiffuseTail) || k != 1u || previousGlossy ||
+    if (!CameraStudyEnabled(StudyDiffuseTail) || k != 1u ||
         !h.staticBuilding || !BroadDielectric(h) || !h.faceOct ||
         dot(h.worldNormal,RayFace(h)) < 0.995) return 0u;
-    // 20 bits fit in two half-float scratch channels with zero as a sentinel.
-    return 1u+(Hash(h.triangleKey ^ Hash(h.meshKey))&0xfffffu);
+    // A rough glossy prefix keeps this frame's GGX direction, PDF and
+    // throughput. Only the following cosine link can change. Its primary
+    // roughness excludes every surface that uses the virtual motion pair.
+    if (previousGlossy)
+    {
+        if (!CameraStudyEnabled(StudyGlossyPrefix)) return 0u;
+        RasterSurface s = rasterSurfaces[index];
+        HitInfo primary = RasterMaterial(s);
+        if (!primary.staticBuilding || primary.dynamic || primary.coatCode || primary.flakes ||
+            primary.foliage || primary.ticker || primary.vehicleOwner || RasterPaneDistance(s)>0.0 ||
+            FilteredRoughness(primary) < 0.45 || any(h.paneOffset != 0.0)) return 0u;
+    }
+    // Reserve one bit for the prefix type. Zero means no proposal.
+    return 1u+(Hash(h.triangleKey ^ Hash(h.meshKey))&0x7ffffu)+(previousGlossy ? 0x80000u : 0u);
 }
 
 float3 ReconnectTail(uint receiver, uint2 pixel, float3 n, RayDesc ray, HitInfo h,
@@ -56,6 +68,7 @@ float3 ReconnectTail(uint receiver, uint2 pixel, float3 n, RayDesc ray, HitInfo 
     // The camera-to-receiver prefix was traced this frame. Retest the
     // shifted link, including alpha-tested blockers and the exact triangle.
     SamplingEvent(TailTested);
+    if (receiver > 0x80000u) SamplingEvent(GlossyTailTest);
     float distanceHit = sqrt(d2);
     float tolerance = 2.0*OriginBias(at,distanceHit);
     RayDesc link = ray;
@@ -81,6 +94,7 @@ float3 ReconnectTail(uint receiver, uint2 pixel, float3 n, RayDesc ray, HitInfo 
         // along this connection without replacing fresh in-scattering.
         connection = float4(direction,distanceHit);
         SamplingEvent(TailAccepted);
+        if (receiver > 0x80000u) SamplingEvent(GlossyTailHit);
         return (history/b)*(0.5*total);
     }
     return (fresh/a)*(0.5*total);

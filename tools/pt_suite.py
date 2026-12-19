@@ -1,5 +1,6 @@
 """Schedule the lighting plan on a local Windows DXR replay host."""
 import argparse
+import csv
 import json
 import subprocess
 import sys
@@ -41,6 +42,7 @@ def studies(mode):
             "sorting": ["95", "95+32", "95+64", "95+128", "95+224", "223"],
             "tail": ["1048671:7:2", "1048671:7:2+512"],
             "tail-fresh": ["1081439:7:2", "1081439:7:2+512"],
+            "glossy-prefix": ["1048671:7:2+512", "1048671:7:2+524800"],
         })
     else:
         cases["redistribute"] = ["67108959", "67108959+16"]
@@ -54,9 +56,17 @@ def channels(name, mode):
         return ["beauty", "emitter-mis", "emitter-cosine", "emitter-glossy", "glass", "film"]
     if name in ("visibility", "direct", "proposals"):
         return ["beauty", "local", "fill", "sun-diffuse", "sun-specular"]
-    if name in ("depth", "roulette", "regularization", "tail", "tail-fresh"):
+    if name in ("depth", "roulette", "regularization", "tail", "tail-fresh", "glossy-prefix"):
         return ["beauty", "segment1", "segment2", "segment3"]
     return ["beauty"]
+
+
+def diffuse_evidence(root):
+    """Only schedule the extension after a measured diffuse reconnection."""
+    with (root/"tail"/"census.csv").open(newline="", encoding="utf-8") as stream:
+        return any(int(row["study"]) == 512 and int(row["path_depth"]) == 2 and
+                   0 < int(row["tail_accepted"]) <= int(row["tail_visible"]) <= int(row["tail_tested"])
+                   for row in csv.DictReader(stream))
 
 
 def main():
@@ -83,6 +93,11 @@ def main():
         parser.error("select unique cases from " + ", ".join(cases))
     if not 0 <= args.budget <= 100 or not 1 <= args.samples <= 600 or not 0 <= args.frame <= 600:
         parser.error("invalid budget, reference sample count or source frame")
+    if "glossy-prefix" in selected:
+        selected = [k for k in selected if k != "glossy-prefix"]
+        if "tail" not in selected:
+            selected.append("tail")
+        selected.append("glossy-prefix")
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     label = " / ".join([args.revision, args.adapter, args.driver])
@@ -99,6 +114,10 @@ def main():
             subprocess.run([str(helper), "--scene-" + command, str(scene), str(root/(output + ".csv")),
                             str(args.mode), str(args.frame), str(value)], check=True, cwd=helper.parent)
     for name in selected:
+        if name == "glossy-prefix" and not diffuse_evidence(root):
+            (root/"glossy-prefix-skipped.txt").write_text(
+                "No accepted diffuse tail in this recording. The glossy study was skipped.\n", encoding="utf-8")
+            continue
         base, *variants = [str(parse_sampling(v)) for v in cases[name]]
         command = [sys.executable, str(Path(__file__).with_name("pt_compare.py")), str(helper), str(scene),
                    str(root/name), "--mode", str(args.mode), "--budget", str(args.budget), "--frame", str(args.frame),
@@ -106,7 +125,7 @@ def main():
                    "--channels", *channels(name, args.mode), "--stability", "--converged"]
         if args.trajectory:
             command.append("--trajectory")
-        if name in ("guiding", "network", "tail", "tail-fresh"):
+        if name in ("guiding", "network", "tail", "tail-fresh", "glossy-prefix"):
             command.append("--startup")
         subprocess.run(command, check=True)
         run = json.loads((root/name/"run.json").read_text(encoding="utf-8"))

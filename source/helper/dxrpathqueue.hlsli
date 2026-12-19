@@ -107,9 +107,9 @@ void QueueSegment(uint index, uint k, uint steps, bool specular, bool previousGl
         float2 packedNormal = PackOctNormal(h.worldNormal);
         // Only a glossy first segment can carry virtual motion in XY.
         float2 motion = 0.0;
-        uint tag = TailReceiver(h,k,previousGlossy);
+        uint tag = TailReceiver(h,k,previousGlossy,index);
         if (tag) motion = float2(1u+((tag-1u)&1023u),(tag-1u)>>10u);
-        if (specular) motion = (frame&1u) ? momentsB[pixel].xy : momentsA[pixel].xy;
+        else if (specular) motion = (frame&1u) ? momentsB[pixel].xy : momentsA[pixel].xy;
         if (frame&1u) momentsB[pixel] = float4(motion,packedNormal);
         else momentsA[pixel] = float4(motion,packedNormal);
     }

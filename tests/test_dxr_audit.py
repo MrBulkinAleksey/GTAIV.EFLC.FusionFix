@@ -8,7 +8,7 @@ from pathlib import Path
 
 from tools.dxr_audit import PT_ENDS, cache_report
 from tools.rr_compare import compare_plane
-from tools.pt_suite import studies
+from tools.pt_suite import diffuse_evidence, studies
 from tools.pt_compare import Sampling, bracket_report, emitter_comparison, energy_report, parse_sampling, series_report, stability_report
 
 
@@ -157,6 +157,15 @@ class SamplingComparison(unittest.TestCase):
                 self.assertEqual(len(masks), len(options), name)
                 if mode == 21:
                     self.assertTrue(all(not s.path_depth for s in masks))
+
+    def test_glossy_suite_requires_actual_diffuse_reuse(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root/"tail").mkdir()
+            header = "study,path_depth,tail_accepted,tail_visible,tail_tested\n"
+            for accepted in (0, 1, 4):
+                (root/"tail"/"census.csv").write_text(header + f"512,2,{accepted},2,3\n", encoding="utf-8")
+                self.assertEqual(diffuse_evidence(root), accepted == 1)
 
     def test_bracket_requires_the_same_camera_level(self):
         rows = [dict(source=2, mode=22, width=8, height=8, camera_budget_ms=20, camera_levels="2",

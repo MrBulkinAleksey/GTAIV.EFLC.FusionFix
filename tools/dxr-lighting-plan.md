@@ -152,6 +152,8 @@ A checked item means the code is present. Record CI and visual or performance re
 
 **Matched comparisons** adds tools/pt_suite.py and native startup, trajectory and converged-image exports. The [suite](scene-replay.md#run-the-lighting-plan) isolates 3c map and blocker work, 4b sequence domains, 5b depth and roulette, 7a reference channels, 8c sorting and traversal, 9b training and 10a second-vertex reuse. It records hashes and camera metadata, brackets each timing and separates motion, startup and census frames. These are capture tools. Leave measurement tasks open until their data and visual review are available.
 
+**10b comparison** prepares rough glossy prefixes in dxrtail.hlsli with independent keys and retained VNDF sampling. The suite requires a measured diffuse acceptance before scheduling this case and otherwise records a skip. The shifted segment is diffuse only. No glossy measurement has run here.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -196,5 +198,6 @@ A checked item means the code is present. Record CI and visual or performance re
 | 11b | Added signed plane comparison checks | Pending | Requires NRD and a compatible external adapter for a measured comparison |
 | 11c | Added option, capacity and refresh checks | Pending | Measure startup, resets, compute time and reference error at equal memory and frame cost |
 | Matched comparisons | Added series, option and baseline-drift cases | Pending | No matched DXR archive or hardware results available here |
+| 10b comparison | Reviewed motion scratch bounds and added a diffuse evidence test | Pending | Await diffuse data before running the glossy case |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.
