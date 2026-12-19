@@ -1080,6 +1080,8 @@ namespace DxrReflections
                 {
                     LightTree tree{};
                     tree.Build(cb);
+                    std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TreeOffset, &tree, sizeof(tree));
+                }
                 const bool layers = lighting && hasMirrors;
                 if (layers && !layerHistory && !layerHistoryFailed)
                 {
