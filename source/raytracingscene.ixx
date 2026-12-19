@@ -27,6 +27,7 @@ module;
 #include <script_display.hpp>
 #include <interior_visibility.hpp>
 #include <building_swaps.hpp>
+#include <static_pool_scan.hpp>
 #include <ticker_capture.hpp>
 #include <skin_binding.hpp>
 #include <renderer/writer.hpp>
@@ -284,6 +285,7 @@ namespace
     std::atomic<bool> traceBuildings{ true };
     std::atomic<bool> profileRays{ false };
     std::atomic<uint32_t> disabledOptimizations{ 0 }, disabledQuality{ 0 };
+    std::atomic<bool> stagedStaticScan{ true };
     std::atomic<bool> legacyFog{ false };
     std::atomic<uint32_t> blasBudgetMiB{ Protocol::DefaultBlasBudgetMiB };
     bool debugSceneLog = false;
@@ -453,6 +455,7 @@ namespace
     // Cached static world instances including the rigid shells of animated buildings.
     struct StaticCache
     {
+        GtaIV::StaticPoolScan buildingsScan, dummyScan;
         std::vector<Instance> instances;
         std::vector<Instance> storefronts;
         std::vector<BuildingPart> movingParts;
@@ -5738,10 +5741,19 @@ namespace
             FusionLog::Write("RayTracing","Buildings","Model swap table changed, revision %u\n",staticCache.swaps.revision);
         const bool invalidateBatches = rulesChanged || !staticCache.valid || swapsChanged ||
             staticCache.includeBuildings != includeBuildings;
-        const bool refreshStatic = invalidateBatches ||
-            (now - staticCache.lastRefresh >= 500) ||
-            (dxC * dxC + dyC * dyC + dzC * dzC > 12.0f * 12.0f) ||
+        using Scan = GtaIV::StaticPoolScan;
+        const auto ageMs = now - staticCache.lastRefresh;
+        const bool urgent = invalidateBatches ||
+            (dxC * dxC + dyC * dyC + dzC * dzC > Scan::Travel * Scan::Travel) ||
             (std::abs(radius - staticCache.radius) > 0.5f);
+        const bool refreshStatic = urgent || ageMs >= Scan::RefreshMs;
+        const bool staged = stagedStaticScan.load(std::memory_order_relaxed) && !urgent &&
+            ageMs <= Scan::RefreshMs + 100;
+        if (!staged)
+        {
+            staticCache.buildingsScan.Discard();
+            staticCache.dummyScan.Discard();
+        }
 
         if (refreshStatic)
         {
@@ -5815,13 +5827,10 @@ namespace
         };
         std::vector<VehicleBounds> vehicleBounds;
         auto* buildingPool = CBuilding::GetBuildingPool();
-        auto* animatedPool = SceneCEBase() ? CBuilding::AnimatedPool() : nullptr;
-        enum class Collection { Dynamic, Static, MovingRoot };
-        auto visit = [&](uintptr_t entity, uint32_t flags, Collection collection = Collection::Dynamic, int32_t animatedHandle = -1)
+        auto* animatedPool = game ? CBuilding::AnimatedPool() : nullptr;
+        auto* dummyPool = CDummyObject::GetDummyObjectsPool();
+        auto modelFor = [&](uint16_t index) -> const Model&
         {
-            uint16_t index;
-            if (!Copy(&index, entity + 0x2e, sizeof(index)) || index >= ModelCount)
-                return;
             auto& model = models[index];
             if (!seenModels[index])
             {
@@ -5842,6 +5851,15 @@ namespace
                 for (int axis = 0; model.valid && axis < 3; ++axis)
                     model.valid = std::isfinite(model.box[0][axis]) && std::isfinite(model.box[1][axis]) && model.box[0][axis] <= model.box[1][axis];
             }
+            return model;
+        };
+        enum class Collection { Dynamic, Static, MovingRoot };
+        auto visit = [&](uintptr_t entity, uint32_t flags, Collection collection = Collection::Dynamic, int32_t animatedHandle = -1)
+        {
+            uint16_t index;
+            if (!Copy(&index, entity + 0x2e, sizeof(index)) || index >= ModelCount)
+                return;
+            const auto& model = modelFor(index);
             const bool movingRoot = collection == Collection::MovingRoot;
             if (movingRoot && !model.movingRoot) return;
             if (collection == Collection::Static && (flags & Protocol::InstanceFlags::Building) && animatedHandle < 0 && model.movingRoot)
@@ -5956,6 +5974,28 @@ namespace
         });
         const bool vehicles = CVehicle::ForEachVehicle([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Vehicle); });
         CPed::ForEachPed([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Ped); });
+        if (staged && !refreshStatic && ageMs >= Scan::StartMs)
+        {
+            static const CpuScopes::Id prepareId("DXR.Static.Prefilter");
+            const CpuScopes::Scope prepareScope(prepareId);
+            // Use one fixed centre across slices. Include the entire movement
+            // allowance, radius tolerance and potential building prefetch band.
+            const float outer = staticCache.radius + 0.5f;
+            const float buildingReach = Scan::Travel + (includeBuildings ? outer : (std::min)(outer, Protocol::StorefrontRange + 20.f))
+                + (outer > 250.f ? 64.f : 0.f);
+            const float dummyReach = Scan::Travel + (std::min)(outer, 100.f);
+            auto distant = [&](uintptr_t entity, float reach)
+            {
+                uint16_t index;
+                if (!Copy(&index,entity + 0x2e,sizeof(index)) || index >= ModelCount) return false;
+                const auto& model = modelFor(index);
+                Placement placement;
+                if (!model.valid || model.movingRoot || !GetPlacement(entity,placement)) return false;
+                return WorldBounds(placement,model).DistanceSquared(staticCache.centre) > reach * reach;
+            };
+            staticCache.buildingsScan.Advance(buildingPool,[&](uintptr_t e) { return distant(e,buildingReach); });
+            staticCache.dummyScan.Advance(dummyPool,[&](uintptr_t e) { return distant(e,dummyReach); });
+        }
         if (camera.water) CollectWaterBlasts(now,centre);
         const auto reflections = ReflectedPriorityFrusta(camera);
         {
@@ -6191,7 +6231,8 @@ namespace
             const CpuScopes::Scope staticScope(staticId);
             std::optional<CpuScopes::Scope> phase(std::in_place,scanId);
             staticCache.movingRoots.clear();
-            buildings = CBuilding::ForEachBuilding([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building, Collection::Static); });
+            buildings = staticCache.buildingsScan.Consume(buildingPool,
+                [&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Building, Collection::Static); });
             // Include both HD and LOD entries before grouping parents. The
             // shell is often the entire building, even for one spinning sign.
             if (animatedPool)
@@ -6200,7 +6241,8 @@ namespace
                         visit(reinterpret_cast<uintptr_t>(slot), Protocol::InstanceFlags::Building,
                             Collection::Static, animatedPool->GetIndex(slot));
             const uint32_t objBeforeDummy = stats.objects;
-            dummyObjects = CDummyObject::ForEachDummyObject([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object, Collection::Static); });
+            dummyObjects = staticCache.dummyScan.Consume(dummyPool,
+                [&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Object, Collection::Static); });
             phase.emplace(rankId);
             constexpr float nearDistanceSquared = 45.0f * 45.0f;
             constexpr uint64_t visibilityGraceMs = 2000;
@@ -6781,20 +6823,27 @@ namespace
         // The large, static tail is immutable while a render-thread snapshot references it.
         if (refreshStatic || !staticCache.filtered || staticCache.replacements != activeDummyObjects)
         {
-            auto filtered = std::make_shared<std::vector<Instance>>();
-            filtered->reserve(staticCache.instances.size());
-            for (const auto& inst : staticCache.instances)
-                if (!inst.sourceEntity || !activeDummyObjects.contains(inst.sourceEntity))
-                    filtered->push_back(inst);
-            staticCache.replacements = std::move(activeDummyObjects);
-            if (!staticCache.filtered || *filtered != *staticCache.filtered)
+            static const CpuScopes::Id filterId("DXR.Static.Filter");
+            const CpuScopes::Scope filterScope(filterId);
+            const auto keep = [&](const Instance& inst)
             {
+                return !inst.sourceEntity || !activeDummyObjects.contains(inst.sourceEntity);
+            };
+            if (!staticCache.filtered || !RenderScene::MatchesFiltered(*staticCache.filtered,staticCache.instances,keep))
+            {
+                auto filtered = std::make_shared<std::vector<Instance>>();
+                filtered->reserve(staticCache.instances.size());
                 auto windows = std::make_shared<WindowList>();
-                for (const auto& inst : *filtered)
+                for (const auto& inst : staticCache.instances)
+                {
+                    if (!keep(inst)) continue;
+                    filtered->push_back(inst);
                     CollectWindows(inst, *windows);
+                }
                 staticCache.windows = std::move(windows);
                 staticCache.filtered = std::move(filtered);
             }
+            staticCache.replacements = std::move(activeDummyObjects);
         }
         snapshot->poseBytes = poseCapacity - poseBudget;
         auto split = snapshot->instances.begin() + worldInstanceCount;
@@ -8573,6 +8622,7 @@ namespace
                     disabledQuality = uint32_t(reader.ReadInteger("DEBUG", "RayTracingQualityDisable", 0));
                     disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 2147483647u;
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
+                    stagedStaticScan = reader.ReadInteger("DEBUG", "RayTracingStagedScan", 1) != 0;
                     legacyFog = reader.ReadInteger("DEBUG", "RayTracingLegacyFog", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,
                         std::memory_order_relaxed);

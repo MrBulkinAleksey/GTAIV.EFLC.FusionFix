@@ -760,10 +760,15 @@ namespace CObject
 
 namespace CDummyObject
 {
+    export CPool<void*>* GetDummyObjectsPool()
+    {
+        return CheckedPool(pDummyObjectsPool, 0x50, 200000);
+    }
+
     export template <typename Visit>
     bool ForEachDummyObject(Visit&& visit)
     {
-        return ForEachInPool(CheckedPool(pDummyObjectsPool, 0x50, 200000), visit);
+        return ForEachInPool(GetDummyObjectsPool(), visit);
     }
 }
 

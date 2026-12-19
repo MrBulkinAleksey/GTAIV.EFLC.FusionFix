@@ -2,6 +2,7 @@
 #include "vehicle_plates.hpp"
 #include "script_display.hpp"
 #include "building_swaps.hpp"
+#include "static_pool_scan.hpp"
 #include "interior_visibility.hpp"
 #include "renderer/materials.hpp"
 #include "renderer/residency.hpp"
@@ -204,6 +205,86 @@ TEST(scene_irradiance_clips_moving_objects_at_grid_edges)
     CHECK(grid.Combine(coarse,&empty)==2u);
     CHECK(grid.cells[0]!=0u);
     CHECK(grid.cells[4095]!=0u);
+}
+
+namespace
+{
+    struct ScanPool
+    {
+        int data[19]{};
+        uint8_t flags[19]{};
+        int* m_aStorage = data;
+        uint8_t* m_aFlags = flags;
+        int32_t m_nSize = 19, m_nStorageSize = sizeof(int);
+        int* GetSlot(int32_t i) { return (m_aFlags[i] & 0x80) ? nullptr : m_aStorage + i; }
+    };
+}
+
+TEST(scene_staged_pool_scan_rechecks_recycled_slots_and_unfinished_tail)
+{
+    ScanPool pool;
+    GtaIV::StaticPoolScan scan;
+    pool.flags[1] = 0x80;
+    auto distant = [](uintptr_t) { return true; };
+    scan.Advance(&pool,distant); // slots 0..2
+    scan.Advance(&pool,distant); // slots 3..5
+    pool.flags[0] = 1;    // replacement
+    pool.flags[1] = 2;    // new occupant
+    pool.flags[4] = 0x80; // removed
+    std::vector<int> visited;
+    auto visit = [&](uintptr_t entity) { visited.push_back(int(reinterpret_cast<int*>(entity) - pool.data)); };
+    CHECK(scan.Consume(&pool,visit));
+    CHECK(visited.size() == 15);
+    CHECK(visited.size() >= 3 && visited[0] == 0 && visited[1] == 1 && visited[2] == 6);
+    CHECK(!visited.empty() && visited.back() == 18);
+    visited.clear();
+    CHECK(scan.Consume(&pool,visit));
+    CHECK(visited.size() == 18);
+}
+
+TEST(scene_staged_pool_scan_preserves_order_and_invalidates_changed_layout)
+{
+    ScanPool pool;
+    GtaIV::StaticPoolScan scan;
+    unsigned tested = 0;
+    auto distant = [&](uintptr_t entity)
+    {
+        ++tested;
+        return (reinterpret_cast<int*>(entity) - pool.data) % 2 == 0;
+    };
+    for (int i = 0; i < 10; ++i) scan.Advance(&pool,distant);
+    CHECK(tested == 19);
+    unsigned count = 0;
+    const bool consumed = scan.Consume(&pool,[&](uintptr_t entity)
+    {
+        CHECK(reinterpret_cast<int*>(entity) - pool.data == 2 * int(count) + 1);
+        ++count;
+    });
+    CHECK(consumed && count == 9);
+    auto visit = [&](uintptr_t) { ++count; };
+    scan.Advance(&pool,distant);
+    ScanPool replacement;
+    count = 0;
+    CHECK(scan.Consume(&replacement,visit));
+    CHECK(count == 19);
+    scan.Advance(&pool,distant);
+    scan.Discard();
+    count = 0;
+    CHECK(scan.Consume(&pool,visit));
+    CHECK(count == 19);
+    scan.Advance(&pool,distant);
+    CHECK(!scan.Consume(static_cast<ScanPool*>(nullptr),visit));
+}
+
+TEST(scene_filtered_snapshot_checks_order_additions_and_removals)
+{
+    const std::vector<int> previous{1,2};
+    auto keep = [](int v) { return v > 0; };
+    CHECK(RS::MatchesFiltered(previous,{0,1,-1,2,0},keep));
+    CHECK(!RS::MatchesFiltered(previous,{1,2,3},keep));
+    CHECK(!RS::MatchesFiltered(previous,{1,-2},keep));
+    CHECK(!RS::MatchesFiltered(previous,{2,1},keep));
+    CHECK(RS::MatchesFiltered(std::vector<int>{},{0,-1},keep));
 }
 
 TEST(scene_building_swaps_refresh_on_replacement_and_reversal)

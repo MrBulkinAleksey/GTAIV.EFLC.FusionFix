@@ -35,6 +35,14 @@ For a night-time regression check, face a shop sign and watch the shadow under t
 - Compare first blockers against single emitter queries. Check dimmer-controlled lenses and layered signs in front of opaque walls. Keep exposure, budget and camera position consistent.
 - For periodic CPU spikes compare `DXR.Collect.Static` with `DXR.Static.Scan`, `DXR.Static.Rank`, `DXR.Static.LodMeshes` and `DXR.Static.Instances`. The latter four measure pool traversal, visibility and sorting, parent selection and model resolution, and placement assembly. These are nested timings. Use a capture long enough for several refreshes and compare p95 and p99 frame times.
 
+### Static scene collection
+
+The GTA IV adapter starts rejecting distant buildings and dummy objects 340 ms after each static refresh. It checks up to one eighth of each pool per game update. It keeps only excluded slot generations. Bounds are measured from the previous collection centre with room for 12 m of player travel, radius tolerance and building prefetch. Moving roots stay eligible. The animated building pool is always scanned live.
+
+At the 500 ms refresh the adapter rereads nearby entities, recycled slots and any unfinished part in pool order. LOD selection, filtering and publication still use a single complete scene. A pool layout change invalidates that pool's prefilter. Building swaps, rule changes, large moves, radius changes beyond tolerance and long collection gaps bypass the prefilter. An unreported in-place move of a distant static entity without a slot change can take until the following refresh to appear.
+
+Compare `[DEBUG] RayTracingStagedScan = 1` (default) with 0 under the same settings. Reload with Ctrl+Shift+F10. Measure `DXR.Static.Prefilter` on preparation frames and `DXR.Static.Scan` on publication frames. `DXR.Static.Filter` measures matching the previous snapshot and rebuilding changed geometry and windows. Prefilter and filter times are included in `DXR.Collect` outside `DXR.Collect.Static`. Check mean CPU time and frame p99 together. Repeat while driving, crossing streaming boundaries, passing traffic lights and approaching an animated building.
+
 ## Controls and verification
 
 Use the graphics menu to enable individual effects. Ctrl+Shift+F1 cycles reflection diagnostics, Ctrl+Shift+F2 returns to normal and Ctrl+Shift+F4 opens the editor. The same channels are available through `python3 tools/dxr_editor.py view` with `off`, `albedo`, `normals`, `surface`, `textures`, `families`, `sources` or `lenses`.

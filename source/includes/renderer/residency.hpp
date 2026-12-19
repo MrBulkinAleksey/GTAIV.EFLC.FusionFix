@@ -10,6 +10,21 @@
 
 namespace RenderScene
 {
+    // Compare the visible sequence in place. Avoid allocating a replacement
+    // snapshot and incrementing every mesh reference when nothing changed.
+    template<class T, class Keep>
+    bool MatchesFiltered(const std::vector<T>& previous, const std::vector<T>& current, Keep keep)
+    {
+        size_t next = 0;
+        for (const auto& value : current)
+        {
+            if (!keep(value)) continue;
+            if (next == previous.size() || !(previous[next] == value)) return false;
+            ++next;
+        }
+        return next == previous.size();
+    }
+
     // Half-open range to copy into a persistent GPU buffer. A shorter
     // draw only changes the count when its entire prefix is unchanged.
     struct BufferRange { size_t begin, end; };
