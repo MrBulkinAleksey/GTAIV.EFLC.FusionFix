@@ -942,7 +942,7 @@ bool PrepareRaster(const DxrScene::Scene& scene, UINT mode, bool cameraRays, boo
             // Allocate for the shared target capacity. FSR changes its active
             // rectangle without draining the GPU or replacing these targets.
             if (r.filter && compact && !r.compactFailed && !r.nrdPipeFailed &&
-                !(options & Protocol::RasterExperiment::NoNrd) &&
+                !(options & Protocol::RasterExperiment::NoNrd) && !(pathPolicy.study & StudyFallback) &&
                 nrd.Initialize(device, texWidth, texHeight, log))
             {
                 try

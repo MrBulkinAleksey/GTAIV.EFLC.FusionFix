@@ -279,7 +279,7 @@ namespace DxrNrd
             UINT height,
             uint32_t frameIndex, UINT ringSlot,
             bool resetHistory,
-            float maxRayDist)
+            float maxRayDist, bool responsive)
         {
             if (!ready || !instance || width > poolWidth || height > poolHeight || ringSlot >= kRingSlots) return false;
             resetHistory |= !hasPrevMatrices || lastNrdFrame + 1u != frameIndex;
@@ -316,7 +316,7 @@ namespace DxrNrd
             }
             common.viewZScale = 1.0f;
             common.denoisingRange = (std::max)(100.0f, maxRayDist);
-            common.disocclusionThreshold = 0.015f;
+            common.disocclusionThreshold = responsive ? 0.01f : 0.015f;
             common.frameIndex = frameIndex;
             common.accumulationMode = resetHistory
                 ? nrd::AccumulationMode::CLEAR_AND_RESTART
@@ -340,6 +340,15 @@ namespace DxrNrd
             relax.depthThreshold = 0.005f;
             relax.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::AREA_3X3;
             relax.enableAntiFirefly = true;
+            if (responsive)
+            {
+                relax.diffuseMaxAccumulatedFrameNum = 16;
+                relax.specularMaxAccumulatedFrameNum = 8;
+                relax.diffuseMaxFastAccumulatedFrameNum = 4;
+                relax.specularMaxFastAccumulatedFrameNum = 2;
+                relax.diffusePrepassBlurRadius = 20.0f;
+                relax.specularPrepassBlurRadius = 6.0f;
+            }
             if (pSetDenoiserSettings(*instance, kRelaxId, &relax) != nrd::Result::SUCCESS) return false;
 
             nrd::SigmaSettings sigma{};
@@ -347,7 +356,7 @@ namespace DxrNrd
             sigma.lightDirection[1] = sunDir[1];
             sigma.lightDirection[2] = sunDir[2];
             sigma.planeDistanceSensitivity = 0.008f;
-            sigma.stabilizationStrength = 0.85f;
+            sigma.stabilizationStrength = responsive ? 0.65f : 0.85f;
             if (pSetDenoiserSettings(*instance, kSigmaId, &sigma) != nrd::Result::SUCCESS) return false;
 
             const nrd::Identifier ids[] = { kRelaxId, kSigmaId };

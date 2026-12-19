@@ -554,7 +554,7 @@ namespace SceneReplay
                     cmd->ResourceBarrier(3,toRead);
                     upscaled = camera.UpscaleResult(cmd,result,displayTarget.Get(),
                         renderDim.width,renderDim.height,r.width,r.height,
-                        16.6667f,settings.sharpness,0.785398f,resetHistory,Log);
+                        16.6667f,settings.sharpness,RS::Archive::VerticalFov(camera.Frame()->WorldToClip),resetHistory,Log);
                     for (int k=0; k<3; ++k)
                         std::swap(toRead[k].Transition.StateBefore,toRead[k].Transition.StateAfter);
                     cmd->ResourceBarrier(3,toRead);

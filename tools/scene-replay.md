@@ -131,6 +131,8 @@ Compare `1048671` with `1048671+256` to train eight diffuse azimuth sectors on s
 
 Compare `1048671:7:2` with `1048671:7:2+512` for a second diffuse vertex. Add 32768 to both masks for the control without first-vertex GI reuse. This uses the same optional 4 MiB as guiding and is mutually exclusive with it. The fresh prefix reaches the first bounce. The terminal connection rechecks the triangle, lighting revision and visibility. Compare `tail_stored`, `tail_tested`, `tail_visible` and `tail_accepted`. Validation incurs an additional ray. The bounded Jacobian, material gates and rejection fallback can introduce bias.
 
+Study bit 1024 shortens RELAX history, reduces its prepass radius and SIGMA stabilization, and bounds the SVGF history weight. Bit 2048 forces SVGF, 4096 omits reflected endpoint motion, and 8192 disables albedo demodulation. Compare 95 with 95+1024 and 95+2048 with 95+3072. Check bit 23 of `gi_mode` for actual NRD use. Compare black sample counts with missing lobes, invalid lengths and local disocclusions. Upscaled replays derive vertical FOV from the recorded projection.
+
 With `--stability` the final running sample variance is averaged over fixed pixel locations in log2(1 + luminance). Count positive excursions above both two stops and six prior standard deviations after 16 observations. These are output spikes, including any temporal filter artefacts. Compare variance at equal time and inspect the variance × milliseconds product alongside the requested ratio. Time comes from separate uncensused runs at the same fixed camera level. Mixed levels leave time-normalized fields blank. See `census.csv` for aggregate work by level.
 
 ### Compare camera budgets

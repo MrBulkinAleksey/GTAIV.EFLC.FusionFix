@@ -105,6 +105,12 @@ void PrepareNrd(uint3 tid : SV_DispatchThreadID)
     specRad = all(isfinite(specRad)) ? clamp(specRad, 0.0, 65504.0) : 0.0;
     nrdInNormalRoughness[p] = float4(n, saturate(guideRoughness));
     nrdInViewZ[p] = clamp(diffSig.w, 0.001, 65504.0);
+    if (!all(isfinite(lengths)) || any(lengths < 0.0) || any(lengths > 65472.0))
+    {
+        SamplingEvent(InvalidLengths);
+        lengths.x = lengths.x >= 0.0 && lengths.x <= 65472.0 ? lengths.x : 0.0;
+        lengths.y = lengths.y >= 0.0 && lengths.y <= 65472.0 ? lengths.y : 0.0;
+    }
     nrdInDiff[p] = float4(diffRad, lengths.x);
     nrdInSpec[p] = float4(specRad, lengths.y);
 }

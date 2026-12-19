@@ -1346,6 +1346,16 @@ TEST(scene_sampling_domains_preserve_plain_masks_and_reject_partial_overrides)
     }
 }
 
+TEST(scene_replay_vertical_fov_ignores_lens_shift_and_scale)
+{
+    float clip[4][4]{};
+    CHECK(RS::Archive::VerticalFov(clip)==0.785398f);
+    clip[1][0]=2.f;
+    clip[1][1]=0.1f;
+    clip[3][1]=-2.f;
+    CHECK(std::abs(RS::Archive::VerticalFov(clip)-1.57079633f)<1e-5f);
+}
+
 TEST(scene_tail_reservoir_rejects_mismatched_paths_and_bounds_jacobians)
 {
     using namespace DxrReflections;

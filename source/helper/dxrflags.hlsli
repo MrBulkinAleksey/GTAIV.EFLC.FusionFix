@@ -107,6 +107,10 @@ DXR_FLAG StudySkipMaterial = 64u;
 DXR_FLAG StudySkipLobe = 128u;
 DXR_FLAG StudyPathGuide = 256u;
 DXR_FLAG StudyDiffuseTail = 512u;
+DXR_FLAG StudyResponsive = 1024u;
+DXR_FLAG StudyFallback = 2048u;
+DXR_FLAG StudySurfaceMotion = 4096u;
+DXR_FLAG StudyNoDemod = 8192u;
 DXR_FLAG StudyStorage = StudyPathGuide | StudyDiffuseTail;
 
 // Two generations of uint4 records in a single GPU buffer.
@@ -322,7 +326,12 @@ uint CameraPhase(uint serial, bool lastX, bool lastY, bool reverseOrder)
     X(TailVisible,157,tail_visible) \
     X(TailAccepted,158,tail_accepted) \
     X(AlphaCandidate,159,alpha_candidate) \
-    X(AlphaTexture,160,alpha_texture)
+    X(AlphaTexture,160,alpha_texture) \
+    X(ValidBlackDiffuse,161,black_diffuse) \
+    X(ValidBlackSpecular,162,black_specular) \
+    X(InvalidLengths,163,invalid_lengths) \
+    X(VirtualMotion,164,virtual_motion) \
+    X(ForcedDisocclusion,165,forced_disocclusion)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

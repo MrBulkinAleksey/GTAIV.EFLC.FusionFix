@@ -1424,7 +1424,7 @@ namespace DxrReflections
                     if (raster.fastDiffuse) cb.giMode |= RasterFastDiffuse;
                     if (frame->Fx.Debug >= 21u && (options & Protocol::RasterExperiment::DemodFilter))
                     {
-                        cb.giMode |= RasterDemod;
+                        if (!(policy.study & StudyNoDemod)) cb.giMode |= RasterDemod;
                         if ((cb.giMode & RasterSpatial) && raster.filterWide)
                         {
                             cb.giMode |= RasterWideFilter;
@@ -1456,7 +1456,7 @@ namespace DxrReflections
                         cb.giMode |= RasterTileQueue;
                     if (directHistory) cb.giMode |= RasterDirectHistory;
                     if (cameraRays && raster.billboardMasks && extras.billboardCount) cb.giMode |= RasterParticleBins;
-                    if (raster.nrdReady && (cb.giMode & RasterSpatial) && (cb.giMode & RasterCompact))
+                    if (raster.nrdReady && !(policy.study & StudyFallback) && (cb.giMode & RasterSpatial) && (cb.giMode & RasterCompact))
                         cb.giMode |= RasterNrd;
                     // Optional pipelines may become ready between frames.
                     // Their histories must start with the correct channel layout.
@@ -2254,7 +2254,7 @@ namespace DxrReflections
                                 UavBarrier(cmd,nativeOutput);
                                 const bool denoised = nrd.Denoise(cmd, cb.worldToClip, cb.clipToRelativeWorld, cb.eyePosition,
                                     cb.sunDirection, cb.jitter, cb.previousJitter, width, height, cb.frame, slot,
-                                    !(cb.giMode & RasterHistoryValid), cb.maxRayDistance);
+                                    !(cb.giMode & RasterHistoryValid), cb.maxRayDistance, (policy.study & StudyResponsive)!=0);
                                 ID3D12DescriptorHeap* mainHeaps[] = { srvUavHeap.Get() };
                                 cmd->SetDescriptorHeaps(1, mainHeaps);
                                 bind(cmd);

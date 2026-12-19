@@ -12,6 +12,21 @@
 namespace RenderScene::Archive
 {
     constexpr uint32_t MaxFrames = 600;
+
+    // Remove vertical lens shift before deriving the projection scale.
+    inline float VerticalFov(const float (&clip)[4][4])
+    {
+        float yy=0, yw=0, ww=0;
+        for (int i=0;i<3;++i)
+        {
+            yy+=clip[1][i]*clip[1][i];
+            yw+=clip[1][i]*clip[3][i];
+            ww+=clip[3][i]*clip[3][i];
+        }
+        if (!(ww>0.f)) return 0.785398f;
+        const float scale=(yy-yw*yw/ww)/ww;
+        return std::isfinite(scale) && scale>0.f ? 2.f*std::atan(1.f/std::sqrt(scale)) : 0.785398f;
+    }
     // A replay mask has its own bit domain, independent of the archive length.
     constexpr bool ParseMaskDigits(std::wstring_view text, uint32_t allowed, uint32_t& result)
     {

@@ -2260,6 +2260,7 @@ float3 RasterHistory(uint2 p, RasterSurface s, float3 light, float z, bool stabl
                 if (lNew < lOld && confidence > 0.5)
                     keep = max(keep, lerp(0.55, 0.85, confidence));
                 float maxWeight = (s.material.y & (1u<<24u)) ? 0.45 : (parity == 22u ? 0.90 : 0.84);
+                if (CameraStudyEnabled(StudyResponsive)) maxWeight = min(maxWeight,lerp(0.35,0.78,confidence));
                 float w = keep*lerp(0.25,maxWeight,confidence);
                 light = lerp(light,old.rgb,w);
                 if (giMode & RasterFinalFilter)
@@ -2660,6 +2661,7 @@ float3 RasterSpecHistory(uint2 p, RasterSurface s, float3 light, float z, bool s
                 float lOld = RadiancePeak(old.rgb);
                 float keep = min(1.0,(0.15+min(lNew,lOld)*2.5)/max(max(lNew,lOld),1e-4));
                 float maxWeight = (s.material.y & (1u<<24u)) ? 0.40 : 0.78;
+                if (CameraStudyEnabled(StudyResponsive)) maxWeight = min(maxWeight,lerp(0.25,0.62,confidence));
                 light = lerp(light,old.rgb,keep*lerp(0.20,maxWeight,confidence));
             }
         }
@@ -3328,6 +3330,14 @@ void AccumulateRaster(uint3 tid : SV_DispatchThreadID)
     // Diffuse tail tags occupy the otherwise unused virtual motion pair.
     // True endpoint deltas are strictly smaller than 0.25 UV.
     if (CameraStudyEnabled(StudyDiffuseTail) && endpointMotion.x >= 1.0) endpointMotion = 0.0;
+    if (CameraStudyEnabled(StudySurfaceMotion)) endpointMotion = 0.0;
+    [branch] if (hybridInfo.x & HybridCensus)
+    {
+        if (HasBounce(signal.w) && !any(bounce)) SamplingEvent(ValidBlackDiffuse);
+        if (HasBounce(specSignal.w) && !any(specBounce)) SamplingEvent(ValidBlackSpecular);
+        if (any(endpointMotion)) SamplingEvent(VirtualMotion);
+        if (refresh) SamplingEvent(ForcedDisocclusion);
+    }
     if (giMode & RasterNrd)
     {
         // RELAX shares one vector. Only steer it for specular-dominated surfaces.
