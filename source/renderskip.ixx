@@ -98,13 +98,6 @@ export namespace RenderSkip
     // A ticker spans a batch. A vehicle or signal lens is armed by the draw observer for one draw.
     IDirect3DSurface9* (*pReflectionHistory)(bool lens) = nullptr;
     IDirect3DSurface9* (*pVehicleGlassHistory)(IDirect3DDevice9*) = nullptr;
-    bool bSkipRage3D = false;
-    IDirect3DSurface9* (*pCameraTarget)(IDirect3DDevice9*, bool effects) = nullptr;
-    thread_local IDirect3DSurface9* decalTarget = nullptr;
-    thread_local bool cameraAlbedo = false;
-    thread_local IDirect3DSurface9* effectTarget = nullptr;
-    uint32_t decalReplays = 0, effectReplays = 0, albedoReplays = 0;
-    bool effectReplayFailed = false;
     thread_local IDirect3DSurface9* glassHistory = nullptr;
     thread_local IDirect3DSurface9* lensHistory = nullptr;
     uint32_t glassReplays = 0, lensReplays = 0, signalReplays = 0, sirenReplays = 0;
@@ -119,9 +112,6 @@ export namespace RenderSkip
     // Render thread: returns true when an independent DX12 camera owns the frame
     // and can skip the shadow and reflection passes except for an optional sky capture.
     // Armed only inside the main view's local light loop.
-    thread_local bool (*pSkipLightVolume)() = nullptr;
-    bool (*pSkipIndependentPasses)() = nullptr;
-    bool (*pKeepCameraEnvironment)() = nullptr;
 }
 
 namespace RenderSkip
@@ -419,8 +409,7 @@ namespace RenderSkip
 
     bool IntoAtlasReady()
     {
-        return bCascadesIntoAtlas && atlasTarget && atlasTarget->mD3DTexture && (bCascadesAtNight || !IsNight()) &&
-            !(pSkipIndependentPasses && pSkipIndependentPasses());
+        return bCascadesIntoAtlas && atlasTarget && atlasTarget->mD3DTexture && (bCascadesAtNight || !IsNight());
     }
 
     // The quarter of the atlas a cascade drawn into it takes: clears and scissor go by it explicitly, as a clear by the
@@ -588,14 +577,6 @@ namespace RenderSkip
     {
         bAtlasLeftOut = false;
         lastCascade = -1;
-        if (pSkipIndependentPasses && pSkipIndependentPasses())
-        {
-            // This staging target is never sampled by the independent
-            // camera. Keep the neutral atlas clear for native consumers,
-            // but skip per-cascade clears and copies as well as casters.
-            bNightCascade = true;
-            return Drop::Everything;
-        }
         bCascadeAtNight = IsNight();
         bNightCascade = !bCascadesAtNight && bCascadeAtNight;
         if (bNightCascade)
@@ -795,19 +776,11 @@ namespace RenderSkip
             return leftOut ? Drop::Everything : Drop::Nothing;
         }
         case WaterReflection:
-            if ((pSkipIndependentPasses && pSkipIndependentPasses()) || (bWaterReflectionWhenSeen && WaterUnseen()))
+            if (bWaterReflectionWhenSeen && WaterUnseen())
                 return Drop::Everything;
             [[fallthrough]];
         case ReflectionMap:
-            // The camera still needs the upper hemisphere outside its field of view.
-            if (pSkipIndependentPasses && pSkipIndependentPasses() &&
-                !(pKeepCameraEnvironment && pKeepCameraEnvironment()))
-                return Drop::Everything;
             return bReflectionsHalfRate && SkipThisFrame(kind) ? Drop::Everything : Drop::Nothing;
-        case LampShadow:
-            return (pSkipIndependentPasses && pSkipIndependentPasses()) ? Drop::Draws : Drop::Nothing;
-        case DeferredGbuffer:
-            return (bSkipRage3D && pSkipIndependentPasses && pSkipIndependentPasses()) ? Drop::Draws : Drop::Nothing;
         default: return Drop::Nothing;
         }
     }
@@ -1066,7 +1039,7 @@ namespace RenderSkip
                 }
         }
         if (drop == Drop::Nothing)
-            return pSkipLightVolume && !pAfterDraw && pSkipLightVolume();
+            return false;
         dropped[stack[depth - 1].kind]++;
         return true;
     }
@@ -1081,67 +1054,11 @@ namespace RenderSkip
         return result;
     }
 
-    // Keep the original depth test, projection, parallax and vertex alpha.
-    // Isolate RT0 and accumulate premultiplied colour and coverage. None of
-    // the other G-buffer attachments may receive this extra draw.
-    template<class Draw>
-    void ReplayLayer(IDirect3DDevice9* device, IDirect3DSurface9* layer, Draw draw, uint32_t& replays, bool rgbOnly)
-    {
-        constexpr D3DRENDERSTATETYPE states[] = {
-            D3DRS_COLORWRITEENABLE, D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_SRCBLENDALPHA,
-            D3DRS_DESTBLENDALPHA, D3DRS_BLENDOPALPHA, D3DRS_STENCILWRITEMASK, D3DRS_ZWRITEENABLE
-        };
-        // An early opaque draw may be covered by geometry drawn later.
-        // Leave coverage clear so only the tagged receiver consumes its RGB.
-        const DWORD values[] = { rgbOnly ? 7u : 15u,TRUE,D3DBLEND_ONE,D3DBLEND_INVSRCALPHA,D3DBLENDOP_ADD,0,FALSE };
-        DWORD saved[std::size(states)]{};
-        for (size_t i=0; i<std::size(states); ++i)
-            if (FAILED(device->GetRenderState(states[i],&saved[i]))) return;
-        D3DVIEWPORT9 vp{};
-        RECT rect{};
-        IDirect3DSurface9* rt[4]{};
-        if (!RealSetViewport || !RealSetScissorRect || FAILED(device->GetViewport(&vp)) ||
-            FAILED(device->GetScissorRect(&rect)) || FAILED(device->GetRenderTarget(0,&rt[0])) || !rt[0]) return;
-        bool ready = true;
-        for (DWORD i=1; i<4; ++i)
-        {
-            HRESULT hr = device->GetRenderTarget(i,&rt[i]);
-            if (FAILED(hr) && hr != D3DERR_NOTFOUND) ready = false;
-            if (rt[i] && FAILED(device->SetRenderTarget(i,nullptr))) ready = false;
-        }
-        if (ready && SUCCEEDED(device->SetRenderTarget(0,layer)))
-        {
-            ready = SUCCEEDED(RealSetViewport(device,&vp)) && SUCCEEDED(RealSetScissorRect(device,&rect));
-            for (size_t i=0; ready && i<std::size(states); ++i)
-                ready = SUCCEEDED(device->SetRenderState(states[i],values[i]));
-            if (ready && SUCCEEDED(draw())) ++replays;
-            for (size_t i=0; i<std::size(states); ++i) device->SetRenderState(states[i],saved[i]);
-            device->SetRenderTarget(0,rt[0]);
-            RealSetViewport(device,&vp);
-            RealSetScissorRect(device,&rect);
-        }
-        for (DWORD i=1; i<4; ++i) if (rt[i]) device->SetRenderTarget(i,rt[i]);
-        for (auto* surface : rt) if (surface) surface->Release();
-    }
-
     // The fog copy precedes glass, LED batches, vehicle lenses and signal discs. Replay
     // the original shaded draw with its depth test, without changing scene depth.
     template<class Draw>
     void ReplayReflectionDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, Draw draw)
     {
-        if (decalTarget || effectTarget)
-        {
-            const bool effects = effectTarget != nullptr;
-            auto* layer = effects ? effectTarget : decalTarget;
-            decalTarget = effectTarget = nullptr;
-            const auto before = effects ? effectReplays : decalReplays;
-            const bool rgbOnly = cameraAlbedo && !effects;
-            cameraAlbedo = false;
-            ReplayLayer(device,layer,draw,effects ? effectReplays : decalReplays,rgbOnly);
-            if (rgbOnly && before != decalReplays) ++albedoReplays;
-            if (effects && before == effectReplays) effectReplayFailed = true;
-            return;
-        }
         const bool glass = glassHistory != nullptr;
         const bool lens = lensHistory != nullptr;
         const bool siren = CoronaRender::sirenRun;
@@ -1236,7 +1153,7 @@ namespace RenderSkip
             pDrawObserver(device, type, count);
         if (pBufferedSpriteObserver && type==D3DPT_TRIANGLELIST)
             pBufferedSpriteObserver(device,0,start,count*3,count);
-        if (decalTarget || effectTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawPrimitive(device, type, start, count); });
+        if (glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawPrimitive(device, type, start, count); });
         return FinishDraw(RealDrawPrimitive(device, type, start, count));
     }
 
@@ -1262,7 +1179,7 @@ namespace RenderSkip
             environmentLock = nLocks;
         if (pBufferedSpriteObserver && type==D3DPT_TRIANGLELIST)
             pBufferedSpriteObserver(device,base,minIndex,vertices,count);
-        if (decalTarget || effectTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count); });
+        if (glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count); });
         return FinishDraw(RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count));
     }
 
@@ -1285,7 +1202,7 @@ namespace RenderSkip
             pSpriteObserver(device,type,0,count*3,count,nullptr,D3DFMT_UNKNOWN,data,stride);
         if (pSpriteObserver && (type==D3DPT_TRIANGLESTRIP || type==D3DPT_TRIANGLEFAN) && count<=65536)
             pSpriteObserver(device,type,0,count+2,count,nullptr,D3DFMT_UNKNOWN,data,stride);
-        if (decalTarget || effectTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawPrimitiveUP(device, type, count, data, stride); });
+        if (glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawPrimitiveUP(device, type, count, data, stride); });
         return FinishDraw(RealDrawPrimitiveUP(device, type, count, data, stride));
     }
 
@@ -1303,7 +1220,7 @@ namespace RenderSkip
             pDrawObserver(device, type, count);
         if (pSpriteObserver && (type == D3DPT_TRIANGLELIST || ((type==D3DPT_TRIANGLESTRIP || type==D3DPT_TRIANGLEFAN) && count<=65536)) && indices)
             pSpriteObserver(device,type,minIndex,vertices,count,indices,format,data,stride);
-        if (decalTarget || effectTarget || glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride); });
+        if (glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride); });
         return FinishDraw(RealDrawIndexedPrimitiveUP(device, type, minIndex, vertices, count, indices, format, data, stride));
     }
 
@@ -1613,7 +1530,6 @@ public:
             bFarCascadesHalfRate = iniReader.ReadInteger("PERFORMANCE", "FarCascadesHalfRate", 1) != 0;
             bMidCascadeHalfRate = iniReader.ReadInteger("PERFORMANCE", "MidCascadeHalfRate", 0) != 0;
             bTrace = iniReader.ReadInteger("DEBUG", "RenderSkipTrace", 0) != 0;
-            bSkipRage3D = iniReader.ReadInteger("DEBUG", "RayTracingSkipRage3D", 0) != 0;
             CoronaRender::pPassDropped = &DropsDraws;
             fSunLowBelow = iniReader.ReadFloat("PERFORMANCE", "SunShadowsMinElevation", 8.0f);
             // At init: the hook that fills the parameters walks the same vector
@@ -1631,7 +1547,6 @@ public:
                 bWaterReflectionWhenSeen = ini.ReadInteger("PERFORMANCE", "WaterReflectionWhenSeen", 1) != 0;
                 bFarCascadesHalfRate = ini.ReadInteger("PERFORMANCE", "FarCascadesHalfRate", 1) != 0;
                 bMidCascadeHalfRate = ini.ReadInteger("PERFORMANCE", "MidCascadeHalfRate", 0) != 0;
-                bSkipRage3D = ini.ReadInteger("DEBUG", "RayTracingSkipRage3D", 0) != 0;
                 fSunLowBelow = ini.ReadFloat("PERFORMANCE", "SunShadowsMinElevation", 8.0f);
                 nFarDivisor = uint32_t(std::max(1, ini.ReadInteger("SHADOWS", "FarCascadesResolution", 2)));
             });

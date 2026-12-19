@@ -48,16 +48,9 @@
 #include "PrepareInputs.h"
 #include "SpatialFallback.h"
 #include "gtaivscene.hpp"
-#include "scenerecorder.hpp"
 #include "renderer/materials.hpp"
 #include "renderer/view.hpp"
-#include "materialstudy.hpp"
-#include "effectstudy.hpp"
-#include "lightingstudy.hpp"
-#include "transmissionstudy.hpp"
-#include "sceneimport.hpp"
 #include "renderer_dx12.hpp"
-#include "camera_stability.hpp"
 
 using Microsoft::WRL::ComPtr;
 namespace Protocol = UpscalerProtocol;
@@ -587,22 +580,10 @@ namespace
             const auto serial = ++fog.serial;
             RequireGpu(SUCCEEDED(r.queue->Signal(fog.ready.Get(), serial)), "fog inputs");
             RequireGpu(SUCCEEDED(compute.queue->Wait(fog.ready.Get(), serial)), "fog input wait");
-            if (fog.split)
-            {
-                ID3D12CommandList* inputs[] = { fog.lightingInputs.Get() };
-                compute.queue->ExecuteCommandLists(1, inputs);
-                RequireGpu(SUCCEEDED(compute.queue->Signal(fog.lightingReady.Get(), serial)), "lighting inputs");
-            }
             ID3D12CommandList* volume[] = { fog.integrate.Get() };
             compute.queue->ExecuteCommandLists(1, volume);
             RequireGpu(SUCCEEDED(compute.queue->Signal(fog.done.Get(), serial)), "fog complete");
             r.queue->ExecuteCommandLists(1, prefix);
-            if (fog.split)
-            {
-                RequireGpu(SUCCEEDED(r.queue->Wait(fog.lightingReady.Get(), serial)), "lighting input wait");
-                ID3D12CommandList* lighting[] = { fog.shade.Get() };
-                r.queue->ExecuteCommandLists(1, lighting);
-            }
             RequireGpu(SUCCEEDED(r.queue->Wait(fog.done.Get(), serial)), "fog resolve wait");
             ID3D12CommandList* tail[] = { fog.tail.Get() };
             r.queue->ExecuteCommandLists(1, tail);
@@ -858,8 +839,6 @@ namespace
 
     struct FrameParams
     {
-        ID3D12Resource* rasterDepth = nullptr;
-        ID3D12Resource* rasterMotion = nullptr;
         ID3D12Resource* litColor = nullptr;
         ID3D12Resource* motion = nullptr;
         ID3D12Resource* mask = nullptr;
@@ -1011,7 +990,7 @@ namespace
             NVSDK_NGX_D3D12_DLSS_Eval_Params eval{};
             eval.Feature.pInColor = frame.litColor ? frame.litColor : d.Texture(Protocol::Texture::Color);
             eval.Feature.pInOutput = d.Texture(Protocol::Texture::Output);
-            eval.pInDepth = frame.rasterDepth ? frame.rasterDepth : d.Texture(Protocol::Texture::Depth);
+            eval.pInDepth = d.Texture(Protocol::Texture::Depth);
             eval.pInMotionVectors = frame.motion ? frame.motion : d.Texture(Protocol::Texture::Motion);
             eval.InJitterOffsetX = frame.jitterX;
             eval.InJitterOffsetY = frame.jitterY;
@@ -1199,7 +1178,7 @@ namespace
             dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
             dispatch.commandList = cmd;
             dispatch.color = ffxApiGetResourceDX12(frame.litColor ? frame.litColor : d.Texture(Protocol::Texture::Color), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            dispatch.depth = ffxApiGetResourceDX12(frame.rasterDepth ? frame.rasterDepth : d.Texture(Protocol::Texture::Depth), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            dispatch.depth = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Depth), FFX_API_RESOURCE_STATE_COMPUTE_READ);
             dispatch.motionVectors = ffxApiGetResourceDX12(frame.motion ? frame.motion : d.Texture(Protocol::Texture::Motion), FFX_API_RESOURCE_STATE_COMPUTE_READ);
             if (frame.mask || frame.reactive)
                 dispatch.reactive = ffxApiGetResourceDX12(frame.mask ? frame.mask : d.Texture(Protocol::Texture::Reactive), FFX_API_RESOURCE_STATE_COMPUTE_READ);
@@ -1312,7 +1291,7 @@ namespace
             prepare.cameraFar = frame.cameraFar;
             prepare.cameraFovAngleVertical = frame.cameraFovY;
             prepare.viewSpaceToMetersFactor = 1.0f;
-            prepare.depth = ffxApiGetResourceDX12(frame.rasterDepth ? frame.rasterDepth : d.Texture(Protocol::Texture::Depth), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            prepare.depth = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Depth), FFX_API_RESOURCE_STATE_COMPUTE_READ);
             prepare.motionVectors = ffxApiGetResourceDX12(frame.motion ? frame.motion : d.Texture(Protocol::Texture::Motion), FFX_API_RESOURCE_STATE_COMPUTE_READ);
             for (int i = 0; i < 3; ++i)
             {
@@ -2108,7 +2087,6 @@ namespace
 
     // -----------------------------------------------------------------------------------------------
 
-    #include "scenereplay.inl"
 
     class Helper
     {
@@ -2116,11 +2094,8 @@ namespace
         Device device;
         UpscaleInputs inputs;
         GtaIV::SceneSource gameScene;
-        RenderScene::Recorder recorder;
         uint32_t capturedEpoch = 0;
         RenderScene::DX12::Renderer<Device::Frames> renderer;
-        bool previousIndependent = false;
-        uint32_t previousSceneView = 0;
         bool rayTracingFailed = false;
         DLSS dlss;
         FSR fsr;
@@ -2136,7 +2111,6 @@ namespace
         bool logFirstDxrEvaluate = false;
         enum class DxrStartup { Compiling, FirstGather, Ready };
         DxrStartup dxrStartup = DxrStartup::Ready;
-        ULONGLONG nextCameraProgress = 0;
 
         bool Duplicate(HANDLE source, uint64_t& target)
         {
@@ -2211,7 +2185,6 @@ namespace
                 if (!(flags & Protocol::ConfigureFlags::RayTracingScene))
                 {
                     renderer.Release();
-                    recorder.Stop();
                     gameScene.Reset();
                     rayTracingFailed = false;
                 }
@@ -2448,7 +2421,6 @@ namespace
             backend = shared.ConfigureBackend;
             logFirstDxrEvaluate = (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0;
             dxrStartup = logFirstDxrEvaluate ? DxrStartup::Compiling : DxrStartup::Ready;
-            nextCameraProgress = 0;
             device.asyncGeneration = fsr.HasFrameGeneration() && (flags & Protocol::ConfigureFlags::AsyncGeneration) != 0;
             connection.Message("%s ready at %ux%u -> %ux%u%s%s", backendName, width, height, outputWidth, outputHeight,
                 !fsr.HasFrameGeneration() ? "" : (flags & Protocol::ConfigureFlags::EightBitFrames) ? ", with frame generation (8-bit frames" : ", with frame generation (16-bit frames",
@@ -2464,7 +2436,6 @@ namespace
                 RequireGpu(false, "retire ray tracing");
             RequireGpu(device.Flush(), "retire ray tracing");
             renderer.Release();
-            recorder.Stop();
             gameScene.Reset();
         }
 
@@ -2476,18 +2447,13 @@ namespace
 
             shared.Progress = Protocol::EvaluateStage::Scene;
             const auto evaluateStart = GetTickCount64();
-            const auto received=FrameQpc();
-            uint32_t serial=0, cameraSerial=0;
             if (!rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingScene))
             {
                 if (auto* packet = gameScene.Acquire(shared.GameProcessId))
                 {
-                    serial=packet->Serial;
-                    cameraSerial=packet->FrameSerial;
-                    const bool updated = packet->Serial != packet->SeenSerial;
                     const bool newEpoch = capturedEpoch != packet->Frame.SceneEpoch;
                     if (newEpoch) shared.Progress = Protocol::EvaluateStage::SceneReset;
-                    // Keep Scene::Build on the direct queue so it never contends with asyncFog/clouds
+                    // Keep Scene::Build on the direct queue so it never contends with async fog
                     // on device.compute.queue or races with single-buffered scene upload heaps.
                     auto* sceneQueue = device.queue.Get();
                     auto* waitFence = device.cpuSync ? nullptr : device.FrameFence();
@@ -2495,9 +2461,6 @@ namespace
                     const bool available = renderer.Update(*packet,device.device.Get(),sceneQueue,Log,
                         dxrStartup == DxrStartup::Compiling,waitFence,waitVal);
                     if (newEpoch) shared.Progress = Protocol::EvaluateStage::Scene;
-                    recorder.Observe(*packet,dynamicResolution ? shared.RenderWidth : width,
-                        dynamicResolution ? shared.RenderHeight : height,updated,
-                        newEpoch,shared.LogPath,Log);
                     capturedEpoch = packet->Frame.SceneEpoch;
                     if (!available) ReleaseFailedRayTracing();
                 }
@@ -2532,10 +2495,9 @@ namespace
 
             using T = Protocol::Texture;
             const auto* rtFrame = renderer.Frame();
-            const bool independent = renderer.IndependentCameraRequested();
             const bool runRtReflections = !rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
                 renderer.Ready() && device.Texture(T::RtReflection) &&
-                (independent || (device.Texture(T::RtNormal) && device.Texture(T::RtSpecular)));
+                device.Texture(T::RtNormal) && device.Texture(T::RtSpecular);
             const bool dxrFrame = runRtReflections && rtFrame &&
                 (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::Enabled);
             const bool logDxrEvaluate = logFirstDxrEvaluate && dxrFrame;
@@ -2546,93 +2508,54 @@ namespace
             const bool sideOutputs = native && shared.NativeSideOutputs;
             RenderScene::DX12::Result rendered;
             ID3D12Resource* reflected = nullptr;
-            const bool traceCamera=dxrFrame && independent && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::Profile);
-            const auto beginSlot=traceCamera?FrameQpc():0;
             auto cmd = device.BeginFrame(Device::Work::Evaluate);
-            const auto acquired=traceCamera?FrameQpc():0;
-            if (traceCamera) device.direct.trace[device.direct.frame].id=frame.frameId;
             device.Stamp(cmd);
             shared.Progress = Protocol::EvaluateStage::Lighting;
             const auto reflectionsStart = GetTickCount64();
             device.Transition(cmd, true, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
             if (runRtReflections)
             {
-                if (independent) device.Transition(cmd, true, { T::RtReflection });
-                else device.Transition(cmd, true, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
+                device.Transition(cmd, true, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
                 const bool traceStorefronts = rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::Storefronts) &&
                     renderer.HasStorefronts();
                 auto glass = traceStorefronts ? device.Texture(T::RtGlassReflection) : nullptr;
-                auto glassColor = (independent ? (shared.CameraLayers & Protocol::CameraLayer::Effects) != 0 :
+                auto glassColor = (
                     rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasGlassSceneColor))
                     ? device.Texture(T::RtGlassSceneColor) : nullptr;
                 if (glass)
                     device.Transition(cmd, true, { T::RtGlassReflection });
                 if (glassColor)
                     device.Transition(cmd, true, { T::RtGlassSceneColor });
-                auto diffuse = (independent ? (shared.CameraLayers & Protocol::CameraLayer::Decals) != 0 :
+                auto diffuse = (
                     rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasDiffuse))
                     ? device.Texture(T::RtDiffuse) : nullptr;
                 if (diffuse)
                     device.Transition(cmd, true, { T::RtDiffuse });
                 auto environment = shared.Environment[3] > 0.f ? device.Texture(T::RtEnvironment) : nullptr;
                 if (environment) device.Transition(cmd, true, { T::RtEnvironment });
-                auto material = !independent && shared.HasRtMaterial ? device.Texture(T::RtMaterial) : nullptr;
+                auto material = shared.HasRtMaterial ? device.Texture(T::RtMaterial) : nullptr;
                 if (material) device.Transition(cmd, true, { T::RtMaterial });
-                auto water = !independent && rtFrame && rtFrame->Water ? device.Texture(T::RtWater) : nullptr;
+                auto water = rtFrame && rtFrame->Water ? device.Texture(T::RtWater) : nullptr;
                 if (water) device.Transition(cmd, true, { T::RtWater });
                 RenderScene::DX12::ScreenInputs screen{};
-                if (!independent)
-                {
-                    screen.color = device.Texture(T::Color);
-                    screen.depth = device.Texture(T::Depth);
-                    screen.normal = device.Texture(T::RtNormal);
-                    screen.specular = device.Texture(T::RtSpecular);
-                    screen.ssr = device.Texture(T::RtSsr);
-                    screen.glassColor = glassColor;
-                    screen.diffuse = diffuse;
-                    screen.material = material;
-                    screen.water = water;
-                    screen.environment = environment;
-                    screen.environmentView = shared.Environment;
-                    screen.motion = device.Texture(T::Motion);
-                    screen.reactive = frame.reactive ? device.Texture(T::Reactive) : nullptr;
-                }
-                auto hudOverlay = shared.HasRtHudOverlay ? device.Texture(T::RtHudOverlay) : nullptr;
-                if (hudOverlay) device.Transition(cmd, true, { T::RtHudOverlay });
+                screen.color = device.Texture(T::Color);
+                screen.depth = device.Texture(T::Depth);
+                screen.normal = device.Texture(T::RtNormal);
+                screen.specular = device.Texture(T::RtSpecular);
+                screen.ssr = device.Texture(T::RtSsr);
+                screen.glassColor = glassColor;
+                screen.diffuse = diffuse;
+                screen.material = material;
+                screen.water = water;
+                screen.environment = environment;
+                screen.environmentView = shared.Environment;
+                screen.motion = device.Texture(T::Motion);
+                screen.reactive = frame.reactive ? device.Texture(T::Reactive) : nullptr;
                 RenderScene::DX12::Targets targets{frame.width,frame.height,
-                    native ? device.Texture(T::Output) : nullptr,device.Texture(T::RtReflection),glass,hudOverlay};
-                if (independent && environment)
-                {
-                    targets.environment = environment;
-                    targets.environmentView = shared.Environment;
-                }
-                if (independent && shared.CameraLayers)
-                {
-                    targets.layerDepth = device.Texture(T::Depth);
-                    if (shared.CameraLayers & Protocol::CameraLayer::Sky) targets.background = device.Texture(T::Color);
-                    targets.decalLayer = diffuse;
-                    targets.effectLayer = glassColor;
-                    if (diffuse && (shared.CameraLayers & Protocol::CameraLayer::Gloss))
-                    {
-                        targets.decalGloss = device.Texture(T::RtSpecular);
-                        device.Transition(cmd,true,{T::RtSpecular});
-                    }
-                    if (shared.CameraLayers & Protocol::CameraLayer::Cutouts)
-                    {
-                        targets.coverageLayer = device.Texture(T::RtNormal);
-                        targets.layerMotion = device.Texture(T::Motion);
-                        device.Transition(cmd,true,{T::RtNormal});
-                    }
-                }
-                device.fog.ticksPerMs = device.compute.ticksPerMs;
+                    native ? device.Texture(T::Output) : nullptr,device.Texture(T::RtReflection),glass};
                 rendered = renderer.Render(cmd,device.direct.frame,targets,Log,
-                    independent ? nullptr : &screen,device.compute.queue ? &device.fog : nullptr);
-                if (independent && (rendered.failed || (!rendered.pending && frame.frameId % 600 == 0)))
-                    device.ReportVideoMemory();
+                    screen,device.compute.queue ? &device.fog : nullptr);
                 frame.litColor = rendered.color;
-                if (targets.coverageLayer) device.Transition(cmd,false,{T::RtNormal});
-                if (targets.decalGloss) device.Transition(cmd,false,{T::RtSpecular});
-                if (hudOverlay) device.Transition(cmd, false, { T::RtHudOverlay });
                 if (environment) device.Transition(cmd, false, { T::RtEnvironment });
                 if (water) device.Transition(cmd, false, { T::RtWater });
                 if (material) device.Transition(cmd, false, { T::RtMaterial });
@@ -2643,29 +2566,7 @@ namespace
                     device.Transition(cmd, false, { T::RtGlassSceneColor });
                 if (glass)
                     device.Transition(cmd, false, { T::RtGlassReflection });
-                if (independent) device.Transition(cmd, false, { T::RtReflection });
-                else device.Transition(cmd, false, { T::RtNormal, T::RtReflection, T::RtSsr });
-            }
-            // The optional PSO can become ready several frames after the
-            // request. Reset on the actual colour switch in both directions.
-            const uint32_t sceneView = rendered.view;
-            const bool independentActive = independent && sceneView;
-            if (sceneView != previousSceneView || independentActive != previousIndependent)
-            {
-                frame.reset = true;
-                previousSceneView = sceneView;
-                previousIndependent = independentActive;
-                Log("DXR primary scene view %s (mode %u, independent %u)", sceneView ? "active" : "off",
-                    sceneView,unsigned(independentActive));
-            }
-            if (!native && sceneView >= RayTracingSceneProtocol::RasterView)
-            {
-                frame.rasterDepth = rendered.depth;
-                frame.rasterMotion = rendered.motion;
-                frame.motion = frame.rasterMotion;
-                frame.reactive = false;
-                renderer.TransitionLighting(cmd,frame.rasterDepth,true);
-                renderer.TransitionLighting(cmd,frame.rasterMotion,true);
+                device.Transition(cmd, false, { T::RtNormal, T::RtReflection, T::RtSsr });
             }
             if (inputs.Available())
             {
@@ -2673,7 +2574,7 @@ namespace
                 inputs.Dispatch(device, cmd, frame, reflected, false);
                 if (reflected) renderer.TransitionLighting(cmd, reflected, false);
             }
-            if (runRtReflections && !independent) device.Transition(cmd, false, { T::RtSpecular });
+            if (runRtReflections) device.Transition(cmd, false, { T::RtSpecular });
             device.Stamp(cmd);
             if (logDxrEvaluate) Log("DXR first Evaluate: inputs recorded, starting backend dispatch");
             shared.Progress = Protocol::EvaluateStage::Backend;
@@ -2704,12 +2605,7 @@ namespace
                 generationStats.prepareGaps += preparedFrameId != 0 && frame.frameId != preparedFrameId + 1;
                 generationStats.hudLess += frame.hudLess;
             }
-            if (frame.motion && frame.motion != frame.rasterMotion) inputs.Transition(cmd, false);
-            if (frame.rasterDepth)
-            {
-                renderer.TransitionLighting(cmd,frame.rasterDepth,false);
-                renderer.TransitionLighting(cmd,frame.rasterMotion,false);
-            }
+            if (frame.motion) inputs.Transition(cmd, false);
             if (!native && frame.litColor)
                 renderer.TransitionLighting(cmd, frame.litColor, false);
             preparedFrameId = frame.frameId;
@@ -2724,7 +2620,7 @@ namespace
                 device.direct.stampCounts[device.direct.frame] = 0;
                 cmd = device.BeginFrame(Device::Work::Evaluate);
                 frame.litColor = nullptr;
-                frame.rasterDepth = frame.rasterMotion = frame.motion = nullptr;
+                frame.motion = nullptr;
                 device.Transition(cmd, true, { T::Color, T::Output });
                 inputs.Dispatch(device, cmd, frame, nullptr, true);
                 device.Transition(cmd, false, { T::Color, T::Output });
@@ -2741,30 +2637,12 @@ namespace
             if (logDxrEvaluate) Log("DXR first Evaluate: backend result %d, submitting frame", int(evaluated));
             shared.Progress = Protocol::EvaluateStage::Submit;
             const auto submitStart = GetTickCount64();
-            const auto submitting=traceCamera?FrameQpc():0;
             // Answered once the output is in the shared texture
             if (device.cpuSync)
                 evaluated = device.SubmitFrameAndWait() && evaluated;
             else
                 // The fence always advances, so the game can rely on the values it waits for
                 device.SubmitFrame(shared.WaitValue, shared.SignalValue, true);
-            if (traceCamera)
-                Log("DX12 helper_id=%llu frame=%u epoch=%u serial=%u camera_serial=%u input=%llu output=%llu received=%lld begin_slot=%lld acquired=%lld submitting=%lld submitted=%lld cpu_sync=%u success=%u",
-                    frame.frameId,rtFrame->FrameIndex,rtFrame->SceneEpoch,serial,cameraSerial,shared.WaitValue,shared.SignalValue,
-                    received,beginSlot,acquired,submitting,FrameQpc(),unsigned(device.cpuSync),unsigned(evaluated));
-            // A completed Evaluate acknowledges submission only. While switching
-            // cameras, sample the actual shared fences without waiting on either.
-            if (dxrFrame && independent && rendered.pending && !device.cpuSync)
-            {
-                if (submitStart >= nextCameraProgress)
-                {
-                    Log("DX12 camera pending mode %u frame %llu: input %llu/%llu output %llu/%llu",
-                        rtFrame->Fx.Debug,frame.frameId,device.inputFence->GetCompletedValue(),shared.WaitValue,
-                        device.outputFence->GetCompletedValue(),shared.SignalValue);
-                    nextCameraProgress = submitStart+1000;
-                }
-            }
-            else nextCameraProgress = 0;
             // A cleared reflection while PSOs compile is a successful upscale,
             // but the first actual dispatch still needs the startup watchdog.
             // During this handshake the game has not queued its output wait.
@@ -2797,7 +2675,6 @@ namespace
                     }
                 }
             }
-            if (evaluated) renderer.ConfirmSubmission(rendered);
             shared.Progress = dxrStartup != DxrStartup::Ready && shared.DXRAvailable
                 ? Protocol::EvaluateStage::FinishWithoutScene : Protocol::EvaluateStage::Finish;
             const auto end = GetTickCount64();
@@ -3135,7 +3012,6 @@ namespace
             fsr.Shutdown();
             inputs = {};
             device.ReleaseTextures();
-            recorder.Close();
             Log("Helper stopped");
             std::lock_guard lock(logMutex);
             if (gLog) fclose(gLog);
@@ -3150,25 +3026,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     int argc = 0;
     auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 1;
-    if (argc >= 2 && (std::wstring_view(argv[1]) == L"--scene-replay" ||
-                      std::wstring_view(argv[1]) == L"--scene-benchmark" ||
-                      std::wstring_view(argv[1]) == L"--scene-stability" ||
-                      std::wstring_view(argv[1]) == L"--scene-trajectory" ||
-                      std::wstring_view(argv[1]) == L"--scene-startup" ||
-                      std::wstring_view(argv[1]) == L"--scene-converged" ||
-                      std::wstring_view(argv[1]) == L"--scene-reference" ||
-                      std::wstring_view(argv[1]) == L"--scene-blas-study" ||
-                      std::wstring_view(argv[1]) == L"--scene-lod-sweep" ||
-                      std::wstring_view(argv[1]) == L"--scene-geometry" ||
-                      std::wstring_view(argv[1]) == L"--scene-preview" ||
-                      std::wstring_view(argv[1]) == L"--scene-demo" ||
-                      std::wstring_view(argv[1]) == L"--scene-import" ||
-                      std::wstring_view(argv[1]) == L"--scene-info"))
-    {
-        const int result = SceneReplay::Command(argc,argv,&GtaIV::UpgradeArchive,RayTracingSceneProtocol::TickerStyle);
-        LocalFree(argv);
-        return result;
-    }
     if (argc < 3 || std::wstring_view(argv[1]) != Protocol::ArgumentName)
     {
         LocalFree(argv);

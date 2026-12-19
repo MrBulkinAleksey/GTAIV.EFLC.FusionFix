@@ -2527,7 +2527,6 @@ public:
             AddRow(category, "RTAO", "PREF_RT_AO", 2, toggle);
             AddRow(category, "RTWater", "PREF_RT_WATER_FX", 2, toggle);
             AddRow(category, "RTFog", "PREF_RT_FOG", 2, toggle);
-            AddRow(category, "RTGeometry", "PREF_RT_GEOMETRY", 2, toggle);
             AddRow(category, "FF_RT_QUALITY", "PREF_RT_QUALITY", 4, "MENU_DISPLAY_RT_QUALITY");
         }
 
@@ -2558,7 +2557,6 @@ public:
             AddRow(category, "SSR Debug", "PREF_SSR_DEBUG", 11, "MENU_DISPLAY_SSR_DEBUG");
             AddRow(category, "SSRFullDepth", "PREF_SSR_FULL_DEPTH", 2, toggle);
             AddEmptyLine(category);
-            AddRow(category, "RTGeomDebug", "PREF_RT_GEOM_DBG", 2, toggle);
             AddRow(category, "GroundDebug", "PREF_GROUND_DEBUG", 2, toggle);
             AddRow(category, "WetGroundDebug", "PREF_WET_GROUND_DEBUG", 3, "MENU_DISPLAY_WET_DEBUG");
             AddRow(category, "CloudShDebug", "PREF_CLOUD_SHADOWS_DEBUG", 3, "MENU_DISPLAY_CLOUD_SH_DEBUG");

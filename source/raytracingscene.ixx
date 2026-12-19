@@ -240,8 +240,6 @@ namespace
     {
         std::shared_ptr<const std::vector<Instance>> world;
         std::shared_ptr<const WindowList> windows;
-        uint32_t enclosedInterior = 0;
-        int enclosedRoom = 0;
         uint32_t swapRevision = 0;
         size_t worldCount = 0;
         size_t poseBytes = 0;
@@ -259,7 +257,6 @@ namespace
         uint32_t sceneEpoch = 0;
         bool includeBuildings = true;
         bool hidePlayerHead = false;
-        RayTracingSceneProtocol::WaterGrid water{}, nearWater{};
     };
 
     // These are the same RAGE drawable and buffer layouts used by ShadowMeshMerge. Copy the CPU data retained for
@@ -278,36 +275,6 @@ namespace
     constexpr float DetailedTextureRadiusSquared = 120.0f * 120.0f;
     constexpr float DetailedBuildingRadiusSquared = 100.0f * 100.0f;
 
-    std::mutex farHorizonMutex;
-    struct FarHorizonData
-    {
-        std::vector<Protocol::FarVertex> vertices;
-        std::vector<uint32_t> indices;
-        uint32_t serial = 0;
-        uint64_t lastBuild = 0;
-        float centre[3]{};
-    } farHorizonData;
-
-    // CPU-only transformed vertices of the last packed horizon. Entries
-    // retain no streamed pointers. A new mesh ID or transform dirties one part.
-    struct HorizonPart
-    {
-        uint64_t meshId = 0;
-        float rows[3][4]{};
-        std::vector<Protocol::FarVertex> vertices;
-    };
-    using HorizonSector = std::unordered_map<uintptr_t,std::vector<HorizonPart>>;
-    std::unordered_map<uint64_t,HorizonSector> horizonSectors;
-
-    uint32_t PackFarNormal10(float nx, float ny, float nz)
-    {
-        auto q = [](float v) -> uint32_t {
-            const int s = std::clamp(int(std::round(v * 511.0f)), -511, 511);
-            return static_cast<uint32_t>(s & 0x3FF);
-        };
-        return q(nx) | (q(ny) << 10u) | (q(nz) << 20u);
-    }
-
     // The game thread publishes an immutable copy for the render thread, independent of streamed resource lifetime.
     std::atomic<std::shared_ptr<const Snapshot>> published;
     std::atomic<bool> reflectionsEnabled{ false };
@@ -316,10 +283,7 @@ namespace
     std::atomic<float> activeRadius{ 200.0f };
     std::atomic<bool> traceBuildings{ true };
     std::atomic<bool> profileRays{ false };
-    std::atomic<uint32_t> hybridBudgetMs{20}, pathBudgetMs{24};
-    std::atomic<uint32_t> cameraSampling{Protocol::CameraSampling::Interactive};
-    std::atomic<uint32_t> recordFrames{0};
-    std::atomic<uint32_t> disabledOptimizations{ 0 }, disabledQuality{ 0 }, disabledRaster{ 0 };
+    std::atomic<uint32_t> disabledOptimizations{ 0 }, disabledQuality{ 0 };
     std::atomic<bool> legacyFog{ false };
     std::atomic<uint32_t> blasBudgetMiB{ Protocol::DefaultBlasBudgetMiB };
     bool debugSceneLog = false;
@@ -334,7 +298,6 @@ namespace
 
     // Render-thread frame parameters set by Temporal right before Upscaler::Evaluate.
     Protocol::FrameData currentFrame{};
-    uint32_t currentRasterOptions = 0;
 
     struct PriorityPlane
     {
@@ -352,7 +315,6 @@ namespace
     {
         PriorityFrustum frustum;
         Vector eye{};
-        bool independent = false;
         bool interior = false;
         bool storefronts = false;
         bool adaptive = false;
@@ -508,7 +470,6 @@ namespace
         uint32_t dummyObjects = 0;
         uint32_t lodParents = 0;
         uint32_t buildingsReplacedByLod = 0;
-        uint32_t enclosedInterior = 0;
         GtaIV::BuildingSwaps swaps;
         bool includeBuildings = true;
         bool valid = false;
@@ -1762,7 +1723,6 @@ namespace
         camera.eye = { frame.EyePosition[0], frame.EyePosition[1], frame.EyePosition[2] };
         if (!std::isfinite(Dot(camera.eye, camera.eye)))
             return {};
-        camera.independent = Protocol::IndependentCamera(frame.Fx.Debug,currentRasterOptions);
         camera.interior = frame.InteriorFactor >= 0.99f;
         camera.water = frame.Water != 0;
         camera.adaptive = (frame.Flags & Protocol::ReflectionFlags::Adaptive) != 0;
@@ -4024,24 +3984,6 @@ namespace
 
     uintptr_t SceneCEBase();
 
-    // CDrawSLODPedDC (CE 0x8dd8b0 -> 0xab7ff0) resolves one rigid
-    // drawable from a shared dictionary. Both globals may be unloaded.
-    std::vector<PedMesh> ReadDistantPed(uint64_t now, Stats& stats)
-    {
-        const auto base = SceneCEBase();
-        if (!base || !pDwdStoreGlobal) return {};
-        const auto info = Read<uintptr_t>(base+0x110e0d8);
-        const auto hash = Read<uint32_t>(base+0x110e1bc);
-        if (!info || !hash) return {};
-        const auto drawable = LookupInDictionary(LookupDwd(Read<int32_t>(info+0x78)),hash);
-        if (!drawable) return {};
-        std::vector<PedMesh> result;
-        for (auto& m : ReadMeshes(drawable,UINT16_MAX,now,stats,false,DrawableMeshes::Ped))
-            if (!m->decal && !m->emissive && !m->storefront)
-                result.push_back({std::move(m),0});
-        return result;
-    }
-
     struct PedPose
     {
         uintptr_t worldMatrices = 0;
@@ -4932,7 +4874,7 @@ namespace
     void ObserveSprites(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, UINT first, UINT vertices, UINT triangles,
         const void* indices, D3DFORMAT format, const void* data, UINT stride)
     {
-        if (RenderSkip::decalTarget || !reflectionsEnabled.load(std::memory_order_relaxed) || !data || stride < 28 || stride > 256 ||
+        if (!reflectionsEnabled.load(std::memory_order_relaxed) || !data || stride < 28 || stride > 256 ||
             !triangles || triangles > 65536 || spriteDraws.size() >= Protocol::MaxBillboards ||
             (indices && format != D3DFMT_INDEX16 && format != D3DFMT_INDEX32)) return;
         auto* real = RageDirect3DDevice9::RealDevice(device);
@@ -4961,7 +4903,7 @@ namespace
         if (FAILED(real->GetRenderState(D3DRS_ALPHABLENDENABLE,&blend)) || !blend ||
             FAILED(real->GetRenderState(D3DRS_SRCBLEND,&src)) ||
             FAILED(real->GetRenderState(D3DRS_BLENDOP,&op)) || op != D3DBLENDOP_ADD) return;
-        uint32_t flags = (RenderSkip::effectTarget ? B::Covered : 0u) |
+        uint32_t flags =
             (isSprite ? B::SoftDepth | B::Lit : B::Triangle | B::Lit);
         if ((dst == D3DBLEND_SRCCOLOR && src == D3DBLEND_ZERO) || (dst == D3DBLEND_ZERO && src == D3DBLEND_DESTCOLOR))
             flags = (flags & ~B::Lit) | B::Multiply;
@@ -5119,10 +5061,9 @@ namespace
     }
 
 #include "dxrparticles.inl"
-#include "dxrdistant.inl"
 
     void FillSprites(Protocol::FrameData& out, const std::vector<rage::CLightSource>& submitted,
-        std::span<const Protocol::Light> apertures, std::span<const Protocol::Light> lights,
+        std::span<const Protocol::Light> lights,
         std::span<const SirenPosition> emitters)
     {
         namespace Sprites = RenderScene::ReflectionSprites;
@@ -5170,7 +5111,7 @@ namespace
                 const uint32_t idx = billboardCount++;
                 auto& b = link.shared->Billboards[idx];
                 b = s;
-                BindEffectTexture(idx,{it->d3dTex,it->texW,it->texH},Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions));
+                BindEffectTexture(idx,{it->d3dTex,it->texW,it->texH},false);
             }
             if ((s.Flags & Protocol::BillboardFlags::Triangle) || fx.Particles >= 56 || distance2(s.Position,out.EyePosition) > 60.f*60.f) continue;
             bool duplicate = false;
@@ -5186,24 +5127,6 @@ namespace
                 Sprites::Add(out,particle,s.Size[0],s.Size[1]);
             }
         }
-        // The camera uses depth-tested, directional apertures. Retain the
-        // original projection sprites for secondary rays around the vehicle.
-        const bool cameraLamps = link.shared && Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions);
-        if (cameraLamps)
-        {
-            for (const auto& aperture : apertures)
-            {
-                Protocol::Billboard pair[2]{};
-                const unsigned count = Protocol::HeadlightSprites(aperture,out.EyePosition,pair);
-                if (billboardCount+count > Protocol::MaxBillboards) break;
-                for (unsigned j=0; j<count; ++j)
-                {
-                    link.shared->Billboards[billboardCount] = pair[j];
-                    BindEffectTexture(billboardCount++,{},false);
-                }
-            }
-        }
-        DistantTraffic::Append(out,billboardCount);
         if (link.shared) link.shared->BillboardCount = billboardCount;
         const auto captured = fx.Particles;
         capturedSpriteCount = captured;
@@ -5238,7 +5161,7 @@ namespace
             {
                 s.Radius = 0.26f;
                 s.Opacity = 0.65f;
-                append(s,cameraLamps);
+                append(s,false);
             }
         }
         std::lock_guard lock(coronaLock);
@@ -5403,8 +5326,6 @@ namespace
         if (drawnLightFrame != out.FrameIndex)
             drawnLights.clear();
         const size_t drawn = drawnLights.size();
-        const uint32_t enclosed = snapshot && out.InteriorFactor >= 0.99f &&
-            Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions) ? snapshot->enclosedInterior : 0;
         static std::vector<Protocol::Light> lights;
         lights.assign(drawnLights.begin(), drawnLights.end());
         static const std::vector<rage::CLightSource> empty;
@@ -5453,9 +5374,7 @@ namespace
             Protocol::Light light{};
             // Keep every light actually drawn by the game. In a closed room
             // supplement that list only from the active room.
-            const bool local = enclosed ?
-                (source.mFlags & rage::LF_INTERIOR) && source.mInteriorIndex == int32_t(enclosed) &&
-                    source.mRoomIndex == snapshot->enclosedRoom :
+            const bool local =
                 (source.mFlags & rage::LF_EXTERIOR) != 0;
             if (!ConvertLight(&source, light) || (!local && !isFlash(light)) ||
                 std::ranges::any_of(lights, [&](const auto& existing) { return sameSource(light, existing); }))
@@ -5476,13 +5395,7 @@ namespace
                     light.HalfSpacing = 0.0f;
                     ++emergency;
                 }
-        static std::vector<Protocol::Light> apertures;
-        apertures.clear();
-        if (Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions))
-            for (auto& light : lights)
-                if (light.Flags & Protocol::LightFlags::Vehicle)
-                    apertures.push_back(snapshot ? Protocol::BindVehicleLamps(light,snapshot->lamps) : light);
-        FillSprites(out,submitted,apertures,lights,matched && emergency ?
+        FillSprites(out,submitted,lights,matched && emergency ?
             std::span<const SirenPosition>(renderedScene.emitters) : std::span<const SirenPosition>{});
         out.PostFxGrade[3] = screenFadeAlpha.load(std::memory_order_relaxed);
         out.PostFxScreen[3] = damageVignette.load(std::memory_order_relaxed);
@@ -5559,8 +5472,6 @@ namespace
             }
             return key;
         };
-        const bool budgetWindows=out.Fx.Debug==21u && Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions) &&
-            !(currentRasterOptions & Protocol::RasterDisable::FarEmitters) && camera.frustum.count;
         auto score = [&](const Protocol::Light& l)
         {
             const float x = eye.x - l.Position[0], y = eye.y - l.Position[1], z = eye.z - l.Position[2];
@@ -5579,14 +5490,6 @@ namespace
             const bool reflected=std::ranges::any_of(glass,[&](const auto& plane) { return bounds.Intersects(plane); });
             if (visible) weight *= 1.25f;
             if (reflected) weight *= 1.6f;
-            // Provisional outdoor point fills are matched to actual panes
-            // after admission. Only break overflow ties in favour of local
-            // receivers. Preserve camera and planar reflection coverage.
-            if (budgetWindows && !visible && !reflected && (l.Flags & Protocol::LightFlags::Window))
-            {
-                const float gap=std::abs(z)-r;
-                weight*=1.f-0.8f*std::clamp((gap-12.f)/24.f,0.f,1.f);
-            }
             return weight * std::sqrt((std::max)(power, 0.0f)) / (1.0f + d2 * l.InverseRadius * l.InverseRadius);
         };
         static std::vector<std::pair<float, size_t>> ranked;
@@ -5602,12 +5505,6 @@ namespace
                 if (key && std::binary_search(selected.begin(),selected.end(),key)) s *= 1.15f;
             }
             if (light.Flags & Protocol::LightFlags::DxrContact) s = FLT_MAX;
-            else if ((light.Flags & Protocol::LightFlags::FixedSource) && Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions))
-            {
-                const Vector delta = eye-Vector{light.Position[0],light.Position[1],light.Position[2]};
-                const float d2 = Dot(delta,delta);
-                if (d2 < 40.f*40.f) s = 1.e6f/(1.f+d2);
-            }
             ranked.emplace_back(std::isfinite(s) ? -s : 0.0f, i);
         }
         std::partial_sort(ranked.begin(), ranked.begin() + Protocol::MaxLights, ranked.end());
@@ -5628,14 +5525,6 @@ namespace
         lastPosePriority.clear();
         nextPosePriority.clear();
         staticCache = {};
-        horizonSectors.clear();
-        {
-            std::lock_guard lock(farHorizonMutex);
-            farHorizonData.vertices.clear();
-            farHorizonData.indices.clear();
-            farHorizonData.lastBuild = 0;
-            ++farHorizonData.serial;
-        }
         cacheUsage = {};
         {
             std::lock_guard lock(lightMutex);
@@ -5772,61 +5661,6 @@ namespace
         }
     }
 
-    // Complete Edition layouts and the distinction between room zero and
-    // an unloaded interior are documented in tools/ce_interior_portals.md.
-    // Unknown layouts and disagreeing player/camera contexts keep the city.
-    uint32_t EnclosedInterior(const PriorityCamera& camera, uintptr_t ped, int& enclosedRoom)
-    {
-        namespace IV = GtaIV::InteriorVisibility;
-        if (!camera.independent || !camera.interior || !ped || cinematicKey.load()) return 0;
-        const auto base = SceneCEBase();
-        if (!base) return 0;
-        const auto object = Read<uintptr_t>(base+0xeb41a4);
-        const int room = Read<int>(base+0xc3b110);
-        if (!object || room <= 0 || room >= 63 || Read<uintptr_t>(ped+0xb0) != object ||
-            Read<int>(ped+0xb8) != room || !Read<uint8_t>(object+0x73)) return 0;
-
-        const auto pool = Read<uintptr_t>(base+0xefb214);
-        uint32_t layout[4];
-        if (!Copy(layout,pool,sizeof(layout)) || !layout[0] || !layout[1] || layout[3] != 0x160u ||
-            object < layout[0] || (object-layout[0])%layout[3]) return 0;
-        const auto slot = (object-layout[0])/layout[3];
-        uint8_t generation;
-        if (slot >= layout[2] || slot > 0x7fffu || !Copy(&generation,layout[1]+slot,1) || (generation&0x80)) return 0;
-        const uint32_t handle = (slot<<8) | generation;
-        const auto model = Read<uint16_t>(object+0x2e);
-        if (!handle || !model || model >= ModelCount) return 0;
-        const auto info = EntityClass::ModelInfo(model);
-        const auto descriptor = Read<uintptr_t>(info+0x70);
-        const auto rooms = Read<int>(descriptor+8);
-        const auto count = Read<uint32_t>(descriptor+12);
-        const auto world = Read<uintptr_t>(object+0x80);
-        const auto definitions = Read<uintptr_t>(base+0xc4578c);
-        uint32_t first;
-        std::array<IV::Portal,32> portals;
-        if (rooms <= room || rooms > 63 || !count || count > portals.size() ||
-            count != Read<uint16_t>(object+0x84) || !world || !definitions ||
-            !Copy(&first,descriptor+0x1c,sizeof(first)) || first > 65535) return 0;
-        for (uint32_t i = 0; i < count; ++i)
-        {
-            const auto def = definitions+(first+i)*0x60u;
-            auto& p = portals[i];
-            if (!Copy(&p.a,def+0x40,4) || !Copy(&p.b,def+0x44,4) ||
-                !Copy(&p.corners,world+i*0x60u,sizeof(p.corners))) return 0;
-        }
-        const IV::Point eye{camera.eye.x,camera.eye.y,camera.eye.z};
-        std::array<IV::Plane,5> view{};
-        for (size_t i = 0; i < camera.frustum.count; ++i)
-        {
-            const auto& plane = camera.frustum.planes[i];
-            view[i] = {{plane.normal.x,plane.normal.y,plane.normal.z},plane.offset};
-        }
-        if (!IV::Enclosed(eye,room,rooms,{portals.data(),count},{view.data(),camera.frustum.count},
-            staticCache.enclosedInterior == handle)) return 0;
-        enclosedRoom = room;
-        return handle;
-    }
-
     void Collect(uint64_t now, const float centre[3], uintptr_t playerPed)
     {
         static const CpuScopes::Id collectId("DXR.Collect");
@@ -5877,16 +5711,13 @@ namespace
             camera = priorityCamera;
             if (camera.adaptive) casters = priorityCasters;
         }
-        int enclosedRoom = 0;
-        const uint32_t enclosed = includeBuildings ? EnclosedInterior(camera,playerPed,enclosedRoom) : 0;
-        const bool enclosureChanged = staticCache.enclosedInterior != enclosed;
         const auto game = SceneCEBase();
         GtaIV::BuildingSwaps::Table swaps{};
         const bool swapsChanged = includeBuildings && game && Copy(&swaps,game+0xdd9110,sizeof(swaps)) &&
             staticCache.swaps.Update(swaps,[](uint32_t entity) { return Read<uint32_t>(entity+0x4c); });
         if (debugSceneLog && swapsChanged)
             FusionLog::Write("RayTracing","Buildings","Model swap table changed, revision %u\n",staticCache.swaps.revision);
-        const bool refreshStatic = rulesChanged || !staticCache.valid || swapsChanged || enclosureChanged ||
+        const bool refreshStatic = rulesChanged || !staticCache.valid || swapsChanged ||
             staticCache.includeBuildings != includeBuildings ||
             (now - staticCache.lastRefresh >= 500) ||
             (dxC * dxC + dyC * dyC + dzC * dzC > 12.0f * 12.0f) ||
@@ -5924,11 +5755,9 @@ namespace
         // streaming can replace a drawable even when the model index is stable.
         static std::vector<Candidate> staticCandidates;
         staticCandidates.clear();
-        static std::vector<Candidate> farCandidates;
-        farCandidates.clear();
         static std::array<Model, ModelCount> models{};
         std::bitset<ModelCount> seenModels;
-        const bool independentView = radius > 250.0f;
+        const bool extendedRange = radius > 250.0f;
         // Extrapolate the last two camera samples by 0.8 seconds. Ignore
         // teleports and clamp the extra working set on fast vehicles.
         float predicted[] = {centre[0],centre[1],centre[2]};
@@ -5947,11 +5776,6 @@ namespace
                 movingView = true;
             }
         }
-        // Bridge the gap to the native distant traffic fade. Only the
-        // independent camera needs the additional visible pool vehicles.
-        const auto ce = camera.independent ? SceneCEBase() : 0;
-        const float fadeEnd = ce ? Read<float>(ce+0xc56444) : 0.f;
-        const float vehicleRadius = (std::min)(radius,fadeEnd >= 100.f && fadeEnd <= 600.f ? fadeEnd : 325.f);
         const float nonBuildingRadius = (std::min)(radius, 100.0f);
         const float decalRadius = (std::min)(radius, 120.0f);
         // Collection is centred on the player and cached while the camera can move around them.
@@ -5969,7 +5793,6 @@ namespace
             float maxBox[3];
         };
         std::vector<VehicleBounds> vehicleBounds;
-        uint32_t exteriorSkipped = 0;
         auto* buildingPool = CBuilding::GetBuildingPool();
         auto* animatedPool = SceneCEBase() ? CBuilding::AnimatedPool() : nullptr;
         enum class Collection { Dynamic, Static, MovingRoot };
@@ -5978,16 +5801,6 @@ namespace
             uint16_t index;
             if (!Copy(&index, entity + 0x2e, sizeof(index)) || index >= ModelCount)
                 return;
-            // The exterior shell can intersect an occupied room, even when
-            // the shell is fully opaque. Keep the entire interior, including
-            // limbo (room zero), animated props and doorways. Test before
-            // ranking, distant skyline selection and parent LOD grouping.
-            if (enclosed && collection == Collection::Static && animatedHandle < 0 &&
-                (flags & Protocol::InstanceFlags::Building) && Read<uint32_t>(entity+0x48) == UINT32_MAX)
-            {
-                ++exteriorSkipped;
-                return;
-            }
             auto& model = models[index];
             if (!seenModels[index])
             {
@@ -6013,7 +5826,7 @@ namespace
             if (collection == Collection::Static && (flags & Protocol::InstanceFlags::Building) && animatedHandle < 0 && model.movingRoot)
             {
                 // Remember even distant roots. A cached world-space copy in either the
-                // static TLAS or the horizon would survive at an obsolete position.
+                // static TLAS would survive at an obsolete position.
                 if (buildingPool) staticCache.movingRoots.push_back(buildingPool->GetIndex(reinterpret_cast<void*>(entity)));
                 return;
             }
@@ -6057,28 +5870,10 @@ namespace
             const float distanceSquared = bounds.DistanceSquared(centre);
             float limitSquared = (flags & Protocol::InstanceFlags::Building) != 0
                 ? buildingRadiusSquared : nonBuildingRadiusSquared;
-            if (camera.independent && (flags & Protocol::InstanceFlags::Vehicle) && distanceSquared > limitSquared &&
-                camera.frustum.count && bounds.Intersects(camera.frustum))
-                limitSquared = vehicleRadius*vehicleRadius;
-            if (camera.independent && (flags & Protocol::InstanceFlags::Ped) && entity != playerPed &&
-                distanceSquared > nonBuildingRadiusSquared && !requiresPose && bounds.Intersects(camera.frustum))
-                limitSquared = (std::min)(radiusSquared,240.f*240.f);
             const float farLimit = std::clamp(currentFrame.FarClip > 100.f ? currentFrame.FarClip : 2500.f, 500.f, 4500.f);
-            if (independentView && movingRoot)
+            if (extendedRange && movingRoot)
                 limitSquared = farLimit * farLimit;
-            else if (independentView && (flags & Protocol::InstanceFlags::Building) &&
-                distanceSquared > 320.f * 320.f && distanceSquared <= farLimit * farLimit)
-            {
-                if (!SceneCEBase() || Read<uint8_t>(entity + 0x63) > 0)
-                {
-                    const float sx = bounds.max[0] - bounds.min[0];
-                    const float sy = bounds.max[1] - bounds.min[1];
-                    const float sz = bounds.max[2] - bounds.min[2];
-                    if (sx * sx + sy * sy + sz * sz > 225.f && !Read<uintptr_t>(entity + 0x4c))
-                        farCandidates.push_back({ placement, entity, 0, index, flags, distanceSquared, bounds, 0.f, 0, false, -1 });
-                }
-            }
-            if (movingView && independentView && collection == Collection::Static && !movingRoot &&
+            if (movingView && extendedRange && collection == Collection::Static && !movingRoot &&
                 (flags & Protocol::InstanceFlags::Building) && distanceSquared > limitSquared &&
                 distanceSquared < (radius+64.f)*(radius+64.f) && bounds.Intersects(camera.frustum))
             {
@@ -6095,7 +5890,7 @@ namespace
                     Read<uint8_t>(entity + 0x63) == 0)
                     return;
                 constexpr uint32_t propFlags = 0x40010000u;
-                if (independentView && (flags & Protocol::InstanceFlags::Object) &&
+                if (extendedRange && (flags & Protocol::InstanceFlags::Object) &&
                     (Read<uint32_t>(entity+0x24)&propFlags) == propFlags &&
                     ProceduralGround::ReplacedByGrass(entity,index,std::sqrt(distanceSquared))) return;
                 const bool dynamic = (flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) != 0;
@@ -6375,7 +6170,7 @@ namespace
             {
                 float prio = c.priorityDistanceSquared;
                 // Keep distant LOD/SLOD city skyline buildings ahead of behind-camera props when near MaxInstances.
-                if (independentView && !c.parent && (c.flags & Protocol::InstanceFlags::Building) &&
+                if (extendedRange && !c.parent && (c.flags & Protocol::InstanceFlags::Building) &&
                     c.distanceSquared > 220.f * 220.f)
                 {
                     const float sx = c.bounds.max[0] - c.bounds.min[0];
@@ -6545,10 +6340,6 @@ namespace
                     }
                 }
             }
-            if (enclosureChanged || (debugSceneLog && enclosed && now >= nextLog))
-                FusionLog::Write("RayTracing","Interior","handle %u, %u exterior buildings skipped, %zu static instances retained\n",
-                    enclosed,exteriorSkipped,staticCache.instances.size());
-            staticCache.enclosedInterior = enclosed;
             staticCache.centre[0] = centre[0];
             staticCache.centre[1] = centre[1];
             staticCache.centre[2] = centre[2];
@@ -6561,139 +6352,6 @@ namespace
             staticCache.buildingsReplacedByLod = stats.buildingsReplacedByLod;
             staticCache.includeBuildings = includeBuildings;
             staticCache.valid = true;
-
-            // Rebuild far-horizon SLOD skyline mesh (320 m .. 4.5 km) every 2.5 s or after > 60 m travel.
-            if (independentView && (!farCandidates.empty() || !farHorizonData.indices.empty()))
-            {
-                const float fdx = centre[0] - farHorizonData.centre[0];
-                const float fdy = centre[1] - farHorizonData.centre[1];
-                const float fdz = centre[2] - farHorizonData.centre[2];
-                if (enclosureChanged || swapsChanged || !farHorizonData.serial || now - farHorizonData.lastBuild >= 2500 ||
-                    fdx * fdx + fdy * fdy + fdz * fdz > 60.0f * 60.0f)
-                {
-                    const auto sectorKey = [](const Candidate& c) {
-                        const auto x = int32_t(std::floor(c.placement.rows[0][3]/128.f));
-                        const auto y = int32_t(std::floor(c.placement.rows[1][3]/128.f));
-                        return (uint64_t(uint32_t(x))<<32) | uint32_t(y);
-                    };
-                    for (auto& c : farCandidates)
-                        c.priorityDistanceSquared = c.bounds.DistanceSquared(predicted) *
-                            (c.bounds.Intersects(camera.frustum) ? 0.55f : 1.f);
-                    std::sort(farCandidates.begin(), farCandidates.end(), [](const Candidate& a, const Candidate& b) {
-                        return a.priorityDistanceSquared == b.priorityDistanceSquared ? a.entity < b.entity :
-                            a.priorityDistanceSquared < b.priorityDistanceSquared;
-                    });
-                    decltype(horizonSectors) nextSectors;
-                    std::vector<Protocol::FarVertex> fv;
-                    std::vector<uint32_t> fi;
-                    // Select by visibility and distance, then pack the selected
-                    // geometry in stable sector order to preserve buffer offsets.
-                    struct Selected
-                    {
-                        uint64_t key;
-                        const Candidate* candidate;
-                        std::shared_ptr<const Mesh> mesh;
-                    };
-                    std::vector<Selected> selected;
-                    size_t vertices = 0, indices = 0;
-                    for (const auto& fc : farCandidates)
-                    {
-                        if (vertices >= Protocol::MaxFarVertices - 128 || indices >= Protocol::MaxFarIndices - 384)
-                            break;
-                        for (const auto& mesh : resolveModelMeshes(fc))
-                        {
-                            if (!mesh || mesh->decal || mesh->storefront || mesh->positions.empty() || mesh->indices.empty())
-                                continue;
-                            if (vertices + mesh->positions.size() > Protocol::MaxFarVertices ||
-                                indices + mesh->indices.size() > Protocol::MaxFarIndices)
-                                continue;
-                            selected.push_back({sectorKey(fc),&fc,mesh});
-                            vertices += mesh->positions.size();
-                            indices += mesh->indices.size();
-                        }
-                    }
-                    std::stable_sort(selected.begin(),selected.end(),[](const Selected& a,const Selected& b) {
-                        return a.key == b.key ? a.candidate->entity < b.candidate->entity : a.key < b.key;
-                    });
-                    fv.reserve(vertices);
-                    fi.reserve(indices);
-                    for (const auto& [key,candidate,mesh] : selected)
-                    {
-                        const auto& fc = *candidate;
-                        const uint32_t baseV = static_cast<uint32_t>(fv.size());
-                        auto& parts = nextSectors[key][fc.entity];
-                        auto& part = parts.emplace_back();
-                        const auto sector = horizonSectors.find(key);
-                        if (sector != horizonSectors.end())
-                        {
-                            const auto prior = sector->second.find(fc.entity);
-                            if (prior != sector->second.end() && parts.size() <= prior->second.size())
-                            {
-                                auto& prev = prior->second[parts.size()-1];
-                                if (prev.meshId == mesh->id && prev.vertices.size() == mesh->positions.size() &&
-                                    !std::memcmp(prev.rows,fc.placement.rows,sizeof(prev.rows)))
-                                {
-                                    part = std::move(prev);
-                                    fv.insert(fv.end(),part.vertices.begin(),part.vertices.end());
-                                    for (auto idx : mesh->indices) fi.push_back(baseV+idx);
-                                    continue;
-                                }
-                            }
-                        }
-                        part.meshId = mesh->id;
-                        std::memcpy(part.rows,fc.placement.rows,sizeof(part.rows));
-                        const uint32_t tint = mesh->albedoRgb8 ? mesh->albedoRgb8 : 0x008A8E92u;
-                        const auto& m = fc.placement.rows;
-                        const bool hasN = mesh->normals.size() == mesh->positions.size();
-                        for (size_t vi = 0; vi < mesh->positions.size(); ++vi)
-                        {
-                            const auto& lp = mesh->positions[vi];
-                            Protocol::FarVertex v{};
-                            v.X = lp[0] * m[0][0] + lp[1] * m[0][1] + lp[2] * m[0][2] + m[0][3];
-                            v.Y = lp[0] * m[1][0] + lp[1] * m[1][1] + lp[2] * m[1][2] + m[1][3];
-                            v.Z = lp[0] * m[2][0] + lp[1] * m[2][1] + lp[2] * m[2][2] + m[2][3];
-                            v.ColorRgb8 = tint;
-                            float nx = 0.0f, ny = 0.0f, nz = 1.0f;
-                            if (hasN)
-                            {
-                                const uint32_t pn = mesh->normals[vi];
-                                const float ox = float(int16_t(pn & 0xFFFFu)) * (1.0f / 32767.0f);
-                                const float oy = float(int16_t(pn >> 16u)) * (1.0f / 32767.0f);
-                                float oz = 1.0f - std::abs(ox) - std::abs(oy);
-                                float lnx = ox, lny = oy;
-                                if (oz < 0.0f)
-                                {
-                                    lnx = (1.0f - std::abs(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
-                                    lny = (1.0f - std::abs(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
-                                }
-                                nx = lnx * m[0][0] + lny * m[0][1] + oz * m[0][2];
-                                ny = lnx * m[1][0] + lny * m[1][1] + oz * m[1][2];
-                                nz = lnx * m[2][0] + lny * m[2][1] + oz * m[2][2];
-                                const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
-                                if (len > 1e-4f) { nx /= len; ny /= len; nz /= len; }
-                            }
-                            v.PackedNormal = PackFarNormal10(nx, ny, nz);
-                            fv.push_back(v);
-                        }
-                        part.vertices.assign(fv.begin()+baseV,fv.end());
-                        for (uint32_t idx : mesh->indices)
-                            fi.push_back(baseV + idx);
-                    }
-                    horizonSectors.swap(nextSectors);
-                    std::lock_guard lock(farHorizonMutex);
-                    if (fi != farHorizonData.indices || fv.size() != farHorizonData.vertices.size() ||
-                        (!fv.empty() && std::memcmp(fv.data(),farHorizonData.vertices.data(),fv.size()*sizeof(fv[0]))))
-                    {
-                        farHorizonData.vertices = std::move(fv);
-                        farHorizonData.indices = std::move(fi);
-                        ++farHorizonData.serial;
-                    }
-                    farHorizonData.centre[0] = centre[0];
-                    farHorizonData.centre[1] = centre[1];
-                    farHorizonData.centre[2] = centre[2];
-                    farHorizonData.lastBuild = now;
-                }
-            }
         }
         else
         {
@@ -6716,8 +6374,6 @@ namespace
         }
 
         auto snapshot = std::make_shared<Snapshot>();
-        snapshot->enclosedInterior = enclosed;
-        snapshot->enclosedRoom = enclosedRoom;
         snapshot->swapRevision = staticCache.swaps.revision;
         snapshot->hidePlayerHead = FirstPersonHidesHead();
         const auto driverCar = FirstPersonInVehicle() && playerPed ? SeatedVehicle(playerPed) : 0;
@@ -6733,7 +6389,6 @@ namespace
             size_t(Protocol::MaxInstances)));
         std::vector<Instance> storefronts;
         std::unordered_map<uintptr_t, std::vector<PedMesh>> byPed;
-        std::optional<std::vector<PedMesh>> distantPed;
         std::unordered_set<uintptr_t> lodParents;
         for (const auto& candidate : candidates)
         {
@@ -6743,12 +6398,6 @@ namespace
                 if (candidate.distanceSquared <= nonBuildingRadiusSquared)
                     parts = ReadPedMeshes(candidate.entity,candidate.entity == playerPed,
                         candidate.model,models[candidate.model].info,now,stats);
-                if (parts.empty() && camera.independent && candidate.distanceSquared > 60.f*60.f &&
-                    !candidate.requiresPose && candidate.entity != playerPed && !SeatedVehicle(candidate.entity))
-                {
-                    if (!distantPed) distantPed = ReadDistantPed(now,stats);
-                    parts = *distantPed;
-                }
                 continue;
             }
             const auto& meshes = resolveModelMeshes(candidate);
@@ -6969,23 +6618,13 @@ namespace
             }
             if ((candidate.flags & Protocol::InstanceFlags::Vehicle) != 0)
             {
-                if (independentView) CollectVehicleLamps(candidate,models[candidate.model].info,modelMeshes,*snapshot);
+                if (extendedRange) CollectVehicleLamps(candidate,models[candidate.model].info,modelMeshes,*snapshot);
                 AddMirrors(candidate,models[candidate.model].info,modelMeshes,carBones.get(),
                     driverCar == candidate.entity,*snapshot,stats);
                 AddVehicleWheels(body.flats, vehiclePaint, candidate.entity, candidate.model, models[candidate.model].info,
                     candidate.placement, *snapshot, stats, now, candidate.distanceSquared, wheelModels);
                 markGroup(!hasWorldGeometry(modelMeshes));
             }
-        }
-        if (independentView)
-        {
-            static RenderScene::WaterSampler farWater, nearWater;
-            auto sample = [&](float x, float y, float& z)
-            {
-                return Natives::GetWaterHeightNoWaves(x,y,centre[2]+10.f,&z);
-            };
-            farWater.Update(centre,snapshot->water,now,4.f,64,sample);
-            nearWater.Update(centre,snapshot->nearWater,now,1.f,64,sample);
         }
         // Warm streamed CPU meshes after the visible scene has had first
         // claim on the copy budget. Never request game streaming or force LODs.
@@ -7094,8 +6733,8 @@ namespace
         }
         const auto previous = published.load();
         const bool geometryChanged = !previous || previous->sceneEpoch != snapshot->sceneEpoch ||
-            previous->includeBuildings != snapshot->includeBuildings || previous->enclosedInterior != enclosed ||
-            previous->enclosedRoom != enclosedRoom || previous->swapRevision != snapshot->swapRevision ||
+            previous->includeBuildings != snapshot->includeBuildings ||
+            previous->swapRevision != snapshot->swapRevision ||
             previous->world != snapshot->world ||
             previous->worldCount != snapshot->worldCount || previous->missingOwners != snapshot->missingOwners ||
             previous->instances != snapshot->instances;
@@ -7278,73 +6917,6 @@ namespace
     std::vector<DamageOwner> damageOwners;
     std::array<bool,4096> damageTriangleBuckets{};
     std::vector<DamageDraw> damageDraws;
-
-    // The host and the ray scene can select different LODs in the same
-    // frame. Match the live drawable, independently of mesh residency,
-    // uploaded triangle counts and the helper's diffuse texture budget.
-    struct PlateModel
-    {
-        uintptr_t group = 0;
-        uint32_t frame = 0;
-        std::vector<GtaIV::PlateBinding> bindings;
-    };
-    std::unordered_map<uint16_t,PlateModel> plateModels;
-    const PlateModel* activePlates = nullptr;
-    uint32_t plateFrame = 0, plateMatches = 0;
-
-    void BeginPlateModel(EntityClass::Kind kind)
-    {
-        activePlates = nullptr;
-        if (kind != EntityClass::Kind::Vehicle || !Protocol::IndependentCamera(debugView.load(),currentRasterOptions))
-            return;
-        const auto* target = RenderSkip::CurrentTarget();
-        uint16_t model{};
-        const float* place = nullptr;
-        if (!target || std::strcmp(target,"_DEFERRED_GBUFFER_0_") || !EntityClass::CurrentModel(model,place)) return;
-        const auto drawable = ReadDrawable(model);
-        const auto group = drawable ? Read<uintptr_t>(drawable+8) : 0;
-        if (!group) return;
-        auto& entry = plateModels[model];
-        const uint32_t frame = FrameHistory::Frame();
-        if (entry.group != group || frame-entry.frame >= 60u)
-        {
-            entry.group = group;
-            entry.frame = frame;
-            entry.bindings.clear();
-            const auto shaders = Read<uintptr_t>(group+8);
-            const auto count = Read<uint16_t>(group+12);
-            for (unsigned i=0; shaders && count<=512 && i<count; ++i)
-            {
-                const auto shader = Read<uintptr_t>(shaders+i*sizeof(uintptr_t));
-                if (!shader || !EffectNamed(shader,"gta_vehicle_licenseplate_ext",true)) continue;
-                Mesh m{};
-                FindMaterialTextures(shader,m);
-                const auto texture = [](uintptr_t tex) { return tex ? Read<uintptr_t>(tex+0x18) : 0; };
-                if (m.grcTexture)
-                    entry.bindings.push_back({texture(m.grcTexture),texture(m.plateLetters),
-                        texture(m.normalTexture),texture(m.specTexture)});
-            }
-        }
-        if (!entry.bindings.empty()) activePlates = &entry;
-    }
-
-    bool IsPlateDraw(IDirect3DDevice9* real)
-    {
-        if (!activePlates) return false;
-        const auto sampler = [&](DWORD slot) -> uintptr_t {
-            IDirect3DBaseTexture9* texture = nullptr;
-            if (FAILED(real->GetTexture(slot,&texture)) || !texture) return 0;
-            const auto key = reinterpret_cast<uintptr_t>(texture);
-            texture->Release();
-            return key;
-        };
-        const auto base = sampler(0), s5 = sampler(5), s6 = sampler(6);
-        if (!base || (!s5 && !s6)) return false;
-        const auto s2 = sampler(2), s4 = sampler(4);
-        return std::ranges::any_of(activePlates->bindings,[&](const auto& plate) {
-            return plate.Matches(base,s2,s4,s5,s6);
-        });
-    }
 
     void CaptureDamage(IDirect3DDevice9* real, uint32_t frame, UINT primitives)
     {
@@ -7640,35 +7212,6 @@ namespace
             if (!real) return;
             if (!damageOwners.empty()) CaptureDamage(real,frame,primitives);
             if (!link.displays.empty()) ObserveDisplay(real,frame,primitives);
-            if (!RenderSkip::pCameraTarget || !Protocol::IndependentCamera(debugView.load(),currentRasterOptions)) return;
-            DWORD blend=0, src=0, dst=0;
-            if (FAILED(real->GetRenderState(D3DRS_ALPHABLENDENABLE,&blend))) return;
-            if (!blend)
-            {
-                if (IsPlateDraw(real))
-                {
-                    RenderSkip::decalTarget = RenderSkip::pCameraTarget(real,false);
-                    RenderSkip::cameraAlbedo = RenderSkip::decalTarget != nullptr;
-                    if (plateFrame != frame)
-                    {
-                        plateFrame = frame;
-                        plateMatches = 0;
-                        RenderSkip::albedoReplays = 0;
-                    }
-                    ++plateMatches;
-                }
-                return;
-            }
-            if (FAILED(real->GetRenderState(D3DRS_SRCBLEND,&src)) || src != D3DBLEND_SRCALPHA ||
-                FAILED(real->GetRenderState(D3DRS_DESTBLEND,&dst)) || dst != D3DBLEND_INVSRCALPHA) return;
-            IDirect3DPixelShader9* shader = nullptr;
-            if (FAILED(real->GetPixelShader(&shader)) || !shader) return;
-            const uint32_t psId = DrawCapture::ShaderNumber(shader,true);
-            shader->Release();
-            // Deferred projectors use gta_projtex_steep PS4 and gta_projtex PS4.
-            // They draw clipped triangles, not particle quads.
-            if (psId == 494u || psId == 505u)
-                RenderSkip::decalTarget = RenderSkip::pCameraTarget(real,false);
             return;
         }
         if (!target) return;
@@ -7689,33 +7232,6 @@ namespace
         if (!real || FAILED(real->GetPixelShader(&ps)) || !ps)
             return;
         const auto number = DrawCapture::ShaderNumber(ps, true);
-        // Preserve the original rotation, projection and depth test for narrow
-        // particle textures, unlit flashes and non-quad mesh effects.
-        if (dxr && mainPass && !signal && !RenderSkip::bSkipRage3D && RenderSkip::pCameraTarget &&
-            (number == 0x219 || number == 0x21A || number == 0x21B || number == 0x21D || number == 0x226) &&
-            Protocol::IndependentCamera(debugView.load(),currentRasterOptions))
-        {
-            ps->Release();
-            DWORD enabled=0, src=0, dst=0, write=0, op=0;
-            if (FAILED(real->GetRenderState(D3DRS_ALPHABLENDENABLE,&enabled)) || !enabled ||
-                FAILED(real->GetRenderState(D3DRS_SRCBLEND,&src)) || src != D3DBLEND_SRCALPHA ||
-                FAILED(real->GetRenderState(D3DRS_DESTBLEND,&dst)) || dst != D3DBLEND_INVSRCALPHA ||
-                FAILED(real->GetRenderState(D3DRS_BLENDOP,&op)) || op != D3DBLENDOP_ADD ||
-                FAILED(real->GetRenderState(D3DRS_ZWRITEENABLE,&write)) || write) return;
-            if (number == 0x219 || number == 0x21A)
-            {
-                IDirect3DBaseTexture9* tex = nullptr;
-                if (FAILED(real->GetTexture(0,&tex)) || !tex) return;
-                D3DSURFACE_DESC d{};
-                const bool strip = tex->GetType() == D3DRTYPE_TEXTURE &&
-                    SUCCEEDED(static_cast<IDirect3DTexture9*>(tex)->GetLevelDesc(0,&d)) &&
-                    (d.Width >= 4u*d.Height || d.Height >= 4u*d.Width);
-                tex->Release();
-                if (!strip) return;
-            }
-            RenderSkip::effectTarget = RenderSkip::pCameraTarget(real,true);
-            return;
-        }
         if (history && !signal && RenderSkip::pVehicleGlassHistory && DrawCapture::VehicleGlassShader(ps))
         {
             ps->Release();
@@ -8016,15 +7532,6 @@ namespace
                 nextEmissionLog = now + 10000;
             }
         }
-        // The exterior fog volume and directional shadows have no receivers
-        // in a closed room. Keep ambient, emissive and local lighting active.
-        if (snapshot && snapshot->enclosedInterior && out.InteriorFactor >= 0.99f &&
-            Protocol::IndependentCamera(out.Fx.Debug,currentRasterOptions))
-        {
-            out.FogDensity = out.FogLightDensity = 0.f;
-            out.Flags &= ~Protocol::ReflectionFlags::Fog;
-            out.SunIntensity = 0.f;
-        }
         FillLights(out,snapshot);
         // Retain off-screen casters of visible lights across the next collection.
         std::lock_guard lock(priorityCameraMutex);
@@ -8065,7 +7572,7 @@ namespace
         const auto& old = *link.sent;
         if (next.missingOwners != old.missingOwners || next.world != old.world || next.instances.size() != old.instances.size() ||
             next.instances.size() != link.dynamicSlots.size() || next.includeBuildings != old.includeBuildings ||
-            next.enclosedInterior != old.enclosedInterior || next.swapRevision != old.swapRevision)
+            next.swapRevision != old.swapRevision)
             return false;
         // Preserve admission priority on full packets, but match surviving slots independently of distance.
         auto order = [](const auto& instances)
@@ -8249,26 +7756,15 @@ namespace
         if (matched) ++matchedFrames;
         else ++unmatchedFrames;
         auto snapshot = matched ? renderedScene.snapshot : published.load();
-        // Refinement also needs the original indexed stream when visibility
-        // falls back to TLAS rays.
-        const auto view = currentFrame.Fx.Debug;
-        shared.RecordFrames = view >= Protocol::RasterView ? recordFrames.load() : 0u;
-        static auto detailPref = FusionFixSettings.GetRef("PREF_RT_GEOMETRY");
-        const bool detail = Protocol::IndependentCamera(view,currentRasterOptions) && (!detailPref || detailPref->get()!=0);
-        const bool raster = detail || Protocol::NeedsRasterGeometry(view,currentRasterOptions,shared.RecordFrames != 0);
-        // A recording needs a fresh resource stream, including unchanged textures.
-        constexpr uint32_t captureEpoch = 0x40000000u;
-        const uint32_t epoch = (snapshot ? snapshot->sceneEpoch : 0) |
-            (raster ? Protocol::RasterEpoch : 0u) | (detail ? Protocol::DetailEpoch : 0u) |
-            (shared.RecordFrames ? captureEpoch : 0u);
+        shared.RecordFrames = 0;
+        shared.RasterDisabled = 0;
+        const uint32_t epoch = snapshot ? snapshot->sceneEpoch : 0;
         const bool sceneChanged = epoch != link.sceneEpoch;
         if (sceneChanged)
         {
             link.ResetTransfers();
             spriteDraws.clear();
             damageOwners.clear();
-            activePlates = nullptr;
-            plateModels.clear();
             damageDraws.clear();
             lampDraws.clear();
             lampOwners.clear();
@@ -8278,36 +7774,14 @@ namespace
 
         // Always update per-frame camera, sky, sun and light parameters when reflections are active.
         // Keep captured managed textures alive through all uploads and early exits.
-        struct ReleaseSprites { ~ReleaseSprites() { spriteDraws.clear(); DistantTraffic::retained.clear(); } } releaseSprites;
+        struct ReleaseSprites { ~ReleaseSprites() { spriteDraws.clear(); } } releaseSprites;
         FillFrameData(shared.Frame,snapshot.get());
-        shared.WaterMap = snapshot ? snapshot->water : RenderScene::WaterGrid{};
-        shared.NearWaterMap = snapshot ? snapshot->nearWater : RenderScene::WaterGrid{};
-        static auto detailDebug = FusionFixSettings.GetRef("PREF_RT_GEOM_DBG");
-        shared.Frame.Fx.Paint.DisabledQuality &= ~Protocol::GeometryDebug;
-        if (detail && detailDebug && detailDebug->get())
-            shared.Frame.Fx.Paint.DisabledQuality |= Protocol::GeometryDebug;
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
         shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
         shared.Frame.SceneEpoch = epoch;
-        const bool standaloneCamera = Protocol::IndependentCamera(view,currentRasterOptions);
-        shared.Frame.Sampling = standaloneCamera ? cameraSampling.load() : 0u;
-        shared.Frame.CameraBudgetMs = standaloneCamera ? (view == 21u ? hybridBudgetMs.load() : pathBudgetMs.load()) : 0u;
-        if ((shared.Frame.Flags & Protocol::ReflectionFlags::Profile) && shared.Frame.FrameIndex%60u==0u && standaloneCamera)
-        {
-            // BindWindowLights clears provisional outdoor fills that cannot
-            // be associated with a pane. Retain the source mask for analysis
-            // without putting adapter-specific tags into the renderer ABI.
-            uint32_t mask[8]{};
-            static_assert(Protocol::MaxLights==256);
-            for (unsigned i=0;i<shared.Frame.LightCount;++i)
-                if (shared.Frame.Lights[i].Flags & Protocol::LightFlags::Window)
-                    mask[i/32]|=1u<<(i&31u);
-            FusionLog::Write("Upscaler","Game","D3D9 pane_frame=%u epoch=%u eye_z=%.3f mask0=%u mask1=%u mask2=%u mask3=%u mask4=%u mask5=%u mask6=%u mask7=%u",
-                shared.Frame.FrameIndex,epoch,shared.Frame.EyePosition[2],mask[0],mask[1],mask[2],mask[3],mask[4],mask[5],mask[6],mask[7]);
-        }
-        shared.RasterDisabled = currentRasterOptions;
+        shared.Frame.Sampling = 0;
+        shared.Frame.CameraBudgetMs = 0;
         if (snapshot && link.sent && (snapshot->includeBuildings != link.sent->includeBuildings ||
-            snapshot->enclosedInterior != link.sent->enclosedInterior ||
             snapshot->swapRevision != link.sent->swapRevision))
         {
             shared.Frame.Flags |= Protocol::ReflectionFlags::ResetCache;
@@ -8386,21 +7860,6 @@ namespace
                 return true;
             }))
             link.moreToSend = true;
-        // Horizon uploads use scene submissions, including motion-only packets.
-        const auto previousHorizon = shared.FarHorizonSerial;
-        {
-            std::lock_guard lock(farHorizonMutex);
-            if (farHorizonData.serial && shared.FarHorizonSerial != farHorizonData.serial)
-            {
-                const uint32_t vc = static_cast<uint32_t>((std::min)(farHorizonData.vertices.size(), Protocol::MaxFarVertices));
-                const uint32_t ic = static_cast<uint32_t>((std::min)(farHorizonData.indices.size(), Protocol::MaxFarIndices));
-                if (vc) std::memcpy(shared.FarVertices, farHorizonData.vertices.data(), vc * sizeof(Protocol::FarVertex));
-                if (ic) std::memcpy(shared.FarIndices, farHorizonData.indices.data(), ic * sizeof(uint32_t));
-                shared.FarVertexCount = vc;
-                shared.FarIndexCount = ic;
-                shared.FarHorizonSerial = farHorizonData.serial;
-            }
-        }
         const bool sameGeometry = snapshot == link.sent || (snapshot && link.sent && snapshot->geometrySerial &&
             snapshot->geometrySerial == link.sent->geometrySerial);
         // Never overwrite an unconsumed mesh or texture upload with a delta.
@@ -8414,12 +7873,12 @@ namespace
         const bool hidePlayerHead = matched ? renderedScene.hidePlayerHead : (snapshot && snapshot->hidePlayerHead);
         const uint32_t paintFinish = VehiclePaintFinish();
         const bool sameProperties = paintFinish == link.paintFinish && hidePlayerHead == link.hidePlayerHead;
-        if (sameProperties && !sceneChanged && sameGeometry && previousHorizon == shared.FarHorizonSerial &&
+        if (sameProperties && !sceneChanged && sameGeometry &&
             !link.moreToSend && !costsChanged && !retryTexture)
         {
             // Give the helper a chance to publish completed page batches
             // while the camera and all producer transforms are stationary.
-            if (const auto bytes = RefreshTextures(shared,now); bytes || (detail && !(shared.Frame.FrameIndex&3u)))
+            if (const auto bytes = RefreshTextures(shared,now); bytes)
             {
                 shared.GeometryBytes = 0;
                 shared.TextureBytes = bytes;
@@ -9004,43 +8463,10 @@ namespace
                 dynamicNormals = normals == 1;
                 const auto readBuildingSetting = [](CIniReader& reader)
                 {
-                    const int explicitDebug = reader.ReadInteger("DEBUG", "RayTracingDebugView", -1);
-                    if (explicitDebug >= 0)
-                        debugView = uint32_t(std::clamp(explicitDebug, 0, int(Protocol::LastSceneView)));
-                    else
-                    {
-                        const auto mode = static_cast<Protocol::RenderMode>(std::clamp(reader.ReadInteger("RAYTRACING", "RenderMode", 0), 0, 2));
-                        const auto dbg = static_cast<Protocol::DebugView>(std::clamp(reader.ReadInteger("RAYTRACING", "DebugView", 0), 0, 6));
-                        debugView = Protocol::ResolveView(mode, dbg);
-                    }
-                    recordFrames = uint32_t(std::clamp(reader.ReadInteger("DEBUG", "RayTracingRecordFrames", 0), 0, 600));
-                    const bool independent = reader.ReadInteger("DEBUG", "RayTracingIndependentCamera", 0) != 0 ||
-                        reader.ReadInteger("DEBUG", "RayTracingSkipRage3D", 0) != 0;
-                    const bool hardware = independent && reader.ReadInteger("DEBUG","RayTracingHardwarePrimary",1) != 0;
-                    disabledRaster = (hardware ? Protocol::RasterExperiment::RasterPrimary : 0u) |
-                        (uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterDisable", 0)) & Protocol::RasterDisable::UserMask) |
-                        ((uint32_t(reader.ReadInteger("DEBUG", "RayTracingRasterExperiments",
-                            Protocol::CameraProfile::Standard >> Protocol::RasterExperiment::Shift)) <<
-                            Protocol::RasterExperiment::Shift) & Protocol::RasterExperiment::Mask) |
-                        (independent ? Protocol::RasterDisable::ScreenInputs : 0u);
+                    const auto channel = uint32_t(reader.ReadInteger("DEBUG", "RayTracingDebugView", 0));
+                    debugView = channel < Protocol::ReflectionViewCount ? channel : 0u;
                     disabledQuality = uint32_t(reader.ReadInteger("DEBUG", "RayTracingQualityDisable", 0));
                     disabledOptimizations = uint32_t(reader.ReadInteger("DEBUG", "RayTracingPerfDisable", 0)) & 2147483647u;
-                    hybridBudgetMs = std::clamp(reader.ReadInteger("DEBUG","RayTracingHybridBudgetMs",20),0,100);
-                    pathBudgetMs = std::clamp(reader.ReadInteger("DEBUG","RayTracingPathBudgetMs",24),0,100);
-                    // The top comparison bit exceeds the signed INI reader's range.
-                    const std::string mask = reader.ReadString("DEBUG","RayTracingCameraSampling","");
-                    uint32_t sampling = Protocol::CameraSampling::Interactive;
-                    const auto begin = mask.find_first_not_of(" \t");
-                    if (begin != std::string::npos)
-                    {
-                        const char* first = mask.data()+begin;
-                        const char* last = mask.data()+mask.size();
-                        const bool hex = last-first>=2 && first[0]=='0' && (first[1]=='x' || first[1]=='X');
-                        const auto parsed = std::from_chars(first+(hex ? 2 : 0),last,sampling,hex ? 16 : 10);
-                        if (parsed.ec == std::errc::invalid_argument)
-                            sampling = uint32_t(reader.ReadInteger("DEBUG","RayTracingCameraSampling",Protocol::CameraSampling::Interactive));
-                    }
-                    cameraSampling = sampling & Protocol::CameraSampling::Allowed;
                     profileRays = reader.ReadInteger("DEBUG", "RayTracingRayCounters", 0) != 0;
                     legacyFog = reader.ReadInteger("DEBUG", "RayTracingLegacyFog", 0) != 0;
                     traceBuildings.store(reader.ReadInteger("REFLECTIONS", "RayTracedReflectionsBuildings", 1) != 0,
@@ -9134,8 +8560,6 @@ namespace
                 }
                 if (const auto base = SceneCEBase())
                 {
-                    if (ini.ReadInteger("REFLECTIONS","RayTracingDistantTraffic",1))
-                        DistantTraffic::Install(base);
                     constexpr uint32_t sites[] = {0x640AAA, 0x64100E, 0x64146F, 0x6417DF, 0x641DDA, 0x64230E};
                     static SafetyHookMid sirenHooks[std::size(sites)];
                     for (size_t i = 0; i < std::size(sites); ++i)
@@ -9159,7 +8583,6 @@ namespace
                 RenderSkip::pSpriteObserver = &ObserveSprites;
                 if (ini.ReadInteger("REFLECTIONS","RayTracingParticleStreams",1))
                     RenderSkip::pBufferedSpriteObserver = &ObserveBufferedSprites;
-                EntityClass::AddDrawHooks(BeginPlateModel, [](EntityClass::Kind) { activePlates = nullptr; });
                 DrawCapture::AddObserver(&ObserveEmission);
                 Upscaler::ObserveRayTracingLight = [](const rage::CLightSource& source, float spacing)
                 {
@@ -9241,35 +8664,16 @@ namespace
                 Upscaler::SetRayTracingFrame = [](const Protocol::FrameData& frame, float sceneRadius, bool waterGuide)
                 {
                     currentFrame = frame;
-                    // Snapshot once for both the bridge copy list and the scene packet.
-                    currentRasterOptions = disabledRaster.load();
                     const auto camera = MakePriorityCamera(frame);
                     {
                         std::lock_guard lock(priorityCameraMutex);
                         priorityCamera = camera;
                     }
                     reflectionsEnabled.store((frame.Flags & Protocol::ReflectionFlags::Enabled) != 0 && !helperUnavailable.load());
-                    const bool independentCam = Protocol::IndependentCamera(frame.Fx.Debug,currentRasterOptions);
-                    // Independent cameras intersect sea level without a RAGE guide.
-                    if (!independentCam && !waterGuide) currentFrame.Water = 0;
+                    if (!waterGuide) currentFrame.Water = 0;
+
                     if (sceneRadius >= 25.0f && sceneRadius <= 2000.0f)
-                        activeRadius.store(independentCam ? (std::max)(sceneRadius, 600.0f) : sceneRadius);
-                    return independentCam;
-                };
-                Upscaler::IndependentCameraActive = []()
-                {
-                    return Protocol::IndependentCamera(Upscaler::RayReflectionView.load(),disabledRaster.load());
-                };
-                Upscaler::ReducedRasterReady = [](uint32_t frame, uint32_t view, uint32_t mask) -> bool
-                {
-                    const auto options = disabledRaster.load();
-                    if ((options & mask) || (view != Protocol::ReducedRasterView && !Protocol::IndependentCamera(view,options)))
-                        return false;
-                    const auto* packet = link.shared;
-                    return packet && helperReady.load() && reflectionsEnabled.load() &&
-                        packet->Result == Protocol::Status::Ready && packet->FrameSerial &&
-                        packet->RasterSerial == packet->FrameSerial && packet->Frame.Fx.Debug == view &&
-                        packet->RasterDisabled == options && packet->Frame.FrameIndex + 1u == frame;
+                        activeRadius.store(sceneRadius);
                 };
                 Upscaler::IsRayTracingReady = []() -> bool
                 {
@@ -9293,7 +8697,7 @@ export void PublishRayCoronas(const float (*batch)[8], uint32_t count)
 export std::string InspectRayPlacement(uint16_t model, const float* position)
 {
     if (!reflectionsEnabled.load() || !link.shared || !link.sent)
-        return std::format("DXR packet unavailable, ticker replays {} lens replays {} signal replays {} siren batches {} glass replays {} decal replays {} effect replays {}", RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays, RenderSkip::decalReplays, RenderSkip::effectReplays);
+        return std::format("DXR packet unavailable, ticker replays {} lens replays {} signal replays {} siren batches {} glass replays {}", RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays);
     const auto& packet = *link.shared;
     const auto& scene = *link.sent;
     std::unordered_set<uint64_t> meshes;
@@ -9304,7 +8708,6 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
     };
     uint64_t displayMesh = 0;
     uint32_t displaySlot = 0;
-    uint32_t plateReceivers = 0;
     uint32_t lensChannels = 0, atlasSlices = 0, atlasChannels = 0;
     for (size_t i = 0; i < scene.Size(); ++i)
     {
@@ -9344,7 +8747,6 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
                 lensMaterials += std::format(" tex {} gain {:.2f}", inst.DiffuseTextureSlot,
                     gain < 0 && lampRow <= std::size(packet.Frame.Fx.Dimmers) ? packet.Frame.Fx.Dimmers[lampRow - 1][15] : gain);
             }
-            plateReceivers += inst.CameraAlbedo();
             surfaces |= inst.Surface;
             liveries += (inst.Layers >> 16) != 0;
             dirtMasks += (inst.Layers & 65535u) != 0;
@@ -9443,32 +8845,19 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         std::format("surface {:#x} liveries {} dirt masks {} active damage {}/{} scene captured sprites {}/{} ",
             surfaces,liveries,dirtMasks,activeDamage,damageMaps,capturedSpriteCount,packet.Frame.Fx.Particles) +
         std::format("siren quads {} transition meshes {} cinematic lights {} ",sirenCount,fades,cinematic) +
-        std::format("plate receivers {} frame plate draws {} replays {} ",plateReceivers,
-            plateFrame == FrameHistory::Frame() ? plateMatches : 0u,
-            plateFrame == FrameHistory::Frame() ? RenderSkip::albedoReplays : 0u) +
-        DistantTraffic::Report() +
         std::format("scene sync matched {} fallback {} ", matchedFrames, unmatchedFrames) +
         std::format("DXR packet {} frame {} ready {} placement matches {} flags {:#x} scene ticker runs {} dots {} "
-        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {} signal replays {} siren batches {} glass replays {} decal replays {} effect replays {}",
+        "scene window emitters {} nearest {:.2f} m gain {:.2f} matched window fills {} nearest {:.2f} m textured {} outdoor fallback {} owned beams {}/{} DXR contacts {} local pass {} ticker replays {} lens replays {} signal replays {} siren batches {} glass replays {}",
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
         packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain,
         fills, fills ? std::sqrt(nearestFill) : -1.f, textured, fallbackFills, ownedBeams, beams,
-        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays, RenderSkip::decalReplays, RenderSkip::effectReplays);
+        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays);
 }
 
 // Session-only lights, edited through the existing localhost debug server.
-export void SetRayRecording(uint32_t frames)
-{
-    if (frames > 600u) throw std::runtime_error("expected 0 to 600 frames");
-    if (frames && debugView.load() < RayTracingSceneProtocol::RasterView)
-        throw std::runtime_error("activate a raster view before recording");
-    if (frames && recordFrames.load()) throw std::runtime_error("send record 0 to rearm first");
-    recordFrames.store(frames);
-}
-
 export void SetRayView(uint32_t mode)
 {
-    if (mode > RayTracingSceneProtocol::LastSceneView) throw std::runtime_error("invalid DXR view");
+    if (mode >= RayTracingSceneProtocol::ReflectionViewCount) throw std::runtime_error("invalid DXR view");
     debugView = mode;
 }
 

@@ -147,24 +147,6 @@ namespace RenderScene
         return true;
     }
 
-    constexpr bool CameraView(uint32_t view)
-    {
-        return view == RasterView || (view >= 17 && view <= 22);
-    }
-
-    // A standalone camera never samples a game's screen-space buffers.
-    inline bool SelectCamera(FrameData& f, uint32_t view, bool history)
-    {
-        if (!CameraView(view)) return false;
-        f.SceneEpoch |= RasterEpoch;
-        f.Fx.Debug = view;
-        if (view != 21u && view != 22u) f.Water = 0;
-        f.Flags &= ReflectionFlags::Emissive | ReflectionFlags::Fog | ReflectionFlags::ResetCache | ReflectionFlags::Profile;
-        f.Flags |= ReflectionFlags::Enabled;
-        if (history) f.Flags |= ReflectionFlags::HistoryValid;
-        return true;
-    }
-
     // One writer per frame, on the same heap-allocated Packet for the
     // duration of a session. The consumer owns the acknowledgement fields.
     class Writer
@@ -183,13 +165,13 @@ namespace RenderScene
         Writer(const Writer&) = delete;
         Writer& operator=(const Writer&) = delete;
 
-        FrameData& Begin(uint32_t epoch, uint32_t index, uint32_t cameraOptions = CameraProfile::Standalone)
+        FrameData& Begin(uint32_t epoch, uint32_t index)
         {
             packet.Signature = Magic;
             packet.InstanceCount = packet.DynamicCount = packet.MotionOnly = 0;
             packet.GeometryBytes = packet.TextureBytes = packet.SkippedByBudget = 0;
             packet.RecordFrames = meshes = 0;
-            packet.RasterDisabled = cameraOptions;
+            packet.RasterDisabled = 0;
             packet.BillboardCount = 0;
             packet.WaterMap = {};
             packet.NearWaterMap = {};
@@ -316,7 +298,11 @@ namespace RenderScene
             auto& f = packet.Frame;
             if (!(f.NearClip > 0.f && f.FarClip > f.NearClip) ||
                 f.BlasBudgetMiB < MinBlasBudgetMiB || f.BlasBudgetMiB > MaxBlasBudgetMiB ||
-                !SelectCamera(f,view,history)) return false;
+                view >= ReflectionViewCount) return false;
+            f.Fx.Debug = view;
+            f.Flags |= ReflectionFlags::Enabled;
+            if (history) f.Flags |= ReflectionFlags::HistoryValid;
+            else f.Flags &= ~ReflectionFlags::HistoryValid;
             ++packet.FrameSerial;
             ++packet.Serial;
             return true;

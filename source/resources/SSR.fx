@@ -601,14 +601,6 @@ float MarchDepth(float2 uv)
     return fMarchFullDepth > 0.0 ? LinearDepth(uv) : tex2Dlod(MarchDepthTex, float4(uv, 0, 0)).r;
 }
 
-// A valid DXR frame does not guarantee a usable hit at this pixel.
-// Keep thin-object traversal and screen-space fill available inside puddles in hybrid mode.
-bool PreferRayFallback(float2 uv)
-{
-    if (!HasCurrentRayFrame()) return false;
-    return wetReflectionScale.z <= 0.0 || tex2Dlod(WetMaskTex, float4(uv, 0, 0)).r <= 0.0;
-}
-
 // Marches the reflected ray of the surface at C with normal n. The hit is (where to read it in
 // HistoryTex, confidence 0..1, the ray's length over fMaxDistance), 0 for a miss; HitColour
 // turns it into a colour.
@@ -1204,7 +1196,7 @@ TraceOutput SSRTrace_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
     // While accumulating, vec2NoiseOffset moves every pixel's steps on each frame, so the
     // accumulation averages the steps out and fewer of them do.
     float jitter = fStepJitter > 0.0 ? PixelJitter(vPos + vec2NoiseOffset) : 1.0;
-    float4 hit = TraceHit(C, n, jitter, fDistanceFade, PreferRayFallback(uv));
+    float4 hit = TraceHit(C, n, jitter, fDistanceFade, false);
     o.distance = hit.z > 0.0 ? hit.w : 0.0;
     [branch]
     if (fUseVehicleGlass > 0.0)
@@ -1241,7 +1233,7 @@ static const float kFallbackBelow = 0.1;
 float4 SSRFallback_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
     float4 trace = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
-    if (NoSurface(trace) || trace.a >= kFallbackBelow || PreferRayFallback(uv))
+    if (NoSurface(trace) || trace.a >= kFallbackBelow)
         return 0.0;
     float3 n;
     float3 C = SSRSurface(uv, vPos, n);
@@ -1261,7 +1253,6 @@ float4 SSRFallback_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 // through where SSR finds nothing over a wide area. Reads the last step from SSRFallbackTex.
 float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
-    if (PreferRayFallback(uv)) return 0.0;
     float2x2 turn = FillTurn(vPos);
     float4 own = tex2Dlod(SSRFallbackTex, float4(uv, 0, 0));
     float4 trace = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
@@ -1300,10 +1291,8 @@ float3 ViewToWorld(float3 v)
 
 // Reprojects last frame's DXR reflection result (RayReflectionsTex: HDR rgb, linear view depth in .a)
 // with depth-aware 2x2 bilinear filtering and ring-search disocclusion fallback (ported from FEAR).
-float4 SampleRayReflections(float2 uv, float2 vPos)
+float4 SampleRayReflections(float2 uv, float3 C)
 {
-    float z = LinearDepth(uv);
-    float3 C = ReconstructViewPos(vPos, z);
     float4 old = C.x * vec4ViewToPrevClip[0]
                + C.y * vec4ViewToPrevClip[1]
                + C.z * vec4ViewToPrevClip[2]
@@ -1440,9 +1429,22 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     if (wetReflectionScale.z > 0.0)
         mask = tex2Dlod(WetMaskTex, float4(uv, 0, 0)).rg;
 
-    // Give the same screen reflection priority with DXR on and off.
-    // Fade back to the normal hybrid path at the puddle boundary.
-    float screenFill = currentRayFrame ? mask.x : 1.0;
+    // Match ReceiverMask in dxrflags.hlsli. Keep screen fill available
+    // wherever the helper could not confirm a receiver.
+    float4 dxr = 0.0;
+    [branch]
+    if (currentRayFrame && r.a < 0.85)
+    {
+        float3 C = ReconstructViewPos(vPos, LinearDepth(uv));
+        float nearWeight = 1.0 - smoothstep(35.0, 45.0, length(C));
+        [branch]
+        if (nearWeight > 0.0)
+        {
+            dxr = SampleRayReflections(uv, C);
+            dxr.a *= nearWeight;
+        }
+    }
+    float screenFill = lerp(1.0, mask.x, saturate(dxr.a));
     [branch]
     if (screenFill > 0.0 && max(fFallback, fNeighbourFill) > 0.0 && r.a < kFallbackBelow)
     {
@@ -1453,21 +1455,17 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         r.a = a;
     }
     [branch]
-    if (currentRayFrame && r.a < 1.0)
+    if (dxr.a > 0.0 && r.a < 1.0)
     {
-        float4 dxr = SampleRayReflections(uv, vPos);
-        if (dxr.a > 0.0)
-        {
-            // The helper caps ordinary samples at 8 before reprojection.
-            // Leave headroom for the original vehicle lens emission.
-            dxr.rgb = clamp(dxr.rgb, 0.0, 32.0);
+        // The helper caps ordinary samples at 8 before reprojection.
+        // Leave headroom for the original vehicle lens emission.
+        dxr.rgb = clamp(dxr.rgb, 0.0, 32.0);
 
-            // Match the helper's 0.85 skip threshold without a step in the DXR weight.
-            float fill = dxr.a * (1.0 - r.a) * (1.0 - smoothstep(0.60, 0.85, r.a));
-            float a = r.a + fill;
-            r.rgb = a > 1e-4 ? (r.rgb * r.a + dxr.rgb * fill) / a : 0.0;
-            r.a = a;
-        }
+        // Match the helper's 0.85 skip threshold without a step in the DXR weight.
+        float fill = dxr.a * (1.0 - r.a) * (1.0 - smoothstep(0.60, 0.85, r.a));
+        float a = r.a + fill;
+        r.rgb = a > 1e-4 ? (r.rgb * r.a + dxr.rgb * fill) / a : 0.0;
+        r.a = a;
     }
     // On wet ground the game's reflection strength, which deferred_lighting multiplies SSR by,
     // is that of dry asphalt, so the reflection is drawn brighter there.

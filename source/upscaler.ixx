@@ -57,8 +57,6 @@ export namespace Upscaler
     void SetRayTracingScenePublisher(void (*publish)(uint32_t helperGeneration, bool sceneActive), bool debugSceneLog);
 
     // Callbacks bridging PostFx, Temporal, and RayTracingScene without introducing module cycles.
-    inline bool (*ReducedRasterReady)(uint32_t frame, uint32_t view, uint32_t mask) = nullptr;
-    inline bool (*IndependentCameraActive)() = nullptr;
     inline std::atomic<uint32_t> RayReflectionView{0};
     inline constexpr uint32_t EnvironmentSide = UpscalerProtocol::EnvironmentSide;
     struct RayTracingTargets
@@ -78,11 +76,6 @@ export namespace Upscaler
         IDirect3DTexture9* GlassSceneColor = nullptr;
         IDirect3DTexture9* Ssr = nullptr;
         IDirect3DTexture9* Environment = nullptr;
-        IDirect3DTexture9* HudOverlay = nullptr;
-        bool HasBackground = false;
-        IDirect3DTexture9* DecalLayer = nullptr;
-        IDirect3DTexture9* CoverageLayer = nullptr;
-        IDirect3DTexture9* EffectLayer = nullptr;
         float EnvironmentView[8]{};
         float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
         float SunIntensity = 0.0f;
@@ -103,7 +96,7 @@ export namespace Upscaler
     inline bool (*QueryRayTracingTargets)(RayTracingTargets& out) = nullptr;
     inline bool (*ObserveRayTracingLight)(const rage::CLightSource&, float twinSpacing) = nullptr;
     // Returns true when the camera needs only scene data for the current frame.
-    inline bool (*SetRayTracingFrame)(const RayTracingSceneProtocol::FrameData& frame, float sceneRadius, bool waterGuide) = nullptr;
+    inline void (*SetRayTracingFrame)(const RayTracingSceneProtocol::FrameData& frame, float sceneRadius, bool waterGuide) = nullptr;
     inline bool (*IsRayTracingReady)() = nullptr;
     inline bool (*RayTracingRequested)() = nullptr;
     inline void (*NotifyRayTracingEvaluated)(bool valid, uint32_t frame) = nullptr;
@@ -2185,15 +2178,9 @@ export namespace Upscaler
         float EnvironmentView[8]{};
         IDirect3DTexture9* RtMaterial = nullptr;
         IDirect3DTexture9* RtDiffuse = nullptr;
-        IDirect3DTexture9* RtHudOverlay = nullptr;
-        bool RtBackground = false;
-        IDirect3DTexture9* RtDecalLayer = nullptr;
-        IDirect3DTexture9* RtCoverageLayer = nullptr;
-        IDirect3DTexture9* RtEffectLayer = nullptr;
         IDirect3DTexture9* RtSpecular = nullptr;   // A8R8G8B8 (_DEFERRED_GBUFFER_2_), optional
         bool CopyReflections = false;
         bool RtChangesColor = false;
-        bool RtIndependentCamera = false;
         IDirect3DTexture9* RtReflection = nullptr; // A16B16G16R16F output from helper, optional
         IDirect3DTexture9* RtGlassReflection = nullptr; // half render size output from helper, optional
         IDirect3DTexture9* RtGlassSceneColor = nullptr; // lit opaque HDR scene, optional
@@ -2335,7 +2322,7 @@ export namespace Upscaler
     {
         Timing::pendingPresent=0;
         Timing::exchange=0;
-        const auto startCamera = Timing::enabled && Timing::profileCamera && frame.RtIndependentCamera ? Timing::Now() : 0;
+        const auto startCamera = Timing::enabled && Timing::profileCamera ? Timing::Now() : 0;
         Timing::NextFrame();
         Timing::Scope timed(TimingPart::Evaluate);
         preparedFrameId = 0;
@@ -2463,7 +2450,7 @@ export namespace Upscaler
         const bool rtActive = wantRtReflections && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections);
         if (rtActive && helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtEnvironment)])
             inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)] = frame.RtEnvironment;
-        if (rtActive && !frame.RtIndependentCamera)
+        if (rtActive)
         {
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtMaterial)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtMaterial)] = frame.RtMaterial;
@@ -2476,33 +2463,6 @@ export namespace Upscaler
             inputs[static_cast<size_t>(Protocol::Texture::RtSsr)] = frame.RtSsr;
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)] = frame.RtGlassSceneColor;
-        }
-        // Reuse screen transfer slots only on frames with camera layers.
-        if (rtActive && frame.RtIndependentCamera)
-        {
-            if (frame.RtDecalLayer && helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtDiffuse)])
-            {
-                inputs[static_cast<size_t>(Protocol::Texture::RtDiffuse)] = frame.RtDecalLayer;
-                inputs[static_cast<size_t>(Protocol::Texture::RtSpecular)] = frame.RtSpecular;
-            }
-            if (frame.RtEffectLayer && helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)])
-                inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)] = frame.RtEffectLayer;
-            if (frame.RtCoverageLayer)
-                inputs[static_cast<size_t>(Protocol::Texture::RtNormal)] = frame.RtCoverageLayer;
-        }
-        if (rtActive && frame.RtHudOverlay &&
-            helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtHudOverlay)])
-            inputs[static_cast<size_t>(Protocol::Texture::RtHudOverlay)] = frame.RtHudOverlay;
-        // In native mode the HDR copy is the fallback. Only imported layers
-        // read host depth, and only cutouts need the host motion vectors.
-        const bool nativeCamera = rtActive && backend == Backend::Native && frame.RtIndependentCamera;
-        const bool decals = inputs[static_cast<size_t>(Protocol::Texture::RtDiffuse)] != nullptr;
-        const bool effects = inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)] != nullptr;
-        const bool layerDepth = frame.RtBackground || decals || effects || frame.RtCoverageLayer;
-        if (nativeCamera)
-        {
-            if (!layerDepth) inputs[static_cast<size_t>(Protocol::Texture::Depth)] = nullptr;
-            if (!frame.RtCoverageLayer) inputs[static_cast<size_t>(Protocol::Texture::Motion)] = nullptr;
         }
         if (startCamera && rtActive) Timing::exchange=frameId+1;
         Timing::flushBegin=Timing::flushEnd=0;
@@ -2523,32 +2483,12 @@ export namespace Upscaler
         auto& shared = *helper.shared;
         shared.WaitValue = inputValue;
         shared.SignalValue = outputValue;
-        if (nativeCamera && Timing::enabled)
-        {
-            auto& x = Timing::transfers;
-            ++x.independent;
-            x.depth += layerDepth;
-            x.motion += frame.RtCoverageLayer != nullptr;
-            x.sky += frame.RtBackground;
-            x.decals += decals;
-            x.effects += effects;
-            x.cutouts += frame.RtCoverageLayer != nullptr;
-            x.savedBytes += uint64_t(frame.Width)*frame.Height*4u*(!layerDepth + !frame.RtCoverageLayer);
-        }
         shared.HasReactive = frame.Reactive != nullptr;
         std::memcpy(shared.Environment, frame.EnvironmentView, sizeof(shared.Environment));
         if (!inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)]) shared.Environment[3] = 0.f;
         shared.HasRtMaterial = inputs[static_cast<size_t>(Protocol::Texture::RtMaterial)] != nullptr;
         shared.CameraLayers = 0;
-        if (rtActive && frame.RtIndependentCamera)
-        {
-            if (frame.RtBackground) shared.CameraLayers |= Protocol::CameraLayer::Sky;
-            if (inputs[static_cast<size_t>(Protocol::Texture::RtDiffuse)]) shared.CameraLayers |= Protocol::CameraLayer::Decals;
-            if (inputs[static_cast<size_t>(Protocol::Texture::RtSpecular)]) shared.CameraLayers |= Protocol::CameraLayer::Gloss;
-            if (inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)]) shared.CameraLayers |= Protocol::CameraLayer::Effects;
-            if (frame.RtCoverageLayer) shared.CameraLayers |= Protocol::CameraLayer::Cutouts;
-        }
-        shared.HasRtHudOverlay = inputs[static_cast<size_t>(Protocol::Texture::RtHudOverlay)] != nullptr;
+        shared.HasRtHudOverlay = false;
         // Reflections are consumed next frame. In-place native passes can leave
         // the HDR scene untouched when only the reflection textures change.
         const bool sideOutputs = backend == Backend::Native && rtActive && frame.CopyReflections &&

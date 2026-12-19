@@ -2552,11 +2552,6 @@ namespace DebugServer
         if (command == "profiler") return GpuProfiler(request);
         if (command == "cpu_profile") return CpuProfile(request);
         if (command == "cpu_scopes") return CpuScopesRequest(request);
-        if (command == "dxr_record")
-        {
-            SetRayRecording(uint32_t(request.Number("frames")));
-            return Object({{"updated","true"}});
-        }
         if (command == "dxr_view")
         {
             SetRayView(uint32_t(request.Number("mode")));

@@ -53,19 +53,6 @@ namespace DxrScene
         constexpr bool Main(bool compact) const { return !compact || (build & World); }
     };
 
-    struct LampCaster
-    {
-        float low[3]{}, high[3]{};
-        uint32_t key{};
-
-        bool Overlaps(const float* position, float radius) const
-        {
-            for (int axis = 0; axis < 3; ++axis)
-                if (high[axis] < position[axis]-radius || low[axis] > position[axis]+radius) return false;
-            return true;
-        }
-    };
-
     struct PoseState
     {
         bool deform = false;

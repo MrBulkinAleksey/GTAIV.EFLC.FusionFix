@@ -38,26 +38,8 @@ Start requests Steam app 12210. Wait polls for the player character. It cannot d
 
 For an opted-in stop use `python3 -I tools/gta_test.py stop`. Check status and Steam before relaunching. Launch requests have a 90-second cooldown.
 
-## Compare a live shot
-
-Run `python3 -I tools/gta_test.py compare log/street-01` on the development host from ordinary gameplay with DXR active and debug view 0. Use a fresh directory. This only requires the 5051 forward. Leave the game visible and avoid changing settings during capture.
-
-The command holds the camera, clock and weather and slows game time. It captures the baseline, independent Hybrid (21) and independent Path Tracing (22). It waits for fresh helper timing blocks after each switch, including two 60-frame blocks in each independent mode. Scene files and screenshots can still differ slightly due to moving traffic. CPU measurements use 60 frames per mode so that slow paths are less likely to time out. Compare the GPU profile separately from the helper duration, which is already part of the frame.
-
-For an A/B comparison, run once with `RayTracingRasterDisable = 0` and again with `1792` in a fresh directory after reloading the INI. Keep the same viewpoint and lighting. The script records the mask in camera.json and summary.json and checks it against independent GPU samples. The optional bounce field contains the latest secondary ray statistics from this run. The script also records `RayTracingRasterExperiments`. Compare the default `114` with `118` (clouds off), `122` (NRD off) and `126` (both off). Use the `clouds`, `NRD` and `compact` counts in the bounce log to confirm activation over each 60-frame window. Compilation or adaptive changes can produce mixed windows. Compare ray counts and bounce times at equal pressure.
-
-The command temporarily updates `RayTracingIndependentCamera` and requests a return to view 0, the original INI value and normal controls on exit. If the connection breaks, check the original value in camera.json, restore it in the INI and restart the game if controls remain frozen.
+For selective DXR coverage, see the [comparison route](dxr-scene.md#controls-and-verification). Use a fresh capture directory for each configuration.
 
 ## Access
 
 Start, status and optional stop travel on SSH standard streams through a private socket at ~/.fusionfix-test/control.sock. No TCP launcher port or remote shell on the gaming desktop is required. The agent accepts only these three fixed commands. Use a trusted development host. The separate existing FusionFix debug port forwarded to 127.0.0.1:5051 has no authentication and is accessible to other local processes there. Even with memory writes disabled it supports INI edits, game controls and screenshots. Keep it off public interfaces and disconnect after testing.
-
-## Per-frame diagnostics
-
-Enable `RayTracingRayCounters = 1` under `[DEBUG]` for a short diagnostic run. The compare command writes `frames.csv` in each independent mode folder when the helper tail contains detailed samples. It also includes window summaries in `summary.json`. To extract all recorded rows from a saved helper log without connecting to the game, use a fresh output filename.
-
-```sh
-python3 tools/gta_test.py frames GTAIV.EFLC.FusionFix.UpscalerHelper.log frames.csv
-```
-
-Rows join the CPU scene build with GPU readback by frame number and scene epoch. A missing build or asynchronous timestamp leaves blank fields. GPU intervals may overlap compute work. See [independent frame diagnostics](dxr-scene.md#independent-frame-diagnostics) for sampling and timing limits.

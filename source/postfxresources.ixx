@@ -310,11 +310,6 @@ public:
     uint32_t environmentFrame = 0;
     float environmentView[8]{};
     bool bRTEnvironment = true;
-    bool CameraEnvironment() const
-    {
-        return bRTEnvironment && !bInteriorScene && RTEnvironmentTex && RTEnvironmentSurf && SSREffect &&
-            Upscaler::IndependentCameraActive && Upscaler::IndependentCameraActive();
-    }
     rage::grcRenderTargetPC* RTReflectionTex = nullptr;
     IDirect3DSurface9* RTReflectionSurf = nullptr;
     bool bRTReflectionValid = false;
@@ -337,44 +332,9 @@ public:
     // D3DPOOL_DEFAULT textures in the render target's own format, so released on device loss.
     IDirect3DTexture9* WaterMaskTex[2] = {};
     IDirect3DTexture9* WaterGuide = nullptr;
-    IDirect3DTexture9* HudBeforeTex = nullptr;
-    IDirect3DTexture9* HudAfterTex = nullptr;
-    IDirect3DTexture9* decalTex = nullptr;
-    IDirect3DSurface9* decalSurf = nullptr;
-    uint32_t decalFrame = 0;
-    IDirect3DTexture9* effectLayerTex = nullptr;
-    IDirect3DSurface9* effectLayerSurf = nullptr;
-    uint32_t effectLayerFrame = 0;
-    IDirect3DTexture9* HudOverlayTex = nullptr;
-    IDirect3DPixelShader9* HudExtract_PS = nullptr;
-    uint32_t HudOverlayW = 0, HudOverlayH = 0;
-    bool bRayTracingHudOverlay = false;
-    bool bHudBeforeCaptured = false;
-    bool bHudOverlayValid = false;
     uint32_t waterGuideFrame = 0;
     float waterGuideCamera[16]{};
     uint32_t waterGuideCaptures = 0, waterGuideFailures = 0;
-    static bool ReducedRasterActive(uint32_t mask = RayTracingSceneProtocol::RasterDisable::SkipScreen,
-                                    bool independentOnly = false)
-    {
-        const auto view = Upscaler::RayReflectionView.load();
-        if (view != 21 && view != 22 && (independentOnly || view != RayTracingSceneProtocol::ReducedRasterView))
-            return false;
-        return Upscaler::ReducedRasterReady && !FrameHistory::IsCameraCut() &&
-            Upscaler::ReducedRasterReady(FrameHistory::Frame(), view, mask);
-    }
-
-    // Mode 23 can still repair missing surfaces from game colour and water.
-    static bool SkipReflectionCaptures()
-    {
-        return ReducedRasterActive(RayTracingSceneProtocol::RasterDisable::SkipScreen, true);
-    }
-
-    static bool SkipRasterAO()
-    {
-        return ReducedRasterActive(RayTracingSceneProtocol::RasterDisable::SkipAO);
-    }
-
     static uint32_t RTWaterFlags()
     {
         namespace W = RayTracingSceneProtocol::WaterFlags;
@@ -386,8 +346,6 @@ public:
                (shadow && shadow->get() ? W::Shadow : 0u) |
                (refraction && refraction->get() ? W::Refraction : 0u) |
                (caustics && caustics->get() ? W::Caustics : 0u);
-        if (!flags && Upscaler::RayReflectionView.load() >= RayTracingSceneProtocol::SceneView && RTReflectionsEnabled())
-            return W::GuideOnly;
         return flags;
     }
     D3DSURFACE_DESC WaterMaskDesc = {};
@@ -399,18 +357,6 @@ public:
         waterGuideFrame = 0;
         SAFE_RELEASE(WaterMaskTex[0]);
         SAFE_RELEASE(WaterMaskTex[1]);
-        SAFE_RELEASE(HudBeforeTex);
-        SAFE_RELEASE(HudAfterTex);
-        SAFE_RELEASE(decalSurf);
-        SAFE_RELEASE(decalTex);
-        decalFrame = 0;
-        SAFE_RELEASE(effectLayerSurf);
-        SAFE_RELEASE(effectLayerTex);
-        effectLayerFrame = 0;
-        SAFE_RELEASE(HudOverlayTex);
-        HudOverlayW = HudOverlayH = 0;
-        bHudBeforeCaptured = false;
-        bHudOverlayValid = false;
         WaterMaskDesc = {};
         bWaterMaskCaptured = false;
     }

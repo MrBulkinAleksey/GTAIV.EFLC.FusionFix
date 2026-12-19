@@ -177,7 +177,7 @@ namespace LightingStudy
         RS::ViewSequence cameras;
         RS::Archive::Output stream(file);
         Require(stream.Begin(),"cannot write scene header");
-        auto& f = writer.Begin(1,1,RS::CameraProfile::Standalone | RS::RasterExperiment::RasterPrimary);
+        auto& f = writer.Begin(1,1);
         f.BlasBudgetMiB = RS::MinBlasBudgetMiB;
         f.Sampling = RS::CameraSampling::Interactive;
         f.SunDirection[1] = 0.8f;
@@ -202,7 +202,7 @@ namespace LightingStudy
                 f.SkyHorizonColor[c] = shot==2 ? 0.03f : 0.6f+0.1f*c;
             }
             Lights(writer,i);
-            Require(writer.Publish(21,local!=0),"lighting scene publication failed");
+            Require(writer.Publish(0,local!=0),"lighting scene publication failed");
             RS::Archive::Validate(packet);
             auto bytes = RS::Archive::Encode(packet,Width,Height,i,i==0);
             Require(stream.Append(bytes),"cannot write lighting frame");

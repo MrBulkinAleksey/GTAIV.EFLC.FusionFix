@@ -2402,11 +2402,7 @@ public:
             rtInput.FarClip = CurrentCamera.Far;
             rtInput.FrameIndex = SceneFrame;
             rtInput.Fx.Debug = Upscaler::RayReflectionView.load();
-            static uint32_t previousSceneView = 0;
-            const uint32_t sceneView = rtInput.Fx.Debug >= RayTracingSceneProtocol::SceneView ? rtInput.Fx.Debug : 0u;
-            rtInput.MaxRayDistance = sceneView ? (std::max)(rtTargets.SceneRadius, 1600.0f) : (std::min)(rtTargets.SceneRadius, 200.0f);
-            if (sceneView != previousSceneView) frame.Reset = true;
-            previousSceneView = sceneView;
+            rtInput.MaxRayDistance = (std::min)(rtTargets.SceneRadius, 200.0f);
             rtInput.Flags = RayTracingSceneProtocol::ReflectionFlags::Enabled | rtTargets.FeatureFlags;
             rtInput.TargetMs = RenderScale::RayTargetMs((rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Budget) != 0);
             rtInput.EffectPressure = RenderScale::EffectPressure();
@@ -2465,28 +2461,6 @@ public:
                     rtInput.Wetness = rainNow;
                 if (rtInput.CloudCover <= 0.001f)
                     rtInput.CloudCover = wCloud;
-                if (sceneView == 21u || sceneView == 22u)
-                {
-                    // Independent shading replaces the host fog pass. Its local
-                    // light volume only covers the first 96 m of a camera ray.
-                    static auto volume = FusionFixSettings.GetRef("PREF_VOLUMETRICFOG");
-                    auto& heightFog = rtInput.HeightFog;
-                    if (volume && volume->get() && CTimeCycleExt::GetVolFogDensity() > 0.f)
-                    {
-                        // The original shader uses exp2 for both the height
-                        // integral and extinction, with an unscaled divisor.
-                        constexpr float ln2 = 0.69314718f;
-                        heightFog[0] = CTimeCycleExt::GetVolFogDensity()*ln2*ln2;
-                        heightFog[1] = (std::max)(0.0000001f,CTimeCycleExt::GetVolFogHeightFalloff())*ln2;
-                        heightFog[2] = (std::max)(0.001f,CTimeCycleExt::GetVolFogPower());
-                        heightFog[3] = std::clamp(CTimeCycleExt::GetVolFogAltitudeTweak(),0.f,1.f);
-                    }
-                    else
-                    {
-                        heightFog[0] = (std::max)(wFog,rtTargets.SceneFogDensity);
-                        heightFog[2] = heightFog[3] = 1.f;
-                    }
-                }
                 if (rtInput.FogDensity <= 0.0f && wFog > 0.0f)
                     rtInput.FogDensity = wFog;
                 if (rtInput.FogLightDensity <= 0.0f && wFog > 0.0f)
@@ -2569,12 +2543,6 @@ public:
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HasDiffuse;
                 frame.RtDiffuse = rtTargets.Diffuse;
             }
-            D3DSURFACE_DESC hudDesc{};
-            if (rtTargets.HudOverlay && SUCCEEDED(rtTargets.HudOverlay->GetLevelDesc(0, &hudDesc)) &&
-                hudDesc.Width == frame.Width && hudDesc.Height == frame.Height && hudDesc.Format == D3DFMT_A8R8G8B8)
-            {
-                frame.RtHudOverlay = rtTargets.HudOverlay;
-            }
             D3DSURFACE_DESC glassScene{};
             if (rtTargets.GlassSceneColor && SUCCEEDED(rtTargets.GlassSceneColor->GetLevelDesc(0, &glassScene)) &&
                 glassScene.Width == frame.Width && glassScene.Height == frame.Height &&
@@ -2589,21 +2557,7 @@ public:
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::ResetCache;
             if (Upscaler::SetRayTracingFrame)
             {
-                frame.RtIndependentCamera = Upscaler::SetRayTracingFrame(rtInput, rtTargets.SceneRadius, frame.RtWater != nullptr);
-                frame.RtBackground = frame.RtIndependentCamera && rtTargets.HasBackground;
-                if (frame.RtIndependentCamera && rtTargets.DecalLayer &&
-                    SUCCEEDED(rtTargets.DecalLayer->GetLevelDesc(0,&diffuse)) &&
-                    diffuse.Width == frame.Width && diffuse.Height == frame.Height && diffuse.Format == D3DFMT_A8R8G8B8)
-                    frame.RtDecalLayer = rtTargets.DecalLayer;
-                if (frame.RtIndependentCamera && rtTargets.CoverageLayer &&
-                    SUCCEEDED(rtTargets.CoverageLayer->GetLevelDesc(0,&diffuse)) &&
-                    diffuse.Width == frame.Width && diffuse.Height == frame.Height && diffuse.Format == D3DFMT_A8R8G8B8)
-                    frame.RtCoverageLayer = rtTargets.CoverageLayer;
-                if (frame.RtIndependentCamera && rtTargets.EffectLayer &&
-                    SUCCEEDED(rtTargets.EffectLayer->GetLevelDesc(0,&glassScene)) &&
-                    glassScene.Width == frame.Width && glassScene.Height == frame.Height &&
-                    glassScene.Format == D3DFMT_A16B16G16R16F)
-                    frame.RtEffectLayer = rtTargets.EffectLayer;
+                Upscaler::SetRayTracingFrame(rtInput, rtTargets.SceneRadius, frame.RtWater != nullptr);
                 PublishedRT = true;
             }
 
@@ -2611,7 +2565,7 @@ public:
             frame.RtSpecular = rtTargets.Specular;
             frame.RtReflection = rtTargets.Reflection;
             frame.CopyReflections = (rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Reflections) != 0;
-            frame.RtChangesColor = (rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Lighting) || (rtInput.Water && frame.RtWater) || sceneView;
+            frame.RtChangesColor = (rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Lighting) || (rtInput.Water && frame.RtWater);
             frame.RtGlassReflection = rtTargets.GlassReflection;
             frame.RtSsr = rtTargets.Ssr;
             frame.RtEnvironment = rtTargets.Environment;
@@ -2623,16 +2577,9 @@ public:
             if (native) return false;
         }
 
-        // FSR ignores the host reactive mask when the camera supplies its
-        // own depth and motion. Retain the normal fallback on resets, cold
-        // starts, dropped acknowledgements and view or settings changes.
-        const bool cameraHistory=frame.RtIndependentCamera && !frame.Reset &&
-            backend==Upscaler::Backend::FSR && Upscaler::ReducedRasterReady &&
-            Upscaler::ReducedRasterReady(SceneFrame,Upscaler::RayReflectionView.load(),
-                RayTracingSceneProtocol::RasterDisable::SkipScreen);
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Reactive, true);
-        frame.Reactive = backend != Upscaler::Backend::DLSS && !cameraHistory && !(native && frame.RtIndependentCamera) ?
+        frame.Reactive = backend != Upscaler::Backend::DLSS ?
             RenderReactive(device, scene) : nullptr;
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Reactive, false);

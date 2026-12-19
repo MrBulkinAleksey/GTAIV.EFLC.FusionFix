@@ -744,55 +744,6 @@ private:
         };
         DrawCapture::AddObserver(&CaptureDirectionalLight);
         RenderSkip::pBeforeEnvironmentUnlock = &CaptureRayEnvironment;
-        RenderSkip::pKeepCameraEnvironment = []() -> bool { return PostFxResources.CameraEnvironment(); };
-        RenderSkip::pSkipIndependentPasses = []() -> bool { return PostFxResources.SkipReflectionCaptures(); };
-        {
-            CIniReader hudIni("");
-            PostFxResources.bRayTracingHudOverlay = hudIni.ReadInteger("DEBUG", "RayTracingHudOverlay", 0) != 0;
-            IniReload::Add([](CIniReader& r) {
-                PostFxResources.bRayTracingHudOverlay = r.ReadInteger("DEBUG", "RayTracingHudOverlay", 0) != 0;
-                if (!PostFxResources.bRayTracingHudOverlay) PostFxResources.bHudOverlayValid = false;
-            });
-            FusionFix::onBeforePresent() += []() { ExtractHudOverlay(); };
-        }
-        RenderSkip::pCameraTarget = [](IDirect3DDevice9* real, bool effects) -> IDirect3DSurface9*
-        {
-            auto& R = PostFxResources;
-            auto& stamp = effects ? R.effectLayerFrame : R.decalFrame;
-            auto& layer = effects ? R.effectLayerSurf : R.decalSurf;
-            auto& texture = effects ? R.effectLayerTex : R.decalTex;
-            const auto format = effects ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8;
-            const auto frame = FrameHistory::Frame();
-            if (stamp == frame) return layer;
-            IDirect3DSurface9* surface = nullptr;
-            if (FAILED(real->GetRenderTarget(0,&surface)) || !surface) return nullptr;
-            D3DSURFACE_DESC d{}, old{};
-            HRESULT hr = surface->GetDesc(&d);
-            surface->Release();
-            if (FAILED(hr) || d.MultiSampleType != D3DMULTISAMPLE_NONE) return nullptr;
-            if (effects && d.Format != format) return nullptr;
-            if (!layer || FAILED(layer->GetDesc(&old)) || old.Width != d.Width || old.Height != d.Height)
-            {
-                SAFE_RELEASE(layer);
-                SAFE_RELEASE(texture);
-                if (FAILED(real->CreateTexture(d.Width,d.Height,1,D3DUSAGE_RENDERTARGET,
-                    format,D3DPOOL_DEFAULT,&texture,nullptr))) return nullptr;
-                if (FAILED(texture->GetSurfaceLevel(0,&layer)))
-                {
-                    SAFE_RELEASE(texture);
-                    return nullptr;
-                }
-            }
-            if (FAILED(real->ColorFill(layer,nullptr,0))) return nullptr;
-            if (effects)
-            {
-                RenderSkip::effectReplays = 0;
-                RenderSkip::effectReplayFailed = false;
-            }
-            else RenderSkip::decalReplays = 0;
-            stamp = frame;
-            return layer;
-        };
         RenderSkip::pVehicleGlassHistory = [](IDirect3DDevice9* real) -> IDirect3DSurface9*
         {
             auto& R = PostFxResources;
@@ -861,7 +812,7 @@ private:
                 out.Reflection = R.RTReflectionTex->mD3DTexture;
                 const uint32_t age = FrameHistory::Frame() - R.environmentFrame;
                 if (R.bRTEnvironment && !R.bInteriorScene && R.environmentFrame && age <= 2 &&
-                    R.RTEnvironmentTex && (R.CameraEnvironment() || (reflections && R.fGameReflectionScale > 0.f)))
+                    R.RTEnvironmentTex && (reflections && R.fGameReflectionScale > 0.f))
                 {
                     out.Environment = R.RTEnvironmentTex->mD3DTexture;
                     std::memcpy(out.EnvironmentView, R.environmentView, sizeof(out.EnvironmentView));
@@ -874,14 +825,6 @@ private:
                     out.GlassSceneColor = R.SSRHistoryTex->mD3DTexture;
                 out.Ssr = (reflections && R.SSREnabled() && R.bSSRTraceHalfValid && R.SSRTraceTex[1]) ? R.SSRTraceTex[1]->mD3DTexture : nullptr;
                 out.Diffuse = R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
-                out.HasBackground = !RenderSkip::bSkipRage3D;
-                out.CoverageLayer = GpuGrass::CameraCoverage();
-                if (R.decalFrame == FrameHistory::Frame()) out.DecalLayer = R.decalTex;
-                else RenderSkip::decalReplays = 0;
-                if (R.effectLayerFrame == FrameHistory::Frame() && RenderSkip::effectReplays && !RenderSkip::effectReplayFailed)
-                    out.EffectLayer = R.effectLayerTex;
-                else RenderSkip::effectReplays = 0;
-                out.HudOverlay = (R.bRayTracingHudOverlay && R.bHudOverlayValid && R.HudOverlayTex) ? R.HudOverlayTex : nullptr;
                 // High preserves the configured scene and sampling density. Scale the live
                 // inputs only, so changing presets never overwrites the user's ini tuning.
                 static auto qualityPref = FusionFixSettings.GetRef("PREF_RT_QUALITY");
@@ -1003,8 +946,7 @@ private:
             };
         TemporalAA::OnGBufferBeforeMotion = [](IDirect3DDevice9* device)
         {
-            GpuGrass::Render(device, !RenderSkip::bSkipRage3D &&
-                Upscaler::IndependentCameraActive && Upscaler::IndependentCameraActive());
+            GpuGrass::Render(device, false);
         };
         TemporalAA::OnGBufferEnd = [](IDirect3DDevice9* device)
         {
@@ -1329,156 +1271,6 @@ private:
     // own quad was drawn by the game's vertex shader, which RenderScale feeds the render size (globalScreenSize): on a
     // target of the screen size it covered the copy otherwise than the texture, and with FSR's render scale last
     // frame's depth sat elsewhere than this frame's, so every accumulation dropped its history on every pixel.
-    static bool EnsureHudOverlayTargets(IDirect3DDevice9* pDevice, uint32_t w, uint32_t h)
-    {
-        auto& R = PostFxResources;
-        if (!pDevice || !w || !h) return false;
-        if (R.HudBeforeTex && R.HudAfterTex && R.HudOverlayTex && R.HudOverlayW == w && R.HudOverlayH == h && R.HudExtract_PS)
-            return true;
-        SAFE_RELEASE(R.HudBeforeTex);
-        SAFE_RELEASE(R.HudAfterTex);
-        SAFE_RELEASE(R.HudOverlayTex);
-        R.HudOverlayW = R.HudOverlayH = 0;
-        R.bHudBeforeCaptured = false;
-        R.bHudOverlayValid = false;
-        if (!R.HudExtract_PS)
-        {
-            static constexpr char kHudExtractAsm[] =
-                "ps_2_0\n"
-                "def c0, 1.0, 1.0, 1.0, 0.02\n"
-                "def c1, 1.0, 0.0, 0.0, 0.0\n"
-                "dcl t0.xy\n"
-                "dcl_2d s0\n"
-                "dcl_2d s1\n"
-                "texld r0, t0, s0\n"
-                "texld r1, t0, s1\n"
-                "sub r2, r0, r1\n"
-                "abs r2, r2\n"
-                "dp3 r2.x, r2, c0\n"
-                "sub r2.x, r2.x, c0.w\n"
-                "cmp r0.w, r2.x, c1.x, c1.y\n"
-                "mov oC0, r0\n";
-            ID3DXBuffer* code = nullptr;
-            ID3DXBuffer* errs = nullptr;
-            if (SUCCEEDED(D3DXAssembleShader(kHudExtractAsm, UINT(sizeof(kHudExtractAsm) - 1), nullptr, nullptr, 0, &code, &errs)) && code)
-                pDevice->CreatePixelShader(reinterpret_cast<const DWORD*>(code->GetBufferPointer()), &R.HudExtract_PS);
-            SAFE_RELEASE(code);
-            SAFE_RELEASE(errs);
-            if (!R.HudExtract_PS) return false;
-        }
-        auto makeRt = [&](IDirect3DTexture9*& tex) -> bool
-        {
-            return SUCCEEDED(pDevice->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &tex, nullptr)) && tex;
-        };
-        if (!makeRt(R.HudBeforeTex) || !makeRt(R.HudAfterTex) || !makeRt(R.HudOverlayTex))
-        {
-            SAFE_RELEASE(R.HudBeforeTex);
-            SAFE_RELEASE(R.HudAfterTex);
-            SAFE_RELEASE(R.HudOverlayTex);
-            return false;
-        }
-        R.HudOverlayW = w;
-        R.HudOverlayH = h;
-        return true;
-    }
-
-    static void CaptureHudBefore(IDirect3DDevice9* pDevice, IDirect3DSurface9* backBuffer)
-    {
-        auto& R = PostFxResources;
-        if (!R.bRayTracingHudOverlay || bDeviceLost || !pDevice || !backBuffer) return;
-        D3DSURFACE_DESC desc{};
-        if (FAILED(backBuffer->GetDesc(&desc)) || !EnsureHudOverlayTargets(pDevice, desc.Width, desc.Height))
-            return;
-        IDirect3DSurface9* dst = nullptr;
-        if (SUCCEEDED(R.HudBeforeTex->GetSurfaceLevel(0, &dst)) && dst)
-        {
-            R.bHudBeforeCaptured = SUCCEEDED(pDevice->StretchRect(backBuffer, nullptr, dst, nullptr, D3DTEXF_NONE));
-            dst->Release();
-        }
-    }
-
-    static void ExtractHudOverlay()
-    {
-        auto& R = PostFxResources;
-        if (!R.bRayTracingHudOverlay || !R.bHudBeforeCaptured || bDeviceLost || !R.HudBeforeTex || !R.HudAfterTex || !R.HudOverlayTex || !R.HudExtract_PS)
-            return;
-        R.bHudBeforeCaptured = false;
-        IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
-        if (!pDevice) return;
-        IDirect3DSurface9* backBuffer = nullptr;
-        if (FAILED(pDevice->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) || !backBuffer)
-            return;
-        IDirect3DSurface9* afterSurf = nullptr;
-        IDirect3DSurface9* overlaySurf = nullptr;
-        if (SUCCEEDED(R.HudAfterTex->GetSurfaceLevel(0, &afterSurf)) && afterSurf &&
-            SUCCEEDED(R.HudOverlayTex->GetSurfaceLevel(0, &overlaySurf)) && overlaySurf &&
-            SUCCEEDED(pDevice->StretchRect(backBuffer, nullptr, afterSurf, nullptr, D3DTEXF_NONE)))
-        {
-            IDirect3DSurface9* prevRT = nullptr;
-            IDirect3DSurface9* prevDS = nullptr;
-            IDirect3DPixelShader9* prevPS = nullptr;
-            IDirect3DVertexShader9* prevVS = nullptr;
-            IDirect3DBaseTexture9* prevTex0 = nullptr;
-            IDirect3DBaseTexture9* prevTex1 = nullptr;
-            DWORD prevAlpha = 0, prevZ = 0, prevZW = 0, prevCull = 0;
-            D3DVIEWPORT9 prevVP{};
-            pDevice->GetRenderTarget(0, &prevRT);
-            pDevice->GetDepthStencilSurface(&prevDS);
-            pDevice->GetPixelShader(&prevPS);
-            pDevice->GetVertexShader(&prevVS);
-            pDevice->GetTexture(0, &prevTex0);
-            pDevice->GetTexture(1, &prevTex1);
-            pDevice->GetRenderState(D3DRS_ALPHABLENDENABLE, &prevAlpha);
-            pDevice->GetRenderState(D3DRS_ZENABLE, &prevZ);
-            pDevice->GetRenderState(D3DRS_ZWRITEENABLE, &prevZW);
-            pDevice->GetRenderState(D3DRS_CULLMODE, &prevCull);
-            pDevice->GetViewport(&prevVP);
-
-            pDevice->SetRenderTarget(0, overlaySurf);
-            pDevice->SetDepthStencilSurface(nullptr);
-            pDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-            pDevice->SetRenderState(D3DRS_ZENABLE, FALSE);
-            pDevice->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-            pDevice->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-            SetTextureBoth(pDevice, 0, R.HudAfterTex);
-            SetTextureBoth(pDevice, 1, R.HudBeforeTex);
-            pDevice->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-            pDevice->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-            pDevice->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-            pDevice->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-
-            SavedVertexInput savedVertexInput(pDevice);
-            D3DVIEWPORT9 vp = { 0, 0, R.HudOverlayW, R.HudOverlayH, 0.0f, 1.0f };
-            pDevice->SetViewport(&vp);
-            pDevice->SetVertexShader(nullptr);
-            pDevice->SetFVF(kScreenVertexFVF);
-            pDevice->SetPixelShader(R.HudExtract_PS);
-            ScreenQuad::Full(float(R.HudOverlayW), float(R.HudOverlayH)).Draw(pDevice);
-            R.bHudOverlayValid = true;
-
-            pDevice->SetRenderTarget(0, prevRT);
-            pDevice->SetDepthStencilSurface(prevDS);
-            pDevice->SetPixelShader(prevPS);
-            pDevice->SetVertexShader(prevVS);
-            SetTextureBoth(pDevice, 0, prevTex0);
-            SetTextureBoth(pDevice, 1, prevTex1);
-            pDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, prevAlpha);
-            pDevice->SetRenderState(D3DRS_ZENABLE, prevZ);
-            pDevice->SetRenderState(D3DRS_ZWRITEENABLE, prevZW);
-            pDevice->SetRenderState(D3DRS_CULLMODE, prevCull);
-            pDevice->SetViewport(&prevVP);
-            SAFE_RELEASE(prevRT);
-            SAFE_RELEASE(prevDS);
-            SAFE_RELEASE(prevPS);
-            SAFE_RELEASE(prevVS);
-            SAFE_RELEASE(prevTex0);
-            SAFE_RELEASE(prevTex1);
-        }
-        SAFE_RELEASE(afterSurf);
-        SAFE_RELEASE(overlaySurf);
-        SAFE_RELEASE(backBuffer);
-    }
-
     static void BlitToTarget(IDirect3DDevice9* pDevice, IDirect3DSurface9* target)
     {
         D3DSURFACE_DESC desc = {};
@@ -1595,11 +1387,7 @@ private:
             // and SSR's history all take it. The other way round the clouds drew into the skin passes' own target, and
             // without temporal anti-aliasing the whole picture shook.
             IDirect3DBaseTexture9* scene = prevTex[1];
-            const bool skipCaptures = PostFxResources.SkipReflectionCaptures();
-            // The camera can reuse the host's sky from the existing HDR input.
-            if (!skipCaptures || !RenderSkip::bSkipRage3D)
-                RenderVolumetricClouds(pDevice, prevTex[1]);
-            if (!skipCaptures)
+            RenderVolumetricClouds(pDevice, prevTex[1]);
             {
                 ProfilerMark(pDevice, kProfSkin, true);
                 if (auto skin = RenderSkinScattering(pDevice, prevTex[1]))
@@ -1637,17 +1425,7 @@ private:
                     pDevice->SetSamplerState(0, D3DSAMP_ADDRESSV, prevAddressV[0]);
                     SetTextureBoth(pDevice, 0, prevTex[0]);
 
-                    if (PostFxResources.SkipReflectionCaptures())
-                    {
-                        // No pre-fog colour consumer. Do not replay forward draws
-                        // into the last camera's history or report them as captured.
-                        PostFxResources.bSSRHistorySuspended = true;
-                        PostFxResources.bSSRHistoryThisFrame = false;
-                        PostFxResources.nSSRHistoryFrame = 0;
-                        RenderSkip::glassReplays = RenderSkip::tickerReplays = 0;
-                        RenderSkip::lensReplays = RenderSkip::signalReplays = RenderSkip::sirenReplays = 0;
-                    }
-                    else if ((PostFxResources.SSREnabled() || PostFxResources.RTReflectionsEnabled() || PostFxResources.RTWaterFlags() || PostFxResources.SSGIEnabled()) && PostFxResources.SSRHistorySurf && PostFxResources.SSRSurf)
+                    if ((PostFxResources.SSREnabled() || PostFxResources.RTReflectionsEnabled() || PostFxResources.RTWaterFlags() || PostFxResources.SSGIEnabled()) && PostFxResources.SSRHistorySurf && PostFxResources.SSRSurf)
                     {
                         D3DVIEWPORT9 vpBeforeCapture;
                         pDevice->GetViewport(&vpBeforeCapture);
@@ -1926,12 +1704,9 @@ private:
                     static auto refSunShafts = FusionFixSettings.GetRef("PREF_SUNSHAFTS");
                     // Nothing to add with the timecycle's shafts at 0 and no flare of a sun above the horizon (as at
                     // night): the four half and full size passes, 0.6 ms on an iGPU, drew nothing into the frame.
-                    // In standalone DXR / Path Tracing views the DX12 renderer draws its own sun disc and volumetric
-                    // godrays, so skip the D3D9 sun flare/shafts overlay (which otherwise draws a second sun).
                     static auto refSunFlare = FusionFixSettings.GetRef("PREF_SUN_FLARE");
-                    const bool dxrSceneView = Upscaler::RayReflectionView.load() >= RayTracingSceneProtocol::SceneView;
-                    const bool flareSeen = !dxrSceneView && refSunFlare && refSunFlare->get() && !(RenderSkip::SunElevation() < 0.0f);
-                    if (!dxrSceneView && refSunShafts->get() && (CTimeCycleExt::GetSSIntensity() > 0.0f || flareSeen))
+                    const bool flareSeen = refSunFlare && refSunFlare->get() && !(RenderSkip::SunElevation() < 0.0f);
+                    if (refSunShafts->get() && (CTimeCycleExt::GetSSIntensity() > 0.0f || flareSeen))
                     {
                         // 2 passes at half res
                         if (PostFxResources.SSPrepass_PS && PostFxResources.SSDraw_PS)
@@ -2177,7 +1952,6 @@ private:
                     if (sharpenNow)
                         ApplySharpening(pDevice, pShader, vShader, sharpenFromTemp2);
                     FrameGeneration::CaptureHudLess(pDevice, PostFxResources.backBuffer);
-                    CaptureHudBefore(pDevice, PostFxResources.backBuffer);
 
                     for (int i = 0; i < PostfxTextureCount; i++)
                     {
@@ -2211,7 +1985,6 @@ private:
     // ambient, 2 the lamps, 3 the light shafts. It only moves on, so a part the game skips leaves
     // the one before running, and 0 closes whatever is open.
     static inline int nLightingStage = 0;
-    static inline uint32_t skippedLampFrame = 0;
     static void SetLightingStage(IDirect3DDevice9* pDevice, int stage)
     {
         static constexpr int kSections[] = { -1, kProfLightSun, kProfLightLocal, kProfLightShafts };
@@ -2219,7 +1992,6 @@ private:
             return;
         if (nLightingStage > 0)
             ProfilerMark(pDevice, kSections[nLightingStage], false);
-        RenderSkip::pSkipLightVolume = nullptr;
         nLightingStage = stage;
         if (stage > 0)
             ProfilerMark(pDevice, kSections[stage], true);
@@ -2240,7 +2012,7 @@ private:
         // water: the game draws it whenever it is near, behind the houses too, and the copies and the pass over the
         // whole screen took 1-1.5 ms on an iGPU in a street with no water in sight.
         const bool rtWater = TemporalAA::UsesRayTracingBridge() && R.RTWaterFlags();
-        const bool mainScene = !bDeviceLost && !R.SkipReflectionCaptures() &&
+        const bool mainScene = !bDeviceLost &&
                                ((R.SSREnabled() && R.fSSRWaterIntensity > 0.0f) || rtWater) && R.SSREffect &&
                                !R.bWaterDoneThisFrame &&
                                (rtWater ? RenderSkip::ShouldCaptureWater() : RenderSkip::WaterPixelsSeen() != 0) &&
@@ -3086,23 +2858,8 @@ private:
             if (nLightingStage == 1)
             {
                 SetLightingStage(rage::grcDevice::GetD3DDevice(), 2);
-                // Keep the native light list, including short-lived flashes. Only suppress
-                // its volume draws when both ends of this loop are hooked and DXR is ready.
-                if (shShaftLoopStart && Upscaler::ObserveRayTracingLight && R.SkipReflectionCaptures())
-                {
-                    skippedLampFrame = FrameHistory::Frame();
-                    RenderSkip::pSkipLightVolume = []() -> bool
-                    {
-                        return nLightingStage == 2 && skippedLampFrame == FrameHistory::Frame();
-                    };
-                }
             }
             const auto& light = *reinterpret_cast<const rage::CLightSource*>(regs.edi - 0x28);
-            if (RenderSkip::pSkipLightVolume && RenderSkip::pSkipLightVolume() && Upscaler::ObserveRayTracingLight)
-            {
-                Upscaler::ObserveRayTracingLight(light, R.fLightsGGXHeadlights);
-                return;
-            }
             SetLightDepthBounds(rage::grcDevice::GetD3DDevice(), light);
             // LightEarlyOut: b5 lets the light shaders leave the shadow map's filter and the GGX lobes out outside the
             // light's sphere (zz_sphere_early_out.patch); no game shader reads b5
@@ -3640,7 +3397,6 @@ public:
     {
         if (auto pDevice = rage::grcDevice::GetD3DDevice(); pDevice && !bDeviceLost)
         {
-            RenderSkip::pSkipLightVolume = nullptr;
             nLightingStage = 0; // a frame that never closed its lighting leaves nothing open here
             ProfilerMark(pDevice, kProfLighting, true);
             BindLightingInputs(pDevice);

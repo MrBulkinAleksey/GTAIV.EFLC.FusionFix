@@ -31,7 +31,6 @@
 #include "effectorder.hpp"
 #include "dxrbuildplan.hpp"
 #include "dxrlightbudget.hpp"
-#include "dxrsuncache.hpp"
 #include "dxrinstance.hlsli"
 #include "dxremissionhistory.hpp"
 #include "dxr_instance_index.hpp"
@@ -312,7 +311,6 @@ namespace DxrScene
         {
             return shared && (shared->Result == Protocol::Status::Unsupported || shared->Result == Protocol::Status::Failed);
         }
-        void EnableOfflineSizeQueries(bool enable) { measureCompact = enable; }
 
         void WriteBlasStats(std::FILE* out)
         {
@@ -465,77 +463,11 @@ namespace DxrScene
                 return slot <= textureSizes.size() && textureSizes[slot-1] != 0;
             });
         }
-        ID3D12Resource* FarHorizonVB() const { return farHorizonVB.Get(); }
-        ID3D12Resource* FarHorizonIB() const { return farHorizonIB.Get(); }
-        uint32_t FarHorizonIndexCount() const { return farHorizonIndexCount; }
         ID3D12Resource* BindlessTexture(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessTextures[i].Get() : nullptr; }
         DXGI_FORMAT BindlessFormat(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessFormats[i] : DXGI_FORMAT_R8G8B8A8_UNORM; }
         uint32_t BindlessVersion() const { return bindlessVersion; }
         uint32_t BindlessSlotVersion(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessSlotVersions[i] : 0u; }
         uint32_t PlacedInstances() const { return placedInstances; }
-        struct RasterPacket
-        {
-            uint32_t instance, flags;
-            uint64_t vertices, indices;
-            uint32_t count, reserved;
-            float low[3], high[3];
-        };
-        static_assert(sizeof(RasterPacket) == 56);
-        // A fenced upload slot can lag by several packets. Keep its CPU
-        // mirror separate from the write-combined upload heap.
-        uint32_t RasterPackets(RasterPacket* out, bool staticOnly, std::vector<RasterPacket>& prior) const
-        {
-            if (!(sceneEpoch & Protocol::RasterEpoch) || rasterPackets.size() < placedInstances) return 0;
-            uint32_t count = 0;
-            for (uint32_t i=0; i<placedInstances; ++i)
-            {
-                const auto& p = rasterPackets[i];
-                if (!p.count || (staticOnly && (p.flags & 2u))) continue;
-                // Mixing raster visibility with missing streams would open
-                // holes in the camera. Use the complete TLAS for this frame.
-                if (!p.vertices || !p.indices) return 0;
-                if (count >= prior.size() || std::memcmp(&prior[count],&p,sizeof(p)))
-                {
-                    if (count == prior.size()) prior.push_back(p);
-                    else prior[count] = p;
-                    std::memcpy(out+count,&p,sizeof(p));
-                }
-                ++count;
-            }
-            return count;
-        }
-        // The moving prefix may have holes. Inspect only placed draws
-        // admitted to the same caster pass and use posed bounds for skins.
-        bool LampCasters(std::vector<LampCaster>& result) const
-        {
-            result.clear();
-            const auto count = (std::min)(placedInstances,previousDynamicCount);
-            if (rasterPackets.size() < count || previousDescs.size() < count || previousMeshes.size() < count)
-                return false;
-            for (uint32_t i=0; i<count; ++i)
-            {
-                const auto& packet = rasterPackets[i];
-                if (!packet.count || !(packet.flags & 2u)) continue;
-                const auto id = previousMeshes[i];
-                const auto& transform = previousDescs[i].Transform;
-                QueryBox box{};
-                // Refined rigid objects use page IDs in the dynamic prefix.
-                // A missing bound would force every lamp onto all six faces.
-                if (auto base=bottoms.find(id);base!=bottoms.end()) WorldBounds(base->second,transform,box);
-                else if (auto page=detail.pages.find(id);page!=detail.pages.end()) WorldBounds(page->second,transform,box);
-                else return false;
-                if (!box.valid) return false;
-                auto& caster = result.emplace_back();
-                std::copy_n(box.lo,3,caster.low);
-                std::copy_n(box.hi,3,caster.high);
-                uint32_t hash = uint32_t(id) ^ uint32_t(id>>32u) ^ packet.flags;
-                for (const auto& row : transform)
-                    for (float v : row) hash = (hash ^ std::bit_cast<uint32_t>(v))*16777619u;
-                caster.key = hash ^ (hash>>16u);
-            }
-            return true;
-        }
-
         // Conservative lower bounds on view depth. A box crossing the camera plane
         // covers the screen, since projecting just its positive-w corners would clip it.
         bool ProjectGlass(float (&depth)[36][64]) const
@@ -625,46 +557,6 @@ namespace DxrScene
                 if (!box.valid) { volume.valid=false; return; }
                 volume.Add(box.lo,box.hi);
             }
-        }
-
-        // The lighting grid cannot cover the far sun cascades. Reuse
-        // caster sets across small changes to the light and camera position.
-        // Only the legacy solar comparison needs the full material hash.
-        void SunKeys(const float* eye,const float* sun,bool legacy,uint32_t (&keys)[5]) const
-        {
-            const float size=legacy?32.f:16.f;
-            float anchor[3]{};
-            for (int k=0;k<3;++k) anchor[k]=std::floor(eye[k]/size)*size+size*0.5f;
-            const bool rotate=!legacy && DxrReflections::SunCache::Dot(sun,sunAxis)<0.99999f;
-            if (!sunKeysValid || legacy!=legacySun || rotate || sunRevision!=fullRevision ||
-                std::memcmp(anchor,sunAnchor,sizeof(anchor)))
-            {
-                std::memcpy(sunAnchor,anchor,sizeof(anchor));
-                if (!sunKeysValid || legacySun!=legacy || rotate) std::copy_n(sun,3,sunAxis);
-                legacySun=legacy;
-                sunRevision=fullRevision;
-                sunKeysValid=true;
-                std::fill_n(sunKeys,5,0u);
-                if (!legacy)
-                {
-                    for (const auto& caster:sunCasters) caster.Accumulate(anchor,sunAxis,sunKeys);
-                }
-                else
-                {
-                    for (const auto& box:footprints)
-                    {
-                        float d2=0;
-                        for (int k=0;k<3;++k)
-                        {
-                            const float gap=(std::max)({0.f,box.lo[k]-anchor[k],anchor[k]-box.hi[k]});
-                            d2+=gap*gap;
-                        }
-                        constexpr float bounds[]={168,200,270,440,820};
-                        for (unsigned i=0;i<5;++i) if (d2<=bounds[i]*bounds[i]) sunKeys[i]+=box.key;
-                    }
-                }
-            }
-            std::copy_n(sunKeys,5,keys);
         }
 
         void StaticKeys(const float* origin, uint32_t (&keys)[256]) const
@@ -830,10 +722,7 @@ namespace DxrScene
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
         uint32_t TexturePoolWords() const { return static_cast<uint32_t>((TextureTableBytes + texturePoolBytes) / 4); }
         uint32_t RasterDisabled() const { return shared->RasterDisabled; }
-        void ConfirmReducedRaster() const { shared->RasterSerial = shared->FrameSerial; }
         void ConfirmLocalShadows() const { shared->LocalShadowSerial = shared->FrameSerial; }
-        const Protocol::WaterGrid& NearWaterMap() const { return shared->NearWaterMap; }
-        const Protocol::WaterGrid& WaterMap() const { return shared->WaterMap; }
         const Protocol::FrameData* Frame() const
         {
             return shared && shared->Signature == Protocol::Magic ? &shared->Frame : nullptr;
@@ -874,12 +763,6 @@ namespace DxrScene
         struct Footprint { float lo[3], hi[3]; uint32_t key; };
         mutable DxrReflections::ReceiverVolume fixedReceivers{};
         std::vector<Footprint> footprints;
-        std::vector<DxrReflections::SunCache::Caster> sunCasters;
-        mutable float sunAnchor[3]{},sunAxis[3]{};
-        mutable bool legacySun=false;
-        mutable uint32_t sunKeys[5]{};
-        mutable uint64_t sunRevision=0;
-        mutable bool sunKeysValid=false;
         bool canonicalDetail = false;
         struct GroupUpdates { uint32_t instances{},moving{},triangles{},pages{}; };
         std::array<GroupUpdates,5> changedGroups{};
@@ -1222,10 +1105,6 @@ namespace DxrScene
             }
         }
         ComPtr<ID3D12Resource> normalBuffer, metaBuffer, billboardBuffer, texturePool;
-        ComPtr<ID3D12Resource> farHorizonVB, farHorizonIB;
-        std::vector<Protocol::FarVertex> horizonVertices;
-        std::vector<uint32_t> horizonIndices;
-        uint32_t farHorizonSerial = 0, farHorizonIndexCount = 0;
         // Offline size queries only. Never copy or replace a live BLAS.
         static constexpr uint32_t MaxCompactsPerFrame = 64;
         bool measureCompact = false;
@@ -1685,7 +1564,6 @@ namespace DxrScene
         }
         // Mirrors the single GPU metadata table, independent of upload packet rotation.
         std::vector<InstanceMeta> residentMeta;
-        std::vector<RasterPacket> rasterPackets;
         uint32_t lastMotionFrame = 0;
 
         static void Check(HRESULT hr, const char* message)
@@ -3107,7 +2985,6 @@ namespace DxrScene
             for (auto& p : spare) p = {};
             singlePacket = false;
             packetIndex = nextPacket = 0;
-            sunKeysValid=false;
             packetDone = revision = currentRevision = fullRevision = 0;
             for (auto& trace : buildTrace) trace = {};
             blockRevision.fill(0);
@@ -3148,12 +3025,6 @@ namespace DxrScene
             }
             textureSlabs.clear();
             const auto texturesDone = GetTickCount64();
-            farHorizonVB.Reset();
-            farHorizonIB.Reset();
-            horizonVertices.clear();
-            horizonIndices.clear();
-            farHorizonSerial = 0;
-            farHorizonIndexCount = 0;
             frameCompactCount = 0;
             ++bindlessVersion;
             residentBytes = residentStorefrontBytes = 0;
@@ -3180,7 +3051,6 @@ namespace DxrScene
             media.fill(false);
             emissionControls.Begin(false);
             footprints.clear();
-            sunCasters.clear();
             fixedReceivers.valid=false;
             gridCached = false;
             residentMeta.clear();
@@ -3605,13 +3475,10 @@ namespace DxrScene
                 staticStorefronts = staticEmissives = 0;
                 staticDiffuse.reset();
                 footprints.clear();
-                sunCasters.clear();
                 fixedReceivers.valid=false;
                 gridCached = false;
             }
             else movingGlass = false;
-            if (sceneEpoch & Protocol::RasterEpoch) rasterPackets.resize(total);
-            else rasterPackets.clear();
             emissionControls.Begin(reuseStatic);
             const auto writeCount = reuseStatic ? dynamic : total;
             for (uint32_t slotNumber = 0; slotNumber < writeCount; ++slotNumber)
@@ -3984,38 +3851,6 @@ namespace DxrScene
                             ranges[rangeCount-1].end = placed+1;
                     }
                 }
-                if (!rasterPackets.empty())
-                {
-                    auto& p = rasterPackets[placed];
-                    p = {};
-                    if (desc.InstanceMask & CameraMask)
-                    {
-                        p.instance = placed;
-                        if (DetailEnabled() && i>=dynamic)
-                        {
-                            const auto key=detail.active?detail.keys[i]:Protocol::Detail::Placement(instance);
-                            p.reserved=1u+uint32_t(key&16383u);
-                        }
-                        p.count = bottom.indices;
-                        p.flags = (bottom.dynamic ? 1u : 0u) | (bottom.dynamic || i < dynamic ? 2u : 0u) |
-                            (bottom.cutout || (meta.surface & Protocol::SurfaceFlags::LodTransition) ? 4u : 0u);
-                        if (bottom.dynamic)
-                        {
-                            p.vertices = bottom.vertexBuffer->GetGPUVirtualAddress();
-                            p.indices = bottom.indexBuffer->GetGPUVirtualAddress();
-                        }
-                        else if (bottom.rasterOffset)
-                        {
-                            p.vertices = normalBuffer->GetGPUVirtualAddress() + 4ull*(bottom.triangleOffset + bottom.rasterOffset);
-                            p.indices = p.vertices + 12ull*bottom.vertices;
-                        }
-                        std::memcpy(p.low,bottom.bounds[0],sizeof(p.low));
-                        std::memcpy(p.high,bottom.bounds[1],sizeof(p.high));
-                        if (p.count && !(p.flags&2u))
-                            sunCasters.emplace_back(instance.Id,p.count,(p.flags&4u)!=0,
-                                desc.Transform,p.low,p.high);
-                    }
-                }
                 if (shared->Frame.Flags & Protocol::ReflectionFlags::Profile)
                 {
                     const uint32_t kind=instance.Flags&15u;
@@ -4136,49 +3971,6 @@ namespace DxrScene
                 }
                 Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
-            bool horizonUploaded = false;
-            if (shared->FarHorizonSerial && shared->FarHorizonSerial != farHorizonSerial)
-            {
-                farHorizonSerial = shared->FarHorizonSerial;
-                const uint32_t vc = (std::min)(shared->FarVertexCount, static_cast<uint32_t>(Protocol::MaxFarVertices));
-                const uint32_t ic = (std::min)(shared->FarIndexCount, static_cast<uint32_t>(Protocol::MaxFarIndices));
-                if (vc > 0 && ic >= 3)
-                {
-                    // Draws and updates are ordered on the direct queue. Keep
-                    // stable GPU addresses and stage only the changed range.
-                    const auto patch = [&]<class T>(ComPtr<ID3D12Resource>& gpu, std::vector<T>& prior,
-                        const T* data, size_t count, size_t capacity)
-                    {
-                        const auto range = Protocol::ChangedRange(prior,data,count);
-                        if (range.begin != range.end)
-                        {
-                            const auto bytes = (range.end-range.begin)*sizeof(T);
-                            auto upload = Buffer(bytes,true,D3D12_RESOURCE_STATE_GENERIC_READ,true,L"DxrFarHorizonUpload");
-                            void* mapped = nullptr;
-                            const D3D12_RANGE noRead{0,0};
-                            Check(upload->Map(0,&noRead,&mapped),"could not map far horizon");
-                            std::memcpy(mapped,data+range.begin,bytes);
-                            upload->Unmap(0,nullptr);
-                            constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                            constexpr auto write = D3D12_RESOURCE_STATE_COPY_DEST;
-                            if (!gpu) gpu = Buffer(capacity*sizeof(T),false,write,false);
-                            else Transition(gpu.Get(),read,write);
-                            list->CopyBufferRegion(gpu.Get(),range.begin*sizeof(T),upload.Get(),0,bytes);
-                            Transition(gpu.Get(),write,read);
-                            staging.push_back(std::move(upload));
-                            horizonUploaded = true;
-                        }
-                        prior.resize(count);
-                        if (range.begin != range.end)
-                            std::copy(data+range.begin,data+range.end,prior.begin()+range.begin);
-                    };
-                    patch(farHorizonVB,horizonVertices,shared->FarVertices,vc,Protocol::MaxFarVertices);
-                    patch(farHorizonIB,horizonIndices,shared->FarIndices,ic,Protocol::MaxFarIndices);
-                    farHorizonIndexCount = ic;
-                }
-                else
-                    farHorizonIndexCount = 0;
-            }
             if (frameCompactCount > 0 && compactInfoGpu && compactInfoReadback)
             {
                 Barrier(compactInfoGpu.Get());
@@ -4266,7 +4058,7 @@ namespace DxrScene
                 list->ResolveQueryData(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase, 3, buildResults.Get(), queryBase * 8ull);
             }
             Check(list->Close(), "could not close scene build");
-            if (pageUpload || (placed && dirty) || dirtyBytes || horizonUploaded || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
+            if (pageUpload || (placed && dirty) || dirtyBytes || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
             {
                 if (pendingCopyWait && copyFence)
                 {

@@ -79,11 +79,8 @@ public:
         cpu.ptr += SIZE_T(base) * stride;
         auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
         gpu.ptr += UINT64(base) * stride;
-        // The helper owns the whole image in raster mode. Comparing it to
-        // RAGE colour would mark most of the frame as reactive.
-        ID3D12Resource* textures[] = { frame.rasterDepth ? frame.litColor : d.Texture(T::Color),
-            frame.rasterDepth ? frame.rasterDepth : d.Texture(T::Depth),
-            frame.rasterMotion ? frame.rasterMotion : d.Texture(T::Motion), d.Texture(T::Reactive),
+        ID3D12Resource* textures[] = { d.Texture(T::Color), d.Texture(T::Depth), d.Texture(T::Motion),
+            d.Texture(T::Reactive),
             frame.litColor, reflected, reflected ? d.Texture(T::RtSpecular) : nullptr,
             motion.Get(), reactive.Get(), composition.Get(), d.Texture(T::Output) };
         const DXGI_FORMAT formats[] = { DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT,

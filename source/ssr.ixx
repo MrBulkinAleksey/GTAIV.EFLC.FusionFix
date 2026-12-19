@@ -58,14 +58,8 @@ export void CaptureRayEnvironment(IDirect3DTexture9* color, const float (*geomet
     auto& R = PostFxResources;
     auto* effect = R.SSREffect;
     const auto& h = R.SSREffectHandles;
-    const bool cameraSky = R.CameraEnvironment();
-    if (!R.bRTEnvironment || (!cameraSky && !R.RTReflectionsEnabled()) || R.bInteriorScene || !color ||
+    if (!R.bRTEnvironment || !R.RTReflectionsEnabled() || R.bInteriorScene || !color ||
         !R.RTEnvironmentSurf || !effect || !h.techEnvironment || !h.EnvironmentDepthTex2D || !h.EnvironmentColorTex2D) return;
-    if (!cameraSky && R.SkipReflectionCaptures())
-    {
-        R.environmentFrame = 0;
-        return;
-    }
     if (R.environmentFrame && R.environmentFrame == FrameHistory::Frame()) return;
     R.environmentFrame = 0;
     auto* device = rage::grcDevice::GetD3DDevice();
@@ -186,7 +180,7 @@ export void RenderScreenSpaceReflections()
     const bool ssrOn = R.SSREnabled();
     const bool rtOn = R.RTReflectionsEnabled() && R.bRTReflectionValid && R.RTReflectionTex &&
                       R.RTReflectionTex->mD3DTexture && FrameHistory::CanReproject(R.nRTReflectionFrame);
-    if (R.ReducedRasterActive() || R.bSSRHistorySuspended)
+    if (R.bSSRHistorySuspended)
     {
         // The lighting pass can bind the existing 1x1 transparent fallback
         // instead of clearing a full-size reflection target every frame.

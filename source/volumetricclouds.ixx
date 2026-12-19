@@ -143,7 +143,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         return skip("VolumetricCloudsReflections 0");
     // At night cloud reflections showed nothing for some 2.6 GPU milliseconds. The sun-shadow cutoff
     // is higher than the horizon, however, and also hid brightly lit clouds at sunrise and sunset.
-    bool rayClouds = !reflection && !R.ReducedRasterActive() && R.RTReflectionsEnabled() && R.bVolumetricCloudsReflections &&
+    bool rayClouds = !reflection && R.RTReflectionsEnabled() && R.bVolumetricCloudsReflections &&
                      R.fVolumetricCloudsReflectionBrightness > 0.0f;
     if ((reflection || rayClouds) && !R.bVolumetricCloudsReflectionsAtNight)
     {

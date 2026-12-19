@@ -14,7 +14,7 @@ struct LayerRecord
 {
     uint stamp, key, surface, normal, rg, bz;
 };
-RWStructuredBuffer<LayerRecord> layerHistory : register(u74);
+RWStructuredBuffer<LayerRecord> layerHistory : register(u37);
 
 uint LayerAddress(uint2 pixel, uint branchId)
 {
@@ -23,7 +23,7 @@ uint LayerAddress(uint2 pixel, uint branchId)
 
 float3 ResolveSpecularLayer(uint2 pixel, uint branchId, HitInfo h, float3 endpoint,
     float3 origin, float3 n, float3 oldOrigin, float3 oldNormal, bool stable,
-    float3 radiance, out LayerGuide guide, bool filmLayer = false)
+    float3 radiance, out LayerGuide guide)
 {
     guide = (LayerGuide)0;
     if (!(h.t > 0.0) || !all(isfinite(radiance))) return radiance;
@@ -54,18 +54,14 @@ float3 ResolveSpecularLayer(uint2 pixel, uint branchId, HitInfo h, float3 endpoi
 
     uint surface = Hash(h.historyOwner ^ Hash(h.meshKey) ^ h.diffuseSlot ^ cacheEpoch);
     uint key = LayerAddress(pixel,branchId);
-    // Independent banks prevent clearcoat from evicting glass or mirrors.
-    uint slots = filmLayer ? splitOptions.z : splitOptions.y;
-    if (!slots) return radiance;
-    uint bank = filmLayer ? 2u*splitOptions.y : 0u;
+    const uint slots = MirrorSlots;
     uint base = (frame&1u)*slots;
-    if (filmLayer) SamplingEvent(6u);
-    bool consecutive = (giMode & RasterIndependent) ? (giMode & RasterHistoryValid) != 0u : (flags & FlagHistoryValid) != 0u;
+    bool consecutive = (flags & FlagHistoryValid) != 0u;
     float2 previous = oldUV*float2(renderSize)+previousJitter;
     [branch] if (consecutive && prev.w > nearClip && all(previous >= 0.0) && all(previous < float2(renderSize)))
     {
         uint oldKey = LayerAddress(uint2(previous),branchId);
-        LayerRecord old = layerHistory[bank+(base^slots)+(oldKey&(slots-1u))];
+        LayerRecord old = layerHistory[(base^slots)+(oldKey&(slots-1u))];
         float2 bz = UnpackHalf2(old.bz);
         if (old.stamp == frame-1u && old.key == oldKey && old.surface == surface &&
             abs(bz.y-prev.w) < max(0.025,0.008*prev.w) && dot(virtualN,UnpackOctUint(old.normal)) > 0.975)
@@ -76,8 +72,7 @@ float3 ResolveSpecularLayer(uint2 pixel, uint branchId, HitInfo h, float3 endpoi
             // Do not drag small bright sources across a disocclusion.
             if (all(isfinite(prior)))
             {
-                float blend = (filmLayer ? 0.55 : 0.72)*(1.0-smoothstep(0.12,0.75,change));
-                if (filmLayer && blend > 0.0) SamplingEvent(7u);
+                float blend = 0.72*(1.0-smoothstep(0.12,0.75,change));
                 radiance = lerp(radiance,prior,blend);
             }
         }
@@ -85,10 +80,9 @@ float3 ResolveSpecularLayer(uint2 pixel, uint branchId, HitInfo h, float3 endpoi
 
     // Only the first claimant writes this slot. A collision loses a
     // history sample, never the current radiance or another path's guide.
-    uint slot = bank+base+(key&(slots-1u));
+    uint slot = base+(key&(slots-1u));
     uint stamp;
     InterlockedExchange(layerHistory[slot].stamp,frame,stamp);
-    if (filmLayer && stamp == frame) SamplingEvent(46u);
     if (stamp != frame)
     {
         uint2 oct = uint2(round(saturate(PackOctNormal(virtualN)*0.5+0.5)*65535.0));

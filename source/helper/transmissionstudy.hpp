@@ -135,7 +135,7 @@ namespace TransmissionStudy
             Require(cameras.Perspective(frame,45,float(Width)/Height,0.1f,100,0,-5,1.5f,0,0),"camera setup failed");
             SetControls(writer,i);
             Sprites(writer,frame,i);
-            Require(writer.Publish(21,i!=0),"scene publication failed");
+            Require(writer.Publish(0,i!=0),"scene publication failed");
             RS::Archive::Validate(packet);
             // After the baseline only frame constants change.
             auto bytes = RS::Archive::Encode(packet,Width,Height,i,i==0);

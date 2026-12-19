@@ -105,7 +105,7 @@ namespace EffectStudy
             Require(cameras.Perspective(f,45,float(Width)/Height,0.1f,100,0,-6,2.1f,0,-12),
                 "camera setup failed");
             Effects(writer,i);
-            Require(writer.Publish(21,i!=0),"scene publication failed");
+            Require(writer.Publish(0,i!=0),"scene publication failed");
             RS::Archive::Validate(packet);
             auto bytes = RS::Archive::Encode(packet,Width,Height,i,true);
             Require(stream.Append(bytes),"cannot write scene frame");

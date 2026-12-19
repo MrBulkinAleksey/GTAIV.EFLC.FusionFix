@@ -8,37 +8,8 @@ namespace RenderScene
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
     constexpr uint32_t Version = 51;
-    constexpr uint32_t SceneView = 8; // full-frame primary rays
-    constexpr uint32_t RasterView = 15; // separate scene epoch retains indexed geometry
-    constexpr uint32_t ReducedRasterView = 23;
-    constexpr uint32_t LastSceneView = ReducedRasterView;
+    constexpr uint32_t ReflectionViewCount = 8; // normal output and seven diagnostics
 
-    enum class RenderMode : uint32_t
-    {
-        Hybrid = 0,           // RT reflections, shadows and GI over host rasterizer
-        StandaloneHybrid = 1, // Independent DX12 raster + RT reflections/GI
-        PathTracing = 2,      // Full DX12 Path Tracing
-    };
-
-    enum class DebugView : uint32_t
-    {
-        None = 0,
-        Albedo = 1,
-        Normal = 2,
-        RoughnessMetal = 3,
-        Textures = 4,
-        MaterialFamily = 5,
-        Coverage = 6,
-    };
-
-    constexpr uint32_t ResolveView(RenderMode mode, DebugView debug = DebugView::None)
-    {
-        if (debug == DebugView::Coverage) return 16u;
-        if (debug != DebugView::None) return uint32_t(debug);
-        if (mode == RenderMode::StandaloneHybrid) return 21u;
-        if (mode == RenderMode::PathTracing) return 22u;
-        return 0u;
-    }
     // Retain indexed streams for optional CPU refinement and GPU page feedback.
     // Producers change the scene epoch on a toggle so a warm BLAS is never
     // missing the original indices. No additional packet payload is required.
@@ -664,55 +635,7 @@ namespace RenderScene
     static_assert(sizeof(Billboard) == 128 && offsetof(Billboard, Corners) == 64);
     namespace RasterDisable
     {
-        constexpr uint32_t HiZ = 1u, Reservoirs = 2u, Spatial = 4u, Adaptive = 8u;
-        constexpr uint32_t Repair = 16u, SkipScreen = 32u, SkipAO = 64u;
-        constexpr uint32_t ScreenInputs = 128u;
-        constexpr uint32_t StaticHistory = 256u, BounceQueue = 512u, BounceCache = 1024u;
-        // Bits 11..19 are packed raster experiments.
-        constexpr uint32_t HybridMaps = 1u << 20, HybridFilm = 1u << 21, HybridGI = 1u << 22;
-        constexpr uint32_t DetailHold = 1u << 23, DetailKeys = 1u << 24, ReceiverGrid = 1u << 25;
-        constexpr uint32_t LampFeedback = 1u << 26, DiffuseRate = 1u << 27, FarEmitters = 1u << 28;
-        constexpr uint32_t PinDetail = 1u << 29; // diagnostic, hold until view or content changes
-        constexpr uint32_t FilmRate = 1u << 30;
-        constexpr uint32_t UserMask = FilmRate | DetailHold | DetailKeys | ReceiverGrid | LampFeedback | DiffuseRate | FarEmitters | PinDetail |
-            HybridMaps | HybridFilm | HybridGI | HiZ | Reservoirs | Spatial | Adaptive | Repair | SkipScreen |
-            SkipAO | StaticHistory | BounceQueue | BounceCache;
-    }
-
-    namespace RasterExperiment
-    {
-        constexpr uint32_t Shift = 11u;
-        constexpr uint32_t ForceQueue = 1u << Shift;
-        constexpr uint32_t WorldCache = 2u << Shift;
-        constexpr uint32_t NoClouds = 4u << Shift;
-        constexpr uint32_t NoNrd = 8u << Shift;
-        constexpr uint32_t FastDiffuse = 16u << Shift;
-        constexpr uint32_t DemodFilter = 32u << Shift;
-        constexpr uint32_t CompactedBounce = 64u << Shift;
-        constexpr uint32_t RasterPrimary = 128u << Shift;
-        constexpr uint32_t PostFx = 256u << Shift;
-        constexpr uint32_t Mask = ForceQueue | WorldCache | NoClouds | NoNrd |
-            FastDiffuse | DemodFilter | CompactedBounce | RasterPrimary | PostFx;
-    }
-
-    // Shared defaults for new cameras. Recorded packets retain their original options.
-    namespace CameraProfile
-    {
-        constexpr uint32_t Standard = RasterExperiment::WorldCache | RasterExperiment::FastDiffuse |
-            RasterExperiment::DemodFilter | RasterExperiment::CompactedBounce;
-        constexpr uint32_t Standalone = Standard | RasterDisable::ScreenInputs;
-        constexpr uint32_t StandaloneSvgf = Standalone | RasterExperiment::NoNrd;
-    }
-
-    constexpr bool IndependentCamera(uint32_t view, uint32_t options)
-    {
-        return (view == 21u || view == 22u) && (options & RasterDisable::ScreenInputs);
-    }
-
-    constexpr bool NeedsRasterGeometry(uint32_t view, uint32_t options, bool recording)
-    {
-        return view >= RasterView && (recording || !IndependentCamera(view,options) ||
-            (options & RasterExperiment::RasterPrimary));
+        constexpr uint32_t DetailHold = 1u << 23, DetailKeys = 1u << 24, PinDetail = 1u << 29;
     }
 
     namespace PerfDisable

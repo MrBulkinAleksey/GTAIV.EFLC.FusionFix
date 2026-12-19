@@ -2,7 +2,6 @@
 """Steam/Proton GTA IV test session. See gta-test.md. Python 3.9+, Linux."""
 import argparse
 import base64
-import csv
 import fcntl
 import json
 import os
@@ -181,64 +180,6 @@ def wait_scene(seconds):
         time.sleep(2)
 
 
-def helper_tail():
-    # Short window only. Full per-source captures require the on-disk logs.
-    return debug("log_tail", feature="UpscalerHelper", lines=1000)["lines"]
-
-
-def frame_rows(lines):
-    # Build submission precedes the corresponding fenced GPU readback.
-    # A reused scene has no new build. Never carry the previous CPU cost over.
-    builds = {}
-    for line in lines:
-        _, marker, payload = line.partition("DX12 ")
-        if not marker or not payload.startswith(("frame=", "build_frame=", "group_frame=", "lod_frame=")):
-            continue
-        row = dict(field.split("=", 1) for field in payload.split() if "=" in field)
-        if "epoch" not in row:
-            continue
-        if "lod_frame" in row:
-            key = row["epoch"], row.pop("lod_frame")
-            builds.setdefault(key, {}).update({"lod_" + k: v for k, v in row.items()
-                                               if k not in ("epoch", "serial")})
-        elif "build_frame" in row or "group_frame" in row:
-            key = "build_frame" if "build_frame" in row else "group_frame"
-            builds.setdefault((row["epoch"], row.pop(key)), {}).update(row)
-        elif "frame" in row and "final_post_ms" in row:
-            row.update(builds.pop((row["epoch"], row["frame"]), {}))
-            yield row
-
-
-def write_frames(path, rows):
-    fields = list(dict.fromkeys(key for row in rows for key in row))
-    with path.open("x", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def matching_timing(mode, line, mask):
-    if not mode:
-        return "DXR GPU (" in line
-    return f"DX12 GPU mode {mode} " in line and f" disable {128 | mask} " in line
-
-
-def wait_gpu(mode, before, mask):
-    # Wait for completed GPU blocks from this run. Initial shader compilation
-    # can leave the original image visible long after the mode request.
-    deadline = time.monotonic() + 120
-    seen = set()
-    while time.monotonic() < deadline:
-        time.sleep(2)
-        lines = helper_tail()
-        recent = [line for line in lines if line not in before]
-        blocks = [line for line in recent if matching_timing(mode, line, mask)]
-        seen.update(blocks)
-        if blocks and len(seen) >= (2 if mode else 1):
-            return blocks[-1]
-    raise RuntimeError(f"No fresh GPU timing for mode {mode}. Check DXR and the helper log")
-
-
 def capture(directory, frames):
     directory.mkdir(parents=True, exist_ok=False)
     scene = debug("scene")
@@ -251,98 +192,6 @@ def capture(directory, frames):
     (directory / "cpu.json").write_text(json.dumps(cpu, indent=2))
     return {"capture": str(directory), "frame_ms": cpu["frame_ms"], "p95_ms": cpu["p95_ms"],
             "frames": cpu["frames"], "width": shot["width"], "height": shot["height"]}
-
-
-def compare(directory):
-    def setting(key):
-        return debug("ini_get", section="DEBUG", key=key)["value"].strip()
-
-    def camera(value):
-        saved = debug("ini_set", section="DEBUG", key="RayTracingIndependentCamera", value=value)
-        if saved["value"].strip() != value:
-            raise RuntimeError("Independent camera setting did not persist")
-
-    original = setting("RayTracingIndependentCamera")
-    mask = int(setting("RayTracingRasterDisable"))
-    if original not in ("0", "1") or setting("RayTracingDebugView") != "0" or mask & ~(127 | 1792 | (2047 << 20)):
-        raise RuntimeError("Expected view 0 and a valid user raster disable mask")
-    raw_sampling = (setting("RayTracingCameraSampling") or "95").strip()
-    sampling = int(raw_sampling, 16 if raw_sampling.lower().startswith("0x") else 10)
-    if not 0 <= sampling < (1 << 32):
-        raise RuntimeError("Expected an unsigned camera sampling mask")
-    sampling &= ~32
-    experiments = int(setting("RayTracingRasterExperiments") or "114")
-    if experiments & ~511:
-        raise RuntimeError("Unknown raster experiment")
-    hardware = int(setting("RayTracingHardwarePrimary") or "1") != 0
-    options = mask | ((experiments | (128 if hardware else 0)) << 11)
-    debug("scene")
-    directory.mkdir(parents=True, exist_ok=False)
-    results = {}
-    changed = False
-    try:
-        frozen = debug("freeze", on=True)
-        frozen["original_independent_camera"] = original
-        frozen["raster_disable"] = mask
-        frozen["raster_experiments"] = experiments
-        frozen["camera_sampling"] = sampling
-        (directory / "camera.json").write_text(json.dumps(frozen, indent=2))
-        for mode in (0, 21, 22):
-            if mode == 21 and original == "0":
-                changed = True
-                camera("1")
-                time.sleep(1)
-            before = set(helper_tail())
-            debug("dxr_view", mode=mode)
-            print(f"Waiting for GPU samples in mode {mode}", flush=True)
-            block = wait_gpu(mode, before, options)
-            folder = directory / str(mode)
-            result = capture(folder, 60)
-            lines = helper_tail()
-            (folder / "helper.json").write_text(json.dumps(lines, indent=2))
-            # Only attach telemetry following the latest GPU window.
-            window = next((i for i in reversed(range(len(lines)))
-                           if "DX12 GPU mode " in lines[i] or "DXR GPU (" in lines[i]), None)
-            latest = lines[window] if window is not None else ""
-            if latest in before or not matching_timing(mode, latest, options):
-                raise RuntimeError(f"Lost mode {mode} during capture")
-            result["raster_disable"] = mask
-            result["raster_experiments"] = experiments
-            if mode:
-                tag = f"DX12 bounce mode {mode} disable {128 | options} "
-                telemetry = lines[window + 1:]
-                result["hardware_primary"] = hardware
-                result["camera_sampling"] = sampling
-                result["shadow_film"] = next((x for x in telemetry if "DX12 shadow maps " in x), None)
-                result["hybrid"] = next((x for x in telemetry if "DX12 Hybrid:" in x), None)
-                result["passes"] = next((x for x in telemetry if "DX12 passes ms:" in x), None)
-                result["first_segment"] = next((x for x in telemetry if "DX12 first segment ms:" in x), None)
-                result["bounce"] = next((x for x in telemetry if tag in x), None)
-                result["diagnostics"] = [line for line in telemetry if "DX12 " in line and
-                                         not any(f"DX12 {key}=" in line for key in
-                                                 ("frame", "build_frame", "group_frame", "lod_frame", "build_gpu_frame",
-                                                  "light_frame", "helper_id", "gpu_id"))]
-                rows = [row for row in frame_rows(line for line in lines if line not in before)
-                        if row.get("mode") == str(mode) and row.get("disable") == str(128 | options)]
-                if rows:
-                    if any(row.get("sampling") != str(sampling) for row in rows):
-                        raise RuntimeError(f"Unexpected camera sampling in mode {mode}, expected {sampling}")
-                    write_frames(folder / "frames.csv", rows)
-                    result["profiled_frames"] = len(rows)
-            result["last_gpu_block"] = latest
-            result["warmup"] = block
-            results[mode] = result
-            (directory / "summary.json").write_text(json.dumps(results, indent=2))
-    finally:
-        try:
-            debug("dxr_view", mode=0)
-        finally:
-            try:
-                if changed:
-                    camera(original)
-            finally:
-                debug("freeze", on=False)
-    return results
 
 
 def main():
@@ -359,18 +208,7 @@ def main():
         commands.add_parser(action)
     commands.add_parser("wait").add_argument("--seconds", type=int, default=180)
     commands.add_parser("capture").add_argument("directory", type=Path)
-    commands.add_parser("compare", help="Freeze the current shot and compare 0, 21 and 22").add_argument("directory", type=Path)
-    export = commands.add_parser("frames", help="Export independent-camera counters from the helper log")
-    export.add_argument("log", type=Path)
-    export.add_argument("output", type=Path)
     args = parser.parse_args()
-    if args.action == "frames":
-        with args.log.open(encoding="utf-8", errors="replace") as file:
-            rows = list(frame_rows(file))
-        if not rows:
-            raise RuntimeError("No complete DX12 frame profiles in the log. Enable RayTracingRayCounters")
-        write_frames(args.output, rows)
-        return
     if args.action == "connect":
         return connect(args)
     if args.action == "bridge":
@@ -379,8 +217,6 @@ def main():
         result = control(args.action)
     elif args.action == "wait":
         result = wait_scene(args.seconds)
-    elif args.action == "compare":
-        result = compare(args.directory)
     else:
         result = capture(args.directory, 240)
     print(json.dumps(result, indent=2))
