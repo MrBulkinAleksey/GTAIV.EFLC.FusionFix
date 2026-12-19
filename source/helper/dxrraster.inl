@@ -4,7 +4,8 @@ static constexpr UINT RasterSurfaceStride = 10u * sizeof(uint32_t);
 static constexpr UINT LampReadback = 64u + (RasterTicks+ComputeTicks) * sizeof(uint64_t);
 static constexpr UINT ProbeReadback = LampReadback + LampTicks*sizeof(uint64_t);
 static constexpr UINT SplitReadback = ProbeReadback + ProbeTicks*sizeof(uint64_t);
-static constexpr UINT InvocationReadback = SplitReadback + SplitTicks*sizeof(uint64_t);
+static constexpr UINT FinalReadback = SplitReadback + SplitTicks*sizeof(uint64_t);
+static constexpr UINT InvocationReadback = FinalReadback + FinalTicks*sizeof(uint64_t);
 static constexpr UINT RasterCountsOffset = InvocationReadback + SplitTicks*sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
 static_assert(SplitTicks==RasterTimings::InvocationCount);
 static_assert(RasterDrawBytes == 2*sizeof(D3D12_GPU_VIRTUAL_ADDRESS) + 2*sizeof(UINT) + sizeof(D3D12_DRAW_ARGUMENTS));
@@ -149,6 +150,8 @@ struct RasterState
         UINT sampled, firstFrame;
         double gpu[60], peak, worst[RasterTicks-1], stage[RasterTicks-1][60];
         double sampledGpu, regularGpu;
+        double opticsSetupMs, compositeRasterMs, finalTailMs;
+        UINT finalSamples;
         UINT peakFrame, lastCensus;
     } secondary{};
     double elapsed[RasterTicks-1]{}, budgetSum = 0;
@@ -384,18 +387,34 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
             std::memcpy(span,counters+LampReadback/4+4*(j+2),sizeof(span));
             if (span[1]>span[0]) lastTimings.detailMs[j]=double(span[1]-span[0])*1000./timestampFreq;
         }
+        // The optics interval also includes the layer barrier when no
+        // optical surfaces are present. Keep the parent timing inclusive.
+        constexpr UINT finalDetail = 2*SunCache::Count + (ProbeTicks-1);
+        constexpr UINT splitDetail = finalDetail + FinalTicks;
+        static_assert(FinalTicks==2);
+        static_assert(RasterTimings::DetailCount==splitDetail+SplitTicks);
+        uint64_t boundaries[FinalTicks]{};
+        std::memcpy(boundaries,counters+FinalReadback/sizeof(UINT),sizeof(boundaries));
+        if (ticks[18]<=boundaries[0] && boundaries[0]<=boundaries[1] && boundaries[1]<=ticks[19])
+        {
+            lastTimings.detailMs[finalDetail]=double(boundaries[0]-ticks[18])*1000./timestampFreq;
+            lastTimings.detailMs[finalDetail+1]=double(boundaries[1]-boundaries[0])*1000./timestampFreq;
+            r.secondary.opticsSetupMs += lastTimings.detailMs[finalDetail];
+            r.secondary.compositeRasterMs += lastTimings.detailMs[finalDetail+1];
+            r.secondary.finalTailMs += double(ticks[19]-boundaries[1])*1000./timestampFreq;
+            ++r.secondary.finalSamples;
+        }
         // Solar traversal is the tail of direct. The other traces are
         // prefixes of their parents. Never add nested times to the total.
         constexpr UINT begin[]={8,12,17,10,11};
         static_assert(std::size(begin)==SplitTicks);
-        static_assert(RasterTimings::DetailCount==2*SunCache::Count+4+SplitTicks);
         for (UINT j=0;j<SplitTicks;++j) if (sample.batches == 1 && (sample.splitMask&(1u<<j)))
         {
             uint64_t stamp=0;
             std::memcpy(&stamp,counters+SplitReadback/4+2*j,sizeof(stamp));
             const UINT i=begin[j];
             if (stamp>=ticks[i] && stamp<=ticks[i+1])
-                lastTimings.detailMs[2*SunCache::Count+4+j]=double(j?stamp-ticks[i]:ticks[i+1]-stamp)*1000./timestampFreq;
+                lastTimings.detailMs[splitDetail+j]=double(j?stamp-ticks[i]:ticks[i+1]-stamp)*1000./timestampFreq;
         }
         if (sample.probeTicksPerMs>0.)
         {
@@ -689,6 +708,9 @@ void ReadRasterTime(const UINT* counters, UINT mode, const DxrScene::Scene& scen
                 "/"+std::to_string(stage[56])+"/"+std::to_string(stage[59]);
         }
         log("DX12 pass p50/p95/max ms:%s",stages.c_str());
+        if (t.finalSamples)
+            log("DX12 final/post breakdown (%u census frames) ms: optics/setup %.3f, composite raster %.3f, transitions/post %.3f",
+                t.finalSamples,t.opticsSetupMs/t.finalSamples,t.compositeRasterMs/t.finalSamples,t.finalTailMs/t.finalSamples);
         if (t.sampled && t.sampled<r.measurements)
             log("DX12 GPU mean ms by instrumentation: regular %.3f (%u), census %.3f (%u)",
                 t.regularGpu/(r.measurements-t.sampled),r.measurements-t.sampled,t.sampledGpu/t.sampled,t.sampled);

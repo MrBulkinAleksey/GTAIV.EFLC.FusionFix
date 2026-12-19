@@ -191,6 +191,16 @@ Separate full census at 17:37 covered 84 Hybrid frames (65 at level 8) and 89 PT
 
 See `log/gta-test/e11e7822-live-1797667115971/report.md` in the main checkout for screenshots, windows and counters. The exact driver version, scene hash, identical traffic replay and temporal comparisons remain outstanding.
 
+### Isolated sampling flags on e11e7822
+
+Measured each bit 20–31 added to 95 in both modes. The order was 95, bits 26/20/27/28, 95, bits 21/25/23/24, 95, bits 29/30/22/31, 95. Each entry used one mask and 60 game frames after two completed GPU windows. The RX 7900 XT ran at 1920×1080 with FSR 4.1.1, experiments 114 and the default 20/24 ms targets. The camera faced (-1.669° yaw, 0.655° pitch) at (-1306.297, 1286.405, 22.486), 10:29 in weather 1. See `log/gta-test/e11e7822-live-1797667115971/isolated/report.md` in the main checkout. These measurements predate the following changes.
+
+- **2b** Hybrid traced 721,168 bounce rays per frame with bit 26 versus 623,615 and 612,555 in the adjacent controls. Bit 20 alone reduced world hits to 13,100 versus 49,882 and 41,290. Keep the confidence checks until moving shadows and light leaks can be compared on identical input.
+- **Separate level 8 census** In Hybrid, bit 26 raised mean rays from 617,891 to 716,695 with 124,120 full-rate decisions per frame. Bit 20 bypassed 39,910 lookups per frame in changing cells. The PT bit 23 timing outlier did not reproduce as increased ray work. The separate 49-frame census recorded zero blocker retests.
+- **Timing variation** The four 95 controls ranged from 36.938 to 39.175 ms per game frame in Hybrid and 39.643 to 43.678 ms in PT. The final pass varied with traffic even at a fixed camera. Keep 95 as the default. Single runs cannot establish a speedup or a quality change.
+- **2b follow-up** In `dxrconfidence.hlsli` distinguish a first measurement from a large luminance jump using zero-transition states of the existing FP16 guide. Start unsaturated observations at quarter rate on matched receivers. Keep full rate for jumps, saturation and high variation. Require three stable transitions for distant owner deferral. In `dxrgbuffer.hlsli` and `dxrflags.hlsli` count first observations, jumps and depth or normal mismatches. Compare 95 and 67108959 again on the next build. Check `rate_first`, `rate_jump`, `rate_edge`, traced rays, moving shadows, ghosting and p95.
+- **Composition diagnostics** In `dxrreflections.hpp` and `dxrraster.inl` add two direct-queue census timestamps inside `final_post_ms`. Check [nested timings](dxr-scene.md#measuring-split-dispatches) with optics present and absent, HDR on and off, and multiple hit batches. Verify that the three intervals sum to the parent for the same census frames.
+
 ## Validation log
 
 | Revision or stage | Code review | CI | In-game and replay |
@@ -244,5 +254,6 @@ See `log/gta-test/e11e7822-live-1797667115971/report.md` in the main checkout fo
 | ac88e761 live | Confirmed plugin revision and matching request and response serials | Unchecked | Regular view measured. Hybrid stalled before first timing. PT unavailable |
 | Optical split | Reviewed resource lifetime, dispatch order and guide conditions | Pending | Repeat cold startup on RADV, then compare panes, mirrors, fog and GPU cost |
 | e11e7822 live | Confirmed plugin revision, fence progress and PT exit totals | Unchecked | Both modes ran on RADV. One fixed view measured. Optical comparisons and matched replay remain open |
+| Isolated flags and GI scheduling | Added guide reset and census aggregation checks. Reviewed query offsets and fenced readback | Pending | 32 pre-change runs. Repeat GI timing and validate optics intervals on the next build |
 
 For each change compare identical recordings with the feature disabled, enabled and disabled again. Include camera cuts, rapid movement, dense night traffic, daylight under a bridge, an interior with a bright opening, wet roads and glossy vehicles. Compare GPU median and p95 alongside game frame time. Separate census frames and report the active camera level. Inspect the budget and level range in `pt_compare.py` summaries before attributing a timing change to an experiment. The live comparison in `gta_test.py` checks all 32 sampling bits except the offline reference bit. Inspect linear reference error, temporal flicker, ghosting, leaks and missing highlights. An increase in cache hits alone does not establish a speedup.

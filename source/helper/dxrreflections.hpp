@@ -333,6 +333,7 @@ namespace DxrReflections
             "sun_c0_static_ms","sun_c1_static_ms","sun_c2_static_ms","sun_c3_static_ms","sun_c4_static_ms",
             "sun_c0_moving_ms","sun_c1_moving_ms","sun_c2_moving_ms","sun_c3_moving_ms","sun_c4_moving_ms",
             "probe_1m_ms","probe_4m_ms","probe_16m_ms","probe_50cm_ms",
+            "optics_setup_ms","composite_raster_ms",
             "sun_queue_ms","second_intersect_ms","film_intersect_ms",
             "first_diffuse_intersect_ms","first_glossy_intersect_ms"};
         static constexpr size_t DetailCount = sizeof(DetailNames)/sizeof(DetailNames[0]);
@@ -1942,6 +1943,7 @@ namespace DxrReflections
                     bind(cmd);
                 };
                 const UINT splitBase = (RasterTicks+ComputeTicks+LampTicks+ProbeTicks)*FrameSlots+SplitTicks*slot;
+                const UINT finalBase = (RasterTicks+ComputeTicks+LampTicks+ProbeTicks+SplitTicks)*FrameSlots+FinalTicks*slot;
                 // Nested timestamps describe a single contiguous traversal.
                 // With multiple batches only publish inclusive parent times.
                 const bool measureThreads = batches == 1 && queryHeap && invocationHeap && (frame->Flags & F::Profile);
@@ -2362,8 +2364,14 @@ namespace DxrReflections
                                 UavBarrier(cmd,nullptr);
                             }
                             else if (layerHistory) UavBarrier(cmd,layerHistory.Get());
+                            // Nested inside final_post. Both boundaries are on the
+                            // direct queue even when the hit lists span batches.
+                            if (queryHeap && census)
+                                cmd->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,finalBase);
                             cmd->SetPipelineState(raster.composite.Get());
                             cmd->Dispatch(gx,gy,1);
+                            if (queryHeap && census)
+                                cmd->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,finalBase+1u);
                         }
                         if (cb.flags & F::Fog) TransitionLighting(cmd,froxels.Get(),false);
                         if ((cb.giMode & RasterClouds) && raster.skyCloudLutSrv)
@@ -2407,6 +2415,9 @@ namespace DxrReflections
                                 cmd->ResolveQueryData(invocationHeap.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
                                     slot*SplitTicks+j,1,raster.readback.Get(),RasterReadbackStride*slot+
                                     InvocationReadback+sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS)*j);
+                        if (queryHeap && census)
+                            cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,finalBase,FinalTicks,
+                                raster.readback.Get(),RasterReadbackStride*slot+FinalReadback);
                         if (batches == 1 && queryHeap && census)
                             for (UINT j=0;j<SplitTicks;++j) if (splitMask&(1u<<j))
                                 cmd->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,splitBase+j,1,
@@ -2705,6 +2716,7 @@ namespace DxrReflections
         uint32_t uploadedBindlessSlots[FrameSlots][Protocol::MaxBindlessTextures]{};
         bool bindlessInitialized[FrameSlots]{};
         static constexpr UINT TimestampsPerFrame = 12, RasterTicks = 20, ComputeTicks = 5, LampTicks = 4+4*SunCache::Count, ProbeTicks = 5, SplitTicks = 5;
+        static constexpr UINT FinalTicks = 2;
         RasterTimings lastTimings{};
         static_assert(RasterTicks == 1 + RasterTimings::Count);
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
@@ -3408,7 +3420,7 @@ namespace DxrReflections
                 if (FAILED(device->CreateQueryHeap(&qhDesc,IID_PPV_ARGS(&invocationHeap))))
                     invocationHeap.Reset();
                 qhDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-                qhDesc.Count = (RasterTicks + ComputeTicks + LampTicks + ProbeTicks + SplitTicks) * FrameSlots;
+                qhDesc.Count = (RasterTicks + ComputeTicks + LampTicks + ProbeTicks + SplitTicks + FinalTicks) * FrameSlots;
                 if (SUCCEEDED(device->CreateQueryHeap(&qhDesc, IID_PPV_ARGS(&queryHeap))))
                 {
                     const D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };

@@ -1092,9 +1092,11 @@ TEST(scene_variable_gi_update_period_bounds_rotating_deferrals)
 {
     using namespace DxrReflections;
     unsigned history=GiVariation(0,20);
-    CHECK(GiUpdatePeriod(history,8,true)==1u);
+    CHECK(GiUpdatePeriod(history,8,true)==4u);
+    CHECK(GiUpdatePeriod(GiVariation(history,23),8,true)==2u);
     history=GiVariation(history,20);
-    CHECK(GiUpdatePeriod(history,8,true)==2u);
+    CHECK(GiUpdatePeriod(history,8,true)==4u);
+    CHECK(GiUpdatePeriod(GiVariation(history,20),8,true)==4u);
     history=GiVariation(GiVariation(history,20),20);
     CHECK(GiUpdatePeriod(history,5,true)==4u);
     CHECK(GiUpdatePeriod(history,8,false)==4u);
@@ -1116,6 +1118,24 @@ TEST(scene_variable_gi_update_period_bounds_rotating_deferrals)
                 }
                 CHECK(due==available);
             }
+}
+
+TEST(scene_variable_gi_separates_first_measurements_from_brightness_jumps)
+{
+    using namespace DxrReflections;
+    for (unsigned bin=0;bin<64;++bin)
+    {
+        const unsigned fresh=GiVariation(0,bin);
+        const unsigned jump=GiVariation(GiVariation(0,bin^32u),bin);
+        CHECK(fresh<=64u && jump>64u && jump<=512u);
+        CHECK(GiUpdatePeriod(fresh,8,true)==(bin==63u ? 1u : 4u));
+        CHECK(GiUpdatePeriod(jump,8,true)==1u);
+        CHECK(GiSearchCount(jump,8,1)==4u);
+        // The jump marker lasts for one scheduling decision. Start
+        // accumulating variance again from the new luminance.
+        for (unsigned next=0;next<64;++next)
+            CHECK(GiVariation(jump,next)==GiVariation(fresh,next));
+    }
 }
 
 TEST(scene_direct_reservoir_confidence_needs_matching_power_and_live_history)
@@ -1197,7 +1217,8 @@ TEST(scene_gi_variation_requires_history_and_periodic_full_search)
     CHECK(GiSearchCount(history,8,1)==1u && GiSearchCount(history,0,1)==2u);
     CHECK(GiSearchCount(history,8,4)==4u);
     CHECK(GiSearchCount(GiVariation(history,29),8,1)==4u);
-    CHECK(GiVariation(history,30)==GiVariation(0,30));
+    CHECK(GiSearchCount(GiVariation(history,30),8,1)==4u);
+    CHECK(GiUpdatePeriod(GiVariation(history,30),8,true)==1u);
     CHECK(GiSearchCount(0,8,1)==4u && GiSearchCount(2048,8,1)==4u);
     for (unsigned old=0;old<=2048;++old)
         for (unsigned bin=0;bin<64;++bin)

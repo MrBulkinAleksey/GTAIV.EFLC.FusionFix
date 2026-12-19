@@ -51,15 +51,19 @@ DXR_SHARED DXR_UINT RefreshInterval(DXR_UINT score, DXR_UINT nominal)
 // Exact integers 1..2048 fit in raster guide W (FP16). Zero means
 // unavailable. Bits 0..5 store quarter-stop luminance, 6..8 track a
 // smoothed squared difference, and 9..10 count validated transitions.
+// With zero transitions, reserve variation 7 for a measured discontinuity.
+// A first observation has no evidence of either stability or a change.
 DXR_SHARED DXR_UINT GiVariation(DXR_UINT previous, DXR_UINT luminanceBin)
 {
     if (!previous || previous > 2048u) return 1u+luminanceBin;
     DXR_UINT bits = previous-1u;
     DXR_UINT prior = bits&63u;
     DXR_UINT delta = prior > luminanceBin ? prior-luminanceBin : luminanceBin-prior;
-    if (delta >= 6u) return 1u+luminanceBin;
-    DXR_UINT variation = (2u*((bits>>6u)&7u)+delta*delta)/3u;
+    if (delta >= 6u) return 1u+luminanceBin+(7u<<6u);
     DXR_UINT age = bits>>9u;
+    // Discard the marker before accumulating the next transition.
+    DXR_UINT history = age ? ((bits>>6u)&7u) : 0u;
+    DXR_UINT variation = (2u*history+delta*delta)/3u;
     if (age < 3u) ++age;
     if (variation > 7u) variation = 7u;
     return 1u + (luminanceBin | (variation<<6u) | (age<<9u));
@@ -165,9 +169,11 @@ DXR_SHARED DXR_UINT GiUpdatePeriod(DXR_UINT packed, DXR_UINT level, bool distant
     if (!packed || packed > 2048u) return 1u;
     DXR_UINT bits = packed-1u;
     DXR_UINT variation = (bits>>6u)&7u;
-    if ((bits&63u)==63u || variation >= 5u || (bits>>9u)==0u) return 1u;
-    if ((bits>>9u)<3u || variation > 1u) return 2u;
-    return distantMatte && level >= 6u && variation == 0u ? 8u : 4u;
+    if ((bits&63u)==63u || variation >= 5u) return 1u;
+    if (variation > 1u) return 2u;
+    // Sparse reservoir visits frequently restart the measurement history.
+    // Keep the rotating owner due until three stable transitions agree.
+    return distantMatte && level >= 6u && variation == 0u && (bits>>9u)==3u ? 8u : 4u;
 }
 
 DXR_SHARED bool DeferGiOwner(DXR_UINT serial, DXR_UINT salt)

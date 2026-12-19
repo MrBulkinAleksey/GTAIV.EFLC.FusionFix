@@ -341,7 +341,10 @@ uint CameraPhase(uint serial, bool lastX, bool lastY, bool reverseOrder)
     X(NetworkReset,169,network_reset) \
     X(NetworkCollision,170,network_collision) \
     X(GlossyTailTest,171,glossy_tail_test) \
-    X(GlossyTailHit,172,glossy_tail_hit)
+    X(GlossyTailHit,172,glossy_tail_hit) \
+    X(RateFirst,173,rate_first) \
+    X(RateJump,174,rate_jump) \
+    X(RateEdge,175,rate_edge)
 #define DXR_EVENT_ID(symbol,index,column) DXR_FLAG symbol = index;
 DXR_PT_EVENTS(DXR_EVENT_ID)
 #undef DXR_EVENT_ID

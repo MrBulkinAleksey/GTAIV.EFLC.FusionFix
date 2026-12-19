@@ -13,6 +13,14 @@ from tools.pt_compare import Sampling, bracket_report, emitter_comparison, energ
 
 
 class EndpointReport(unittest.TestCase):
+    def test_rate_reasons_only_include_complete_census_rows(self):
+        row = dict(film_slots=0, rate_first=7, rate_jump=3, rate_edge=1)
+        report, = cache_report([row, row, dict(row, census=0)])
+        self.assertEqual((report["rate_first"], report["rate_jump"], report["rate_edge"]), (14, 6, 2))
+        mixed, = cache_report([row, dict(film_slots=0)])
+        for metric in ("rate_first", "rate_jump", "rate_edge"):
+            self.assertNotIn(metric, mixed)
+
     def test_weight_by_attempts_and_exclude_refreshes(self):
         rows = [dict(film_slots="0", world_hits="4", eligible="5", refresh="2",
                      screen_hits="1", screen_attempt="1", endpoint_probe_hit="0", endpoint_probe="0"),

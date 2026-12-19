@@ -269,6 +269,7 @@ def cache_report(rows):
                        "lamp_pair", "lamp_retry", "lamp_discount",
                        "di_taps", "di_accepted", "di_reduced", "di_remapped",
                        "rate_full", "rate_half", "rate_quarter", "rate_deferred", "rate_reassigned",
+                       "rate_first", "rate_jump", "rate_edge",
                        "guide_observed", "guide_trained", "guide_sampled",
                        "tail_stored", "tail_tested", "glossy_tail_test", "glossy_tail_hit", "tail_visible", "tail_accepted", "alpha_candidate", "alpha_texture",
                        "network_probe", "network_reuse", "network_train", "network_reset", "network_collision",

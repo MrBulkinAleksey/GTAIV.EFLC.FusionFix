@@ -2699,11 +2699,23 @@ uint DiffusePeriod(uint2 p, RasterSurface s, HitInfo h, bool samePixel)
     float4 guide = previousSurface[p>>1u];
     if (!(guide.z>0.0)) return 4u;
     if (!(abs(guide.z-expected)<max(0.025,expected*0.003) &&
-        dot(h.worldNormal,UnpackOctNormal(guide.xy))>0.985)) return 1u;
+        dot(h.worldNormal,UnpackOctNormal(guide.xy))>0.985))
+    {
+        SamplingEvent(RateEdge);
+        return 1u;
+    }
+    if (!(guide.w>0.0)) return 4u;
+    uint packed = uint(guide.w);
+    if (hybridInfo.x & HybridCensus)
+    {
+        // The only zero-transition states are a first sample and a jump.
+        if (packed <= 64u) SamplingEvent(RateFirst);
+        else if (packed <= 512u) SamplingEvent(RateJump);
+    }
     // Keep PT's rotating owner fresh. A Hybrid matte receiver has no
     // glossy job and can defer one update with valid same-pixel history.
     bool distant = parity == 21u && h.t>20.0 && h.roughness>=0.8;
-    return guide.w>0.0 ? GiUpdatePeriod(uint(guide.w),CameraLoad(),distant) : 4u;
+    return GiUpdatePeriod(packed,CameraLoad(),distant);
 }
 
 uint PlanBounce(uint2 p, out HitInfo hit, out uint period)
