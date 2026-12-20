@@ -102,31 +102,14 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
     const uint local = ClassifyPixel(lane,frame);
     const uint2 p = group.xy * 8u + uint2(local & 7u, local >> 3u);
     const bool inside = all(p < renderSize);
-    ReceiverHit hit;
-    const uint patchIndex = ((p.x >> 2u) & 1u) + ((p.y >> 1u) & 2u);
-    const bool anchor = all((p & 3u) == uint2(frame & 1u,(frame >> 1u) & 1u));
-    bool borrowed;
-    uint receiver = ResolveVisibility(p,inside,sharedMask,anchor,patchIndex,hit,borrowed);
+    uint2 material;
+    uint receiver = ResolveVisibility(p,inside,sharedMask,material);
     if (inside) rasterSurfaces[SurfaceIndex(p)] = receiver;
-    if ((passOptions.w & HasReceiverMaterials) && HasLightingReceivers())
+    if ((passOptions.w & HasReceiverMaterials) && (receiver & LightSurface))
     {
-        // Borrowers have the same triangle, barycentrics and distance as
-        // their anchor. Publish the two finished words once per patch.
-        uint2 material = 0u;
-        [branch] if ((receiver & LightSurface) && !borrowed)
-            material = CaptureReceiverMaterial(hit);
-        if (!debugView)
-        {
-            if (anchor) patchFinish[patchIndex] = material;
-            GroupMemoryBarrierWithGroupSync();
-            if (borrowed) material = patchFinish[patchIndex];
-        }
-        if (receiver & LightSurface)
-        {
-            uint index = ReceiverIndex(p >> 1u);
-            receiverMaterials[index] = material.x;
-            receiverMaterials[index + ReceiverCells(renderSize.x,renderSize.y)] = material.y;
-        }
+        uint index = ReceiverIndex(p >> 1u);
+        receiverMaterials[index] = material.x;
+        receiverMaterials[index + ReceiverCells(renderSize.x,renderSize.y)] = material.y;
     }
     // Uniform exit. Direct trace and lighting still consume the same buffer.
     if (!(flags & FlagReflections) || !(flags & FlagTiles)) return;

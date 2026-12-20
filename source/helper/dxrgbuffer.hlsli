@@ -29,8 +29,8 @@ uint ReceiverRgb565(float3 colour)
     return rgb.r | (rgb.g << 5u) | (rgb.b << 11u);
 }
 
-// Carry only the material inputs across the tile barrier. Decode once
-// after the exact and shared visibility paths have reconverged.
+// Exact hits keep these inputs local to one lane. Only the finished
+// material words cross the patch barrier.
 struct ReceiverHit
 {
     uint instanceId, primitiveId;
@@ -160,9 +160,10 @@ bool HasLightingReceivers()
         ((flags & FlagLocalShadows) && lightCount) || HasIndirectReceivers();
 }
 
-uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 host)
+uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 host, out float distanceToEye)
 {
     relative = host = 0.0;
+    distanceToEye = 0.0;
     const bool lighting = HasLightingReceivers() && all(p == LightingPixel(p >> 1u));
     float4 spec = 0.0;
     if (flags & FlagReflections) spec = gbufferSpecular[p];
@@ -184,7 +185,7 @@ uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 ho
     relative = RelativeWorldAt(int2(p),valid);
     float d2 = dot(relative, relative);
     if (!valid || !(d2 > 0.0001 && d2 < 10000.0)) return 0u;
-    float distanceToEye = sqrt(d2);
+    distanceToEye = sqrt(d2);
     const uint possible = ReceiverMask(distanceToEye,budgetPressure,candidate,lighting);
     if (!possible) return 0u;
     host = DecodeGBufferNormal(gbufferNormal[p]);
@@ -223,11 +224,11 @@ uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 ho
     return ReceiverRequest(consumers,uint(round(rough*255.0)));
 }
 
-uint ConfirmReceiver(uint request, float3 relative, float3 host, out bool planar, out ReceiverHit hit)
+uint ConfirmReceiver(uint request, float3 relative, float3 host, float distanceToEye,
+    bool witness, out bool planar, out ReceiverHit hit)
 {
     planar = false;
     hit = (ReceiverHit)0;
-    float distanceToEye = length(relative);
 
     // The host has already resolved visibility. Only query its depth interval
     // in the existing TLAS. Reuse the same alpha and vertex-normal streams
@@ -254,8 +255,8 @@ uint ConfirmReceiver(uint request, float3 relative, float3 host, out bool planar
     hit.bary = surface.bary;
     hit.t = surface.t;
     uint2 oct = uint2(round(saturate(PackOctNormal(n)*0.5+0.5)*2047.0));
-    planar = (instanceMeta.Load(address + MetaBlockerInfo) & 1u) &&
-        dot(face,n) > 0.999 && dot(face,host) > 0.992 && abs(surface.t-distanceToEye) < 0.012;
+    if (witness && dot(face,n) > 0.999 && dot(face,host) > 0.992 && abs(surface.t-distanceToEye) < 0.012)
+        planar = (instanceMeta.Load(address + MetaBlockerInfo) & 1u) != 0u;
     return request | (oct.y << 11u) | oct.x;
 }
 
@@ -266,58 +267,74 @@ groupshared float3 patchPosition[4];
 groupshared uint patchNormal[4], patchMaterial[4];
 groupshared uint2 patchFinish[4];
 
-uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, bool anchor, uint patchIndex,
-    out ReceiverHit hit, out bool borrowed)
+uint PatchReceiver(uint2 p, uint patchIndex, float3 relative, float3 host)
 {
-    borrowed = false;
-    hit = (ReceiverHit)0;
+    uint witness = patchNormal[patchIndex];
+    [branch] if (!witness) return 0u;
+    if (!(receiverReactive[p] < 0.02)) return 0u;
+    uint material = uint(materialId[p]*255.0+0.5);
+    if (material != patchMaterial[patchIndex] || (material & 7u) == 2u) return 0u;
+    float3 delta = relative - patchPosition[patchIndex];
+    float3 planeNormal = UnpackOctNormal(float2(witness & 2047u,(witness >> 11u) & 2047u)*(2.0/2047.0)-1.0);
+    if (!SameReceiverPlane(dot(planeNormal,host),abs(dot(planeNormal,delta)),dot(delta,delta))) return 0u;
+    CountEvent(68);
+    return LightSurface | (witness & 0x3fffffu);
+}
+
+uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out uint2 material)
+{
     float3 relative = 0.0, host = 0.0;
+    float distanceToEye = 0.0;
     uint request = 0u;
-    if (inside) request = SelectReceiver(p,sharedMask,relative,host);
-    bool planar;
-    if (!HasLightingReceivers() || debugView)
-    {
-        if (!request) return 0u;
-        return ConfirmReceiver(request,relative,host,planar,hit);
-    }
-    // Reflections always need an exact hit. Run them alongside the
-    // witnesses before the barrier so only lighting-only lanes wait for
-    // a neighbour before deciding whether to issue their own query.
+    if (inside) request = SelectReceiver(p,sharedMask,relative,host,distanceToEye);
+    const bool share = HasLightingReceivers() && !debugView;
+    const bool capture = (passOptions.w & HasReceiverMaterials) != 0u;
+    const uint patchIndex = ((p.x >> 2u) & 1u) + ((p.y >> 1u) & 2u);
+    const bool anchor = all((p & 3u) == uint2(frame & 1u,(frame >> 1u) & 1u));
+    const bool pending = share && !anchor && request == LightSurface;
     uint result = 0u;
-    planar = false;
-    bool exact = anchor || (request & ReflectSurface);
-    if (exact && request) result = ConfirmReceiver(request,relative,host,planar,hit);
-    if (anchor)
+    material = 0u;
+
+    // One traversal and material decoder for both phases. Every lane runs
+    // the same iteration count. Only rejected borrowers trace in phase two.
+    [loop] for (uint phase = 0u; phase < (share ? 2u : 1u); ++phase)
     {
-        patchNormal[patchIndex] = 0u;
-        patchPosition[patchIndex] = relative;
-        patchMaterial[patchIndex] = 0u;
-        if (planar && (request & LightSurface))
+        bool trace = request != 0u && !pending;
+        if (phase == 1u)
         {
-            if (receiverReactive[p] < 0.02)
+            GroupMemoryBarrierWithGroupSync();
+            if (pending)
             {
-                patchNormal[patchIndex] = result;
-                patchMaterial[patchIndex] = uint(materialId[p]*255.0+0.5);
+                result = PatchReceiver(p,patchIndex,relative,host);
+                if (capture && result) material = patchFinish[patchIndex];
+            }
+            trace = pending && !result;
+        }
+        bool planar = false;
+        [branch] if (trace)
+        {
+            ReceiverHit hit;
+            result = ConfirmReceiver(request,relative,host,distanceToEye,
+                share && anchor && (request & LightSurface),planar,hit);
+            [branch] if (capture && (result & LightSurface))
+                material = CaptureReceiverMaterial(hit);
+        }
+        if (share && !phase && anchor)
+        {
+            patchNormal[patchIndex] = 0u;
+            [branch] if (planar)
+            {
+                if (receiverReactive[p] < 0.02)
+                {
+                    patchPosition[patchIndex] = relative;
+                    patchMaterial[patchIndex] = uint(materialId[p]*255.0+0.5);
+                    if (capture) patchFinish[patchIndex] = material;
+                    patchNormal[patchIndex] = result;
+                }
             }
         }
     }
-    GroupMemoryBarrierWithGroupSync();
-    if (exact || !request) return result;
-    uint witness = patchNormal[patchIndex];
-    if (request == LightSurface && witness && receiverReactive[p] < 0.02)
-    {
-        uint material = uint(materialId[p]*255.0+0.5);
-        float3 delta = relative - patchPosition[patchIndex];
-        float3 planeNormal = UnpackOctNormal(float2(witness & 2047u,(witness >> 11u) & 2047u)*(2.0/2047.0)-1.0);
-        if (material == patchMaterial[patchIndex] && (material & 7u) != 2u &&
-            SameReceiverPlane(dot(planeNormal,host),abs(dot(planeNormal,delta)),dot(delta,delta)))
-        {
-            CountEvent(68);
-            borrowed = true;
-            return LightSurface | (witness & 0x3fffffu);
-        }
-    }
-    return ConfirmReceiver(request,relative,host,planar,hit);
+    return result;
 }
 
 // Integrate only the missing arc of a cosine-weighted GTAO slice. The
