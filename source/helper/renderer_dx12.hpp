@@ -126,10 +126,5 @@ namespace RenderScene::DX12
         }
 
         void MarkFailed() { if (scene) scene->MarkFailed(); }
-
-        static void TransitionLighting(ID3D12GraphicsCommandList* cmd, ID3D12Resource* resource, bool read)
-        {
-            DxrReflections::Pass<Slots>::TransitionLighting(cmd,resource,read);
-        }
     };
 }

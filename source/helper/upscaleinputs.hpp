@@ -177,8 +177,7 @@ public:
         const UINT constants[] = { frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u,
             std::bit_cast<UINT>(lastJitterX - frame.jitterX), std::bit_cast<UINT>(lastJitterY - frame.jitterY) };
         cmd->SetComputeRoot32BitConstants(0, std::size(constants), constants, 0);
-        using Renderer = RenderScene::DX12::Renderer<Device::Frames>;
-        if (current) Renderer::TransitionLighting(cmd, current, false);
+        if (current) RenderScene::DX12::TransitionCompute(cmd, false, current);
         cmd->SetComputeRootDescriptorTable(1, gpu);
         cmd->SetPipelineState(spatial ? fallback.Get() : prepare.Get());
         cmd->Dispatch(((spatial ? frame.outputWidth : frame.width) + 7) / 8,
@@ -187,7 +186,6 @@ public:
         lastLitFrame = lit ? frame.frameId : 0;
         if (current)
         {
-            Renderer::TransitionLighting(cmd, current, true);
             lastWidth = frame.width;
             lastHeight = frame.height;
             lastJitterX = frame.jitterX;
@@ -198,13 +196,7 @@ public:
             frame.motion = motion.Get();
             frame.mask = reactive.Get();
             frame.composition = composition.Get();
-            Transition(cmd, true);
+            RenderScene::DX12::TransitionCompute(cmd, true, current, frame.motion, frame.mask, frame.composition);
         }
-    }
-
-    void Transition(ID3D12GraphicsCommandList* cmd, bool read)
-    {
-        for (auto res : { motion.Get(), reactive.Get(), composition.Get() })
-            if (res) RenderScene::DX12::Renderer<Device::Frames>::TransitionLighting(cmd, res, read);
     }
 };

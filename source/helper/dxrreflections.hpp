@@ -13,6 +13,7 @@
 #include <string_view>
 #include <iterator>
 #include "dxrscene.hpp"
+#include "renderer_barriers.hpp"
 #include "dxrflags.hlsli"
 #include "dxrlightbudget.hpp"
 #include "dxrpipelines.hpp"
@@ -228,18 +229,6 @@ namespace DxrReflections
             adapterKey = (uint64_t(vendor) << 32) | id;
             directTrace = radv;
             traceStartup = startup;
-        }
-
-        static void TransitionLighting(ID3D12GraphicsCommandList* cmd, ID3D12Resource* resource, bool read)
-        {
-            D3D12_RESOURCE_BARRIER barrier{};
-            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barrier.Transition.pResource = resource;
-            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            if (!read) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-            cmd->ResourceBarrier(1, &barrier);
         }
 
         void InvalidateHistory()
@@ -1363,7 +1352,9 @@ namespace DxrReflections
                     cmd->SetPipelineState(classify.Get());
                     cmd->Dispatch(gx, gy, 1);
                 }
-                if (reflections || surfaceLighting || tiledWater) UavBarrier(cmd, nullptr);
+                // Also orders a lighting-only frame against the preceding frame.
+                // TileArgs reads the counts and transitions its own indirect buffer.
+                UavBarrier(cmd, nullptr);
                 if (queryHeap)
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 2);
                 if (tiled || tiledWater)
@@ -1380,8 +1371,6 @@ namespace DxrReflections
                     else cmd->Dispatch(gx, gy, 1);
                     UavBarrier(cmd, barrier);
                 };
-                // Without reflection dispatches retain ordering against the preceding frame.
-                if (!reflections) UavBarrier(cmd, nullptr);
                 const bool sorted = trace && trace == psoSorted.Get();
                 dispatch(trace);
                 if (queryHeap)
@@ -1395,7 +1384,9 @@ namespace DxrReflections
                 if (queryHeap)
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 5);
 
-                dispatch(psoFilter.Get(), output);
+                // Lighting also reads reflection guides. With glass the glass
+                // dispatch supplies the global barrier before lighting.
+                dispatch(psoFilter.Get(), lighting && !traceGlass ? nullptr : output);
                 if (tiled && !tiledWater) BufferUse(cmd, dispatchArgs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, true);
                 if (queryHeap)
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 6);
@@ -1410,7 +1401,6 @@ namespace DxrReflections
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 7);
                 if (lighting)
                 {
-                    if (reflections && !traceGlass) UavBarrier(cmd, nullptr);
                     auto updateProbes = [&](ID3D12GraphicsCommandList* target)
                     {
                         if (!(cb.flags & F::Probes)) return;
@@ -1473,7 +1463,7 @@ namespace DxrReflections
                         cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 14);
                     if (overlap) joinAsync();
                     // The direct queue joins async integration before this transition.
-                    if (cb.flags & F::Fog) TransitionLighting(cmd, froxels.Get(), true);
+                    if (cb.flags & F::Fog) RenderScene::DX12::TransitionCompute(cmd, true, froxels.Get());
                     if (layers && layerHistory) UavBarrier(cmd,layerHistory.Get());
                     if (queryHeap)
                         cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 15);
@@ -1481,7 +1471,7 @@ namespace DxrReflections
                     cmd->Dispatch(gx, gy, 1);
                     if (queryHeap)
                         cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 16);
-                    if (cb.flags & F::Fog) TransitionLighting(cmd, froxels.Get(), false);
+                    if (cb.flags & F::Fog) RenderScene::DX12::TransitionCompute(cmd, false, froxels.Get());
                     if (surfaceLighting && previousLighting)
                     {
                         if (fastLighting) fastLighting.Swap(oldFastLighting);
@@ -1500,7 +1490,7 @@ namespace DxrReflections
                         waterNormals.Swap(previousWaterNormals);
                     }
                     litColor = nativeOutput ? nativeOutput : litComposite.Get();
-                    if (!nativeOutput) TransitionLighting(cmd, litColor, true);
+                    if (!nativeOutput) RenderScene::DX12::TransitionCompute(cmd, true, litColor);
                 }
                 if (queryHeap)
                 {

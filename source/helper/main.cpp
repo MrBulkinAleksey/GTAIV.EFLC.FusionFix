@@ -2702,9 +2702,9 @@ namespace
             }
             if (inputs.Available())
             {
-                if (reflected) renderer.TransitionLighting(cmd, reflected, true);
+                if (reflected) RenderScene::DX12::TransitionCompute(cmd, true, reflected);
                 inputs.Dispatch(device, cmd, frame, reflected, false);
-                if (reflected) renderer.TransitionLighting(cmd, reflected, false);
+                if (reflected) RenderScene::DX12::TransitionCompute(cmd, false, reflected);
             }
             if (runRtReflections) device.Transition(cmd, false, { T::RtSpecular });
             device.Stamp(cmd);
@@ -2738,9 +2738,8 @@ namespace
                 generationStats.prepareGaps += preparedFrameId != 0 && frame.frameId != preparedFrameId + 1;
                 preparedFrameId = frame.frameId;
             }
-            if (frame.motion) inputs.Transition(cmd, false);
-            if (!native && frame.litColor)
-                renderer.TransitionLighting(cmd, frame.litColor, false);
+            RenderScene::DX12::TransitionCompute(cmd, false, frame.motion, frame.mask, frame.composition,
+                native ? nullptr : frame.litColor);
             device.Transition(cmd, false, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
 
             if (!evaluated)
