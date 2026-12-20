@@ -328,9 +328,15 @@ export void RenderScreenSpaceReflections()
     effect->SetFloatArray(h.wetReflectionScale, wetScales, 3);
     effect->SetTexture(h.WetMaskTex2D, R.wetMaskValid ? R.WetMaskTex : nullptr);
     const bool rayClouds = rtOn && R.fGameReflectionScale > 0.0f && hasNormals && R.VolumetricCloudsOn() && R.bVolumetricCloudsReflections &&
-                           R.RayCloudTex && R.nRayCloudFrame == R.nRTReflectionFrame;
+                           R.RayCloudTex && R.rayCloudSize && R.nRayCloudFrame && R.nRayCloudFrame == R.nRTReflectionFrame;
     effect->SetTexture(h.RayCloudTex2D, rayClouds ? R.RayCloudTex : nullptr);
     if (h.fineReflections) effect->SetFloat(h.fineReflections, R.fineReflections ? 1.f : 0.f);
+    if (rayClouds)
+    {
+        const float texel = 1.f / float(R.rayCloudSize);
+        const float offset[] = { 2.f * texel, texel };
+        effect->SetFloatArray(h.vec2RayCloudOffset, offset, 2);
+    }
     effect->SetFloat(h.fRayCloudBrightness, rayClouds ? R.fVolumetricCloudsReflectionBrightness : 0.0f);
     if (h.RayReflectionsTex2D)
         effect->SetTexture(h.RayReflectionsTex2D, rtOn ? R.RTReflectionTex->mD3DTexture : nullptr);

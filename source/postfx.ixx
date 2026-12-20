@@ -301,6 +301,7 @@ private:
         SAFE_RELEASE(PostFxResources.RayCloudSurf);
         SAFE_RELEASE(PostFxResources.RayCloudTex);
         PostFxResources.nRayCloudFrame = 0;
+        PostFxResources.rayCloudSize = PostFxResources.rayCloudRequest = 0;
         SAFE_RELEASE(PostFxResources.CloudSkyRefSurf);
         if (PostFxResources.CloudSkyRefTex)
         {
@@ -2148,6 +2149,9 @@ private:
                 log.Printf("clouds in reflections: %s; %u reflection map and %u water reflection skies since the last log; viewport %lu,%lu %lux%lu of a %ux%u target\n",
                         R.szCloudsReflectionStatus, R.nCloudReflectionCalls, R.nCloudWaterReflectionCalls, R.CloudReflectionViewport.X, R.CloudReflectionViewport.Y,
                         R.CloudReflectionViewport.Width, R.CloudReflectionViewport.Height, R.CloudReflectionTarget[0], R.CloudReflectionTarget[1]);
+                if (R.rayCloudRequest)
+                    log.Printf("DXR cloud map requested %u, allocated %u, tile %u, last frame %u\n",
+                        R.rayCloudRequest, R.rayCloudSize, R.rayCloudSize ? R.RayCloudTileSize() : 0u, R.nRayCloudFrame);
                 R.nCloudReflectionCalls = 0;
                 R.nCloudWaterReflectionCalls = 0;
                 log.Component("WaterRings");

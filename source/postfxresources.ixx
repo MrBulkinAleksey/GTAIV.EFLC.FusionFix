@@ -382,7 +382,7 @@ public:
         D3DXHANDLE techSkinLight, techSkinScatter, techSkinScatterFinal, techSkinDebug;
         D3DXHANDLE techGIContactDenoise, techGIContactTemporal, techGIContactUpsample, ContactInTex2D, ContactHistTex2D, fContactBlend;
         D3DXHANDLE rayFrameStamp, WetMaskTex2D, wetReflectionScale;
-        D3DXHANDLE RayCloudTex2D, fRayCloudBrightness, fineReflections;
+        D3DXHANDLE RayCloudTex2D, fRayCloudBrightness, vec2RayCloudOffset, fineReflections;
         D3DXHANDLE RayReflectionsTex2D, fUseRayReflections, vec2RayReflectionInvSize;
     } SSREffectHandles = {};
 
@@ -655,7 +655,8 @@ public:
     bool bVolumetricCloudsReflections = true;
     bool bVolumetricCloudsReflectionsAtNight = false;
     float fVolumetricCloudsReflectionBrightness = 1.0f;
-    // CloudReflectionsHalfResolution: the reflections' clouds worked out at half size and laid over at full
+    // The exterior vehicle map and the DXR sky share a quality switch independent of water.
+    bool bCarCloudReflectionsHalfRes = false;
     bool bVolumetricCloudsReflectionsHalfRes = true;
     // CloudsHalfResolution: the scene's clouds marched and lit at half size, accumulated over frames and laid over
     // at full size; off, all of it at full size, sharper, about four times the march's cost (restart).
@@ -796,6 +797,8 @@ public:
     // The upper hemisphere for DXR sky misses, RGB premultiplied and A transmittance.
     bool fineReflections = true;
     UINT rayCloudSize = 0, rayCloudRequest = 0;
+    // 3x3 tiles at 1536 and 768, 2x2 at 1024 and 512.
+    UINT RayCloudTileSize() const { return rayCloudSize >= 1024u ? 512u : 256u; }
     IDirect3DTexture9* RayCloudTex = nullptr;
     IDirect3DSurface9* RayCloudSurf = nullptr;
     uint32_t nRayCloudFrame = 0;
@@ -1921,6 +1924,7 @@ public:
                 h.wetReflectionScale = SSREffect->GetParameterByName(nullptr, "wetReflectionScale");
                 h.RayCloudTex2D = SSREffect->GetParameterByName(nullptr, "RayCloudTex2D");
                 h.fineReflections = SSREffect->GetParameterByName(nullptr, "fFineReflections");
+                h.vec2RayCloudOffset = SSREffect->GetParameterByName(nullptr, "vec2RayCloudOffset");
                 h.fRayCloudBrightness = SSREffect->GetParameterByName(nullptr, "fRayCloudBrightness");
                 h.RayReflectionsTex2D = SSREffect->GetParameterByName(nullptr, "RayReflectionsTex2D");
                 h.fUseRayReflections = SSREffect->GetParameterByName(nullptr, "fUseRayReflections");
@@ -2329,6 +2333,7 @@ public:
             IniFlag("REFLECTIONS", "CloudReflections", &PostFxResource::bVolumetricCloudsReflections, 1),
             IniFlag("PERFORMANCE", "CloudReflectionsAtNight", &PostFxResource::bVolumetricCloudsReflectionsAtNight, 0),
             IniFloat("REFLECTIONS", "CloudReflectionsBrightness", &PostFxResource::fVolumetricCloudsReflectionBrightness, 1.0f, 0.0f, 10.0f),
+            IniFlag("PERFORMANCE", "CarCloudReflectionsHalfResolution", &PostFxResource::bCarCloudReflectionsHalfRes, 0),
             IniFlag("PERFORMANCE", "CloudReflectionsHalfResolution", &PostFxResource::bVolumetricCloudsReflectionsHalfRes, 1),
             IniFlag("PERFORMANCE", "CloudsHalfResolution", &PostFxResource::bVolumetricCloudsHalfRes, 1),
             IniFloat("REFLECTIONS", "SSREdgeFade", &PostFxResource::fSSREdgeFade, 0.1f, 0.001f, 0.5f),

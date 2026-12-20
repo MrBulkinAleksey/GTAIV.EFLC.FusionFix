@@ -260,6 +260,7 @@ sampler2D RayCloudTex
     MipFilter = NONE;
 };
 uniform float fRayCloudBrightness;
+uniform float2 vec2RayCloudOffset;
 uniform float fFineReflections;
 
 // Last frame's DXR reflection radiance (.rgb) and linear view depth (.a), at render size.
@@ -1407,7 +1408,7 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss)
         {
             // Filter premultiplied light and transmittance together.
             float rough = 1.0 - gloss;
-            float2 r = rough * rough * (float2(2.0,1.0) / 768.0);
+            float2 r = rough * rough * vec2RayCloudOffset;
             cloud = (2.0*cloud + tex2Dlod(RayCloudTex,float4(cloudUV+r,0,0)) +
                 tex2Dlod(RayCloudTex,float4(cloudUV-r,0,0)) +
                 tex2Dlod(RayCloudTex,float4(cloudUV+float2(-r.y,r.x),0,0)) +
