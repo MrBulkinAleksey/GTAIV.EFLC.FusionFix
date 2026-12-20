@@ -260,7 +260,7 @@ namespace DxrReflections
             previousNight = 0.f;
             compiler.Cancel();
             pipelineFlags = D3D12_PIPELINE_STATE_FLAG_NONE;
-            compactTrace = coreReady = clearedReflection = wroteMotion = false;
+            compactTrace = coreReady = reflectionReady = clearedReflection = wroteMotion = false;
             resetTiles.Reset();
             classify.Reset();
             tileArgs.Reset();
@@ -352,12 +352,17 @@ namespace DxrReflections
                 }
                 if (!initialized)
                     Init(scene.Device5(), queue, log);
-                if (!coreReady && !PrepareCore(log))
+                const bool reflections = (frame->Flags & Protocol::ReflectionFlags::Reflections) != 0;
+                // Queue both sets on the first frame that needs them. Surface
+                // lighting alone has no dependency on the reflection PSOs.
+                if (!coreReady) coreReady = PrepareCore(log);
+                if (reflections && !reflectionReady) reflectionReady = PrepareReflections(log);
+                if (!coreReady || (reflections && !reflectionReady))
                 {
                     // A zero alpha tells the game to use its original reflection.
                     // Never export stale UAV contents or motion while compiling.
                     InvalidateHistory();
-                    if (frame->Flags & Protocol::ReflectionFlags::Reflections)
+                    if (reflections)
                     {
                         ClearOutput(cmd, output, 0);
                         clearedReflection = true;
@@ -383,7 +388,6 @@ namespace DxrReflections
                 }
                 // Lighting-only sessions need none of the six full-size reflection UAVs.
                 // Keep allocated targets alive across toggles for in-flight descriptor slices.
-                const bool reflections = (frame->Flags & Protocol::ReflectionFlags::Reflections) != 0;
                 if (reflections && !reflectionGuide)
                 {
                     const auto start = GetTickCount64();
@@ -1684,7 +1688,7 @@ namespace DxrReflections
         Protocol::TraceStartup* traceStartup = nullptr;
         uint64_t adapterKey = 0, rootHash = 0;
         bool pipelinesPending = false;
-        bool directTrace = false, compactTrace = false, coreReady = false, clearedReflection = false;
+        bool directTrace = false, compactTrace = false, coreReady = false, reflectionReady = false, clearedReflection = false;
         D3D12_PIPELINE_STATE_FLAGS pipelineFlags = D3D12_PIPELINE_STATE_FLAG_NONE;
         ID3D12Device5* device = nullptr;
         ComPtr<ID3D12RootSignature> rootSig;
@@ -1906,6 +1910,12 @@ namespace DxrReflections
                     log("Optional DXR tile pipeline: %s", ex.what());
                 }
             }
+            return ready;
+        }
+
+        bool PrepareReflections(LogFunction log)
+        {
+            bool ready = true;
             if (traceStartup && traceStartup->compact) compactTrace = true;
             if (!compactTrace)
             {
@@ -1927,7 +1937,6 @@ namespace DxrReflections
             ready &= Pipeline(psoFill, log, "FillReflection", DxrFillReflectionShader);
             ready &= Pipeline(psoTemporal, log, "Temporal", DxrTemporalShader);
             ready &= Pipeline(psoFilter, log, "Filter", DxrFilterShader);
-            coreReady = ready;
             return ready;
         }
 

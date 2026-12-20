@@ -1872,7 +1872,9 @@ namespace
         const bool hasExitCode = GetExitCodeProcess(helper.process, &exitCode) != FALSE;
         if (hasExitCode) Log("Helper process exit code 0x%08lX", exitCode);
         else Log("Cannot read helper process exit code (error %lu)", GetLastError());
-        if (firstDxrPending)
+        // Reflections can be enabled after a lighting-only startup. The
+        // compiler marker remains valid even between two Evaluate requests.
+        if (firstDxrPending || (helper.shared && helper.shared->Trace.building))
         {
             firstDxrPending = false;
             // An abort during DirectTrace creation cannot reach the in-process
@@ -1891,7 +1893,7 @@ namespace
             else
             {
                 retryWithoutDxr = true;
-                Log("Helper lost during initial DXR Evaluate. Restarting without DXR for this session");
+                Log("Helper lost during DXR startup. Restarting without DXR for this session");
             }
         }
         generatedValue = 0;
