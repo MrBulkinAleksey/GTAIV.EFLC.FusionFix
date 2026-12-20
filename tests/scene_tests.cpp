@@ -1459,6 +1459,31 @@ TEST(scene_ray_budget_ignores_invalid_or_sparse_feedback_and_resets_for_fps)
     CHECK(budget.targetMs == 3.f && !budget.smoothedLoad);
 }
 
+TEST(scene_paired_spots_share_native_power_and_skip_dark_apertures)
+{
+    using DxrReflections::PairedSpot;
+    using DxrReflections::WeakerAperture;
+    namespace F = RS::LightFlags;
+    CHECK(PairedSpot(F::Spot,0.65f,1.f));
+    CHECK(PairedSpot(F::Spot | F::MovingSource | F::AsymmetricBeam,0.65f,0.65f));
+    CHECK(!PairedSpot(F::Spot,0.f,1.f));
+    CHECK(!PairedSpot(F::Spot,0.65f,0.f));
+    CHECK(!PairedSpot(F::MovingSource,0.65f,1.f));
+    CHECK(!PairedSpot(F::Spot | F::Fill,0.65f,1.f));
+    CHECK(!PairedSpot(F::Spot | F::Emergency,0.65f,1.f));
+    CHECK(WeakerAperture(1.f,1.f,0.5f) == 0.5f);
+    CHECK(WeakerAperture(3.f,1.f,0.5f) == 0.25f);
+    CHECK(WeakerAperture(1.f,1.f,0.003f) == 0.f);
+    CHECK(WeakerAperture(0.f,0.f,1.f) == 0.f);
+    CHECK(WeakerAperture(1.f,0.f,1.f) == 0.f);
+    for (unsigned i = 0; i <= 100; ++i)
+    {
+        const float weak = WeakerAperture(100.f,float(i),0.4f);
+        CHECK(weak >= 0.f && weak <= 0.5f);
+        CHECK(std::abs(0.4f*weak + 0.4f*(1.f-weak) - 0.4f) < 1e-6f);
+    }
+}
+
 TEST(scene_light_mask_bounds_preserve_spot_pairs_and_reject_unlit_corners)
 {
     using DxrReflections::LightBounds;

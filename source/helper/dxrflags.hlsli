@@ -16,7 +16,7 @@ static DXR_SHARED const DXR_UINT RasterGiReuse = 2u;
 static DXR_SHARED const DXR_UINT ReflectSurface = 1u << 30;
 static DXR_SHARED const DXR_UINT LightSurface = 1u << 31;
 static DXR_SHARED const DXR_UINT MirrorSlots = 262144u;
-static DXR_SHARED const DXR_UINT EventCount = 80u;
+static DXR_SHARED const DXR_UINT EventCount = 84u;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
 static DXR_SHARED const DXR_UINT HasLodTransitions = 16u; // passOptions.w
 
@@ -68,10 +68,27 @@ DXR_SHARED float CutoutLod(float projected)
     return !(projected > 0.5f) ? 0.0f : projected >= 2.5f ? 2.0f : projected - 0.5f;
 }
 
+static DXR_SHARED const DXR_UINT LightFlagSpot = 1u;
 static DXR_SHARED const DXR_UINT LightFlagFill = 2u;
 static DXR_SHARED const DXR_UINT LightFlagEmergency = 16u;
 static DXR_SHARED const DXR_UINT LightFlagWindow = 32u;
 static DXR_SHARED const DXR_UINT LightFlagOutdoorFill = 128u;
+
+DXR_SHARED bool PairedSpot(DXR_UINT kind, float halfSpacing, float horizontalSquared)
+{
+    return (kind & (LightFlagSpot | LightFlagFill | LightFlagEmergency)) == LightFlagSpot &&
+        halfSpacing > 0.0f && horizontalSquared > 1e-6f;
+}
+
+// The host has already lit the receiver once. Split that energy between
+// the apertures, folding a sub-threshold secondary contribution into the
+// stronger one. Return the weaker fraction after ordering the targets.
+DXR_SHARED float WeakerAperture(float stronger, float weaker, float power)
+{
+    if (!(weaker > 0.0f) || !(stronger >= weaker)) return 0.0f;
+    float share = weaker / (stronger + weaker);
+    return power * share >= 0.002f ? share : 0.0f;
+}
 
 // Low eight bits describe all lights for reflected and diffuse hits.
 // The next eight select words that can affect primary shadow receivers.

@@ -2008,6 +2008,9 @@ namespace DxrReflections
                 events[64]/profiles, events[65]/profiles, events[66]/profiles, events[67]/profiles);
             log("DXR selection per frame: %llu plane reuses, %llu skipped weak guides, %llu screen diffuse hits, %llu fog guides",
                 events[68]/profiles, events[69]/profiles, events[70]/profiles, events[71]/profiles);
+            if (events[80])
+                log("DXR paired spots per frame: %llu receivers, %llu second tests, %llu partially blocked, %llu single tests",
+                    events[80]/profiles, events[81]/profiles, events[82]/profiles, events[83]/profiles);
             log("DXR reuse per frame: surface %llu/%llu, SSR edge skips %llu, stable tile skips %llu, GI links %llu/%llu, specular rays %llu, lighting skips %llu, world sun hits %llu",
                 events[54]/profiles, events[53]/profiles, events[55]/profiles, events[56]/profiles,
                 events[58]/profiles, events[57]/profiles, events[59]/profiles, events[60]/profiles, events[61]/profiles);

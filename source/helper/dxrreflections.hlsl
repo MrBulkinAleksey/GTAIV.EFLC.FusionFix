@@ -224,7 +224,6 @@ static const uint FlagEmissive = 4096u;
 static const uint FlagAdaptive = 8192u;
 static const uint FlagRoughRays = 16384u;
 static const uint FlagHasDiffuse = 32768u;
-static const uint LightFlagSpot = 1u;
 static const uint LightFlagVehicle = 4u;
 // Geometry history W stores distance, -1 for sky, -2 for mixed emission or -(tag+1).
 static const float TransientEmission = -2.0;
@@ -292,6 +291,8 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Secondary shadow segments in the grid and verified opaque blockers.
 // Slots 64..67 count receiver queries, matches and screen hits for reflections and sun.
 // Slots 68..71 count plane reuse, rejected guides, diffuse screen hits and fog guides.
+// Slots 80..83 count paired local sources, second aperture tests, partial
+// shadows and pairs collapsed to a single significant aperture.
 #define WATER_TILE_COUNT 52
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
 #define LENS_START EventCount
@@ -4217,10 +4218,20 @@ bool ReflectedFogSample(float3 p, float3 view, out float4 incident)
     return true;
 }
 
+bool HasAperturePair(LocalLight lamp)
+{
+    return PairedSpot(lamp.flags,lamp.halfSpacing,dot(lamp.direction.xy,lamp.direction.xy));
+}
+
+float3 ApertureOffset(LocalLight lamp)
+{
+    const float2 right = float2(-lamp.direction.y,lamp.direction.x);
+    return float3(right * (lamp.halfSpacing * rsqrt(max(dot(right,right),1e-6))),0.0);
+}
+
 bool SplitHeadlights(LocalLight lamp)
 {
-    return !(qualityFlags & 16384u) && budgetPressure < 0.6 && lamp.halfSpacing > 0.0 &&
-        (lamp.flags & LightFlagSpot) && !(lamp.flags & LightFlagEmergency);
+    return !(qualityFlags & 16384u) && budgetPressure < 0.6 && HasAperturePair(lamp);
 }
 
 float3 FogLampPower(LocalLight lamp, float3 p, out float3 delta)
@@ -4228,11 +4239,10 @@ float3 FogLampPower(LocalLight lamp, float3 p, out float3 delta)
     delta = lamp.position - p;
     // A native vehicle projection can stand for both headlamps. Resolve
     // the nearer aperture before the cone test and visibility query.
-    if (lamp.halfSpacing > 0.0 && (lamp.flags & LightFlagSpot))
+    if (HasAperturePair(lamp))
     {
-        float2 right = float2(-lamp.direction.y,lamp.direction.x);
-        right *= lamp.halfSpacing * rsqrt(max(dot(right,right),1e-6));
-        delta.xy += dot(delta.xy,right) > 0.0 ? -right : right;
+        const float3 right = ApertureOffset(lamp);
+        delta += dot(delta,right) > 0.0 ? -right : right;
         if (SplitHeadlights(lamp))
             return 0.5*(FogAperturePower(lamp,delta) + FogAperturePower(lamp,2.0*(lamp.position-p)-delta));
     }
@@ -6392,7 +6402,8 @@ float BlockedPower(float3 origin, float3 target, float power)
     return TraceShadowAny(origin, delta / distance, distance - 0.35) ? power : 0.0;
 }
 
-// Even texels hold two lamp hints, odd texels one full-width sun hint.
+// Even texels hold the lower halves of two lamp hints. Odd texels hold
+// the sun hint and both high pairs.
 RWTexture2D<uint> shadowBlockers : register(u30);
 
 bool InsideShadowFace(float3 s, float3 e1, float3 e2, float3 q, float3 dir, float det, float limit, out float t)
@@ -6474,9 +6485,9 @@ bool FogSunBlocked(float3 p, float3 view, float limit, uint k, uint slices,
     return QueryBlocker(p,sunDirection,limit,building,hint);
 }
 
-bool LocalShadowSegment(inout uint key, float3 origin, float3 dir, float limit)
+bool LocalShadowSegment(inout uint key, float3 origin, float3 dir, float limit, bool allowHint = true)
 {
-    if (blockerCount)
+    if (allowHint && blockerCount)
     {
         CountEvent(40);
         if (OccludesSegment(key,origin,dir,limit))
@@ -6548,15 +6559,6 @@ bool SunShadowSegment(inout uint hint, float3 origin, float3 dir, float limit, o
     }
     hint = key;
     return blocked;
-}
-
-float CachedShadow(inout uint key, float3 origin, float3 target, float power)
-{
-    float3 delta = target-origin;
-    float dist = length(delta);
-    if (dist <= 0.4) return 0.0;
-    bool blocked = LocalShadowSegment(key,origin,delta/dist,dist-0.35);
-    return blocked ? power : 0.0;
 }
 
 float3 DiffuseDirection(float3 n, float2 sampleUV)
@@ -6877,14 +6879,18 @@ uint CurrentLightIndex(uint oldIndex)
     return ((pair >> ((oldIndex & 1u) * 16u)) & 0xffffu) - 1u;
 }
 
-float LampPower(LocalLight lamp, float3 position, float3 n)
+float AperturePower(LocalLight lamp, float3 delta, float3 n)
 {
-    if (lamp.flags & LightFlagFill) return 0.0;
-    const float3 delta = lamp.position - position;
     const float d2 = dot(delta,delta);
     const float range = 1.0 - d2 * lamp.inverseRadius * lamp.inverseRadius;
     if (range <= 0.0 || d2 <= 0.16 || ((lamp.flags & LightFlagSpot) && range <= 0.57735)) return 0.0;
     return max(0.0, RadiancePeak(lamp.color) * DirectAttenuation(lamp,n,delta * rsqrt(d2),RangeAttenuation(lamp, range)));
+}
+
+float LampPower(LocalLight lamp, float3 position, float3 n)
+{
+    if (lamp.flags & LightFlagFill) return 0.0;
+    return AperturePower(lamp,lamp.position-position,n);
 }
 
 // One stratified rectangle sample determines the incident direction, projected
@@ -7081,6 +7087,159 @@ void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 or
     result.shadow += power * WindowOcclusion(lamp, origin, n, seed, split);
 }
 
+// Only non-dominant lamps enter the reservoir. Its selected source still
+// requires a fresh visibility test, just like either deterministic rank.
+float ResampleLocalShadow(uint2 cell, uint2 pixel, float3 relativePos, float3 position, float3 n,
+    uint2 best, float total, float chosenPower, inout uint chosen, inout uint state)
+{
+    if (!(flags & FlagReservoirs) || total < 0.002 || chosenPower <= 0.0) return 0.0;
+    float sum = total;
+    uint samples = 1;
+    const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
+    if ((flags & FlagHistoryValid) && prev.w > 0.01)
+    {
+        const int2 center = PreviousCell(PreviousReceiver(pixel, prev));
+        const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);
+        [loop]
+        for (int j = -1; j <= 1; ++j)
+        {
+            const int2 tap = center + side * j;
+            if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
+            const float4 guide = previousSurface[tap];
+            if (guide.z <= 0.0 || abs(guide.z - prev.w) > max(0.05,0.01 * prev.w) ||
+                dot(n,UnpackOctNormal(guide.xy)) < 0.92) continue;
+            const int2 address = int2(tap.x * 2,tap.y);
+            const uint packed = oldReservoirs[address];
+            const uint count = min((packed >> 8u) & 255u, j == 0 ? 5u : 1u);
+            if (!count) continue;
+            CountEvent(16);
+            const uint oldIndex = packed & 255u;
+            const uint candidate = CurrentLightIndex(oldIndex);
+            if (candidate >= lightCount)
+            {
+                CountEvent(17);
+                continue;
+            }
+            const LocalLight lamp = lights[candidate];
+            if ((packed >> 16u) != uint(lamp.pad.y))
+            {
+                CountEvent(17);
+                continue;
+            }
+            if (any(candidate == best) || (lamp.flags & (LightFlagEmergency | LightFlagFill))) continue;
+            // The chosen sample already has its power at this receiver,
+            // including when it came from an earlier neighbour.
+            const float power = candidate == chosen ? chosenPower : LampPower(lamp,position,n);
+            const float oldWeight = asfloat(oldReservoirs[address + int2(1,0)]);
+            if (power <= 0.0 || !isfinite(oldWeight) || oldWeight <= 0.0) continue;
+            const float weight = min(power * oldWeight, total * 2.0) * float(count);
+            CountEvent(18);
+            if (candidate != oldIndex) CountEvent(19);
+            sum += weight;
+            samples += count;
+            if (Random(state) * sum < weight)
+            {
+                chosen = candidate;
+                chosenPower = power;
+            }
+        }
+    }
+    const uint2 dest = uint2(cell.x * 2u,cell.y);
+    const float estimate = sum / float(samples);
+    reservoirs[dest] = chosen | (samples << 8u) | (uint(lights[chosen].pad.y) << 16u);
+    reservoirs[dest + uint2(1,0)] = asuint(estimate / max(1e-6, chosenPower));
+    return min(total,estimate);
+}
+
+// Keep a single inline traversal site for ordinary lamps, pairs and the
+// reservoir. Revalidate each hint on its own finite shadow segment.
+float SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tailPower, float incident,
+    float3 position, float3 origin, float3 n, uint seed, inout uint2 hints, out float3 absorption)
+{
+    absorption = 0.0;
+    float blocked = 0.0;
+    uint pairHint = 0u;
+    [loop]
+    for (uint rank = 0u; rank < 3u; ++rank)
+    {
+        const float power = rank == 0u ? powerPair.x : rank == 1u ? powerPair.y : tailPower;
+        if (power < 0.002) continue;
+        const uint index = rank == 0u ? best.x : rank == 1u ? best.y : chosen;
+        LocalLight lamp = lights[index];
+        const bool cache = rank != 1u || !(disabledOptimizations & 256u);
+        uint key = rank == 0u ? hints.x : rank == 1u && hints.y ? hints.y : pairHint;
+        float3 offset = 0.0;
+        float weak = 0.0;
+        [branch] if (!(qualityFlags & 16384u) && HasAperturePair(lamp))
+        {
+            CountEvent(80);
+            offset = ApertureOffset(lamp);
+            const float3 toLight = lamp.position - position;
+            float a = AperturePower(lamp,toLight+offset,n);
+            float b = AperturePower(lamp,toLight-offset,n);
+            if (b > a) offset = -offset;
+            if (max(a,b) <= 0.0) offset = 0.0;
+            weak = WeakerAperture(max(a,b),min(a,b),power);
+            // The stochastic tail has a one-ray budget. Draw an aperture
+            // with probability equal to its share of incident power.
+            if (rank == 2u && weak > 0.0)
+            {
+                if (Random(seed) < weak) offset = -offset;
+                weak = 0.0;
+            }
+            if (weak > 0.0) CountEvent(81);
+            else CountEvent(83);
+        }
+
+        float3 jitterOffset = 0.0;
+        const float3 delta = lamp.position-origin;
+        const float d = length(delta);
+        if (!rank && !(qualityFlags & 8u) && (flags & FlagLightingHistory) && d > 0.6 && budgetPressure < 0.85)
+            jitterOffset = LightDisk(delta/d,seed) * LampRadius(lamp);
+        const float3 centre = delta + jitterOffset;
+        float3 visible = 0.0;
+        float occluded = 0.0;
+        uint retained = 0u;
+        [loop]
+        for (uint side = 0u; side < (weak > 0.0 ? 2u : 1u); ++side)
+        {
+            const float3 sampleDelta = centre + (side ? -offset : offset);
+            const float dist = length(sampleDelta);
+            bool hit = false;
+            if (dist > 0.4)
+                hit = LocalShadowSegment(key,origin,sampleDelta/dist,dist-0.35,cache);
+            if (hit)
+            {
+                occluded += side ? weak : 1.0-weak;
+                if (!retained) retained = key;
+            }
+            else if (!side || occluded > 0.0) visible = sampleDelta;
+        }
+        if (weak > 0.0 && occluded > 0.0 && occluded < 1.0) CountEvent(82);
+        blocked += occluded * power;
+        if (cache && rank < 2u)
+        {
+            if (!rank) hints.x = retained;
+            else hints.y = retained;
+            if (!pairHint) pairHint = retained;
+        }
+        // Keep one pane query for the strongest visible endpoint. Never
+        // absorb light already removed by the opaque visibility test.
+        if (!rank && !(qualityFlags & 2u) && occluded < 1.0 && d > 0.6 && d < 20.0 &&
+            budgetPressure < 0.65 && power > incident * 0.12 && dot(visible,visible) > 0.16)
+        {
+            RayDesc pane;
+            pane.Origin = origin;
+            pane.Direction = normalize(visible);
+            pane.TMin = 0.04;
+            pane.TMax = length(visible)-0.35;
+            float3 loss = 1.0 - PaneTransmission(pane,pane.TMax);
+            absorption = loss * lamp.color * (0.32 * (1.0-occluded) * power / max(0.001,RadiancePeak(lamp.color)));
+        }
+    }
+    return blocked * (0.45 / incident);
+}
+
 // Keep the two dominant lamps out of both the fresh and reused reservoirs.
 // Otherwise a visible lamp and an occluded one alternate across adjacent pixels.
 float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float3 origin, inout uint state,
@@ -7089,6 +7248,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     shop = (StorefrontLighting)0;
     const float3 position = EyePosition() + relativePos;
     if (!lightCount) return 0.0;
+    const uint shadowSeed = Hash(state ^ 0x31a789d5u);
     LightIterator iter = BeginSurfaceLights(position,true);
     if (iter.cluster && !iter.pendingWords) return 0.0;
     uint2 best = uint2(0xffffffffu, 0xffffffffu);
@@ -7163,116 +7323,8 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
             EvaluateStorefront(lights[windowIndex.y], windowPower.y, position, origin, n, Hash(state), true, shop);
         shop.shadow *= 0.9 / incident;
     }
-    float blocked = 0.0;
-    uint firstHint = hints.x, secondHint = hints.y;
-    if (powerPair.x >= 0.002)
-    {
-        LocalLight lamp = lights[best.x];
-        float3 target = lamp.position;
-        float3 delta = target - origin;
-        float d = length(delta);
-        // Keep this sample independent of the reservoir RNG. A finite source
-        // produces a widening penumbra as the receiver leaves the blocker.
-        if (!(qualityFlags & 8u) && (flags & FlagLightingHistory) && d > 0.6 && budgetPressure < 0.85)
-        {
-            uint diskSeed = Hash(state ^ 0x31a789d5u);
-            float radius = LampRadius(lamp);
-            target += LightDisk(delta/d,diskSeed) * radius;
-        }
-        blocked = CachedShadow(firstHint, origin, target, powerPair.x);
-        if (!(qualityFlags & 2u) && blocked == 0.0 && d > 0.6 && d < 20.0 &&
-            budgetPressure < 0.65 && powerPair.x > incident * 0.12)
-        {
-            RayDesc pane;
-            pane.Origin = origin;
-            pane.Direction = normalize(target-origin);
-            pane.TMin = 0.04;
-            pane.TMax = length(target-origin)-0.35;
-            float3 loss = 1.0 - PaneTransmission(pane,pane.TMax);
-            shop.absorption = loss * lamp.color * (0.32 * powerPair.x / max(0.001,RadiancePeak(lamp.color)));
-        }
-    }
-    if (powerPair.y >= 0.002)
-    {
-        if (disabledOptimizations & 256u)
-            blocked += BlockedPower(origin, lights[best.y].position, powerPair.y);
-        else
-        {
-            // A newly selected second lamp may share a nearby wall with
-            // the first. Only try it when there is no dedicated candidate.
-            if (!secondHint) secondHint = firstHint;
-            blocked += CachedShadow(secondHint, origin, lights[best.y].position, powerPair.y);
-        }
-    }
-    hints = uint2(firstHint,secondHint);
-    const float scale = 0.45 / incident;
-    if (!(flags & FlagReservoirs) || total < 0.002 || chosenPower <= 0.0) return blocked * scale;
-    // Keep at most one candidate live through reservoir selection. Only
-    // use keys produced by the current pair, never their visibility bits.
-    const uint pairHint = powerPair.x >= 0.002 && firstHint ? firstHint :
-        (powerPair.y >= 0.002 && !(disabledOptimizations & 256u) ? secondHint : 0u);
-    float sum = total;
-    uint samples = 1;
-    const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
-    if ((flags & FlagHistoryValid) && prev.w > 0.01)
-    {
-        const int2 center = PreviousCell(PreviousReceiver(pixel, prev));
-        const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);
-        [loop]
-        for (int j = -1; j <= 1; ++j)
-        {
-            const int2 tap = center + side * j;
-            if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
-            const float4 guide = previousSurface[tap];
-            if (guide.z <= 0.0 || abs(guide.z - prev.w) > max(0.05,0.01 * prev.w) ||
-                dot(n,UnpackOctNormal(guide.xy)) < 0.92) continue;
-            const int2 address = int2(tap.x * 2,tap.y);
-            const uint packed = oldReservoirs[address];
-            const uint count = min((packed >> 8u) & 255u, j == 0 ? 5u : 1u);
-            if (!count) continue;
-            CountEvent(16);
-            const uint oldIndex = packed & 255u;
-            const uint candidate = CurrentLightIndex(oldIndex);
-            if (candidate >= lightCount)
-            {
-                CountEvent(17);
-                continue;
-            }
-            const LocalLight lamp = lights[candidate];
-            if ((packed >> 16u) != uint(lamp.pad.y))
-            {
-                CountEvent(17);
-                continue;
-            }
-            if (any(candidate == best) || (lamp.flags & (LightFlagEmergency | LightFlagFill))) continue;
-            // The chosen sample already has its power at this receiver,
-            // including when it came from an earlier neighbour.
-            const float power = candidate == chosen ? chosenPower : LampPower(lamp,position,n);
-            const float oldWeight = asfloat(oldReservoirs[address + int2(1,0)]);
-            if (power <= 0.0 || !isfinite(oldWeight) || oldWeight <= 0.0) continue;
-            const float weight = min(power * oldWeight, total * 2.0) * float(count);
-            CountEvent(18);
-            if (candidate != oldIndex) CountEvent(19);
-            sum += weight;
-            samples += count;
-            if (Random(state) * sum < weight)
-            {
-                chosen = candidate;
-                chosenPower = power;
-            }
-        }
-    }
-    const uint2 dest = uint2(cell.x * 2u,cell.y);
-    const float estimate = sum / float(samples);
-    reservoirs[dest] = chosen | (samples << 8u) | (uint(lights[chosen].pad.y) << 16u);
-    reservoirs[dest + uint2(1,0)] = asuint(estimate / max(1e-6, chosenPower));
-    // LocalShadowSegment checks the actual segment to the selected lamp
-    // and falls back to traversal. Keep BlockedPower's energy cutoff.
-    const float power = min(total, estimate);
-    uint candidateHint = pairHint;
-    if (power >= 0.002)
-        blocked += CachedShadow(candidateHint, origin, lights[chosen].position, power);
-    return blocked * scale;
+    const float tailPower = ResampleLocalShadow(cell,pixel,relativePos,position,n,best,total,chosenPower,chosen,state);
+    return SelectedLampShadows(best,powerPair,chosen,tailPower,incident,position,origin,n,shadowSeed,hints,shop.absorption);
 }
 
 // One fresh cosine sample plus reprojected temporal and spatial reservoirs.
