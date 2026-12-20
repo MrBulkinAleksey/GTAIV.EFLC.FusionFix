@@ -752,6 +752,9 @@ bool KeepLod(uint surface, float3 direction)
 
 float PixelCone();
 float MaterialLod(uint slot, float footprint);
+float3x4 InstanceTransform(uint instanceId);
+float ProjectedTextureLod(uint slot, uint normalBase, uint uvBase, uint tri, float3x4 transform,
+    float3 direction, float distanceToLayer, float uvArea);
 bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3 direction, float rayT = 0.0)
 {
     const uint4 meta = instanceMeta.Load4(instanceId * MetaStride);
@@ -766,12 +769,12 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
         return true;
     const uint baseUV = instanceMeta.Load(instanceId * MetaStride + MetaUvOffset);
     float2 uv = SurfaceUV(baseUV,primitiveId,float3(1.0-bary.x-bary.y,bary));
+    float uvArea = 1.0;
     if ((meta.y >> 24) & 32u)
     {
         bool animated;
         float unused = 0.0;
-        float unusedArea;
-        uv = EmissionUV(instanceMeta.Load(instanceId * MetaStride + MetaMaterialSlots), uv, unused, animated, unusedArea);
+        uv = EmissionUV(instanceMeta.Load(instanceId * MetaStride + MetaMaterialSlots), uv, unused, animated, uvArea);
     }
     uint family = instanceMeta.Load(instanceId * MetaStride + MetaExtraFlags);
     {
@@ -789,7 +792,12 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
         float cutoff = (family & 65536u) ? cutoutReference.w : (family & 16384u) ? cutoutReference.y :
             (family & 32768u) ? cutoutReference.z : cutoutReference.x;
         if (cutoff <= 0.0) cutoff = baseCutoff;
+        // Only ambiguous coverage cells pay for the projected footprint.
+        // The clipped ray length is a conservative estimate on secondary paths.
         float lod = 0.0;
+        if (rayT > 0.0)
+            lod = CutoutLod(ProjectedTextureLod(diffuseSlot,meta.x,UVWords(baseUV),primitiveId,
+                InstanceTransform(instanceId),direction,rayT,uvArea));
         float coverage = SampleTextureRGBALod(diffuseSlot,uv,lod).a;
         // A moving strand has no stable history behind it. Keep the filtered
         // coverage test fixed across frames and across adjacent triangles.
@@ -900,16 +908,17 @@ float3 TransformSurfaceNormal(float3x4 transform, float3 local);
 // Each transparent layer can have its own UV tiling and animation. The
 // transformed unit normal has the triangle's world/object area ratio as
 // its length. Project that area onto the plane perpendicular to the ray.
-float EmissionLod(uint slot, uint normalBase, uint uvBase, uint tri, float3x4 transform,
+float ProjectedTextureLod(uint slot, uint normalBase, uint uvBase, uint tri, float3x4 transform,
     float3 direction, float distanceToLayer, float uvArea)
 {
     if (uvBase <= tri || uvArea <= 0.0) return 0.0;
     float density = asfloat(surfaceUvs.Load((uvBase-1u-tri)*4u));
+    if (!(density > 0.0) || !isfinite(density)) return 0.0;
     float3 local = UnpackOctUint(surfaceNormals.Load((normalBase+tri)*4u));
     float3 areaNormal = TransformSurfaceNormal(transform,local);
     float projected = max(abs(dot(areaNormal,direction)),0.15*length(areaNormal));
     float footprint = distanceToLayer*PixelCone()*density*sqrt(uvArea/max(1e-6,projected));
-    return MaterialLod(slot,footprint);
+    return isfinite(footprint) ? MaterialLod(slot,footprint) : 0.0;
 }
 
 struct EmissionHits
@@ -1041,7 +1050,7 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
         {
             float lod = 0.0;
             if (!controlledEmitter && !banded)
-                lod = EmissionLod(meta.z,meta.x,UVWords(offsets.x),tri,query.CandidateObjectToWorld3x4(),ray.Direction,t,uvArea);
+                lod = ProjectedTextureLod(meta.z,meta.x,UVWords(offsets.x),tri,query.CandidateObjectToWorld3x4(),ray.Direction,t,uvArea);
             texel = SampleTextureRGBALod(meta.z,coord,lod);
         }
         // Controlled emitters use texture coverage exclusively.

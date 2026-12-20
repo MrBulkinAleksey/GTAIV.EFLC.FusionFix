@@ -31,6 +31,17 @@
 
 namespace RS = RenderScene;
 
+TEST(scene_cutout_mips_keep_close_details_and_limit_minification)
+{
+    using DxrReflections::CutoutLod;
+    CHECK(CutoutLod(0.f) == 0.f);
+    CHECK(CutoutLod(0.5f) == 0.f);
+    CHECK(CutoutLod(1.5f) == 1.f);
+    CHECK(CutoutLod(2.5f) == 2.f);
+    CHECK(CutoutLod(12.f) == 2.f);
+    CHECK(CutoutLod(std::numeric_limits<float>::quiet_NaN()) == 0.f);
+}
+
 TEST(scene_shadow_hints_retain_all_faces_and_independent_sun_key)
 {
     using namespace DxrReflections;

@@ -40,6 +40,13 @@ DXR_SHARED DXR_UINT LocalShadowKey(DXR_UINT low, DXR_UINT high, DXR_UINT index)
     return ((low >> (16u * index)) & 65535u) | (((high >> (18u + 2u * index)) & 3u) << 16u);
 }
 
+// Keep small masked features sharp and cap the footprint at a 4x4
+// texel area. Invalid or absent density falls back to the base level.
+DXR_SHARED float CutoutLod(float projected)
+{
+    return !(projected > 0.5f) ? 0.0f : projected >= 2.5f ? 2.0f : projected - 0.5f;
+}
+
 static DXR_SHARED const DXR_UINT LightFlagFill = 2u;
 static DXR_SHARED const DXR_UINT LightFlagEmergency = 16u;
 static DXR_SHARED const DXR_UINT LightFlagWindow = 32u;
