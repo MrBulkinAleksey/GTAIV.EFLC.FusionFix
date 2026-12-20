@@ -3875,10 +3875,8 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         onScreen = ScreenLightAt(hitPos, eye, paintHit ? min(spread,0.002) : spread,
             storefront, hit.ticker, screenLight, confidence, paintHit);
     }
-    if (onScreen)
+    if (onScreen && confidence >= 1.0)
     {
-        if (confidence < 1.0)
-            return lerp(RebuiltLight(hit, hitPos, viewDir, SurfaceLightOptions(reflection, storefront)), screenLight, confidence);
         // Cache approximate irradiance on static surfaces. Restore local texture detail at lookup.
         if (!storefront && !hit.dynamic)
         {
@@ -3888,9 +3886,11 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         return screenLight;
     }
 
-    float3 cachedLight = 0.0;
-    float cacheBlend = 0.0;
-    if (!hit.customPbr && !storefront && !hit.dynamic && screenCacheWeight > 0.0)
+    // A partial screen hit blends directly with local lighting. Skip all cache
+    // reads and writes, but share the inlined light and shadow traversal below.
+    float3 cachedLight = onScreen ? screenLight : 0.0;
+    float cacheBlend = onScreen ? confidence : 0.0;
+    if (!onScreen && !hit.customPbr && !storefront && !hit.dynamic && screenCacheWeight > 0.0)
     {
         // Tetrahedral interpolation is continuous across cell faces with
         // four lookups. Sort the fractional coordinates, breaking ties XYZ.
@@ -3932,7 +3932,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     // Quantized view and normal bins limit changes in the weak specular term.
     // Both words carry the tag so competing writers cannot refresh a stale key.
 #ifndef DXR_COMPACT_TRACE
-    if (!(qualityFlags & 128u) && hit.staticBuilding && !hit.dynamic && !hit.foliage &&
+    if (!onScreen && !(qualityFlags & 128u) && hit.staticBuilding && !hit.dynamic && !hit.foliage &&
         !hit.ticker && !hit.customPbr && !storefront && hit.t > 2.0 &&
         hit.roughness >= 0.48 && hit.metallic < 0.05 && hit.specular <= 0.08 &&
         !areaCount && !debugView && screenCacheWeight >= 1.0 && cacheBlend < 0.05)
@@ -3961,7 +3961,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
 #endif
     // Short-lived off-screen lighting includes visibility of the sun and brightest
     // local light. Keep it separate from the long-lived screen-derived irradiance.
-    if (!writeMode && !hit.dynamic && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
+    if (!onScreen && !writeMode && !hit.dynamic && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
         hit.t > (storefront ? 35.0 : 20.0) && hit.roughness > 0.3)
     {
         const LightIterator grid = BeginLights(hitPos);
@@ -3977,7 +3977,6 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
             writeKey = key;
         }
     }
-    // Share the expensive off-screen traversal across all miss paths.
     float3 rebuilt = RebuiltLight(hit, hitPos, viewDir, SurfaceLightOptions(reflection, storefront));
     if (!writeMode) return lerp(rebuilt,cachedLight,cacheBlend);
     float3 irradiance = rebuilt / max(hit.albedo,0.12);
