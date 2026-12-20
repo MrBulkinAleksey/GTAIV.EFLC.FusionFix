@@ -489,6 +489,8 @@ namespace
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkFormat format = VK_FORMAT_UNDEFINED;
         VkExtent3D extent{};
+        VkImageUsageFlags usage = 0;
+        VkSampleCountFlagBits samples{};
     };
 
     bool GetGameImage(IDirect3DTexture9* texture, GameImage& out)
@@ -505,7 +507,10 @@ namespace
         interop->Release();
         out.format = info.format;
         out.extent = info.extent;
-        return SUCCEEDED(hr) && out.image != VK_NULL_HANDLE;
+        out.usage = info.usage;
+        out.samples = info.samples;
+        return SUCCEEDED(hr) && out.image != VK_NULL_HANDLE && info.imageType == VK_IMAGE_TYPE_2D &&
+            out.layout != VK_IMAGE_LAYOUT_UNDEFINED && out.layout != VK_IMAGE_LAYOUT_PREINITIALIZED;
     }
 
     VkImageMemoryBarrier ImageBarrier(VkImage image, VkImageLayout oldLayout, VkImageLayout newLayout, VkAccessFlags srcAccess, VkAccessFlags dstAccess,
@@ -587,11 +592,30 @@ namespace
             VkImage image = VK_NULL_HANDLE;
             VkDeviceMemory memory = VK_NULL_HANDLE;
             VkFormat format = VK_FORMAT_UNDEFINED;
+            VkExtent3D extent{};
         };
         std::array<SharedImage, TextureCount> images{};
         VkSemaphore inputSemaphore = VK_NULL_HANDLE;    // the game signals it, the helper waits
         VkSemaphore outputSemaphore = VK_NULL_HANDLE;   // the helper signals it, the game waits
         VkSemaphore presentSemaphore = VK_NULL_HANDLE;  // presentation: the helper is done with Present and HudLess
+
+        bool CopyImageInfo(IDirect3DTexture9* texture, size_t index, VkImageUsageFlagBits use, GameImage& image)
+        {
+            const auto& shared = images[index];
+            if (shared.image && GetGameImage(texture, image) && (image.usage & use) &&
+                image.samples == VK_SAMPLE_COUNT_1_BIT && image.format == shared.format &&
+                image.extent.width == Width(index) && image.extent.height == Height(index) &&
+                image.extent.width <= shared.extent.width && image.extent.height <= shared.extent.height)
+                return true;
+
+            static uint32_t reported = 0;
+            if (Report(reported))
+                Log("DXVK %s %zu: format %d %ux%u samples %u usage 0x%x layout %d, expected %d %ux%u within %ux%u",
+                    use == VK_IMAGE_USAGE_TRANSFER_SRC_BIT ? "input" : "output", index, image.format,
+                    image.extent.width, image.extent.height, unsigned(image.samples), image.usage, image.layout,
+                    shared.format, Width(index), Height(index), shared.extent.width, shared.extent.height);
+            return false;
+        }
 
         void DestroySemaphores()
         {
@@ -759,6 +783,7 @@ namespace
                 return false;
             }
             target.format = format;
+            target.extent = info.extent;
 
             VkMemoryRequirements requirements{};
             vk.vkGetImageMemoryRequirements(device, target.image, &requirements);
@@ -1080,15 +1105,8 @@ namespace
             {
                 if (!inputs[i])
                     continue;
-                if (!images[i].image || !GetGameImage(inputs[i], sources[i]) || sources[i].format != Format(i) ||
-                    sources[i].extent.width != Width(i) || sources[i].extent.height != Height(i))
-                {
-                    static uint32_t reported = 0;
-                    if (Report(reported))
-                        Log("inputs: texture %zu is format %d %ux%u, expected %d %ux%u", i, sources[i].format, sources[i].extent.width,
-                            sources[i].extent.height, Format(i), Width(i), Height(i));
+                if (!CopyImageInfo(inputs[i], i, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, sources[i]))
                     return false;
-                }
             }
             Timing::Add(Upscaler::TimingPart::Images, imagesStart);
 
@@ -1170,9 +1188,7 @@ namespace
                 for (size_t i = 0; i < TextureCount; ++i)
                 {
                     if (!outputs[i]) continue;
-                    auto& dst = targets[i];
-                    if (!images[i].image || !GetGameImage(outputs[i], dst) || dst.format != Format(i) ||
-                        dst.extent.width != Width(i) || dst.extent.height != Height(i))
+                    if (!CopyImageInfo(outputs[i], i, VK_IMAGE_USAGE_TRANSFER_DST_BIT, targets[i]))
                         outputs[i] = nullptr;
                 }
             }
@@ -1362,13 +1378,18 @@ namespace
             return fenceValue;
         }
 
-        void Return(IDirect3DTexture9* texture, ID3D12Resource*& resource)
+        bool Return(IDirect3DTexture9* texture, ID3D12Resource*& resource, size_t index)
         {
             ID3D12Fence* fences[] = { fence };
             UINT64 values[] = { fenceValue };
-            on12->ReturnUnderlyingResource(texture, fenceValue == UINT64_MAX ? 0u : 1u, values, fences);
+            const HRESULT result = on12->ReturnUnderlyingResource(texture, fenceValue == UINT64_MAX ? 0u : 1u, values, fences);
             resource->Release();
             resource = nullptr;
+            if (SUCCEEDED(result)) return true;
+            static uint32_t reported = 0;
+            if (Report(reported))
+                Log("D3D9on12 ReturnUnderlyingResource failed for texture %zu: 0x%08x (fence %llu)", index, unsigned(result), fenceValue);
+            return false;
         }
 
         // Shared descriptions are immutable for this import. Only the game
@@ -1377,10 +1398,17 @@ namespace
         {
             const auto d = resource->GetDesc();
             const auto& shared = descriptions[index];
-            return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1 &&
+            if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1 &&
                 d.Width == Width(index) && d.Height == Height(index) &&
                 d.Width <= shared.Width && d.Height <= shared.Height &&
-                TypelessFormat(d.Format) == TypelessFormat(shared.Format);
+                TypelessFormat(d.Format) == TypelessFormat(shared.Format))
+                return true;
+            static uint32_t reported = 0;
+            if (Report(reported))
+                Log("D3D9on12 texture %zu: format %d %llux%u samples %u, expected %d %ux%u within %llux%u",
+                    index, d.Format, d.Width, d.Height, d.SampleDesc.Count, shared.Format, Width(index), Height(index),
+                    shared.Width, shared.Height);
+            return false;
         }
 
         void SignalFromCpu(uint64_t value) override
@@ -1545,9 +1573,9 @@ namespace
                 s.value = SignalCopies();
             }
 
+            // Return every successful unwrap even if submission or another return failed.
             for (size_t i = 0; i < TextureCount; ++i)
-                if (unwrapped[i])
-                    Return(inputs[i], sources[i]);
+                if (unwrapped[i] && !Return(inputs[i], sources[i], i)) ok = false;
             return ok && s.value != UINT64_MAX;
         }
 
@@ -1583,6 +1611,11 @@ namespace
                 if (compatible[i])
                     Protocol::CopyActiveRegion(s.list,destinations[i],images[i],Width(i),Height(i));
             if (count) s.list->ResourceBarrier(count, after);
+            if (!compatible[required])
+            {
+                static uint32_t reported = 0;
+                if (Report(reported)) Log("D3D9on12 required output texture %zu unavailable or incompatible", required);
+            }
             bool ok = SUCCEEDED(s.list->Close()) && compatible[required] && SUCCEEDED(queue->Wait(outputFence, waitValue));
             if (ok)
             {
@@ -1592,7 +1625,7 @@ namespace
             s.value = SignalCopies();
             for (size_t i = 0; i < TextureCount; ++i)
             {
-                if (destinations[i]) Return(outputs[i], destinations[i]);
+                if (destinations[i] && !Return(outputs[i], destinations[i], i)) ok = false;
                 if (!compatible[i]) outputs[i] = nullptr;
             }
             return ok && s.value != UINT64_MAX;
