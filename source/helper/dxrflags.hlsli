@@ -19,6 +19,27 @@ static DXR_SHARED const DXR_UINT MirrorSlots = 262144u;
 static DXR_SHARED const DXR_UINT EventCount = 80u;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
 
+// Each hint is one plus a two-bit face index and a 15-bit instance
+// index. The final face of instance 32767 therefore needs bit 17 too.
+// Keep the low halves of both local keys in word zero, the sun and the
+// two high pairs in word one. Zero always means no candidate.
+static DXR_SHARED const DXR_UINT ShadowKeyMask = 0x3ffffu;
+
+DXR_SHARED DXR_UINT LocalShadowKeys(DXR_UINT first, DXR_UINT second)
+{
+    return (first & 65535u) | ((second & 65535u) << 16u);
+}
+
+DXR_SHARED DXR_UINT SunAndLocalHigh(DXR_UINT sun, DXR_UINT first, DXR_UINT second)
+{
+    return (sun & ShadowKeyMask) | (((first >> 16u) & 3u) << 18u) | (((second >> 16u) & 3u) << 20u);
+}
+
+DXR_SHARED DXR_UINT LocalShadowKey(DXR_UINT low, DXR_UINT high, DXR_UINT index)
+{
+    return ((low >> (16u * index)) & 65535u) | (((high >> (18u + 2u * index)) & 3u) << 16u);
+}
+
 static DXR_SHARED const DXR_UINT LightFlagFill = 2u;
 static DXR_SHARED const DXR_UINT LightFlagEmergency = 16u;
 static DXR_SHARED const DXR_UINT LightFlagWindow = 32u;

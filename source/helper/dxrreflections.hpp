@@ -47,6 +47,7 @@
 namespace DxrReflections
 {
     namespace Protocol = RenderScene;
+    static_assert(4ull * Protocol::MaxInstances <= ShadowKeyMask);
     using Microsoft::WRL::ComPtr;
     using LogFunction = void (*)(const char*, ...);
 

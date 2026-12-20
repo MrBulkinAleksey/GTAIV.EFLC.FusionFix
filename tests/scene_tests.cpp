@@ -31,6 +31,23 @@
 
 namespace RS = RenderScene;
 
+TEST(scene_shadow_hints_retain_all_faces_and_independent_sun_key)
+{
+    using namespace DxrReflections;
+    constexpr unsigned keys[]{0,1,65535,65536,65537,131071,131072};
+    for (auto sun : keys)
+        for (auto first : keys)
+            for (auto second : keys)
+            {
+                const auto low = LocalShadowKeys(first,second);
+                const auto high = SunAndLocalHigh(sun,first,second);
+                CHECK((high & ShadowKeyMask) == sun);
+                CHECK(LocalShadowKey(low,high,0u) == first);
+                CHECK(LocalShadowKey(low,high,1u) == second);
+            }
+    CHECK(RS::MaxInstances * 4 <= ShadowKeyMask);
+}
+
 TEST(scene_script_display_follows_the_current_named_render_target)
 {
     constexpr uint32_t base = 0x10000u, ref = base+16, target = base+64;

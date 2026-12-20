@@ -6459,16 +6459,13 @@ bool LocalShadowSegment(inout uint key, float3 origin, float3 dir, float limit)
     return QueryBlocker(origin,dir,limit,building,key);
 }
 
-bool SunShadowSegment(uint2 cell, float3 origin, float3 dir, float limit, out bool building)
+bool SunShadowSegment(inout uint hint, float3 origin, float3 dir, float limit, out bool building)
 {
-    const uint2 slot = uint2(cell.x * 2u + 1u, cell.y);
     // Previous visibility alone never proves a hit here. The jittered sun
     // segment must cross a current opaque face, even after camera motion.
     CountEvent(44);
-    uint hint = 0u;
-    if (blockerCount && reuseBlockers)
+    if (hint)
     {
-        hint = shadowBlockers[slot];
         if (OccludesSegment(hint, origin, dir, limit))
         {
             CountEvent(45);
@@ -6487,7 +6484,7 @@ bool SunShadowSegment(uint2 cell, float3 origin, float3 dir, float limit, out bo
         {
             CountEvent(45);
             building = (instanceMeta.Load(((sharedKey-1u)/4u)*MetaStride+MetaBlockerInfo) & 1u) != 0u;
-            shadowBlockers[slot] = sharedKey;
+            hint = sharedKey;
             return true;
         }
     }
@@ -6500,7 +6497,7 @@ bool SunShadowSegment(uint2 cell, float3 origin, float3 dir, float limit, out bo
         if (cached != hint && OccludesSegment(cached, origin, dir, limit))
         {
             building = (instanceMeta.Load(((cached-1u)/4u)*MetaStride+MetaBlockerInfo) & 1u) != 0u;
-            shadowBlockers[slot] = cached;
+            hint = cached;
             CountEvent(45);
             CountEvent(61);
             return true;
@@ -6518,7 +6515,7 @@ bool SunShadowSegment(uint2 cell, float3 origin, float3 dir, float limit, out bo
         uint unused;
         InterlockedCompareExchange(sharedLightGrid[cluster+7u],0u,key,unused);
     }
-    if (blockerCount) shadowBlockers[slot] = key;
+    hint = key;
     return blocked;
 }
 
@@ -6528,7 +6525,6 @@ float CachedShadow(inout uint key, float3 origin, float3 target, float power)
     float dist = length(delta);
     if (dist <= 0.4) return 0.0;
     bool blocked = LocalShadowSegment(key,origin,delta/dist,dist-0.35);
-    if (key > 65535u) key = 0u;
     return blocked ? power : 0.0;
 }
 
@@ -7056,7 +7052,8 @@ void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 or
 
 // Keep the two dominant lamps out of both the fresh and reused reservoirs.
 // Otherwise a visible lamp and an occluded one alternate across adjacent pixels.
-float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float3 origin, inout uint state, out StorefrontLighting shop)
+float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float3 origin, inout uint state,
+    inout uint2 hints, out StorefrontLighting shop)
 {
     shop = (StorefrontLighting)0;
     const float3 position = EyePosition() + relativePos;
@@ -7136,10 +7133,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
         shop.shadow *= 0.9 / incident;
     }
     float blocked = 0.0;
-    uint hints = 0u;
-    const uint2 slot = uint2(cell.x * 2u, cell.y);
-    if (blockerCount && reuseBlockers) hints = shadowBlockers[slot];
-    uint firstHint = hints & 65535u, secondHint = hints >> 16u;
+    uint firstHint = hints.x, secondHint = hints.y;
     if (powerPair.x >= 0.002)
     {
         LocalLight lamp = lights[best.x];
@@ -7179,7 +7173,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
             blocked += CachedShadow(secondHint, origin, lights[best.y].position, powerPair.y);
         }
     }
-    if (blockerCount) shadowBlockers[slot] = firstHint | (secondHint << 16u);
+    hints = uint2(firstHint,secondHint);
     const float scale = 0.45 / incident;
     if (!(flags & FlagReservoirs) || total < 0.002 || chosenPower <= 0.0) return blocked * scale;
     // Keep at most one candidate live through reservoir selection. Only
@@ -7846,6 +7840,15 @@ bool WriteLightingSample(uint3 id)
     float3 windowAbsorption = 0.0;
     float occlusion = 0.0;
     bool building = false;
+    // One lane owns both words. Read once before either light path and
+    // preserve unused keys when only the sun or the local pair changes.
+    const uint2 slot = uint2(id.x * 2u,id.y);
+    const uint2 sunSlot = slot + uint2(1u,0u);
+    uint2 oldKeys = 0u;
+    if (blockerCount && reuseBlockers)
+        oldKeys = uint2(shadowBlockers[slot],shadowBlockers[sunSlot]);
+    uint sunHint = oldKeys.y & ShadowKeyMask;
+    uint2 localHints = uint2(LocalShadowKey(oldKeys.x,oldKeys.y,0u),LocalShadowKey(oldKeys.x,oldKeys.y,1u));
     uint shadowState = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x85ebca6bu + 1u);
     if ((flags & FlagSunShadows) && sunIntensity > 0.0 && dot(n, sunDirection) > 0.0)
     {
@@ -7862,7 +7865,7 @@ bool WriteLightingSample(uint3 id)
             if (blocked) CountEvent(67);
         }
         if (!blocked && dot(n, direction) > 0.0)
-            blocked = SunShadowSegment(id.xy, origin, direction, min(120.0, maxRayDistance), building);
+            blocked = SunShadowSegment(sunHint, origin, direction, min(120.0, maxRayDistance), building);
         if (blocked)
             occlusion += 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
         else if (budgetPressure < 0.75)
@@ -7878,7 +7881,14 @@ bool WriteLightingSample(uint3 id)
     }
     StorefrontLighting shop = (StorefrontLighting)0;
     if (flags & (FlagLocalShadows | FlagReservoirs))
-        occlusion += LocalOcclusion(id.xy, pixel, relativePos, n, origin, shadowState, shop);
+        occlusion += LocalOcclusion(id.xy, pixel, relativePos, n, origin, shadowState, localHints, shop);
+    if (blockerCount)
+    {
+        uint low = LocalShadowKeys(localHints.x,localHints.y);
+        uint high = SunAndLocalHigh(sunHint,localHints.x,localHints.y);
+        if (low != oldKeys.x) shadowBlockers[slot] = low;
+        if (high != oldKeys.y) shadowBlockers[sunSlot] = high;
+    }
 
     float3 indirect = 0.0;
     float giReuse = 0.0;
