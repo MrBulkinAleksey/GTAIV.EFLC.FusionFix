@@ -290,8 +290,8 @@ namespace DxrScene
                 shared->Result = Protocol::Status::Failed;
                 log("DXR scene: %s", failure.what());
                 if (device)
-                    log("DXR scene failure: frame %u epoch %u serial %u slot %u packet fence %llu, scene fence %llu, device 0x%08X",
-                        shared->Frame.FrameIndex, shared->Frame.SceneEpoch, shared->Serial, packetIndex, packetDone, fenceValue,
+                    log("DXR scene failure: frame %u epoch %u serial %u slot %u packet fence %llu, scene fence %llu, last observed completion %llu, device 0x%08X",
+                        shared->Frame.FrameIndex, shared->Frame.SceneEpoch, shared->Serial, packetIndex, packetDone, fenceValue, lastObservedCompletion,
                         unsigned(device->GetDeviceRemovedReason()));
                 for (const auto& t : buildTrace)
                     if (t.signal)
@@ -857,7 +857,7 @@ namespace DxrScene
         ComPtr<ID3D12GraphicsCommandList4> list;
         ComPtr<ID3D12Fence> fence;
         HANDLE event = nullptr;
-        uint64_t fenceValue = 0;
+        uint64_t fenceValue = 0, lastObservedCompletion = 0;
         uint64_t nextLog = 0;
         uint64_t residentBytes = 0;
         uint64_t residentStorefrontBytes = 0;
@@ -2765,6 +2765,7 @@ namespace DxrScene
             auto completed = fence->GetCompletedValue();
             if (completed == UINT64_MAX)
                 throw std::runtime_error("device removed during scene build");
+            lastObservedCompletion = completed;
             if (completed < value)
             {
                 LARGE_INTEGER start{}, end{};
@@ -2776,6 +2777,7 @@ namespace DxrScene
                 completed = fence->GetCompletedValue();
                 if (completed == UINT64_MAX)
                     throw std::runtime_error("device removed while waiting for scene build");
+                lastObservedCompletion = completed;
                 if (wait != WAIT_OBJECT_0 || completed < value)
                     throw std::runtime_error("scene build timed out");
                 QueryPerformanceCounter(&end);

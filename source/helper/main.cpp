@@ -91,10 +91,15 @@ namespace
         const HRESULT reason = gDredDevice->GetDeviceRemovedReason();
         Log("D3D12 DeviceRemovedReason: 0x%08X", unsigned(reason));
         ComPtr<ID3D12DeviceRemovedExtendedData> dred;
-        if (FAILED(gDredDevice->QueryInterface(IID_PPV_ARGS(&dred))) || !dred)
+        const auto query = gDredDevice->QueryInterface(IID_PPV_ARGS(&dred));
+        if (FAILED(query) || !dred)
+        {
+            Log("DRED interface unavailable (0x%08X)", unsigned(query));
             return;
+        }
         D3D12_DRED_PAGE_FAULT_OUTPUT pf{};
-        if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&pf)) && pf.PageFaultVA)
+        const auto pageStatus = dred->GetPageFaultAllocationOutput(&pf);
+        if (SUCCEEDED(pageStatus) && pf.PageFaultVA)
         {
             Log("DRED PageFault VA: 0x%016llX", static_cast<unsigned long long>(pf.PageFaultVA));
             int logged = 0;
@@ -109,11 +114,13 @@ namespace
                     node->ObjectNameA ? node->ObjectNameA : "");
         }
         D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bc{};
-        if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&bc)))
+        const auto breadcrumbStatus = dred->GetAutoBreadcrumbsOutput(&bc);
+        unsigned lists = 0, nodes = 0;
+        if (SUCCEEDED(breadcrumbStatus))
         {
-            int nodes = 0;
             for (auto* node = bc.pHeadAutoBreadcrumbNode; node && nodes < 12; node = node->pNext)
             {
+                ++lists;
                 if (!node->pLastBreadcrumbValue || !node->pCommandHistory || !node->BreadcrumbCount)
                     continue;
                 const UINT32 done = *node->pLastBreadcrumbValue;
@@ -130,6 +137,8 @@ namespace
                     done, node->BreadcrumbCount, ops);
             }
         }
+        Log("DRED page fault query 0x%08X (VA reported %u), breadcrumbs 0x%08X (%u lists inspected, %u incomplete)",
+            unsigned(pageStatus), unsigned(pf.PageFaultVA != 0), unsigned(breadcrumbStatus), lists, nodes);
     }
 
     // -----------------------------------------------------------------------------------------------
@@ -290,6 +299,7 @@ namespace
                         return false;
                 if (FAILED(device->CreateCommandList(0, type, allocators[0].Get(), nullptr, IID_PPV_ARGS(&list))))
                     return false;
+                list->SetName(type == D3D12_COMMAND_LIST_TYPE_DIRECT ? L"HelperDirect" : L"HelperCompute");
                 if (FAILED(list->Close())) return false;
                 uint64_t frequency = 0;
                 if (SUCCEEDED(queue->GetTimestampFrequency(&frequency)) && frequency)
@@ -481,11 +491,13 @@ namespace
                 return false;
             {
                 ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dredSettings;
-                if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dredSettings))) && dredSettings)
+                const auto status = D3D12GetDebugInterface(IID_PPV_ARGS(&dredSettings));
+                if (SUCCEEDED(status) && dredSettings)
                 {
                     dredSettings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                     dredSettings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 }
+                else Log("DRED settings unavailable (0x%08X)", unsigned(status));
             }
             if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))))
                 return false;
@@ -1894,6 +1906,7 @@ namespace
                     return false;
             if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[0].Get(), nullptr, IID_PPV_ARGS(&list))))
                 return false;
+            list->SetName(L"HelperPresent");
             if (FAILED(list->Close())) return false;
             if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
                 return false;
