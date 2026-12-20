@@ -153,7 +153,7 @@ ResolveTap LoadResolveTap(int2 cell)
         uint index = ReceiverIndex(uint2(cell));
         sampleData.identity = receiverMaterials[index];
         uint finish = receiverMaterials[index + ReceiverCells(renderSize.x,renderSize.y)];
-        if (sampleData.identity & 32768u)
+        if (ReceiverHasEmission(sampleData.identity))
             sampleData.material = float4(UnpackCacheHdr(ReceiverBase(finish >> 16u)),1.0);
         else
         {
@@ -319,7 +319,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         {
             if (useIdentity && !SameReceiverMaterial(centreIdentity,sampleData.identity)) w *= 0.35;
             materialSum.w += sampleData.material.w * w;
-            if (sampleData.identity & 32768u)
+            if (ReceiverHasEmission(sampleData.identity))
             {
                 if (useIdentity && sampleData.identity == centreIdentity)
                     emissionSum += min(sampleData.material.rgb,max(source.rgb,0.0)) * w;

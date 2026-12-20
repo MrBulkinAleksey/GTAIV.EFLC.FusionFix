@@ -131,6 +131,9 @@ TEST(scene_receiver_materials_keep_identity_and_finish_separate)
     CHECK((key & 32767u) == 32767u);
     CHECK((key >> 16u) == 8192u);
     CHECK((key ^ ReceiverIdentity(32767,8192,false)) == 32768u);
+    CHECK(ReceiverHasEmission(key));
+    CHECK(!ReceiverHasEmission(ReceiverIdentity(32767,65535,false)));
+    CHECK(ReceiverHasEmission(ReceiverIdentity(0,0,true)));
     CHECK(SameReceiverMaterial(key,key));
     CHECK(!SameReceiverMaterial(key,ReceiverIdentity(32766,8192,true)));
     CHECK(!SameReceiverMaterial(key,ReceiverIdentity(32767,8192,false)));

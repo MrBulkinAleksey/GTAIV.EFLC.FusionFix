@@ -180,16 +180,23 @@ DXR_SHARED float AmbientBounceLoss(float loss, float albedo)
     return corrected < 0.0f ? 0.0f : corrected < loss ? corrected : loss;
 }
 
+static DXR_SHARED const DXR_UINT EmissiveReceiverBit = 1u << 15u;
+
 DXR_SHARED DXR_UINT ReceiverIdentity(DXR_UINT instanceId, DXR_UINT diffuseSlot, bool emissive)
 {
-    return (instanceId & 32767u) | (emissive ? 32768u : 0u) | (diffuseSlot << 16u);
+    return (instanceId & 32767u) | (emissive ? EmissiveReceiverBit : 0u) | (diffuseSlot << 16u);
+}
+
+DXR_SHARED bool ReceiverHasEmission(DXR_UINT identity)
+{
+    return (identity & EmissiveReceiverBit) != 0u;
 }
 
 // Keep coplanar pieces of one textured surface continuous. Two absent
 // textures do not establish a match, and emission is instance-specific.
 DXR_SHARED bool SameReceiverMaterial(DXR_UINT owner, DXR_UINT tap)
 {
-    return owner == tap || ((owner >> 16u) != 0u && ((owner | tap) & 32768u) == 0u &&
+    return owner == tap || ((owner >> 16u) != 0u && !ReceiverHasEmission(owner | tap) &&
         (owner >> 16u) == (tap >> 16u));
 }
 

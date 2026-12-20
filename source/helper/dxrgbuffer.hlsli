@@ -321,7 +321,9 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out uint2 material
         if (share && !phase && anchor)
         {
             patchNormal[patchIndex] = 0u;
-            [branch] if (planar)
+            // The emission estimate depends on this hit's UV and vertex
+            // colour. Never replicate one sign texel across a whole patch.
+            [branch] if (planar && !ReceiverHasEmission(material.x))
             {
                 if (receiverReactive[p] < 0.02)
                 {
