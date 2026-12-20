@@ -2574,9 +2574,18 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     masked.TraceRayInline(shadowScene, extraFlags, WorldMask, ray);
     while (masked.Proceed())
     {
-        if (masked.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            AcceptCandidateAlpha(masked.CandidateInstanceID(),masked.CandidatePrimitiveIndex(),masked.CandidateTriangleBarycentrics(),
-                dir,masked.CandidateTriangleRayT(),distant || masked.CandidateTriangleRayT() > 18.0))
+        if (masked.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        const float t = masked.CandidateTriangleRayT();
+#if defined(DXR_DIRECT_TRACE) || defined(DXR_COMPACT_TRACE)
+        // These reflection kernels inline a shadow query at every secondary
+        // light. Keep the base-mip cutout path there. The reflected surface
+        // itself and the primary lighting pass retain projected filtering.
+        const float footprintDistance = 0.0;
+#else
+        const float footprintDistance = t;
+#endif
+        if (AcceptCandidateAlpha(masked.CandidateInstanceID(),masked.CandidatePrimitiveIndex(),
+                masked.CandidateTriangleBarycentrics(),dir,footprintDistance,distant || t > 18.0))
             masked.CommitNonOpaqueTriangleHit();
     }
     if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
