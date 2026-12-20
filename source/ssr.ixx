@@ -103,7 +103,7 @@ export void CaptureRayEnvironment(IDirect3DTexture9* color, const float (*geomet
     SavedTargets targets(device);
     SavedShaders shaders(device);
     SavedTextures textures(device);
-    SavedShaderConstants constants(device);
+    SavedFullscreenConstants constants(device);
     AppliedRenderStates states(device, kSSRRenderStates);
     constexpr RenderStateValue extra[] = {{D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_SRGBWRITEENABLE, FALSE}};
     AppliedRenderStates overrides(device, extra);
@@ -351,7 +351,7 @@ export void RenderScreenSpaceReflections()
     UINT passes = 0;
     SavedTextures savedTextures(pDevice);
     SavedShaders savedShaders(pDevice);
-    SavedShaderConstants savedConstants(pDevice);
+    SavedFullscreenConstants savedConstants(pDevice);
     AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
     AppliedSamplerStates samplerStates(pDevice);
     SetTextureBoth(pDevice, 3, nullptr);
@@ -587,7 +587,7 @@ export void DrawSSRDebugOverlay()
     SavedTargets savedTargets(pDevice, false);
     SavedTextures savedTextures(pDevice);
     SavedShaders savedShaders(pDevice);
-    SavedShaderConstants savedConstants(pDevice);
+    SavedFullscreenConstants savedConstants(pDevice);
     AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
     AppliedSamplerStates samplerStates(pDevice);
 

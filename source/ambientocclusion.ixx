@@ -236,7 +236,7 @@ export void RenderAmbientOcclusion()
         return;
 
     SavedSamplerSlots savedSamplers(device);
-    SavedShaderConstants savedConstants(device);
+    SavedFullscreenConstants savedConstants(device);
     SavedEffectPassStates savedStates(device);
     SavedShaders savedShaders(device);
     SavedVertexInput savedVertexInput(device);

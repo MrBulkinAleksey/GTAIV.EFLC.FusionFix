@@ -219,7 +219,7 @@ export void RenderIndirectLight()
     SavedTargets savedTargets(pDevice);
     SavedTextures savedTextures(pDevice);
     SavedShaders savedShaders(pDevice);
-    SavedShaderConstants savedConstants(pDevice);
+    SavedFullscreenConstants savedConstants(pDevice);
     AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
     AppliedSamplerStates samplerStates(pDevice);
 

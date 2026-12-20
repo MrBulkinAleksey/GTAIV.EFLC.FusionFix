@@ -186,30 +186,28 @@ namespace PostFxPass
     export float savedPSConsts[kPSConstCount * 4];
     export float savedVSConsts[kVSConstCount * 4];
 
-    // The float shader constants, saved on construction and put back on destruction. An
-    // effect writes its parameters into them, over what the game set for deferred_lighting,
-    // which draws right after FusionFix's passes: once GTAO's accumulation took a dozen more,
-    // the sun's went and it stopped lighting anything.
-    export struct SavedShaderConstants
+    // SSR.fx, AO.fx and SkyAtmosphere.fx all use the same pass-through
+    // vertex shader with no parameters. Save the pixel registers touched by
+    // the effect, leaving the game's vertex constants and bone palette alone.
+    export struct SavedFullscreenConstants
     {
         IDirect3DDevice9* device;
-        std::vector<float> ps = std::vector<float>(kPSConstCount * 4);
-        std::vector<float> vs = std::vector<float>(kVSConstCount * 4);
+        std::array<float, kPSConstCount * 4> ps;
+        bool saved;
 
-        explicit SavedShaderConstants(IDirect3DDevice9* pDevice) : device(pDevice)
-        {
-            device->GetPixelShaderConstantF(0, ps.data(), kPSConstCount);
-            device->GetVertexShaderConstantF(0, vs.data(), kVSConstCount);
-        }
+        explicit SavedFullscreenConstants(IDirect3DDevice9* pDevice) : device(pDevice),
+            saved(SUCCEEDED(RealDevice(device)->GetPixelShaderConstantF(0, ps.data(), kPSConstCount))) {}
 
-        ~SavedShaderConstants()
+        ~SavedFullscreenConstants()
         {
+            if (!saved) return;
             device->SetPixelShaderConstantF(0, ps.data(), kPSConstCount);
-            device->SetVertexShaderConstantF(0, vs.data(), kVSConstCount);
+            if (auto* real = RealDevice(device); real != device)
+                real->SetPixelShaderConstantF(0, ps.data(), kPSConstCount);
         }
 
-        SavedShaderConstants(const SavedShaderConstants&) = delete;
-        SavedShaderConstants& operator=(const SavedShaderConstants&) = delete;
+        SavedFullscreenConstants(const SavedFullscreenConstants&) = delete;
+        SavedFullscreenConstants& operator=(const SavedFullscreenConstants&) = delete;
     };
 
     // Render target 0 (unless renderTarget is false), the depth buffer and the viewport, put back on destruction:
@@ -379,6 +377,8 @@ namespace PostFxPass
     {
         std::vector<EffectSampler> samplers;
         std::vector<EffectConstant> constants;
+        UINT firstFloat = kPSConstCount;
+        UINT endFloat = 0;
     };
 
     export std::map<std::pair<ID3DXEffect*, IDirect3DPixelShader9*>, EffectBinding>& EffectBindings()
@@ -428,10 +428,17 @@ namespace PostFxPass
         return samplers;
     }
 
-    export void BindEffectConstants(IDirect3DDevice9* pDevice, ID3DXEffect* effect, const std::vector<EffectConstant>& constants)
+    void BindEffectConstants(IDirect3DDevice9* pDevice, ID3DXEffect* effect, const EffectBinding& binding)
     {
+        // D3DX has just committed the effect. Compare the real device's
+        // float registers in one read and repair only the mismatches.
+        auto* real = RealDevice(pDevice);
+        std::array<float, kPSConstCount * 4> registers;
+        const UINT first = binding.firstFloat;
+        const bool snapshot = binding.endFloat > first &&
+            SUCCEEDED(real->GetPixelShaderConstantF(first, registers.data() + 4 * first, binding.endFloat - first));
         std::string traced;
-        for (const auto& c : constants)
+        for (const auto& c : binding.constants)
         {
             if (!c.usable)
                 continue;
@@ -457,7 +464,7 @@ namespace PostFxPass
                 if (c.set == D3DXRS_INT4)
                 {
                     pDevice->SetPixelShaderConstantI(c.reg, values, c.count);
-                    if (auto real = RealDevice(pDevice); real != pDevice)
+                    if (real != pDevice)
                         real->SetPixelShaderConstantI(c.reg, values, c.count);
                 }
                 else
@@ -466,14 +473,18 @@ namespace PostFxPass
                     for (UINT e = 0; e < (std::min)(c.count, 16u); ++e)
                         b[e] = values[e * 4] != 0;
                     pDevice->SetPixelShaderConstantB(c.reg, b, c.count);
-                    if (auto real = RealDevice(pDevice); real != pDevice)
+                    if (real != pDevice)
                         real->SetPixelShaderConstantB(c.reg, b, c.count);
                 }
                 continue;
             }
             if (c.set != D3DXRS_FLOAT4)
                 continue;
-            float want[16 * 4] = {};
+            auto* have = registers.data() + 4 * c.reg;
+            if (!snapshot && FAILED(real->GetPixelShaderConstantF(c.reg, have, c.count)))
+                continue;
+            float want[16 * 4];
+            std::memcpy(want, have, c.count * 4 * sizeof(float));
             for (UINT e = 0; e < elements; ++e)
             {
                 D3DXHANDLE h = c.elements[e];
@@ -487,20 +498,14 @@ namespace PostFxPass
                         want[e * 4 + k] = float(v[k]);
                 }
             }
-            float have[16 * 4] = {};
-            RealDevice(pDevice)->GetPixelShaderConstantF(c.reg, have, c.count);
             bool differs = false;
             for (UINT e = 0; e < elements; ++e)
                 for (UINT k = 0; k < columns; ++k)
                     differs |= want[e * 4 + k] != have[e * 4 + k];
             if (differs)
             {
-                // The components the shader does not read keep what the register held
-                for (UINT e = 0; e < c.count; ++e)
-                    for (UINT k = (e < elements ? columns : 0u); k < 4; ++k)
-                        want[e * 4 + k] = have[e * 4 + k];
                 pDevice->SetPixelShaderConstantF(c.reg, want, c.count);
-                if (auto real = RealDevice(pDevice); real != pDevice)
+                if (real != pDevice)
                     real->SetPixelShaderConstantF(c.reg, want, c.count);
                 if (SSRTrace::Active())
                 {
@@ -508,6 +513,7 @@ namespace PostFxPass
                     snprintf(item, sizeof(item), " c%u %s=%g (was %g)", c.reg, c.name.c_str(), want[0], have[0]);
                     traced += item;
                 }
+                std::memcpy(have, want, c.count * 4 * sizeof(float));
             }
         }
         if (SSRTrace::Active() && !traced.empty())
@@ -532,6 +538,16 @@ namespace PostFxPass
                 (pd.Class == D3DXPC_SCALAR || pd.Class == D3DXPC_VECTOR) && c.count > 0 && c.count <= 16;
             if (!c.usable)
                 continue;
+            if (c.set == D3DXRS_FLOAT4)
+            {
+                if (c.reg > kPSConstCount - c.count)
+                {
+                    c.usable = false;
+                    continue;
+                }
+                binding.firstFloat = (std::min)(binding.firstFloat, c.reg);
+                binding.endFloat = (std::max)(binding.endFloat, c.reg + c.count);
+            }
             c.type = pd.Type;
             c.columns = (std::min)(pd.Columns, 4u);
             const UINT elements = pd.Elements ? (std::min)(pd.Elements, c.count) : 1;
@@ -568,7 +584,7 @@ namespace PostFxPass
             return;
         const auto& binding = GetEffectBinding(effect, ps);
         ps->Release();
-        BindEffectConstants(pDevice, effect, binding.constants);
+        BindEffectConstants(pDevice, effect, binding);
     }
 
     export void BindEffectSamplers(IDirect3DDevice9* pDevice, ID3DXEffect* effect)
@@ -578,7 +594,7 @@ namespace PostFxPass
             return;
         const auto& binding = GetEffectBinding(effect, ps);
         const auto& samplers = binding.samplers;
-        BindEffectConstants(pDevice, effect, binding.constants);
+        BindEffectConstants(pDevice, effect, binding);
         const void* shader = ps;
         ps->Release();
 

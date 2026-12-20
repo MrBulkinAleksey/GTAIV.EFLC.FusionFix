@@ -220,7 +220,7 @@ export void RenderContactShadows()
     SavedTargets savedTargets(pDevice);
     SavedTextures savedTextures(pDevice);
     SavedShaders savedShaders(pDevice);
-    SavedShaderConstants savedConstants(pDevice);
+    SavedFullscreenConstants savedConstants(pDevice);
     AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
     AppliedSamplerStates samplerStates(pDevice);
 
@@ -286,7 +286,7 @@ export void FinishContactShadows()
     SavedTargets savedTargets(pDevice);
     SavedTextures savedTextures(pDevice);
     SavedShaders savedShaders(pDevice);
-    SavedShaderConstants savedConstants(pDevice);
+    SavedFullscreenConstants savedConstants(pDevice);
     AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
     AppliedSamplerStates samplerStates(pDevice);
     pDevice->SetDepthStencilSurface(nullptr);

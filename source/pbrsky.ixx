@@ -127,7 +127,7 @@ static bool DrawTables(IDirect3DDevice9* pDevice, float sunHeight, float haze)
     IDirect3DSurface9* oldTarget1 = nullptr;
     pDevice->GetRenderTarget(1, &oldTarget1);
     pDevice->SetRenderTarget(1, nullptr);
-    SavedShaderConstants constants(pDevice);
+    SavedFullscreenConstants constants(pDevice);
     SavedEffectPassStates states(pDevice);
     SavedSamplerSlots samplers(pDevice);
     SavedVertexInput vertexInput(pDevice);

@@ -87,7 +87,7 @@ export IDirect3DBaseTexture9* RenderSkinScattering(IDirect3DDevice9* pDevice, ID
     SavedTargets savedTargets(pDevice);
     SavedTextures savedTextures(pDevice);
     SavedShaders savedShaders(pDevice);
-    SavedShaderConstants savedConstants(pDevice);
+    SavedFullscreenConstants savedConstants(pDevice);
     AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
     AppliedSamplerStates samplerStates(pDevice);
 

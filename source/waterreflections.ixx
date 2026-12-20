@@ -344,7 +344,7 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
         effect->SetVector(h.vec4WaterRings, &v);
     }
 
-    SavedShaderConstants savedConstants(pDevice);
+    SavedFullscreenConstants savedConstants(pDevice);
     AppliedRenderStates renderStates(pDevice, kWaterSSRRenderStates);
     AppliedSamplerStates samplerStates(pDevice);
 
