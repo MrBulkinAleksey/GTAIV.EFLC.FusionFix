@@ -1,6 +1,8 @@
 module;
 
 #include <common.hxx>
+#include <initializer_list>
+#include <optional>
 #include <raytracing_scene_protocol.hpp>
 #include "FusionLog.hpp"
 
@@ -1250,38 +1252,90 @@ public:
         }
     };
 
-    static void BindSampler(IDirect3DDevice9* device, DWORD sampler, IDirect3DBaseTexture9* texture, D3DTEXTUREFILTERTYPE filter)
+    static bool BindSampler(IDirect3DDevice9* device, DWORD sampler, IDirect3DBaseTexture9* texture, D3DTEXTUREFILTERTYPE filter)
     {
-        device->SetTexture(sampler, texture);
-        device->SetSamplerState(sampler, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-        device->SetSamplerState(sampler, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-        device->SetSamplerState(sampler, D3DSAMP_MINFILTER, filter);
-        device->SetSamplerState(sampler, D3DSAMP_MAGFILTER, filter);
-        device->SetSamplerState(sampler, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-        device->SetSamplerState(sampler, D3DSAMP_SRGBTEXTURE, FALSE);
+        return SUCCEEDED(device->SetTexture(sampler, texture)) &&
+            SUCCEEDED(device->SetSamplerState(sampler, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP)) &&
+            SUCCEEDED(device->SetSamplerState(sampler, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP)) &&
+            SUCCEEDED(device->SetSamplerState(sampler, D3DSAMP_MINFILTER, filter)) &&
+            SUCCEEDED(device->SetSamplerState(sampler, D3DSAMP_MAGFILTER, filter)) &&
+            SUCCEEDED(device->SetSamplerState(sampler, D3DSAMP_MIPFILTER, D3DTEXF_NONE)) &&
+            SUCCEEDED(device->SetSamplerState(sampler, D3DSAMP_SRGBTEXTURE, FALSE));
     }
 
-    static HRESULT DrawFullscreen(IDirect3DDevice9* device, float width, float height)
+    static bool DrawFullscreen(IDirect3DDevice9* device, float width, float height)
     {
-        device->SetVertexShader(nullptr);
-        device->SetFVF(kScreenVertexFVF);
-        return ScreenQuad::Full(width, height).Draw(device);
+        return SUCCEEDED(device->SetVertexShader(nullptr)) && SUCCEEDED(device->SetFVF(kScreenVertexFVF)) &&
+            SUCCEEDED(ScreenQuad::Full(width, height).Draw(device));
     }
 
     // Render states of a plain fullscreen pass, StateBackup restores them
-    static void SetFullscreenStates(IDirect3DDevice9* device, DWORD colorWrite = 0x0F)
+    static bool SetFullscreenStates(IDirect3DDevice9* device, DWORD colorWrite = 0x0F)
     {
-        device->SetRenderState(D3DRS_ZENABLE, FALSE);
-        device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-        device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-        device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-        device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-        device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-        device->SetRenderState(D3DRS_COLORWRITEENABLE, colorWrite);
-        device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-        device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
-        device->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
-        device->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+        return SUCCEEDED(device->SetRenderState(D3DRS_ZENABLE, FALSE)) &&
+            SUCCEEDED(device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE)) &&
+            SUCCEEDED(device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE)) &&
+            SUCCEEDED(device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE)) &&
+            SUCCEEDED(device->SetRenderState(D3DRS_STENCILENABLE, FALSE)) &&
+            SUCCEEDED(device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE)) &&
+            SUCCEEDED(device->SetRenderState(D3DRS_COLORWRITEENABLE, colorWrite)) &&
+            SUCCEEDED(device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE)) &&
+            SUCCEEDED(device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE)) &&
+            SUCCEEDED(device->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID)) &&
+            SUCCEEDED(device->SetRenderState(D3DRS_CLIPPLANEENABLE, 0)) &&
+            SUCCEEDED(device->SetRenderState(D3DRS_FOGENABLE, FALSE));
+    }
+
+    struct PassInput
+    {
+        DWORD sampler;
+        IDirect3DBaseTexture9* texture;
+        D3DTEXTUREFILTERTYPE filter = D3DTEXF_POINT;
+    };
+
+    struct FullscreenPass
+    {
+        IDirect3DSurface9* target;
+        IDirect3DPixelShader9* shader;
+        float width, height;
+        const float* constants = nullptr;
+        UINT registers = 0;
+        IDirect3DSurface9* history = nullptr;
+        bool additive = false;
+    };
+
+    // Only publish a history stamp after the draw actually wrote its target.
+    static bool RunFullscreen(IDirect3DDevice9* device, const FullscreenPass& pass, std::initializer_list<PassInput> inputs)
+    {
+        FullscreenBackup backup(device);
+        std::optional<SamplerBackup> extra[4];
+        if (FAILED(device->SetDepthStencilSurface(nullptr)) ||
+            FAILED(device->SetRenderTarget(2, nullptr)) || FAILED(device->SetRenderTarget(3, nullptr)) ||
+            FAILED(device->SetRenderTarget(0, pass.target)) || FAILED(device->SetRenderTarget(1, pass.history)))
+            return false;
+        if (!SetFullscreenStates(device, pass.additive ? 0x07 : 0x0F)) return false;
+        if (pass.history && FAILED(device->SetRenderState(D3DRS_COLORWRITEENABLE1, 0x0F)))
+            return false;
+        if (pass.additive && (FAILED(device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE)) ||
+            FAILED(device->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE)) ||
+            FAILED(device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE)) ||
+            FAILED(device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE)) ||
+            FAILED(device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD))))
+            return false;
+        for (const auto& input : inputs)
+        {
+            if (input.sampler > std::size(extra)) return false;
+            if (input.sampler) extra[input.sampler - 1].emplace(device, input.sampler);
+            if (!BindSampler(device, input.sampler, input.texture, input.filter)) return false;
+        }
+        if (FAILED(device->SetPixelShader(pass.shader)) ||
+            (pass.registers && FAILED(device->SetPixelShaderConstantF(0, pass.constants, pass.registers))))
+            return false;
+        const bool previous = bInternalDraw;
+        bInternalDraw = true;
+        const bool drawn = DrawFullscreen(device, pass.width, pass.height);
+        bInternalDraw = previous;
+        return drawn;
     }
 
     static void OnSceneEnd()
@@ -1396,23 +1450,14 @@ public:
             SAFE_RELEASE(depthSurface);
             return false;
         }
-        for (DWORD i = 2; i < 4; ++i)
-            device->SetRenderTarget(i, nullptr);
-        device->SetDepthStencilSurface(nullptr);
-        SetFullscreenStates(device, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN);
-        device->SetRenderState(D3DRS_COLORWRITEENABLE1, 0x0F);
-
-        device->SetTexture(0, depthRT->mD3DTexture);
-        device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-        device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-        device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-        device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-        device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-        device->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
-
-        const bool drawn = SUCCEEDED(device->SetPixelShader(CameraMotionPS)) &&
+        const bool drawn = SUCCEEDED(device->SetRenderTarget(2, nullptr)) && SUCCEEDED(device->SetRenderTarget(3, nullptr)) &&
+            SUCCEEDED(device->SetDepthStencilSurface(nullptr)) &&
+            SetFullscreenStates(device, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN) &&
+            SUCCEEDED(device->SetRenderState(D3DRS_COLORWRITEENABLE1, 0x0F)) &&
+            BindSampler(device, 0, depthRT->mD3DTexture, D3DTEXF_POINT) &&
+            SUCCEEDED(device->SetPixelShader(CameraMotionPS)) &&
             SUCCEEDED(device->SetPixelShaderConstantF(0, constants, 7)) &&
-            SUCCEEDED(DrawFullscreen(device, static_cast<float>(MotionRT->mWidth), static_cast<float>(MotionRT->mHeight)));
+            DrawFullscreen(device, static_cast<float>(MotionRT->mWidth), static_cast<float>(MotionRT->mHeight));
         motionSurface->Release();
         SAFE_RELEASE(depthSurface);
         device->SetRenderTarget(1, nullptr);
@@ -1782,32 +1827,9 @@ public:
         }
         OpaqueRT->mD3DTexture->GetSurfaceLevel(0, &opaqueSurface);
 
-        if (sceneTexture && opaqueSurface)
-        {
-            bInternalDraw = true;
-            {
-                FullscreenBackup backup(device);
-                device->SetRenderTarget(0, opaqueSurface);
-                for (DWORD i = 1; i < 4; ++i)
-                    device->SetRenderTarget(i, nullptr);
-                device->SetDepthStencilSurface(nullptr);
-                SetFullscreenStates(device);
-
-                device->SetTexture(0, sceneTexture);
-                device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-                device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-                device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-                device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-                device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-                device->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
-
-                device->SetPixelShader(OpaqueLumaPS);
-                DrawFullscreen(device, static_cast<float>(OpaqueRT->mWidth), static_cast<float>(OpaqueRT->mHeight));
-                device->SetTexture(0, nullptr);
-            }
-            bInternalDraw = false;
+        if (sceneTexture && opaqueSurface && RunFullscreen(device,
+            { opaqueSurface, OpaqueLumaPS, float(OpaqueRT->mWidth), float(OpaqueRT->mHeight) }, { { 0, sceneTexture } }))
             OpaqueFrame = SceneFrame;
-        }
 
         SAFE_RELEASE(opaqueSurface);
         SAFE_RELEASE(sceneTexture);
@@ -1830,54 +1852,12 @@ public:
         if (!reactiveSurface)
             return nullptr;
 
-        bInternalDraw = true;
-        {
-            FullscreenBackup backup(device);
-
-            // StateBackup keeps sampler 0, the mask also uses 1
-            IDirect3DBaseTexture9* oldTextures[2]{};
-            DWORD samplerStates[2][6]{};
-            constexpr D3DSAMPLERSTATETYPE states[6] = { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_SRGBTEXTURE };
-            for (DWORD s = 0; s < 2; ++s)
-            {
-                device->GetTexture(s, &oldTextures[s]);
-                for (DWORD i = 0; i < 6; ++i)
-                    device->GetSamplerState(s, states[i], &samplerStates[s][i]);
-            }
-
-            IDirect3DBaseTexture9* textures[2] = { scene, OpaqueRT->mD3DTexture };
-            for (DWORD s = 0; s < 2; ++s)
-            {
-                device->SetTexture(s, textures[s]);
-                device->SetSamplerState(s, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-                device->SetSamplerState(s, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-                device->SetSamplerState(s, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-                device->SetSamplerState(s, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-                device->SetSamplerState(s, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-                device->SetSamplerState(s, D3DSAMP_SRGBTEXTURE, FALSE);
-            }
-
-            float constants[4] = { fReactiveScale, fReactiveMax, 0.0f, 0.0f };
-            device->SetRenderTarget(0, reactiveSurface);
-            for (DWORD i = 1; i < 4; ++i)
-                device->SetRenderTarget(i, nullptr);
-            device->SetDepthStencilSurface(nullptr);
-            SetFullscreenStates(device);
-            device->SetPixelShader(ReactivePS);
-            device->SetPixelShaderConstantF(0, constants, 1);
-            DrawFullscreen(device, static_cast<float>(ReactiveRT->mWidth), static_cast<float>(ReactiveRT->mHeight));
-
-            for (DWORD s = 0; s < 2; ++s)
-            {
-                device->SetTexture(s, oldTextures[s]);
-                for (DWORD i = 0; i < 6; ++i)
-                    device->SetSamplerState(s, states[i], samplerStates[s][i]);
-                SAFE_RELEASE(oldTextures[s]);
-            }
-        }
-        bInternalDraw = false;
+        const float constants[4] = { fReactiveScale, fReactiveMax, 0.0f, 0.0f };
+        const bool drawn = RunFullscreen(device,
+            { reactiveSurface, ReactivePS, float(ReactiveRT->mWidth), float(ReactiveRT->mHeight), constants, 1 },
+            { { 0, scene }, { 1, OpaqueRT->mD3DTexture } });
         reactiveSurface->Release();
-        return ReactiveRT->mD3DTexture;
+        return drawn ? ReactiveRT->mD3DTexture : nullptr;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1984,8 +1964,11 @@ public:
             return false;
         }
 
-        device->GetViewport(&RainViewport);
-        device->SetRenderTarget(0, copy);
+        if (FAILED(device->GetViewport(&RainViewport)) || FAILED(device->SetRenderTarget(0, copy)))
+        {
+            scene->Release();
+            return false;
+        }
         device->SetViewport(&RainViewport);
         RainScene = scene;
         return true;
@@ -2003,29 +1986,15 @@ public:
 
         IDirect3DTexture9* sceneTexture = nullptr;
         scene->GetContainer(__uuidof(IDirect3DTexture9), reinterpret_cast<void**>(&sceneTexture));
-        if (sceneTexture)
-        {
-            bInternalDraw = true;
-            {
-                FullscreenBackup backup(device);
-                SamplerBackup sampler1(device, 1);
-                device->SetRenderTarget(0, RainLayerSurface);
-                for (DWORD i = 1; i < 4; ++i)
-                    device->SetRenderTarget(i, nullptr);
-                device->SetDepthStencilSurface(nullptr);
-                SetFullscreenStates(device);
-                BindSampler(device, 0, SceneCopyTexture, D3DTEXF_POINT);
-                BindSampler(device, 1, sceneTexture, D3DTEXF_POINT);
-                device->SetPixelShader(RainLayerPS);
-                DrawFullscreen(device, static_cast<float>(HistoryWidth), static_cast<float>(HistoryHeight));
-            }
-            bInternalDraw = false;
-            sceneTexture->Release();
+        const bool drawn = sceneTexture && RunFullscreen(device,
+            { RainLayerSurface, RainLayerPS, float(HistoryWidth), float(HistoryHeight) },
+            { { 0, SceneCopyTexture }, { 1, sceneTexture } });
+        SAFE_RELEASE(sceneTexture);
+        if (drawn)
             RainFrame = SceneFrame;
-        }
         else
         {
-            // Nothing to take the difference to: the rain goes into the scene as the game drew it
+            // Preserve the game's rain if the layer could not be separated.
             device->StretchRect(SceneCopySurface, nullptr, scene, nullptr, D3DTEXF_POINT);
         }
         scene->Release();
@@ -2052,25 +2021,8 @@ public:
             0.0f, 0.0f,
         };
 
-        bInternalDraw = true;
-        {
-            FullscreenBackup backup(device);
-            device->SetRenderTarget(0, target);
-            for (DWORD i = 1; i < 4; ++i)
-                device->SetRenderTarget(i, nullptr);
-            device->SetDepthStencilSurface(nullptr);
-            SetFullscreenStates(device, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
-            device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
-            device->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
-            device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
-            device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
-            device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
-            BindSampler(device, 0, RainLayerTexture, resolved ? D3DTEXF_LINEAR : D3DTEXF_POINT);
-            device->SetPixelShader(RainCompositePS);
-            device->SetPixelShaderConstantF(0, offset, 1);
-            DrawFullscreen(device, static_cast<float>(desc.Width), static_cast<float>(desc.Height));
-        }
-        bInternalDraw = false;
+        RunFullscreen(device, { target, RainCompositePS, float(desc.Width), float(desc.Height), offset, 1, nullptr, true },
+            { { 0, RainLayerTexture, resolved ? D3DTEXF_LINEAR : D3DTEXF_POINT } });
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -2113,28 +2065,17 @@ public:
         auto height = static_cast<float>(desc.Height);
         float texelSize[4] = { 1.0f / width, 1.0f / height, width, height };   // TexelSize, c76
         float oldTexelSize[4]{};
-        device->GetPixelShaderConstantF(76, oldTexelSize, 1);
-
-        bInternalDraw = true;
+        // The filter reads its neighbours half a texel off, two texels at once.
+        bool drawn = false;
+        if (SUCCEEDED(device->GetPixelShaderConstantF(76, oldTexelSize, 1)) &&
+            SUCCEEDED(device->SetPixelShaderConstantF(76, texelSize, 1)))
         {
-            FullscreenBackup backup(device);
-            SamplerBackup sampler2(device, 2);
-            device->SetRenderTarget(0, copy);
-            for (DWORD i = 1; i < 4; ++i)
-                device->SetRenderTarget(i, nullptr);
-            device->SetDepthStencilSurface(nullptr);
-            SetFullscreenStates(device);
-            BindSampler(device, 0, gbuffer2->mD3DTexture, D3DTEXF_POINT);
-            // The filter reads its neighbours half a texel off, two texels at once
-            BindSampler(device, 2, scene, D3DTEXF_LINEAR);
-            device->SetPixelShader(filter);
-            device->SetPixelShaderConstantF(76, texelSize, 1);
-            DrawFullscreen(device, width, height);
+            drawn = RunFullscreen(device, { copy, filter, width, height },
+                { { 0, gbuffer2->mD3DTexture }, { 2, scene, D3DTEXF_LINEAR } });
             device->SetPixelShaderConstantF(76, oldTexelSize, 1);
         }
-        bInternalDraw = false;
-
         sceneSurface->Release();
+        if (!drawn) return nullptr;
         StippleFrame = SceneFrame;
         return SceneCopyTexture;
     }
@@ -2194,25 +2135,10 @@ public:
             edge, 0.0f, 0.0f, 0.0f,
         };
 
-        bInternalDraw = true;
-        {
-            FullscreenBackup backup(device);
-            SamplerBackup sampler1(device, 1);
-            SamplerBackup sampler2(device, 2);
-            device->SetRenderTarget(0, surface);
-            for (DWORD i = 1; i < 4; ++i)
-                device->SetRenderTarget(i, nullptr);
-            device->SetDepthStencilSurface(nullptr);
-            SetFullscreenStates(device);
-            BindSampler(device, 0, depthRT->mD3DTexture, D3DTEXF_POINT);
-            BindSampler(device, 1, SteadyDepthRT[previousIndex]->mD3DTexture, D3DTEXF_POINT);
-            BindSampler(device, 2, MotionRT->mD3DTexture, D3DTEXF_POINT);
-            device->SetPixelShader(SteadyDepthPS);
-            device->SetPixelShaderConstantF(0, constants, 3);
-            DrawFullscreen(device, width, height);
-        }
-        bInternalDraw = false;
+        const bool drawn = RunFullscreen(device, { surface, SteadyDepthPS, width, height, constants, 3 },
+            { { 0, depthRT->mD3DTexture }, { 1, SteadyDepthRT[previousIndex]->mD3DTexture }, { 2, MotionRT->mD3DTexture } });
         surface->Release();
+        if (!drawn) return;
 
         SteadyIndex = currentIndex;
         SteadyFrame = SceneFrame;
@@ -2781,61 +2707,16 @@ private:
         for (int i = 16; i < 28; ++i)
             constants[i] *= normalize;
 
-        bInternalDraw = true;
-        {
-            // Draws with its own quad: it runs inside a draw of the game's post processing, whose vertex shader
-            // depends on the pass
-            FullscreenBackup backup(device);
-
-            // StateBackup keeps sampler 0, the resolve also uses 1-4
-            constexpr DWORD Samplers = 5;
-            IDirect3DBaseTexture9* oldTextures[Samplers]{};
-            DWORD samplerStates[Samplers][6]{};
-            constexpr D3DSAMPLERSTATETYPE states[6] = { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_SRGBTEXTURE };
-            for (DWORD s = 0; s < Samplers; ++s)
+        const bool drawn = RunFullscreen(device, { output, ResolvePS, width, height, constants, 7, historySurface },
             {
-                device->GetTexture(s, &oldTextures[s]);
-                for (DWORD i = 0; i < 6; ++i)
-                    device->GetSamplerState(s, states[i], &samplerStates[s][i]);
-            }
-
-            auto setSampler = [&](DWORD s, IDirect3DBaseTexture9* texture, D3DTEXTUREFILTERTYPE filter)
-            {
-                device->SetTexture(s, texture);
-                device->SetSamplerState(s, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-                device->SetSamplerState(s, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-                device->SetSamplerState(s, D3DSAMP_MINFILTER, filter);
-                device->SetSamplerState(s, D3DSAMP_MAGFILTER, filter);
-                device->SetSamplerState(s, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-                device->SetSamplerState(s, D3DSAMP_SRGBTEXTURE, FALSE);
-            };
-
-            setSampler(0, scene, D3DTEXF_POINT);
-            setSampler(1, HistoryRT[previousIndex]->mD3DTexture, D3DTEXF_LINEAR);
-            setSampler(2, MotionRT->mD3DTexture, D3DTEXF_POINT);
-            setSampler(3, DepthRT->mD3DTexture, D3DTEXF_POINT);
-            setSampler(4, reactive ? OpaqueRT->mD3DTexture : nullptr, D3DTEXF_POINT);
-
-            device->SetRenderTarget(0, output);
-            device->SetRenderTarget(1, historySurface);
-            device->SetRenderTarget(2, nullptr);
-            device->SetRenderTarget(3, nullptr);
-            device->SetDepthStencilSurface(nullptr);
-            SetFullscreenStates(device);
-            device->SetPixelShader(ResolvePS);
-            device->SetPixelShaderConstantF(0, constants, 7);
-            DrawFullscreen(device, width, height);
-
-            for (DWORD s = 0; s < Samplers; ++s)
-            {
-                device->SetTexture(s, oldTextures[s]);
-                for (DWORD i = 0; i < 6; ++i)
-                    device->SetSamplerState(s, states[i], samplerStates[s][i]);
-                SAFE_RELEASE(oldTextures[s]);
-            }
-        }
-        bInternalDraw = false;
+                { 0, scene },
+                { 1, HistoryRT[previousIndex]->mD3DTexture, D3DTEXF_LINEAR },
+                { 2, MotionRT->mD3DTexture },
+                { 3, DepthRT->mD3DTexture },
+                { 4, reactive ? OpaqueRT->mD3DTexture : nullptr },
+            });
         historySurface->Release();
+        if (!drawn) return false;
 
         HistoryIndex = currentIndex;
         HistoryFrame = SceneFrame;
