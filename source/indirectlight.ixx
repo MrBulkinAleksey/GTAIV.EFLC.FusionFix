@@ -111,6 +111,7 @@ static bool RenderFused(IDirect3DDevice9* pDevice, ID3DXEffect* effect, const D3
     R.nContactAccumFrame = FrameHistory::Frame();
 
     R.GIResult = R.GIFullTex->mD3DTexture;
+    R.nGIResultFrame = FrameHistory::Frame();
     R.ContactResult = R.ContactRawTex->mD3DTexture;
     R.bContactValid = true;
     return true;
@@ -120,8 +121,9 @@ export void RenderIndirectLight()
 {
     auto& R = PostFxResources;
     // What deferred_lighting added last frame, still in its target, null if nothing.
-    IDirect3DTexture9* prevGI = R.GIResult;
+    IDirect3DTexture9* prevGI = FrameHistory::CanReproject(R.nGIResultFrame) ? R.GIResult : nullptr;
     R.GIResult = nullptr;
+    R.nGIResultFrame = 0;
 
     IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
     rage::grcViewport* vp = rage::GetCurrentViewport();
@@ -186,6 +188,7 @@ export void RenderIndirectLight()
     effect->SetTexture(h.DepthTex2D, LightingDepth());
     effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture);
     BindHistoryDepth(effect, h);
+    BindMotionVectors(effect, true); // The scene history was validated above, independent of GI accumulation.
     if (hasNormals)
         effect->SetTexture(h.NormalTex2D, R.mNormalRT->mD3DTexture);
     effect->SetFloat(h.fUseGBufferNormals, (hasNormals && R.bSSRGBufferNormals) ? 1.0f : 0.0f);
@@ -201,15 +204,15 @@ export void RenderIndirectLight()
     effect->SetFloat(h.fGIOcclusion, R.fGIOcclusion);
     // Last frame's scene holds the surfaces' colour times the indirect light at fGIIntensity;
     // the rays take all but an intensity 1 share of it back out, see SSGI_PS.
-    const bool albedo = R.mDiffuseRT && R.mDiffuseRT->mD3DTexture;
-    effect->SetTexture(h.AlbedoTex2D, albedo ? R.mDiffuseRT->mD3DTexture : nullptr);
-    effect->SetTexture(h.AlbedoLinearTex2D, albedo ? R.mDiffuseRT->mD3DTexture : nullptr);
-    effect->SetTexture(h.GIPrevTex2D, prevGI);
+    const bool feedback = R.fGIIntensity > 1.0f && R.mDiffuseRT && R.mDiffuseRT->mD3DTexture &&
+                          prevGI && prevGI != R.GIRawTex->mD3DTexture;
+    effect->SetTexture(h.AlbedoLinearTex2D, feedback ? R.mDiffuseRT->mD3DTexture : nullptr);
+    effect->SetTexture(h.GIPrevTex2D, feedback ? prevGI : nullptr);
     // The occlusion deferred_lighting already takes off the ambient, so SSGI_PS does not take it off again.
     const bool specular = R.mSpecularRT && R.mSpecularRT->mD3DTexture;
     effect->SetTexture(h.SpecularTex2D, specular ? R.mSpecularRT->mD3DTexture : nullptr);
     effect->SetFloat(h.fGIRespectAO, specular ? 1.0f : 0.0f);
-    effect->SetFloat(h.fGIFeedback, (albedo && prevGI) ? (std::max)(1.0f - 1.0f / R.fGIIntensity, 0.0f) : 0.0f);
+    effect->SetFloat(h.fGIFeedback, feedback ? 1.0f - 1.0f / R.fGIIntensity : 0.0f);
 
     // Put back in the reverse order as the function ends.
     SavedVertexInput savedVertexInput(pDevice);
@@ -267,33 +270,41 @@ export void RenderIndirectLight()
             gathered = R.GIDenoisedTex->mD3DTexture;
     }
 
-    const int prev = R.nGIAccumIndex, next = prev ^ 1;
-    effect->SetTexture(h.SSRResultTex2D, gathered);
-    effect->SetTexture(h.SSRAccumTex2D, R.GIAccumTex[prev]->mD3DTexture);
-    const bool history = FrameHistory::CanReproject(R.nGIAccumFrame);
-    BindMotionVectors(effect, history);
-    effect->SetFloat(h.fTemporalBlend, history ? R.fGITemporalBlend : 0.0f);
-    effect->SetFloat(h.fTemporalAnySurface, 1.0f);
-    // The SSR pass left the menu's debug view in fDebugMode; view 10 would turn this pass into its own.
-    effect->SetFloat(h.fDebugMode, 0.0f);
-    const bool accumulated = DrawEffectPass(pDevice, effect, h.techSSRTemporal, R.GIAccumSurf[next], width, height, kProfGITemporal);
-    // View 10 runs the accumulation again into whichever half size target it does not read.
+    R.GIResult = gathered;
+    R.nGIResultFrame = FrameHistory::Frame();
     IDirect3DTexture9* historyDebug = nullptr;
-    if (R.SSRDebugMode() == R.kGIHistoryDebugMode && R.SSRDebugSurf && h.techSSRDebug)
+    // Without temporal blending the upsample already clears the sky.
+    if (R.fGITemporalBlend > 0.0f || R.SSRDebugMode() == R.kGIHistoryDebugMode || !h.techGIUpsample || !R.GIFullSurf)
     {
-        const bool rawFree = gathered != R.GIRawTex->mD3DTexture;
-        // While the trace runs, the numbers behind the colours (see GIHistoryDebug in SSR.fx), read back here.
-        effect->SetFloat(h.fDebugMode, SSRTrace::Active() ? float(R.kGIHistoryDebugMode) + 0.75f : float(R.kGIHistoryDebugMode));
-        const bool debugDrawn = DrawEffectPass(pDevice, effect, h.techSSRTemporal, rawFree ? R.GIRawSurf : R.GIDenoisedSurf, width, height);
+        const int prev = R.nGIAccumIndex, next = prev ^ 1;
+        effect->SetTexture(h.SSRResultTex2D, gathered);
+        effect->SetTexture(h.SSRAccumTex2D, R.GIAccumTex[prev]->mD3DTexture);
+        const bool history = FrameHistory::CanReproject(R.nGIAccumFrame);
+        BindMotionVectors(effect, history);
+        effect->SetFloat(h.fTemporalBlend, history ? R.fGITemporalBlend : 0.0f);
+        effect->SetFloat(h.fTemporalAnySurface, 1.0f);
+        // The SSR pass left the menu's debug view in fDebugMode; view 10 would turn this pass into its own.
         effect->SetFloat(h.fDebugMode, 0.0f);
-        if (debugDrawn) historyDebug = rawFree ? R.GIRawTex->mD3DTexture : R.GIDenoisedTex->mD3DTexture;
-        SSRTrace::Line("gi history debug: %.0fx%.0f, z now / last frame's copy / expected through last frame's camera / flags", width, height);
-        if (historyDebug) SSRTrace::PixelProbe(pDevice, "gi history", historyDebug);
+        const bool accumulated = DrawEffectPass(pDevice, effect, h.techSSRTemporal, R.GIAccumSurf[next], width, height, kProfGITemporal);
+        // View 10 runs the accumulation again into whichever half size target it does not read.
+        if (R.SSRDebugMode() == R.kGIHistoryDebugMode && R.SSRDebugSurf && h.techSSRDebug)
+        {
+            const bool rawFree = gathered != R.GIRawTex->mD3DTexture;
+            // While the trace runs, the numbers behind the colours (see GIHistoryDebug in SSR.fx), read back here.
+            effect->SetFloat(h.fDebugMode, SSRTrace::Active() ? float(R.kGIHistoryDebugMode) + 0.75f : float(R.kGIHistoryDebugMode));
+            const bool debugDrawn = DrawEffectPass(pDevice, effect, h.techSSRTemporal, rawFree ? R.GIRawSurf : R.GIDenoisedSurf, width, height);
+            effect->SetFloat(h.fDebugMode, 0.0f);
+            if (debugDrawn) historyDebug = rawFree ? R.GIRawTex->mD3DTexture : R.GIDenoisedTex->mD3DTexture;
+            SSRTrace::Line("gi history debug: %.0fx%.0f, z now / last frame's copy / expected through last frame's camera / flags", width, height);
+            if (historyDebug) SSRTrace::PixelProbe(pDevice, "gi history", historyDebug);
+        }
+        effect->SetFloat(h.fTemporalAnySurface, 0.0f);
+        if (accumulated) R.nGIAccumIndex = next;
+        R.nGIAccumFrame = accumulated ? FrameHistory::Frame() : 0;
+        if (accumulated) R.GIResult = R.GIAccumTex[next]->mD3DTexture;
     }
-    effect->SetFloat(h.fTemporalAnySurface, 0.0f);
-    if (accumulated) R.nGIAccumIndex = next;
-    R.nGIAccumFrame = accumulated ? FrameHistory::Frame() : 0;
-    R.GIResult = accumulated ? R.GIAccumTex[next]->mD3DTexture : gathered;
+    else
+        R.nGIAccumFrame = 0;
 
     vpDesc.Width = DWORD(fullWidth);
     vpDesc.Height = DWORD(fullHeight);

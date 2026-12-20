@@ -2141,7 +2141,8 @@ float4 SSGI_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
             if (any(sampleUV <= 0.0) || any(sampleUV >= 1.0))
                 break;
 
-            float delta = P.z - LinearDepth(sampleUV);
+            float surfaceZ = LinearDepth(sampleUV);
+            float delta = P.z - surfaceZ;
             float thickness = abs(P.z - prevZ) + fGIThickness;
             prevZ = P.z;
             if (delta > 0.0 && delta < thickness)
@@ -2159,16 +2160,22 @@ float4 SSGI_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
                 }
                 if (facingRay < -0.1)
                 {
-                    float2 histUV = HistoryUV(HistoryClip(P));
-                    if (all(histUV > 0.0) && all(histUV < 1.0))
+                    // The step ends behind the object. Follow the actual hit
+                    // surface, including its motion, to the scene we sample.
+                    float4 hitClip = HistoryClip(P * (surfaceZ / P.z));
+                    bool checkDepth;
+                    float2 histUV = TemporalHistoryUV(sampleUV, hitClip, checkDepth);
+                    if (hitClip.w > 0.0 && !OutsideHistory(histUV) && HistoryDepthMatches(histUV, hitClip.w, checkDepth))
                     {
                         // Last frame's lighting added the surface's colour times the indirect
                         // light it got. All of that but an intensity 1 share comes back out:
                         // otherwise fGIIntensity multiplied every bounce again, and at 3 surfaces
                         // next to each other lit each other brighter every frame, up to the caps.
                         float3 L = GIHitBox(HistoryTex, histUV);
-                        L -= GIHitBox(AlbedoLinearTex, sampleUV) *
-                             tex2Dlod(GIPrevTex, float4(histUV, 0, 0)).rgb * fGIFeedback;
+                        [branch]
+                        if (fGIFeedback > 0.0)
+                            L -= GIHitBox(AlbedoLinearTex, sampleUV) *
+                                 tex2Dlod(GIPrevTex, float4(histUV, 0, 0)).rgb * fGIFeedback;
                         L = clamp(L, 0.0, HISTORY_CLAMP);
                         float lum = dot(L, float3(0.2126, 0.7152, 0.0722));
                         L *= min(1.0, fGIMaxBrightness / max(lum, 1e-4));
@@ -2282,6 +2289,10 @@ GIContactOutput GIContactTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
         o.gi = 0.0;
         return o;
     }
+
+    [branch]
+    if (fTemporalBlend <= 0.0 && fContactBlend <= 0.0)
+        return o;
 
     // The 3x3 neighbourhoods: indirect light's mean and spread, contact shadows' least and most
     float4 m1 = gi, m2 = gi * gi;

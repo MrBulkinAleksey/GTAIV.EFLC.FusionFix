@@ -438,6 +438,7 @@ public:
     uint32_t nGIAccumFrame = 0;     // FrameHistory::Frame() of GIAccumTex[nGIAccumIndex], 0 if none
     // What deferred_lighting gets this frame, null while there is none.
     IDirect3DTexture9* GIResult = nullptr;
+    uint32_t nGIResultFrame = 0; // Lighting can use a fresh result without temporal accumulation.
     bool bGIBound = false;
     // mMaterialIdRT on s11 during lighting, for skin in the light volume shaders.
     bool bMaterialIdBound = false;
@@ -1088,7 +1089,7 @@ public:
         namespace F = RayTracingSceneProtocol::ReflectionFlags;
         uint32_t result = RTReflectionsEnabled() ? F::Reflections : 0u;
         if (nAOAppliedFrame && nAOAppliedFrame == FrameHistory::Frame()) result |= F::ScreenAO;
-        if (GIResult && nGIAccumFrame == FrameHistory::Frame()) result |= F::ScreenGI;
+        if (GIResult && nGIResultFrame && nGIResultFrame == FrameHistory::Frame()) result |= F::ScreenGI;
         if (pAmbientOcclusion && pAmbientOcclusion->get()) result |= RayTracingSceneProtocol::ReflectionFlags::AmbientOcclusion;
         if (pSunShadows && pSunShadows->get()) result |= RayTracingSceneProtocol::ReflectionFlags::SunShadows;
         if (pLocalShadows && pLocalShadows->get()) result |= RayTracingSceneProtocol::ReflectionFlags::LocalShadows;

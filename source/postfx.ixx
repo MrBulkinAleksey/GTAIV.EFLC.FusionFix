@@ -272,6 +272,7 @@ private:
         SAFE_RELEASE(PostFxResources.GIAccumSurf[1]);
         SAFE_RELEASE(PostFxResources.GIFullSurf);
         PostFxResources.GIResult = nullptr;
+        PostFxResources.nGIResultFrame = 0;
         SAFE_RELEASE(PostFxResources.SceneDepthSurf);
         if (PostFxResources.SceneDepthTex)
         {
