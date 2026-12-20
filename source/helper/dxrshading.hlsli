@@ -1,0 +1,324 @@
+bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker, out float3 light, out float confidence, bool paintHit = false)
+{
+    light = 0.0;
+    confidence = 0.0;
+    if (!ticker && storefront && (flags & FlagHasGlassSceneColor) == 0u) return false;
+    // Only XY and W are needed for perspective projection. Omit the view translation.
+    const float3 relativeHit = worldPos - eye;
+    const float4 clip = mul(worldToClip, float4(relativeHit, 0.0));
+    if (clip.w <= 0.01) return false;
+    const float2 ndc = clip.xy / clip.w;
+    if (any(abs(ndc) >= 1.0)) return false;
+    const float2 pixelF = (ndc * float2(0.5, -0.5) + 0.5) * float2(renderSize) + jitter;
+    const int2 pixel = int2(floor(pixelF));
+    if (any(pixel < 0) || any(pixel >= int2(renderSize))) return false;
+
+    bool valid;
+    const float3 seen = RelativeWorldAt(pixel, valid);
+    if (!valid) return false;
+    const float expected = length(relativeHit);
+    const float mismatch = abs(length(seen) - expected);
+    // A pane or the far side of the door can sit inside the usual
+    // tolerance. Reject a different material before borrowing its shadows.
+    if (paintHit && (uint(materialId[pixel] * 255.0 + 0.5) & 7u) != 2u) return false;
+    const float tolerance = paintHit ? max(0.045,0.006*expected) : max(0.15, 0.025 * expected);
+    if (mismatch > tolerance) return false;
+
+    const float edge = 1.0 - max(abs(ndc.x), abs(ndc.y));
+    confidence = (1.0 - smoothstep(tolerance * 0.5, tolerance, mismatch)) * smoothstep(0.0, storefront ? 0.06 : 0.04, edge);
+    // History may lack the late ticker replay. Use the current HDR
+    // image only on the depth-tested backing. Do not cache moving letters or
+    // smear their one-pixel strokes with the normal rough-surface prefilter.
+    if (ticker)
+    {
+        light = clamp(sceneColor[pixel].rgb, 0.0, 16.0);
+        return true;
+    }
+    if (storefront && spread <= 0.0)
+    {
+        light = max(glassSceneColor[pixel].rgb, 0.0);
+        return true;
+    }
+    // The pre-fog scene is the same colour source SSR stored for this frame. Fall back to the upscaler input only
+    // when the optional pre-fog copy is unavailable.
+    const bool hasPreFog = (flags & FlagHasGlassSceneColor) != 0u;
+    light = clamp(hasPreFog ? glassSceneColor[pixel].rgb : sceneColor[pixel].rgb, 0.0, 8.0);
+    // Resolve subpixel hits on polished paint and the windscreen bounce
+    // around texel centres. Reject neighbours on a different depth layer.
+    [branch] if (!storefront && spread <= 0.002)
+    {
+        const float2 offset = frac(pixelF) - 0.5;
+        const int2 stepDir = int2(sign(offset));
+        const float2 f = abs(offset);
+        float weight = (1.0 - f.x) * (1.0 - f.y);
+        float3 sum = light * weight;
+        [unroll] for (int i = 1; i <= 3; ++i)
+        {
+            const int2 side = int2(i & 1, i >> 1);
+            const int2 tap = pixel + side * stepDir;
+            if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
+            if (paintHit && (uint(materialId[tap] * 255.0 + 0.5) & 7u) != 2u) continue;
+            bool tapValid;
+            const float3 other = RelativeWorldAt(tap, tapValid);
+            if (!tapValid || abs(length(other) - length(seen)) > max(0.03, expected * 0.005)) continue;
+            const float2 w = lerp(1.0 - f, f, float2(side));
+            sum += clamp(hasPreFog ? glassSceneColor[tap].rgb : sceneColor[tap].rgb, 0.0, 8.0) * (w.x * w.y);
+            weight += w.x * w.y;
+        }
+        light = sum / weight;
+        return true;
+    }
+    const float radius = clamp(spread * length(worldToClip[1].xyz) * float(renderSize.y) / clip.w, storefront ? 0.0 : 1.0, 8.0);
+    [branch]
+    if (radius >= 0.75)
+    {
+        float3 sum = light * 2.0;
+        float weight = 2.0;
+        [unroll]
+        for (int i = 0; i < 4; ++i)
+        {
+            const float2 axis = i < 2 ? float2(1.0, 0.0) : float2(0.0, 1.0);
+            const int2 tap = int2(round(pixelF + axis * ((i & 1) ? -radius : radius)));
+            if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
+            bool tapValid;
+            const float3 tapSeen = RelativeWorldAt(tap, tapValid);
+            const float w = tapValid ? saturate(1.0 - abs(length(tapSeen) - expected) / max(0.15, 0.02 * expected)) : 0.0;
+            sum += clamp(hasPreFog ? glassSceneColor[tap].rgb : sceneColor[tap].rgb, 0.0, 8.0) * w;
+            weight += w;
+        }
+        light = sum / weight;
+    }
+    return true;
+}
+
+uint ScreenSlot(float3 position, uint slot)
+{
+    const LightIterator grid = BeginLights(position);
+    const uint i = grid.cellBase / 2u;
+    return slot ^ cacheEpoch ^ (grid.inGrid ? (cellKeys[i / 4u][i & 3u] & 0x7fffffffu) : 0u);
+}
+
+// A column carries up to eight emissive dots. The producer selects
+// the number of rows and whether nearby walls may serve as a backing.
+bool TickerAt(float3 hitPos, float3 viewDir, bool backing, float3 n, out float intensity)
+{
+    intensity = 0.0;
+    const int2 tile = int2(floor((hitPos.xy - gridOrigin.xy) / 24.0));
+    uint3 runs = ~0u;
+    if (all(tile >= 0) && all(tile < 16))
+        runs = tickerCells[tile.y * 16 + tile.x].xyz;
+    else if (!backing)
+        return false;
+    [loop]
+    while (any(runs))
+    {
+        const uint word = runs.x ? 0u : (runs.y ? 1u : 2u);
+        const uint i = word * 32u + firstbitlow(runs[word]);
+        runs[word] &= runs[word] - 1u;
+        if (i >= min(tickerInfo.x, 96u)) break;
+        const TickerRun run = tickerRuns[i];
+        if (!(run.pitch > 0.0)) continue;
+        const float3 relative = hitPos - run.origin;
+        const uint columns = run.range >> 16;
+        const float2 axis = run.columnStep.xy;
+        const float2 normal = float2(-axis.y, axis.x);
+        const float facing = dot(viewDir.xy, normal);
+        if (abs(facing) < 1e-5) continue;
+        const float t = -dot(relative.xy, normal) / facing;
+        // Some marquees are part of the building atlas. Require a close,
+        // parallel wall before replacing a small patch of an untagged facade.
+        if (!backing)
+        {
+            if (abs(t) > clamp(3.0 * run.pitch, 0.15, 0.5)) continue;
+            if (abs(dot(n.xy, normal)) < 0.85 * length(normal)) continue;
+        }
+        else if (abs(t) > max(0.5, 3.0 * run.pitch)) continue;
+        const float3 local = relative + t * viewDir;
+        const float u = dot(local.xy, axis) / dot(axis, axis);
+        const float v = (u * run.columnStep.z - local.z) / run.pitch;
+        const int2 cell = int2(floor(float2(u, v) + 0.5));
+        int rows = (tickerInfo.w & 128u) ? int((tickerInfo.w>>4u)&7u)+1 : 8;
+        if (cell.x < 0 || cell.x >= int(columns) || cell.y < 0 || cell.y >= rows) continue;
+        const uint col = (run.range & 65535u) + uint(cell.x);
+        if (col >= min(tickerInfo.y, 4096u)) continue;
+        const uint bits = tickerMasks[col >> 4][(col >> 2) & 3u];
+        if ((bits >> ((col & 3u) * 8u + uint(cell.y))) & 1u)
+        {
+            const float2 d = float2(u, v) - float2(cell);
+            intensity = exp2(-12.0 * dot(d, d));
+        }
+        return true;
+    }
+    return false;
+}
+
+bool ShadeTicker(HitInfo hit, float3 hitPos, float3 viewDir, out float3 colour)
+{
+    colour = 0.0;
+    bool project = hit.staticBuilding && (tickerInfo.w & 8u);
+    if ((!hit.ticker && !project) || !tickerInfo.x) return false;
+    float intensity;
+    if (!TickerAt(hitPos, viewDir, hit.ticker, hit.worldNormal, intensity)) return false;
+    uint rgb = tickerInfo.w>>8u;
+    float3 radiance = (tickerInfo.w & 128u) ? float3(rgb&255u,(rgb>>8u)&255u,rgb>>16u)/24.0 : 1.0;
+    colour = hit.albedo * ambientColor * ambientScale + radiance * intensity;
+    return true;
+}
+
+float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront, out float confidence, float screenCacheWeight = 1.0, bool reflection = false)
+{
+#ifndef DXR_COMPACT_TRACE
+    float3 tickerColour;
+    [branch]
+    if (ShadeTicker(hit, hitPos, viewDir, tickerColour))
+    {
+        hit.dynamic = true;
+        hit.ticker = true;
+        confidence = 1.0;
+        return tickerColour;
+    }
+#endif
+    const bool road = (hit.family & 8388608u) != 0u;
+    const float3 gridPos = hitPos * (road ? 4.0 : 2.0);
+    const uint surfaceSlot = hit.slot ^ (road ? 0x68bc21ebu : 0u);
+    float3 screenLight = 0.0;
+    confidence = 0.0;
+    bool onScreen = false;
+    if (!hit.customPbr)
+    {
+        const bool paintHit = !(qualityFlags & DisablePaintGlassSky) && reflection && (hit.family & 2048u) && !storefront;
+        onScreen = ScreenLightAt(hitPos, eye, paintHit ? min(spread,0.002) : spread,
+            storefront, hit.ticker, screenLight, confidence, paintHit);
+    }
+    if (onScreen && confidence >= 1.0)
+    {
+        // Cache approximate irradiance on static surfaces. Restore local texture detail at lookup.
+        if (!storefront && !hit.dynamic)
+        {
+            const int3 cell = int3(round(gridPos));
+            StoreRadiance(RadianceKey(cell, ScreenSlot(hitPos, surfaceSlot), hit.worldNormal, hit.frontFace), screenLight / max(hit.albedo, 0.12));
+        }
+        return screenLight;
+    }
+
+    // A partial screen hit blends directly with local lighting. Skip all cache
+    // reads and writes, but share the inlined light and shadow traversal below.
+    float3 cachedLight = onScreen ? screenLight : 0.0;
+    float cacheBlend = onScreen ? confidence : 0.0;
+    if (!onScreen && !hit.customPbr && !storefront && !hit.dynamic && screenCacheWeight > 0.0)
+    {
+        // Tetrahedral interpolation is continuous across cell faces with
+        // four lookups. Sort the fractional coordinates, breaking ties XYZ.
+        const int3 cell = int3(floor(gridPos));
+        float3 f = frac(gridPos);
+        float sum = f.x + f.y + f.z;
+        // Stepping an axis toggles only its contribution to the hash.
+        // Derive all four keys from three multiplies and one surface tag.
+        uint3 xyz = asuint(cell) * RadiancePrimes;
+        uint3 stride = xyz ^ (xyz + RadiancePrimes);
+        SortCacheAxes(f,stride);
+        const float mid = clamp(sum - f.x - f.z, f.z, f.x);
+        const float4 weights = float4(1.0 - f.x, f.x - mid, mid - f.z, f.z);
+        uint base = xyz.x ^ xyz.y ^ xyz.z ^ RadianceSurface(ScreenSlot(hitPos, surfaceSlot), hit.worldNormal, hit.frontFace);
+        uint4 keys = base ^ uint4(0u,stride.x,stride.x ^ stride.y,stride.x ^ stride.y ^ stride.z);
+        float3 cachedSum = 0.0;
+        float cachedWeight = 0.0;
+        [unroll]
+        for (int i = 0; i < 4; ++i)
+        {
+            if (weights[i] == 0.0) continue;
+            float3 cached;
+            if (ReadRadiance(Hash(keys[i]), cached, road ? 12u : 45u))
+            {
+                cachedSum += cached * weights[i];
+                cachedWeight += weights[i];
+            }
+        }
+        if (cachedWeight > 0.0)
+        {
+            cachedLight = cachedSum / cachedWeight * max(hit.albedo, 0.12);
+            cacheBlend = screenCacheWeight * smoothstep(0.05, 0.50, cachedWeight);
+            if (cacheBlend >= 1.0) return cachedLight;
+        }
+    }
+
+    uint writeMode = 0u, writeKey = 0u;
+    // A separate 2 MiB region stores irradiance on matte static triangles.
+    // Quantized view and normal bins limit changes in the weak specular term.
+    // Both words carry the tag so competing writers cannot refresh a stale key.
+#ifndef DXR_COMPACT_TRACE
+    if (!onScreen && !(qualityFlags & DisableTriangleCache) && hit.staticBuilding && !hit.dynamic && !hit.foliage &&
+        !hit.ticker && !hit.customPbr && !storefront && hit.t > 2.0 &&
+        hit.roughness >= 0.48 && hit.metallic < 0.05 && hit.specular <= 0.08 &&
+        !areaCount && !debugView && screenCacheWeight >= 1.0 && cacheBlend < 0.05)
+    {
+        CountEvent(53);
+        uint material = Hash(hit.triangleKey ^ Hash(hit.slot) ^ Hash(hit.diffuseSlot));
+        uint salt = ScreenSlot(hitPos,material) ^ RadianceSurface(hit.family,viewDir,hit.frontFace);
+        uint key = RadianceKey(int3(floor(hitPos * (road ? 8.0 : 4.0))),salt,hit.worldNormal,hit.frontFace);
+        uint2 at = uint2((key & 1023u)*2u,1024u+((key >> 10u) & 255u));
+        uint tag = key >> 18u;
+        uint packed = radianceCache[at];
+        uint stamp = radianceCache[at+uint2(1,0)];
+        if ((flags & FlagHistoryValid) && ValidRadiance(packed,stamp,tag,RadianceTime(frame),road ? 3u : 10u))
+        {
+            CountEvent(54);
+            return DecodeRadiance(packed)*max(hit.albedo,0.12);
+        }
+        writeMode = 2u;
+        writeKey = key;
+    }
+#endif
+    // Short-lived off-screen lighting includes visibility of the sun and brightest
+    // local light. Keep it separate from the long-lived screen-derived irradiance.
+    if (!onScreen && !writeMode && !hit.dynamic && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
+        hit.t > (storefront ? 35.0 : 20.0) && hit.roughness > 0.3)
+    {
+        const LightIterator grid = BeginLights(hitPos);
+        if (grid.inGrid)
+        {
+            const uint i = grid.cellBase / 2u;
+            const uint salt = (cellKeys[i / 4u][i & 3u] & 0x7fffffffu) ^ cacheEpoch ^ (storefront ? 0x7d91386du : 0x7345a339u);
+            const uint key = RadianceKey(int3(round(hitPos * 2.0)), hit.slot ^ salt, hit.worldNormal, hit.frontFace);
+            float3 cached;
+            if (ReadRadiance(key, cached, hit.t > 60.0 ? 6u : 3u))
+                return cached * max(hit.albedo, 0.12);
+            writeMode = 1u;
+            writeKey = key;
+        }
+    }
+    float3 rebuilt = RebuiltLight(hit, hitPos, viewDir, SurfaceLightOptions(reflection, storefront));
+    if (!writeMode) return lerp(rebuilt,cachedLight,cacheBlend);
+    float3 irradiance = rebuilt / max(hit.albedo,0.12);
+    if (writeMode == 1u) StoreRadiance(writeKey,irradiance);
+#ifndef DXR_COMPACT_TRACE
+    else
+    {
+        uint2 at = uint2((writeKey & 1023u)*2u,1024u+((writeKey >> 10u) & 255u));
+        PublishRadiance(at,writeKey >> 18u,RadianceTime(frame),irradiance);
+    }
+#endif
+    return rebuilt;
+}
+
+// The shared scene colour can already contain the forward lens draw.
+// Only the part rebuilt off screen needs the full additive contribution.
+float3 VisibleEmission(float3 base, float4 emission, uint tag, float screenWeight)
+{
+    const float3 background = base * emission.a;
+    const uint replay = tag == SirenTag ? 4u : tag >= FirstBandTag && tag < FirstLampTag ? 2u :
+                        tag >= FirstControlTag && tag < FirstBandTag ? 1u : 0u;
+    if ((tickerInfo.w & replay) && (flags & FlagHasGlassSceneColor) && screenWeight > 0.0)
+        return emission.rgb - min(background, emission.rgb * screenWeight);
+    return emission.rgb;
+}
+
+float3 CompositeThroughPanes(RayDesc ray, float reach, uint mask, float3 background,
+    float4 emission, float source, uint tag, float screenWeight)
+{
+    float3 sourceTint, surfaceLight;
+    float3 through = PanePair(ray,reach,source,emission.a,mask,sourceTint,surfaceLight);
+    // Remove any screen-space duplicate before applying glass attenuation.
+    float3 emitted = VisibleEmission(background,emission,tag,screenWeight);
+    return background*emission.a*through + emitted*sourceTint + surfaceLight;
+}

@@ -1,0 +1,532 @@
+// One fresh cosine sample plus reprojected temporal and spatial reservoirs.
+// Each path stores a static secondary vertex. Its original projected solid
+// angle converts the old proposal to the current receiver's cosine measure.
+RWTexture2D<uint> giReservoirs : register(u24);
+RWTexture2D<uint> oldGiReservoirs : register(u25);
+
+struct GiPath
+{
+    float3 position;
+    float3 normal;
+    float3 radiance;
+    float geometry;
+    uint age;
+    uint tail;
+};
+
+static const float GiIncidentLimit = 1.5;
+static const float GiBounceGain = 0.32;
+static const float MaxGiBounce = GiIncidentLimit * GiBounceGain;
+
+float4 UnpackGiRadiance(uint rg, uint bw)
+{
+    return f16tof32(uint4(rg & 65535u, rg >> 16u, bw & 65535u, bw >> 16u));
+}
+
+// Direct emission is never in the reservoir. Drop the cached bounce
+// only if it could itself exceed the local bound.
+void RejectGiOutlier(uint2 cell, float limit)
+{
+    if (!giMode || limit >= MaxGiBounce) return;
+    const uint2 dest = cell * uint2(4,2);
+    const uint2 tagAt = dest + uint2(3,0);
+    if ((giReservoirs[tagAt] >> 24u) == 0u) return;
+    const float4 bounce = UnpackGiRadiance(giReservoirs[dest + uint2(0,1)], giReservoirs[dest + uint2(1,1)]);
+    if (RadiancePeak(bounce.rgb) * bounce.w > limit) giReservoirs[tagAt] = 0u;
+}
+
+float GiGeometry(float3 n, float3 direction, float3 hitNormal, float d2)
+{
+    return saturate(dot(n,direction)) * saturate(dot(hitNormal,-direction)) / max(d2,0.01);
+}
+
+// Encode the next vertex with an 8-bit cosine direction index and
+// an 8-bit distance. Use the same quantized normal for both traversals.
+RayDesc GiTailRay(float3 position, float3 normal, uint tail)
+{
+    uint seed = tail & 255u;
+    float2 uv = float2(frac(float(seed)*0.61803399), (float(seed)+0.5)/256.0);
+    float2 oct = round(saturate(PackOctNormal(normal)*0.5+0.5)*1023.0);
+    float3 axis = UnpackOctNormal(oct*(2.0/1023.0)-1.0);
+    RayDesc ray;
+    float bias = OriginBias(position,0.0);
+    ray.Origin = position + bias*axis;
+    ray.Direction = DiffuseDirection(axis,uv);
+    ray.TMin = bias*0.5;
+    ray.TMax = (tail >> 8u) ? float(tail >> 8u)/32.0 + 0.021 : 7.95;
+    return ray;
+}
+
+uint GiStamp(GiPath path)
+{
+    uint key = ScreenSlot(path.position,0u);
+    if (path.tail)
+    {
+        RayDesc ray = GiTailRay(path.position,path.normal,path.tail);
+        key ^= Hash(ScreenSlot(ray.Origin + ray.Direction*(float(path.tail >> 8u)/32.0),0u));
+    }
+    return key;
+}
+
+void ExtendGi(inout GiPath path, HitInfo hit, uint seed)
+{
+    if (!hit.staticBuilding || hit.foliage || hit.t > 6.0 || hit.metallic > 0.1 ||
+        hit.roughness < 0.45 || budgetPressure >= 0.75 || (seed & 7u)) return;
+    uint index = (seed >> 3u) & 255u;
+    RayDesc ray = GiTailRay(path.position,path.normal,index);
+    CountEvent(57);
+    float d;
+    HitInfo terminal = (HitInfo)0;
+    const bool useProbes = !(qualityFlags & (DisableContactGI | DisableProbeReturn)) && probeHistory && budgetPressure < 0.5;
+    if (useProbes)
+    {
+        if (!TraceMaterial(ray,RAY_FLAG_NONE,true,terminal) || !terminal.staticBuilding ||
+            terminal.dynamic || terminal.foliage || terminal.metallic > 0.1) return;
+        d = terminal.t;
+    }
+    else if (!TraceDistance(ray,d,true)) return;
+    if (d < 0.12) return;
+    float3 pos = ray.Origin + ray.Direction*d;
+    float3 light;
+    float confidence;
+    bool seen = ScreenLightAt(pos,EyePosition(),0.05,false,false,light,confidence);
+    if (!seen || confidence < 0.8)
+    {
+        if (!useProbes) return;
+        // A hidden second wall can return light from the last completed
+        // probe generation. Preserve its colour through both diffuse hits.
+        float3 incident = CachedBounce(pos,terminal.worldNormal);
+        if (RadiancePeak(incident) < 0.001) return;
+        float3 reflected = incident * saturate(terminal.albedo) * (1.0-terminal.metallic);
+        light = lerp(reflected,light,seen ? saturate(confidence) : 0.0);
+    }
+    // Add only local detail above the probe estimate. Clamp it before
+    // adding it to the reservoir's proposal energy.
+    float3 local = LimitRadiance(light,GiIncidentLimit)*saturate(hit.albedo);
+    float3 estimate = CachedBounce(path.position,path.normal)*saturate(hit.albedo);
+    float gain = 0.16 * GiBounceGain / ((1.0+0.08*hit.t*hit.t)*(1.0+0.1*d*d));
+    float3 detail = max(0.0,local-estimate);
+    if (RadiancePeak(detail)*gain < 0.0005) return;
+    path.radiance = LimitRadiance(max(0.0,path.radiance + gain*detail),MaxGiBounce);
+    path.tail = index | (uint(round(d*32.0)) << 8u);
+}
+
+float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, float3 n,
+    RayDesc ray, HitInfo hit, float3 fresh, inout uint state, out float reuseFraction)
+{
+    CountEvent(24);
+    reuseFraction = 0.0;
+    if (hit.dynamic || hit.t < 0.15 || hit.roughness < 0.24) return fresh;
+    if (receiverReactive[pixel] > 0.2) return fresh;
+    GiPath chosen;
+    chosen.position = origin + ray.Direction * hit.t;
+    chosen.normal = hit.worldNormal;
+    chosen.radiance = fresh;
+    chosen.geometry = GiGeometry(n, ray.Direction, chosen.normal, hit.t * hit.t);
+    chosen.age = 0;
+    if (chosen.geometry < 1e-5 || !all(isfinite(fresh))) return fresh;
+    bool extended = !(qualityFlags & DisableExtendedGI);
+    chosen.tail = 0u;
+    if (extended && RadiancePeak(fresh) > 0.001) ExtendGi(chosen,hit,Hash(state ^ 0x772ab931u));
+    float sum = RadiancePeak(chosen.radiance);
+    uint samples = 1;
+    const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
+    if (giMode == RasterGiReuse && (flags & FlagHistoryValid) && prev.w > 0.01)
+    {
+        const float2 projected = PreviousReceiver(pixel, prev);
+        const int2 center = PreviousCell(projected);
+        const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);
+        const int2 offset = (frame & 2u) ? side : -side;
+        uint candidates = budgetPressure > 0.5 ? 1u : (extended && budgetPressure < 0.25 ? 3u : 2u);
+        // Spend reconnection tests on noisy receivers. Uninitialised history,
+        // disocclusions and large movements keep the pressure-based policy.
+        if (!(qualityFlags & DisableAdaptiveGI) && passOptions.y && (flags & FlagAdaptive) &&
+            all(center == int2(cell)) && length(projected - (float2(pixel)+0.5)) < 1.5)
+        {
+            uint originalCandidates = candidates;
+            float4 moments = oldFastLighting[cell];
+            float noise = 0.006 + 0.04 * RadiancePeak(abs(moments.rgb));
+            if (moments.w >= 0.0 && moments.w < noise*noise && receiverReactive[pixel] < 0.02)
+                candidates = 1u;
+            else if (moments.w > 4.0*noise*noise && budgetPressure < 0.75)
+                candidates = max(candidates, extended && budgetPressure < 0.5 ? 3u : 2u);
+            if (candidates < originalCandidates) CountEvent(62);
+            if (candidates > originalCandidates) CountEvent(63);
+        }
+        [loop] for (uint j = 0; j < candidates; ++j)
+        {
+            int2 tap = center + (j == 0 ? int2(0,0) : j == 1 ? offset : int2(-offset.y,offset.x));
+            if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
+            float4 guide = previousSurface[tap];
+            float depthTol = max(0.06, 0.012 * prev.w);
+            if (guide.z <= 0.0 || abs(guide.z - prev.w) > depthTol ||
+                dot(n,UnpackOctNormal(guide.xy)) < 0.95) continue;
+            int2 a = tap * int2(4,2);
+            uint tag = oldGiReservoirs[a + int2(3,0)];
+            uint count = min(tag >> 24u, j == 0 ? 4u : 1u);
+            uint age = (tag >> 20u) & 15u;
+            if (!count || age >= 4u) continue;
+            GiPath candidate = (GiPath)0;
+            candidate.position = asfloat(uint3(oldGiReservoirs[a], oldGiReservoirs[a + int2(1,0)],
+                oldGiReservoirs[a + int2(2,0)]));
+            uint data = oldGiReservoirs[a + int2(2,1)];
+            candidate.tail = extended ? data >> 16u : 0u;
+            float3 d = candidate.position - origin;
+            float d2 = dot(d,d);
+            if (d2 < 0.0225 || d2 > 256.0) continue;
+            candidate.normal = UnpackOctNormal(float2(tag & 1023u, (tag >> 10u) & 1023u) * (2.0/1023.0) - 1.0);
+            candidate.geometry = GiGeometry(n, d * rsqrt(d2), candidate.normal, d2);
+            if (GiStamp(candidate) != oldGiReservoirs[a + int2(3,1)]) continue;
+            float oldGeometry = extended ? f16tof32(data & 65535u) : asfloat(data);
+            float jacobian = candidate.geometry / max(oldGeometry, 1e-5);
+            if (jacobian < 0.33 || jacobian > 3.0) continue;
+            uint rg = oldGiReservoirs[a + int2(0,1)];
+            uint bw = oldGiReservoirs[a + int2(1,1)];
+            const float4 bounce = UnpackGiRadiance(rg, bw);
+            candidate.radiance = bounce.rgb;
+            candidate.age = age + 1u;
+            float weight = RadiancePeak(candidate.radiance) * bounce.w * jacobian * count;
+            if (!(weight > 0.0) || !isfinite(weight)) continue;
+            CountEvent(25);
+            samples += count;
+            sum += weight;
+            if (Random(state) * sum < weight) chosen = candidate;
+        }
+    }
+    if (sum < 1e-5) return fresh;
+    if (chosen.age)
+    {
+        // Verify both the connection and the continued presence of the endpoint.
+        float3 delta = chosen.position - origin;
+        float distanceToHit = length(delta);
+        RayDesc testRay;
+        testRay.Origin = origin;
+        testRay.Direction = delta / distanceToHit;
+        testRay.TMin = ray.TMin;
+        float tolerance = max(0.001,2.0*OriginBias(chosen.position,distanceToHit));
+        testRay.TMax = distanceToHit + tolerance;
+        float t;
+        if (!TraceDistance(testRay,t) || abs(t-distanceToHit) > tolerance)
+        {
+            return fresh;
+        }
+        if (chosen.tail)
+        {
+            RayDesc link = GiTailRay(chosen.position,chosen.normal,chosen.tail);
+            float lengthNow;
+            if (!TraceDistance(link,lengthNow,true) ||
+                abs(lengthNow-float(chosen.tail >> 8u)/32.0) > 0.02) return fresh;
+            CountEvent(58);
+        }
+        CountEvent(26);
+    }
+    // Store the same energy that can reach the receiver. Otherwise a
+    // large Jacobian survives the output clamp and biases the next draw.
+    const float peak = max(1e-6, RadiancePeak(chosen.radiance));
+    float mean = sum / samples;
+    mean = min(MaxGiBounce,mean);
+    const float normalization = min(4.0, mean / peak);
+    uint2 dest = cell * uint2(4,2);
+    uint2 oct = uint2(round(saturate(PackOctNormal(chosen.normal)*0.5+0.5)*1023.0));
+    uint3 rgb = f32tof16(clamp(chosen.radiance,0.0,65504.0));
+    giReservoirs[dest] = asuint(chosen.position.x);
+    giReservoirs[dest + uint2(1,0)] = asuint(chosen.position.y);
+    giReservoirs[dest + uint2(2,0)] = asuint(chosen.position.z);
+    giReservoirs[dest + uint2(3,0)] = oct.x | (oct.y << 10u) | (chosen.age << 20u) | (samples << 24u);
+    giReservoirs[dest + uint2(0,1)] = rgb.x | (rgb.y << 16u);
+    giReservoirs[dest + uint2(1,1)] = rgb.z | (f32tof16(normalization) << 16u);
+    giReservoirs[dest + uint2(2,1)] = extended ?
+        (f32tof16(chosen.geometry) | (chosen.tail << 16u)) : asuint(chosen.geometry);
+    giReservoirs[dest + uint2(3,1)] = GiStamp(chosen);
+    reuseFraction = 1.0 - 1.0 / samples;
+    return chosen.radiance * normalization;
+}
+
+float DiffuseRayReach()
+{
+    return DiffuseReach((flags & FlagAmbientOcclusion) != 0u, (flags & FlagDiffuseGI) != 0u,
+        (flags & FlagEmissive) != 0u, (flags & FlagHasEmissive) != 0u);
+}
+
+RayDesc DiffuseSegment(float3 origin, float3 direction)
+{
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = 0.035;
+    ray.TMax = DiffuseRayReach();
+    return ray;
+}
+
+RayDesc DiffuseRay(uint2 cell, float3 origin, float3 n)
+{
+    uint key = cell.x + cell.y * ((renderSize.x + 1u) >> 1u);
+    return DiffuseSegment(origin, DiffuseDirection(n, DiffuseSample(key)));
+}
+
+// A five-frame cycle visits all four receiver offsets. Nonadjacent
+// phases force a fresh trace after every reused sample, even as pressure changes.
+static const uint ReusedDiffuseTag = 1u << 17; // outside instance and face bits
+bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, float3 n)
+{
+    const uint required = FlagLightingHistory | FlagHistoryValid | FlagDiffuseGI | 0x80000000u;
+    if (changedCoverage || (flags & required) != required || !passOptions.y || (qualityFlags & DisableLightingReuse) ||
+        debugView || areaCount || dist < 12.0 || dist > reuseDistance) return false;
+    const uint phase = (frame + (cell.x >> 3u) + 2u * (cell.y >> 3u)) % 5u;
+    const bool adaptive = !(qualityFlags & DisableAdaptiveGI) && (flags & FlagAdaptive);
+    const bool distant = dist > 35.0;
+    if (distant && (!adaptive || phase != 0u)) return false;
+    if (phase != 0u && !(phase == 2u && (adaptive || budgetPressure >= 0.5))) return false;
+    int2 tile = int2(floor((EyePosition().xy + relative.xy - gridOrigin.xy) / 24.0));
+    if (any(tile < 0) || any(tile >= 16)) return false;
+    uint i = tile.y * 16 + tile.x;
+    if (!(cellKeys[i >> 2u][i & 3u] & 0x80000000u) || receiverReactive[pixel] > 0.02 ||
+        (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u) return false;
+    float4 prev = mul(relativeWorldToPreviousClip, float4(relative, 1.0));
+    if (prev.w <= 0.01) return false;
+    float2 projected = PreviousReceiver(pixel, prev);
+    if (!all(isfinite(projected)) || length(projected - (float2(pixel) + 0.5)) > 1.25) return false;
+    if (any(PreviousCell(projected) != int2(cell))) return false;
+    float4 guide = previousSurface[cell];
+    float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126,0.7152,0.0722));
+    if (abs(guide.z - prev.w) > prev.w * 0.002 || dot(UnpackOctNormal(guide.xy), n) < 0.99 ||
+        abs(abs(guide.w) - luma) > 0.04 * max(luma, 0.1)) return false;
+    float4 recent = oldFastLighting[cell], slow = previousLighting[cell];
+    if (adaptive)
+    {
+        float noise = 0.006 + 0.04 * RadiancePeak(abs(recent.rgb));
+        // Reserve the extra phase for converged patches away from penumbrae.
+        if (distant || (phase == 2u && budgetPressure < 0.5))
+        {
+            float shadow = slow.a;
+            if (passOptions.w & HasReceiverMaterials)
+            {
+                float4 prior = UnpackRgba8(receiverMaterials[VisibilityIndex(cell,parity ^ 1u)]);
+                shadow += RadiancePeak(prior.rgb) + prior.a;
+            }
+            if (recent.a > noise*noise || (shadow > 0.05 && shadow < 0.55)) return false;
+        }
+        if (recent.a > 4.0*noise*noise) return false;
+    }
+    return all(isfinite(slow)) && recent.a >= 0.0 && recent.a < 0.0004 &&
+        RadiancePeak(abs(recent.rgb - slow.rgb)) < 0.02;
+}
+
+RWStructuredBuffer<PreparedReceiver> preparedReceivers : register(u35);
+static const uint InvalidDiffuseTag = 1u << 18;
+static const uint ScreenDiffuseTag = 1u << 19;
+
+// Share one short connection between ambient visibility and diffuse light.
+// Keep the full query for missing depth, moving sources and emissive-only
+// paths, which need an independent occluder for the light stack.
+bool ScreenDiffuse(RayDesc ray, out uint2 q, out float travel)
+{
+    q = 0u;
+    travel = 0.0;
+    bool gi = (flags & FlagDiffuseGI) != 0u;
+    if (debugView || (gi ? (flags & FlagScreenGI) != 0u :
+        !(flags & FlagAmbientOcclusion) || (flags & FlagScreenAO))) return false;
+    float3 start = ray.Origin - EyePosition();
+    if (dot(start,start) > 18.0*18.0) return false;
+    float reach = gi ? clamp(screenGIRayLength,1.8,3.0) : 1.8;
+    if (!ScreenContact(start,ray.Direction,min(ray.TMax,reach),q,travel,6u)) return false;
+    float2 motion = receiverMotion[q] * float2(renderSize);
+    if (receiverReactive[q] > 0.05 || dot(motion,motion) > 1.0) return false;
+    CountEvent(70);
+    return true;
+}
+
+// The current GI reservoir doubles as an eight-word hit record before
+// resampling. Invalid and recycled tags never refer to a real instance.
+bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
+{
+    inactiveTag = (qualityFlags & DisablePreparedReceivers) ? 0u : InvalidDiffuseTag;
+    ray = (RayDesc)0;
+    if (any(cell * 2u >= renderSize)) return false;
+    uint2 pixel = LightingPixel(cell);
+    const uint packed = rasterSurfaces[SurfaceIndex(pixel)];
+    if (!(packed & LightSurface)) return false;
+    bool valid;
+    float3 relative = RelativeWorldAt(int2(pixel),valid);
+    float dist = length(relative);
+    if (!valid || dist >= 100.0 - 40.0 * budgetPressure) return false;
+    float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
+    if (dot(n,relative) > 0.0) n = -n;
+    n = ReceiverNormal(packed,n);
+    const bool reuse = CanReuseLighting(cell, pixel, relative, dist, n);
+    if (!reuse)
+    {
+        float3 origin = EyePosition() + (relative + n * max(0.035,dist*0.001));
+        ray = DiffuseRay(cell,origin,n);
+    }
+    if (!(qualityFlags & DisablePreparedReceivers))
+    {
+        PreparedReceiver receiver;
+        receiver.relative = relative;
+        receiver.normal = n;
+        receiver.direction = ray.Direction;
+        preparedReceivers[ReceiverIndex(cell)] = receiver;
+    }
+    if (reuse) inactiveTag = ReusedDiffuseTag;
+    return !reuse;
+}
+
+// Pack live rays at the front of the tile in direction octants. Keep
+// full precision and the original cell so ShadeDiffuseHit reconstructs
+// exactly the same sample, including on partial tiles.
+groupshared uint diffuseBins[4];
+groupshared float3 diffuseOrigins[128];
+groupshared float3 diffuseDirections[128];
+groupshared uint diffuseOwners[128];
+
+[numthreads(16, 8, 1)]
+void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    // Consecutive sets of 64 lanes own neighbouring 8x8 tiles. A shared
+    // octant queue packs their sparse rays into the same active waves.
+    const uint2 first = group.xy * uint2(16,8);
+    uint2 cell = first + uint2((lane & 7u) + ((lane >> 6u) * 8u), (lane >> 3u) & 7u);
+    RayDesc ray;
+    uint inactiveTag;
+    bool live = GatherDiffuseRay(cell, ray, inactiveTag);
+    // Each inactive receiver owns its empty tag. Active tags are written
+    // only by the tracing lane, so redistribution needs no device barrier.
+    if (!live && all(cell * 2u < renderSize))
+        giReservoirs[cell * uint2(4,2) + uint2(3,0)] = inactiveTag;
+    if (!(disabledOptimizations & DisableSort))
+    {
+        const uint partition = (qualityFlags & DisablePairedQueues) ? lane >> 6u : 0u;
+        const uint baseBin = partition*2u;
+        const uint firstLane = partition*64u;
+        if (lane < 4u) diffuseBins[lane] = 0u;
+        GroupMemoryBarrierWithGroupSync();
+        uint bin = (ray.Direction.x < 0.0 ? 1u : 0u) | (ray.Direction.y < 0.0 ? 2u : 0u) |
+            (ray.Direction.z < 0.0 ? 4u : 0u);
+        uint shift = (bin & 3u)*8u;
+        uint2 vote = live ? (bin < 4u ? uint2(1,0) : uint2(0,1)) << shift : uint2(0,0);
+        uint before = 0u;
+        if (WaveActiveAllEqual(baseBin))
+        {
+            uint2 votes = WaveActiveSum(vote);
+            uint2 base = 0u;
+            if (WaveIsFirstLane())
+            {
+                InterlockedAdd(diffuseBins[baseBin],votes.x,base.x);
+                InterlockedAdd(diffuseBins[baseBin+1u],votes.y,base.y);
+            }
+            uint2 prefix = WaveReadLaneFirst(base) + WavePrefixSum(vote);
+            before = prefix[bin >> 2u];
+        }
+        else if (live)
+            InterlockedAdd(diffuseBins[baseBin + (bin >> 2u)],1u << shift,before);
+        uint rank = firstLane + ((before >> shift) & 255u);
+        GroupMemoryBarrierWithGroupSync();
+        uint count = 0u;
+        [unroll] for (uint i = 0u; i < 8u; ++i)
+        {
+            uint size = (diffuseBins[baseBin + (i >> 2u)] >> ((i & 3u)*8u)) & 255u;
+            if (i < bin) rank += size;
+            count += size;
+        }
+        if (live)
+        {
+            diffuseOrigins[rank] = ray.Origin;
+            diffuseDirections[rank] = ray.Direction;
+            diffuseOwners[rank] = lane;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lane >= firstLane + count) return;
+        uint owner = diffuseOwners[lane];
+        cell = first + uint2((owner & 7u) + ((owner >> 6u) * 8u), (owner >> 3u) & 7u);
+        ray = DiffuseSegment(diffuseOrigins[lane], diffuseDirections[lane]);
+    }
+    else if (!live) return;
+    uint2 at = cell * uint2(4,2);
+    uint2 screenPixel;
+    float travel;
+    if (ScreenDiffuse(ray,screenPixel,travel))
+    {
+        giReservoirs[at] = asuint(travel);
+        giReservoirs[at+uint2(1,0)] = screenPixel.x;
+        giReservoirs[at+uint2(2,0)] = screenPixel.y;
+        giReservoirs[at+uint2(3,0)] = ScreenDiffuseTag;
+        return;
+    }
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(scene,RAY_FLAG_NONE,WorldMask,ray);
+    while (q.Proceed())
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            AcceptCandidateAlpha(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),q.WorldRayDirection(),q.CandidateTriangleRayT()))
+            q.CommitNonOpaqueTriangleHit();
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+    {
+        giReservoirs[at+uint2(3,0)] = 0u;
+        return;
+    }
+    float t = q.CommittedRayT();
+    float2 bary = q.CommittedTriangleBarycentrics();
+    float3 local = mul(q.CommittedWorldToObject3x4(),float4(ray.Origin+ray.Direction*t,1));
+    giReservoirs[at] = asuint(t);
+    giReservoirs[at+uint2(1,0)] = asuint(bary.x);
+    giReservoirs[at+uint2(2,0)] = asuint(bary.y);
+    giReservoirs[at+uint2(3,0)] = (q.CommittedInstanceID()+1u) | (q.CommittedTriangleFrontFace() ? 65536u : 0u);
+    giReservoirs[at+uint2(0,1)] = q.CommittedPrimitiveIndex();
+    giReservoirs[at+uint2(1,1)] = asuint(local.x);
+    giReservoirs[at+uint2(2,1)] = asuint(local.y);
+    giReservoirs[at+uint2(3,1)] = asuint(local.z);
+}
+
+bool ShadeDiffuseHit(uint2 cell, uint tag, RayDesc ray, bool coarse, inout HitInfo hit)
+{
+    uint2 at = cell * uint2(4,2);
+    if (!tag) return false;
+    uint instanceId = (tag & 65535u)-1u;
+    hit.frontFace = (tag & 65536u) != 0u;
+    hit.t = asfloat(giReservoirs[at]);
+    float2 bary = asfloat(uint2(giReservoirs[at+uint2(1,0)],giReservoirs[at+uint2(2,0)]));
+    uint primitiveId = giReservoirs[at+uint2(0,1)];
+    float3 local = asfloat(uint3(giReservoirs[at+uint2(1,1)],giReservoirs[at+uint2(2,1)],giReservoirs[at+uint2(3,1)]));
+    return ResolveMaterial(ray,coarse,hit,instanceId,primitiveId,bary,InstanceTransform(instanceId),local);
+}
+
+void ClearLightingSample(uint2 cell)
+{
+    lightingDelta[cell] = 0.0;
+    StoreReceiverOcclusion(cell,0.0);
+    if (passOptions.y) fastLighting[cell] = float4(0,0,0,-1);
+    if (flags & FlagLightingHistory) lightingSurface[cell] = 0.0;
+}
+
+// Incoming radiance reflected by a nearby glossy surface onto the
+// diffuse receiver. Keep this view-dependent term out of GI reservoirs.
+float3 GlossyTransfer(HitInfo hit, float3 at, float3 incoming, float3 baseLight)
+{
+    if ((qualityFlags & DisableGlossyTransfer) || hit.t > 5.0 || hit.roughness > 0.39 ||
+        hit.foliage || hit.ticker || budgetPressure >= 0.6) return 0.0;
+    float cosine = saturate(-dot(incoming,hit.worldNormal));
+    float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
+    float3 response = f0 + (1.0-f0)*pow(1.0-cosine,5.0);
+    if (RadiancePeak(response) < 0.055 || cosine < 0.04) return 0.0;
+    RayDesc link;
+    link.Origin = at + hit.worldNormal*0.035;
+    link.Direction = reflect(incoming,hit.worldNormal);
+    link.TMin = 0.035;
+    link.TMax = min(maxRayDistance,24.0);
+    CountEvent(59);
+    float distanceHit;
+    float3 source = 0.0;
+    if (TraceDistance(link,distanceHit))
+    {
+        float confidence;
+        if (!ScreenLightAt(link.Origin + link.Direction*distanceHit,EyePosition(),
+                hit.roughness*hit.roughness*0.12,false,false,source,confidence)) return 0.0;
+        source *= confidence;
+        link.TMax = distanceHit;
+    }
+    else if (link.Direction.z > 0.15 && link.TMax >= 20.0)
+        source = SkyRadiance(link.Direction)*smoothstep(0.15,0.65,link.Direction.z);
+    else return 0.0;
+    source *= PaneTransmission(link,link.TMax);
+    float3 extra = max(0.0,source - max(baseLight,ambientColor*ambientScale));
+    return LimitRadiance(extra*response,0.45) * (1.0-smoothstep(0.18,0.39,hit.roughness));
+}

@@ -1,0 +1,828 @@
+// Separate the common reprojection from consumer-specific tolerances.
+// A fixed-rate checker only pays for this when considering the environment.
+struct ReflectionHistoryTap
+{
+    float2 pixel;
+    float depth;
+    float4 geometry;
+};
+
+ReflectionHistoryTap ProjectReflectionReceiver(float3 relativePos)
+{
+    ReflectionHistoryTap tap = (ReflectionHistoryTap)0;
+    float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
+    tap.pixel = (prev.xy / max(prev.w,0.01) * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
+    if ((flags & FlagHistoryValid) && prev.w > 0.01 &&
+        all(tap.pixel >= 0.0) && all(tap.pixel < float2(renderSize)))
+    {
+        tap.depth = prev.w;
+        int2 p = int2(tap.pixel);
+        tap.geometry = parity == 0u ? reflectionGeometryA[p] : reflectionGeometryB[p];
+    }
+    return tap;
+}
+
+// Only borrow a probe sample after an independent world ray established the
+// receiver and the remote depth. A five-frame refresh cycle cannot lock
+// to the checkerboard, 2x2 or 4x4 sample rotation.
+bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough, RayDesc ray,
+    ReflectionHistoryTap history, uint tileRate, bool vehicle,
+    out float remote, out float3 color, out bool checkForeground)
+{
+    remote = -1.0;
+    color = 0.0;
+    checkForeground = false;
+    if (environmentOrigin.w <= 0.0 || !(flags & FlagHistoryValid) || (debugView && debugView != 6u) ||
+        ray.Direction.z < 0.28 || dot(relativePos, relativePos) > 40.0 * 40.0 ||
+        (Hash(pixel.x + pixel.y * renderSize.x) + frame) % 5u == 0u) return false;
+    if (!vehicle && rough < 0.22) return false;
+    if (vehicle) CountEvent(33);
+    bool adaptive = (flags & FlagAdaptive) || budgetPressure > 0.0;
+    if ((flags & FlagTiles) && adaptive && (tileRate & 127u) < 3u) return false;
+    const float3 travel = EyePosition() - environmentOrigin.xyz;
+    if (dot(travel, travel) > 1.0) return false;
+    if (!adaptive) history = ProjectReflectionReceiver(relativePos);
+    if (!history.depth) return false;
+    const float2 motion = history.pixel - (float2(pixel) + 0.5);
+    if (dot(motion,motion) > 4.0) return false;
+    if (vehicle)
+    {
+        // A stationary camera does not imply stationary paint. Reject object
+        // motion relative to the camera projection, including disocclusions.
+        const float2 velocity = receiverMotion[pixel];
+        const float2 drift = velocity * float2(renderSize) + previousJitter - jitter - motion;
+        if (!all(isfinite(drift)) || dot(drift, drift) > 0.25 || receiverReactive[pixel] > 0.1) return false;
+    }
+    const int2 tap = int2(history.pixel);
+    const float4 old = history.geometry;
+    if (old.z <= 0.0 || abs(old.z - history.depth) > max(0.05, 0.01 * history.depth) ||
+        dot(UnpackOctNormal(old.xy), normal) < (vehicle ? 0.9995 : 0.995)) return false;
+
+    const bool sky = old.w == -1.0;
+    // A sharp coat magnifies small errors in a low-resolution facade.
+    // Sky reuse only validates a miss and keeps the native sky unchanged.
+    if (vehicle && !sky && rough < 0.10) return false;
+    if (sky ? (ray.Direction.z < 0.45 || ray.TMax < 70.0) : (old.w < 35.0 || old.w >= ray.TMax)) return false;
+    // Project the previous world hit from the map's own centre. The difference
+    // from the uncorrected direction bounds the parallax error at occlusion edges.
+    const float3 offset = ray.Origin - environmentOrigin.xyz;
+    const float3 dir = sky ? ray.Direction : normalize(offset + ray.Direction * old.w);
+    if (dir.z < 0.18 || dot(dir, ray.Direction) < 0.985) return false;
+    const float2 uv = 0.5 + float2(dot(dir.xy, environmentBasis.xy), dot(dir.xy, environmentBasis.zw)) *
+        (0.5 / (1.0 + dir.z));
+    uint width, height;
+    environmentMap.GetDimensions(width, height);
+    const float2 p = uv * float2(width,height) - 0.5;
+    const int2 base = int2(floor(p));
+    if (any(base < 0) || any(base + 1 >= int2(width,height))) return false;
+    const float4 a = environmentMap[base], b = environmentMap[base + int2(1,0)];
+    const float4 c = environmentMap[base + int2(0,1)], d = environmentMap[base + int2(1,1)];
+    const float4 depths = float4(a.w,b.w,c.w,d.w);
+    if (sky)
+    {
+        if (!all(depths == -1.0)) return false;
+    }
+    else
+    {
+        const float2 f = frac(p);
+        const float4 sampleValue = lerp(lerp(a,b,f.x), lerp(c,d,f.x), f.y);
+        if (!all(isfinite(sampleValue)) || sampleValue.w < 30.0 ||
+            any(abs(depths - sampleValue.w) > 0.04 * sampleValue.w)) return false;
+        const float3 hit = dir * sampleValue.w - offset;
+        remote = dot(hit, ray.Direction);
+        const float3 error = hit - ray.Direction * remote;
+        if (remote >= ray.TMax || abs(remote - old.w) > old.w * 0.035 || dot(error,error) > (vehicle ? 0.04 : 0.16)) return false;
+        const float4 last = parity == 0u ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
+        const float peak = RadiancePeak(last.rgb);
+        // Keep the native HDR colour only where it agrees with the traced
+        // lighting. Never bake a second fog or specular response into it.
+        if (!all(isfinite(last)) || last.a < 0.96 || RadiancePeak(abs(sampleValue.rgb - last.rgb)) > (vehicle ? 0.012 + 0.15 * peak : 0.025 + 0.28 * peak)) return false;
+        // Ease small exposure differences without shifting the hue. Leave
+        // black texels black and let the next full ray reset the reference.
+        const float gain = clamp((peak + 0.02) / (RadiancePeak(sampleValue.rgb) + 0.02), 0.85, 1.15);
+        color = max(0.0, sampleValue.rgb) * lerp(1.0, gain, 0.5);
+    }
+    // Always trace the foreground on a vehicle, even if its own mesh
+    // fell out of the traffic grid. Keep the full segment for emission.
+    if (vehicle)
+    {
+        checkForeground = true;
+        if (sky) CountEvent(34);
+        else CountEvent(35);
+        return true;
+    }
+    // A nearby dynamic obstruction still needs a real visibility and material
+    // query. The height grid is relative to the current eye, not the probe.
+    [unroll]
+    for (uint j = 0; j < 5; ++j)
+    {
+        const float3 pointOnRay = ray.Origin + (float(j) * 3.0) * ray.Direction;
+        const int2 cell = int2(floor((pointOnRay.xy - EyePosition().xy) * 0.25 + 16.0));
+        int2 bounded = clamp(cell,0,31);
+        checkForeground = checkForeground || any(cell != bounded);
+        const float top = trafficHeights[bounded.y * 8 + bounded.x / 4][bounded.x & 3];
+        checkForeground = checkForeground || top >= pointOnRay.z - 1.5;
+    }
+    return true;
+}
+
+// Receiver roughness is in [0.04, 0.95]. Negative values denote motion.
+// Reserve the next negative interval for emission without rigid motion so
+// reconstructed samples carry the same history rejection as their sources.
+float PackGuideRoughness(float rough, bool moving, bool animated)
+{
+    return animated ? -1.0 - rough : moving ? -rough : rough;
+}
+
+float GuideRoughness(float w)
+{
+    return frac(abs(w));
+}
+
+float3 PaneSky(float3 dir)
+{
+    float3 fallback = SkyRadiance(dir);
+    float3 sky;
+    if (dir.z < 0.12 || !EnvironmentSky(dir,sky)) return fallback;
+    return lerp(fallback,sky,smoothstep(0.12,0.28,dir.z));
+}
+
+// One specular bounce at a nearby windscreen or side window. Stop at
+// opaque geometry or sky, without recursively reflecting more panes.
+float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
+{
+    RayDesc bounce;
+    float3 pos = incident.Origin + pane.t * incident.Direction;
+    float bias = OriginBias(pos,pane.t);
+    bounce.Origin = pos + bias*pane.normal;
+    bounce.Direction = reflect(incident.Direction, pane.normal);
+    bounce.TMin = 0.5*bias;
+    bounce.TMax = min(incident.TMax, 40.0);
+    HitInfo hit;
+    bool solid = TraceMaterial(bounce, RAY_FLAG_NONE, true, hit);
+    float3 transmission = 1.0;
+    if (!(qualityFlags & DisableLayeredGlass) && budgetPressure < 0.35)
+        transmission = PaneTransmission(bounce,solid ? hit.t : bounce.TMax);
+    if (!solid) return transmission*PaneSky(bounce.Direction);
+    float confidence;
+    return transmission * ShadeHit(hit, bounce.Origin + hit.t * bounce.Direction, eye, -bounce.Direction,
+                    0.002, false, confidence, 1.0, true);
+}
+
+#include "dxrlayers.hlsli"
+
+// Exact polygon coverage in a short segment around the visible receiver.
+// The inset is excluded from all world masks, including its own bounce.
+bool ProbeInset(uint2 pixel, float3 direction, float reach, out RayDesc ray,
+    out float3 contact, out float3 normal, out float3 oldCentre, out float3 oldNormal, out uint owner, out bool tracked)
+{
+    ray = (RayDesc)0;
+    contact = normal = oldCentre = oldNormal = 0.0;
+    owner = 0u;
+    tracked = false;
+    if (!(passOptions.w & HasMirrors)) return false;
+    uint2 tile = min(uint2(63,35),pixel*uint2(64,36)/renderSize);
+    if (!(reflectorTiles[tile.y>>1u][(tile.y&1u)*2u+(tile.x>>5u)] & (1u<<(tile.x&31u)))) return false;
+    RayDesc probe;
+    probe.Origin = EyePosition();
+    probe.Direction = direction;
+    probe.TMin = max(nearClip,reach-0.045);
+    probe.TMax = reach+0.006;
+    if (!(reach > nearClip) || !isfinite(reach) || !all(isfinite(direction)) || probe.TMin >= probe.TMax) return false;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(scene,RAY_FLAG_NONE,0x40u,probe);
+    while (q.Proceed()) {}
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    normal = normalize(mul((float3x3)q.CommittedObjectToWorld3x4(),float3(0,0,1)));
+    if (dot(normal,direction) >= 0.0) return false;
+    contact = probe.Origin + direction*q.CommittedRayT();
+    uint address = q.CommittedInstanceID()*MetaStride;
+    uint2 stamp = instanceMeta.Load2(address+MetaMotionFrame);
+    owner = instanceMeta.Load(address+MetaHistoryOwner);
+    tracked = stamp.x == frame && (stamp.y & 1u);
+    oldCentre = contact;
+    oldNormal = normal;
+    if (tracked)
+    {
+        float4 a = asfloat(instanceMeta.Load4(address+MetaPrevious));
+        float4 b = asfloat(instanceMeta.Load4(address+MetaPrevious+16u));
+        float4 c = asfloat(instanceMeta.Load4(address+MetaPrevious+32u));
+        // The optical axis can differ from the physical plane normal.
+        // Reproject the same point on the moving outline in that case.
+        float2 xy = mul(q.CommittedWorldToObject3x4(),float4(contact,1.0)).xy;
+        oldCentre = float3(a.w,b.w,c.w) + xy.x*float3(a.x,b.x,c.x) + xy.y*float3(a.y,b.y,c.y);
+        oldNormal = normalize(float3(a.z,b.z,c.z));
+    }
+    else if (!owner)
+    {
+        // Static placements have no transform history. Their current plane
+        // is valid in both frames, even when the camera moves.
+        tracked = true;
+        owner = Hash(q.CommittedInstanceID()+1u);
+    }
+    float bias = OriginBias(contact,reach);
+    ray.Origin = contact + normal*bias;
+    ray.Direction = reflect(direction,normal);
+    ray.TMin = 0.5*bias;
+    uint optics = instanceMeta.Load(address+MetaMeshSlot);
+    if ((optics >> 24u) == 0xd1u)
+    {
+        // Expand the field about the inset centre without changing coverage.
+        float scale = clamp(float(optics & 65535u) / 1024.0,1.0,4.0);
+        // Subtract the eye before adding the short ray. Subtracting two
+        // world-space points quantizes the inset as the vehicle moves.
+        float3 centre = mul(q.CommittedObjectToWorld3x4(),float4(0,0,0,1));
+        float3 segment = direction*q.CommittedRayT();
+        float3 widened = segment + (scale-1.0)*(segment-(centre-probe.Origin));
+        if (scale > 1.0 && dot(widened,normal) < -1e-5)
+        {
+            ray.Direction = reflect(normalize(widened),normal);
+            // Use the effective local normal for the virtual image history.
+            float3 adjusted = normalize(ray.Direction-direction);
+            oldNormal = normalize(oldNormal + (adjusted-normal));
+            normal = adjusted;
+        }
+        ray.TMin = max(ray.TMin,float((optics>>16u)&255u)*0.001);
+    }
+    ray.TMax = max(1.0,maxRayDistance);
+    return true;
+}
+
+#include "dxrmedia.hlsli"
+
+// Share the extinction profile with reflected fog without sampling local
+// lights or tracing shadows. Fade both hits and misses to one directional
+// background, keeping the sun above the horizon and out of enclosed spaces.
+float4 InsetHaze(RayDesc ray)
+{
+    float skyWeight = smoothstep(0.0,0.16,ray.Direction.z);
+    float3 sky = SkyRadiance(ray.Direction,skyWeight);
+    float3 enclosed = min(sky,max(0.0,ambientColor*ambientScale));
+    float opacity = 0.0;
+    if (HasSegmentFog(ray.TMax))
+        opacity = saturate(AirWeights(ray.Origin+0.5*ray.TMax*ray.Direction,ray.TMax).x);
+    return float4(lerp(sky,enclosed,interiorFactor),opacity);
+}
+
+bool OpticalPrimary(uint2 pixel, float3 direction, inout float reach, out float3 radiance, out LayerGuide guide)
+{
+    guide = (LayerGuide)0;
+    radiance = 0.0;
+    float3 contact, normal, oldCentre, oldNormal;
+    uint owner;
+    bool tracked;
+    RayDesc ray;
+    SurfaceHit endpoint = (SurfaceHit)0;
+    bool resolved = false;
+    bool mirror = ProbeInset(pixel,direction,reach,ray,contact,normal,oldCentre,oldNormal,owner,tracked);
+    float3 through = 1.0, specular = 0.0;
+    [branch] if ((passOptions.w & HasMedia) && reach > nearClip && all(isfinite(direction)) && dot(direction,direction)>0.5)
+    {
+        RayDesc camera;
+        camera.Origin = EyePosition();
+        camera.Direction = direction;
+        camera.TMin = nearClip;
+        camera.TMax = mirror ? min(reach,length(contact-camera.Origin)) : reach;
+        float first;
+        float3 transmission, fresnel;
+        if (RefractMedia(camera,true,first,transmission,fresnel,endpoint,resolved))
+        {
+            ray = camera;
+            reach = first;
+            through = transmission;
+            specular = fresnel;
+            mirror = false;
+        }
+        else if (!mirror) return false;
+        else
+        {
+            RayDesc reflectedRay = ray;
+            if (RefractMedia(reflectedRay,false,first,transmission,fresnel,endpoint,resolved))
+            {
+                ray = reflectedRay;
+                through = transmission;
+                specular = fresnel;
+                // A refracted path no longer has a single virtual plane.
+                mirror = false;
+            }
+        }
+    }
+    else if (!mirror) return false;
+    float3x4 transform = (float3x4)0;
+    bool found = endpoint.t > 0.0;
+    if (!resolved)
+        found = IntersectMaterial(ray,RAY_FLAG_NONE,false,false,endpoint,transform);
+    else if (found)
+        transform = InstanceTransform(endpoint.instanceId);
+    HitInfo hit = (HitInfo)0;
+    if (found) found = EvaluateSurface(ray,false,endpoint,transform,hit);
+    float distanceHit = found ? hit.t : ray.TMax;
+    float4 haze = float4(0,0,0,-1);
+    // All visible emitters on a short segment are in the clear region too.
+    if (mirror && !debugView && distanceHit > InsetClearFraction*ray.TMax) haze = InsetHaze(ray);
+    float3 background;
+    if (found)
+    {
+        background = RebuiltLight(hit,ray.Origin+hit.t*ray.Direction,-ray.Direction,SurfaceLightOptions(true));
+        if (haze.a >= 0.0)
+            background = lerp(haze.rgb,background,InsetVisibility(distanceHit,ray.TMax,haze.a,false));
+    }
+    else background = haze.a >= 0.0 ? haze.rgb : SkyRadiance(ray.Direction);
+    float source;
+    uint tag;
+    uint mask = 8u | StorefrontMask;
+    float4 emission = ReflectionEmission(ray,distanceHit,source,tag,EmitterCoverOwner(hit),mask,false,false,haze);
+    radiance = CompositeThroughPanes(ray,distanceHit,mask,background,emission,source,tag,0.0);
+    radiance = specular+through*radiance;
+    if (mirror && found && all(isfinite(oldNormal)))
+        radiance = ResolveSpecularLayer(pixel,Hash(owner^0xa3f12u),hit,ray.Origin+hit.t*ray.Direction,
+            contact,normal,oldCentre,oldNormal,tracked && !tag && source < 0.0,radiance,guide);
+    return all(isfinite(radiance));
+}
+
+struct ReflectionJob
+{
+    uint2 pixel;
+    RayDesc ray;
+    SurfaceHit surfaceHit;
+    float3 shading, mapped;
+    float viewDepth, rough, remote;
+    uint options;
+};
+
+// Keep the traced endpoint and receiver together across the lane reorder.
+// Adaptive sampling runs in original screen order.
+void GatherReflection(uint3 id, out ReflectionJob job)
+{
+    job = (ReflectionJob)0;
+    if (!RemapTile(id)) return;
+    if (any(id.xy >= renderSize)) return;
+    reflectionMotion[id.xy] = 0.0;
+    if (passOptions.x) mirrorLayer[id.xy] = 0;
+    const uint receiver = rasterSurfaces[SurfaceIndex(id.xy)];
+    if (!(receiver & ReflectSurface))
+    {
+        outputReflection[id.xy] = 0.0;
+        reflectionGuide[id.xy] = 0.0;
+        return;
+    }
+    const int2 pixel = int2(id.xy);
+
+    bool valid;
+    const float3 relativePos = RelativeWorldAt(pixel, valid);
+    if (!valid)
+    {
+        outputReflection[id.xy] = 0.0;
+        reflectionGuide[id.xy] = 0.0;
+        return;
+    }
+
+    const float viewDepth = dot(worldToClip[3].xyz, relativePos);
+    if (viewDepth <= 0.01 || viewDepth > 65000.0)
+    {
+        outputReflection[id.xy] = 0.0;
+        reflectionGuide[id.xy] = 0.0;
+        return;
+    }
+
+    const float3 eye = EyePosition();
+    const float dist = length(relativePos);
+    const float3 forward = dist > 1e-5 ? relativePos / dist : float3(0.0, 1.0, 0.0);
+
+    float3 normal = DecodeGBufferNormal(gbufferNormal[pixel]);
+    if (dot(normal, forward) > 0.0)
+        normal = -normal;
+
+    normal = ReceiverNormal(receiver,normal);
+    const float4 material = gbufferSpecular[pixel];
+    const float rough = ReceiverGlossRoughness(receiver);
+
+    ReflectionHistoryTap history = (ReflectionHistoryTap)0;
+    uint tileRate = 0u;
+    const bool vehicle = (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u;
+    bool followEmitter = false;
+    int skip = IsCheckerSkipped(id.xy, rough) ? 1 : (IsRoughSkipped(id.xy, rough) ? 2 : 0);
+    if ((flags & FlagAdaptive) != 0u || budgetPressure > 0.0)
+    {
+        history = ProjectReflectionReceiver(relativePos);
+        const float2 previousPixel = history.pixel;
+        const int2 tap = int2(floor(previousPixel));
+        bool stable = false;
+        float variance = 1.0;
+        bool contact = false;
+        const float speed = length(previousPixel - float2(pixel) - 0.5);
+        // Keep geometry for moving emitters, but skip colour history when
+        // motion, gloss or a newly active tile already requires a fresh ray.
+        bool needsVariance = rough >= 0.10 && speed <= 8.0;
+        if (flags & FlagTiles)
+        {
+            tileRate = workList[AgeAddress(id.xy >> 3u)] & 255u;
+            needsVariance = needsVariance && (tileRate & 127u) >= 3u;
+        }
+        if (history.depth > 0.0)
+        {
+            const float4 old = history.geometry;
+            const bool sameSurface = abs(old.z - history.depth) < max(0.08, history.depth * 0.02) && dot(normal, UnpackOctNormal(old.xy)) > 0.94;
+            followEmitter = sameSurface && old.w <= TransientEmission;
+            contact = !(qualityFlags & DisableCloseReflection) && sameSurface && old.w > 0.0 && old.w < 1.2 && rough < 0.42;
+            stable = sameSurface && !followEmitter && needsVariance;
+            [branch] if (stable)
+            {
+                const int2 side = min(tap + int2(1,0), int2(renderSize) - 1);
+                const float4 a = parity == 0u ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
+                const float4 b = parity == 0u ? reflectionHistoryA[side] : reflectionHistoryB[side];
+                variance = RadiancePeak(abs(a.rgb - b.rgb)) / (0.05 + RadiancePeak(a.rgb));
+                if (a.a > 0.08 && a.a < 0.9) stable = false;
+            }
+        }
+        const float strength = max(budgetPressure, (flags & FlagAdaptive) ? 0.5 : 0.0);
+        const float contribution = min(material.r, material.b) * (1.0 - rough);
+        const bool urgent = !stable || variance > 0.45;
+        if (urgent)
+        {
+            if (followEmitter || (flags & FlagAdaptive)) skip = 0;
+        }
+        else if (rough >= max(0.46 - 0.16 * strength, fullRoughness) && viewDepth > 70.0 - 45.0 * strength &&
+                 contribution < 0.55 && speed < 3.0 && variance < 0.2)
+            skip = any(id.xy & 3u) ? 4 : 0;
+        else if (viewDepth > 25.0 && contribution < strength * 0.45 && rough > 0.18 && !IsAnchor(id.xy))
+            skip = 2;
+
+        if (flags & FlagAdaptive)
+        {
+            // Reserve anchors and disocclusions. Redistribute the remaining fine rays
+            // within this wave without increasing the number chosen by the coarse policy.
+            const bool eligible = !urgent && !IsAnchor(id.xy);
+            const uint budget = WaveActiveCountBits(eligible && skip == 0);
+            const uint candidates = WaveActiveCountBits(eligible);
+            // An empty or full budget leaves the original mask unchanged.
+            if (budget && budget < candidates)
+            {
+                const float need = max(variance * 2.0, max(speed * 0.1, contribution));
+                const bool important = eligible && (contact || need > 0.3);
+                const uint high = WaveActiveCountBits(important);
+                const uint low = candidates - high;
+                const uint highRank = WavePrefixCountBits(important);
+                const uint lowRank = WavePrefixCountBits(eligible && !important);
+                const uint groupSize = important ? high : low;
+                const uint rank = (important ? 0u : high) +
+                    ((important ? highRank : lowRank) + frame) % max(groupSize,1u);
+                if (eligible) skip = rank < budget ? 0 : (skip == 0 ? 2 : skip);
+            }
+        }
+        // Leave the 4x4 lattice and a rotating refresh intact. Reject
+        // changes per pixel even on tiles classified as calm last frame.
+        bool refresh = ((id.x & 3u) | ((id.y & 3u) << 2u)) == (frame & 15u);
+        if ((tileRate & 128u) && stable && !contact && variance < 0.075 && speed < 1.25 &&
+            viewDepth > 18.0 && rough > 0.34 && contribution < 0.28 && budgetPressure > 0.0 &&
+            !refresh && any(id.xy & 3u) && skip != 4 && !vehicle)
+        {
+            if (!skip) CountEvent(56);
+            skip = 4;
+        }
+        // Rotate a fine sample through the sparse lattice while retaining the fixed anchor.
+        if (skip == 4 && refresh) skip = 0;
+    }
+    else if (skip != 0 && (flags & FlagHistoryValid))
+    {
+        // Fixed checkerboard has no receiver reprojection. Give a known
+        // lens a fresh sample instead of filling it from adjacent bodywork.
+        const float4 old = parity == 0u ? reflectionGeometryA[id.xy] : reflectionGeometryB[id.xy];
+        followEmitter = old.w < TransientEmission && abs(old.z - viewDepth) < max(0.08, viewDepth * 0.02) &&
+            dot(normal, UnpackOctNormal(old.xy)) > 0.94;
+        if (followEmitter) skip = 0;
+    }
+    // Use one deterministic centre sample on nearby mirror lobes. Retain
+    // the adaptive checkerboard when the frame is already over budget.
+    const bool paint = dist < 35.0 && vehicle;
+    const bool mirror = rough <= 0.055 || (paint && rough < 0.2);
+    if (mirror && dist < 18.0 && budgetPressure < 0.5) skip = 0;
+    if (!(qualityFlags & DisablePaintGlassSky) && paint && mirror && dist < 4.0) skip = 0;
+    if (skip != 0)
+    {
+        reflectionMotion[id.xy] = float4(0, 0, 0, -float(skip));
+        outputReflection[id.xy] = 0.0;
+        reflectionGuide[id.xy] = 0.0;
+        return;
+    }
+
+    float3 shading = normal;
+    [branch] if (paint && mirror)
+    {
+        // Match the glass replay on smooth paint. A tiny change in the
+        // encoded hood normal can move a reflected pane by several pixels.
+        float3 sum = normal * 2.0;
+        const int taps = !(qualityFlags & DisablePaintGlassSky) && dist < 12.0 ? 8 : 4;
+        [loop] for (int k = 0; k < taps; ++k)
+        {
+            const int2 axis = k < 2 ? int2(1,0) : k < 4 ? int2(0,1) : k < 6 ? int2(1,1) : int2(1,-1);
+            const int2 tap = clamp(pixel + axis * ((k & 1) ? -1 : 1), int2(0,0), int2(renderSize) - 1);
+            if (taps == 8 && (uint(materialId[tap]*255.0+0.5) & 7u) != 2u) continue;
+            const float3 n = DecodeGBufferNormal(gbufferNormal[tap]);
+            const float d = dot(n,normal);
+            sum += n * ((k < 4 ? 1.0 : 0.5) * sign(d) * smoothstep(0.9996,0.99995,abs(d)));
+        }
+        shading = normalize(sum);
+    }
+    else if (!mirror) shading = ReflectionNormal(pixel, normal);
+    float3 reflDir = reflect(forward, shading);
+    if (!mirror && (flags & FlagRoughRays) && rough > 0.06)
+    {
+        uint state = Hash(id.x + id.y * renderSize.x + frame * 0x9e3779b9u);
+        const float angle = Random(state) * 6.2831853;
+        // Match the vehicle mask in SSR.fx: category 2 is the car body.
+        // Keep the base gloss for coverage and sampling density. Only the clear
+        // top layer determines the reflected ray spread on glossy paint.
+        const float coat = vehicle ? smoothstep(0.50, 0.60, material.g) : 0.0;
+        // Periodically sample the centre of the coat lobe to find narrow
+        // lenses. Re-test that direction even when a lens was dark.
+        const uint phase = (flags & FlagFastChecker) ? frame >> 1u : frame;
+        const bool centre = followEmitter || ((id.x + 2u * id.y + phase) & 3u) == 0u;
+        const float rayRoughness = lerp(rough, centre ? 0.0 : min(rough, 0.10), coat);
+        const float radius = sqrt(Random(state)) * rayRoughness * rayRoughness * 0.35;
+        const float3 tangent = normalize(cross(abs(reflDir.z) < 0.95 ? float3(0,0,1) : float3(0,1,0), reflDir));
+        const float3 dir = normalize(reflDir + radius * (cos(angle) * tangent + sin(angle) * cross(reflDir, tangent)));
+        if (dot(dir, shading) > 0.0) reflDir = dir;
+    }
+    if (dot(reflDir, shading) > 0.0)
+    {
+        RayDesc ray;
+        const float bias = (qualityFlags & DisableCloseReflection) || !paint ? 0.06 : lerp(0.022,0.06,smoothstep(2.0,12.0,dist));
+        ray.Origin = eye + (relativePos + (paint && mirror ? shading : normal) * max(bias, 0.003 * dist));
+        ray.Direction = reflDir;
+        ray.TMin = bias;
+        const float savings = max(budgetPressure, (flags & FlagAdaptive) ? 0.45 : 0.0) *
+            smoothstep(25.0, 85.0, dist) * smoothstep(0.18, 0.5, rough);
+        ray.TMax = maxRayDistance * (1.0 - 0.65 * savings);
+        float remote = -1.0;
+        float3 mapped = 0.0;
+        bool foreground = false;
+        // Preserve the host SSR decision. A short full-resolution search can
+        // still find small nearby objects missed at half resolution.
+        bool mappedHit = false;
+        uint2 samplePixel;
+        bool mainSearch = !(flags & FlagHasSsrMask);
+        [branch] if (!debugView && dist < (mainSearch ? 35.0 : 20.0) && rough < 0.35 &&
+            (mainSearch || budgetPressure < 0.75))
+        {
+            float reach = mainSearch ? lerp(6.0,3.0,budgetPressure) : 2.0;
+            if (ScreenContact(ray.Origin-eye,reflDir,min(ray.TMax,reach),samplePixel,remote))
+            {
+                // This path has no independent hit motion. Leave animated
+                // sources to the regular query and its temporal guides.
+                float2 motion = receiverMotion[samplePixel] * float2(renderSize);
+                if (dot(motion,motion) < 1.0 && receiverReactive[samplePixel] < 0.1)
+                {
+                    mapped = (flags & FlagHasGlassSceneColor) ? glassSceneColor[samplePixel].rgb : sceneColor[samplePixel].rgb;
+                    mappedHit = all(isfinite(mapped));
+                    if (mappedHit)
+                    {
+                        mapped = clamp(mapped,0.0,8.0);
+                        CountEvent(66);
+                    }
+                }
+            }
+        }
+        RayDesc primary = ray;
+        if (!mappedHit)
+        {
+            mappedHit = TryEnvironment(id.xy, relativePos, shading, rough, ray, history, tileRate, vehicle, remote, mapped, foreground);
+            if (mappedHit)
+            {
+                CountEvent(27);
+                if (foreground)
+                {
+                    // Keep the original segment for emissive lenses, signs and glass.
+                    primary.TMax = min(primary.TMax, remote > 0.0 ? remote * 0.96 : 32.0);
+                    CountEvent(30);
+                }
+                else if (remote > 0.0) CountEvent(29);
+                else CountEvent(28);
+            }
+            else CountEvent(31);
+        }
+        job.pixel = id.xy;
+        job.ray = ray;
+        job.shading = shading;
+        job.viewDepth = viewDepth;
+        job.rough = rough;
+        bool coarse = savings > 0.25;
+        job.options = (paint ? 1u : 0u) | (mirror ? 2u : 0u) | (mappedHit ? 4u : 0u) |
+            (foreground ? 8u : 0u) | (coarse ? 16u : 0u);
+        job.remote = remote;
+        job.mapped = mapped;
+        if (!mappedHit || foreground)
+        {
+            CountEvent(2);
+            float3x4 unused;
+            SurfaceHit endpoint;
+            if (IntersectMaterial(primary,RAY_FLAG_NONE,coarse,rough < 0.3,endpoint,unused)) job.options |= 32u;
+            job.surfaceHit = endpoint;
+        }
+    }
+    else
+    {
+        outputReflection[id.xy] = float4(0,0,0,viewDepth);
+        reflectionGuide[id.xy] = float4(PackOctNormal(shading),-1.0,PackGuideRoughness(rough,false,false));
+    }
+}
+
+void FinishReflection(ReflectionJob job)
+{
+    uint2 id = job.pixel;
+    float3 shading = job.shading;
+    float viewDepth = job.viewDepth;
+    float rough = job.rough;
+    float hitDist = -1.0;
+    bool movingHit = false;
+    uint dynamicEmission = 0u;
+    float3 radiance = 0.0;
+
+    {
+        int2 pixel = int2(id);
+        float3 eye = EyePosition();
+        RayDesc ray = job.ray;
+        float3 reflDir = ray.Direction;
+        float remote = job.remote;
+        float3 mapped = job.mapped;
+        bool mappedHit = (job.options & 4u) != 0u, foreground = (job.options & 8u) != 0u;
+        bool paint = (job.options & 1u) != 0u, mirror = (job.options & 2u) != 0u;
+        bool solid = (job.options & 32u) != 0u;
+        HitInfo hit = (HitInfo)0;
+        if (solid)
+            solid = EvaluateSurface(ray,(job.options & 16u) != 0u,job.surfaceHit,InstanceTransform(job.surfaceHit.instanceId),hit);
+        float confidence = 0.0;
+        if (solid)
+        {
+            reflectionMotion[id.xy] = hit.motion;
+            hitDist = hit.t;
+            const float3 hitPos = ray.Origin + reflDir * hit.t + hit.paneOffset;
+            // The road beside a sill can straddle the car shadow within one
+            // 0.25 m cache cell. Keep a depth-validated screen sample, but
+            // rebuild hidden road lighting locally instead of borrowing it.
+            float screenCacheWeight = 1.0;
+            if ((hit.family & 8388608u) && hit.t < 6.0 &&
+                (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u)
+                screenCacheWeight = smoothstep(3.0, 6.0, hit.t);
+            radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false, confidence, screenCacheWeight, true);
+            movingHit = hit.dynamic;
+            radiance = InspectHit(hit, radiance);
+        }
+        else if (mappedHit && remote > 0.0)
+        {
+            hitDist = remote;
+            radiance = mapped;
+        }
+        else
+        {
+            // Sky miss: leave hitDist = -1 so Filter encodes a signed sky-miss (-depth) and deferred_lighting
+            // reveals the game's real REFLECTION_MAP_COLOUR (Physical Sky + Volumetric Clouds + sun/moon/stars).
+            hitDist = -1.0;
+            radiance = 0.0;
+        }
+        float emissionDistance;
+        const float backgroundDistance = hitDist > 0.0 ? hitDist : ray.TMax;
+        const float4 emission = ReflectionEmission(ray,backgroundDistance,emissionDistance,dynamicEmission,EmitterCoverOwner(hit),8u,true);
+        if (debugView == 7u && (flags & FlagProfile) && dynamicEmission >= FirstControlTag && dynamicEmission < FirstBandTag)
+        {
+            const uint key = dynamicEmission - FirstControlTag;
+            const float peak = RadiancePeak(emission.rgb);
+            // Keep the brightest isolated sample and its render pixel together.
+            // Quantize only the diagnostic value, in 1/8 stops from 2^-16.
+            const uint level = uint(clamp(round(log2(max(peak, 1e-8)) * 8.0) + 128.0, 1.0, 255.0));
+            if (peak > 0.0 && (key & 15u) < 15u && all(id.xy < 4096u))
+                InterlockedMax(workList[LENS_START + (key >> 4u) * LENS_WORDS + 4u + (key & 15u)],
+                    (level << 24u) | (id.y << 12u) | id.x);
+        }
+        // A scrolling dot can switch on stationary backing, including
+        // ordinary facade geometry matched by TickerAt.
+        if (solid && (hit.ticker || hit.emissionChanged) && dynamicEmission != SirenTag) dynamicEmission = 1u;
+        if (dynamicEmission)
+        {
+            movingHit = true;
+            // w = 0 keeps this out of the rigid displacement path.
+            // Preserve only measured lens radiance above the scene ceiling.
+            // Overlapping channels on the same housing have an ambiguous tag.
+            const bool lens = dynamicEmission == SirenTag || (dynamicEmission >= FirstControlTag && dynamicEmission < FirstLampTag) ||
+                (dynamicEmission == 1u && hit.vehicleOwner != 0u);
+            reflectionMotion[id.xy] = float4(float(dynamicEmission), lens ? RadiancePeak(emission.rgb) : 0.0, 0, 0);
+        }
+        float3 sharp = solid && hit.ticker ? radiance : 0.0;
+        float3 foregroundEmission = 0.0;
+        if ((!debugView || debugView == 6u) && emissionDistance >= 0.0)
+        {
+            if (hitDist < 0.0)
+            {
+                hitDist = emissionDistance;
+                radiance = SkyRadiance(ray.Direction);
+            }
+            if (emission.a <= 0.001 && emissionDistance < hitDist)
+            {
+                hitDist = emissionDistance;
+                if (!dynamicEmission) reflectionMotion[id.xy] = 0.0;
+            }
+            foregroundEmission = VisibleEmission(radiance,emission,dynamicEmission,confidence);
+            radiance *= emission.a;
+            sharp *= emission.a;
+        }
+        if ((hitDist > 0.0 || paint) && (!debugView || debugView == 6u))
+        {
+            VehiclePane pane;
+            float3 sourceTint;
+            // The history depth follows the foreground on a sky miss. Glass
+            // beyond a translucent source must still filter the visible sky.
+            float reach = hitDist > 0.0 ? hitDist : min(ray.TMax,5.0);
+            if (emissionDistance > 0.0 && emission.a > 0.001) reach = backgroundDistance;
+            bool separate = emissionDistance > 0.0 && emissionDistance < reach;
+            float3 through = TracePaneLayers(ray,reach,
+                8u,paint,pane,false,separate ? emissionDistance : 0.0,sourceTint,true);
+            foregroundEmission *= separate ? sourceTint : through;
+            foregroundEmission += PaneDiffuseLight(pane.diffuse,pane.t,emissionDistance,emission.a);
+            sharp = sharp*through + max(0.0,foregroundEmission);
+            if (pane.t > 0.0 && pane.t < 5.0 && pane.weight > 0.002)
+            {
+                if (hitDist < 0.0) radiance = PaneSky(ray.Direction);
+                float visibility = emissionDistance > 0.0 && emissionDistance < pane.t ? emission.a : 1.0;
+                const float weight = visibility * pane.weight * (1.0 - smoothstep(3.0, 5.0, pane.t));
+                const float3 reflected = VehiclePaneRadiance(ray, pane, eye);
+                radiance = radiance * through + reflected * weight;
+                sharp += reflected * weight;
+                if (hitDist < 0.0 || weight > 0.5)
+                {
+                    if (!dynamicEmission) reflectionMotion[id.xy] = pane.motion;
+                    hitDist = pane.t;
+                }
+                movingHit = true;
+            }
+            else radiance *= through;
+            radiance += foregroundEmission;
+        }
+        float4 air = ReflectedAir(ray, hitDist);
+        radiance = radiance * air.a + air.rgb;
+        sharp *= air.a;
+        // Keep the deterministic lobe separate from stochastic lighting.
+        // Reconstruct checker holes per layer, then filter only the residual.
+        if (passOptions.x && mirror && hitDist > 0.0 && !debugView && any(sharp > 0.0))
+        {
+            uint3 packed = uint3(round(PackCacheHdr(min(sharp, max(radiance,0.0))) * 1023.0));
+            mirrorLayer[id.xy] = packed.x | (packed.y << 10) | (packed.z << 20);
+            radiance = max(0.0, radiance - UnpackCacheHdr(float3(packed) / 1023.0));
+        }
+        // Pass lens radiance or a source tag through the motion UAV. History
+        // stays in scene units so the same colour/depth tests run in view 6.
+        if (debugView == 7u)
+            reflectionMotion[id.xy] = float4(emission.rgb, 0);
+        else if (debugView == 6u)
+            reflectionMotion[id.xy] = float4(dynamicEmission ? 1 : 0, 0,
+                !mappedHit || solid ? 1 : foreground ? 2 : remote > 0.0 ? 3 : 4, 0);
+    }
+
+    outputReflection[id.xy] = float4(radiance, viewDepth);
+    reflectionGuide[id.xy] = float4(PackOctNormal(shading), hitDist, PackGuideRoughness(rough, movingHit, dynamicEmission != 0u));
+}
+
+[numthreads(8,8,1)]
+void Trace(uint3 id : SV_DispatchThreadID)
+{
+    ReflectionJob job;
+    GatherReflection(id,job);
+    if (job.viewDepth > 0.0) FinishReflection(job);
+}
+
+// A tile-local GPU work list. No full-screen payload, readback or overflow.
+// The four queues group textured static meshes, vehicles, other dynamic
+// materials and misses. All lanes reach every barrier, including partial tiles.
+groupshared ReflectionJob reflectionJobs[64];
+groupshared uint materialCounts, materialOrder[64];
+
+[numthreads(8,8,1)]
+void TraceSorted(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    if (!lane) materialCounts = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    ReflectionJob job;
+    GatherReflection(id,job);
+    bool active = job.viewDepth > 0.0;
+    uint bin = 3u, rank = 0u;
+    if (job.options & 32u)
+    {
+        uint family = instanceMeta.Load(job.surfaceHit.instanceId*MetaStride+MetaAlbedoAndFlags) >> 24u;
+        bin = (family & 4u) ? 1u : (family & (8u|32u)) ? 2u : 0u;
+    }
+    // Park the payload before the prefix sum. Only the lane index moves.
+    if (active) reflectionJobs[lane] = job;
+    // At most 64 lanes contribute, so byte counters never carry. One
+    // reservation per wave works on both wave32 and wave64.
+    uint vote = active ? (1u << (bin * 8u)) : 0u;
+    uint votes = WaveActiveSum(vote);
+    uint base = 0u;
+    if (WaveIsFirstLane()) InterlockedAdd(materialCounts,votes,base);
+    rank = ((WaveReadLaneFirst(base) + WavePrefixSum(vote)) >> (bin*8u)) & 255u;
+    GroupMemoryBarrierWithGroupSync();
+    uint4 counts = (uint4(materialCounts,materialCounts,materialCounts,materialCounts) >> uint4(0,8,16,24)) & 255u;
+    uint first = (bin > 0u ? counts.x : 0u) + (bin > 1u ? counts.y : 0u) + (bin > 2u ? counts.z : 0u);
+    if (active) materialOrder[first+rank] = lane;
+    AllMemoryBarrierWithGroupSync();
+    if (lane < counts.x+counts.y+counts.z+counts.w)
+        FinishReflection(reflectionJobs[materialOrder[lane]]);
+}
