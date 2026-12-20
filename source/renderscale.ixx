@@ -99,6 +99,7 @@ namespace
     unsigned timerSlot = 0;
     bool timing = false, timerUnsupported = false;
     IDirect3DQuery9* retiredFence = nullptr;
+    bool retirementFailed = false;
     std::vector<IDirect3DTexture9*> RetiredTextures;
     std::vector<IDirect3DSurface9*> RetiredSurfaces;
 
@@ -110,6 +111,7 @@ namespace
         RetiredSurfaces.clear();
         if (retiredFence) retiredFence->Release();
         retiredFence = nullptr;
+        retirementFailed = false;
     }
 
     // FullScreenCopy at the screen size, and the targets FullScreenCopy had at the render size. The game
@@ -563,6 +565,12 @@ namespace
         timing = SUCCEEDED(t.freq->Issue(D3DISSUE_END)) && SUCCEEDED(t.start->Issue(D3DISSUE_END));
     }
 
+    void HoldRetiredUntilReset()
+    {
+        retirementFailed = true;
+        LogOnce(10, "Dynamic resolution retirement query failed, holding old targets until reset");
+    }
+
     // Prepare all replacements before changing any live target. Only one retired set may be outstanding.
     void ResizeSceneTargets(uint32_t w, uint32_t h)
     {
@@ -636,11 +644,7 @@ namespace
         ApplyGlobalScreenSize(bInScene);
         RenderScale::OnDynamicResize(w, h);
         if (FAILED(retiredFence->Issue(D3DISSUE_END)))
-        {
-            // Keep the old references until reset when the driver cannot tell us they are idle.
-            resizeAfter = UINT64_MAX;
-            LogOnce(10, "Dynamic resolution retirement query failed");
-        }
+            HoldRetiredUntilReset();
         Log("dynamic: render size %ux%u (max %ux%u)", w, h, MaxRenderWidth, MaxRenderHeight);
     }
 
@@ -767,6 +771,16 @@ export namespace RenderScale
             t.pending = SUCCEEDED(t.stop->Issue(D3DISSUE_END));
             timing = false;
         }
+        // The 1.5 s delay limits resolution changes, not GPU reclamation.
+        // Never poll an unissued query, even after reloading the settings.
+        if (retiredFence && !retirementFailed)
+        {
+            const HRESULT result = retiredFence->GetData(nullptr, 0, 0);
+            if (result == S_OK)
+                ReleaseRetired();
+            else if (FAILED(result))
+                HoldRetiredUntilReset();
+        }
         static auto adaptive = FusionFixSettings.GetRef("PREF_EFFECT_BUDGET");
         adaptiveEffects = adaptive && adaptive->get() && targetFps && !timerUnsupported;
         if (!adaptiveEffects) effectPressure = 0;
@@ -776,7 +790,6 @@ export namespace RenderScale
         if (!bActive && !adaptiveEffects && !adjustRays) { sceneWindow = {}; return; }
         static auto dynamicPref = FusionFixSettings.GetRef("PREF_DYNAMIC_RESOLUTION");
         if (GetTickCount64() < resizeAfter) return;
-        if (retiredFence && retiredFence->GetData(nullptr, 0, 0) == S_OK) ReleaseRetired();
         static auto antialiasing = FusionFixSettings.GetRef("PREF_ANTIALIASING");
         bool fsr = antialiasing && antialiasing->get() == FusionFixSettings.AntialiasingText.eFSR &&
             Upscaler::MayBeAvailable(Upscaler::Backend::FSR);
@@ -790,7 +803,7 @@ export namespace RenderScale
             {
                 const double sceneMs = sceneWindow.Trimmed();
                 const auto dxr = rayBudget.gpu;
-                rayBudget.Update(targetFps, sceneMs, !effectPressure && (!bDynamic || fDynamicScale >= dynamicLimit));
+                rayBudget.Update(targetFps, sceneMs, !effectPressure && (!bDynamic || retirementFailed || fDynamicScale >= dynamicLimit));
                 static unsigned windows = 0;
                 if (++windows % 10 == 1)
                     Log("DXR auto scene %.2f ms, DXR %.2f ms (%u/%u samples), target %.2f ms at %d FPS",
@@ -799,13 +812,13 @@ export namespace RenderScale
             const bool over = ratio > 1.08, spare = ratio < 0.82;
             if (adaptiveEffects && over && effectPressure < 1.0f)
                 effectPressure += 0.25f;
-            else if (bDynamic && (over || (spare && fDynamicScale < dynamicLimit)))
+            else if (bDynamic && !retiredFence && (over || (spare && fDynamicScale < dynamicLimit)))
                 fDynamicScale = std::clamp(fDynamicScale + (over ? -0.05f : 0.05f), dynamicFloor, dynamicLimit);
             else if (adaptiveEffects && spare && effectPressure > 0.0f)
                 effectPressure -= 0.25f;
             sceneWindow = {};
         }
-        if (!bActive) return;
+        if (!bActive || retiredFence) return;
         uint32_t w = MaxRenderWidth, h = MaxRenderHeight;
         if (!w || !h) return;
         if (bDynamic)
