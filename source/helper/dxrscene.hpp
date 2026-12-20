@@ -622,15 +622,17 @@ namespace DxrScene
             size_t firstTriangle, triangleCount;
             bool night;
         };
-        // Two 16x16 grids. Each word covers 32 vertical slices. A ray
+        // Pane, emitter and decal 16x16 grids. Each word covers 32 vertical slices. A ray
         // leaving the grid always uses the ordinary hardware query.
         struct VisibilityGrid
         {
             float origin[3];
             uint32_t uncertain;
-            uint32_t columns[2][256];
+            uint32_t columns[3][256];
         };
-        static_assert(sizeof(VisibilityGrid) == 2064);
+        // The last plane occupies the fourth component of the ticker table.
+        static constexpr size_t VisibilityBytes = offsetof(VisibilityGrid, columns) + 2 * 256 * sizeof(uint32_t);
+        static_assert(VisibilityBytes == 2064 && sizeof(VisibilityGrid) == 3088);
 
         void FillVisibility(VisibilityGrid& grid, const float* eye) const
         {
@@ -3782,10 +3784,10 @@ namespace DxrScene
                 InstanceMeta meta{};
                 const auto& bottom = found->second;
                 // Both pane masks share one conservative visibility grid.
-                if (desc.InstanceMask & 14u)
+                if (desc.InstanceMask & (14u | 16u))
                 {
                     QueryBox box{};
-                    box.kind = (desc.InstanceMask & 10u) ? 0u : 1u;
+                    box.kind = (desc.InstanceMask & 16u) ? 2u : (desc.InstanceMask & 10u) ? 0u : 1u;
                     WorldBounds(bottom,desc.Transform,box);
                     if (i < dynamic)
                         queryBoxes[1].push_back(box);

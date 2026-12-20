@@ -73,7 +73,7 @@ cbuffer SceneEffects : register(b2)
     uint4 wakeSlopes[1152];
     float4 swellGrid;
     uint4 swellSlopes[1152];
-    uint4 tickerCells[256]; // three 32-bit run masks per light-grid cell
+    uint4 tickerCells[256]; // xyz ticker masks, w decal column in visibility grid
     float4 trafficHeights[256];
     uint4 lensHistory[16]; // previous 1-based control row in high half, changed channels in low half
     uint4 lampHistory[16]; // previous one-based aperture index, zero on a change
@@ -898,7 +898,9 @@ uint MergeEmissionTag(uint prior, uint tag)
 // Return reflected emissive colour and the fraction of the solid behind it that remains visible.
 uint OccupiedColumn(uint2 cell, uint kind)
 {
-    uint i = kind * 256u + cell.y * 16u + cell.x;
+    uint column = cell.y * 16u + cell.x;
+    if (kind == 2u) return tickerCells[column].w;
+    uint i = kind * 256u + column;
     return visibilityColumns[i >> 2u][i & 3u];
 }
 
@@ -906,12 +908,13 @@ uint OccupiedColumn(uint2 cell, uint kind)
 // segments keep the hardware path without truncating their range.
 bool EmptySegment(RayDesc ray, uint kind)
 {
-    CountEvent(36u + 2u * kind);
+    const uint counter = kind == 2u ? 84u : 36u + 2u * kind;
+    CountEvent(counter);
     if (uncertainBounds & (1u << kind)) return false;
     // No geometry of this kind anywhere, including beyond the grid.
     if (!(uncertainBounds & (256u << kind)))
     {
-        CountEvent(37u + 2u * kind);
+        CountEvent(counter + 1u);
         return true;
     }
     float3 a = (ray.Origin - visibilityOrigin) * float3(0.0625,0.0625,0.25);
@@ -926,7 +929,7 @@ bool EmptySegment(RayDesc ray, uint kind)
     if (all(lo.xy != hi.xy))
         occupiedBits |= OccupiedColumn(uint2(lo.x,hi.y),kind) | OccupiedColumn(uint2(hi.x,lo.y),kind);
     if (occupiedBits & mask) return false;
-    CountEvent(37u + 2u * kind);
+    CountEvent(counter + 1u);
     return true;
 }
 
@@ -1622,6 +1625,7 @@ float3 ApplyDecal(RayDesc ray, float depth, float3 normal, float3 base)
     float after = clamp(0.012 / cosTheta, 0.012, 0.12);
     ray.TMin = max(ray.TMin, depth - before);
     ray.TMax = min(ray.TMax, depth + after);
+    if (EmptySegment(ray,2u)) return base;
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(scene, RAY_FLAG_NONE, 16u, ray);
     float4 overlay = 0;

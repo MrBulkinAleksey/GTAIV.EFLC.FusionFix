@@ -1143,10 +1143,10 @@ namespace DxrReflections
                 if (disabled & Protocol::PerfDisable::EmptySegments)
                 {
                     visibility = {};
-                    visibility.uncertain = 3u;
+                    visibility.uncertain = 7u;
                 }
                 else scene.FillVisibility(visibility, cb.eyePosition);
-                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + VisibilityOffset, &visibility, sizeof(visibility));
+                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + VisibilityOffset, &visibility, DxrScene::Scene::VisibilityBytes);
                 if (fog.anyLamp)
                     for (unsigned i = 0; i < 256; ++i)
                     {
@@ -1240,9 +1240,13 @@ namespace DxrReflections
                     scene.MovingHeights(cb.eyePosition,heights);
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TrafficOffset, heights, sizeof(heights));
                 }
-                if (cb.tickers.Count)
+                if (cb.tickers.Count || (visibility.uncertain & (256u << 2)))
                 {
+                    // b2 is full. XYZ hold ticker masks, W holds independent
+                    // decal columns in visibility grid coordinates.
+                    static_assert(Protocol::MaxTickerRuns <= 96);
                     TickerCells cells{};
+                    for (unsigned i = 0; i < 256; ++i) cells[i][3] = visibility.columns[2][i];
                     for (uint32_t i = 0; i < (std::min)(cb.tickers.Count, Protocol::MaxTickerRuns); ++i)
                     {
                         const auto& run = cb.tickers.Runs[i];
@@ -1684,7 +1688,7 @@ namespace DxrReflections
             Protocol::FogCloudTile cloud;
         };
         static_assert(sizeof(FogGuides) == 656);
-        static constexpr UINT64 FogOffset = VisibilityOffset + sizeof(DxrScene::Scene::VisibilityGrid);
+        static constexpr UINT64 FogOffset = VisibilityOffset + DxrScene::Scene::VisibilityBytes;
         static constexpr UINT64 ConstantStride = (FogOffset + sizeof(FogGuides) + 255) & ~UINT64(255);
         static_assert(ConstantStride - EffectsOffset <= 65536);
         static_assert(EffectsOffset - NeeOffset <= 65536);
@@ -2145,6 +2149,8 @@ namespace DxrReflections
                 events[64]/profiles, events[65]/profiles, events[66]/profiles, events[67]/profiles);
             log("DXR selection per frame: %llu plane reuses, %llu skipped weak guides, %llu screen diffuse hits, %llu fog guides",
                 events[68]/profiles, events[69]/profiles, events[70]/profiles, events[71]/profiles);
+            if (events[84])
+                log("DXR decals per frame: %llu candidate segments, %llu culled", events[84]/profiles, events[85]/profiles);
             if (events[80])
                 log("DXR paired spots per frame: %llu receivers, %llu second tests, %llu partially blocked, %llu single tests",
                     events[80]/profiles, events[81]/profiles, events[82]/profiles, events[83]/profiles);
