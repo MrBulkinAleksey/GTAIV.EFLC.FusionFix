@@ -631,14 +631,19 @@ namespace PostFxPass
 
     // The accumulation passes of SSR.fx follow temporal AA's motion vectors, when it drew them this frame and there is
     // a history to take from them (see TemporalHistoryUV), else the camera alone.
-    export void BindMotionVectors(ID3DXEffect* effect, bool history)
+    export template <typename Handles>
+    void BindMotionVectors(ID3DXEffect* effect, const Handles& h, bool history)
     {
-        auto& h = PostFxResources.SSREffectHandles;
         auto motion = history ? FrameHistory::MotionVectors() : nullptr;
         auto jitter = FrameHistory::JitterDeltaUV();
         effect->SetTexture(h.MotionTex2D, motion);
         effect->SetFloat(h.fUseMotion, motion ? 1.0f : 0.0f);
         effect->SetFloatArray(h.vec2MotionJitter, jitter.data(), 2);
+    }
+
+    export void BindMotionVectors(ID3DXEffect* effect, bool history)
+    {
+        BindMotionVectors(effect, PostFxResources.SSREffectHandles, history);
     }
 
     // The camera parameters the screen space effects share, under the same names in each effect.
@@ -759,21 +764,24 @@ namespace PostFxPass
         bool ready = false;
     };
 
+    // Mip chains and bilateral filters can submit several quads per pass.
+    export bool DrawEffectQuad(IDirect3DDevice9* device, ID3DXEffect* effect, const ScreenQuad& quad, int profile = -1)
+    {
+        if (FAILED(effect->CommitChanges())) return false;
+        BindEffectSamplers(device, effect);
+        if (SSRTrace::Active()) SSRTrace::State(device, "effect pass");
+        ProfilerScope timed(device, profile);
+        return SUCCEEDED(quad.Draw(device));
+    }
+
     // The caller owns Begin/End and saves the device state once per chain.
     export bool DrawBoundEffectPass(IDirect3DDevice9* device, ID3DXEffect* effect, UINT pass,
                                     const ScreenQuad& quad, int profile = -1)
     {
         if (FAILED(effect->BeginPass(pass))) return false;
-        HRESULT hr = effect->CommitChanges();
-        if (SUCCEEDED(hr))
-        {
-            BindEffectSamplers(device, effect);
-            if (SSRTrace::Active()) SSRTrace::State(device, "effect pass");
-            ProfilerScope timed(device, profile);
-            hr = quad.Draw(device);
-        }
+        const bool drawn = DrawEffectQuad(device, effect, quad, profile);
         const HRESULT end = effect->EndPass();
-        return SUCCEEDED(hr) && SUCCEEDED(end);
+        return drawn && SUCCEEDED(end);
     }
 
     // One full screen quad. Callers hold SavedShaders along with the other

@@ -102,7 +102,6 @@ sampler2D AlbedoTex
 
 uniform float2 vec2InvViewportSize;
 uniform float fNearPlane;
-uniform float fFarPlane;
 uniform float fFarDivNear;
 uniform float fRadius;
 uniform float fBias;

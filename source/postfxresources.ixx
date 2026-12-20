@@ -1388,7 +1388,6 @@ public:
 
         D3DXHANDLE vec2InvViewportSize;
         D3DXHANDLE fNearPlane;
-        D3DXHANDLE fFarPlane;
         D3DXHANDLE fFarDivNear;
         D3DXHANDLE fRadius;
         D3DXHANDLE fBias;
@@ -1791,7 +1790,6 @@ public:
                     *handle = AOEffect->GetParameterByName(nullptr, name);
                 AOEffectHandles.vec2InvViewportSize = AOEffect->GetParameterByName(nullptr, "vec2InvViewportSize");
                 AOEffectHandles.fNearPlane = AOEffect->GetParameterByName(nullptr, "fNearPlane");
-                AOEffectHandles.fFarPlane = AOEffect->GetParameterByName(nullptr, "fFarPlane");
                 AOEffectHandles.fFarDivNear = AOEffect->GetParameterByName(nullptr, "fFarDivNear");
                 AOEffectHandles.fRadius = AOEffect->GetParameterByName(nullptr, "fRadius");
                 AOEffectHandles.fBias = AOEffect->GetParameterByName(nullptr, "fBias");
@@ -2450,8 +2448,6 @@ public:
         nAmbientOcclusionMaxMipLevel = std::max(1, nAmbientOcclusionMaxMipLevel);
         fAmbientOcclusionFarClip = std::max(1.0f, fAmbientOcclusionFarClip);
         fAmbientOcclusionBlurRadius = std::max(0.0f, fAmbientOcclusionBlurRadius);
-
-        AOCamDepthSurf.resize(nAmbientOcclusionMaxMipLevel);
 
         fAmbientOcclusionRadius = iniReader.ReadFloat("POSTFX", "AmbientOcclusionRadius", 1.125f);
         fAmbientOcclusionBias = iniReader.ReadFloat("POSTFX", "AmbientOcclusionBias", 0.03f);

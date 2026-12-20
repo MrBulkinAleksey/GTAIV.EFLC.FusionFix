@@ -412,8 +412,8 @@ private:
         PostFxResources.ReleaseWetCopies();
         ReleaseProfiler();
 
-        for (auto i = 0; i < PostFxResources.nAmbientOcclusionMaxMipLevel; ++i)
-            SAFE_RELEASE(PostFxResources.AOCamDepthSurf[i]);
+        for (auto*& surface : PostFxResources.AOCamDepthSurf)
+            SAFE_RELEASE(surface);
         SAFE_RELEASE(PostFxResources.AOSurf);
         SAFE_RELEASE(PostFxResources.AOBlurSurf);
 
@@ -519,8 +519,8 @@ private:
 
     static void CreateScreenSpaceTargets(int32_t width, int32_t height)
     {
-        for (auto i = 0; i < PostFxResources.nAmbientOcclusionMaxMipLevel; ++i)
-            SAFE_RELEASE(PostFxResources.AOCamDepthSurf[i]);
+        for (auto*& surface : PostFxResources.AOCamDepthSurf)
+            SAFE_RELEASE(surface);
         SAFE_RELEASE(PostFxResources.AOSurf);
         SAFE_RELEASE(PostFxResources.AOBlurSurf);
 
@@ -546,7 +546,12 @@ private:
         auto aoDesc = rage::OwnRenderTargetDesc(rage::GRCFMT_UNKNOWN);
 
         aoDesc.mFormat = rage::GRCFMT_R32F;
-        aoDesc.mLevels = PostFxResources.nAmbientOcclusionMaxMipLevel;
+        // Match the allocated chain even after a resize to a smaller render grid.
+        int levels = 1;
+        for (int side = (std::max)(width, height); side > 1 && levels < PostFxResources.nAmbientOcclusionMaxMipLevel; side /= 2)
+            ++levels;
+        PostFxResources.AOCamDepthSurf.resize(levels);
+        aoDesc.mLevels = levels;
         PostFxResources.AOCamDepthTex = rage::CreateEmptyRenderTarget("AOCamDepthTex", width, height, 32, aoDesc);
 
         aoDesc.mLevels = 1;
@@ -699,7 +704,7 @@ private:
 
         auto& R = PostFxResources;
         if (R.AOCamDepthTex && R.AOCamDepthTex->mD3DTexture)
-            for (auto i = 0; i < R.nAmbientOcclusionMaxMipLevel; ++i)
+            for (UINT i = 0; i < R.AOCamDepthSurf.size(); ++i)
                 R.AOCamDepthTex->mD3DTexture->GetSurfaceLevel(i, &R.AOCamDepthSurf[i]);
         if (R.AOTex && R.AOTex->mD3DTexture)
             R.AOTex->mD3DTexture->GetSurfaceLevel(0, &R.AOSurf);
