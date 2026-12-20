@@ -8,6 +8,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <bitset>
 #include <cmath>
@@ -698,10 +699,15 @@ namespace DxrScene
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
         uint32_t TexturePoolWords() const { return static_cast<uint32_t>((TextureTableBytes + texturePoolBytes) / 4); }
         uint32_t RasterDisabled() const { return shared->RasterDisabled; }
-        void ConfirmScreenEffects(uint32_t gpuUs) const
+        void ConfirmScreenEffects(uint32_t gpuUs, uint32_t activeFlags) const
         {
+            // Publish the exclusions before the serial so the host keeps its own
+            // screen-space pass when the matching DXR effect could not run.
+            namespace F = Protocol::ReflectionFlags;
+            constexpr uint32_t effects = F::Reflections | F::AmbientOcclusion | F::DiffuseGI | F::SunShadows;
+            shared->SkippedScreenEffects = shared->Frame.Flags & effects & ~activeFlags;
             shared->DxrGpuUs = gpuUs;
-            shared->ScreenSerial = shared->FrameSerial;
+            std::atomic_ref(shared->ScreenSerial).store(shared->FrameSerial, std::memory_order_release);
         }
         void ConfirmLocalShadows() const { shared->LocalShadowSerial = shared->FrameSerial; }
         const Protocol::FrameData* Frame() const

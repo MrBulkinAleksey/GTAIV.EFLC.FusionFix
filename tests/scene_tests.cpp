@@ -1475,6 +1475,8 @@ TEST(scene_screen_handoff_bridges_only_one_unfinished_evaluation)
     const auto requested = flags | F::DiffuseGI;
     const RS::ScreenHandoff last{100,50,flags};
     CHECK(last.Select(101,51,51,requested,false) == requested);
+    CHECK(last.Select(101,51,51,requested,false,F::DiffuseGI) == flags);
+    CHECK(last.Select(101,51,50,requested,true,F::AmbientOcclusion) == flags);
     CHECK(last.Select(101,51,50,requested,true) == flags);
     CHECK(last.Select(101,51,50,requested,false) == 0);
     CHECK(last.Select(101,51,50,F::AmbientOcclusion,true) == 0);

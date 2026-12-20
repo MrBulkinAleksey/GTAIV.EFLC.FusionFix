@@ -1536,7 +1536,7 @@ namespace DxrReflections
                 lastFrame = frame->FrameIndex;
                 sceneEpoch = frame->SceneEpoch;
                 if ((reflections || surfaceLighting) && (!wantsSurface || lighting))
-                    scene.ConfirmScreenEffects(gpuUs);
+                    scene.ConfirmScreenEffects(gpuUs, cb.flags);
                 if (lighting && surfaceLighting && (cb.flags & F::LocalShadows))
                     scene.ConfirmLocalShadows();
                 return glass != nullptr;

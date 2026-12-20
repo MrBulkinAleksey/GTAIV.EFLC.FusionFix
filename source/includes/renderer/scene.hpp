@@ -541,10 +541,10 @@ namespace RenderScene
         uint32_t frame = 0, serial = 0, flags = 0;
 
         constexpr uint32_t Select(uint32_t current, uint32_t submitted, uint32_t confirmed,
-            uint32_t requested, bool recording) const
+            uint32_t requested, bool recording, uint32_t skipped = 0) const
         {
             if (!submitted) return 0;
-            if (confirmed == submitted) return requested;
+            if (confirmed == submitted) return requested & ~skipped;
             if (!recording || !serial || confirmed != serial || serial + 1u != submitted ||
                 frame + 1u != current || !(requested & ReflectionFlags::HistoryValid)) return 0;
             return requested & flags;
@@ -939,7 +939,7 @@ namespace RenderScene
         uint32_t FarHorizonSerial;
         uint32_t FarVertexCount;
         uint32_t FarIndexCount;
-        uint32_t FarHorizonPad;
+        uint32_t SkippedScreenEffects; // Former padding. Zero keeps all requested effects on older helpers.
         FarVertex FarVertices[MaxFarVertices];
         uint32_t FarIndices[MaxFarIndices];
         WaterGrid WaterMap;     // 4 m cells

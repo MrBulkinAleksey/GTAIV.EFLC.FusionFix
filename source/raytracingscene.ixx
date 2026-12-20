@@ -8097,12 +8097,14 @@ namespace
         // Publish runs after CollectPending. Save the completed result before
         // replacing its frame data, even when the new snapshot reuses geometry.
         link.completedScreen = {};
-        if (!sceneChanged && shared.FrameSerial && shared.ScreenSerial == shared.FrameSerial && !shared.Frame.Fx.Debug)
+        if (!sceneChanged && shared.FrameSerial && !shared.Frame.Fx.Debug &&
+            std::atomic_ref(shared.ScreenSerial).load(std::memory_order_acquire) == shared.FrameSerial)
         {
-            link.completedScreen = {shared.Frame.FrameIndex, shared.FrameSerial, shared.Frame.Flags};
+            link.completedScreen = {shared.Frame.FrameIndex, shared.FrameSerial, shared.Frame.Flags & ~shared.SkippedScreenEffects};
             Upscaler::RayGpuUs = shared.DxrGpuUs;
         }
         shared.DxrGpuUs = 0;
+        shared.SkippedScreenEffects = 0;
 
         // Always update per-frame camera, sky, sun and light parameters when reflections are active.
         // Keep captured managed textures alive through all uploads and early exits.
@@ -9092,7 +9094,7 @@ namespace
                 };
                 Upscaler::ConfirmedScreenEffects = [](uint32_t frame) -> uint32_t
                 {
-                    const auto* packet = link.shared;
+                    auto* packet = link.shared;
                     if (!packet || !helperReady.load() || packet->Result != Protocol::Status::Ready ||
                         packet->Frame.FrameIndex + 1u != frame || packet->Frame.Fx.Debug)
                         return 0;
@@ -9101,8 +9103,10 @@ namespace
                     if (link.screenDecisionFrame != frame)
                     {
                         const bool recording = Upscaler::RecordingRayTracing();
+                        const auto confirmed = std::atomic_ref(packet->ScreenSerial).load(std::memory_order_acquire);
+                        const auto skipped = confirmed == packet->FrameSerial ? packet->SkippedScreenEffects : 0u;
                         link.screenDecision = link.completedScreen.Select(packet->Frame.FrameIndex,
-                            packet->FrameSerial, packet->ScreenSerial, packet->Frame.Flags, recording);
+                            packet->FrameSerial, confirmed, packet->Frame.Flags, recording, skipped);
                         link.screenDecisionFrame = frame;
                     }
                     return link.screenDecision;
