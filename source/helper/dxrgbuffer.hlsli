@@ -264,10 +264,12 @@ uint ConfirmReceiver(uint request, float3 relative, float3 host, out bool planar
 // retain their own query. All lanes participate, including partial tiles.
 groupshared float3 patchPosition[4];
 groupshared uint patchNormal[4], patchMaterial[4];
-groupshared ReceiverHit patchHit[4];
+groupshared uint2 patchFinish[4];
 
-uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out ReceiverHit hit)
+uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, bool anchor, uint patchIndex,
+    out ReceiverHit hit, out bool borrowed)
 {
+    borrowed = false;
     hit = (ReceiverHit)0;
     float3 relative = 0.0, host = 0.0;
     uint request = 0u;
@@ -278,9 +280,6 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out ReceiverHit hi
         if (!request) return 0u;
         return ConfirmReceiver(request,relative,host,planar,hit);
     }
-    uint patchIndex = ((p.x >> 2u) & 1u) + ((p.y >> 1u) & 2u);
-    uint2 offset = uint2(frame & 1u,(frame >> 1u) & 1u);
-    bool anchor = all((p & 3u) == offset);
     // Reflections always need an exact hit. Run them alongside the
     // witnesses before the barrier so only lighting-only lanes wait for
     // a neighbour before deciding whether to issue their own query.
@@ -299,7 +298,6 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out ReceiverHit hi
             {
                 patchNormal[patchIndex] = result;
                 patchMaterial[patchIndex] = uint(materialId[p]*255.0+0.5);
-                patchHit[patchIndex] = hit;
             }
         }
     }
@@ -315,7 +313,7 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out ReceiverHit hi
             SameReceiverPlane(dot(planeNormal,host),abs(dot(planeNormal,delta)),dot(delta,delta)))
         {
             CountEvent(68);
-            hit = patchHit[patchIndex];
+            borrowed = true;
             return LightSurface | (witness & 0x3fffffu);
         }
     }

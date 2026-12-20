@@ -3,10 +3,6 @@ struct LightEvalOptions
     bool reflection;
     bool storefront;
     bool probePass;
-    bool directOnly;
-    bool diffuseBounce;
-    float ambientWeight;
-    float emitterWeight;
 };
 
 LightEvalOptions SurfaceLightOptions(bool reflection = false, bool storefront = false)
@@ -14,8 +10,6 @@ LightEvalOptions SurfaceLightOptions(bool reflection = false, bool storefront = 
     LightEvalOptions o = (LightEvalOptions)0;
     o.reflection = reflection;
     o.storefront = storefront;
-    o.ambientWeight = 1.0;
-    o.emitterWeight = 1.0;
     return o;
 }
 
@@ -24,10 +18,6 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     const bool reflection = options.reflection;
     const bool storefront = options.storefront;
     const bool probePass = options.probePass;
-    const bool directOnly = options.directOnly;
-    const bool diffuseBounce = options.diffuseBounce;
-    const float ambientWeight = options.ambientWeight;
-    const float emitterWeight = options.emitterWeight;
     const float3 normal = hit.worldNormal;
     const float3 albedo = hit.albedo;
     const float3 f0 = lerp(hit.specular.xxx, saturate(albedo), hit.metallic);
@@ -48,14 +38,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         diffuse = 0.0;
     }
 
-    // A continuation ray supplies the hemisphere at non-terminal path vertices.
-    float environmentWeight = directOnly ? 0.0 : ambientWeight;
-    diffuse *= environmentWeight;
-    separateLight *= environmentWeight;
-
     // Feed a bounded diffuse fraction back into the next generation.
     // The local albedo transfers hue. Metallic and specular energy stay out.
-    if (!directOnly && probeHistory && !(qualityFlags & 1u) && hit.t < 36.0)
+    if (probeHistory && !(qualityFlags & 1u) && hit.t < 36.0)
     {
         float3 bounce;
         if (reflection && hit.t < 10.0 && budgetPressure < 0.5)
@@ -73,16 +58,19 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     {
         const float nl = dot(normal, sunDirection);
         float3 sunOrigin = worldPos + lift;
-        float sunVis = 0.0;
-        if (nl > 0.0)
+        // Front lighting and transmission are exclusive. Keep their distinct
+        // origin biases and share the inlined alpha-tested shadow query.
+        bool skin = (hit.family & 1u) && nl <= 0.0 && nl > -0.35;
+        bool backlit = skin || (hit.foliage && nl < 0.0);
+        bool visible = false;
+        [branch] if (nl > 0.0 || backlit)
+            visible = !SecondaryShadow(backlit ? worldPos-normal*0.04 : sunOrigin, sunDirection,
+                min(maxRayDistance,120.0),0u,probePass,backlit ? 0.04 : shadowMin);
+        if (visible && !backlit)
         {
-            sunVis = SecondaryShadow(sunOrigin, sunDirection, min(maxRayDistance, 120.0), 0u, probePass, shadowMin) ? 0.0 : 1.0;
-        }
-        if (sunVis > 0.0)
-        {
-            float3 sunLight = sunColor * sunIntensity * sunVis * TerminatorWeight(hit,sunDirection);
+            float3 sunLight = sunColor * sunIntensity * TerminatorWeight(hit,sunDirection);
 #ifndef DXR_COMPACT_TRACE
-            if (!(qualityFlags & 2u) && !diffuseBounce && hit.vehicleOwner && !nativePaint && reflection && hit.t < 24.0)
+            if (!(qualityFlags & 2u) && hit.vehicleOwner && !nativePaint && reflection && hit.t < 24.0)
                 sunLight *= LightTransmission(sunOrigin,sunDirection,shadowMin,min(8.0,maxRayDistance));
 #endif
             // The game adds the sun after the shadow test, outside the
@@ -109,25 +97,17 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
                 highlight += sSpec;
             }
         }
-        else
+        else if (visible)
         {
-            bool skin = (hit.family & 1u) && nl <= 0.0 && nl > -0.35;
-            [branch] if (skin || (hit.foliage && nl < 0.0))
+            if (skin)
+                diffuse += SkinSubsurface(normal,viewDir,sunDirection,sunColor*sunIntensity,albedo);
+            else
             {
-                if (!SecondaryShadow(worldPos-normal*0.04,sunDirection,min(maxRayDistance,120.0),0u,probePass))
-                {
-                    if (skin)
-                        diffuse += SkinSubsurface(normal,viewDir,sunDirection,sunColor*sunIntensity,albedo);
-                    else
-                    {
-                        // Thin cutout leaves transmit tinted backlight with view-dependent forward scattering.
-                        float fwd = pow(saturate(dot(-viewDir,sunDirection)),3.0);
-                        float3 leafTint = sqrt(saturate(albedo))*albedo;
-                        float thickness = rcp(max(0.18,-nl));
-                        float3 transmission = leafTint*exp(-thickness*float3(0.38,0.19,0.48));
-                        diffuse += transmission*sunColor*sunIntensity*((-nl)*0.45+fwd*0.55);
-                    }
-                }
+                float fwd = pow(saturate(dot(-viewDir,sunDirection)),3.0);
+                float3 leafTint = sqrt(saturate(albedo))*albedo;
+                float thickness = rcp(max(0.18,-nl));
+                float3 transmission = leafTint*exp(-thickness*float3(0.38,0.19,0.48));
+                diffuse += transmission*sunColor*sunIntensity*((-nl)*0.45+fwd*0.55);
             }
         }
     }
@@ -149,8 +129,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
 #ifdef DXR_DIRECT_TRACE
     LightIterator iter = BeginLights(worldPos);
 #else
-    LightIterator iter = BeginLights(worldPos);
-    if (!probePass) iter = BeginSurfaceLights(worldPos);
+    LightIterator iter;
+    if (probePass) iter = BeginLights(worldPos);
+    else iter = BeginSurfaceLights(worldPos);
 #endif
     uint i;
     [loop] while (NextLight(iter,i))
@@ -248,69 +229,48 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     }
 
 #ifndef DXR_COMPACT_TRACE
-    // Use the same shadow radius across ranks to avoid visibility changes
-    // under subpixel jitter. Secondary rays test the dominant source.
-    // Ranks are sorted. Share one shadow and pane traversal across them.
-    [loop]
-    for (uint rank = 0; rank < 4; ++rank)
-    {
-        if (bestScore[rank] <= 0.002) break;
-        const LocalLight light = lights[best[rank]];
-        const float3 toLight = light.position - worldPos;
-        const float dist = length(toLight);
-        const float areaRadius = LampRadius(light);
-        float3 rad = light.color * bestAtten[rank];
-        const bool shadowTest = rank == 0u && hit.t < 50.0;
-        if (shadowTest)
-        {
-            float3 samplePos = light.position;
-            float3 shadowOrigin = worldPos + lift;
-            const float3 toSample = samplePos - shadowOrigin;
-            const float sampleDist = length(toSample);
-            float3 shadowDir = toSample / max(sampleDist,1e-5);
-            float limit = ShadowReach(sampleDist,0.35);
-            if (SecondaryShadow(shadowOrigin,shadowDir,limit,1u,probePass,shadowMin))
-            {
-                continue;
-            }
-            if (hit.t < 20.0 && sampleDist > 0.4 && !diffuseBounce && hitRoughness < 0.35 && budgetPressure < 0.5)
-            {
-                rad *= LightTransmission(shadowOrigin,shadowDir,shadowMin,limit);
-            }
-        }
-        const float3 lDir = toLight / max(dist, 1e-4);
-        float areaRough = saturate(hitRoughness + areaRadius / max(2.0 * dist, 0.5));
-        ShadeLocalMaterial(hit,worldPos,viewDir,lDir,rad,f0,areaRough,diffuse,highlight);
-    }
-    if (emitterWeight > 0.0 && (!diffuseBounce || !directOnly) && (flags & FlagEmissive) && (flags & FlagHasEmissive))
+    // The reservoir sample follows the four exact ranks. Keep its original
+    // roughness, reach and estimator weight, sharing the material and shadow code.
+    float3 emitter = 0.0;
+    if ((flags & FlagEmissive) && (flags & FlagHasEmissive))
     {
         float unused, scale;
         float4 guide;
-        diffuse += emitterWeight * albedo * SampleEmitter(worldPos+lift,normal,0.0,state,unused,false,
+        emitter = albedo * SampleEmitter(worldPos+lift,normal,0.0,state,unused,false,
             0.0,scale,guide,EmitterReach);
         reservoirTotal *= scale;
     }
-    if (chosen != 0xffffffffu && chosenScore > 0.002 && reservoirTotal > 0.0)
+    const bool tail = chosen != 0xffffffffu && chosenScore > 0.002 && reservoirTotal > 0.0;
+    [loop]
+    for (uint rank = 0; rank < (tail ? 5u : 4u); ++rank)
     {
-        const LocalLight light = lights[chosen];
+        const bool sampled = rank == 4u;
+        uint slot = min(rank,3u);
+        if (!sampled && bestScore[slot] <= 0.002)
+        {
+            if (!tail) break;
+            continue;
+        }
+        const LocalLight light = lights[sampled ? chosen : best[slot]];
         const float3 toLight = light.position - worldPos;
         const float dist = length(toLight);
-        float3 fromSurface = toLight-lift;
-        float reach = length(fromSurface);
-        float3 shadowDir = fromSurface/max(reach,1e-5);
-        float limit = ShadowReach(reach,0.35);
-        float visibility = (hit.t >= 35.0) ? 1.0 : -1.0;
-        if (visibility < 0.0)
+        float3 rad = light.color * bestAtten[slot];
+        if (sampled) rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
+        if ((rank == 0u && hit.t < 50.0) || (sampled && hit.t < 35.0))
         {
-            bool blocked = SecondaryShadow(worldPos+lift,shadowDir,limit,1u,probePass,shadowMin);
-            visibility = blocked ? 0.0 : 1.0;
+            float3 shadowOrigin = worldPos + lift;
+            float3 toSample = sampled ? toLight-lift : light.position-shadowOrigin;
+            const float sampleDist = length(toSample);
+            float3 shadowDir = toSample / max(sampleDist,1e-5);
+            float limit = ShadowReach(sampleDist,0.35);
+            if (SecondaryShadow(shadowOrigin,shadowDir,limit,1u,probePass,shadowMin)) continue;
+            if (!sampled && hit.t < 20.0 && sampleDist > 0.4 && hitRoughness < 0.35 && budgetPressure < 0.5)
+                rad *= LightTransmission(shadowOrigin,shadowDir,shadowMin,limit);
         }
-        if (visibility > 0.0)
-        {
-            float3 rad = light.color * (visibility * chosenAtten * reservoirTotal / chosenScore);
-            ShadeLocalMaterial(hit,worldPos,viewDir,toLight/max(dist,1e-4),rad,f0,hitRoughness,diffuse,highlight);
-        }
+        float roughness = sampled ? hitRoughness : saturate(hitRoughness + LampRadius(light) / max(2.0 * dist, 0.5));
+        ShadeLocalMaterial(hit,worldPos,viewDir,toLight/max(dist,1e-4),rad,f0,roughness,diffuse,highlight);
     }
+    diffuse += emitter;
 #endif
 
     if (areaCount && (flags & FlagEmissive))
@@ -323,5 +283,5 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     float specScale = 0.15 / (1.0 + RadiancePeak(highlight) * 0.18);
     highlight *= specScale;
     const float3 ibl = SurfaceSkySpecular(normal,viewDir,hitRoughness,f0);
-    return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + ibl * environmentWeight + separateLight, 0.0);
+    return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + ibl + separateLight, 0.0);
 }

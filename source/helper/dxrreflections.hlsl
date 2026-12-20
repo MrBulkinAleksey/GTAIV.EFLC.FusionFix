@@ -4745,14 +4745,30 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
     const uint2 p = group.xy * 8u + uint2(local & 7u, local >> 3u);
     const bool inside = all(p < renderSize);
     ReceiverHit hit;
-    uint receiver = ResolveVisibility(p,inside,sharedMask,hit);
+    const uint patchIndex = ((p.x >> 2u) & 1u) + ((p.y >> 1u) & 2u);
+    const bool anchor = all((p & 3u) == uint2(frame & 1u,(frame >> 1u) & 1u));
+    bool borrowed;
+    uint receiver = ResolveVisibility(p,inside,sharedMask,anchor,patchIndex,hit,borrowed);
     if (inside) rasterSurfaces[SurfaceIndex(p)] = receiver;
-    [branch] if ((receiver & LightSurface) && (passOptions.w & HasReceiverMaterials))
+    if ((passOptions.w & HasReceiverMaterials) && HasLightingReceivers())
     {
-        uint2 material = CaptureReceiverMaterial(hit);
-        uint index = ReceiverIndex(p >> 1u);
-        receiverMaterials[index] = material.x;
-        receiverMaterials[index + ReceiverCells(renderSize.x,renderSize.y)] = material.y;
+        // Borrowers have the same triangle, barycentrics and distance as
+        // their anchor. Publish the two finished words once per patch.
+        uint2 material = 0u;
+        [branch] if ((receiver & LightSurface) && !borrowed)
+            material = CaptureReceiverMaterial(hit);
+        if (!debugView)
+        {
+            if (anchor) patchFinish[patchIndex] = material;
+            GroupMemoryBarrierWithGroupSync();
+            if (borrowed) material = patchFinish[patchIndex];
+        }
+        if (receiver & LightSurface)
+        {
+            uint index = ReceiverIndex(p >> 1u);
+            receiverMaterials[index] = material.x;
+            receiverMaterials[index + ReceiverCells(renderSize.x,renderSize.y)] = material.y;
+        }
     }
     // Uniform exit. Direct trace and lighting still consume the same buffer.
     if (!(flags & FlagReflections) || !(flags & FlagTiles)) return;
@@ -4833,10 +4849,35 @@ bool RemapTile(inout uint3 id)
     return true;
 }
 
+// Separate the common reprojection from consumer-specific tolerances.
+// A fixed-rate checker only pays for this when considering the environment.
+struct ReflectionHistoryTap
+{
+    float2 pixel;
+    float depth;
+    float4 geometry;
+};
+
+ReflectionHistoryTap ProjectReflectionReceiver(float3 relativePos)
+{
+    ReflectionHistoryTap tap = (ReflectionHistoryTap)0;
+    float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
+    tap.pixel = (prev.xy / max(prev.w,0.01) * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
+    if ((flags & FlagHistoryValid) && prev.w > 0.01 &&
+        all(tap.pixel >= 0.0) && all(tap.pixel < float2(renderSize)))
+    {
+        tap.depth = prev.w;
+        int2 p = int2(tap.pixel);
+        tap.geometry = parity == 0u ? reflectionGeometryA[p] : reflectionGeometryB[p];
+    }
+    return tap;
+}
+
 // Only borrow a probe sample after an independent world ray established the
 // receiver and the remote depth. A five-frame refresh cycle cannot lock
 // to the checkerboard, 2x2 or 4x4 sample rotation.
 bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough, RayDesc ray,
+    ReflectionHistoryTap history, uint tileRate, bool vehicle,
     out float remote, out float3 color, out bool checkForeground)
 {
     remote = -1.0;
@@ -4845,18 +4886,16 @@ bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough,
     if (environmentOrigin.w <= 0.0 || !(flags & FlagHistoryValid) || (debugView && debugView != 6u) ||
         ray.Direction.z < 0.28 || dot(relativePos, relativePos) > 40.0 * 40.0 ||
         (Hash(pixel.x + pixel.y * renderSize.x) + frame) % 5u == 0u) return false;
-    const bool vehicle = (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u;
     if (!vehicle && rough < 0.22) return false;
     if (vehicle) CountEvent(33);
-    if ((flags & FlagTiles) && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
-        (workList[AgeAddress(pixel >> 3u)] & 127u) < 3u) return false;
+    bool adaptive = (flags & FlagAdaptive) || budgetPressure > 0.0;
+    if ((flags & FlagTiles) && adaptive && (tileRate & 127u) < 3u) return false;
     const float3 travel = EyePosition() - environmentOrigin.xyz;
     if (dot(travel, travel) > 1.0) return false;
-    const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
-    if (prev.w <= 0.01) return false;
-    const float2 at = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
-    const float2 motion = at - (float2(pixel) + 0.5);
-    if (dot(motion,motion) > 4.0 || any(at < 0.0) || any(at >= float2(renderSize))) return false;
+    if (!adaptive) history = ProjectReflectionReceiver(relativePos);
+    if (!history.depth) return false;
+    const float2 motion = history.pixel - (float2(pixel) + 0.5);
+    if (dot(motion,motion) > 4.0) return false;
     if (vehicle)
     {
         // A stationary camera does not imply stationary paint. Reject object
@@ -4865,9 +4904,10 @@ bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough,
         const float2 drift = velocity * float2(renderSize) + previousJitter - jitter - motion;
         if (!all(isfinite(drift)) || dot(drift, drift) > 0.25 || receiverReactive[pixel] > 0.1) return false;
     }
-    const int2 tap = int2(at);
-    const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
-    if (old.z <= 0.0 || abs(old.z - prev.w) > max(0.05, 0.01 * prev.w) || dot(UnpackOctNormal(old.xy), normal) < (vehicle ? 0.9995 : 0.995)) return false;
+    const int2 tap = int2(history.pixel);
+    const float4 old = history.geometry;
+    if (old.z <= 0.0 || abs(old.z - history.depth) > max(0.05, 0.01 * history.depth) ||
+        dot(UnpackOctNormal(old.xy), normal) < (vehicle ? 0.9995 : 0.995)) return false;
 
     const bool sky = old.w == -1.0;
     // A sharp coat magnifies small errors in a low-resolution facade.
@@ -5200,14 +5240,15 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     const float4 material = gbufferSpecular[pixel];
     const float rough = ReceiverGlossRoughness(receiver);
 
+    ReflectionHistoryTap history = (ReflectionHistoryTap)0;
+    uint tileRate = 0u;
+    const bool vehicle = (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u;
     bool followEmitter = false;
     int skip = IsCheckerSkipped(id.xy, rough) ? 1 : (IsRoughSkipped(id.xy, rough) ? 2 : 0);
     if ((flags & FlagAdaptive) != 0u || budgetPressure > 0.0)
     {
-        // Reproject the receiver before thinning. Trace newly uncovered geometry at full rate.
-        const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
-        const float2 uv = prev.xy / max(prev.w, 0.01) * float2(0.5, -0.5) + 0.5;
-        const float2 previousPixel = uv * float2(renderSize) + previousJitter;
+        history = ProjectReflectionReceiver(relativePos);
+        const float2 previousPixel = history.pixel;
         const int2 tap = int2(floor(previousPixel));
         bool stable = false;
         float variance = 1.0;
@@ -5216,16 +5257,15 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         // Keep geometry for moving emitters, but skip colour history when
         // motion, gloss or a newly active tile already requires a fresh ray.
         bool needsVariance = rough >= 0.10 && speed <= 8.0;
-        uint tileRate = 0u;
         if (flags & FlagTiles)
         {
             tileRate = workList[AgeAddress(id.xy >> 3u)] & 255u;
             needsVariance = needsVariance && (tileRate & 127u) >= 3u;
         }
-        if ((flags & FlagHistoryValid) && prev.w > 0.01 && all(tap >= 0) && all(tap < int2(renderSize)))
+        if (history.depth > 0.0)
         {
-            const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
-            const bool sameSurface = abs(old.z - prev.w) < max(0.08, prev.w * 0.02) && dot(normal, UnpackOctNormal(old.xy)) > 0.94;
+            const float4 old = history.geometry;
+            const bool sameSurface = abs(old.z - history.depth) < max(0.08, history.depth * 0.02) && dot(normal, UnpackOctNormal(old.xy)) > 0.94;
             followEmitter = sameSurface && old.w <= TransientEmission;
             contact = !(qualityFlags & 4u) && sameSurface && old.w > 0.0 && old.w < 1.2 && rough < 0.42;
             stable = sameSurface && !followEmitter && needsVariance;
@@ -5278,7 +5318,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         bool refresh = ((id.x & 3u) | ((id.y & 3u) << 2u)) == (frame & 15u);
         if ((tileRate & 128u) && stable && !contact && variance < 0.075 && speed < 1.25 &&
             viewDepth > 18.0 && rough > 0.34 && contribution < 0.28 && budgetPressure > 0.0 &&
-            !refresh && any(id.xy & 3u) && skip != 4 && (uint(materialId[pixel]*255.0+0.5) & 7u) != 2u)
+            !refresh && any(id.xy & 3u) && skip != 4 && !vehicle)
         {
             if (!skip) CountEvent(56);
             skip = 4;
@@ -5297,7 +5337,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     }
     // Use one deterministic centre sample on nearby mirror lobes. Retain
     // the adaptive checkerboard when the frame is already over budget.
-    const bool paint = dist < 35.0 && (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u;
+    const bool paint = dist < 35.0 && vehicle;
     const bool mirror = rough <= 0.055 || (paint && rough < 0.2);
     if (mirror && dist < 18.0 && budgetPressure < 0.5) skip = 0;
     if (!(qualityFlags & 536870912u) && paint && mirror && dist < 4.0) skip = 0;
@@ -5336,8 +5376,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         // Match the vehicle mask in SSR.fx: category 2 is the car body.
         // Keep the base gloss for coverage and sampling density. Only the clear
         // top layer determines the reflected ray spread on glossy paint.
-        const uint category = uint(materialId[pixel] * 255.0 + 0.5) & 7u;
-        const float coat = category == 2u ? smoothstep(0.50, 0.60, gbufferSpecular[pixel].g) : 0.0;
+        const float coat = vehicle ? smoothstep(0.50, 0.60, material.g) : 0.0;
         // Periodically sample the centre of the coat lobe to find narrow
         // lenses. Re-test that direction even when a lens was dark.
         const uint phase = (flags & FlagFastChecker) ? frame >> 1u : frame;
@@ -5390,7 +5429,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         RayDesc primary = ray;
         if (!mappedHit)
         {
-            mappedHit = TryEnvironment(id.xy, relativePos, shading, rough, ray, remote, mapped, foreground);
+            mappedHit = TryEnvironment(id.xy, relativePos, shading, rough, ray, history, tileRate, vehicle, remote, mapped, foreground);
             if (mappedHit)
             {
                 CountEvent(27);
@@ -6584,9 +6623,9 @@ bool SunShadowSegment(inout uint hint, float3 origin, float3 dir, float limit, o
     // A disoccluded receiver can borrow a wall from the reflection pass.
     // Revalidate against current geometry even for a retained static cluster.
     uint cluster = blockerCount ? ClusterOffset(origin) : 0u;
+    uint sharedKey = 0u;
     if (cluster)
     {
-        uint sharedKey;
         InterlockedOr(sharedLightGrid[cluster+7u],0u,sharedKey);
         if (sharedKey != hint && OccludesSegment(sharedKey,origin,dir,limit))
         {
@@ -6602,7 +6641,7 @@ bool SunShadowSegment(inout uint hint, float3 origin, float3 dir, float limit, o
     if (useWorld)
     {
         InterlockedOr(sharedLightGrid[worldSlot], 0u, cached);
-        if (cached != hint && OccludesSegment(cached, origin, dir, limit))
+        if (cached != hint && cached != sharedKey && OccludesSegment(cached, origin, dir, limit))
         {
             building = (instanceMeta.Load(((cached-1u)/4u)*MetaStride+MetaBlockerInfo) & 1u) != 0u;
             hint = cached;
@@ -7507,9 +7546,8 @@ void ExtendGi(inout GiPath path, HitInfo hit, uint seed)
 }
 
 float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, float3 n,
-    RayDesc ray, HitInfo hit, float3 fresh, inout uint state, out float reuseFraction, out float4 connection, float measuredLuma = -1.0)
+    RayDesc ray, HitInfo hit, float3 fresh, inout uint state, out float reuseFraction)
 {
-    connection = 0.0;
     CountEvent(24);
     reuseFraction = 0.0;
     if (hit.dynamic || hit.t < 0.15 || hit.roughness < 0.24) return fresh;
@@ -7614,7 +7652,6 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
                 abs(lengthNow-float(chosen.tail >> 8u)/32.0) > 0.02) return fresh;
             CountEvent(58);
         }
-        connection = float4(testRay.Direction,distanceToHit);
         CountEvent(26);
     }
     // Store the same energy that can reach the receiver. Otherwise a
@@ -7879,10 +7916,9 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     giReservoirs[at+uint2(3,1)] = asuint(local.z);
 }
 
-bool ShadeDiffuseHit(uint2 cell, RayDesc ray, bool coarse, inout HitInfo hit)
+bool ShadeDiffuseHit(uint2 cell, uint tag, RayDesc ray, bool coarse, inout HitInfo hit)
 {
     uint2 at = cell * uint2(4,2);
-    uint tag = giReservoirs[at+uint2(3,0)];
     if (!tag) return false;
     uint instanceId = (tag & 65535u)-1u;
     hit.frontFace = (tag & 65536u) != 0u;
@@ -8154,7 +8190,7 @@ bool WriteLightingSample(uint3 id)
             hit.t = asfloat(giReservoirs[at]);
             screenPixel = uint2(giReservoirs[at+uint2(1,0)],giReservoirs[at+uint2(2,0)]);
         }
-        else solid = ShadeDiffuseHit(id.xy, ray, budgetPressure > 0.0 || (flags & FlagAdaptive), hit);
+        else solid = ShadeDiffuseHit(id.xy, tag, ray, budgetPressure > 0.0 || (flags & FlagAdaptive), hit);
         giReservoirs[hitTag] = 0u;
 #else
         bool screenHit = ScreenDiffuse(ray,screenPixel,hit.t);
@@ -8235,8 +8271,7 @@ bool WriteLightingSample(uint3 id)
         // storefront corrections stay current even when the bounce is reused.
         if (giMode && solid && !screenHit)
         {
-            float4 unusedConnection;
-            indirect = ResampleGi(id.xy, pixel, relativePos, origin, n, ray, hit, indirect, state, giReuse, unusedConnection);
+            indirect = ResampleGi(id.xy, pixel, relativePos, origin, n, ray, hit, indirect, state, giReuse);
         }
 #endif
         indirect += directEmission + glossy;
