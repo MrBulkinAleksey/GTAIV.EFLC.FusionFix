@@ -99,6 +99,15 @@ TEST(scene_upload_cursor_separates_packet_slots_and_preserves_space_after_overfl
     CHECK(cursor.Reserve<512>(2,bytes) == 2*bytes);
 }
 
+TEST(scene_octahedral_projection_ignores_scale_and_guards_degenerate_faces)
+{
+    CHECK(RS::PackOctNormal(0.f,0.f,1.f) == 0x80008000u);
+    CHECK(RS::PackOctNormal(1.f,0.f,0.f) == 0x8000ffffu);
+    CHECK(RS::PackOctNormal(1.f,-2.f,-3.f) == RS::PackOctNormal(4.f,-8.f,-12.f));
+    CHECK(RS::PackOctNormal(0.f,0.f,1e-9f) == 0x7fff7fffu);
+    CHECK(RS::PackOctNormal(0.f,0.f,std::numeric_limits<float>::infinity()) == 0x7fff7fffu);
+}
+
 TEST(scene_half_uvs_round_to_even_and_preserve_every_finite_value)
 {
     for (uint32_t h = 0; h < 65536; ++h)

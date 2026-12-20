@@ -35,12 +35,11 @@ namespace RenderScene
 
     inline uint32_t PackOctNormal(float x, float y, float z)
     {
-        const float len = std::sqrt(x * x + y * y + z * z);
-        if (!std::isfinite(len) || len <= 1e-8f)
+        // Octahedral projection cancels the Euclidean length. Preserve
+        // the degenerate-vector cutoff without normalizing twice.
+        const float length2 = x*x + y*y + z*z;
+        if (!std::isfinite(length2) || length2 <= 1e-16f)
             return 0x7fff7fffu;
-        x /= len;
-        y /= len;
-        z /= len;
         const float inv = 1.0f / (std::abs(x) + std::abs(y) + std::abs(z));
         float ox = x * inv;
         float oy = y * inv;

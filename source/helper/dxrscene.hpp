@@ -819,7 +819,7 @@ namespace DxrScene
             float deviation = 0;
             uint32_t unusedSince = 0;
             uint32_t instanceMasks = 0; // conservative union for in-place BLAS updates
-            std::vector<uint32_t> normals; // 1 octahedral uint32 per triangle
+            std::vector<uint32_t> normals; // Static faces only. Skinning writes posed faces directly on the GPU.
             std::vector<uint32_t> uvs; // UV triples followed by optional colors and tangent frames
             bool colors = false, tangents = false;
             uint32_t smoothOffset = 0;
@@ -2174,11 +2174,11 @@ namespace DxrScene
             const auto* vertColors = hasColors ? reinterpret_cast<const uint32_t*>(data + vertexBytes + indexBytes +
                 (hasUvs ? uint64_t(mesh.Vertices) * sizeof(uint32_t) : 0)) : nullptr;
             const uint32_t triCount = mesh.Indices / 3;
-            std::vector<uint32_t> normals(triCount);
+            std::vector<uint32_t> normals(dynamic ? 0u : triCount);
             // Bound sampling metadata independently of the BLAS size. The full
             // mesh remains visible to all rays, including the cosine estimator.
             std::vector<EmitterTriangle> guides;
-            float guideAreas[16]{};
+            float guideAreas2[16]{};
             // Four direct-mapped opaque face candidates per rigid mesh.
             // Keep the original three positions, without normal or UV quantisation.
             float blockers[4][9]{}, areas[4]{};
@@ -2190,7 +2190,8 @@ namespace DxrScene
                 reinterpret_cast<const uint32_t*>(data + vertexBytes + indexBytes +
                     uint64_t(mesh.Vertices)*4*(int(hasUvs)+int(hasColors))) : nullptr;
             // Density is indexed backwards from UV0. Keep all other stream offsets relative to UV0.
-            std::vector<uint32_t> attributes(triCount + smoothBase + (smooth ? triCount * 3u : 0u), 0u);
+            const uint32_t poseIndices = triCount + smoothBase + (smooth ? mesh.Indices : 0u);
+            std::vector<uint32_t> attributes(poseIndices + (dynamic ? mesh.Indices : 0u), 0u);
             auto* uvs = attributes.data() + triCount;
             for (uint32_t t = 0; t < triCount; ++t)
             {
@@ -2203,39 +2204,6 @@ namespace DxrScene
                     // skinning pass. Reject this mesh without a budget retry.
                     requiredBytes = UINT32_MAX;
                     return false;
-                }
-                const float* p0 = verts + i0 * 3;
-                const float* p1 = verts + i1 * 3;
-                const float* p2 = verts + i2 * 3;
-                const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
-                const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
-                normals[t] = Protocol::PackOctNormal(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
-                if (!dynamic && !cutout && !emissive && !storefront)
-                {
-                    const float x = uy*vz-uz*vy, y = uz*vx-ux*vz, z = ux*vy-uy*vx;
-                    const float area2 = x*x+y*y+z*z;
-                    const unsigned bin = t & 3u;
-                    if (area2 > 0.04f && area2 > areas[bin] && std::isfinite(area2))
-                    {
-                        areas[bin] = area2;
-                        std::memcpy(blockers[bin], p0, 12);
-                        std::memcpy(blockers[bin]+3, p1, 12);
-                        std::memcpy(blockers[bin]+6, p2, 12);
-                        hasBlockers = true;
-                    }
-                }
-                if (emissive && !dynamic && !storefront && hasUvs)
-                {
-                    const EmitterTriangle tri{ {p0[0],p0[1],p0[2]}, {ux,uy,uz}, {vx,vy,vz} };
-                    const float area = tri.Area();
-                    const auto smallest = std::min_element(std::begin(guideAreas), std::end(guideAreas));
-                    if (std::isfinite(area) && area > *smallest)
-                    {
-                        const auto at = size_t(smallest - guideAreas);
-                        if (at == guides.size()) guides.push_back(tri);
-                        else guides[at] = tri;
-                        *smallest = area;
-                    }
                 }
                 if (vertUvs)
                 {
@@ -2257,21 +2225,65 @@ namespace DxrScene
                     uvs[c + 1] = vertColors[i1];
                     uvs[c + 2] = vertColors[i2];
                 }
+                if (dynamic)
+                {
+                    // Relative offsets to per-vertex motion survive repacking.
+                    // Write them here while the validated indices are hot.
+                    auto* dst = attributes.data() + poseIndices + t*3u;
+                    dst[0] = poseIndices + 2u*(mesh.Vertices-i0);
+                    dst[1] = poseIndices + 2u*(mesh.Vertices-i1);
+                    dst[2] = poseIndices + 2u*(mesh.Vertices-i2);
+                    if (!vertUvs) continue;
+                }
+                const float* p0 = verts + i0 * 3;
+                const float* p1 = verts + i1 * 3;
+                const float* p2 = verts + i2 * 3;
+                const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+                const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+                const float nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx;
+                const float area2 = nx*nx + ny*ny + nz*nz;
+                if (!dynamic) normals[t] = Protocol::PackOctNormal(nx,ny,nz);
+                if (!dynamic && !cutout && !emissive && !storefront)
+                {
+                    const unsigned bin = t & 3u;
+                    if (area2 > 0.04f && area2 > areas[bin] && std::isfinite(area2))
+                    {
+                        areas[bin] = area2;
+                        std::memcpy(blockers[bin], p0, 12);
+                        std::memcpy(blockers[bin]+3, p1, 12);
+                        std::memcpy(blockers[bin]+6, p2, 12);
+                        hasBlockers = true;
+                    }
+                }
+                if (emissive && !dynamic && !storefront && hasUvs)
+                {
+                    const auto smallest = std::min_element(std::begin(guideAreas2),std::end(guideAreas2));
+                    if (std::isfinite(area2) && area2 > *smallest)
+                    {
+                        const EmitterTriangle tri{ {p0[0],p0[1],p0[2]}, {ux,uy,uz}, {vx,vy,vz} };
+                        const auto at = size_t(smallest - guideAreas2);
+                        if (at == guides.size()) guides.push_back(tri);
+                        else guides[at] = tri;
+                        *smallest = area2;
+                    }
+                }
                 if (vertUvs)
                 {
-                    const float du = uvChannel(vertUvs[i1]) - uvChannel(vertUvs[i0]);
-                    const float dv = uvChannel(vertUvs[i1] >> 16) - uvChannel(vertUvs[i0] >> 16);
-                    const float eu = uvChannel(vertUvs[i2]) - uvChannel(vertUvs[i0]);
-                    const float ev = uvChannel(vertUvs[i2] >> 16) - uvChannel(vertUvs[i0] >> 16);
-                    const float nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx;
-                    const float area = std::sqrt(nx*nx + ny*ny + nz*nz);
+                    const float u0 = uvChannel(vertUvs[i0]), v0 = uvChannel(vertUvs[i0] >> 16);
+                    const float du = uvChannel(vertUvs[i1]) - u0;
+                    const float dv = uvChannel(vertUvs[i1] >> 16) - v0;
+                    const float eu = uvChannel(vertUvs[i2]) - u0;
+                    const float ev = uvChannel(vertUvs[i2] >> 16) - v0;
+                    const float det = du*ev - dv*eu;
+                    const float area = std::sqrt(area2);
                     if (area > 1e-10f)
                     {
-                        const float scale = std::sqrt(std::abs(du*ev-dv*eu)/area);
+                        const float scale = std::sqrt(std::abs(det)/area);
                         if (std::isfinite(scale)) std::memcpy(&attributes[triCount-1-t], &scale, sizeof(scale));
                     }
-                    if (!tangents) continue;
-                    const float sign = du * ev < dv * eu ? -1.0f : 1.0f;
+                    // Match the degenerate-UV fallback in dxrskin.hlsl.
+                    if (!tangents || !std::isfinite(det) || std::abs(det) <= 1e-10f) continue;
+                    const float sign = det < 0.f ? -1.0f : 1.0f;
                     uvs[tangentBase + t * 2] = Protocol::PackOctNormal(sign*(ux*ev-vx*dv), sign*(uy*ev-vy*dv), sign*(uz*ev-vz*dv));
                     uvs[tangentBase + t * 2 + 1] = Protocol::PackOctNormal(sign*(vx*du-ux*eu), sign*(vy*du-uy*eu), sign*(vz*du-uz*eu));
                 }
@@ -2379,22 +2391,11 @@ namespace DxrScene
             if (!dynamic && (shared->Frame.SceneEpoch & Protocol::RasterEpoch))
             {
                 const auto first = attributes.size();
-                entry.rasterOffset = uint32_t(entry.normals.size() + first);
+                entry.rasterOffset = uint32_t(triCount + first);
                 attributes.resize(first + (vertexBytes + indexBytes) / 4);
                 std::memcpy(attributes.data()+first,data,vertexBytes+indexBytes);
             }
-            if (poseFlags & Bottom::PoseDelta)
-            {
-                // Index the per-vertex motion stream backwards from this static
-                // table. Repacking then needs no fixups or per-refit index copy.
-                entry.poseIndices = uint32_t(attributes.size());
-                attributes.reserve(attributes.size()+mesh.Indices);
-                for (uint32_t k = 0; k < mesh.Indices; ++k)
-                {
-                    uint32_t vertex = idx[k] < mesh.Vertices ? idx[k] : 0u;
-                    attributes.push_back(entry.poseIndices + 2u*(mesh.Vertices-vertex));
-                }
-            }
+            if (dynamic) entry.poseIndices = poseIndices;
             entry.uvs = std::move(attributes);
             entry.colors = hasColors;
             entry.smoothOffset = smooth ? smoothBase : 0u;
@@ -3622,7 +3623,7 @@ namespace DxrScene
                         ++staticBoxes;
                     }
                 }
-                const auto tris = static_cast<uint32_t>(bottom.normals.size());
+                const auto tris = bottom.indices / 3u;
                 // Only propose emitters reachable by GatherEmission. A layer,
                 // thin sheet or detail page can retain the material flag after
                 // its instance mask has excluded it from the emitter TLAS.
