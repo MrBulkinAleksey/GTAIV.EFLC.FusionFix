@@ -2030,6 +2030,8 @@ namespace
             (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections) != 0))
             Log("Stable upscaling after a transfer failure, retrying DXR");
         lastPrepared = helper.shared->Prepared != 0;
+        if (helper.shared->HudLess && !lastPrepared)
+            RetryGeneration();
         // Do not reset the retry count just for a successful Configure: the following Evaluate can still stall.
         if ((configureRetries || restarts) && ++successfulEvaluations >= 60)
         {
@@ -2858,7 +2860,9 @@ export namespace Upscaler
             return false;
         Textures outputs{};
         outputs[size_t(Protocol::Texture::Generated)] = generated;
-        return bridge->SubmitOutputs(outputs, value, afterPost);
+        if (bridge->SubmitOutputs(outputs, value, afterPost)) return true;
+        RetryGeneration();
+        return false;
     }
 
     // The frame PostGenerate posted won't be taken

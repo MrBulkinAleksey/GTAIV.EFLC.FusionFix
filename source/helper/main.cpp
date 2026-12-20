@@ -1075,6 +1075,7 @@ namespace
         bool swapChainReset = false;
         bool swapChainEnabled = false;              // generating, as configured last
         std::atomic<uint32_t> callbackOk{0}, callbackReset{0}, callbackFailed{0};
+        std::atomic<bool> callbackRejected{false};
 
         // The versions of an effect the runtime has for this GPU, logged
         uint64_t LogVersions(uint64_t createDescType, const char* effect)
@@ -1411,6 +1412,12 @@ namespace
             return true;
         }
 
+        // Keep delivery of a failure independent of the 300-frame statistics.
+        bool ConsumeCallbackFailure()
+        {
+            return callbackRejected.exchange(false);
+        }
+
         struct CallbackCounts
         {
             uint32_t ok, reset, failed;
@@ -1438,7 +1445,11 @@ namespace
                 cmd->ResourceBarrier(1, &barrier);
             const bool reset = params->reset;
             auto result = f.functions.Dispatch(&f.frameGeneration, &params->header);
-            if (result != FFX_API_RETURN_OK) ++f.callbackFailed;
+            if (result != FFX_API_RETURN_OK)
+            {
+                ++f.callbackFailed;
+                f.callbackRejected = true;
+            }
             else if (reset) ++f.callbackReset;
             else ++f.callbackOk;
             std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
@@ -1539,6 +1550,8 @@ namespace
             amdSwapChain = nullptr;
             swapChainHudLess = nullptr;
             swapChainEnabled = swapChainReset = false;
+            callbackRejected = false;
+            TakeCallbackCounts();
         }
 
         void ReleaseFrameGeneration()
@@ -2972,10 +2985,13 @@ namespace
                 generate = false;
                 configured = fsr.ConfigureGeneration(false, shared.FrameId, nullptr);
             }
-            if (shared.PresentGenerate) RecordGeneration("Present", prepared, generate);
-            shared.GenerationAccepted = generate;
             if (configured) display.ShowAmd(job, generate);
             else display.RejectAmd(job);
+            // Configure can succeed and the SDK dispatch inside Present still fail.
+            // Retire the inputs normally and let the game retry interpolation alone.
+            const bool accepted = generate && !fsr.ConsumeCallbackFailure();
+            shared.GenerationAccepted = accepted;
+            if (shared.PresentGenerate) RecordGeneration("Present", prepared, accepted);
             return CheckPresentation();
         }
 

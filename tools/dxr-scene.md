@@ -394,6 +394,8 @@ For the shader changes, compare `classify` and `shading and history` on the same
 
 The helper logs local DXGI usage and budget with its 300-frame GPU averages. These samples cover the helper process only and can miss allocation peaks between reports. For AMD presentation, compare accepted generation requests with SDK callback dispatches. Successful dispatches, resets and failures are separate counts. They measure work submitted to the SDK and cannot confirm the number of frames actually displayed.
 
+A failed interpolation preparation, AMD callback dispatch or generated output copy suspends interpolation for two seconds. Check that the rendered frame continues to appear and that the first successful interpolation after recovery resets history. A failure of Present itself still hands presentation back to the game. Compare menu entry, returning to gameplay and a camera cut with both helper pacing modes.
+
 ## Comparing DXR costs on one build
 
 Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each active bit disables a path. Add the values to combine them. The default is 0. Use 27 to disable the first four paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch, 458752 for the fifth batch, 3670016 for the sixth batch, 29360128 for the seventh batch, 234881024 for the eighth batch, 805306368 for the ninth batch, 1073741824 for texture slot reuse or 2147483647 for all selectable paths. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
