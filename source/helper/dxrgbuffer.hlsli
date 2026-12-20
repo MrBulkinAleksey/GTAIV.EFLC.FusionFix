@@ -143,9 +143,9 @@ float3 ReceiverNormal(uint packed, float3 host)
     return normalize(host + sceneNormal * max(0.0, 0.85 - alignment));
 }
 
-float ReceiverGlossRoughness(uint packed)
+uint ReceiverRoughnessByte(uint packed)
 {
-    return float((packed >> 22u) & 255u) / 255.0;
+    return (packed >> 22u) & 255u;
 }
 
 bool HasIndirectReceivers()

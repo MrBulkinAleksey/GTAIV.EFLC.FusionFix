@@ -22,46 +22,9 @@ void StoreFilledReflection(uint2 texel, float rough, float viewDepth, float2 nor
         PackGuideRoughness(rough, dynamicTap, hit && transientTap));
 }
 
-void FillCheckerTexel(uint2 texel, int2 pixel, float rough)
+int2 CheckerOffset(int i)
 {
-    bool valid;
-    const float3 relativePos = RelativeWorldAt(pixel, valid);
-    if (!valid) return;
-    const float viewDepth = dot(worldToClip[3].xyz, relativePos);
-    if (viewDepth <= 0.01 || viewDepth > 65000.0) return;
-    const float tolerance = max(0.08, 0.02 * viewDepth);
-
-    float3 sum = 0.0, sharpSum = 0.0;
-    float total = 0.0, hitSum = 0.0, hitWeight = 0.0;
-    float2 normal = 0.0;
-    bool dynamicTap = false, transientTap = false;
-    [unroll]
-    for (int i = 0; i < 4; ++i)
-    {
-        const int2 offset = i < 2 ? int2(i * 2 - 1, 0) : int2(0, i * 2 - 5);
-        const int2 tap = int2(texel) + offset;
-        if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
-        if (reflectionMotion[tap].w < 0.0) continue;
-        const float4 value = outputReflection[tap];
-        const float4 guide = reflectionGuide[tap];
-        if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(GuideRoughness(guide.w) - rough) > 0.12 || !all(isfinite(value))) continue;
-        if (total == 0.0) normal = guide.xy;
-        total += 1.0;
-        if (guide.z > 0.0)
-        {
-            dynamicTap = dynamicTap || guide.w < 0.0;
-            transientTap = transientTap || guide.w < -1.0;
-            sum += value.rgb;
-            // Only mirror taps can carry this layer. Allow FP16 rounding
-            // of the guide around the paint cutoff.
-            if (GuideRoughness(guide.w) < 0.201) sharpSum += SharpRadiance(tap);
-            hitSum += guide.z;
-            hitWeight += 1.0;
-        }
-    }
-    if (total <= 0.0) return;
-    const bool hit = hitWeight * 2.0 >= total;
-    StoreFilledReflection(texel, rough, viewDepth, normal, hit, hitWeight, hitSum, sum, sharpSum, dynamicTap, transientTap);
+    return i < 2 ? int2(i * 2 - 1, 0) : int2(0, i * 2 - 5);
 }
 
 [numthreads(8, 8, 1)]
@@ -69,26 +32,15 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
 {
     if (!RemapTile(id)) return;
     if (any(id.xy >= renderSize)) return;
-    const int stride = -int(reflectionMotion[id.xy].w);
+    const float4 request = reflectionMotion[id.xy];
+    const int stride = -int(request.w);
     if (stride <= 0) return;
-    const int2 pixel = int2(id.xy);
-    const uint receiver = rasterSurfaces[SurfaceIndex(id.xy)];
-    if (!(receiver & ReflectSurface)) return;
-    const float rough = ReceiverGlossRoughness(receiver);
-
-    if (stride == 1)
-    {
-        FillCheckerTexel(id.xy, pixel, rough);
-        return;
-    }
-
-    bool valid;
-    const float3 relativePos = RelativeWorldAt(pixel, valid);
-    if (!valid) return;
-    const float viewDepth = dot(worldToClip[3].xyz, relativePos);
-    if (viewDepth <= 0.01 || viewDepth > 65000.0) return;
+    const float rough = request.x / 255.0;
+    const float viewDepth = request.y;
     const float tolerance = max(0.08, 0.02 * viewDepth);
 
+    // A checker hole has four equal axial taps. A sparse lattice uses
+    // bilinear weights at its four corners. Both read traced pixels only.
     const int2 base = int2(id.xy) & ~(stride - 1);
     const float2 f = float2(int2(id.xy) - base) / float(stride);
     float3 sum = 0.0, sharpSum = 0.0;
@@ -99,10 +51,10 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
     for (int i = 0; i < 4; ++i)
     {
         const int2 corner = int2(i & 1, i >> 1);
-        const int2 tap = base + corner * stride;
+        const int2 tap = stride == 1 ? int2(id.xy) + CheckerOffset(i) : base + corner * stride;
         const float2 weights = lerp(1.0 - f, f, float2(corner));
-        const float weight = weights.x * weights.y;
-        if (weight <= 0.0 || any(tap >= int2(renderSize))) continue;
+        const float weight = stride == 1 ? 1.0 : weights.x * weights.y;
+        if (weight <= 0.0 || any(tap < 0) || any(tap >= int2(renderSize))) continue;
         if (reflectionMotion[tap].w < 0.0) continue;
         const float4 value = outputReflection[tap];
         const float4 guide = reflectionGuide[tap];
@@ -218,7 +170,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             [unroll]
             for (int j = 0; j < 4; ++j)
             {
-                const int2 side = j < 2 ? int2(j * 2 - 1, 0) : int2(0, j * 2 - 5);
+                const int2 side = CheckerOffset(j);
                 const int2 tap = int2(coord) + side;
                 const int slot = centreIndex + side.y * 10 + side.x;
                 if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
@@ -502,7 +454,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     }
     if (debugView == 7u)
     {
-        outputReflection[coord] = float4(displacement.xyz, depthC);
+        outputReflection[coord] = float4(displacement.w < 0.0 ? 0.0 : displacement.xyz, depthC);
         return;
     }
     if (debugView == 6u)

@@ -382,7 +382,8 @@ void GatherReflection(uint3 id, out ReflectionJob job)
 
     const float3 normal = ReceiverNormal(receiver,FacingGBufferNormal(pixel,relativePos));
     const float4 material = gbufferSpecular[pixel];
-    const float rough = ReceiverGlossRoughness(receiver);
+    const uint roughnessByte = ReceiverRoughnessByte(receiver);
+    const float rough = float(roughnessByte) / 255.0;
 
     ReflectionHistoryTap history = (ReflectionHistoryTap)0;
     uint tileRate = 0u;
@@ -487,7 +488,9 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     if (!(qualityFlags & DisablePaintGlassSky) && paint && mirror && dist < 4.0) skip = 0;
     if (skip != 0)
     {
-        StoreTrace(id.xy,0.0,0.0,float4(0,0,0,-float(skip)),0u);
+        // Negative w reserves this vector for Fill. Preserve the exact
+        // roughness byte and the same half-float depth as traced neighbours.
+        StoreTrace(id.xy,0.0,0.0,float4(roughnessByte,viewDepth,0,-float(skip)),0u);
         return;
     }
 
