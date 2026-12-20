@@ -171,19 +171,19 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
 void TileArgs()
 {
     const uint count = workList[0];
-    dispatchArgs[0] = min(count, 256u);
-    dispatchArgs[1] = (count + 255u) / 256u;
+    dispatchArgs[0] = TileDispatchWidth(count);
+    dispatchArgs[1] = TileDispatchHeight(count);
     dispatchArgs[2] = 1u;
     const uint wet = workList[WATER_TILE_COUNT];
-    dispatchArgs[3] = min(wet, 256u);
-    dispatchArgs[4] = (wet + 255u) / 256u;
+    dispatchArgs[3] = TileDispatchWidth(wet);
+    dispatchArgs[4] = TileDispatchHeight(wet);
     dispatchArgs[5] = 1u;
 }
 
 bool RemapTile(inout uint3 id)
 {
     if ((flags & FlagTiles) == 0u) return true;
-    const uint index = (id.y >> 3) * 256u + (id.x >> 3);
+    const uint index = TileListIndex(id.x >> 3, id.y >> 3);
     if (index >= workList[0]) return false;
     const uint tile = workList[WORK_LIST_HEADER + index];
     id.xy = uint2(tile & 65535u, tile >> 16) * 8u + (id.xy & 7u);

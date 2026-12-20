@@ -451,7 +451,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
 {
     if (waterHistory & 2u)
     {
-        const uint index = (id.y >> 3) * 256u + (id.x >> 3);
+        const uint index = TileListIndex(id.x >> 3, id.y >> 3);
         if (index >= workList[WATER_TILE_COUNT]) return;
         const uint tile = workList[WaterTileBase() + index];
         id.xy = uint2(tile & 65535u, tile >> 16) * 8u + (id.xy & 7u);

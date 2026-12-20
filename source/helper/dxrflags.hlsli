@@ -19,6 +19,25 @@ static DXR_SHARED const DXR_UINT MirrorSlots = 262144u;
 static DXR_SHARED const DXR_UINT EventCount = 86u;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
 
+// A single row avoids dummy groups in every indirect pass. Larger lists
+// use the fixed pitch. In the single row case the Y term is always zero.
+static DXR_SHARED const DXR_UINT TileRowPitch = 256u;
+
+DXR_SHARED DXR_UINT TileDispatchWidth(DXR_UINT count)
+{
+    return count <= 65535u ? count : TileRowPitch;
+}
+
+DXR_SHARED DXR_UINT TileDispatchHeight(DXR_UINT count)
+{
+    return count <= 65535u ? 1u : (count + TileRowPitch - 1u) / TileRowPitch;
+}
+
+DXR_SHARED DXR_UINT TileListIndex(DXR_UINT groupX, DXR_UINT groupY)
+{
+    return groupY * TileRowPitch + groupX;
+}
+
 // RayTracingQualityDisable (qualityFlags). Gaps belong to host-only options.
 static DXR_SHARED const DXR_UINT DisableProbeReturn = 1u << 0;
 static DXR_SHARED const DXR_UINT DisableVehicleTransmission = 1u << 1;

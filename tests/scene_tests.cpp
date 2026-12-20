@@ -77,6 +77,22 @@ static_assert(DxrReflections::DisableSignWeights == RS::PerfDisable::SignWeights
 static_assert(DxrReflections::DisableLightingStores == RS::PerfDisable::LightingStores);
 static_assert(DxrReflections::DisableLightingTaps == RS::PerfDisable::LightingTaps);
 
+TEST(indirect_tiles_cover_the_list_without_padding_small_dispatches)
+{
+    using namespace DxrReflections;
+    for (unsigned count : {0u,1u,255u,256u,257u,16000u,65535u,65536u,65537u,129600u,4194304u})
+    {
+        const auto w = TileDispatchWidth(count);
+        const auto h = TileDispatchHeight(count);
+        CHECK(w <= 65535u && h <= 65535u);
+        CHECK(w*h >= count && w*h-count < TileRowPitch);
+        if (count <= 65535u) CHECK(w*h == count);
+        if (!count) continue;
+        CHECK(TileListIndex((count-1)%w,(count-1)/w) == count-1);
+        if (h > 1) CHECK(TileListIndex(0,1) == w);
+    }
+}
+
 TEST(lighting_history_matches_rotating_pixel_centres_and_odd_edges)
 {
     using DxrReflections::LightingCoordinate;
