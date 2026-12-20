@@ -269,7 +269,7 @@ bool TrimDetail()
         auto it=detail.pages.find(id);
         auto& page=it->second;
         detail.reclaim-=(std::min)(detail.reclaim,page.bytes);
-        RetireResource(std::move(page.result));
+        RetireResource(std::move(page.result),page.bytes);
         FreeWords(page.triangleOffset,page.Words());
         detail.bytes-=page.bytes;
         residentBytes-=page.bytes;

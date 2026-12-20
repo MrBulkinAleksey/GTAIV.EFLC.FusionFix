@@ -924,25 +924,38 @@ namespace DxrScene
         struct RetiredResource
         {
             ComPtr<ID3D12Resource> resource;
-            uint64_t readyFence = 0;
+            uint64_t readyFence, bytes;
         };
         std::vector<RetiredResource> retired;
+        uint64_t pendingReleaseBytes = 0;
+        uint32_t pendingUnknown = 0;
 
-        void RetireResource(ComPtr<ID3D12Resource> res)
+        void RetireResource(ComPtr<ID3D12Resource> res, uint64_t bytes)
         {
             if (!res) return;
             // This submission follows the last direct frame (including its async
             // join), or waits for it on the compute queue. Its own fence survives
             // replacement of the host's shared fences during reconfiguration.
-            retired.push_back({ std::move(res), fenceValue + 1 });
+            retired.push_back({ std::move(res), fenceValue + 1, bytes });
+            if (bytes == UINT64_MAX) ++pendingUnknown;
+            else pendingReleaseBytes += bytes;
         }
 
-        void ReclaimRetired()
+        uint32_t ReclaimRetired()
         {
-            if (retired.empty() || !fence) return;
-            const uint64_t done = fence->GetCompletedValue();
-            if (done == UINT64_MAX) return;
-            std::erase_if(retired, [done](const RetiredResource& r) { return r.readyFence <= done; });
+            // BeginPacket just checked the fence, including device removal.
+            // Retirements are appended in submission order, so only a prefix
+            // can be ready and no further driver query is needed.
+            auto first = retired.begin();
+            while (first != retired.end() && first->readyFence <= lastObservedCompletion)
+            {
+                if (first->bytes == UINT64_MAX) --pendingUnknown;
+                else pendingReleaseBytes -= first->bytes;
+                ++first;
+            }
+            const auto count = uint32_t(first-retired.begin());
+            if (count) retired.erase(retired.begin(),first);
+            return count;
         }
         ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload;
         static constexpr UINT SubsetCapacity = 2048;
@@ -1894,7 +1907,8 @@ namespace DxrScene
                 }
                 else ++failedTextureUploads;
                 staticTexturesChanged |= staticTextures[index];
-                RetireResource(std::move(bindlessTextures[index]));
+                const auto oldBytes = textures.slots[index].allocation;
+                RetireResource(std::move(bindlessTextures[index]),oldBytes ? oldBytes : UINT64_MAX);
                 bindlessFormats[index] = tex ? viewFormat : DXGI_FORMAT_UNKNOWN;
                 bindlessTextures[index] = std::move(tex);
                 ++bindlessSlotVersions[index];
@@ -2525,9 +2539,9 @@ namespace DxrScene
         // reporting window. Unrelated stage peaks can occur on different frames.
         struct BuildStages
         {
-            LARGE_INTEGER begin, packet, residency, textures, geometry, instances, end;
+            LARGE_INTEGER begin, packet, reclaimed, residency, textures, geometry, instances, end;
             uint64_t wait;
-            uint32_t frame, textureBytes, meshes, refits;
+            uint32_t frame, textureBytes, meshes, refits, releases;
         } slowest{};
         uint64_t buildTicks = 0, maxBuildTicks = 0;
         uint32_t buildCount = 0;
@@ -2619,7 +2633,7 @@ namespace DxrScene
                     migratedBytes += plan.copyBytes;
                     ++attributeGrows;
                 }
-                RetireResource(std::move(normalBuffer));
+                RetireResource(std::move(normalBuffer),normalCapacityBytes);
                 normalBuffer = std::move(next);
                 normalCapacityBytes = plan.capacity;
             }
@@ -2716,12 +2730,12 @@ namespace DxrScene
                 for (const auto& r : p.staging) transient += bytes(r);
             }
             const auto texMem = bytes(texturePool) + atlasBytes + textures.allocated;
-            const auto total = residentBytes + texMem + normalCapacityBytes + scratch + tables + uploads + transient;
+            const auto total = residentBytes + texMem + normalCapacityBytes + scratch + tables + uploads + transient + pendingReleaseBytes;
             peakBytes = (std::max)(peakBytes, total);
             if (!sampleStart) sampleStart = now;
             if (now < nextLog) return;
-            if (textures.unknown)
-                log("DXR texture allocation size missing for %u slots, scene estimate incomplete",textures.unknown);
+            if (textures.unknown || pendingUnknown)
+                log("DXR texture allocation size missing for %u textures, scene estimate incomplete",textures.unknown+pendingUnknown);
             if (failedTextureUploads)
             {
                 log("DXR texture upload failures: %u slots cleared",failedTextureUploads);
@@ -2729,9 +2743,9 @@ namespace DxrScene
             }
             constexpr double mib = 1048576.0;
             const double seconds = double(now - sampleStart) * 0.001;
-            log("DXR scene buffers MiB (estimated, includes uploads): %.1f peak %.1f, BLAS %.1f textures %.1f attributes %.1f TLAS/meta %.1f scratch %.1f uploads %.1f transient %.1f, attribute copies %.1f MiB, repacks %u, evictions %.1f/s",
+            log("DXR scene buffers MiB (estimated, includes uploads): %.1f peak %.1f, BLAS %.1f textures %.1f attributes %.1f TLAS/meta %.1f scratch %.1f uploads %.1f transient %.1f pending release %.1f, attribute copies %.1f MiB, repacks %u, evictions %.1f/s",
                 total/mib, peakBytes/mib, residentBytes/mib, texMem/mib, normalCapacityBytes/mib, tables/mib,
-                scratch/mib, uploads/mib, transient/mib, attributeUploads/mib, repacks, seconds > 0 ? evictions/seconds : 0.0);
+                scratch/mib, uploads/mib, transient/mib, pendingReleaseBytes/mib, attributeUploads/mib, repacks, seconds > 0 ? evictions/seconds : 0.0);
             LARGE_INTEGER hz{};
             if (QueryPerformanceFrequency(&hz) && buildCount)
                 log("DXR scene CPU (including previous build fence): %u builds, avg %.3f ms, max %.3f ms",
@@ -2741,9 +2755,9 @@ namespace DxrScene
                 const double ms = 1000.0 / hz.QuadPart;
                 const auto& s = slowest;
                 auto span = [ms](LARGE_INTEGER a, LARGE_INTEGER b) { return (b.QuadPart - a.QuadPart) * ms; };
-                log("DXR slowest scene CPU frame %u ms: packet %.3f (wait %.3f), residency %.3f, textures %.3f (%u KiB), "
+                log("DXR slowest scene CPU frame %u ms: packet %.3f (wait %.3f), release %.3f (%u resources), residency %.3f, textures %.3f (%u KiB), "
                     "geometry %.3f (%u new, %u refits), instances %.3f, TLAS and submit %.3f",
-                    s.frame, span(s.begin,s.packet), s.wait*ms, span(s.packet,s.residency),
+                    s.frame, span(s.begin,s.packet), s.wait*ms, span(s.packet,s.reclaimed), s.releases, span(s.reclaimed,s.residency),
                     span(s.residency,s.textures), s.textureBytes/1024, span(s.textures,s.geometry), s.meshes,
                     s.refits, span(s.geometry,s.instances), span(s.instances,s.end));
                 log("DXR scene allocator wait %.3f ms/build, TLAS %u rebuilds, %u updates, %u unchanged",
@@ -2817,8 +2831,8 @@ namespace DxrScene
             if (!releaseJob) return false;
             const bool busy = releaseJob->valid() &&
                 releaseJob->wait_for(std::chrono::seconds(0)) != std::future_status::ready;
-            if (textures.unknown) return false;
-            const auto bytes = residentBytes + textures.allocated + normalCapacityBytes;
+            if (textures.unknown || pendingUnknown) return false;
+            const auto bytes = residentBytes + textures.allocated + normalCapacityBytes + pendingReleaseBytes;
             if (!CanDeferSceneRelease(headroom,bytes,busy)) return false;
             try
             {
@@ -2885,6 +2899,7 @@ namespace DxrScene
             opacitySlots.clear();
             staging.clear();
             retired.clear();
+            pendingReleaseBytes = pendingUnknown = 0;
             const auto geometryDone = GetTickCount64();
             for (uint32_t bi = 0; bi < Protocol::MaxBindlessTextures; ++bi)
             {
@@ -3088,7 +3103,8 @@ namespace DxrScene
             // GPU submission. Wait before touching staging or command allocators.
             if (sparse) BeginPacket();
             QueryPerformanceCounter(&stages.packet);
-            ReclaimRetired();
+            stages.releases = ReclaimRetired();
+            QueryPerformanceCounter(&stages.reclaimed);
             if (scanInstances)
             {
                 const size_t beforeEvict = bottoms.size();
@@ -3112,11 +3128,12 @@ namespace DxrScene
                         retiredStorefrontBytes += bottom.bytes;
                     // This build's fence follows earlier Evaluate calls on the direct queue. Count
                     // these allocations against admission for this batch while they are still alive.
-                    RetireResource(std::move(bottom.result));
+                    // The BLAS estimate already includes both dynamic buffers.
+                    RetireResource(std::move(bottom.result),bottom.bytes);
                     if (bottom.dynamic)
                     {
-                        RetireResource(std::move(bottom.vertexBuffer));
-                        RetireResource(std::move(bottom.indexBuffer));
+                        RetireResource(std::move(bottom.vertexBuffer),0);
+                        RetireResource(std::move(bottom.indexBuffer),0);
                     }
                     FreeWords(bottom.triangleOffset, bottom.Words());
                     ++evictions;
