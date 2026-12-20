@@ -1907,12 +1907,12 @@ namespace
         if (firstDxrPending || (helper.shared && helper.shared->Trace.building))
         {
             firstDxrPending = false;
-            // An abort during DirectTrace creation cannot reach the in-process
+            // An abort while creating a full trace PSO cannot reach the in-process
             // fallback. Never try that shader again in this session.
             if (hasExitCode && helper.shared && helper.shared->Trace.RetryCompact(exitCode,retriedDxrStartup))
             {
                 retriedDxrStartup = compactDxrStartup = true;
-                Log("Helper exited during DirectTrace creation. Retrying once with compact DXR reflections");
+                Log("Helper exited while creating a full reflection pipeline. Retrying once with compact DXR reflections");
             }
             else if (!retriedDxrStartup && helper.shared && helper.shared->Progress == Protocol::EvaluateStage::Lighting &&
                 hasExitCode && exitCode == ERROR_TIMEOUT)

@@ -264,7 +264,7 @@ namespace DxrReflections
             previousNight = 0.f;
             compiler.Cancel();
             pipelineFlags = D3D12_PIPELINE_STATE_FLAG_NONE;
-            compactTrace = coreReady = reflectionReady = clearedReflection = wroteMotion = false;
+            coreReady = reflectionFiltersReady = clearedReflection = wroteMotion = false;
             resetTiles.Reset();
             classify.Reset();
             tileArgs.Reset();
@@ -280,7 +280,8 @@ namespace DxrReflections
             previousGlass = lastPressure = lastFeedback = false;
             psoTrace.Reset();
             psoSorted.Reset();
-            sortedFailed = gridFailed = false;
+            tracePlan = {};
+            gridFailed = false;
             lastPaths = ~0u;
             psoFill.Reset();
             psoTemporal.Reset();
@@ -362,8 +363,9 @@ namespace DxrReflections
                 // Queue both sets on the first frame that needs them. Surface
                 // lighting alone has no dependency on the reflection PSOs.
                 if (!coreReady) coreReady = PrepareCore(log);
-                if (reflections && !reflectionReady) reflectionReady = PrepareReflections(log);
-                if (!coreReady || (reflections && !reflectionReady))
+                auto* trace = reflections ? PrepareTrace(!(disabled & Protocol::PerfDisable::Sort), log) : nullptr;
+                if (reflections && !reflectionFiltersReady) reflectionFiltersReady = PrepareReflectionFilters(log);
+                if (!coreReady || (reflections && (!trace || !reflectionFiltersReady)))
                 {
                     // A zero alpha tells the game to use its original reflection.
                     // Never export stale UAV contents or motion while compiling.
@@ -1370,17 +1372,8 @@ namespace DxrReflections
                 };
                 // Without reflection dispatches retain ordering against the preceding frame.
                 if (!reflections) UavBarrier(cmd, nullptr);
-                bool sorted = false;
-                if (reflections && !directTrace && !compactTrace && !sortedFailed && !(disabled & Protocol::PerfDisable::Sort))
-                {
-                    try { sorted = Pipeline(psoSorted, log, "TraceSorted", DxrTraceSortedShader); }
-                    catch (const std::exception& ex)
-                    {
-                        sortedFailed = true;
-                        log("DXR keeping original lane order: %s", ex.what());
-                    }
-                }
-                dispatch(sorted ? psoSorted.Get() : psoTrace.Get());
+                const bool sorted = trace && trace == psoSorted.Get();
+                dispatch(trace);
                 if (queryHeap)
                     cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 3);
 
@@ -1701,7 +1694,8 @@ namespace DxrReflections
         Protocol::TraceStartup* traceStartup = nullptr;
         uint64_t adapterKey = 0, rootHash = 0;
         bool pipelinesPending = false;
-        bool directTrace = false, compactTrace = false, coreReady = false, reflectionReady = false, clearedReflection = false;
+        Protocol::TracePlan tracePlan;
+        bool directTrace = false, coreReady = false, reflectionFiltersReady = false, clearedReflection = false;
         D3D12_PIPELINE_STATE_FLAGS pipelineFlags = D3D12_PIPELINE_STATE_FLAG_NONE;
         ID3D12Device5* device = nullptr;
         ComPtr<ID3D12RootSignature> rootSig;
@@ -1731,7 +1725,7 @@ namespace DxrReflections
         ComPtr<ID3D12PipelineState> psoSunShadows, psoLocalShadows;
         ComPtr<ID3D12PipelineState> psoDiffuseHits, psoShadeLighting, psoNoBounce;
         ComPtr<ID3D12PipelineState> psoSorted;
-        bool sortedFailed = false, gridFailed = false;
+        bool gridFailed = false;
         UINT lastPaths = ~0u;
         bool giPipelineFailed = false;
         ComPtr<ID3D12DescriptorHeap> srvUavHeap, clearCpuHeap;
@@ -2022,27 +2016,52 @@ namespace DxrReflections
             return ready;
         }
 
-        bool PrepareReflections(LogFunction log)
+        ID3D12PipelineState* PrepareTrace(bool sort, LogFunction log)
         {
-            bool ready = true;
-            if (traceStartup && traceStartup->compact) compactTrace = true;
-            if (!compactTrace)
+            using Variant = Protocol::TraceVariant;
+            for (;;)
             {
+                const auto variant = tracePlan.Select(directTrace, traceStartup && traceStartup->compact, sort, psoSorted.Get() != nullptr);
                 try
                 {
-                    // RADV startup can stall before the full Trace PSO returns.
-                    // Keep the full material model and use ordinary light lists.
-                    if (directTrace) ready &= Pipeline(psoTrace, log, "DirectTrace", DxrDirectTraceShader, traceStartup);
-                    else ready &= Pipeline(psoTrace, log, "Trace", DxrTraceShader);
+                    // Only one unsorted variant can succeed per configuration.
+                    // Keep the previous PSO live while a comparison toggle compiles.
+                    switch (variant)
+                    {
+                    case Variant::Sorted:
+                        return Pipeline(psoSorted, log, "TraceSorted", DxrTraceSortedShader, traceStartup)
+                            ? psoSorted.Get() : psoTrace.Get();
+                    case Variant::Original:
+                        return Pipeline(psoTrace, log, "Trace", DxrTraceShader, traceStartup)
+                            ? psoTrace.Get() : psoSorted.Get();
+                    case Variant::Direct:
+                        return Pipeline(psoTrace, log, "DirectTrace", DxrDirectTraceShader, traceStartup)
+                            ? psoTrace.Get() : nullptr;
+                    case Variant::Compact:
+                        return Pipeline(psoTrace, log, "CompactTrace", DxrCompactTraceShader)
+                            ? psoTrace.Get() : nullptr;
+                    }
                 }
                 catch (const std::runtime_error& ex)
                 {
-                    if (FAILED(device->GetDeviceRemovedReason())) throw;
-                    compactTrace = true;
-                    log("%s. Retrying with compact reflection shading", ex.what());
+                    if (variant == Variant::Compact || FAILED(device->GetDeviceRemovedReason())) throw;
+                    if (variant == Variant::Sorted)
+                    {
+                        tracePlan.sortedFailed = true;
+                        log("DXR keeping original lane order: %s", ex.what());
+                    }
+                    else
+                    {
+                        tracePlan.unsortedFailed = true;
+                        log("%s. %s", ex.what(), psoSorted ? "Keeping sorted reflections" : "Retrying with compact reflection shading");
+                    }
                 }
             }
-            if (compactTrace) ready &= Pipeline(psoTrace, log, "CompactTrace", DxrCompactTraceShader);
+        }
+
+        bool PrepareReflectionFilters(LogFunction log)
+        {
+            bool ready = true;
             ready &= Pipeline(psoFill, log, "FillReflection", DxrFillReflectionShader);
             ready &= Pipeline(psoTemporal, log, "Temporal", DxrTemporalShader);
             ready &= Pipeline(psoFilter, log, "Filter", DxrFilterShader);

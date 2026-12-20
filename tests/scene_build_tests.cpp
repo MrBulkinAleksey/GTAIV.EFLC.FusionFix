@@ -4,7 +4,35 @@
 #include "renderer/acceleration.hpp"
 #include "renderer/trace_startup.hpp"
 
-TEST(scene_abort_during_direct_trace_build_allows_one_compact_start)
+TEST(scene_trace_build_prefers_the_requested_order_and_preserves_driver_overrides)
+{
+    using V = RenderScene::TraceVariant;
+    RenderScene::TracePlan plan;
+    CHECK(plan.Select(false,false,true,false) == V::Sorted);
+    CHECK(plan.Select(false,false,false,true) == V::Original);
+    CHECK(plan.Select(true,false,true,false) == V::Direct);
+    CHECK(plan.Select(true,false,false,false) == V::Direct);
+    CHECK(plan.Select(true,true,true,false) == V::Compact);
+    CHECK(plan.Select(false,true,true,false) == V::Compact);
+}
+
+TEST(scene_trace_build_reuses_a_working_order_before_reducing_quality)
+{
+    using V = RenderScene::TraceVariant;
+    RenderScene::TracePlan plan;
+    plan.sortedFailed = true;
+    CHECK(plan.Select(false,false,true,false) == V::Original);
+    plan.unsortedFailed = true;
+    CHECK(plan.Select(false,false,true,false) == V::Compact);
+
+    plan = {};
+    plan.unsortedFailed = true;
+    CHECK(plan.Select(true,false,true,false) == V::Compact);
+    CHECK(plan.Select(false,false,false,true) == V::Sorted);
+    CHECK(plan.Select(false,false,true,true) == V::Sorted);
+}
+
+TEST(scene_abort_during_full_trace_build_allows_one_compact_start)
 {
     RenderScene::TraceStartup state{};
     CHECK(!state.RetryCompact(3u,false));

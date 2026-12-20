@@ -321,7 +321,9 @@ For timing, turn off `RayTracingRayCounters` and the lens inspection view. Check
 
 ## Checking DXR world startup
 
-The first successful upscale can occur before any DXR pipeline has finished compiling. In the helper log, compare each `DXR driver begin` with its corresponding `DXR driver end`. The rendering thread reports ready pipelines separately. When the adapter name contains RADV, the primary reflection shader uses DirectTrace with the full material model, ordinary lamp lists and no material sorting. Bit 32 therefore has no effect on that path.
+The first successful upscale can occur before any DXR pipeline has finished compiling. In the helper log, compare each `DXR driver begin` with its corresponding `DXR driver end`. The rendering thread reports ready pipelines separately.
+
+A normal reflection startup requests only `TraceSorted`. With bit 32 of `RayTracingPerfDisable` set it requests only `Trace`. Toggle the bit during play and check that `DXR active paths` switches the sorted hits flag once the new pipeline is ready. A working pipeline stays active during the switch. If the driver rejects `TraceSorted` on a healthy device the helper tries `Trace` before reducing quality. When the adapter name contains RADV, the primary reflection shader uses DirectTrace with the full material model, ordinary lamp lists and no material sorting. Bit 32 therefore has no effect on that path.
 
 During warmup the game collects the helper response before it queues the dependent output copy. The helper checks GPU completion and postpones optional GPU instance gathering until the requested pipelines are ready. The `DXR startup GPU complete` line marks the return to normal submission. For stalls, retain both Upscaler and UpscalerHelper logs including UpscalerHelperPrevious if present.
 
@@ -342,7 +344,7 @@ The DRED summary reports query status, the number of inspected command lists and
 
 Use the ASI and helper together from one package (upscaler protocol 36). With only lighting enabled the helper defers reflection pipelines. Enable reflections during play to test their first use. DirectTrace and CompactTrace use base-level cutout filtering for secondary shadow segments to limit shader size. Primary lighting and reflected surface hits still use the projected texture footprint. Distant shadows select the active geometry LOD during a single traversal.
 
-If the process exits with code 3 while creating DirectTrace, the game can restart it once using CompactTrace for the session. Look for `DXR recovery` followed by `DXR startup GPU complete` and regular `DXR GPU` timings. This fallback reduces secondary lighting detail in reflections. It preserves primary lighting and shadows when startup succeeds. A prior startup retry consumes the same allowance. An unrelated startup crash or another failure can still leave the session running with upscaling alone. A running helper and a nonzero upscaler time are insufficient to establish that DXR is active.
+If the process exits with code 3 while creating `TraceSorted`, `Trace` or `DirectTrace`, the game can restart it once using CompactTrace for the session. Look for `DXR recovery` followed by `DXR startup GPU complete` and regular `DXR GPU` timings. This fallback reduces secondary lighting detail in reflections. It preserves primary lighting and shadows when startup succeeds. A prior startup retry consumes the same allowance. An unrelated startup crash or another failure can still leave the session running with upscaling alone. A running helper and a nonzero upscaler time are insufficient to establish that DXR is active.
 
 ## Comparing DXR costs on one build
 
