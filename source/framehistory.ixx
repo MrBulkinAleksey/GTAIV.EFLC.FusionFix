@@ -8,7 +8,6 @@ export module framehistory;
 import common;
 import comvars;
 import temporal;
-import inireload;
 
 // What the effects of a frame share about the frames before it, for any effect that keeps a history (an
 // accumulation, a copy of the scene) and reprojects it: the camera of this scene and of the previous one, cuts
@@ -59,22 +58,6 @@ namespace FrameHistoryDetail
     FrameHistory::Camera previous;
     uint32_t converted = 0;
 
-    // Same threshold as the history of temporal AA: [ANTIALIASING] CameraCutDistance, meters in one frame; read again on
-    // Ctrl+Shift+F10 (IniReload)
-    float cutDistance = 25.0f;
-    float CutDistance()
-    {
-        static const bool registered = []
-        {
-            auto read = [](CIniReader& iniReader) { cutDistance = std::max(iniReader.ReadFloat("ANTIALIASING", "CameraCutDistance", 25.0f), 1.0f); };
-            CIniReader iniReader("");
-            read(iniReader);
-            IniReload::Add(read);
-            return true;
-        }();
-        return cutDistance;
-    }
-
     void Update()
     {
         if (converted == TemporalAA::SceneFrame)
@@ -110,32 +93,14 @@ export namespace FrameHistory
     // False while no camera is known. The same test as temporal AA's own.
     bool IsCameraCut()
     {
-        using namespace TemporalAA;
-        if (!CurrentCamera.Valid)
-            return false;
-        if (!PreviousCamera.Valid || PreviousCamera.Frame + 1 != CurrentCamera.Frame)
-            return true;
-
-        auto current = CurrentCamera.View.Inverse();
-        auto previous = PreviousCamera.View.Inverse();
-        auto dx = current.m[3][0] - previous.m[3][0];
-        auto dy = current.m[3][1] - previous.m[3][1];
-        auto dz = current.m[3][2] - previous.m[3][2];
-        auto distance = FrameHistoryDetail::CutDistance();
-        if (dx * dx + dy * dy + dz * dz > distance * distance)
-            return true;
-
-        // forward vectors more than ~60 degrees apart
-        auto dot = current.m[2][0] * previous.m[2][0] + current.m[2][1] * previous.m[2][1] + current.m[2][2] * previous.m[2][2];
-        return dot < 0.5;
+        return TemporalAA::CurrentCamera.Cut;
     }
 
     // A history stamped with Frame() when it was written (0: none) can be reprojected into this scene: it is from the
     // scene right before, through the same shot of the camera
     bool CanReproject(uint32_t written)
     {
-        auto& camera = Previous();
-        return written != 0 && written + 1 == Frame() && camera.Valid && camera.Frame == written && !IsCameraCut();
+        return TemporalAA::CanReproject(written);
     }
 
     // The projection of this scene is offset by temporal AA (TAA, DLAA or FSR), and their resolve smooths the frame
@@ -149,12 +114,13 @@ export namespace FrameHistory
     // (y down): added to a jitter-free motion vector, it reaches a history that was rendered jittered. 0 without jitter.
     std::array<float, 2> JitterDeltaUV()
     {
-        auto& current = Current();
-        auto& previous = Previous();
-        if (!current.Valid || !previous.Valid || current.Width <= 0 || current.Height <= 0)
+        const auto& current = TemporalAA::CurrentCamera;
+        const auto& previous = TemporalAA::PreviousCamera;
+        if (!current.Valid || !previous.Valid)
             return {};
-        return { (previous.JitterPixels[0] - current.JitterPixels[0]) / static_cast<float>(current.Width),
-                 (previous.JitterPixels[1] - current.JitterPixels[1]) / static_cast<float>(current.Height) };
+        // Each frame has its own pixel size under dynamic resolution.
+        return { (previous.JitterNdc[0] - current.JitterNdc[0]) * -0.5f,
+                 (previous.JitterNdc[1] - current.JitterNdc[1]) *  0.5f };
     }
 
     // Where effects that accumulate over frames look up their screen space noise this frame, in pixels: a pattern read

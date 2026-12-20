@@ -107,19 +107,19 @@ namespace TemporalMath
             return r;
         }
 
-        Matrix Inverse() const
+        bool TryInverse(Matrix& r) const
         {
             // Gauss-Jordan with partial pivoting
             Matrix a = *this;
-            Matrix r = Identity();
+            r = Identity();
             for (int c = 0; c < 4; ++c)
             {
                 int pivot = c;
                 for (int i = c + 1; i < 4; ++i)
                     if (std::abs(a.m[i][c]) > std::abs(a.m[pivot][c]))
                         pivot = i;
-                if (std::abs(a.m[pivot][c]) < 1e-12)
-                    return Identity();
+                if (!std::isfinite(a.m[pivot][c]) || std::abs(a.m[pivot][c]) < 1e-12)
+                    return false;
                 std::swap(a.m[c], a.m[pivot]);
                 std::swap(r.m[c], r.m[pivot]);
                 double inv = 1.0 / a.m[c][c];
@@ -140,7 +140,7 @@ namespace TemporalMath
                     }
                 }
             }
-            return r;
+            return true;
         }
     };
 }
@@ -167,6 +167,7 @@ export namespace TemporalAA
     struct FrameCamera
     {
         TemporalMath::Matrix View;
+        TemporalMath::Matrix InverseView;
         TemporalMath::Matrix Projection;        // as rendered, jittered
         TemporalMath::Matrix ProjectionNoJitter;
         TemporalMath::Matrix ViewProjectionNoJitter;
@@ -179,6 +180,7 @@ export namespace TemporalAA
         int32_t Height = 0;
         uint32_t Frame = 0;
         bool Valid = false;
+        bool Cut = false;
     };
 
     // Filled on the render thread when the G-buffer pass starts
@@ -189,7 +191,7 @@ export namespace TemporalAA
     // floats so that the motion shader never subtracts large world translations.
     void MotionProjections(float* eye, float* current, float* previous, float* jittered = nullptr)
     {
-        const auto world = CurrentCamera.View.Inverse();
+        const auto& world = CurrentCamera.InverseView;
         auto origin = TemporalMath::Matrix::Identity();
         for (int i = 0; i < 3; ++i)
         {
@@ -205,6 +207,11 @@ export namespace TemporalAA
 
     // Render thread frame counter, advanced once per scene
     uint32_t SceneFrame = 0;
+
+    bool CanReproject(uint32_t written)
+    {
+        return written != 0 && CurrentCamera.Valid && !CurrentCamera.Cut && PreviousCamera.Frame == written;
+    }
 
     // Player mesh silhouette shadow map atlas (1024x512 R32F = 8 tiles of 256x256, 1 tile per local/filler light).
     struct PlayerShadowTileRequest
@@ -663,16 +670,20 @@ public:
 
         RenderScale::BeginScene();
 
+        // A missing camera still separates two scenes. Never reuse a pose from before the gap.
+        PreviousCamera = CurrentCamera;
+        auto& camera = CurrentCamera;
+        camera = {};
+        camera.Frame = ++SceneFrame;
         auto viewport = rage::GetCurrentViewport();
         if (!viewport)
+        {
+            NativeRayTracing = false;
+            if (PublishedRT) ClearRayTracing();
+            BeginCapture();
             return;
+        }
 
-        ++SceneFrame;
-
-        if (CurrentCamera.Valid)
-            PreviousCamera = CurrentCamera;
-
-        FrameCamera camera;
         camera.View = TemporalMath::Matrix::From(viewport->mViewMatrix);
         camera.Projection = TemporalMath::Matrix::From(viewport->mProjectionMatrix);
         camera.ProjectionNoJitter = camera.Projection;
@@ -684,7 +695,6 @@ public:
         camera.Near = viewport->mNearClip;
         camera.Far = viewport->mFarClip;
         camera.FovY = viewport->mFov * 0.017453292f;
-        camera.Frame = SceneFrame;
 
         if (viewport->mIsPerspective)
         {
@@ -697,13 +707,16 @@ public:
         camera.JitterPixels[0] = -camera.JitterNdc[0] * 0.5f * static_cast<float>(camera.Width);
         camera.JitterPixels[1] = camera.JitterNdc[1] * 0.5f * static_cast<float>(camera.Height);
         camera.ViewProjectionNoJitter = camera.View * camera.ProjectionNoJitter;
-        camera.Valid = viewport->mIsPerspective && camera.Width > 0 && camera.Height > 0 && camera.Near > 0.0f && camera.Far > camera.Near;
-        CurrentCamera = camera;
+        camera.Valid = viewport->mIsPerspective && camera.Width > 0 && camera.Height > 0 &&
+            camera.Near > 0.0f && camera.Far > camera.Near && std::isfinite(camera.Far) &&
+            std::abs(camera.Projection.m[0][0]) > 1e-8 && std::abs(camera.Projection.m[1][1]) > 1e-8 &&
+            camera.View.TryInverse(camera.InverseView);
+        camera.Cut = camera.Valid && IsCameraCut();
 
         Upscaler::Update();
         const auto mode = GetMode();
         const bool local = mode == Mode::Off || mode == Mode::TAA;
-        NativeRayTracing = local && !RenderScale::IsActive() && Upscaler::IsAvailable(Upscaler::Backend::Native) &&
+        NativeRayTracing = camera.Valid && local && !RenderScale::IsActive() && Upscaler::IsAvailable(Upscaler::Backend::Native) &&
             Upscaler::RayTracingRequested && Upscaler::RayTracingRequested();
         if (local && !NativeRayTracing && PublishedRT)
             ClearRayTracing();
@@ -1344,7 +1357,7 @@ public:
         auto& previous = PreviousCamera.Valid ? PreviousCamera : CurrentCamera;
 
         // current view space -> previous clip space, without jitter
-        auto reproject = camera.View.Inverse() * previous.View * previous.ProjectionNoJitter;
+        const auto reproject = camera.InverseView * previous.ViewProjectionNoJitter;
 
         float constants[7 * 4]{};
         constants[0] = static_cast<float>(camera.Projection.m[0][0]);
@@ -2154,7 +2167,7 @@ public:
         if (!surface)
             return;
 
-        bool historyValid = SteadyFrame != 0 && SteadyFrame + 1 == SceneFrame && PreviousCamera.Valid && !IsCameraCut();
+        bool historyValid = CanReproject(SteadyFrame);
         auto width = static_cast<float>(HistoryWidth);
         auto height = static_cast<float>(HistoryHeight);
         // A neighbourhood more than 2% of the distance deep is an edge
@@ -2312,7 +2325,7 @@ public:
             frame.Sharpness = balanced + hi * (sharpnessByScale[0] - balanced);
         }
         frame.DLSSPreset = static_cast<uint32_t>(nDLSSPreset);
-        frame.Reset = !(UpscalerFrame != 0 && UpscalerFrame + 1 == SceneFrame && PreviousCamera.Valid && !IsCameraCut());
+        frame.Reset = !CanReproject(UpscalerFrame);
 
         // The camera in world space: rows of the inverse view, which looks along -z
         frame.FrameGeneration = !native && FrameGeneration::IsEnabled();
@@ -2322,7 +2335,7 @@ public:
         frame.PresentWindow = native ? nullptr : FrameGeneration::HelperPresentWindow();
         frame.HelperPresent = frame.PresentWindow != nullptr;
         frame.AmdPacing = FrameGeneration::UsesAmdPacing();
-        auto world = CurrentCamera.View.Inverse();
+        const auto& world = CurrentCamera.InverseView;
         auto normalized = [&](int row, float sign, float (&out)[3])
         {
             auto length = std::sqrt(world.m[row][0] * world.m[row][0] + world.m[row][1] * world.m[row][1] + world.m[row][2] * world.m[row][2]);
@@ -2365,7 +2378,9 @@ public:
                 relativeView.m[3][axis] = 0.0;
                 rtInput.EyePosition[axis] = frame.CameraPosition[axis];
             }
-            const auto invVp = (relativeView * CurrentCamera.ProjectionNoJitter).Inverse();
+            TemporalMath::Matrix invVp;
+            if (!(relativeView * CurrentCamera.ProjectionNoJitter).TryInverse(invVp))
+                return false;
             const auto& prevVp = PreviousCamera.Valid ? PreviousCamera.ViewProjectionNoJitter : CurrentCamera.ViewProjectionNoJitter;
             // Fold the current eye into the previous projection in double precision.
             auto toWorld = TemporalMath::Matrix::Identity();
@@ -2723,7 +2738,7 @@ private:
             return false;
 
         // A resolution change recreates the targets, which resets HistoryFrame
-        bool historyValid = HistoryFrame != 0 && HistoryFrame + 1 == SceneFrame && PreviousCamera.Valid && !IsCameraCut();
+        bool historyValid = CanReproject(HistoryFrame);
 
         auto width = static_cast<float>(HistoryWidth);
         auto height = static_cast<float>(HistoryHeight);
@@ -2804,8 +2819,11 @@ public:
     {
         using namespace TemporalAA;
 
-        auto currentInverse = CurrentCamera.View.Inverse();
-        auto previousInverse = PreviousCamera.View.Inverse();
+        if (!PreviousCamera.Valid || PreviousCamera.Frame + 1 != CurrentCamera.Frame)
+            return true;
+
+        const auto& currentInverse = CurrentCamera.InverseView;
+        const auto& previousInverse = PreviousCamera.InverseView;
         auto dx = currentInverse.m[3][0] - previousInverse.m[3][0];
         auto dy = currentInverse.m[3][1] - previousInverse.m[3][1];
         auto dz = currentInverse.m[3][2] - previousInverse.m[3][2];
