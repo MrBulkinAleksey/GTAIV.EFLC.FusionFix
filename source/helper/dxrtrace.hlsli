@@ -350,6 +350,16 @@ struct ReflectionJob
     uint options;
 };
 
+// Gather owns rejected pixels and holes. The shading lane owns all four
+// outputs of a live job, even when sorting moves it to another wave.
+void StoreTrace(uint2 pixel, float4 value, float4 guide, float4 motion, uint sharp)
+{
+    outputReflection[pixel] = value;
+    reflectionGuide[pixel] = guide;
+    reflectionMotion[pixel] = motion;
+    if (passOptions.x) mirrorLayer[pixel] = sharp;
+}
+
 // Keep the traced endpoint and receiver together across the lane reorder.
 // Adaptive sampling runs in original screen order.
 void GatherReflection(uint3 id, out ReflectionJob job)
@@ -357,31 +367,15 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     job = (ReflectionJob)0;
     if (!RemapTile(id)) return;
     if (any(id.xy >= renderSize)) return;
-    reflectionMotion[id.xy] = 0.0;
-    if (passOptions.x) mirrorLayer[id.xy] = 0;
     const uint receiver = rasterSurfaces[SurfaceIndex(id.xy)];
-    if (!(receiver & ReflectSurface))
-    {
-        outputReflection[id.xy] = 0.0;
-        reflectionGuide[id.xy] = 0.0;
-        return;
-    }
     const int2 pixel = int2(id.xy);
-
-    bool valid;
-    const float3 relativePos = RelativeWorldAt(pixel, valid);
-    if (!valid)
-    {
-        outputReflection[id.xy] = 0.0;
-        reflectionGuide[id.xy] = 0.0;
-        return;
-    }
-
+    bool valid = false;
+    float3 relativePos = 0.0;
+    if (receiver & ReflectSurface) relativePos = RelativeWorldAt(pixel, valid);
     const float viewDepth = dot(worldToClip[3].xyz, relativePos);
-    if (viewDepth <= 0.01 || viewDepth > 65000.0)
+    if (!valid || !(viewDepth > 0.01 && viewDepth <= 65000.0))
     {
-        outputReflection[id.xy] = 0.0;
-        reflectionGuide[id.xy] = 0.0;
+        StoreTrace(id.xy,0.0,0.0,0.0,0u);
         return;
     }
 
@@ -496,9 +490,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     if (!(qualityFlags & DisablePaintGlassSky) && paint && mirror && dist < 4.0) skip = 0;
     if (skip != 0)
     {
-        reflectionMotion[id.xy] = float4(0, 0, 0, -float(skip));
-        outputReflection[id.xy] = 0.0;
-        reflectionGuide[id.xy] = 0.0;
+        StoreTrace(id.xy,0.0,0.0,float4(0,0,0,-float(skip)),0u);
         return;
     }
 
@@ -618,8 +610,8 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     }
     else
     {
-        outputReflection[id.xy] = float4(0,0,0,viewDepth);
-        reflectionGuide[id.xy] = float4(PackOctNormal(shading),-1.0,PackGuideRoughness(rough,false,false));
+        StoreTrace(id.xy,float4(0,0,0,viewDepth),
+            float4(PackOctNormal(shading),-1.0,PackGuideRoughness(rough,false,false)),0.0,0u);
     }
 }
 
@@ -629,6 +621,8 @@ void FinishReflection(ReflectionJob job)
     float3 shading = job.shading;
     float viewDepth = job.viewDepth;
     float rough = job.rough;
+    float4 motion = 0.0;
+    uint sharpWord = 0u;
     float hitDist = -1.0;
     bool movingHit = false;
     uint dynamicEmission = 0u;
@@ -650,7 +644,7 @@ void FinishReflection(ReflectionJob job)
         float confidence = 0.0;
         if (solid)
         {
-            reflectionMotion[id.xy] = hit.motion;
+            motion = hit.motion;
             hitDist = hit.t;
             const float3 hitPos = ray.Origin + reflDir * hit.t + hit.paneOffset;
             // The road beside a sill can straddle the car shadow within one
@@ -701,7 +695,7 @@ void FinishReflection(ReflectionJob job)
             // Overlapping channels on the same housing have an ambiguous tag.
             const bool lens = dynamicEmission == SirenTag || (dynamicEmission >= FirstControlTag && dynamicEmission < FirstLampTag) ||
                 (dynamicEmission == 1u && hit.vehicleOwner != 0u);
-            reflectionMotion[id.xy] = float4(float(dynamicEmission), lens ? RadiancePeak(emission.rgb) : 0.0, 0, 0);
+            motion = float4(float(dynamicEmission), lens ? RadiancePeak(emission.rgb) : 0.0, 0, 0);
         }
         float3 sharp = solid && hit.ticker ? radiance : 0.0;
         float3 foregroundEmission = 0.0;
@@ -715,7 +709,7 @@ void FinishReflection(ReflectionJob job)
             if (emission.a <= 0.001 && emissionDistance < hitDist)
             {
                 hitDist = emissionDistance;
-                if (!dynamicEmission) reflectionMotion[id.xy] = 0.0;
+                if (!dynamicEmission) motion = 0.0;
             }
             foregroundEmission = VisibleEmission(radiance,emission,dynamicEmission,confidence);
             radiance *= emission.a;
@@ -745,7 +739,7 @@ void FinishReflection(ReflectionJob job)
                 sharp += reflected * weight;
                 if (hitDist < 0.0 || weight > 0.5)
                 {
-                    if (!dynamicEmission) reflectionMotion[id.xy] = pane.motion;
+                    if (!dynamicEmission) motion = pane.motion;
                     hitDist = pane.t;
                 }
                 movingHit = true;
@@ -761,20 +755,20 @@ void FinishReflection(ReflectionJob job)
         if (passOptions.x && mirror && hitDist > 0.0 && !debugView && any(sharp > 0.0))
         {
             uint3 packed = uint3(round(PackCacheHdr(min(sharp, max(radiance,0.0))) * 1023.0));
-            mirrorLayer[id.xy] = packed.x | (packed.y << 10) | (packed.z << 20);
+            sharpWord = packed.x | (packed.y << 10) | (packed.z << 20);
             radiance = max(0.0, radiance - UnpackCacheHdr(float3(packed) / 1023.0));
         }
         // Pass lens radiance or a source tag through the motion UAV. History
         // stays in scene units so the same colour/depth tests run in view 6.
         if (debugView == 7u)
-            reflectionMotion[id.xy] = float4(emission.rgb, 0);
+            motion = float4(emission.rgb, 0);
         else if (debugView == 6u)
-            reflectionMotion[id.xy] = float4(dynamicEmission ? 1 : 0, 0,
+            motion = float4(dynamicEmission ? 1 : 0, 0,
                 !mappedHit || solid ? 1 : foreground ? 2 : remote > 0.0 ? 3 : 4, 0);
     }
 
-    outputReflection[id.xy] = float4(radiance, viewDepth);
-    reflectionGuide[id.xy] = float4(PackOctNormal(shading), hitDist, PackGuideRoughness(rough, movingHit, dynamicEmission != 0u));
+    StoreTrace(id,float4(radiance,viewDepth),
+        float4(PackOctNormal(shading),hitDist,PackGuideRoughness(rough,movingHit,dynamicEmission != 0u)),motion,sharpWord);
 }
 
 [numthreads(8,8,1)]
@@ -818,7 +812,9 @@ void TraceSorted(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint4 counts = (uint4(materialCounts,materialCounts,materialCounts,materialCounts) >> uint4(0,8,16,24)) & 255u;
     uint first = (bin > 0u ? counts.x : 0u) + (bin > 1u ? counts.y : 0u) + (bin > 2u ? counts.z : 0u);
     if (active) materialOrder[first+rank] = lane;
-    AllMemoryBarrierWithGroupSync();
+    // Only the shared order and job payload cross lanes. UAV writes to
+    // inactive pixels are disjoint from every FinishReflection destination.
+    GroupMemoryBarrierWithGroupSync();
     if (lane < counts.x+counts.y+counts.z+counts.w)
         FinishReflection(reflectionJobs[materialOrder[lane]]);
 }
