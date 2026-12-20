@@ -7785,13 +7785,6 @@ bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
         RadiancePeak(abs(recent.rgb - slow.rgb)) < 0.02;
 }
 
-// Full-precision camera-relative position and normal reproduce the
-// same ray during shading, even at shallow incidence on close surfaces.
-struct PreparedReceiver
-{
-    float3 relative;
-    float3 normal;
-};
 RWStructuredBuffer<PreparedReceiver> preparedReceivers : register(u35);
 static const uint InvalidDiffuseTag = 1u << 18;
 static const uint ScreenDiffuseTag = 1u << 19;
@@ -7833,21 +7826,22 @@ bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
     float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     if (dot(n,relative) > 0.0) n = -n;
     n = ReceiverNormal(packed,n);
+    const bool reuse = CanReuseLighting(cell, pixel, relative, dist, n);
+    if (!reuse)
+    {
+        float3 origin = EyePosition() + (relative + n * max(0.035,dist*0.001));
+        ray = DiffuseRay(cell,origin,n);
+    }
     if (!(qualityFlags & 33554432u))
     {
         PreparedReceiver receiver;
         receiver.relative = relative;
         receiver.normal = n;
+        receiver.direction = ray.Direction;
         preparedReceivers[ReceiverIndex(cell)] = receiver;
     }
-    if (CanReuseLighting(cell, pixel, relative, dist, n))
-    {
-        inactiveTag = ReusedDiffuseTag;
-        return false;
-    }
-    float3 origin = EyePosition() + (relative + n * max(0.035,dist*0.001));
-    ray = DiffuseRay(cell,origin,n);
-    return true;
+    if (reuse) inactiveTag = ReusedDiffuseTag;
+    return !reuse;
 }
 
 // Pack live rays at the front of the tile in direction octants. Keep
@@ -8034,9 +8028,9 @@ bool LoadLightingReceiver(uint2 cell, out LightingReceiver r)
     }
     if (giMode && !(qualityFlags & 33554432u))
     {
-        PreparedReceiver receiver = preparedReceivers[ReceiverIndex(cell)];
-        r.relative = receiver.relative;
-        r.n = receiver.normal;
+        uint index = ReceiverIndex(cell);
+        r.relative = preparedReceivers[index].relative;
+        r.n = preparedReceivers[index].normal;
     }
     else
     {
@@ -8216,7 +8210,13 @@ bool WriteLightingSample(uint3 id)
     uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u);
     [branch] if (DiffuseRayReach() > 0.0)
     {
-        RayDesc ray = DiffuseRay(id.xy,origin,n);
+        RayDesc ray;
+#ifdef DEFERRED_DIFFUSE
+        [branch] if (giMode && !(qualityFlags & 33554432u))
+            ray = DiffuseSegment(origin,preparedReceivers[index].direction);
+        else
+#endif
+            ray = DiffuseRay(id.xy,origin,n);
         CountEvent(4);
         HitInfo hit = (HitInfo)0;
         bool solid = true;

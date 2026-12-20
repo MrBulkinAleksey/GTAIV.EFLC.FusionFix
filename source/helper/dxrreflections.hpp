@@ -777,7 +777,7 @@ namespace DxrReflections
                     {
                         try
                         {
-                            const UINT bytes = ((texWidth+1)/2) * ((texHeight+1)/2) * 24u;
+                            const UINT bytes = ReceiverCells(texWidth,texHeight) * sizeof(PreparedReceiver);
                             receivers = MakeBuffer(bytes);
                             log("DXR prepared receivers %.1f MiB", double(bytes)/1048576.0);
                         }
@@ -2672,7 +2672,7 @@ namespace DxrReflections
             };
             bufferView(11, workList.Get());
             bufferView(31, lightGrid.Get());
-            bufferView(35, receivers.Get(), 24);
+            bufferView(35, receivers.Get(), sizeof(PreparedReceiver));
             bufferView(36, gbuffer.Get(), sizeof(uint32_t));
             bufferView(37, layerHistory.Get(), MirrorStride);
             bufferView(38, receiverMaterials.Get());

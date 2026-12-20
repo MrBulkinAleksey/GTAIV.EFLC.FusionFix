@@ -29,6 +29,15 @@ using LightingRgb = float[3];
 #else
 #define LightingRgb float3
 #endif
+// Retain the exact pre-sort direction so shading and traversal agree
+// even at grazing angles. Direct shadow passes need only the first two fields.
+struct PreparedReceiver
+{
+    LightingRgb relative;
+    LightingRgb normal;
+    LightingRgb direction;
+};
+
 struct StorefrontLighting
 {
     float shadow;
@@ -51,6 +60,7 @@ struct DirectLighting
 };
 
 #ifdef __cplusplus
+static_assert(sizeof(PreparedReceiver) == 36);
 static_assert(sizeof(DirectLighting) == 80);
 #else
 #undef LightingRgb
