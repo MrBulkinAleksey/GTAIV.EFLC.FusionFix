@@ -1388,9 +1388,6 @@ namespace
             configure.frameID = frameId;
             if (hudLess)
                 configure.HUDLessColor = ffxApiGetResourceDX12(hudLess, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            swapChainHudLess = hudLess;
-            if (amdSwapChain)
-                swapChainEnabled = enabled;
             auto result = functions.Configure(&frameGeneration, &configure.header);
             if (result != FFX_API_RETURN_OK)
             {
@@ -1398,6 +1395,11 @@ namespace
                 if (reported++ < 5)
                     Log("Frame generation configure failed: %u", result);
                 return false;
+            }
+            if (amdSwapChain)
+            {
+                swapChainHudLess = hudLess;
+                swapChainEnabled = enabled;
             }
             return true;
         }
@@ -1515,6 +1517,7 @@ namespace
             swapChainContext = nullptr;
             amdSwapChain = nullptr;
             swapChainHudLess = nullptr;
+            swapChainEnabled = swapChainReset = false;
         }
 
         void ReleaseFrameGeneration()
@@ -1837,13 +1840,22 @@ namespace
         }
 
     public:
+        // Never Present with a rejected configuration. The previous callback
+        // may still reference a HUD-less frame that the game did not submit.
+        void RejectAmd(const Job& job)
+        {
+            RequireGpu(SUCCEEDED(gameQueue->Wait(inputFence, job.inputValue)), "queue submission");
+            RequireGpu(SUCCEEDED(gameQueue->Signal(presentFence, job.presentValue)), "queue submission");
+            failed.store(true);
+            Log("AMD presentation unavailable, returning presentation to the game");
+        }
+
         // AmdPacing: the frame shown on the calling thread, generated before it by the swap chain when generated is set
         void ShowAmd(const Job& job, bool generated)
         {
             if (!swapChain || !presentTexture)
             {
-                RequireGpu(SUCCEEDED(gameQueue->Wait(inputFence, job.inputValue)), "queue submission");
-                RequireGpu(SUCCEEDED(gameQueue->Signal(presentFence, job.presentValue)), "queue submission");
+                RejectAmd(job);
                 return;
             }
             {
@@ -2927,14 +2939,17 @@ namespace
             bool generate = shared.PresentGenerate && prepared;
             fsr.SetSwapChainReset(shared.GenerateReset != 0);
             using T = Protocol::Texture;
-            if (!fsr.ConfigureGeneration(generate, shared.FrameId, generate && preparedHudLess ? device.Texture(T::HudLess) : nullptr) && generate)
+            auto* hud = generate && preparedHudLess ? device.Texture(T::HudLess) : nullptr;
+            bool configured = fsr.ConfigureGeneration(generate, shared.FrameId, hud);
+            if (!configured && generate)
             {
                 generate = false;
-                fsr.ConfigureGeneration(false, shared.FrameId, nullptr);
+                configured = fsr.ConfigureGeneration(false, shared.FrameId, nullptr);
             }
             if (shared.PresentGenerate) RecordGeneration("Present", prepared, generate);
             shared.GenerationAccepted = generate;
-            display.ShowAmd(job, generate);
+            if (configured) display.ShowAmd(job, generate);
+            else display.RejectAmd(job);
             return CheckPresentation();
         }
 
