@@ -200,6 +200,10 @@ namespace GpuGrass
     int meshQuads = kCards;                 // quads in the mesh
     int meshPlaces = kCards;                // clumps on a piece, a card or a cross each: what a piece's share counts
     IDirect3DVertexBuffer9* instanceVB = nullptr;
+    constexpr UINT kInstanceCapacity = kMaxInstances * sizeof(Instance);
+    std::vector<Instance> visibleInstances;
+    UINT instanceCursor = 0, instanceOffset = 0;
+    bool streamOffsets = false;
     IDirect3DVertexDeclaration9* declaration = nullptr;
     IDirect3DTexture9* cardTexture = nullptr;
     struct Handles
@@ -223,6 +227,8 @@ namespace GpuGrass
     uint32_t logFrames = 0;
     uint64_t logInstances = 0, logBlades = 0;
     double logCpuMs = 0.0;
+    uint32_t logWraps = 0;
+    double logMaxWrapMs = 0.0;
     size_t logGrassTriangles = 0;
 
     // The share of a piece's blades drawn at `distance`: all up to kDenseRange, half at GpuGrassFullRange (where, further
@@ -1092,12 +1098,56 @@ namespace GpuGrass
         }
         if (!cardTexture && !MakeCardTexture(real))
             return false;
-        if (!instanceVB && FAILED(real->CreateVertexBuffer(kMaxInstances * sizeof(Instance), D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, 0,
-                D3DPOOL_DEFAULT, &instanceVB, nullptr)))
+        return true;
+    }
+
+    constexpr UINT InstanceStart(UINT cursor, UINT bytes, bool offsets)
+    {
+        return offsets && bytes <= kInstanceCapacity - cursor ? cursor : 0;
+    }
+    static_assert(InstanceStart(kInstanceCapacity - sizeof(Instance), sizeof(Instance), true) == kInstanceCapacity - sizeof(Instance));
+    static_assert(InstanceStart(kInstanceCapacity, sizeof(Instance), true) == 0);
+    static_assert(InstanceStart(sizeof(Instance), kInstanceCapacity, true) == 0);
+    static_assert(InstanceStart(sizeof(Instance), sizeof(Instance), false) == 0);
+
+    // Both the G-buffer and motion draws bind this range. Append only to
+    // untouched space. At wrap, let Lock synchronize the existing storage:
+    // DISCARD can allocate another full backing slice inside DXVK.
+    bool UploadInstances(IDirect3DDevice9* device)
+    {
+        if (visibleInstances.empty() || visibleInstances.size() > kMaxInstances) return false;
+        if (!instanceVB)
         {
-            instanceVB = nullptr;
+            auto real = RealDevice(device);
+            if (FAILED(real->CreateVertexBuffer(kInstanceCapacity, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, 0,
+                    D3DPOOL_DEFAULT, &instanceVB, nullptr)) || !instanceVB)
+                return false;
+            D3DCAPS9 caps{};
+            streamOffsets = SUCCEEDED(real->GetDeviceCaps(&caps)) && (caps.DevCaps2 & D3DDEVCAPS2_STREAMOFFSET);
+            instanceCursor = 0;
+        }
+        const UINT bytes = UINT(visibleInstances.size() * sizeof(Instance));
+        const UINT offset = InstanceStart(instanceCursor, bytes, streamOffsets);
+        const bool wrap = offset != instanceCursor;
+        const bool timed = bLog && wrap;
+        const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        void* data = nullptr;
+        const auto hr = instanceVB->Lock(offset, bytes, &data, wrap ? 0 : D3DLOCK_NOOVERWRITE);
+        if (timed)
+        {
+            ++logWraps;
+            logMaxWrapMs = (std::max)(logMaxWrapMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        }
+        if (FAILED(hr)) return false;
+        if (!data)
+        {
+            instanceVB->Unlock();
             return false;
         }
+        std::memcpy(data, visibleInstances.data(), bytes);
+        if (FAILED(instanceVB->Unlock())) return false;
+        instanceOffset = offset;
+        instanceCursor = offset + bytes;
         return true;
     }
 
@@ -1241,6 +1291,8 @@ export namespace GpuGrass
         SAFE_RELEASE(coverageTexture);
         coverageFrame = 0;
         SAFE_RELEASE(instanceVB);
+        drawnCount = 0;
+        instanceCursor = instanceOffset = 0;
         if (effect)
             effect->OnLostDevice();
     }
@@ -1274,12 +1326,12 @@ export namespace GpuGrass
         pDevice->SetVertexDeclaration(declaration);
         pDevice->SetStreamSource(0, meshVB, 0, sizeof(MeshVertex));
         pDevice->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | UINT(count));
-        pDevice->SetStreamSource(1, instanceVB, 0, sizeof(Instance));
+        const bool bound = SUCCEEDED(pDevice->SetStreamSource(1, instanceVB, instanceOffset, sizeof(Instance)));
         pDevice->SetStreamSourceFreq(1, D3DSTREAMSOURCE_INSTANCEDATA | 1u);
         pDevice->SetIndices(meshIB);
 
         UINT passes = 0;
-        const bool begun = SUCCEEDED(effect->SetTechnique(technique)) &&
+        const bool begun = bound && SUCCEEDED(effect->SetTechnique(technique)) &&
             SUCCEEDED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE));
         const bool active = begun && passes && SUCCEEDED(effect->BeginPass(0));
         const bool ready = active && SUCCEEDED(effect->CommitChanges());
@@ -1318,6 +1370,7 @@ export namespace GpuGrass
     void Render(IDirect3DDevice9* pDevice, bool captureCoverage)
     {
         coverageFrame = 0;
+        drawnCount = 0;
         static const CpuScopes::Id kCpuScope("GpuGrass.Render");
         CpuScopes::Scope cpuScope(kCpuScope);
         static auto pref = FusionFixSettings.GetRef("PREF_GPU_GRASS");
@@ -1330,8 +1383,11 @@ export namespace GpuGrass
                 std::lock_guard lock(groundMutex);
                 held = ground.size() + groundEvents.size();
             }
-            FusionLog::Write("GpuGrass", "Stats", "%zu triangles held, %zu grassy, %zu pieces; per frame: %.0f pieces drawn, %.0f cards, CPU %.3f ms; last: %s\n",
-                held, logGrassTriangles, pieces.size(), double(logInstances) / logFrames, double(logBlades) / logFrames, logCpuMs / logFrames, status);
+            FusionLog::Write("GpuGrass", "Stats", "%zu triangles held, %zu grassy, %zu pieces; per frame: %.0f pieces drawn, %.0f cards, CPU %.3f ms; wraps %u, max lock %.3f ms; last: %s\n",
+                held, logGrassTriangles, pieces.size(), double(logInstances) / logFrames, double(logBlades) / logFrames, logCpuMs / logFrames,
+                logWraps, logMaxWrapMs, status);
+            logWraps = 0;
+            logMaxWrapMs = 0.0;
             logFrames = 0;
             logInstances = logBlades = 0;
             logCpuMs = 0.0;
@@ -1361,7 +1417,6 @@ export namespace GpuGrass
         D3DXMATRIX currentClip, previousClip, jitteredClip;
         TemporalAA::MotionProjections(eye, &currentClip._11, &previousClip._11, &jitteredClip._11);
         UpdatePieces(eye);
-        const bool edgeTextureReady = UpdateEdgeTexture(pDevice);
 
         // The view's planes (row vectors: clip = p M), each (n, d) with n.p + d >= 0 inside
         const auto& m = camera.ViewProjection;
@@ -1376,10 +1431,7 @@ export namespace GpuGrass
         for (int i = 0; i < 5; ++i)
             planeLength[i] = std::sqrt(planes[i][0] * planes[i][0] + planes[i][1] * planes[i][1] + planes[i][2] * planes[i][2]);
 
-        Instance* out = nullptr;
-        if (FAILED(instanceVB->Lock(0, 0, reinterpret_cast<void**>(&out), D3DLOCK_DISCARD)))
-            return void(status = "instance buffer lock failed");
-        int count = 0;
+        visibleInstances.clear();
         double blades = 0.0;
         // Within the range and in view, a sphere round `centre`
         const auto seen = [&](const float* centre, float radius, float& distance)
@@ -1393,7 +1445,7 @@ export namespace GpuGrass
                     return false;
             return true;
         };
-        for (size_t c = 0; c < cells.size() && count < kMaxInstances; ++c)
+        for (size_t c = 0; c < cells.size() && visibleInstances.size() < kMaxInstances; ++c)
         {
             float cellDistance;
             if (!seen(cells[c].centre, cells[c].radius, cellDistance))
@@ -1408,14 +1460,14 @@ export namespace GpuGrass
                 if (share * meshPlaces < 0.5f)
                     continue;
                 const auto& k = p.look.kinds;
-                out[count] = { { p.corner[0], p.corner[1], p.corner[2], p.seed }, { p.edge1[0], p.edge1[1], p.edge1[2], share },
-                               { p.edge2[0], p.edge2[1], p.edge2[2], p.look.tag }, { k[0], k[1], RiseScale(distance, p.share * fDensity), k[3] } };
+                visibleInstances.push_back({ { p.corner[0], p.corner[1], p.corner[2], p.seed }, { p.edge1[0], p.edge1[1], p.edge1[2], share },
+                    { p.edge2[0], p.edge2[1], p.edge2[2], p.look.tag }, { k[0], k[1], RiseScale(distance, p.share * fDensity), k[3] } });
                 blades += share * meshQuads;
-                if (++count >= kMaxInstances)
+                if (visibleInstances.size() == kMaxInstances)
                     break;
             }
         }
-        instanceVB->Unlock();
+        const int count = int(visibleInstances.size());
         if (bLog)
         {
             logInstances += count;
@@ -1426,6 +1478,12 @@ export namespace GpuGrass
             status = pieces.empty() ? "no grassy ground near" : "none in view";
             return;
         }
+        if (!UploadInstances(pDevice))
+        {
+            drawing = false;
+            return void(status = "instance upload failed");
+        }
+        const bool edgeTextureReady = UpdateEdgeTexture(pDevice);
 
         // The G-buffer's first three targets; its depth buffer as the pass left it, the material IDs untouched
         IDirect3DSurface9* targets[3] = { Surface("_DEFERRED_GBUFFER_0_"), Surface("_DEFERRED_GBUFFER_1_"), Surface("_DEFERRED_GBUFFER_2_") };
