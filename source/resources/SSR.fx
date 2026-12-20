@@ -442,13 +442,14 @@ float2 ViewToUV(float3 P)
     return S * vec2InvViewportSize;
 }
 
-float2 HistoryUV(float3 P)
+float4 HistoryClip(float3 P)
 {
-    float4 clip = P.x * vec4ViewToPrevClip[0]
-                + P.y * vec4ViewToPrevClip[1]
-                + P.z * vec4ViewToPrevClip[2]
-                +       vec4ViewToPrevClip[3];
+    return P.x * vec4ViewToPrevClip[0] + P.y * vec4ViewToPrevClip[1]
+         + P.z * vec4ViewToPrevClip[2] + vec4ViewToPrevClip[3];
+}
 
+float2 HistoryUV(float4 clip)
+{
     if (clip.w <= 0.0)
         return float2(-1.0, -1.0);
 
@@ -459,9 +460,9 @@ float2 HistoryUV(float3 P)
 // temporal AA's motion vectors, peds, vehicles and objects that moved themselves are followed too. Last frame's depth
 // can only confirm surfaces that moved with the camera (checkDepth), a moving one was elsewhere and its neighbourhood
 // clamp has to do.
-float2 TemporalHistoryUV(float2 uv, float3 C, out bool checkDepth)
+float2 TemporalHistoryUV(float2 uv, float4 clip, out bool checkDepth)
 {
-    float2 prevUV = HistoryUV(C);
+    float2 prevUV = HistoryUV(clip);
     checkDepth = true;
     [branch]
     if (fUseMotion > 0.0)
@@ -473,6 +474,19 @@ float2 TemporalHistoryUV(float2 uv, float3 C, out bool checkDepth)
         prevUV = moved;
     }
     return prevUV;
+}
+
+bool OutsideHistory(float2 uv)
+{
+    return any(uv <= 0.0) || any(uv >= 1.0);
+}
+
+bool HistoryDepthMatches(float2 uv, float expectedZ, bool checkDepth)
+{
+    [branch]
+    if (fUsePrevDepth > 0.0 && checkDepth)
+        return abs(PrevLinearDepth(uv) - expectedZ) <= 0.05 * expectedZ + 0.1;
+    return true;
 }
 
 float3 ViewPosFromUVZ(float2 uv, float z)
@@ -742,7 +756,8 @@ float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade, bool prefe
     // Follow the object struck by the ray. A stationary camera can still
     // see a moving light several pixels from its previous position.
     bool cameraOnly;
-    float2 histUV = TemporalHistoryUV(finalUV, surfP, cameraOnly);
+    float4 surfClip = HistoryClip(surfP);
+    float2 histUV = TemporalHistoryUV(finalUV, surfClip, cameraOnly);
 
     float2 edge = saturate(min(min(finalUV, histUV), 1.0 - max(finalUV, histUV)) / max(fEdgeFade, 1e-4));
     float e = min(edge.x, edge.y);
@@ -780,8 +795,7 @@ float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade, bool prefe
     [branch]
     if (fUsePrevDepth > 0.0)
     {
-        float prevSurfZ = dot(float4(surfP, 1.0), float4(vec4ViewToPrevClip[0].w, vec4ViewToPrevClip[1].w,
-                                                         vec4ViewToPrevClip[2].w, vec4ViewToPrevClip[3].w));
+        float prevSurfZ = surfClip.w;
         float prevZ = PrevLinearDepth(histUV);
         float tolerance = 0.05 * prevSurfZ + 0.1;
         confidence *= 1.0 - smoothstep(tolerance * 0.5, tolerance, abs(prevZ - prevSurfZ));
@@ -884,17 +898,12 @@ float3 ScreenFallback(float3 C, float3 R, out float weight)
             if (++past < 2)
                 continue;
             float3 pathP = ViewPosFromUVZ(pathUV, pathZ);
-            float2 pathHist = HistoryUV(pathP);
-            if (any(pathHist <= 0.0) || any(pathHist >= 1.0))
+            float4 pathClip = HistoryClip(pathP);
+            float2 pathHist = HistoryUV(pathClip);
+            if (OutsideHistory(pathHist))
                 break;
-            if (fUsePrevDepth > 0.0)
-            {
-                float prevPathZ = dot(float4(pathP, 1.0), float4(vec4ViewToPrevClip[0].w, vec4ViewToPrevClip[1].w,
-                                                                 vec4ViewToPrevClip[2].w, vec4ViewToPrevClip[3].w));
-                float prevZ = PrevLinearDepth(pathHist);
-                if (abs(prevZ - prevPathZ) > 0.05 * prevPathZ + 0.1)
-                    continue;
-            }
+            if (!HistoryDepthMatches(pathHist, pathClip.w, true))
+                continue;
             float2 r = 0.01 * float2(vec2InvViewportSize.x / vec2InvViewportSize.y, 1.0);
             float3 c = 0.0;
             c += tex2Dlod(HistoryTex, float4(pathHist, 0, 0)).rgb;
@@ -1079,9 +1088,9 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float3 dir = reflect(normalize(C), n);
     float3 start = C + n * 0.025;
     bool cameraOnly;
-    float2 motion = TemporalHistoryUV(uv, C, cameraOnly) - HistoryUV(C);
-    float4 origin = start.x * vec4ViewToPrevClip[0] + start.y * vec4ViewToPrevClip[1]
-                  + start.z * vec4ViewToPrevClip[2] + vec4ViewToPrevClip[3];
+    float4 receiver = HistoryClip(C);
+    float2 motion = TemporalHistoryUV(uv, receiver, cameraOnly) - HistoryUV(receiver);
+    float4 origin = HistoryClip(start);
     float4 stepClip = dir.x * vec4ViewToPrevClip[0] + dir.y * vec4ViewToPrevClip[1]
                     + dir.z * vec4ViewToPrevClip[2];
     float last = 0.0, lastGap = 0.0, bestT = 0.0, bestGap = 1e5;
@@ -1300,18 +1309,15 @@ float3 ViewToWorld(float3 v)
 // with depth-aware 2x2 bilinear filtering and ring-search disocclusion fallback (ported from FEAR).
 float4 SampleRayReflections(float2 uv, float3 C, float gloss)
 {
-    float4 old = C.x * vec4ViewToPrevClip[0]
-               + C.y * vec4ViewToPrevClip[1]
-               + C.z * vec4ViewToPrevClip[2]
-               +       vec4ViewToPrevClip[3];
+    float4 old = HistoryClip(C);
     if (old.w <= 0.01)
         return 0.0;
 
     bool checkDepth = true;
-    float2 source = TemporalHistoryUV(uv, C, checkDepth);
+    float2 source = TemporalHistoryUV(uv, old, checkDepth);
     // A newly exposed part of the frame has no corresponding texels.
     // Searching from a clamped position stretches the border into it.
-    if (any(source <= 0.0) || any(source >= 1.0))
+    if (OutsideHistory(source))
         return 0.0;
     float3 raySum = 0.0;
     float hitWeight = 0.0;
@@ -1801,7 +1807,7 @@ float4 ContactShadows_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     if (fCSGrassGloss > 0.0 && abs(tex2Dlod(SpecularTex, float4(uv, 0, 0)).g * 1023.0 - fCSGrassGloss) < 0.5)
         return float4(0.0, 0.0, 0.0, 1.0);
 
-    float3 C = ViewPosFromUVZ(uv, pow(fFarDivNear, rawDepth) * fNearPlane);
+    float3 C = ViewPosFromUVZ(uv, DecodeDepth(rawDepth));
     if (C.z >= fCSMaxViewDistance)
         return float4(0.0, 0.0, 0.0, 1.0);
 
@@ -1899,7 +1905,8 @@ float4 ContactUpsample_PS(float2 uv : TEXCOORD0) : COLOR0
 float4 ContactTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
     float current = tex2Dlod(SSRResultTex, float4(uv, 0, 0)).r;
-    if (fTemporalBlend <= 0.0 || tex2Dlod(DepthTex, float4(uv, 0, 0)).r >= 0.9999)
+    float rawDepth = tex2Dlod(DepthTex, float4(uv, 0, 0)).r;
+    if (fTemporalBlend <= 0.0 || rawDepth >= 0.9999)
         return float4(current, 0.0, 0.0, 1.0);
 
     float lo = current, hi = current;
@@ -1921,23 +1928,15 @@ float4 ContactTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     if (hi <= lo)
         return float4(current, 0.0, 0.0, 1.0);
 
-    float3 C = ReconstructViewPos(vPos, LinearDepth(uv));
+    float4 clip = HistoryClip(ReconstructViewPos(vPos, DecodeDepth(rawDepth)));
     bool checkDepth;
-    float2 prevUV = TemporalHistoryUV(uv, C, checkDepth);
-    float keep = fTemporalBlend;
-    if (any(prevUV <= 0.0) || any(prevUV >= 1.0))
-        keep = 0.0;
-    else if (fUsePrevDepth > 0.0 && checkDepth)
-    {
-        float4 clip = C.x * vec4ViewToPrevClip[0] + C.y * vec4ViewToPrevClip[1]
-                    + C.z * vec4ViewToPrevClip[2] + vec4ViewToPrevClip[3];
-        float prevZ = PrevLinearDepth(prevUV);
-        if (abs(prevZ - clip.w) > 0.05 * clip.w + 0.1)
-            keep = 0.0;
-    }
+    float2 prevUV = TemporalHistoryUV(uv, clip, checkDepth);
+    [branch]
+    if (OutsideHistory(prevUV) || !HistoryDepthMatches(prevUV, clip.w, checkDepth))
+        return float4(current, 0.0, 0.0, 1.0);
 
     float history = clamp(tex2Dlod(SSRAccumTex, float4(prevUV, 0, 0)).r, lo, hi);
-    return float4(lerp(current, history, keep), 0.0, 0.0, 1.0);
+    return float4(lerp(current, history, fTemporalBlend), 0.0, 0.0, 1.0);
 }
 
 // Blends this frame's SSR (SSRResultTex, after smoothing) with last frame's accumulation
@@ -1976,10 +1975,19 @@ bool GIHistoryDebug()
 
 float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
-    // SSR's march marked the pixels it skipped in SSRHitDistTex as well (kNoSurface).
-    if (fTemporalAnySurface > 0.0 ? tex2Dlod(DepthTex, float4(uv, 0, 0)).r >= 0.9999
-                                  : NoSurface(tex2Dlod(SSRHitDistTex, float4(uv, 0, 0))))
-        return 0.0;
+    // A negative hit distance tags non-receivers. GI uses the scene depth instead.
+    float hitFraction = 0.0, rawDepth = 0.0;
+    [branch]
+    if (fTemporalAnySurface > 0.0)
+    {
+        rawDepth = tex2Dlod(DepthTex, float4(uv, 0, 0)).r;
+        if (rawDepth >= 0.9999) return 0.0;
+    }
+    else
+    {
+        hitFraction = tex2Dlod(SSRHitDistTex, float4(uv, 0, 0)).r;
+        if (hitFraction < -0.5) return 0.0;
+    }
 
     float4 current = TemporalPremultiply(tex2Dlod(SSRResultTex, float4(uv, 0, 0)));
     if (fTemporalBlend <= 0.0)
@@ -1987,7 +1995,7 @@ float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     // Where SSR missed (hitDist <= 0) while DXR reflections are active, the pixel was filled by DXR, which
     // already ran mirror-image temporal reprojection and filtering in the helper: pass it straight through
     // instead of smearing it with surface-reprojected history.
-    if (fTemporalAnySurface <= 0.0 && HasCurrentRayFrame() && tex2Dlod(SSRHitDistTex, float4(uv, 0, 0)).r <= 0.0)
+    if (fTemporalAnySurface <= 0.0 && hitFraction <= 0.0 && HasCurrentRayFrame())
         return TemporalResult(current);
 
     float4 m1 = current, m2 = current * current;
@@ -2020,31 +2028,23 @@ float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         spread = max(spread, 0.25 * abs(m1));
     float4 lo = m1 - 1.5 * spread, hi = m1 + 1.5 * spread;
 
-    float3 C = ReconstructViewPos(vPos, LinearDepth(uv));
+    if (fTemporalAnySurface <= 0.0)
+        rawDepth = tex2Dlod(DepthTex, float4(uv, 0, 0)).r;
+    float3 C = ReconstructViewPos(vPos, DecodeDepth(rawDepth));
+    float4 clip = HistoryClip(C);
     bool checkDepth;
-    float2 prevUV = TemporalHistoryUV(uv, C, checkDepth);
+    float2 prevUV = TemporalHistoryUV(uv, clip, checkDepth);
     [branch]
     if (fTemporalAnySurface <= 0.0 && checkDepth)
     {
-        float hitDist = tex2Dlod(SSRHitDistTex, float4(uv, 0, 0)).r * fMaxDistance;
+        float hitDist = hitFraction * fMaxDistance;
         // Last frame's depth there is the reflecting surface's again, which the test below
         // compares with this one's: off the surface, as past a car's outline, the history goes.
         if (hitDist > 0.0)
-            prevUV = HistoryUV(C + normalize(C) * hitDist);
+            prevUV = HistoryUV(HistoryClip(C + normalize(C) * hitDist));
     }
-    float keep = fTemporalBlend;
-    bool offScreen = any(prevUV <= 0.0) || any(prevUV >= 1.0);
-    if (offScreen)
-        keep = 0.0;
-    else if (fUsePrevDepth > 0.0 && checkDepth)
-    {
-        // Last frame's surface where the history is taken must be about as far as this one.
-        float4 clip = C.x * vec4ViewToPrevClip[0] + C.y * vec4ViewToPrevClip[1]
-                    + C.z * vec4ViewToPrevClip[2] + vec4ViewToPrevClip[3];
-        float prevZ = PrevLinearDepth(prevUV);
-        if (abs(prevZ - clip.w) > 0.05 * clip.w + 0.1)
-            keep = 0.0;
-    }
+    bool offScreen = OutsideHistory(prevUV);
+    float keep = offScreen || !HistoryDepthMatches(prevUV, clip.w, checkDepth) ? 0.0 : fTemporalBlend;
 
     [branch]
     if (GIHistoryDebug())
@@ -2055,8 +2055,6 @@ float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         [branch]
         if (fDebugMode > 10.5)
         {
-            float4 clip = C.x * vec4ViewToPrevClip[0] + C.y * vec4ViewToPrevClip[1]
-                        + C.z * vec4ViewToPrevClip[2] + vec4ViewToPrevClip[3];
             return float4(C.z, PrevLinearDepth(prevUV), clip.w,
                           (checkDepth ? 1.0 : 0.0) + (offScreen ? 2.0 : 0.0) + (fUseMotion > 0.0 ? 4.0 : 0.0));
         }
@@ -2068,6 +2066,10 @@ float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
             return float4(1.0, 1.0, 1.0, 1.0);
         return float4(keep > 0.0 ? 0.0 : 1.0, keep > 0.0 ? 1.0 - clamped : 0.0, noise, 1.0);
     }
+
+    [branch]
+    if (keep <= 0.0)
+        return TemporalResult(current);
 
     float4 prior = TemporalPremultiply(tex2Dlod(SSRAccumTex, float4(prevUV, 0, 0)));
     // A lamp switching near another bright pixel can fit inside the variance
@@ -2111,7 +2113,7 @@ float4 SSGI_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     if (rawDepth >= 0.9999)
         return 0.0;
 
-    float3 C = ReconstructViewPos(vPos, pow(fFarDivNear, rawDepth) * fNearPlane);
+    float3 C = ReconstructViewPos(vPos, DecodeDepth(rawDepth));
     if (C.z >= fGIMaxViewDistance)
         return 0.0;
 
@@ -2183,7 +2185,7 @@ float4 SSGI_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
                 }
                 if (facingRay < -0.1)
                 {
-                    float2 histUV = HistoryUV(P);
+                    float2 histUV = HistoryUV(HistoryClip(P));
                     if (all(histUV > 0.0) && all(histUV < 1.0))
                     {
                         // Last frame's lighting added the surface's colour times the indirect
@@ -2234,7 +2236,7 @@ float4 GIUpsample_PS(float2 uv : TEXCOORD0) : COLOR0
     float rawDepth = tex2Dlod(DepthTex, float4(uv, 0, 0)).r;
     if (rawDepth >= 0.9999)
         return 0.0;
-    float z = pow(fFarDivNear, rawDepth) * fNearPlane;
+    float z = DecodeDepth(rawDepth);
 
     float2 halfTexel = vec2InvViewportSize * 2.0;
     float2 pos = uv / halfTexel - 0.5;
@@ -2338,7 +2340,8 @@ GIContactOutput GIContactTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
     float contact = tex2Dlod(ContactInTex, float4(uv, 0, 0)).r;
     o.gi = gi;
     o.contact = float4(contact, 0.0, 0.0, 1.0);
-    if (tex2Dlod(DepthTex, float4(uv, 0, 0)).r >= 0.9999)
+    float rawDepth = tex2Dlod(DepthTex, float4(uv, 0, 0)).r;
+    if (rawDepth >= 0.9999)
     {
         o.gi = 0.0;
         return o;
@@ -2376,25 +2379,17 @@ GIContactOutput GIContactTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
     float4 giLo = m1 - 1.5 * spread, giHi = m1 + 1.5 * spread;
 
     // Both take the history where the surface was, dropped off screen and where last frame's depth shows another
-    float3 C = ReconstructViewPos(vPos, LinearDepth(uv));
+    float4 clip = HistoryClip(ReconstructViewPos(vPos, DecodeDepth(rawDepth)));
     bool checkDepth;
-    float2 prevUV = TemporalHistoryUV(uv, C, checkDepth);
-    float valid = 1.0;
-    if (any(prevUV <= 0.0) || any(prevUV >= 1.0))
-        valid = 0.0;
-    else if (fUsePrevDepth > 0.0 && checkDepth)
-    {
-        float4 clip = C.x * vec4ViewToPrevClip[0] + C.y * vec4ViewToPrevClip[1]
-                    + C.z * vec4ViewToPrevClip[2] + vec4ViewToPrevClip[3];
-        float prevZ = PrevLinearDepth(prevUV);
-        if (abs(prevZ - clip.w) > 0.05 * clip.w + 0.1)
-            valid = 0.0;
-    }
+    float2 prevUV = TemporalHistoryUV(uv, clip, checkDepth);
+    [branch]
+    if (OutsideHistory(prevUV) || !HistoryDepthMatches(prevUV, clip.w, checkDepth))
+        return o;
 
     if (!giNow)
-        o.gi = lerp(gi, clamp(tex2Dlod(SSRAccumTex, float4(prevUV, 0, 0)), giLo, giHi), fTemporalBlend * valid);
+        o.gi = lerp(gi, clamp(tex2Dlod(SSRAccumTex, float4(prevUV, 0, 0)), giLo, giHi), fTemporalBlend);
     if (!contactNow)
-        o.contact.r = lerp(contact, clamp(tex2Dlod(ContactHistTex, float4(prevUV, 0, 0)).r, lo, hi), fContactBlend * valid);
+        o.contact.r = lerp(contact, clamp(tex2Dlod(ContactHistTex, float4(prevUV, 0, 0)).r, lo, hi), fContactBlend);
     return o;
 }
 
@@ -2403,7 +2398,7 @@ GIContactOutput GIContactTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
 GIContactOutput GIContactUpsample_PS(float2 uv : TEXCOORD0)
 {
     float rawDepth = tex2Dlod(DepthTex, float4(uv, 0, 0)).r;
-    float z = pow(fFarDivNear, rawDepth) * fNearPlane;
+    float z = DecodeDepth(rawDepth);
     float2 halfSize = floor(0.5 / vec2InvViewportSize);
     float2 p = uv * halfSize - 0.5;
     float2 f = frac(p);
