@@ -242,7 +242,6 @@ export namespace TemporalAA
         const auto mode = GetMode();
         return NativeRayTracing || mode == Mode::DLAA || mode == Mode::FSR;
     }
-    bool IsMotionVectorsReady();
     IDirect3DTexture9* GetMotionVectors();
     // [ANTIALIASING] ObjectDepthBias: how much nearer than the G-buffer's depth a pass drawing motion vectors over it
     // writes its own, so the depth test keeps it where its surface is what is seen
@@ -392,7 +391,7 @@ public:
         HistoryRT[0] = rage::CreateEmptyRenderTarget("TemporalHistory0", width, height, 64, desc);
         HistoryRT[1] = rage::CreateEmptyRenderTarget("TemporalHistory1", width, height, 64, desc);
 
-        if (bVertexTextureSupported && bSkinnedMotionVectors)
+        if (!BoneRT && bVertexTextureSupported && bSkinnedMotionVectors)
         {
             desc.mFormat = rage::GRCFMT_A32B32G32R32F;
             BoneRT = rage::CreateEmptyRenderTarget("TemporalBones", BoneTexels, BoneRows, 128, desc);
@@ -432,21 +431,29 @@ public:
         destroy(MotionRT);
         destroy(HistoryRT[0]);
         destroy(HistoryRT[1]);
-        destroy(BoneRT);
-        SAFE_RELEASE(BoneUpload);
         destroy(DepthRT);
         destroy(OpaqueRT);
         destroy(ReactiveRT);
         destroy(SteadyDepthRT[0]);
         destroy(SteadyDepthRT[1]);
+        ClearPlayerShadowCaptures();
+        ReleaseSceneTargets();
+        MotionFrame = 0;
+        OpaqueFrame = 0;
+        SteadyFrame = 0;
+        HistoryFrame = 0;
+        ResolveFrame = 0;
+        // A dynamic resize preserves the helper context, jitter sequence,
+        // bone texture and player shadow atlas. None uses the render grid.
+        if (resizing) return;
+        destroy(BoneRT);
+        SAFE_RELEASE(BoneUpload);
         SAFE_RELEASE(PlayerShadowTex);
         SAFE_RELEASE(PlayerShadowDS);
-        ClearPlayerShadowCaptures();
-        SteadyFrame = 0;
-        ReleaseSceneTargets();
-        HistoryFrame = 0;
-        if (!resizing) UpscalerFrame = 0;
-        OpaqueFrame = 0;
+        ResolvePresent = 0;
+        UpscalerFrame = 0;
+        UpscaleTried = 0;
+        UpscalerTime = {};
         // Declarations by address: one made after the reset at the address of a released one is another. Emptied on
         // the render thread, which reads them; the reset runs on the main thread
         bDeclCacheStale = true;
@@ -1838,7 +1845,7 @@ public:
 
     static bool IsOpaqueReady()
     {
-        return bReactiveMask && OpaqueRT && OpaqueRT->mD3DTexture && OpaqueFrame == TemporalAA::SceneFrame;
+        return bReactiveMask && OpaqueRT && OpaqueRT->mD3DTexture && OpaqueFrame && OpaqueFrame == TemporalAA::SceneFrame;
     }
 
     // Reactive mask for FSR and DXR, on the post-processing device
@@ -1882,6 +1889,7 @@ public:
         SAFE_RELEASE(RainLayerTexture);
         bSceneTargetsFailed = false;
         RainFrame = 0;
+        StippleFrame = 0;
     }
 
     static IDirect3DSurface9* GetSceneTarget(IDirect3DDevice9* device, IDirect3DTexture9*& texture, IDirect3DSurface9*& surface, UINT width, UINT height, D3DFORMAT format)
@@ -2622,7 +2630,7 @@ private:
     {
         using namespace TemporalAA;
 
-        if (!MotionReady() || !scene || !output || !CurrentCamera.Valid || MotionFrame != SceneFrame)
+        if (!scene || !output || !CurrentCamera.Valid || !GetMotionVectors() || !DepthRT || !DepthRT->mD3DTexture)
             return false;
 
         // Once a scene: a second call after a failed one, into a target of the caller's, goes to temporal AA
@@ -2956,11 +2964,6 @@ export namespace TemporalAA
         }
     }
 
-    bool IsMotionVectorsReady()
-    {
-        return Temporal::MotionFrame == SceneFrame && Temporal::MotionRT;
-    }
-
     float ObjectDepthBias()
     {
         return Temporal::fObjectDepthBias;
@@ -3111,7 +3114,8 @@ export namespace TemporalAA
 
     IDirect3DTexture9* GetMotionVectors()
     {
-        return Temporal::MotionRT ? Temporal::MotionRT->mD3DTexture : nullptr;
+        return SceneFrame && Temporal::MotionFrame == SceneFrame && Temporal::MotionRT
+            ? Temporal::MotionRT->mD3DTexture : nullptr;
     }
 
     bool HistoryValid()

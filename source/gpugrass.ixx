@@ -1687,9 +1687,9 @@ export namespace GpuGrass
     // with their wind's motion over the camera's, where the depth test finds them what is seen
     void RenderMotion(IDirect3DDevice9* pDevice)
     {
-        if (!pDevice || !effect || !h.motion || drawnFrame != FrameHistory::Frame() || drawnCount <= 0 || !TemporalAA::IsMotionVectorsReady())
+        if (!pDevice || !effect || !h.motion || drawnFrame != FrameHistory::Frame() || drawnCount <= 0)
             return;
-        auto motionTexture = TemporalAA::GetMotionVectors();
+        auto motionTexture = FrameHistory::MotionVectors();
         const auto& camera = FrameHistory::Current();
         if (!motionTexture || !camera.Valid)
             return;

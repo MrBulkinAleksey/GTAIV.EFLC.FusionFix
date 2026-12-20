@@ -147,6 +147,6 @@ export namespace FrameHistory
     // AA after the G-buffer pass while it is on. Null otherwise.
     IDirect3DTexture9* MotionVectors()
     {
-        return TemporalAA::IsMotionVectorsReady() ? TemporalAA::GetMotionVectors() : nullptr;
+        return TemporalAA::GetMotionVectors();
     }
 }
