@@ -41,7 +41,7 @@
 
 namespace UpscalerProtocol
 {
-    constexpr uint32_t Version = 37;
+    constexpr uint32_t Version = 38;
 
     constexpr bool NeedsGenerationReset(uint64_t previous, uint64_t current, bool cut)
     {
@@ -111,7 +111,7 @@ namespace UpscalerProtocol
     enum class Texture : uint32_t
     {
         Color, Depth, Motion, Reactive, Output, Present, Generated, HudLess, RtNormal, RtSpecular,
-        RtReflection, RtSsr, RtGlassReflection, RtGlassSceneColor, RtDiffuse, RtWater, RtMaterial, RtEnvironment, RtHudOverlay, Count
+        RtReflection, RtSsr, RtGlassReflection, RtGlassSceneColor, RtDiffuse, RtWater, RtMaterial, RtEnvironment, Count
     };
 
     // The inputs the game copies every frame
@@ -129,7 +129,7 @@ namespace UpscalerProtocol
         return texture == Texture::RtNormal || texture == Texture::RtSpecular ||
             texture == Texture::RtReflection || texture == Texture::RtSsr ||
             texture == Texture::RtGlassReflection || texture == Texture::RtGlassSceneColor || texture == Texture::RtDiffuse || texture == Texture::RtWater ||
-            texture == Texture::RtMaterial || texture == Texture::RtEnvironment || texture == Texture::RtHudOverlay;
+            texture == Texture::RtMaterial || texture == Texture::RtEnvironment;
     }
 
     constexpr bool IsHalfRenderSize(Texture texture)
@@ -141,15 +141,6 @@ namespace UpscalerProtocol
     constexpr bool IsOutputSize(Texture texture)
     {
         return texture == Texture::Output || IsFrameGenerationTexture(texture);
-    }
-
-    namespace CameraLayer
-    {
-        constexpr uint32_t Sky = 1u;
-        constexpr uint32_t Decals = 2u;   // RtDiffuse
-        constexpr uint32_t Cutouts = 4u;  // RtNormal
-        constexpr uint32_t Gloss = 8u;    // RtSpecular, with Decals
-        constexpr uint32_t Effects = 16u; // RtGlassSceneColor
     }
 
     namespace ConfigureFlags
@@ -264,8 +255,7 @@ namespace UpscalerProtocol
         uint32_t HasRtMaterial;       // Evaluate: a matching material ID buffer was copied
         volatile EvaluateStage Progress;
         float Environment[8]; // capture centre + age in frames plus one (zero absent), projected XY basis
-        uint32_t HasRtHudOverlay; // Evaluate: 2D HUD RGBA overlay was copied
-        uint32_t CameraLayers; // CameraLayer flags for the independent camera.
+        uint64_t TimingFrameId; // Evaluate only. Zero skips the diagnostic queue marker.
         RenderScene::TraceStartup Trace;
     };
 #pragma pack(pop)
@@ -273,9 +263,10 @@ namespace UpscalerProtocol
     static_assert(sizeof(wchar_t) == 2);
     static_assert(offsetof(Shared, WaitValue) % 8 == 0);
     static_assert(offsetof(Shared, TextureHandles) % 8 == 0);
-    static_assert(offsetof(Shared, Progress) == 4228);
-    static_assert(offsetof(Shared, Trace) == 4272);
-    static_assert(sizeof(Shared) == 4280, "The layout must be identical in the x86 and x64 builds");
+    static_assert(offsetof(Shared, Progress) == 4212);
+    static_assert(offsetof(Shared, TimingFrameId) == 4248);
+    static_assert(offsetof(Shared, Trace) == 4256);
+    static_assert(sizeof(Shared) == 4264, "The layout must be identical in the x86 and x64 builds");
 
     inline const wchar_t* MappingSuffix = L".Mapping";
     inline const wchar_t* RequestSuffix = L".Request";

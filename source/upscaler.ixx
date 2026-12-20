@@ -141,12 +141,6 @@ namespace
         double maxima[Parts]{};
         uint32_t calls[Parts]{};
         uint32_t frames = 0;
-        struct Transfers
-        {
-            uint32_t independent{}, depth{}, motion{}, sky{}, decals{}, effects{}, cutouts{};
-            uint64_t savedBytes{};
-        };
-        Transfers transfers{};
         double frameSum = 0.0;
         double frameMax = 0.0;
         double intervals[Frames]{};
@@ -170,7 +164,6 @@ namespace
             std::fill(std::begin(maxima), std::end(maxima), 0.0);
             std::fill(std::begin(calls), std::end(calls), 0u);
             frames = 0;
-            transfers = {};
             frameSum = frameMax = 0.0;
         }
 
@@ -232,10 +225,6 @@ namespace
 
             {
                 FusionLog::Block log("Upscaler", "Timing");
-                const auto& x = transfers;
-                if (x.independent)
-                    log.Printf("Native camera inputs over %u submissions: depth %u, motion %u, sky %u, decals %u, effects %u, cutouts %u, skipped depth/motion %.2f MiB/frame (payload)\n",
-                        x.independent,x.depth,x.motion,x.sky,x.decals,x.effects,x.cutouts,x.savedBytes/(1048576.0*x.independent));
                 std::sort(intervals, intervals + frames);
                 log.Printf("Rendered frame interval p95 %.2f ms, p99 %.2f ms (including stalls)\n",
                     intervals[(frames * 95 - 1) / 100], intervals[(frames * 99 - 1) / 100]);
@@ -627,16 +616,16 @@ namespace
         }
 
         // Vulkan formats of the shared textures and of the game textures copied from and to them
-        static constexpr VkFormat Formats[TextureCount] =
+        static constexpr VkFormat Formats[] =
         {
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, // RtGlassReflection, RtGlassSceneColor
             VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16_SFLOAT, // RtDiffuse, RtWater, RtMaterial
-            VK_FORMAT_R16G16B16A16_SFLOAT, // RtEnvironment, RGB and radial distance
-            VK_FORMAT_B8G8R8A8_UNORM // RtHudOverlay, 2D HUD RGBA overlay
+            VK_FORMAT_R16G16B16A16_SFLOAT // RtEnvironment, RGB and radial distance
         };
+        static_assert(std::size(Formats) == TextureCount);
 
         // The frame generation's textures are the back buffer's A8R8G8B8 with eightBitFrames
         VkFormat Format(size_t index) const
@@ -2565,8 +2554,11 @@ export namespace Upscaler
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)] = frame.RtGlassSceneColor;
         }
-        if (startCamera && rtActive) Timing::exchange=frameId+1;
-        Timing::flushBegin=Timing::flushEnd=0;
+        if (startCamera && rtActive)
+        {
+            Timing::exchange = frameId+1;
+            Timing::flushBegin = Timing::flushEnd = 0;
+        }
         const auto inputStart = Timing::Start();
         const bool submittedInputs = bridge->SubmitInputs(inputs, inputValue, 0, frame.Width, frame.Height);
         const auto inputEnd = Timing::exchange ? Timing::Now() : 0;
@@ -2588,8 +2580,7 @@ export namespace Upscaler
         std::memcpy(shared.Environment, frame.EnvironmentView, sizeof(shared.Environment));
         if (!inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)]) shared.Environment[3] = 0.f;
         shared.HasRtMaterial = inputs[static_cast<size_t>(Protocol::Texture::RtMaterial)] != nullptr;
-        shared.CameraLayers = 0;
-        shared.HasRtHudOverlay = false;
+        shared.TimingFrameId = Timing::exchange;
         // Reflections are consumed next frame. In-place native passes can leave
         // the HDR scene untouched when only the reflection textures change.
         const bool sideOutputs = backend == Backend::Native && rtActive && frame.CopyReflections &&
@@ -2664,9 +2655,9 @@ export namespace Upscaler
             if (Timing::exchange)
             {
                 const auto end=Timing::Now();
-                Log("DXVK game_id=%llu hz=%lld begin=%lld input_begin=%lld flush_begin=%lld flush_end=%lld input_end=%lld publish_begin=%lld publish_end=%lld posted=%lld output_begin=%lld output_end=%lld input=%llu output=%llu layers=%u success=%u",
-                    frameId,Timing::frequency.QuadPart,startCamera,inputStart,Timing::flushBegin,Timing::flushEnd,
-                    inputEnd,sceneBegin,sceneEnd,posted,outputStart,end,inputValue,outputValue,shared.CameraLayers,unsigned(submitted));
+                Log("%s game_id=%llu hz=%lld begin=%lld input_begin=%lld flush_begin=%lld flush_end=%lld input_end=%lld publish_begin=%lld publish_end=%lld posted=%lld output_begin=%lld output_end=%lld input=%llu output=%llu success=%u",
+                    bridge == &dxvkBridge ? "DXVK" : "D3D9on12",frameId,Timing::frequency.QuadPart,startCamera,inputStart,Timing::flushBegin,Timing::flushEnd,
+                    inputEnd,sceneBegin,sceneEnd,posted,outputStart,end,inputValue,outputValue,unsigned(submitted));
                 if (submitted) Timing::pendingPresent=frameId;
                 Timing::exchange=0;
             }

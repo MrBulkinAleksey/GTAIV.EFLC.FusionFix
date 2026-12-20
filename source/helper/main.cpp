@@ -436,9 +436,9 @@ namespace
                     const auto a=FrameQpc();
                     if (FAILED(r.queue->GetClockCalibration(&gpu,&qpc))) qpc=0;
                     const auto b=FrameQpc();
-                    Log("DX12 gpu_id=%llu slot=%u start_tick=%llu end_tick=%llu wait_tick=%llu wait_span_ms=%.6f inputs_ms=%.6f upscale_ms=%.6f evaluate_ms=%.6f gpu_ref=%llu qpc_ref=%llu calibration_ticks=%lld ticks_ms=%.6f",
+                    Log("DX12 gpu_id=%llu slot=%u start_tick=%llu end_tick=%llu wait_tick=%llu wait_span_ms=%.6f inputs_ms=%.6f upscale_ms=%.6f prepare_ms=%.6f evaluate_ms=%.6f gpu_ref=%llu qpc_ref=%llu calibration_ticks=%lld ticks_ms=%.6f",
                         trace.id,slot,t[0],t[4],trace.beforeWait?t[5]:0ull,trace.beforeWait?ms(5,0):-1.,
-                        ms(0,1),ms(1,2),ms(0,4),gpu,qpc,b-a,r.ticksPerMs);
+                        ms(0,1),ms(1,2),count >= 4 ? ms(2,3) : -1.,ms(0,4),gpu,qpc,b-a,r.ticksPerMs);
                 }
                 ++g.evaluates;
                 g.inputsMs += ms(0, 1);
@@ -553,7 +553,7 @@ namespace
         }
 
         // Command list of one frame
-        ID3D12GraphicsCommandList* BeginFrame(Work work)
+        ID3D12GraphicsCommandList* BeginFrame(Work work, uint64_t timingFrameId = 0)
         {
             fog.pending = false;
             current = work == Work::Generate && asyncGeneration && compute.queue ? &compute : &direct;
@@ -567,7 +567,7 @@ namespace
                 ReadStamps(r, r.frame);
             r.stampCounts[r.frame] = 0;
             r.stampWork[r.frame] = work;
-            r.trace[r.frame]={};
+            r.trace[r.frame] = { timingFrameId };
             RequireGpu(SUCCEEDED(r.allocators[r.frame]->Reset()) &&
                 SUCCEEDED(r.list->Reset(r.allocators[r.frame].Get(), nullptr)), "frame allocator");
             return r.list.Get();
@@ -2389,11 +2389,6 @@ namespace
                         device.ReleaseTexture(T::RtGlassSceneColor);
                         Log("DXR pre-fog scene colour texture could not be created at %ux%u", maxWidth, maxHeight);
                     }
-                    if (!device.CreateTexture(T::RtHudOverlay, maxWidth, maxHeight, DXGI_FORMAT_B8G8R8A8_UNORM, false))
-                    {
-                        device.ReleaseTexture(T::RtHudOverlay);
-                        Log("DXR HUD overlay texture could not be created at %ux%u", maxWidth, maxHeight);
-                    }
                 }
             }
             if (!inputs.Init(device, maxWidth, maxHeight, !native && (flags & Protocol::ConfigureFlags::EnhancedInputs) != 0,
@@ -2625,7 +2620,7 @@ namespace
             const bool sideOutputs = native && shared.NativeSideOutputs;
             RenderScene::DX12::Result rendered;
             ID3D12Resource* reflected = nullptr;
-            auto cmd = device.BeginFrame(Device::Work::Evaluate);
+            auto cmd = device.BeginFrame(Device::Work::Evaluate,shared.TimingFrameId);
             device.Stamp(cmd);
             shared.Progress = Protocol::EvaluateStage::Lighting;
             const auto reflectionsStart = GetTickCount64();
