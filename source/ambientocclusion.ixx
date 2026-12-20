@@ -76,12 +76,14 @@ static bool AOTargetsReady()
 export void RenderAmbientOcclusion()
 {
     static auto AO = FusionFixSettings.GetRef("PREF_SAO");
-    if (PostFxResources.HelperScreenEffect(PostFxResources.ScreenOcclusion))
+    if (!AO || !AO->get() || PostFxResources.fAmbientOcclusionRadius <= 0.0f ||
+        (AO->get() != 2 && (!PostFxResources.nAmbientOcclusionSamples || PostFxResources.fAmbientOcclusionIntensity <= 0.0f)) ||
+        PostFxResources.HelperScreenEffect(PostFxResources.ScreenOcclusion))
     {
         PostFxResources.nAOAccumFrame = PostFxResources.nAOAppliedFrame = 0;
         return;
     }
-    if (PostFxResources.AOEffect && PostFxResources.AOEnabled && AO->get() && AOTargetsReady())
+    if (PostFxResources.AOEffect && PostFxResources.AOEnabled && AOTargetsReady())
     { // AO
         IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
         // Nothing saved by D3DX (see SavedShaders): textures, samplers, constants, the passes' render states and the
@@ -302,7 +304,6 @@ export void RenderAmbientOcclusion()
             effect->SetTexture(h.AOTexture2D, PostFxResources.nAmbientOcclusionBlurPasses > 0 ? aoTex : blurSource);
             effect->SetFloatArray(h.vec2AOTexelSize, aoTexel, 2);
             effect->SetFloat(h.fUpsample, half ? 1.0f : 0.0f);
-            effect->SetFloat(h.fUpsampleMip, half && PostFxResources.nAmbientOcclusionMaxMipLevel > 1 ? 1.0f : 0.0f);
             if (half)
             {
                 pDevice->SetViewport(&vp);

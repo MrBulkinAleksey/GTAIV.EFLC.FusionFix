@@ -124,10 +124,9 @@ uniform float fUsePrevDepth;
 uniform float2 vec2PrevDepthRange; // fNearPlane and fFarDivNear of the scene PrevDepthTex was drawn in
 uniform float fTemporalBlend;      // share of last frame's GTAO kept, 0 while there is none to keep
 // AmbientOcclusionHalfResolution: AOTexture is half the size of the screen OutputAO draws to, read back by
-// depth (see UpsampleAO); vec2AOTexelSize its texel, fUpsampleMip the mip of AOCamDepthTexture of its size.
+// depth (see UpsampleAO); vec2AOTexelSize is its texel size.
 uniform float2 vec2AOTexelSize;
 uniform float fUpsample;
-uniform float fUpsampleMip;
 
 #ifndef NUM_SAMPLES
 #define NUM_SAMPLES 9
@@ -173,20 +172,18 @@ float GetRandomRotationAngle(float2 vPos)
     return 2 * PI * frac(52.9829189 * frac(dot(vPos, float2(0.06711056, 0.00583715))));
 }
 
-float3 getOffsetPosition(float2 ssC, float2 unitOffset, float ssR)
+// VPOS names pixels by integer coordinates. The depth lookup and the
+// view ray must both pass through the centre, including at half resolution.
+float DepthMip(float radius)
 {
-    float2 ssP = ssC + ssR * unitOffset;
+    return clamp(floor(log2(max(abs(radius), 1.0))) - LOG_MAX_OFFSET, 0.0, MAX_MIP_LEVEL - 1.0);
+}
 
-    int mipLevel = clamp((int) floor(log2(ssR)) - LOG_MAX_OFFSET, 0, MAX_MIP_LEVEL);
-
-    // --- Sample depth ---
-    float z = tex2Dlod(
-        AOCamDepthTexture,
-        float4(ssP * vec2InvViewportSize, 0.0, (float) mipLevel)
-    ).r;
-
-    // --- Reconstruct view-space position ---
-    return ReconstructViewPos(ssP, z);
+float3 OffsetPosition(float2 pixel, float mip)
+{
+    float2 uv = (pixel + 0.5) * vec2InvViewportSize;
+    float z = tex2Dlod(AOCamDepthTexture, float4(uv, 0, mip)).r;
+    return ReconstructViewPos(pixel, z);
 }
 
 float2 tapLocation(int sampleNumber, float spinAngle, out float ssR)
@@ -207,7 +204,7 @@ float sampleAO(in float2 ssC, in float3 C, in float3 n_C, in float ssDiskRadius,
     ssR *= ssDiskRadius;
 
 	// The occluding point in camera space
-    float3 Q = getOffsetPosition(ssC, unitOffset, ssR);
+    float3 Q = OffsetPosition(ssC + unitOffset * ssR, DepthMip(ssR));
 
     float3 v = Q - C;
 
@@ -250,7 +247,7 @@ float2 BilateralBlur(sampler2D Texture, sampler2D CamDepthTexture, in float2 uv)
         float2 offsetUV = uv + (i * texel);
         float2 tap;
         tap.x = tex2D(Texture, offsetUV).x;
-        tap.y = tex2D(CamDepthTexture, offsetUV).x;
+        tap.y = tex2Dlod(CamDepthTexture, float4(offsetUV, 0, 0)).x;
         float weight = GaussianWeights[abs(i)];
 
         blurredValue += weight * ((abs(refTap.y - tap.y) < blurThreshold) ? tap.x : refTap.x);
@@ -274,7 +271,7 @@ float3 GBufferViewNormal(float2 uv)
 
 float FastAcos(float x)
 {
-    float a = abs(x);
+    float a = saturate(abs(x));
     float r = (-0.156583 * a + 1.570796) * sqrt(1.0 - a);
     return x >= 0.0 ? r : PI - r;
 }
@@ -315,7 +312,7 @@ float ComputeGTAO(float2 ssC, float2 uv, float3 C, float3 n)
 
         // The slice's direction in reconstruction space: where a step along omega on the
         // screen leads at this depth.
-        float3 dirV = ReconstructViewPos(ssC + omega, C.z) - C;
+        float3 dirV = float3(omega * vec4ProjInfo.xy, 0.0);
         float3 orthoDir = normalize(dirV - dot(dirV, viewV) * viewV);
         float3 axis = normalize(cross(orthoDir, viewV));
         float3 projN = n - axis * dot(n, axis);
@@ -324,8 +321,9 @@ float ComputeGTAO(float2 ssC, float2 uv, float3 C, float3 n)
         float angN = (dot(orthoDir, projN) >= 0.0 ? 1.0 : -1.0) * FastAcos(cosN);
 
         // Horizons start at the tangent plane on each side.
-        float lowCos0 = cos(angN + PI * 0.5);
-        float lowCos1 = cos(angN - PI * 0.5);
+        float sinN = sin(angN);
+        float lowCos0 = -sinN;
+        float lowCos1 = sinN;
         float horizonCos0 = lowCos0;
         float horizonCos1 = lowCos1;
 
@@ -338,8 +336,9 @@ float ComputeGTAO(float2 ssC, float2 uv, float3 C, float3 n)
             float offsetPx = max(t * radiusPx, (float) step + 1.0);
             float2 offset = omega * offsetPx;
 
-            float3 delta0 = getOffsetPosition(ssC, omega, offsetPx) - C;
-            float3 delta1 = getOffsetPosition(ssC, -omega, offsetPx) - C;
+            float mip = DepthMip(offsetPx);
+            float3 delta0 = OffsetPosition(ssC + offset, mip) - C;
+            float3 delta1 = OffsetPosition(ssC - offset, mip) - C;
             float len0 = length(delta0);
             float len1 = length(delta1);
             // A thin object, a pole or a railing, raises the horizon as if a wall stood
@@ -359,7 +358,6 @@ float ComputeGTAO(float2 ssC, float2 uv, float3 C, float3 n)
         float h1 = FastAcos(horizonCos0);
         h0 = angN + clamp(h0 - angN, -PI * 0.5, PI * 0.5);
         h1 = angN + clamp(h1 - angN, -PI * 0.5, PI * 0.5);
-        float sinN = sin(angN);
         float arc0 = (cosN + 2.0 * h0 * sinN - cos(2.0 * h0 - angN)) * 0.25;
         float arc1 = (cosN + 2.0 * h1 * sinN - cos(2.0 * h1 - angN)) * 0.25;
         visibility += projLen * (arc0 + arc1);
@@ -373,7 +371,9 @@ float ComputeGTAO(float2 ssC, float2 uv, float3 C, float3 n)
 // post-processing stayed off and the screen went black.
 float4 ComputeAO(float2 uv, float2 vPos, uniform bool gtao)
 {
-    float depth = tex2D(AOCamDepthTexture, uv).r;
+    // Only the distant taps use the rotated depth mips. The receiver,
+    // its normal, temporal rejection and both filters share the same sample.
+    float depth = tex2Dlod(AOCamDepthTexture, float4(uv, 0, 0)).r;
 
     clip(FAR_CLIP - depth);
     
@@ -405,7 +405,11 @@ float4 ComputeAO(float2 uv, float2 vPos, uniform bool gtao)
         float ssDiskRadius = -fProjScale * fRadius / C.z;
 
         float sum = 0.0;
+#if NUM_SAMPLES > 9
+        [loop]
+#else
         [unroll]
+#endif
         for (int i = 0; i < NUM_SAMPLES; ++i)
         {
             sum += sampleAO(ssC, C, n_C, ssDiskRadius, i, randomPatternRotationAngle);
@@ -461,22 +465,6 @@ float4 TemporalAO_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     if (fTemporalBlend <= 0.0)
         return float4(current, 0, 0, 1);
 
-    float m1 = 0.0, m2 = 0.0;
-    [unroll]
-    for (int y = -1; y <= 1; ++y)
-    {
-        [unroll]
-        for (int x = -1; x <= 1; ++x)
-        {
-            float v = tex2Dlod(AOTexture, float4(uv + float2(x, y) * vec2InvViewportSize, 0, 0)).r;
-            m1 += v;
-            m2 += v * v;
-        }
-    }
-    m1 /= 9.0;
-    float spread = sqrt(max(m2 / 9.0 - m1 * m1, 0.0));
-    float lo = m1 - 1.5 * spread - 0.02, hi = m1 + 1.5 * spread + 0.02;
-
     float3 C = ReconstructViewPos(vPos, tex2Dlod(AOCamDepthTexture, float4(uv, 0, 0)).r);
     float4 clip = C.x * vec4ViewToPrevClip[0] + C.y * vec4ViewToPrevClip[1] + C.z * vec4ViewToPrevClip[2] + vec4ViewToPrevClip[3];
     if (clip.w <= 0.0)
@@ -491,18 +479,36 @@ float4 TemporalAO_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         prevUV = moved;
     }
 
-    float keep = fTemporalBlend;
+    [branch]
     if (any(prevUV <= 0.0) || any(prevUV >= 1.0))
-        keep = 0.0;
-    else if (fUsePrevDepth > 0.0 && checkDepth)
+        return float4(current, 0, 0, 1);
+    [branch]
+    if (fUsePrevDepth > 0.0 && checkDepth)
     {
         float prevZ = pow(vec2PrevDepthRange.y, tex2Dlod(PrevDepthTex, float4(prevUV, 0, 0)).r) * vec2PrevDepthRange.x;
         if (abs(prevZ - clip.w) > 0.05 * clip.w + 0.1)
-            keep = 0.0;
+            return float4(current, 0, 0, 1);
     }
 
+    float m1 = current, m2 = current * current;
+    [unroll]
+    for (int y = -1; y <= 1; ++y)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; ++x)
+        {
+            if (x == 0 && y == 0) continue;
+            float v = tex2Dlod(AOTexture, float4(uv + float2(x, y) * vec2InvViewportSize, 0, 0)).r;
+            m1 += v;
+            m2 += v * v;
+        }
+    }
+    m1 /= 9.0;
+    float spread = sqrt(max(m2 / 9.0 - m1 * m1, 0.0));
+    float lo = m1 - 1.5 * spread - 0.02, hi = m1 + 1.5 * spread + 0.02;
+
     float history = clamp(tex2Dlod(AOHistoryTex, float4(prevUV, 0, 0)).r, lo, hi);
-    return float4(lerp(current, history, keep), 0, 0, 1);
+    return float4(lerp(current, history, fTemporalBlend), 0, 0, 1);
 }
 
 // Light surfaces bounce light into their own corners, so they darken less there than dark
@@ -522,7 +528,7 @@ float4 BlurAOToBuffer_PS(float2 uv : TEXCOORD0) : COLOR0
 }
 
 // The four half-size texels around a pixel, each weighed by how near its depth is to the pixel's own, so
-// occlusion doesn't bleed across edges as a bilinear read would; plain bilinear where none is near.
+// occlusion doesn't bleed across edges as a bilinear read would.
 float UpsampleAO(float2 uv)
 {
     float z = tex2Dlod(AOCamDepthTexture, float4(uv, 0, 0)).r;
@@ -535,14 +541,17 @@ float UpsampleAO(float2 uv)
     [unroll]
     for (int i = 0; i < 4; i++)
     {
-        float2 tap = base + offsets[i] * vec2AOTexelSize;
+        float2 edge = 0.5 * vec2AOTexelSize;
+        float2 tap = clamp(base + offsets[i] * vec2AOTexelSize, edge, 1.0 - edge);
         float a = tex2Dlod(AOTexture, float4(tap, 0, 0)).r;
-        float zt = tex2Dlod(AOCamDepthTexture, float4(tap, 0, fUpsampleMip)).r;
+        float zt = tex2Dlod(AOCamDepthTexture, float4(tap, 0, 0)).r;
         float w = bilinear[i] / (abs(zt - z) / max(abs(z), 0.01) * 50.0 + 0.001);
         sum += a * w;
         weights += w;
     }
-    return weights > 0 ? sum / weights : tex2Dlod(AOTexture, float4(uv, 0, 0)).r;
+    // At least one bilinear coefficient is positive and the depth
+    // denominator is strictly positive even on a flat surface.
+    return sum / weights;
 }
 
 float4 OutputAO_PS(float2 uv : TEXCOORD0) : COLOR0
@@ -572,7 +581,7 @@ float4 CamDepthMinify_PS(float2 fragCoord : VPOS) : COLOR0
     int2 coord = ssP * 2 + offset;
     coord = clamp(coord, int2(0, 0), int2(vec2PrevMipSize) - 1);
 
-    float2 uv = coord * vec2PrevMipTexel;
+    float2 uv = (coord + 0.5) * vec2PrevMipTexel;
 
     return tex2Dlod(AOCamDepthTexture, float4(uv, 0, iPreviousMip));
 }

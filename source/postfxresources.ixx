@@ -1384,7 +1384,7 @@ public:
         D3DXHANDLE AOTexture2D, AOCamDepthTexture2D, DepthTex2D, NormalTex2D;
         D3DXHANDLE vec4WorldToView, fUseNormals, fGTAOStrength, fThinOccluders, vec2NoiseOffset, fMultiBounce, AlbedoTex2D;
         D3DXHANDLE AOHistoryTex2D, PrevDepthTex2D, MotionTex2D, vec4ViewToPrevClip, fUseMotion, vec2MotionJitter, fUsePrevDepth, vec2PrevDepthRange, fTemporalBlend;
-        D3DXHANDLE vec2AOTexelSize, fUpsample, fUpsampleMip;
+        D3DXHANDLE vec2AOTexelSize, fUpsample;
 
         D3DXHANDLE vec2InvViewportSize;
         D3DXHANDLE fNearPlane;
@@ -1750,7 +1750,7 @@ public:
         {
             aoEffectTried = true;
             ID3DXBuffer* errors = nullptr;
-            static std::string sampleCount = std::to_string(nAmbientOcclusionSamples);
+            static std::string sampleCount = std::to_string((std::max)(1, nAmbientOcclusionSamples));
             static std::string logMaxOffset = std::to_string(nAmbientOcclusionLogMaxOffset);
             static std::string maxMipLevel = std::to_string(nAmbientOcclusionMaxMipLevel);
             static std::string farClip = std::to_string(fAmbientOcclusionFarClip);
@@ -1787,7 +1787,7 @@ public:
                          { &AOEffectHandles.fUseMotion, "fUseMotion" }, { &AOEffectHandles.vec2MotionJitter, "vec2MotionJitter" },
                          { &AOEffectHandles.fUsePrevDepth, "fUsePrevDepth" }, { &AOEffectHandles.vec2PrevDepthRange, "vec2PrevDepthRange" },
                          { &AOEffectHandles.fTemporalBlend, "fTemporalBlend" }, { &AOEffectHandles.vec2AOTexelSize, "vec2AOTexelSize" },
-                         { &AOEffectHandles.fUpsample, "fUpsample" }, { &AOEffectHandles.fUpsampleMip, "fUpsampleMip" } })
+                         { &AOEffectHandles.fUpsample, "fUpsample" } })
                     *handle = AOEffect->GetParameterByName(nullptr, name);
                 AOEffectHandles.vec2InvViewportSize = AOEffect->GetParameterByName(nullptr, "vec2InvViewportSize");
                 AOEffectHandles.fNearPlane = AOEffect->GetParameterByName(nullptr, "fNearPlane");
