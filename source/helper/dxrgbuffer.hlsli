@@ -26,11 +26,21 @@ float ReceiverGlossRoughness(uint packed)
     return float((packed >> 22u) & 255u) / 255.0;
 }
 
+bool HasIndirectReceivers()
+{
+    return (flags & (FlagAmbientOcclusion | FlagDiffuseGI | FlagProbes)) ||
+        EmissiveReceiver((flags & FlagEmissive) != 0u, (flags & FlagHasEmissive) != 0u, areaCount);
+}
+
+bool HasLightingReceivers()
+{
+    return (flags & (FlagSunShadows | FlagLocalShadows)) || HasIndirectReceivers();
+}
+
 uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 host)
 {
     relative = host = 0.0;
-    const bool lighting = (flags & (FlagSunShadows | FlagLocalShadows | FlagAmbientOcclusion |
-        FlagDiffuseGI | FlagEmissive | FlagProbes)) && all(p == LightingPixel(p >> 1u));
+    const bool lighting = HasLightingReceivers() && all(p == LightingPixel(p >> 1u));
     float4 spec = 0.0;
     if (flags & FlagReflections) spec = gbufferSpecular[p];
     bool candidate = (flags & FlagReflections) && MayReflect(spec.r,spec.b,spec.g,glossCutoff,wetness);
@@ -80,7 +90,7 @@ uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 ho
     {
         bool sun = (flags & FlagSunShadows) && sunIntensity > 0.0 && dot(host,sunDirection) > 0.0;
         bool local = (flags & FlagLocalShadows) && lightCount != 0u;
-        if (sun || local || (flags & (FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive | FlagProbes)))
+        if (sun || local || HasIndirectReceivers())
             consumers |= LightSurface;
     }
     return ReceiverRequest(consumers,uint(round(rough*255.0)));
@@ -129,8 +139,7 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask)
     uint request = 0u;
     if (inside) request = SelectReceiver(p,sharedMask,relative,host);
     bool planar;
-    if (!(flags & (FlagSunShadows | FlagLocalShadows | FlagAmbientOcclusion |
-        FlagDiffuseGI | FlagEmissive | FlagProbes)) || debugView)
+    if (!HasLightingReceivers() || debugView)
     {
         if (!request) return 0u;
         return ConfirmReceiver(request,relative,host,planar);

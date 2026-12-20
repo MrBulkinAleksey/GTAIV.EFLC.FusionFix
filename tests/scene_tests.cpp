@@ -31,6 +31,23 @@
 
 namespace RS = RenderScene;
 
+TEST(scene_diffuse_ray_reach_excludes_empty_emitters_and_preserves_edited_lights)
+{
+    using DxrReflections::DiffuseReach;
+    using DxrReflections::EmissiveReceiver;
+    for (unsigned mask = 0; mask < 16; ++mask)
+    {
+        const bool ao = (mask & 1u) != 0;
+        const bool gi = (mask & 2u) != 0;
+        const bool emissive = (mask & 4u) != 0;
+        const bool meshes = (mask & 8u) != 0;
+        const float reach = DiffuseReach(ao,gi,emissive,meshes);
+        CHECK(reach == ((gi || (mask & 12u) == 12u) ? 16.f : ao ? 1.8f : 0.f));
+        CHECK(EmissiveReceiver(emissive,meshes,0u) == ((mask & 12u) == 12u));
+        CHECK(EmissiveReceiver(emissive,meshes,1u) == emissive);
+    }
+}
+
 TEST(scene_distant_shadow_and_material_queries_choose_complementary_lods)
 {
     using DxrReflections::KeepLodSample;

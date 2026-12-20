@@ -7522,13 +7522,19 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
     return chosen.radiance * normalization;
 }
 
+float DiffuseRayReach()
+{
+    return DiffuseReach((flags & FlagAmbientOcclusion) != 0u, (flags & FlagDiffuseGI) != 0u,
+        (flags & FlagEmissive) != 0u, (flags & FlagHasEmissive) != 0u);
+}
+
 RayDesc DiffuseSegment(float3 origin, float3 direction)
 {
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = direction;
     ray.TMin = 0.035;
-    ray.TMax = (flags & (FlagDiffuseGI | FlagEmissive)) ? 16.0 : 1.8;
+    ray.TMax = DiffuseRayReach();
     return ray;
 }
 
@@ -7925,9 +7931,9 @@ bool WriteLightingSample(uint3 id)
     float3 indirect = 0.0;
     float giReuse = 0.0;
     float3 glossy = 0.0;
-    if (flags & (FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive))
+    uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u);
+    [branch] if (DiffuseRayReach() > 0.0)
     {
-        uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u);
         RayDesc ray = DiffuseRay(id.xy,origin,n);
         CountEvent(4);
         HitInfo hit = (HitInfo)0;
@@ -8028,9 +8034,9 @@ bool WriteLightingSample(uint3 id)
             indirect = ResampleGi(id.xy, pixel, relativePos, origin, n, ray, hit, indirect, state, giReuse, unusedConnection);
         }
         indirect += directEmission + glossy;
-        if (areaCount && (flags & FlagEmissive))
-            indirect += EditedLight(origin,n,state);
     }
+    if (areaCount && (flags & FlagEmissive))
+        indirect += EditedLight(origin,n,state);
     if (flags & FlagProbes)
     {
         const float3 probes = ProbeLight(eye + relativePos, n, false);

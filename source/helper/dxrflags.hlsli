@@ -20,6 +20,19 @@ static DXR_SHARED const DXR_UINT EventCount = 80u;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
 static DXR_SHARED const DXR_UINT HasLodTransitions = 16u; // passOptions.w
 
+// Edited area lights trace their own connections. Only a diffuse
+// bounce or an actual emissive mesh needs a long hemisphere ray.
+DXR_SHARED float DiffuseReach(bool ao, bool gi, bool emissive, bool hasMeshes)
+{
+    if (gi || (emissive && hasMeshes)) return 16.0f;
+    return ao ? 1.8f : 0.0f;
+}
+
+DXR_SHARED bool EmissiveReceiver(bool enabled, bool hasMeshes, DXR_UINT areas)
+{
+    return enabled && (hasMeshes || areas != 0u);
+}
+
 DXR_SHARED bool KeepLodSample(DXR_UINT surface, DXR_UINT draw)
 {
     if (!(surface & 1024u)) return true;
