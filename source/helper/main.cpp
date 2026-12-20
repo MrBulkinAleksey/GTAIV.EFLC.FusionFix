@@ -2241,6 +2241,8 @@ namespace
             height = shared.Height;
             flags = shared.Flags;
             preparedFrame = false;
+            preparedFrameId = 0;
+            generationStats = {};
             OpenGameFence();
             const auto contextsDone = GetTickCount64();
             const auto releaseUnusedRayTracing = [&]
@@ -2795,51 +2797,61 @@ namespace
             uint64_t lastId = 0;
         } generationStats;
 
+        // Each Prepare belongs to one frame and is consumed at most once,
+        // including a Present that chooses to display only the rendered frame.
+        bool ConsumePreparation()
+        {
+            const bool ready = preparedFrame && preparedFrameId == connection.shared->FrameId;
+            preparedFrame = false;
+            return ready;
+        }
+
+        void RecordGeneration(const char* request, bool prepared, bool accepted)
+        {
+            const auto& shared = *connection.shared;
+            auto& g = generationStats;
+            ++g.generates;
+            g.unprepared += !prepared;
+            g.failed += prepared && !accepted;
+            g.resets += shared.GenerateReset != 0;
+            g.gaps += g.lastId != 0 && shared.FrameId != g.lastId + 1;
+            g.lastId = shared.FrameId;
+            if (g.generates < 300) return;
+            if (g.unprepared || g.failed || g.gaps || g.prepareFailed || g.prepareGaps || g.resets > 2)
+                Log("Frame generation over %u %s: %u not prepared, %u reset, %u failed, %u with a gap in the frame numbers; "
+                    "%u Prepare: %u failed, %u reset, %u with a gap, %u with the frame before the HUD",
+                    g.generates, request, g.unprepared, g.resets, g.failed, g.gaps, g.prepares,
+                    g.prepareFailed, g.prepareResets, g.prepareGaps, g.hudLess);
+            g = {};
+            g.lastId = shared.FrameId;
+        }
+
+        bool RecordGenerationCommands(ID3D12GraphicsCommandList* cmd)
+        {
+            const auto& shared = *connection.shared;
+            using T = Protocol::Texture;
+            device.Transition(cmd, true, { T::Present, T::Generated, T::HudLess });
+            device.Stamp(cmd);
+            const bool generated = fsr.GenerateFrame(cmd, device, shared.FrameId, shared.GenerateReset != 0,
+                (flags & Protocol::ConfigureFlags::HighDynamicRange) != 0, shared.MaxLuminance);
+            device.Stamp(cmd);
+            device.Transition(cmd, false, { T::Present, T::Generated, T::HudLess });
+            return generated;
+        }
+
         bool Generate()
         {
             auto& shared = *connection.shared;
             if (!fsr.HasFrameGeneration() || (!device.cpuSync && (!device.inputFence || !device.outputFence)))
                 return false;
 
-            // Only after the preparation of the same frame
-            bool prepared = preparedFrame && preparedFrameId == shared.FrameId;
-            preparedFrame = false;
+            const bool prepared = ConsumePreparation();
             if (prepared) untilGenerate.Record("Prepare to Generate request", preparedAt);
-
-            auto& g = generationStats;
-            ++g.generates;
-            g.unprepared += !prepared;
-            g.resets += shared.GenerateReset != 0;
-            g.gaps += g.lastId != 0 && shared.FrameId != g.lastId + 1;
-            g.lastId = shared.FrameId;
-
-            using T = Protocol::Texture;
+            // Even a rejected request must advance the shared output fence.
             auto cmd = device.BeginFrame(Device::Work::Generate);
-            bool generated = false;
-            if (prepared)
-            {
-                device.Transition(cmd, true, { T::Present, T::Generated, T::HudLess });
-                device.Stamp(cmd);
-                generated = fsr.GenerateFrame(cmd, device, shared.FrameId, shared.GenerateReset != 0,
-                    (flags & Protocol::ConfigureFlags::HighDynamicRange) != 0, shared.MaxLuminance);
-                device.Stamp(cmd);
-                g.failed += !generated;
-                device.Transition(cmd, false, { T::Present, T::Generated, T::HudLess });
-                if (device.wine)
-                    device.CopyFromUav(cmd, T::Generated);
-            }
-
-            if (g.generates >= 300)
-            {
-                // Only when something was off: a reset now and then is a camera cut
-                if (g.unprepared || g.failed || g.gaps || g.prepareFailed || g.prepareGaps || g.resets > 2)
-                    Log("Frame generation over %u Generate: %u not prepared, %u reset, %u failed, %u with a gap in the frame numbers; "
-                    "%u Prepare: %u failed, %u reset, %u with a gap, %u with the frame before the HUD",
-                    g.generates, g.unprepared, g.resets, g.failed, g.gaps, g.prepares, g.prepareFailed, g.prepareResets, g.prepareGaps, g.hudLess);
-                auto lastId = g.lastId;
-                g = {};
-                g.lastId = lastId;
-            }
+            const bool generated = prepared && RecordGenerationCommands(cmd);
+            if (generated && device.wine) device.CopyFromUav(cmd, Protocol::Texture::Generated);
+            RecordGeneration("Generate", prepared, generated);
 
             if (device.cpuSync)
             {
@@ -2873,7 +2885,8 @@ namespace
                 return false;
 
             Display::Job job;
-            if (shared.PresentGenerate && preparedFrame && preparedFrameId == shared.FrameId)
+            const bool prepared = ConsumePreparation();
+            if (shared.PresentGenerate && prepared)
             {
                 job.preparedAt = preparedAt;
                 untilPresent.Record("Prepare to Present request", preparedAt);
@@ -2884,48 +2897,19 @@ namespace
             job.syncInterval = std::min(shared.SyncInterval, 4u);
             job.delay = std::clamp(shared.PresentDelay, 0.0f, 1.0f);
             if (display.AmdPacing())
-                return PresentAmd(job);
+                return PresentAmd(job, prepared);
             bool ok = true;
             if (!display.Failed() && shared.PresentGenerate && fsr.HasFrameGeneration())
             {
-                // Only after the preparation of the same frame
-                bool prepared = preparedFrame && preparedFrameId == shared.FrameId;
-                preparedFrame = false;
-                auto& g = generationStats;
-                ++g.generates;
-                g.unprepared += !prepared;
-                g.resets += shared.GenerateReset != 0;
-                g.gaps += g.lastId != 0 && shared.FrameId != g.lastId + 1;
-                g.lastId = shared.FrameId;
-
                 if (prepared)
                 {
-                    using T = Protocol::Texture;
                     auto cmd = device.BeginFrame(Device::Work::Generate);
-                    device.Transition(cmd, true, { T::Present, T::Generated, T::HudLess });
-                    device.Stamp(cmd);
-                    bool generated = fsr.GenerateFrame(cmd, device, shared.FrameId, shared.GenerateReset != 0,
-                        (flags & Protocol::ConfigureFlags::HighDynamicRange) != 0, shared.MaxLuminance);
-                    device.Stamp(cmd);
-                    device.Transition(cmd, false, { T::Present, T::Generated, T::HudLess });
-                    g.failed += !generated;
-                    shared.GenerationAccepted = generated;
-                    ok = generated;
-                    job.generatedValue = device.SubmitGenerated(shared.WaitValue, generated);
-                    // Nothing to interpolate from after a reset: the rendered frame alone
-                    job.showGenerated = generated && shared.GenerateReset == 0;
+                    ok = RecordGenerationCommands(cmd);
+                    shared.GenerationAccepted = ok;
+                    job.generatedValue = device.SubmitGenerated(shared.WaitValue, ok);
+                    job.showGenerated = ok && !job.reset;
                 }
-
-                if (g.generates >= 300)
-                {
-                    if (g.unprepared || g.failed || g.gaps || g.prepareFailed || g.prepareGaps || g.resets > 2)
-                        Log("Frame generation over %u Present: %u not prepared, %u reset, %u failed, %u with a gap in the frame numbers; "
-                        "%u Prepare: %u failed, %u reset, %u with a gap, %u with the frame before the HUD",
-                        g.generates, g.unprepared, g.resets, g.failed, g.gaps, g.prepares, g.prepareFailed, g.prepareResets, g.prepareGaps, g.hudLess);
-                    auto lastId = g.lastId;
-                    g = {};
-                    g.lastId = lastId;
-                }
+                RecordGeneration("Present", prepared, prepared && ok);
             }
             display.Post(job);
             // A failed generation still presents the rendered frame (counted above)
@@ -2937,31 +2921,10 @@ namespace
 
         // AmdPacing: configured for this frame again, the last configuration before its Present, which generates the frame
         // before it when asked and prepared; shown here, so the next request waits for AMD's Present
-        bool PresentAmd(const Display::Job& job)
+        bool PresentAmd(const Display::Job& job, bool prepared)
         {
             auto& shared = *connection.shared;
-            bool prepared = preparedFrame && preparedFrameId == shared.FrameId;
-            preparedFrame = false;
             bool generate = shared.PresentGenerate && prepared;
-            if (shared.PresentGenerate)
-            {
-                auto& g = generationStats;
-                ++g.generates;
-                g.unprepared += !prepared;
-                g.resets += shared.GenerateReset != 0;
-                g.gaps += g.lastId != 0 && shared.FrameId != g.lastId + 1;
-                g.lastId = shared.FrameId;
-                if (g.generates >= 300)
-                {
-                    if (g.unprepared || g.gaps || g.prepareFailed || g.prepareGaps || g.resets > 2)
-                        Log("Frame generation over %u Present: %u not prepared, %u reset, %u with a gap in the frame numbers; "
-                        "%u Prepare: %u failed, %u reset, %u with a gap, %u with the frame before the HUD",
-                        g.generates, g.unprepared, g.resets, g.gaps, g.prepares, g.prepareFailed, g.prepareResets, g.prepareGaps, g.hudLess);
-                    auto lastId = g.lastId;
-                    g = {};
-                    g.lastId = lastId;
-                }
-            }
             fsr.SetSwapChainReset(shared.GenerateReset != 0);
             using T = Protocol::Texture;
             if (!fsr.ConfigureGeneration(generate, shared.FrameId, generate && preparedHudLess ? device.Texture(T::HudLess) : nullptr) && generate)
@@ -2969,6 +2932,7 @@ namespace
                 generate = false;
                 fsr.ConfigureGeneration(false, shared.FrameId, nullptr);
             }
+            if (shared.PresentGenerate) RecordGeneration("Present", prepared, generate);
             shared.GenerationAccepted = generate;
             display.ShowAmd(job, generate);
             return CheckPresentation();
