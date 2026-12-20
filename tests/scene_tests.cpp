@@ -20,6 +20,7 @@
 #include "helper/dxrspritegroups.hpp"
 #include "helper/effectorder.hpp"
 #include "helper/dxrmis.hlsli"
+#include "helper/dxrlightinggrid.hlsli"
 #include "helper/dxrlightbudget.hpp"
 #include "helper/dxrlighthistory.hpp"
 #include <cmath>
@@ -46,6 +47,27 @@ static_assert(DxrReflections::DisableTemporalTile == RS::PerfDisable::TemporalTi
 static_assert(DxrReflections::DisableSignWeights == RS::PerfDisable::SignWeights);
 static_assert(DxrReflections::DisableLightingStores == RS::PerfDisable::LightingStores);
 static_assert(DxrReflections::DisableLightingTaps == RS::PerfDisable::LightingTaps);
+
+TEST(lighting_history_matches_rotating_pixel_centres_and_odd_edges)
+{
+    using DxrReflections::LightingCoordinate;
+    for (unsigned extent : {1u,2u,3u,4u,5u,799u,800u,1280u})
+        for (unsigned offset : {0u,1u})
+        {
+            const unsigned last = (extent - 1u) / 2u;
+            CHECK(LightingCoordinate(0.f,extent,offset) == 0.f);
+            CHECK(LightingCoordinate(float(extent)-0.25f,extent,offset) == float(last));
+            float previous = 0.f;
+            for (unsigned cell = 0; cell <= last; ++cell)
+            {
+                const float centre = float((std::min)(cell*2u + offset,extent-1u)) + 0.5f;
+                CHECK(LightingCoordinate(centre,extent,offset) == float(cell));
+                if (cell)
+                    CHECK(LightingCoordinate(0.5f*(previous+centre),extent,offset) == float(cell)-0.5f);
+                previous = centre;
+            }
+        }
+}
 
 TEST(upscale_reflection_motion_ignores_depth_slope_but_preserves_silhouettes)
 {

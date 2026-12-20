@@ -20,14 +20,26 @@ float2 PreviousReceiver(uint2 pixel, float4 prev)
     return (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
 }
 
+#include "dxrlightinggrid.hlsli"
+
+bool InsideLightingHistory(float2 projected)
+{
+    return all(isfinite(projected)) && all(projected >= 0.0) && all(projected < float2(renderSize));
+}
+
+float2 PreviousGrid(float2 projected)
+{
+    const uint oldFrame = frame - 1u;
+    return float2(LightingCoordinate(projected.x,renderSize.x,oldFrame & 1u),
+                  LightingCoordinate(projected.y,renderSize.y,(oldFrame >> 1u) & 1u));
+}
 
 int2 PreviousCell(float2 projected)
 {
-    const uint oldFrame = frame - 1u;
-    const float2 offset = float2(oldFrame & 1u, (oldFrame >> 1u) & 1u);
-    return int2(floor((projected - offset + 0.5) * 0.5));
+    // Local shadows also try the cells one step either side of the centre.
+    if (!InsideLightingHistory(projected)) return int2(-2,-2);
+    return int2(PreviousGrid(projected) + 0.5);
 }
-
 
 // Only reuse a confirmed opaque building blocker once. A clear sample always
 // traces the whole scene so newly arrived dynamic casters remain visible.
@@ -64,7 +76,7 @@ float4 FilterReceiverOcclusion(float4 fresh, float4 prior, float keep)
 // normal test. Keep their distinct normal thresholds and edge policies.
 struct LightingProjection
 {
-    float2 pixel;
+    float2 grid;
     int2 cell;
     float depth, speed, reactive;
     float2 nearest; // normal agreement and unsigned luminance
@@ -93,13 +105,13 @@ LightingProjection ProjectLighting(uint2 pixel, float3 relative, float3 n)
     if (!(flags & FlagHistoryValid) || (!(flags & FlagLightingHistory) && giMode != RasterGiReuse)) return prior;
     float4 prev = mul(relativeWorldToPreviousClip,float4(relative,1.0));
     if (!(prev.w > 0.01)) return prior;
-    prior.pixel = PreviousReceiver(pixel,prev);
-    if (!all(isfinite(prior.pixel))) return prior;
+    float2 projected = PreviousReceiver(pixel,prev);
+    if (!InsideLightingHistory(projected)) return prior;
     prior.depth = prev.w;
-    prior.speed = length(prior.pixel - (float2(pixel)+0.5));
-    prior.cell = PreviousCell(prior.pixel);
-    if (all(prior.cell >= 0) && all(prior.cell * 2 < int2(renderSize)))
-        prior.nearest = MatchLightingSurface(prior.cell,prior.depth,n);
+    prior.speed = length(projected - (float2(pixel)+0.5));
+    prior.grid = PreviousGrid(projected);
+    prior.cell = int2(prior.grid + 0.5);
+    prior.nearest = MatchLightingSurface(prior.cell,prior.depth,n);
     return prior;
 }
 
@@ -111,10 +123,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     lightingSurface[cell] = float4(PackOctNormal(n), depth, building ? -max(luma, 0.0001) : luma);
     fastSample = float4(clamp(sampleValue.rgb, -64.0, 64.0), 0.0);
     if (!reprojection.depth) return sampleValue;
-    const float2 projected = reprojection.pixel;
-    if (any(projected < 0.0) || any(projected >= float2(renderSize))) return sampleValue;
     const int2 tap = reprojection.cell;
-    if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) return sampleValue;
     const float velocity = reprojection.speed;
     const float trust = 1.0 - saturate(reprojection.reactive);
     const float2 nearest = reprojection.nearest;
@@ -141,11 +150,8 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     }
     if (!(flags & (FlagDiffuseGI | FlagEmissive | FlagProbes)) || trust <= 0.0) return result;
 
-    // LightingPixel rotates through a 2x2 quad. Reproject onto the previous
-    // sample lattice instead of snapping indirect light to a different cell.
-    const uint oldFrame = frame - 1u;
-    const float2 offset = float2(oldFrame & 1u, (oldFrame >> 1u) & 1u);
-    const float2 coord = (projected - 0.5 - offset) * 0.5;
+    // Use the same grid coordinate for the nearest and bilinear history.
+    const float2 coord = reprojection.grid;
     float secondMoment = 0.0;
     const int2 base = int2(floor(coord));
     const float2 f = frac(coord);
