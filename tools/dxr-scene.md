@@ -253,8 +253,8 @@ Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in 
 | 32768 | Two glass displacements and reflected tint | Look through both side windows from the bonnet and rotate the camera. |
 | 65536 | Sun focusing by nearby curved vehicle glass | In bright sunlight check the ground behind a windshield. Flat panes should retain ordinary transmission. |
 | 131072 | Material-specific wet response | Compare masonry, cloth, paint and metal during rain and drying. |
-| 262144 | Stable dynamic and static slots | Compare `DXR scene slots`, metadata uploads and scene CPU time while driving. |
-| 524288 | Full-packet TLAS updates and the relative compaction threshold | Compare `DXR TLAS decisions`, rebuilds, updates, build and trace time with traffic at the instance cap. |
+| 262144 | Stable dynamic and static slots, including gap filling | Compare `DXR scene slots`, `DXR TLAS packing`, metadata uploads and scene CPU time while driving. |
+| 524288 | Full-packet TLAS updates, capacity retention and the relative compaction threshold | Compare `DXR TLAS decisions`, rebuilds, updates, build and trace time with traffic at the instance cap. |
 | 1048576 | One-frame surface lighting reuse | Enable adaptive GI and ray counters in the normal view. Compare `lighting skips`, diffuse traversal and surface shading while panning past sunlit walls and moving shadows. |
 | 2097152 | Variance-guided GI | Enable adaptive GI and inspect `DXR adaptive GI per frame`. Check convergence on a wall and near moving shadows. |
 | 4194304 | World-space sun blockers | Move around a building corner. Compare `world sun hits` and total shadow rays. |
@@ -273,7 +273,11 @@ The cloud reflection map grows from 512 × 512 to 768 × 768 with a smaller allo
 
 The triangle cache reserves 2 MiB for static matte hits. It keys samples by triangle, material, world cell, view, normal and local light state. Road entries expire after three frames and other entries after ten. The GPU can remove storefront-only and emission-only records from the main TLAS when dedicated lists cover them and at least 128 records and 1/16 of the list can be removed. The CPU still provides exact sizes. Main compaction uses an additional 1 MiB of descriptor storage. Tile coverage takes eight bytes per 8 × 8 tile.
 
-The main TLAS keeps a dynamic prefix and a static range. A full packet can update it after warmup if the layout stays compatible and changes stay within the movement and replacement limits. Streaming and changes in instance count may still require a rebuild. The static range can retain its ordering even when a texture upload requires refreshing its metadata.
+The producer sends a dynamic prefix and a static range. The helper keeps a separate physical order. When actor counts change, it first probes the shifted static index and checks the mesh, owner and position key. It fills holes from upload-only placements and missing BLAS with live descriptors from the end. The descriptor and shader metadata use the same dense ID. The next packet still matches against the original permutation. A prefix-only update requires a dense dynamic range.
+
+After warmup, an unpacked main TLAS with at least 4096 instances can retain one additional 128-entry block on contraction. Unused descriptors point at live geometry with a zero mask. Refits still require compatible layouts and identical descriptor counts. Replacements above 1/16 or changes above half the scene still force a rebuild, as do the existing drift and refit limits. The exact-count adapter workaround keeps sequential packing.
+
+Compare `DXR TLAS decisions` with `DXR TLAS packing` on a streaming route. The packing line counts gaps encountered while processing input, tail entries moved, high-churn rebuilds on packets with gaps and successful updates using the extra capacity. A reused static range is not scanned again. Check for missing traffic, incorrect materials, stale shadows and mirror trails when vehicles leave and reenter view. Compare GPU traversal cost as well as TLAS time since refits can affect traversal quality.
 
 Stable lighting reuse covers receivers 12–35 m away. Adaptive GI can reuse one phase out to 50 m for low-variance surfaces outside penumbrae. Camera travel and the current and previous pressure limit this extension to the unfaded range. A five-frame pattern selects one phase below 0.5 pressure and two nonconsecutive phases at or above 0.5. Adaptive sampling also admits a second phase at low pressure on converged patches away from penumbrae. Reprojection, local light and caster hashes, depth, normals, luminance and short-term variance must pass. Check for one-frame lag at shadow boundaries. Debug views disable this path.
 

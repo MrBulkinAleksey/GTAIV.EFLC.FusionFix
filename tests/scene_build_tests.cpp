@@ -20,6 +20,84 @@ namespace
     constexpr auto KeepAll = [](uint64_t) { return true; };
 }
 
+TEST(scene_sparse_slots_preserve_every_live_descriptor_below_the_new_count)
+{
+    // Exhaust all pin/missing masks, including consecutive holes at both
+    // ends. Each input must be examined exactly once, even when all skip.
+    for (unsigned count=0; count<=10; ++count)
+        for (unsigned live=0; live<(1u<<count); ++live)
+            for (bool stable : {false,true})
+            {
+                DxrScene::DescriptorSlots slots(count,stable);
+                uint32_t placed=0, seen=0, slot=0;
+                const auto size = unsigned(std::popcount(live));
+                while (slots.Next(placed,slot))
+                {
+                    CHECK(slot < count);
+                    if (slot >= count) break;
+                    CHECK(!(seen & (1u<<slot)));
+                    seen |= 1u<<slot;
+                    if (!(live & (1u<<slot))) continue;
+                    if (stable && slot < size) CHECK(slot == placed);
+                    if (!stable) CHECK(placed == unsigned(std::popcount(live & ((1u<<slot)-1u))));
+                    ++placed;
+                }
+                CHECK(placed == size);
+                CHECK(seen == (1u<<count)-1u);
+            }
+}
+
+TEST(scene_sparse_slots_limit_descriptor_churn_during_streaming)
+{
+    using Plan = DxrScene::TopPlan;
+    constexpr uint32_t size = 19000;
+    for (bool stable : {false,true})
+    {
+        DxrScene::DescriptorSlots slots(size,stable);
+        uint32_t slot, placed=0, moved=0;
+        while (slots.Next(placed,slot))
+        {
+            if (slot == 23 || slot == 841 || slot == 13000 || slot == size-1) continue;
+            moved += slot != placed;
+            ++placed;
+        }
+        CHECK(placed == size-4);
+        CHECK(moved == (stable ? 3u : placed-23));
+        CHECK(Plan::HighChurn(placed,moved,moved) == !stable);
+    }
+    CHECK(!Plan::HighChurn(16000,1000,8000));
+    CHECK(Plan::HighChurn(16000,1001,1001));
+    CHECK(Plan::HighChurn(16000,0,8001));
+}
+
+TEST(scene_sparse_slots_keep_dense_actors_in_front_of_a_pinned_static_tail)
+{
+    const std::array<unsigned,8> order{1,0,3,2,7,5,4,6};
+    DxrScene::DescriptorSlots slots(unsigned(order.size()),true);
+    uint32_t slot, placed=0;
+    std::vector<unsigned> input;
+    while (slots.Next(placed,slot))
+    {
+        if (order[slot] == 3 || order[slot] == 6) continue;
+        input.push_back(order[slot]);
+        ++placed;
+    }
+    const std::vector<unsigned> expected{1,0,4,2,7,5};
+    CHECK(input == expected);
+}
+
+TEST(scene_world_input_probe_rebases_only_surviving_rows)
+{
+    using DxrScene::RebaseInput;
+    CHECK(RebaseInput(2,2,8,5,9) == 5);
+    CHECK(RebaseInput(5,2,8,5,9) == 8);
+    CHECK(RebaseInput(6,2,8,5,9) == UINT32_MAX);
+    CHECK(RebaseInput(1,2,8,5,9) == UINT32_MAX);
+    CHECK(RebaseInput(8,2,8,0,12) == UINT32_MAX);
+    CHECK(RebaseInput(6,5,8,0,10) == 1);
+    CHECK(RebaseInput(UINT32_MAX,0,0,1,7) == UINT32_MAX);
+}
+
 TEST(scene_world_slot_permutation_survives_actor_arrivals_and_departures)
 {
     std::vector<uint32_t> order{0,3,1,2};
@@ -162,6 +240,22 @@ TEST(scene_top_plan_reserves_only_the_unpacked_world_tail)
     CHECK(Plan::Capacity(641,true) == 768);
     CHECK(Plan::Capacity(RenderScene::MaxInstances-1,true) == RenderScene::MaxInstances);
     CHECK(Plan::Capacity(RenderScene::MaxInstances,true) == RenderScene::MaxInstances);
+}
+
+TEST(scene_top_plan_retains_one_spare_block_only_on_small_contractions)
+{
+    using Plan = DxrScene::TopPlan;
+    constexpr uint32_t previous = Plan::Capacity(16385,true);
+    CHECK(previous == 16512);
+    CHECK(Plan::Capacity(16384,true,previous) == previous);
+    CHECK(Plan::Capacity(16257,true,previous) == previous);
+    CHECK(Plan::Capacity(16256,true,previous) == 16256);
+    CHECK(Plan::Capacity(16513,true,previous) == 16640);
+    CHECK(Plan::Capacity(16383,false,previous) == 16383);
+    CHECK(Plan::Capacity(512,true,640) == 512);
+    CHECK(Plan::Capacity(0,true,previous) == 0);
+    CHECK(Plan::Capacity(16384,true,16400) == 16384);
+    CHECK(Plan::Capacity(32768,true,32896) == 32768);
 }
 
 TEST(scene_top_plan_keeps_special_only_updates_out_of_compact_world)

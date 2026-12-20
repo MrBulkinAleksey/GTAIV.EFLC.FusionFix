@@ -31,12 +31,22 @@ namespace DxrScene
 
         // Only the unpacked world has spare descriptors. Round to two
         // upload blocks so small streaming changes can use PERFORM_UPDATE.
-        static constexpr uint32_t Capacity(uint32_t count, bool stable)
+        static constexpr uint32_t Capacity(uint32_t count, bool stable, uint32_t previous = 0)
         {
             constexpr uint32_t block = 128u;
             static_assert(RenderScene::MaxInstances % block == 0);
             if (!stable || count < 512u) return count;
-            return (count + block - 1u) & ~(block - 1u);
+            const auto rounded = (count + block - 1u) & ~(block - 1u);
+            // Keep one spare block on a small contraction. Traffic near a
+            // boundary can then return without two consecutive rebuilds.
+            if (count >= 4096u && previous == rounded + block && previous <= RenderScene::MaxInstances)
+                return previous;
+            return rounded;
+        }
+
+        static constexpr bool HighChurn(uint32_t count, uint32_t replacements, uint32_t changed)
+        {
+            return replacements * 16u > count || changed * 2u > count;
         }
 
         static constexpr uint32_t Lists(uint32_t masks)
@@ -54,6 +64,37 @@ namespace DxrScene
 
         constexpr bool Main(bool compact) const { return !compact || (build & World); }
     };
+
+    // A pin or a missing BLAS consumes an input but emits no descriptor.
+    // Fill its hole from the far end of the permutation until a live entry
+    // is found. Every surviving slot below the final count stays in place.
+    // Keep the original permutation intact for matching the next packet.
+    class DescriptorSlots
+    {
+        uint32_t front = 0, end;
+        bool stable;
+
+    public:
+        constexpr DescriptorSlots(uint32_t count, bool preserve) : end(count), stable(preserve) {}
+
+        constexpr bool Next(uint32_t placed, uint32_t& slot)
+        {
+            if (front == end) return false;
+            slot = stable && placed < front ? --end : front++;
+            return true;
+        }
+    };
+
+    // When both actor count and static contents change, a surviving
+    // static object's packet index often moved by exactly the actor count delta.
+    // Probe this one-to-one translation before hashing unmatched keys.
+    constexpr uint32_t RebaseInput(uint32_t input, uint32_t oldBegin, uint32_t oldEnd,
+        uint32_t begin, uint32_t end)
+    {
+        if (input < oldBegin || input >= oldEnd || input-oldBegin >= end-begin)
+            return UINT32_MAX;
+        return begin + (input-oldBegin);
+    }
 
     // Shift a byte-identical static suffix when the actor count changes.
     // Both slot keys and input indices are in physical order. The common

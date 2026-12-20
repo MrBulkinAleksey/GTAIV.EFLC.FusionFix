@@ -926,6 +926,7 @@ namespace DxrScene
         static constexpr UINT FullWorld = 0x80000000u;
         static constexpr UINT StableTop = 0x40000000u;
         uint32_t fullRefits = 0, sizeRebuilds = 0, churnRebuilds = 0;
+        uint32_t gapPackets = 0, gapChurn = 0, slotFills = 0, pinnedSlots = 0, missingSlots = 0, capacityRefits = 0;
         uint64_t subsetRevision = 0, uploadedSubsetRevision = 0;
         unsigned reusedIndices = 0, reusedStructures = 0;
         unsigned skippedWorld = 0, skippedGathers = 0, shadowUpdates = 0, shadowRefits = 0;
@@ -1500,10 +1501,12 @@ namespace DxrScene
             std::fill(assigned.begin()+begin, assigned.begin()+end, uint8_t{0});
             for (auto slot = begin; slot < end; ++slot)
             {
-                const auto input = slotOrder[slot];
-                if (slot >= oldBegin && slot < oldEnd && input >= begin && input < end &&
-                    slotKeys[slot] == key(input))
+                const auto input = RebaseInput(slotOrder[slot],oldBegin,oldEnd,begin,end);
+                if (slot >= oldBegin && slot < oldEnd && input != UINT32_MAX && slotKeys[slot] == key(input))
+                {
+                    slotOrder[slot] = input;
                     assigned[input] = 1;
+                }
                 else
                     pendingSlots.push_back(slot);
             }
@@ -2958,6 +2961,9 @@ namespace DxrScene
             matchedSlots = examinedSlots = staticReuses = shiftedTails = 0;
             log("DXR TLAS decisions: %u full packet updates, %u size rebuilds, %u high churn rebuilds",
                 fullRefits,sizeRebuilds,churnRebuilds);
+            log("DXR TLAS packing: %u packets with gaps, %u pins, %u missing BLAS, %u tail fills, %u high churn rebuilds with gaps, %u retained capacity updates",
+                gapPackets,pinnedSlots,missingSlots,slotFills,gapChurn,capacityRefits);
+            gapPackets = pinnedSlots = missingSlots = slotFills = gapChurn = capacityRefits = 0;
             fullRefits = sizeRebuilds = churnRebuilds = 0;
             if (visibilityBuilds || visibilityHits)
                 log("DXR static visibility: %u rebuilds, %u reused grids", visibilityBuilds, visibilityHits);
@@ -3527,12 +3533,19 @@ namespace DxrScene
             glassBounds[1].clear();
             emissionControls.Begin(reuseStatic);
             const auto writeCount = reuseStatic ? dynamic : total;
-            for (uint32_t slotNumber = 0; slotNumber < writeCount; ++slotNumber)
+            // Reuse of the static suffix requires a fully resident dynamic
+            // prefix. Otherwise process both ranges together, keeping the
+            // input index for history and the dense ID for shader metadata.
+            const bool preserveSlots = ordered && stableTopSupported;
+            DescriptorSlots slots(writeCount,preserveSlots);
+            uint32_t slotNumber;
+            while (slots.Next(placed,slotNumber))
             {
                 const uint32_t i = slotOrder.empty() ? slotNumber : slotOrder[slotNumber];
                 const auto& instance = sceneInput[i];
                 if (instance.ResidencyOnly())
                 {
+                    ++pinnedSlots;
                     if (i >= dynamic) ++previousStaticPins;
                     continue;
                 }
@@ -3541,7 +3554,11 @@ namespace DxrScene
                 auto& pool = page ? detail.pages : bottoms;
                 const auto found = pool.find(instance.Id);
                 if (found == pool.end())
+                {
+                    ++missingSlots;
                     continue;
+                }
+                if (preserveSlots && slotNumber != placed) ++slotFills;
                 D3D12_RAYTRACING_INSTANCE_DESC desc{};
                 std::memcpy(desc.Transform, instance.Transform, sizeof(desc.Transform));
                 desc.InstanceID = placed;
@@ -3645,19 +3662,8 @@ namespace DxrScene
 #endif
                 desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
 
-                // A released allocation may have been reused at the same GPU address.
-                // Count shifted slots even when the logical size changed.
-                // A wholesale reorder should rebuild despite spare capacity.
-                if (!comparable && options.stableTop && placed < placedInstances)
-                {
-                    const auto& old = previousDescs[placed];
-                    bool farMove = false;
-                    for (int axis = 0; axis < 3; ++axis)
-                        farMove |= std::abs(old.Transform[axis][3] - desc.Transform[axis][3]) > 8.f;
-                    replacements += farMove || previousMeshes[placed] != instance.Id ||
-                        old.AccelerationStructure != desc.AccelerationStructure;
-                }
-                const bool replaced = comparable && previousMeshes[placed] != instance.Id;
+                // A released allocation can be reused at the same GPU address.
+                const bool replaced = placed < placedInstances && previousMeshes[placed] != instance.Id;
                 // Recompute subset offsets when the actor count changes,
                 // but upload only changed descriptors. An exposed slot may
                 // contain padding in an older rotating buffer.
@@ -3670,6 +3676,16 @@ namespace DxrScene
                     if (exposed || std::memcmp(reinterpret_cast<const uint8_t*>(&previousDescs[placed])+48,
                         reinterpret_cast<const uint8_t*>(&desc)+48,16))
                         tailRevision[placed / DescsPerBlock] = revision;
+                }
+                // Even on a resize, compare overlapping descriptors for
+                // churn. Avoid a second transform scan on unchanged rows.
+                if (!comparable && options.stableTop && different && !exposed)
+                {
+                    const auto& old = previousDescs[placed];
+                    bool farMove = false;
+                    for (int axis = 0; axis < 3; ++axis)
+                        farMove |= std::abs(old.Transform[axis][3] - desc.Transform[axis][3]) > 8.f;
+                    replacements += farMove || replaced || old.AccelerationStructure != desc.AccelerationStructure;
                 }
                 if (comparable && different)
                 {
@@ -3928,14 +3944,17 @@ namespace DxrScene
             }
             lastTransforms.assign(sceneInput, sceneInput + (std::min)(dynamic, total));
             lastMotionFrame = shared->Frame.FrameIndex;
+            const bool gaps = placed < writeCount;
+            gapPackets += gaps;
             const uint32_t count = reuseStatic ? placedInstances : placed;
             // Some requested BLAS may not be resident on a full packet.
             if (comparable)
                 for (uint32_t i = count; i < placedInstances; ++i)
                     subsetBlocks[i/64].Adjust(previousDescs[i].InstanceMask,-1);
-            // A dense packet can still lose placements after admission.
-            // In that case the subset accounting above used the old layout.
-            if (comparable && count != placedInstances)
+            // Stable packing marks displaced rows above. Padding is written
+            // separately, and a slot that becomes live again is always
+            // marked exposed, including on older rotating upload buffers.
+            if (!preserveSlots && comparable && count != placedInstances)
             {
                 blockRevision.fill(revision);
                 tailRevision.fill(revision);
@@ -3954,7 +3973,8 @@ namespace DxrScene
             subsetsDisabled = (subsetMode & Protocol::PerfDisable::Subsets) != 0;
             const auto priorWorldCount = worldCount;
             const auto priorShadowCount = shadowCount;
-            const uint32_t nextPoolSize = TopPlan::Capacity(count,options.stableTop && !warmingUp);
+            const uint32_t nextPoolSize = TopPlan::Capacity(count,options.stableTop && !warmingUp,
+                priorWorldCount ? 0u : tlasPoolSize);
             // A compact main list and its subsets reside in GPU memory across
             // packet rotation. Pose-only refits do not need the upload heap.
             const bool residentLists = gpuLists && worldCount && !membershipChanged && !changed;
@@ -4067,7 +4087,7 @@ namespace DxrScene
                 const UINT nextSize = worldCount ? worldCount : nextPoolSize;
                 const bool sameLayout = previousSize != 0 && previousSize == nextSize &&
                     priorWorldCount == worldCount && (!worldCount || !membershipChanged);
-                const bool churn = replacements * 16u > placed || changed * 2u > placed;
+                const bool churn = TopPlan::HighChurn(placed,replacements,changed);
                 drift += (stableTop ? motionSum / float(std::max(1u,changed)) : travel) +
                     float(changed + updatedBottoms.size()) / float(placed);
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
@@ -4087,13 +4107,18 @@ namespace DxrScene
                     ++updated;
                     refitShadow = stableTop && !layoutChanged && changed <= shadowCount/2;
                     if (!motion) ++fullRefits;
+                    if (!worldCount && nextPoolSize > TopPlan::Capacity(count,stableTop)) ++capacityRefits;
                 }
                 else
                 {
                     mainAction = "rebuild";
                     ++rebuilt;
                     if (previousSize != nextSize) ++sizeRebuilds;
-                    else if (churn) ++churnRebuilds;
+                    else if (churn)
+                    {
+                        ++churnRebuilds;
+                        gapChurn += gaps;
+                    }
                     drift = 0;
                     refits = 0;
                 }
