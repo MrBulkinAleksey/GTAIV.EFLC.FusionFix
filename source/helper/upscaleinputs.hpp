@@ -1,4 +1,5 @@
 #pragma once
+#include "upscaleinputflags.hlsli"
 
 // Included after Device and FrameParams in the helper. Descriptor ranges are reused only
 // after the direct queue's corresponding allocator has completed.
@@ -129,9 +130,10 @@ public:
         ID3D12DescriptorHeap* heaps[] = { heap.Get() };
         cmd->SetDescriptorHeaps(1, heaps);
         cmd->SetComputeRootSignature(root.Get());
-        UINT constants[] = { frame.width, frame.height, frame.outputWidth, frame.outputHeight,
-            (frame.reactive ? 1u : 0u) | (lit ? 2u : 0u) | (reflected ? 4u : 0u) |
-            (reactive ? 8u : 0u) | (reuse ? 16u : 0u), 0u };
+        using namespace UpscaleInput;
+        const UINT features = (frame.reactive ? InputTransparency : 0u) | (lit ? InputLighting : 0u) |
+            (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u) | (reuse ? InputLightingHistory : 0u);
+        const UINT constants[] = { frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u };
         const float jitterDelta[] = { lastJitterX - frame.jitterX, lastJitterY - frame.jitterY };
         cmd->SetComputeRoot32BitConstants(0, 6, constants, 0);
         cmd->SetComputeRoot32BitConstants(0, 2, jitterDelta, 6);

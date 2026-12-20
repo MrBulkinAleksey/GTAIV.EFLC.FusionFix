@@ -1,4 +1,6 @@
 // Inputs are active top-left rectangles. Motion is previous minus current UV without jitter.
+#include "upscaleinputflags.hlsli"
+
 cbuffer Sizes : register(b0)
 {
     uint2 renderSize;
@@ -23,6 +25,12 @@ RWTexture2D<float2> currentLighting : register(u4);
 
 float Peak(float3 c) { return max(c.x, max(c.y, c.z)); }
 
+float InputAlpha(int2 p)
+{
+    float value = transparency[p];
+    return isfinite(value) ? saturate(value) : 1.0;
+}
+
 // One 8x8 group shares the 3x3 neighbourhoods, with zero outside the active rectangle.
 groupshared float tileDepth[100];
 groupshared float tileTransparency[100];
@@ -32,8 +40,9 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     const int2 last = int2(renderSize) - 1;
     const int2 origin = int2(id.xy & ~7u) - 1;
-    const bool masks = (features & 8u) != 0;
-    const bool gatherAlpha = masks && (features & 1u);
+    const bool masks = (features & OutputMasks) != 0;
+    const bool reflected = (features & InputReflection) != 0;
+    const bool gatherAlpha = masks && (features & InputTransparency);
     for (uint j = lane; j < 100u; j += 64u)
     {
         // Count each neighbour once. Clamping can turn a single foreground
@@ -41,7 +50,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const int2 tap = origin + int2(j % 10u,j / 10u);
         const bool inside = all(tap >= 0) && all(tap <= last);
         tileDepth[j] = inside ? depth[tap] : 0.0;
-        if (gatherAlpha) tileTransparency[j] = inside ? transparency[tap] : 0.0;
+        if (gatherAlpha) tileTransparency[j] = inside ? InputAlpha(tap) : 0.0;
     }
     GroupMemoryBarrierWithGroupSync();
     if (any(id.xy >= renderSize)) return;
@@ -52,9 +61,9 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     int2 source = p;
     float alpha = 0.0;
     if (gatherAlpha) alpha = tileTransparency[centre];
-    else if (features & 1u) alpha = transparency[p];
+    else if (reflected && (features & InputTransparency)) alpha = InputAlpha(p);
     float coverage = alpha;
-    const float tolerance = max(1e-6, (1.0 - z) * 0.04);
+    const float tolerance = InputDepthTolerance(z);
     int nearCount = 0;
     int farCount = 0;
     [unroll]
@@ -64,13 +73,16 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const int2 offset = int2(i % 3, i / 3) - 1;
         const int index = centre + offset.x + 10 * offset.y;
         const float candidate = tileDepth[index];
-        if (candidate > 0.0 && candidate < z - tolerance) ++nearCount;
-        if (candidate > z + tolerance) ++farCount;
-        if (candidate > 0.0 && candidate < closest)
+        if (InputForeground(candidate,z,tolerance))
         {
-            source = p + offset;
-            closest = candidate;
+            ++nearCount;
+            if (candidate < closest)
+            {
+                source = p + offset;
+                closest = candidate;
+            }
         }
+        if (candidate > z + tolerance) ++farCount;
         if (gatherAlpha) coverage = max(coverage, 0.5 * tileTransparency[index]);
     }
     const float2 receiver = velocity[p];
@@ -90,8 +102,10 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             reactive = max(reactive, (thin ? 0.18 : 0.45) * smoothstep(0.5, 5.0, separation));
         }
     }
-    const float3 rgb = masks ? max(scene[p].rgb, 0.0) : 0.0;
-    if (features & 2u)
+    const bool lit = (features & InputLighting) != 0;
+    float3 rgb = 0.0;
+    [branch] if (lit || gatherAlpha) rgb = max(scene[p].rgb,0.0);
+    if (lit)
     {
         // Compare the signed lighting contribution on the same receiver.
         // Store 1-z so half precision retains detail near the far plane.
@@ -100,7 +114,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const float light = isfinite(delta) ? clamp(delta, -1.0, 4.0) : 0.0;
         currentLighting[p] = float2(light, 1.0 - z);
         const float2 old = float2(p) + 0.5 + receiver * float2(renderSize) + jitterDelta;
-        if ((features & 16u) && validMotion && all(isfinite(old)) && all(old >= 0.0) && all(old < float2(renderSize)))
+        if ((features & InputLightingHistory) && validMotion && all(isfinite(old)) && all(old >= 0.0) && all(old < float2(renderSize)))
         {
             const float2 prior = previousLighting[int2(old)];
             const float confidence = 1.0 - smoothstep(tolerance, 2.0 * tolerance, abs(prior.y - (1.0 - z)));
@@ -108,7 +122,8 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             reactive = max(reactive, confidence * 0.75 * smoothstep(0.04, 0.5, change));
         }
     }
-    if (features & 4u)
+    const bool mixReflection = AllowReflectionMotion(nearCount,thin,alpha,validMotion);
+    [branch] if (reflected && (masks || mixReflection))
     {
         const float4 hit = reflection[p];
         [branch] if (hit.w > 0.0 && all(isfinite(hit)))
@@ -123,14 +138,14 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 coverage = max(coverage, weight * 0.5);
             }
             // Keep the receiver's vector dominant on mixed materials.
-            if (all(source == p) && alpha < 0.1 && validMotion)
+            if (mixReflection)
                 mv = lerp(mv, hit.xy, 0.35 * weight);
         }
     }
     motionOut[p] = all(isfinite(mv)) ? clamp(mv, -1.0, 1.0) : 0.0;
     if (masks)
     {
-        if (features & 1u)
+        if (gatherAlpha)
             reactive = max(reactive, saturate(Peak(rgb) - 1.0) * max(alpha, coverage * 0.5));
         reactiveOut[p] = saturate(reactive);
         compositionOut[p] = saturate(coverage);

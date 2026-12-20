@@ -12,6 +12,7 @@
 #include "helper/effectstudy.hpp"
 #include "helper/lightingstudy.hpp"
 #include "helper/dxrflags.hlsli"
+#include "helper/upscaleinputflags.hlsli"
 #include "helper/dxrglassbounds.hpp"
 #include "helper/dxrbuildplan.hpp"
 #include "helper/dxropacity.hpp"
@@ -45,6 +46,20 @@ static_assert(DxrReflections::DisableTemporalTile == RS::PerfDisable::TemporalTi
 static_assert(DxrReflections::DisableSignWeights == RS::PerfDisable::SignWeights);
 static_assert(DxrReflections::DisableLightingStores == RS::PerfDisable::LightingStores);
 static_assert(DxrReflections::DisableLightingTaps == RS::PerfDisable::LightingTaps);
+
+TEST(upscale_reflection_motion_ignores_depth_slope_but_preserves_silhouettes)
+{
+    using namespace UpscaleInput;
+    const float depth = 0.95f, tolerance = InputDepthTolerance(depth);
+    CHECK(InputDepthTolerance(1.f) == 1e-6f);
+    CHECK(!InputForeground(0.f,depth,tolerance));
+    CHECK(!InputForeground(depth-tolerance,depth,tolerance));
+    CHECK(AllowReflectionMotion(InputForeground(0.949f,depth,tolerance),false,0.f,true));
+    CHECK(!AllowReflectionMotion(InputForeground(0.94f,depth,tolerance),false,0.f,true));
+    CHECK(!AllowReflectionMotion(0,true,0.f,true));
+    CHECK(!AllowReflectionMotion(0,false,0.1f,true));
+    CHECK(!AllowReflectionMotion(0,false,0.f,false));
+}
 
 TEST(scene_upload_cursor_separates_packet_slots_and_preserves_space_after_overflow)
 {
