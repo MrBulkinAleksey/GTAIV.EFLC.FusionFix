@@ -15,6 +15,53 @@ class UpscaleInputs
     UINT lastWidth = 0, lastHeight = 0;
     float lastJitterX = 0.f, lastJitterY = 0.f;
     UINT stride = 0;
+    bool hadLighting[Device::Frames]{};
+    bool hadReflection[Device::Frames]{};
+
+    void WriteView(ID3D12Device* dev, D3D12_CPU_DESCRIPTOR_HANDLE cpu, UINT i, ID3D12Resource* texture) const
+    {
+        static constexpr DXGI_FORMAT formats[] = { DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
+            DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT };
+        static_assert(std::size(formats) == Count);
+        cpu.ptr += SIZE_T(i) * stride;
+        if (i < SrvCount)
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            view.Texture2D.MipLevels = 1;
+            view.Format = formats[i];
+            dev->CreateShaderResourceView(texture, &view, cpu);
+        }
+        else
+        {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+            view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            view.Format = formats[i];
+            dev->CreateUnorderedAccessView(texture, nullptr, &view, cpu);
+        }
+    }
+
+    // Shared inputs and upscaler scratch textures live for the configuration.
+    // The fallback shader only reads t0 and writes u3.
+    void InitViews(Device& d)
+    {
+        using T = Protocol::Texture;
+        auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+        ID3D12Resource* textures[] = {
+            d.Texture(T::Color), d.Texture(T::Depth), d.Texture(T::Motion), d.Texture(T::Reactive),
+            nullptr, nullptr, nullptr, nullptr,
+            motion.Get(), reactive.Get(), composition.Get(), d.Texture(T::Output), nullptr
+        };
+        static_assert(std::size(textures) == Count);
+        for (UINT slot = 0; slot < Device::Frames; ++slot)
+        {
+            for (UINT i = 0; i < Count; ++i) WriteView(d.device.Get(),cpu,i,textures[i]);
+            cpu.ptr += SIZE_T(Count) * stride;
+        }
+    }
 
 public:
     bool Init(Device& d, UINT w, UINT h, bool enhance, bool masks, bool dxr)
@@ -45,7 +92,11 @@ public:
         ps.pRootSignature = root.Get();
         ps.CS = { SpatialFallbackShader, sizeof(SpatialFallbackShader) };
         if (FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&fallback)))) return false;
-        if (!enhance) return true;
+        if (!enhance)
+        {
+            InitViews(d);
+            return true;
+        }
         auto create = [&](DXGI_FORMAT format, ComPtr<ID3D12Resource>& target, bool startReadable = false)
         {
             D3D12_HEAP_PROPERTIES props{};
@@ -80,6 +131,7 @@ public:
             lighting[1].Reset();
             Log("Lighting history unavailable, keeping transparency and motion masks");
         }
+        InitViews(d);
         return true;
     }
 
@@ -88,7 +140,8 @@ public:
     void Dispatch(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame, ID3D12Resource* reflected, bool spatial)
     {
         using T = Protocol::Texture;
-        const UINT base = d.direct.frame * Count;
+        const UINT page = d.direct.frame;
+        const UINT base = page * Count;
         auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
         cpu.ptr += SIZE_T(base) * stride;
         auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
@@ -99,33 +152,21 @@ public:
         const UINT slot = UINT(frame.frameId & 1);
         auto* current = lit ? lighting[slot].Get() : nullptr;
         auto* previous = reuse ? lighting[slot ^ 1].Get() : nullptr;
-        ID3D12Resource* textures[] = { d.Texture(T::Color), d.Texture(T::Depth), d.Texture(T::Motion),
-            d.Texture(T::Reactive),
-            frame.litColor, reflected, reflected ? d.Texture(T::RtSpecular) : nullptr,
-            previous, motion.Get(), reactive.Get(), composition.Get(), d.Texture(T::Output), current };
-        const DXGI_FORMAT formats[] = { DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
-            DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM,
-            DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT,
-            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT };
-        static_assert(std::size(textures) == Count && std::size(formats) == Count);
-        for (UINT i = 0; i < Count; ++i, cpu.ptr += stride)
+        // Refresh DXR resources even if their addresses happen to match after
+        // reallocation. Clear stale descriptors once when a feature turns off.
+        auto* dev = d.device.Get();
+        if (lit || hadLighting[page])
         {
-            if (i < SrvCount)
-            {
-                D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-                view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                view.Texture2D.MipLevels = 1;
-                view.Format = formats[i];
-                d.device->CreateShaderResourceView(textures[i], &view, cpu);
-            }
-            else
-            {
-                D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
-                view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-                view.Format = formats[i];
-                d.device->CreateUnorderedAccessView(textures[i], nullptr, &view, cpu);
-            }
+            WriteView(dev,cpu,4,lit ? frame.litColor : nullptr);
+            WriteView(dev,cpu,7,previous);
+            WriteView(dev,cpu,SrvCount+4,current);
+            hadLighting[page] = lit;
+        }
+        if (reflected || hadReflection[page])
+        {
+            WriteView(dev,cpu,5,reflected);
+            WriteView(dev,cpu,6,reflected ? d.Texture(T::RtSpecular) : nullptr);
+            hadReflection[page] = reflected != nullptr;
         }
         ID3D12DescriptorHeap* heaps[] = { heap.Get() };
         cmd->SetDescriptorHeaps(1, heaps);
@@ -133,10 +174,9 @@ public:
         using namespace UpscaleInput;
         const UINT features = (frame.reactive ? InputTransparency : 0u) | (lit ? InputLighting : 0u) |
             (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u) | (reuse ? InputLightingHistory : 0u);
-        const UINT constants[] = { frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u };
-        const float jitterDelta[] = { lastJitterX - frame.jitterX, lastJitterY - frame.jitterY };
-        cmd->SetComputeRoot32BitConstants(0, 6, constants, 0);
-        cmd->SetComputeRoot32BitConstants(0, 2, jitterDelta, 6);
+        const UINT constants[] = { frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u,
+            std::bit_cast<UINT>(lastJitterX - frame.jitterX), std::bit_cast<UINT>(lastJitterY - frame.jitterY) };
+        cmd->SetComputeRoot32BitConstants(0, std::size(constants), constants, 0);
         using Renderer = RenderScene::DX12::Renderer<Device::Frames>;
         if (current) Renderer::TransitionLighting(cmd, current, false);
         cmd->SetComputeRootDescriptorTable(1, gpu);
