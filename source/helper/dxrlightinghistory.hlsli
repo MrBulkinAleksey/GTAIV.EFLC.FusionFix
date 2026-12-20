@@ -60,24 +60,65 @@ float4 FilterReceiverOcclusion(float4 fresh, float4 prior, float keep)
     return max(0.0,filtered - step(fresh,0.0)*(0.5/255.0));
 }
 
+// The reservoir and both history lengths share the nearest depth and
+// normal test. Keep their distinct normal thresholds and edge policies.
+struct LightingProjection
+{
+    float2 pixel;
+    int2 cell;
+    float depth, speed, reactive;
+    float2 nearest; // normal agreement and unsigned luminance
+};
+
+static const float InvalidAlignment = -2.0;
+
+float LightingStability(float previous, float current)
+{
+    float difference = abs(previous-current) / max(0.04,max(previous,current));
+    return 1.0 - smoothstep(0.12,0.55,difference);
+}
+
+float2 MatchLightingSurface(int2 cell, float depth, float3 n)
+{
+    float4 guide = previousSurface[cell];
+    if (!(guide.z > 0.0 && abs(guide.z-depth) <= max(0.06,0.012*depth)))
+        return float2(InvalidAlignment,0.0);
+    return float2(dot(UnpackOctNormal(guide.xy),n),abs(guide.w));
+}
+
+LightingProjection ProjectLighting(uint2 pixel, float3 relative, float3 n)
+{
+    LightingProjection prior = (LightingProjection)0;
+    if (giMode || (flags & FlagLightingHistory)) prior.reactive = receiverReactive[pixel];
+    if (!(flags & FlagHistoryValid) || (!(flags & FlagLightingHistory) && giMode != RasterGiReuse)) return prior;
+    float4 prev = mul(relativeWorldToPreviousClip,float4(relative,1.0));
+    if (!(prev.w > 0.01)) return prior;
+    prior.pixel = PreviousReceiver(pixel,prev);
+    if (!all(isfinite(prior.pixel))) return prior;
+    prior.depth = prev.w;
+    prior.speed = length(prior.pixel - (float2(pixel)+0.5));
+    prior.cell = PreviousCell(prior.pixel);
+    if (all(prior.cell >= 0) && all(prior.cell * 2 < int2(renderSize)))
+        prior.nearest = MatchLightingSurface(prior.cell,prior.depth,n);
+    return prior;
+}
+
 float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float4 sampleValue, bool building,
-    inout float4 occlusion, out float4 fastSample)
+    LightingProjection reprojection, inout float4 occlusion, out float4 fastSample)
 {
     const float depth = dot(worldToClip[3].xyz, relativePos);
     const float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
     lightingSurface[cell] = float4(PackOctNormal(n), depth, building ? -max(luma, 0.0001) : luma);
     fastSample = float4(clamp(sampleValue.rgb, -64.0, 64.0), 0.0);
-    if (!(flags & FlagHistoryValid)) return sampleValue;
-    const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
-    if (prev.w <= 0.01) return sampleValue;
-    const float2 projected = PreviousReceiver(pixel, prev);
+    if (!reprojection.depth) return sampleValue;
+    const float2 projected = reprojection.pixel;
     if (any(projected < 0.0) || any(projected >= float2(renderSize))) return sampleValue;
-    const int2 tap = PreviousCell(projected);
+    const int2 tap = reprojection.cell;
     if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) return sampleValue;
-    const float velocity = length(projected - (float2(pixel) + 0.5));
-    const float trust = 1.0 - saturate(receiverReactive[pixel]);
-    const float depthLimit = max(0.06, prev.w * 0.012);
-    const float4 guide = previousSurface[tap];
+    const float velocity = reprojection.speed;
+    const float trust = 1.0 - saturate(reprojection.reactive);
+    const float2 nearest = reprojection.nearest;
+    const float stable = LightingStability(nearest.y,luma);
     const float4 history = previousLighting[tap];
     float4 result = sampleValue;
     const bool separate = (passOptions.w & HasReceiverMaterials) != 0u;
@@ -86,11 +127,10 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     float4 lastOcclusion = 0.0;
     if (separate) lastOcclusion = UnpackRgba8(receiverMaterials[VisibilityIndex(uint2(tap),parity ^ 1u)]);
     // Keep the nearest fallback when indirect lighting has no reliable footprint.
-    if (guide.z > 0.0 && abs(guide.z - prev.w) <= depthLimit && all(isfinite(history)))
+    if (nearest.x > InvalidAlignment && all(isfinite(history)))
     {
-        const float alignment = smoothstep(0.82, 0.97, dot(UnpackOctNormal(guide.xy), n));
-        const float reactive = abs(abs(guide.w) - luma) / max(0.04, max(abs(guide.w), luma));
-        const float keep = alignment * trust * (1.0 - smoothstep(0.12, 0.55, reactive)) * lerp(0.84, 0.46, saturate(velocity / 16.0));
+        const float alignment = smoothstep(0.82,0.97,nearest.x);
+        const float keep = alignment * trust * stable * lerp(0.84, 0.46, saturate(velocity / 16.0));
         // Visibility can change even on a stationary, uniformly lit receiver.
         const float edge = smoothstep(0.12, 0.45, abs(sampleValue.w - history.w));
         if (isfinite(keep))
@@ -122,16 +162,20 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         const int2 corner = int2(i & 1, i >> 1);
         const int2 at = base + corner;
         if (any(at < 0) || any(at * 2 >= int2(renderSize))) continue;
-        // The nearest shadow sample often coincides with one GI corner.
-        // Match the integer address, including after jitter and motion.
-        const bool sameTap = reuseTaps && all(at == tap);
-        float4 g = guide;
-        [branch] if (!sameTap) g = previousSurface[at];
-        if (g.z <= 0.0 || abs(g.z - prev.w) > depthLimit) continue;
-        const float alignment = smoothstep(0.86, 0.98, dot(UnpackOctNormal(g.xy), n));
-        const float reactive = abs(abs(g.w) - luma) / max(0.04, max(abs(g.w), luma));
         const float2 w = lerp(1.0 - f, f, float2(corner));
-        const float k = w.x * w.y * alignment * (1.0 - smoothstep(0.12, 0.55, reactive));
+        const float footprint = w.x * w.y;
+        if (reuseTaps && footprint == 0.0) continue;
+        const bool sameTap = reuseTaps && all(at == tap);
+        float alignment = nearest.x;
+        float stability = stable;
+        [branch] if (!sameTap)
+        {
+            float2 other = MatchLightingSurface(at,reprojection.depth,n);
+            alignment = other.x;
+            stability = LightingStability(other.y,luma);
+        }
+        if (alignment <= InvalidAlignment) continue;
+        const float k = footprint * smoothstep(0.86,0.98,alignment) * stability;
         [branch] if (reuseTaps && k == 0.0) continue;
         float4 priorTap = history;
         [branch] if (!sameTap) priorTap = previousLighting[at];

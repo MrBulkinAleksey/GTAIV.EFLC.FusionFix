@@ -111,13 +111,13 @@ void ExtendGi(inout GiPath path, HitInfo hit, uint seed)
     path.tail = index | (uint(round(d*32.0)) << 8u);
 }
 
-float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, float3 n,
+float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
     RayDesc ray, HitInfo hit, float3 fresh, inout uint state, out float reuseFraction)
 {
     CountEvent(24);
     reuseFraction = 0.0;
     if (hit.dynamic || hit.t < 0.15 || hit.roughness < 0.24) return fresh;
-    if (receiverReactive[pixel] > 0.2) return fresh;
+    if (prior.reactive > 0.2) return fresh;
     GiPath chosen;
     chosen.position = origin + ray.Direction * hit.t;
     chosen.normal = hit.worldNormal;
@@ -130,23 +130,22 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
     if (extended && RadiancePeak(fresh) > 0.001) ExtendGi(chosen,hit,Hash(state ^ 0x772ab931u));
     float sum = RadiancePeak(chosen.radiance);
     uint samples = 1;
-    const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
-    if (giMode == RasterGiReuse && (flags & FlagHistoryValid) && prev.w > 0.01)
+    uint chosenStamp = 0u;
+    if (giMode == RasterGiReuse && prior.depth > 0.0)
     {
-        const float2 projected = PreviousReceiver(pixel, prev);
-        const int2 center = PreviousCell(projected);
+        const int2 center = prior.cell;
         const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);
         const int2 offset = (frame & 2u) ? side : -side;
         uint candidates = budgetPressure > 0.5 ? 1u : (extended && budgetPressure < 0.25 ? 3u : 2u);
         // Spend reconnection tests on noisy receivers. Uninitialised history,
         // disocclusions and large movements keep the pressure-based policy.
         if (!(qualityFlags & DisableAdaptiveGI) && passOptions.y && (flags & FlagAdaptive) &&
-            all(center == int2(cell)) && length(projected - (float2(pixel)+0.5)) < 1.5)
+            all(center == int2(cell)) && prior.speed < 1.5)
         {
             uint originalCandidates = candidates;
             float4 moments = oldFastLighting[cell];
             float noise = 0.006 + 0.04 * RadiancePeak(abs(moments.rgb));
-            if (moments.w >= 0.0 && moments.w < noise*noise && receiverReactive[pixel] < 0.02)
+            if (moments.w >= 0.0 && moments.w < noise*noise && prior.reactive < 0.02)
                 candidates = 1u;
             else if (moments.w > 4.0*noise*noise && budgetPressure < 0.75)
                 candidates = max(candidates, extended && budgetPressure < 0.5 ? 3u : 2u);
@@ -157,10 +156,9 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
         {
             int2 tap = center + (j == 0 ? int2(0,0) : j == 1 ? offset : int2(-offset.y,offset.x));
             if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
-            float4 guide = previousSurface[tap];
-            float depthTol = max(0.06, 0.012 * prev.w);
-            if (guide.z <= 0.0 || abs(guide.z - prev.w) > depthTol ||
-                dot(n,UnpackOctNormal(guide.xy)) < 0.95) continue;
+            float agreement = prior.nearest.x;
+            [branch] if (j != 0u) agreement = MatchLightingSurface(tap,prior.depth,n).x;
+            if (agreement < 0.95) continue;
             int2 a = tap * int2(4,2);
             uint tag = oldGiReservoirs[a + int2(3,0)];
             uint count = min(tag >> 24u, j == 0 ? 4u : 1u);
@@ -176,10 +174,12 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
             if (d2 < 0.0225 || d2 > 256.0) continue;
             candidate.normal = UnpackOctNormal(float2(tag & 1023u, (tag >> 10u) & 1023u) * (2.0/1023.0) - 1.0);
             candidate.geometry = GiGeometry(n, d * rsqrt(d2), candidate.normal, d2);
-            if (GiStamp(candidate) != oldGiReservoirs[a + int2(3,1)]) continue;
             float oldGeometry = extended ? f16tof32(data & 65535u) : asfloat(data);
             float jacobian = candidate.geometry / max(oldGeometry, 1e-5);
             if (jacobian < 0.33 || jacobian > 3.0) continue;
+            // Reject invalid geometry before reconstructing an extended ray.
+            uint stamp = oldGiReservoirs[a + int2(3,1)];
+            if (GiStamp(candidate) != stamp) continue;
             uint rg = oldGiReservoirs[a + int2(0,1)];
             uint bw = oldGiReservoirs[a + int2(1,1)];
             const float4 bounce = UnpackGiRadiance(rg, bw);
@@ -190,7 +190,11 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
             CountEvent(25);
             samples += count;
             sum += weight;
-            if (Random(state) * sum < weight) chosen = candidate;
+            if (Random(state) * sum < weight)
+            {
+                chosen = candidate;
+                chosenStamp = stamp;
+            }
         }
     }
     if (sum < 1e-5) return fresh;
@@ -237,7 +241,9 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
     giReservoirs[dest + uint2(1,1)] = rgb.z | (f32tof16(normalization) << 16u);
     giReservoirs[dest + uint2(2,1)] = extended ?
         (f32tof16(chosen.geometry) | (chosen.tail << 16u)) : asuint(chosen.geometry);
-    giReservoirs[dest + uint2(3,1)] = GiStamp(chosen);
+    // A selected historical path already passed the stamp test this frame.
+    [branch] if (!chosen.age) chosenStamp = GiStamp(chosen);
+    giReservoirs[dest + uint2(3,1)] = chosenStamp;
     reuseFraction = 1.0 - 1.0 / samples;
     return chosen.radiance * normalization;
 }

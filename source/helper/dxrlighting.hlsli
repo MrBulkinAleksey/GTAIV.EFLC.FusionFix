@@ -200,11 +200,15 @@ bool WriteLightingSample(uint3 id)
 
     float3 indirect = 0.0;
     float giReuse = 0.0;
-    float3 glossy = 0.0;
+    float3 glossy = 0.0, directEmission = 0.0;
+    RayDesc ray = (RayDesc)0;
+    HitInfo hit = (HitInfo)0;
+#ifdef DEFERRED_DIFFUSE
+    bool resample = false;
+#endif
     uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u);
     [branch] if (DiffuseRayReach() > 0.0)
     {
-        RayDesc ray;
 #ifdef DEFERRED_DIFFUSE
         [branch] if (giMode && !(qualityFlags & DisablePreparedReceivers))
             ray = DiffuseSegment(origin,preparedReceivers[index].direction);
@@ -212,7 +216,6 @@ bool WriteLightingSample(uint3 id)
 #endif
             ray = DiffuseRay(id.xy,origin,n);
         CountEvent(4);
-        HitInfo hit = (HitInfo)0;
         bool solid = true;
         uint2 screenPixel = 0u;
 #ifdef DEFERRED_DIFFUSE
@@ -281,7 +284,6 @@ bool WriteLightingSample(uint3 id)
 
         }
 #endif
-        float3 directEmission = 0.0;
         if ((flags & FlagEmissive) && (flags & FlagHasEmissive))
         {
             float t, diffuseWeight;
@@ -300,15 +302,17 @@ bool WriteLightingSample(uint3 id)
             directEmission = max(guided, direct) - shop.nativeFill;
         }
 #ifdef DEFERRED_DIFFUSE
-        // Only the diffuse bounce participates. Emissive sampling and native
-        // storefront corrections stay current even when the bounce is reused.
-        if (giMode && solid && !screenHit)
-        {
-            indirect = ResampleGi(id.xy, pixel, relativePos, origin, n, ray, hit, indirect, state, giReuse);
-        }
+        resample = giMode && solid && !screenHit;
 #endif
-        indirect += directEmission + glossy;
     }
+    const LightingProjection prior = ProjectLighting(pixel,relativePos,n);
+#ifdef DEFERRED_DIFFUSE
+    // Only the diffuse bounce participates. Emissive sampling and native
+    // storefront corrections stay current even when the bounce is reused.
+    if (resample)
+        indirect = ResampleGi(id.xy,prior,origin,n,ray,hit,indirect,state,giReuse);
+#endif
+    indirect += directEmission + glossy;
     if (areaCount && (flags & FlagEmissive))
         indirect += EditedLight(origin,n,state);
     if (flags & FlagProbes)
@@ -332,7 +336,7 @@ bool WriteLightingSample(uint3 id)
     float4 filtered = result;
     float4 fastSample = float4(0,0,0,-1);
     if (flags & FlagLightingHistory)
-        filtered = AccumulateLighting(id.xy, pixel, relativePos, n, result, building, occlusion, fastSample);
+        filtered = AccumulateLighting(id.xy, pixel, relativePos, n, result, building, prior, occlusion, fastSample);
     StoreReceiverOcclusion(id.xy,occlusion);
     if (passOptions.y) fastLighting[id.xy] = fastSample;
     lightingDelta[id.xy] = filtered;
