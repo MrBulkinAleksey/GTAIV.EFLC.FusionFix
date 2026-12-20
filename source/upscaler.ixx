@@ -567,6 +567,22 @@ namespace
         VkQueue queue = VK_NULL_HANDLE;
         uint32_t queueFamily = 0;
         Vulkan vk;
+        std::atomic<bool> deviceLost = false;
+        uint32_t copyFailures = 0;
+
+        bool CopyOk(VkResult result, const char* operation, uint64_t waitValue = 0, uint64_t signalValue = 0)
+        {
+            if (result == VK_SUCCESS) return true;
+            // Reconfiguring the helper does not replace DXVK's VkDevice.
+            if (result == VK_ERROR_DEVICE_LOST)
+            {
+                if (deviceLost.exchange(true)) return false;
+                Log("DXVK VK_ERROR_DEVICE_LOST during %s (wait %llu, signal %llu)", operation, waitValue, signalValue);
+            }
+            else if (Report(copyFailures))
+                Log("DXVK %s failed: VkResult %d (wait %llu, signal %llu)", operation, int(result), waitValue, signalValue);
+            return false;
+        }
 
         VkQueryPool copyQueries = VK_NULL_HANDLE;
         double timestampMs = 0;
@@ -706,9 +722,13 @@ namespace
 
         bool CopiesComplete() override
         {
+            if (deviceLost) return false;
             for (auto& s : slots)
-                if (s.submitted && vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, 0) != VK_SUCCESS)
-                    return false;
+            {
+                if (!s.submitted) continue;
+                const auto result = vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, 0);
+                if (result == VK_TIMEOUT || !CopyOk(result, "vkWaitForFences (retire)")) return false;
+            }
             return true;
         }
 
@@ -1013,13 +1033,14 @@ namespace
 
         bool Acquire(Slot& s)
         {
+            if (deviceLost) return false;
             if (!s.submitted) return true;
             {
                 Timing::Scope timed(Upscaler::TimingPart::FenceWait);
-                if (vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, 2000000000ull) != VK_SUCCESS)
+                if (!CopyOk(vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, 2000000000ull), "vkWaitForFences"))
                     return false;
             }
-            if (vk.vkResetFences(device, 1, &s.fence) != VK_SUCCESS) return false;
+            if (!CopyOk(vk.vkResetFences(device, 1, &s.fence), "vkResetFences")) return false;
             ReadCopyTiming(s);
             s.submitted = false;
             return true;
@@ -1054,11 +1075,12 @@ namespace
             interop->LockSubmissionQueue();
             auto result = vk.vkQueueSubmit(queue, 1, &submit, fence);
             interop->ReleaseSubmissionQueue();
-            return result == VK_SUCCESS;
+            return CopyOk(result, "vkQueueSubmit", waitValue, signalValue);
         }
 
         bool SubmitInputs(const Textures& inputs, uint64_t signalValue, uint64_t waitValue, uint32_t activeW, uint32_t activeH) override
         {
+            if (deviceLost) return false;
             // This frame's render size: the inputs are copied into the top-left of the shared textures, which dynamic
             // resolution makes larger. The size of the copies and the check of the game's textures below.
             if (activeW && activeH)
@@ -1097,10 +1119,10 @@ namespace
             auto& s = slots[slot];
             if (!Acquire(s)) return false;
             auto cmd = s.inputs;
-            if (vk.vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) return false;
+            if (!CopyOk(vk.vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer (inputs)")) return false;
             VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            if (vk.vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) return false;
+            if (!CopyOk(vk.vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer (inputs)")) return false;
 
             BeginCopyTiming(s, cmd, activeW ? 0u : 2u);
             VkImageMemoryBarrier before[TextureCount * 2];
@@ -1136,7 +1158,7 @@ namespace
             }
             vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, barriers, after);
             if (s.timed) vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, copyQueries, s.query + 1);
-            if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
+            if (!CopyOk(vk.vkEndCommandBuffer(cmd), "vkEndCommandBuffer (inputs)")) return false;
 
             if (!WaitOnCpu())
             {
@@ -1155,6 +1177,7 @@ namespace
 
         bool SubmitOutputs(Textures& outputs, uint64_t waitValue, bool afterInputs) override
         {
+            if (deviceLost) return false;
             const size_t required = RequiredOutput(outputs);
             // The target's current storage, as for the inputs. Right after them DXVK's command thread is idle and nothing
             // new was recorded: a second wait for it would only cost the render thread.
@@ -1176,14 +1199,19 @@ namespace
                         outputs[i] = nullptr;
                 }
             }
-            if (!outputs[required]) return false;
+            if (!outputs[required])
+            {
+                if (Report(copyFailures)) Log("DXVK required output texture %zu unavailable or incompatible", required);
+                return false;
+            }
             slot = (slot + 1) % slots.size();
             auto& s = slots[slot];
             if (!Acquire(s)) return false;
             auto cmd = s.output;
             VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            if (vk.vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vk.vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS)
+            if (!CopyOk(vk.vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer (outputs)") ||
+                !CopyOk(vk.vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer (outputs)"))
                 return false;
             BeginCopyTiming(s, cmd, required == size_t(Protocol::Texture::Generated) ? 3u : 1u);
             VkImageMemoryBarrier before[TextureCount * 2], after[TextureCount * 2];
@@ -1213,7 +1241,7 @@ namespace
             }
             vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, count, after);
             if (s.timed) vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, copyQueries, s.query + 1);
-            if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS ||
+            if (!CopyOk(vk.vkEndCommandBuffer(cmd), "vkEndCommandBuffer (outputs)") ||
                 !Submit(cmd, WaitOnCpu() ? VK_NULL_HANDLE : outputSemaphore, WaitOnCpu() ? 0 : waitValue, VK_NULL_HANDLE, 0, s.fence))
                 return false;
             s.submitted = true;
@@ -1226,13 +1254,14 @@ namespace
                 return;
             for (auto semaphore : { outputSemaphore, presentSemaphore })
             {
+                if (deviceLost) return;
                 uint64_t current = 0;
-                if (!semaphore || vk.vkGetSemaphoreCounterValue(device, semaphore, &current) != VK_SUCCESS || current >= value)
+                if (!semaphore || !CopyOk(vk.vkGetSemaphoreCounterValue(device, semaphore, &current), "vkGetSemaphoreCounterValue") || current >= value)
                     continue;
                 VkSemaphoreSignalInfo signal{ VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO };
                 signal.semaphore = semaphore;
                 signal.value = value;
-                vk.vkSignalSemaphore(device, &signal);
+                CopyOk(vk.vkSignalSemaphore(device, &signal), "vkSignalSemaphore", 0, value);
             }
         }
     };
@@ -1912,6 +1941,11 @@ namespace
         bridge->ReleaseImports();
         helper.Stop(false);
         helper.Close();
+        if (dxvkBridge.deviceLost)
+        {
+            Fail();
+            return;
+        }
         configuredBackend = 0;
         configureFailed = false;
         retryConfigureAt = 0;
@@ -1946,12 +1980,13 @@ namespace
         generatedValue = 0;
         preparedFrameId = 0;
         successfulEvaluations = 0;
+        if (dxvkBridge.deviceLost) return;
         const auto now = GetTickCount64();
         if (configureRetries < 5)
         {
             ++configureRetries;
             retryConfigureAt = now + 2000;
-            Log("Configured again in 2 s (%u of 5)", configureRetries);
+            Log("Configuration retry scheduled in 2 s (%u of 5)", configureRetries);
         }
         else
         {
@@ -2281,9 +2316,16 @@ export namespace Upscaler
         return generation.load();
     }
 
+    bool IsDxvkDeviceLost() { return dxvkBridge.deviceLost.load(); }
+
     // Render thread, every frame: starts the helper once the device is known
     void Update()
     {
+        if (IsDxvkDeviceLost())
+        {
+            if (state != State::Failed) Fail();
+            return;
+        }
         if (state == State::Retiring)
         {
             if (WaitForSingleObject(helper.process, 0) == WAIT_OBJECT_0)
@@ -2361,7 +2403,7 @@ export namespace Upscaler
         Timing::Scope timed(TimingPart::Evaluate);
         preparedFrameId = 0;
         rtGlassCopySubmitted = rtCopySubmitted = false;
-        if (state != State::Ready || !IsAvailable(backend) || !frame.Color || !frame.Depth || !frame.Motion || !frame.Output)
+        if (state != State::Ready || IsDxvkDeviceLost() || !IsAvailable(backend) || !frame.Color || !frame.Depth || !frame.Motion || !frame.Output)
             return false;
 
         if (!CollectPending())
@@ -2418,6 +2460,7 @@ export namespace Upscaler
             if (!bridge->CopiesComplete())
                 return false;
             bridge->ReleaseImports();
+            if (IsDxvkDeviceLost()) return false;
             fenceValue = 0;
             // A generated frame not taken yet went with the shared textures
             generatedValue = 0;
@@ -2587,6 +2630,12 @@ export namespace Upscaler
             }
             const auto outputStart = Timing::Start();
             const bool submitted = bridge->SubmitOutputs(outputs, outputValue, true);
+            if (!submitted)
+            {
+                static uint32_t reported = 0;
+                if (Report(reported))
+                    Log("Evaluate frame %llu: output copy failed, wait value %llu", frameId, outputValue);
+            }
             if (Timing::exchange)
             {
                 const auto end=Timing::Now();

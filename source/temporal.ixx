@@ -1263,7 +1263,10 @@ public:
         bool capturing = bCapturing;
         bCapturing = bCapturingPlayerShadow = false;
 
-        auto device = RageDirect3DDevice9::GetRuntimeDevice();
+        // A failed DXVK submission may precede the game's lost-device hook.
+        // Skip GPU work (including grass buffer locks) but retire captured draws.
+        auto device = rage::grcDevice::IsDeviceLost() || Upscaler::IsDxvkDeviceLost()
+            ? nullptr : RageDirect3DDevice9::GetRuntimeDevice();
         if (device && OnGBufferBeforeMotion)
         {
             bInternalDraw = true;
