@@ -717,24 +717,71 @@ namespace PostFxPass
         return R.mDepthRT ? R.mDepthRT->mD3DTexture : nullptr;
     }
 
-    // Draws one full screen quad of the SSR effect's technique into target, then restores the
-    // device state it touched. The draw is timed as profile, see ProfilerSection.
-    export void DrawEffectPass(IDirect3DDevice9* pDevice, ID3DXEffect* effect, D3DXHANDLE technique, IDirect3DSurface9* target, float width, float height,
-                               int profile = -1)
+    // A second output must be writable and the previous target restored even
+    // when the effect fails to start. An empty MRT slot returns NOTFOUND.
+    export class SecondTarget
     {
-        const ScreenQuad screenQuad = ScreenQuad::Full(width, height);
-        pDevice->SetRenderTarget(0, target);
+    public:
+        SecondTarget(IDirect3DDevice9* device, IDirect3DSurface9* target) : device(device)
+        {
+            if (!target) return;
+            const HRESULT hr = device->GetRenderTarget(1, &previous);
+            if ((FAILED(hr) && hr != D3DERR_NOTFOUND) ||
+                FAILED(device->GetRenderState(D3DRS_COLORWRITEENABLE1, &writes)) ||
+                FAILED(device->SetRenderTarget(1, target)))
+                return;
+            bound = true;
+            ready = SUCCEEDED(device->SetRenderState(D3DRS_COLORWRITEENABLE1, 0xF));
+        }
 
-        // No state saving by D3DX (see SavedShaders): the callers save and restore textures, samplers, render states
-        // and constants themselves, the shaders, which the effect sets, are put back here.
-        SavedShaders shaders(pDevice);
+        ~SecondTarget()
+        {
+            if (bound)
+            {
+                device->SetRenderTarget(1, previous);
+                device->SetRenderState(D3DRS_COLORWRITEENABLE1, writes);
+            }
+            SAFE_RELEASE(previous);
+        }
 
+        explicit operator bool() const { return ready; }
+        SecondTarget(const SecondTarget&) = delete;
+        SecondTarget& operator=(const SecondTarget&) = delete;
+
+    private:
+        IDirect3DDevice9* device;
+        IDirect3DSurface9* previous = nullptr;
+        DWORD writes = 0;
+        bool bound = false;
+        bool ready = false;
+    };
+
+    // The caller owns Begin/End and saves the device state once per chain.
+    export bool DrawBoundEffectPass(IDirect3DDevice9* device, ID3DXEffect* effect, UINT pass,
+                                    const ScreenQuad& quad, int profile = -1)
+    {
+        if (FAILED(effect->BeginPass(pass))) return false;
+        HRESULT hr = effect->CommitChanges();
+        if (SUCCEEDED(hr))
+        {
+            BindEffectSamplers(device, effect);
+            if (SSRTrace::Active()) SSRTrace::State(device, "effect pass");
+            ProfilerScope timed(device, profile);
+            hr = quad.Draw(device);
+        }
+        const HRESULT end = effect->EndPass();
+        return SUCCEEDED(hr) && SUCCEEDED(end);
+    }
+
+    // One full screen quad. Callers hold SavedShaders along with the other
+    // state guards across all draws in the chain.
+    export bool DrawEffectPass(IDirect3DDevice9* pDevice, ID3DXEffect* effect, D3DXHANDLE technique, IDirect3DSurface9* target,
+                               float width, float height, int profile = -1)
+    {
         UINT passes = 0;
-        effect->SetTechnique(technique);
-        effect->Begin(&passes, D3DXFX_DONOTSAVESTATE);
-        effect->BeginPass(0);
-        effect->CommitChanges();
-        BindEffectSamplers(pDevice, effect);
+        if (!target || !technique || FAILED(pDevice->SetRenderTarget(0, target)) ||
+            FAILED(effect->SetTechnique(technique)) || FAILED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
+            return false;
         if (SSRTrace::Active())
         {
             // The viewport the device holds against the target's size and the quad's: a quad or viewport of another
@@ -749,9 +796,8 @@ namespace PostFxPass
             SSRTrace::Line("  draw %s: target %ux%u, viewport %ux%u at %u,%u, quad %.0fx%.0f", tech.Name ? tech.Name : "?",
                 desc.Width, desc.Height, unsigned(view.Width), unsigned(view.Height), unsigned(view.X), unsigned(view.Y), width, height);
         }
-        ProfilerScope timed(pDevice, profile);
-        screenQuad.Draw(pDevice);
-        effect->EndPass();
-        effect->End();
+        const bool drawn = passes && DrawBoundEffectPass(pDevice, effect, 0, ScreenQuad::Full(width, height), profile);
+        const HRESULT end = effect->End();
+        return drawn && SUCCEEDED(end);
     }
 }

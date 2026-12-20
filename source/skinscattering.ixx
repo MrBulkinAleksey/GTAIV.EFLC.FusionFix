@@ -86,6 +86,7 @@ export IDirect3DBaseTexture9* RenderSkinScattering(IDirect3DDevice9* pDevice, ID
     SavedVertexInput savedVertexInput(pDevice);
     SavedTargets savedTargets(pDevice);
     SavedTextures savedTextures(pDevice);
+    SavedShaders savedShaders(pDevice);
     SavedShaderConstants savedConstants(pDevice);
     AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
     AppliedSamplerStates samplerStates(pDevice);
@@ -103,18 +104,21 @@ export IDirect3DBaseTexture9* RenderSkinScattering(IDirect3DDevice9* pDevice, ID
     IDirect3DBaseTexture9* result = nullptr;
     if (scatter)
     {
-        DrawEffectPass(pDevice, effect, h.techSkinLight, R.SkinLightSurf[0], width, height, kProfSkinLight);
+        if (!DrawEffectPass(pDevice, effect, h.techSkinLight, R.SkinLightSurf[0], width, height, kProfSkinLight))
+            return nullptr;
         // A kernel unit is half SkinScatteringWidth, and a metre at view depth 1 spans _11 / 2
         // of the screen across and _22 / 2 down.
         const float unit = R.fSkinScatteringWidth * 0.25f;
         D3DXVECTOR4 step(R.SkinCamera[0] * unit, 0.0f, 0.0f, R.fSkinScatteringWidth * 0.5f);
         effect->SetVector(h.vec4SkinStep, &step);
         effect->SetTexture(h.SkinLightTex2D, R.SkinLightTex[0]->mD3DTexture);
-        DrawEffectPass(pDevice, effect, h.techSkinScatter, R.SkinLightSurf[1], width, height, kProfSkinScatter);
+        if (!DrawEffectPass(pDevice, effect, h.techSkinScatter, R.SkinLightSurf[1], width, height, kProfSkinScatter))
+            return nullptr;
         step = D3DXVECTOR4(0.0f, R.SkinCamera[1] * unit, 0.0f, R.fSkinScatteringWidth * 0.5f);
         effect->SetVector(h.vec4SkinStep, &step);
         effect->SetTexture(h.SkinLightTex2D, R.SkinLightTex[1]->mD3DTexture);
-        DrawEffectPass(pDevice, effect, h.techSkinScatterFinal, R.SkinLightSurf[0], width, height, kProfSkinFinal);
+        if (!DrawEffectPass(pDevice, effect, h.techSkinScatterFinal, R.SkinLightSurf[0], width, height, kProfSkinFinal))
+            return nullptr;
         result = R.SkinLightTex[0]->mD3DTexture;
     }
     SSRTrace::Line("skin: scatter %d, near %.4f far %.1f", int(scatter), R.SkinCamera[2], R.SkinCamera[3]);
@@ -122,8 +126,7 @@ export IDirect3DBaseTexture9* RenderSkinScattering(IDirect3DDevice9* pDevice, ID
     if (debug)
     {
         effect->SetTexture(h.SkinLightTex2D, result ? result : scene);
-        DrawEffectPass(pDevice, effect, h.techSkinDebug, R.SSRDebugSurf, width, height);
-        R.bSSRDebugValid = true;
+        R.bSSRDebugValid = DrawEffectPass(pDevice, effect, h.techSkinDebug, R.SSRDebugSurf, width, height);
     }
 
     return result;

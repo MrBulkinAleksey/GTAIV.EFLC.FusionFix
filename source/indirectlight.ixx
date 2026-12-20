@@ -56,35 +56,30 @@ using namespace PostFxPass;
 // smoothed and accumulated, into GIResult for deferred_lighting. It reads the scene the fog
 // pass copied last frame, with the camera of last frame (FrameHistory).
 // A pass into two targets of one size: colour writes on for the second, which the game may have left off.
-static void DrawEffectPassTwo(IDirect3DDevice9* pDevice, ID3DXEffect* effect, D3DXHANDLE technique, IDirect3DSurface9* target0,
+static bool DrawEffectPassTwo(IDirect3DDevice9* pDevice, ID3DXEffect* effect, D3DXHANDLE technique, IDirect3DSurface9* target0,
                               IDirect3DSurface9* target1, float width, float height, int profile)
 {
-    DWORD writes1 = 0xF;
-    pDevice->GetRenderState(D3DRS_COLORWRITEENABLE1, &writes1);
-    pDevice->SetRenderState(D3DRS_COLORWRITEENABLE1, 0xF);
-    pDevice->SetRenderTarget(1, target1);
-    DrawEffectPass(pDevice, effect, technique, target0, width, height, profile);
-    pDevice->SetRenderTarget(1, nullptr);
-    pDevice->SetRenderState(D3DRS_COLORWRITEENABLE1, writes1);
+    SecondTarget second(pDevice, target1);
+    return second && DrawEffectPass(pDevice, effect, technique, target0, width, height, profile);
 }
 
 // FusedLightingPasses: indirect light from its march (GIRawTex) and the contact shadows left waiting
 // (ContactPending), both at half size (width, height), smoothed, accumulated and brought up to full size by three
 // passes for both (GIContact*_PS in SSR.fx), into GIResult and ContactResult. The effect holds the march's depth,
 // target size, last frame's depth and the reprojection to last frame, which both take.
-static void RenderFused(IDirect3DDevice9* pDevice, ID3DXEffect* effect, const D3DMATRIX& proj, float width, float height,
+static bool RenderFused(IDirect3DDevice9* pDevice, ID3DXEffect* effect, const D3DMATRIX& proj, float width, float height,
                         float fullWidth, float fullHeight)
 {
     auto& R = PostFxResources;
     auto& h = R.SSREffectHandles;
     IDirect3DTexture9* contact = R.ContactPending;
     const bool contactHistory = R.bContactPendingHistory;
-    R.ContactPending = nullptr;
 
     effect->SetTexture(h.SSRResultTex2D, R.GIRawTex->mD3DTexture);
     effect->SetTexture(h.ContactInTex2D, contact);
     effect->SetFloat(h.fDenoiseRadius, R.fSSRDenoiseRadius * 0.5f);
-    DrawEffectPassTwo(pDevice, effect, h.techGIContactDenoise, R.GIDenoisedSurf, R.ContactSurf, width, height, kProfGIDenoise);
+    if (!DrawEffectPassTwo(pDevice, effect, h.techGIContactDenoise, R.GIDenoisedSurf, R.ContactSurf, width, height, kProfGIDenoise))
+        return false;
 
     const int prev = R.nGIAccumIndex, next = prev ^ 1;
     const int contactPrev = R.nContactAccumIndex, contactNext = contactPrev ^ 1;
@@ -96,13 +91,9 @@ static void RenderFused(IDirect3DDevice9* pDevice, ID3DXEffect* effect, const D3
     BindMotionVectors(effect, history || contactHistory);
     effect->SetFloat(h.fTemporalBlend, history ? R.fGITemporalBlend : 0.0f);
     effect->SetFloat(h.fContactBlend, contactHistory ? R.fContactTemporalBlend : 0.0f);
-    DrawEffectPassTwo(pDevice, effect, h.techGIContactTemporal, R.GIAccumSurf[next], R.ContactAccumSurf[contactNext], width, height,
-                      kProfGITemporal);
-    R.nGIAccumIndex = next;
-    R.nGIAccumFrame = FrameHistory::Frame();
-    R.nContactAccumIndex = contactNext;
-    R.nContactAccumFrame = FrameHistory::Frame();
-
+    if (!DrawEffectPassTwo(pDevice, effect, h.techGIContactTemporal, R.GIAccumSurf[next], R.ContactAccumSurf[contactNext], width, height,
+                      kProfGITemporal))
+        return false;
     D3DVIEWPORT9 vpDesc = {};
     vpDesc.Width = DWORD(fullWidth);
     vpDesc.Height = DWORD(fullHeight);
@@ -111,10 +102,18 @@ static void RenderFused(IDirect3DDevice9* pDevice, ID3DXEffect* effect, const D3
     SetTargetSize(effect, h, proj, fullWidth, fullHeight);
     effect->SetTexture(h.SSRResultTex2D, R.GIAccumTex[next]->mD3DTexture);
     effect->SetTexture(h.ContactInTex2D, R.ContactAccumTex[contactNext]->mD3DTexture);
-    DrawEffectPassTwo(pDevice, effect, h.techGIContactUpsample, R.GIFullSurf, R.ContactRawSurf, fullWidth, fullHeight, kProfGIUpsample);
+    if (!DrawEffectPassTwo(pDevice, effect, h.techGIContactUpsample, R.GIFullSurf, R.ContactRawSurf, fullWidth, fullHeight, kProfGIUpsample))
+        return false;
+    R.ContactPending = nullptr;
+    R.nGIAccumIndex = next;
+    R.nGIAccumFrame = FrameHistory::Frame();
+    R.nContactAccumIndex = contactNext;
+    R.nContactAccumFrame = FrameHistory::Frame();
+
     R.GIResult = R.GIFullTex->mD3DTexture;
     R.ContactResult = R.ContactRawTex->mD3DTexture;
     R.bContactValid = true;
+    return true;
 }
 
 export void RenderIndirectLight()
@@ -219,6 +218,7 @@ export void RenderIndirectLight()
     SavedVertexInput savedVertexInput(pDevice);
     SavedTargets savedTargets(pDevice);
     SavedTextures savedTextures(pDevice);
+    SavedShaders savedShaders(pDevice);
     SavedShaderConstants savedConstants(pDevice);
     AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
     AppliedSamplerStates samplerStates(pDevice);
@@ -233,22 +233,29 @@ export void RenderIndirectLight()
     vpDesc.MaxZ = 1.0f;
     pDevice->SetViewport(&vpDesc);
 
-    DrawEffectPass(pDevice, effect, h.techSSGI, R.GIRawSurf, width, height, kProfGIMarch);
+    if (!DrawEffectPass(pDevice, effect, h.techSSGI, R.GIRawSurf, width, height, kProfGIMarch))
+    {
+        R.nGIAccumFrame = 0;
+        return;
+    }
 
     // FusedLightingPasses: the contact shadows left waiting (RenderContactShadows) go through the same three
     // passes, each for both into two targets
     if (R.ContactPending && R.fSSRDenoiseRadius > 0.0f && h.techGIUpsample && R.GIFullSurf &&
         R.SSRDebugMode() != R.kGIHistoryDebugMode)
     {
-        RenderFused(pDevice, effect, proj, width, height, fullWidth, fullHeight);
-        if (R.SSRDebugMode() == R.kGIDebugMode && R.SSRDebugSurf && h.techSSRDebug)
+        if (RenderFused(pDevice, effect, proj, width, height, fullWidth, fullHeight))
         {
-            effect->SetTexture(h.SSRResultTex2D, R.GIResult);
-            effect->SetFloat(h.fDebugMode, float(R.kGIDebugMode));
-            DrawEffectPass(pDevice, effect, h.techSSRDebug, R.SSRDebugSurf, fullWidth, fullHeight);
-            R.bSSRDebugValid = true;
+            if (R.SSRDebugMode() == R.kGIDebugMode && R.SSRDebugSurf && h.techSSRDebug)
+            {
+                effect->SetTexture(h.SSRResultTex2D, R.GIResult);
+                effect->SetFloat(h.fDebugMode, float(R.kGIDebugMode));
+                R.bSSRDebugValid = DrawEffectPass(pDevice, effect, h.techSSRDebug, R.SSRDebugSurf, fullWidth, fullHeight);
+            }
+            return;
         }
-        return;
+        // Keep both previous histories and let FinishContactShadows retry separately.
+        SetTargetSize(effect, h, proj, width, height);
     }
 
     // The same depth aware smoothing SSR uses; the gather has alpha 1 everywhere, so it is a
@@ -259,8 +266,8 @@ export void RenderIndirectLight()
         effect->SetTexture(h.SSRResultTex2D, gathered);
         effect->SetFloat(h.fDenoiseRadius, R.fSSRDenoiseRadius * 0.5f);
         effect->SetFloat(h.fDenoiseSSROnly, 0.0f);
-        DrawEffectPass(pDevice, effect, h.techSSRDenoise, R.GIDenoisedSurf, width, height, kProfGIDenoise);
-        gathered = R.GIDenoisedTex->mD3DTexture;
+        if (DrawEffectPass(pDevice, effect, h.techSSRDenoise, R.GIDenoisedSurf, width, height, kProfGIDenoise))
+            gathered = R.GIDenoisedTex->mD3DTexture;
     }
 
     const int prev = R.nGIAccumIndex, next = prev ^ 1;
@@ -272,7 +279,7 @@ export void RenderIndirectLight()
     effect->SetFloat(h.fTemporalAnySurface, 1.0f);
     // The SSR pass left the menu's debug view in fDebugMode; view 10 would turn this pass into its own.
     effect->SetFloat(h.fDebugMode, 0.0f);
-    DrawEffectPass(pDevice, effect, h.techSSRTemporal, R.GIAccumSurf[next], width, height, kProfGITemporal);
+    const bool accumulated = DrawEffectPass(pDevice, effect, h.techSSRTemporal, R.GIAccumSurf[next], width, height, kProfGITemporal);
     // View 10 runs the accumulation again into whichever half size target it does not read.
     IDirect3DTexture9* historyDebug = nullptr;
     if (R.SSRDebugMode() == R.kGIHistoryDebugMode && R.SSRDebugSurf && h.techSSRDebug)
@@ -280,16 +287,16 @@ export void RenderIndirectLight()
         const bool rawFree = gathered != R.GIRawTex->mD3DTexture;
         // While the trace runs, the numbers behind the colours (see GIHistoryDebug in SSR.fx), read back here.
         effect->SetFloat(h.fDebugMode, SSRTrace::Active() ? float(R.kGIHistoryDebugMode) + 0.75f : float(R.kGIHistoryDebugMode));
-        DrawEffectPass(pDevice, effect, h.techSSRTemporal, rawFree ? R.GIRawSurf : R.GIDenoisedSurf, width, height);
+        const bool debugDrawn = DrawEffectPass(pDevice, effect, h.techSSRTemporal, rawFree ? R.GIRawSurf : R.GIDenoisedSurf, width, height);
         effect->SetFloat(h.fDebugMode, 0.0f);
-        historyDebug = rawFree ? R.GIRawTex->mD3DTexture : R.GIDenoisedTex->mD3DTexture;
+        if (debugDrawn) historyDebug = rawFree ? R.GIRawTex->mD3DTexture : R.GIDenoisedTex->mD3DTexture;
         SSRTrace::Line("gi history debug: %.0fx%.0f, z now / last frame's copy / expected through last frame's camera / flags", width, height);
-        SSRTrace::PixelProbe(pDevice, "gi history", historyDebug);
+        if (historyDebug) SSRTrace::PixelProbe(pDevice, "gi history", historyDebug);
     }
     effect->SetFloat(h.fTemporalAnySurface, 0.0f);
-    R.nGIAccumIndex = next;
-    R.nGIAccumFrame = FrameHistory::Frame();
-    R.GIResult = R.GIAccumTex[next]->mD3DTexture;
+    if (accumulated) R.nGIAccumIndex = next;
+    R.nGIAccumFrame = accumulated ? FrameHistory::Frame() : 0;
+    R.GIResult = accumulated ? R.GIAccumTex[next]->mD3DTexture : gathered;
 
     vpDesc.Width = DWORD(fullWidth);
     vpDesc.Height = DWORD(fullHeight);
@@ -298,16 +305,15 @@ export void RenderIndirectLight()
     if (h.techGIUpsample && R.GIFullSurf)
     {
         effect->SetTexture(h.SSRResultTex2D, R.GIResult);
-        DrawEffectPass(pDevice, effect, h.techGIUpsample, R.GIFullSurf, fullWidth, fullHeight, kProfGIUpsample);
-        R.GIResult = R.GIFullTex->mD3DTexture;
+        if (DrawEffectPass(pDevice, effect, h.techGIUpsample, R.GIFullSurf, fullWidth, fullHeight, kProfGIUpsample))
+            R.GIResult = R.GIFullTex->mD3DTexture;
     }
 
     if ((R.SSRDebugMode() == R.kGIDebugMode || historyDebug) && R.SSRDebugSurf && h.techSSRDebug)
     {
         effect->SetTexture(h.SSRResultTex2D, historyDebug ? historyDebug : R.GIResult);
         effect->SetFloat(h.fDebugMode, float(historyDebug ? R.kGIHistoryDebugMode : R.kGIDebugMode));
-        DrawEffectPass(pDevice, effect, h.techSSRDebug, R.SSRDebugSurf, fullWidth, fullHeight);
-        R.bSSRDebugValid = true;
+        R.bSSRDebugValid = DrawEffectPass(pDevice, effect, h.techSSRDebug, R.SSRDebugSurf, fullWidth, fullHeight);
     }
 
 }

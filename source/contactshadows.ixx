@@ -72,8 +72,8 @@ static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, I
         effect->SetTexture(h.SSRResultTex2D, result);
         effect->SetFloat(h.fDenoiseRadius, half ? R.fSSRDenoiseRadius * 0.5f : R.fSSRDenoiseRadius);
         effect->SetFloat(h.fDenoiseSSROnly, 0.0f);
-        DrawEffectPass(pDevice, effect, h.techSSRDenoise, R.ContactSurf, passWidth, passHeight, kProfContactDenoise);
-        result = R.ContactTex->mD3DTexture;
+        if (DrawEffectPass(pDevice, effect, h.techSSRDenoise, R.ContactSurf, passWidth, passHeight, kProfContactDenoise))
+            result = R.ContactTex->mD3DTexture;
     }
 
     if (temporal && smooth)
@@ -98,19 +98,20 @@ static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, I
         effect->SetVectorArray(h.vec4ViewToPrevClip, reprojRows, 4);
         BindMotionVectors(effect, accumWasValid);
         effect->SetFloat(h.fTemporalBlend, accumWasValid ? R.fContactTemporalBlend : 0.0f);
-        DrawEffectPass(pDevice, effect, h.techContactTemporal, R.ContactAccumSurf[next], passWidth, passHeight, kProfContactTemporal);
-
-        result = R.ContactAccumTex[next]->mD3DTexture;
-        R.nContactAccumIndex = next;
-        R.nContactAccumFrame = FrameHistory::Frame();
+        if (DrawEffectPass(pDevice, effect, h.techContactTemporal, R.ContactAccumSurf[next], passWidth, passHeight, kProfContactTemporal))
+        {
+            result = R.ContactAccumTex[next]->mD3DTexture;
+            R.nContactAccumIndex = next;
+            R.nContactAccumFrame = FrameHistory::Frame();
+        }
     }
 
     if (half)
     {
         SetTargetSize(effect, h, proj, width, height);
         effect->SetTexture(h.SSRResultTex2D, result);
-        DrawEffectPass(pDevice, effect, h.techContactUpsample, R.ContactRawSurf, width, height, kProfContactUpsample);
-        result = R.ContactRawTex->mD3DTexture;
+        if (DrawEffectPass(pDevice, effect, h.techContactUpsample, R.ContactRawSurf, width, height, kProfContactUpsample))
+            result = R.ContactRawTex->mD3DTexture;
     }
     R.ContactResult = result;
 
@@ -118,8 +119,7 @@ static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, I
     {
         effect->SetTexture(h.SSRResultTex2D, result);
         effect->SetFloat(h.fDebugMode, float(R.kContactDebugMode));
-        DrawEffectPass(pDevice, effect, h.techSSRDebug, R.SSRDebugSurf, width, height);
-        R.bSSRDebugValid = true;
+        R.bSSRDebugValid = DrawEffectPass(pDevice, effect, h.techSSRDebug, R.SSRDebugSurf, width, height);
     }
 
     R.bContactValid = true;
@@ -223,6 +223,7 @@ export void RenderContactShadows()
     SavedVertexInput savedVertexInput(pDevice);
     SavedTargets savedTargets(pDevice);
     SavedTextures savedTextures(pDevice);
+    SavedShaders savedShaders(pDevice);
     SavedShaderConstants savedConstants(pDevice);
     AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
     AppliedSamplerStates samplerStates(pDevice);
@@ -248,7 +249,9 @@ export void RenderContactShadows()
     const float passHeight = half ? float(DWORD(height) / 2) : height;
     if (half)
         SetTargetSize(effect, h, proj, passWidth, passHeight);
-    DrawEffectPass(pDevice, effect, h.techContactShadows, half ? R.ContactRawHalfSurf : R.ContactRawSurf, passWidth, passHeight, kProfContactMarch);
+    if (!DrawEffectPass(pDevice, effect, h.techContactShadows, half ? R.ContactRawHalfSurf : R.ContactRawSurf,
+                        passWidth, passHeight, kProfContactMarch))
+        return;
 
     IDirect3DTexture9* raw = half ? R.ContactRawHalfTex->mD3DTexture : R.ContactRawTex->mD3DTexture;
     // FusedLightingPasses: the rest waits for the indirect light's passes, which take both (RenderIndirectLight),
@@ -286,6 +289,7 @@ export void FinishContactShadows()
     SavedVertexInput savedVertexInput(pDevice);
     SavedTargets savedTargets(pDevice);
     SavedTextures savedTextures(pDevice);
+    SavedShaders savedShaders(pDevice);
     SavedShaderConstants savedConstants(pDevice);
     AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
     AppliedSamplerStates samplerStates(pDevice);
