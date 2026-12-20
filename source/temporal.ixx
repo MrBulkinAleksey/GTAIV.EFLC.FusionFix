@@ -187,6 +187,13 @@ export namespace TemporalAA
     FrameCamera CurrentCamera;
     FrameCamera PreviousCamera;
 
+    // A cut starts a new shot. All motion consumers use the current
+    // camera on that first frame, even when the previous matrix is valid.
+    const FrameCamera& MotionCamera()
+    {
+        return PreviousCamera.Valid && !CurrentCamera.Cut ? PreviousCamera : CurrentCamera;
+    }
+
     // Current and previous poses share one origin. Compose in double before uploading
     // floats so that the motion shader never subtracts large world translations.
     void MotionProjections(float* eye, float* current, float* previous, float* jittered = nullptr)
@@ -198,9 +205,8 @@ export namespace TemporalAA
             eye[i] = static_cast<float>(world.m[3][i]);
             origin.m[3][i] = eye[i];
         }
-        const auto& prior = PreviousCamera.Valid ? PreviousCamera : CurrentCamera;
         (origin * CurrentCamera.ViewProjectionNoJitter).To(current);
-        (origin * prior.ViewProjectionNoJitter).To(previous);
+        (origin * MotionCamera().ViewProjectionNoJitter).To(previous);
         if (jittered)
             (origin * CurrentCamera.View * CurrentCamera.Projection).To(jittered);
     }
@@ -293,6 +299,7 @@ public:
     static inline bool bVertexTextureSupported = false;
 
     static constexpr int32_t BoneTexels = 144;        // 48 bones, 3 rows each
+    static constexpr int32_t BoneFloats = BoneTexels * 4;
     static constexpr int32_t BoneRows = 512;          // skinned draws per frame with previous bones
 
     static inline IDirect3DVertexShader9* VelocityRigidVS = nullptr;
@@ -764,6 +771,22 @@ public:
         int32_t Bones = -1;             // current bones, offset in the current bone pool
         int32_t PrevBones = -1;         // previous bones, offset in the previous bone pool
         int32_t BoneRow = -1;
+
+        void RetainBuffers() const
+        {
+            Decl->AddRef();
+            Indices->AddRef();
+            for (auto* stream : Streams)
+                if (stream) stream->AddRef();
+        }
+
+        void ReleaseBuffers()
+        {
+            SAFE_RELEASE(Decl);
+            SAFE_RELEASE(Indices);
+            for (auto& stream : Streams)
+                SAFE_RELEASE(stream);
+        }
     };
 
     static inline std::unordered_map<IDirect3DVertexDeclaration9*, DeclInfo> DeclCache;
@@ -774,7 +797,7 @@ public:
     static inline std::vector<float> BonesPrevious;
     static inline std::vector<Capture> Captures;
     static inline std::vector<Capture> PlayerShadowCaptures;
-    static inline std::vector<float> PlayerShadowBones;
+    static inline uint32_t PlayerShadowFrame = 0;
     static inline void* PlayerShadowEntity = nullptr;
     static inline bool bCapturingPlayerShadow = false;
     static inline std::vector<void*> EntityStack;
@@ -786,22 +809,26 @@ public:
     static void ClearPlayerShadowCaptures()
     {
         for (auto& capture : PlayerShadowCaptures)
-        {
-            SAFE_RELEASE(capture.Decl);
-            SAFE_RELEASE(capture.Indices);
-            for (uint32_t i = 0; i < capture.StreamCount; ++i)
-                SAFE_RELEASE(capture.Streams[i]);
-        }
+            capture.ReleaseBuffers();
         PlayerShadowCaptures.clear();
-        PlayerShadowBones.clear();
+        PlayerShadowFrame = 0;
     }
 
     static void BeginCapture()
     {
         EndCaptureCleanup();
         ClearPlayerShadowCaptures();
-        if (bDeclCacheStale.exchange(false))
-            DeclCache.clear();
+        const bool reset = bDeclCacheStale.exchange(false);
+        if (reset) DeclCache.clear();
+        // An interrupted G-buffer pass never swapped its draws and pose
+        // pools. Start both sides afresh in that case or after device loss.
+        if (reset || bCapturing || bCapturingPlayerShadow)
+        {
+            EntitiesCurrent.clear();
+            EntitiesPrevious.clear();
+            BonesCurrent.clear();
+            BonesPrevious.clear();
+        }
 
         bCapturing = TemporalAA::NeedsSceneResolve() && TemporalAA::CurrentCamera.Valid && MotionReady() && bObjectMotionVectors && ObjectShadersLoaded();
         bCapturingPlayerShadow = TemporalAA::bWantPlayerShadowCaptures.load(std::memory_order_relaxed);
@@ -817,12 +844,7 @@ public:
     static void EndCaptureCleanup()
     {
         for (auto& capture : Captures)
-        {
-            SAFE_RELEASE(capture.Decl);
-            for (auto& stream : capture.Streams)
-                SAFE_RELEASE(stream);
-            SAFE_RELEASE(capture.Indices);
-        }
+            capture.ReleaseBuffers();
         Captures.clear();
         EntityStack.clear();
         SAFE_RELEASE(SceneDepthSurface);
@@ -847,7 +869,7 @@ public:
             return it->second;
 
         DeclInfo info;
-        D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH]{};
+        D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH + 1]{};
         UINT count = 0;
         if (decl && decl->GetDeclaration(elements, &count) == S_OK)
         {
@@ -873,7 +895,7 @@ public:
 
     static const float* PreviousBones(const DrawRecord& d)
     {
-        return d.Bones >= 0 && static_cast<size_t>(d.Bones + BoneTexels * 4) <= BonesPrevious.size() ? &BonesPrevious[d.Bones] : nullptr;
+        return d.Bones >= 0 && static_cast<size_t>(d.Bones + BoneFloats) <= BonesPrevious.size() ? &BonesPrevious[d.Bones] : nullptr;
     }
 
     // The same draw in the previous frame: the same mesh, and of those, a car's four wheels drawing one, the one that
@@ -889,11 +911,12 @@ public:
         auto matches = [&](const DrawRecord& d)
         {
             return d.IndexBuffer == current.IndexBuffer && d.VertexBuffer == current.VertexBuffer && d.StartIndex == current.StartIndex &&
-                d.PrimitiveCount == current.PrimitiveCount;
+                d.PrimitiveCount == current.PrimitiveCount && d.NumVertices == current.NumVertices &&
+                (d.Bones >= 0) == (current.Bones >= 0);
         };
 
         float position[3];
-        const float* bones = current.Bones >= 0 && static_cast<size_t>(current.Bones + BoneTexels * 4) <= BonesCurrent.size() ? &BonesCurrent[current.Bones] : nullptr;
+        const float* bones = current.Bones >= 0 && static_cast<size_t>(current.Bones + BoneFloats) <= BonesCurrent.size() ? &BonesCurrent[current.Bones] : nullptr;
         DrawPosition(current.World, bones, position);
         auto distance = [&](const DrawRecord& d)
         {
@@ -904,6 +927,8 @@ public:
 
         const DrawRecord* best = ordinal < draws.size() && matches(draws[ordinal]) ? &draws[ordinal] : nullptr;
         float bestDistance = best ? distance(*best) : 0.0f;
+        if (best && bestDistance == 0.0f)
+            return best;
         for (auto& d : draws)
         {
             if (&d == best || !matches(d))
@@ -913,9 +938,28 @@ public:
             {
                 best = &d;
                 bestDistance = dd;
+                if (dd == 0.0f) break;
             }
         }
         return best;
+    }
+
+    // Consecutive submeshes often use the same palette. Store it once,
+    // keeping offsets stable even when the pool grows.
+    static bool ReadBonePalette(IDirect3DDevice9* device, int32_t& offset)
+    {
+        float palette[BoneFloats];
+        if (FAILED(device->GetVertexShaderConstantF(64, palette, BoneTexels)))
+            return false;
+        const size_t size = BonesCurrent.size();
+        if (size >= BoneFloats && !std::memcmp(&BonesCurrent[size - BoneFloats], palette, sizeof(palette)))
+            offset = static_cast<int32_t>(size - BoneFloats);
+        else
+        {
+            offset = static_cast<int32_t>(size);
+            BonesCurrent.insert(BonesCurrent.end(), palette, palette + BoneFloats);
+        }
+        return true;
     }
 
     static void CaptureDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numVertices, UINT startIndex, UINT primitiveCount)
@@ -924,7 +968,8 @@ public:
             return;
 
         auto entity = EntityStack.back();
-        if (!bCapturing && entity != PlayerShadowEntity) return;
+        const bool shadow = bCapturingPlayerShadow && entity == PlayerShadowEntity && PlayerShadowCaptures.size() < 48;
+        if (!bCapturing && !shadow) return;
 
         // What every draw is recorded with: most entities stand still, and the rest of the state is taken only for
         // the draws that moved
@@ -940,48 +985,12 @@ public:
         }
         IDirect3DVertexBuffer9* stream0 = nullptr;
         UINT offset0 = 0, stride0 = 0;
-        device->GetStreamSource(0, &stream0, &offset0, &stride0);
-
-        auto& declInfo = GetDeclInfo(decl);
-
-        // Capture player ped draws for the player silhouette shadow atlas even when standing still or when TAA is off.
-        if (bCapturingPlayerShadow && entity == PlayerShadowEntity && PlayerShadowCaptures.size() < 48)
-        {
-            Capture pc{};
-            pc.Decl = decl;
-            pc.Decl->AddRef();
-            pc.Indices = indices;
-            pc.Indices->AddRef();
-            pc.Type = type;
-            pc.BaseVertex = baseVertex;
-            pc.MinIndex = minIndex;
-            pc.NumVertices = numVertices;
-            pc.StartIndex = startIndex;
-            pc.PrimitiveCount = primitiveCount;
-            pc.StreamCount = std::min(declInfo.Streams, MaxStreams);
-            pc.Skinned = declInfo.Skinned;
-            device->GetVertexShaderConstantF(0, pc.World, 4);
-            if (declInfo.Skinned)
-            {
-                pc.Bones = static_cast<int32_t>(PlayerShadowBones.size());
-                PlayerShadowBones.resize(PlayerShadowBones.size() + BoneTexels * 4);
-                device->GetVertexShaderConstantF(64, &PlayerShadowBones[pc.Bones], BoneTexels);
-            }
-            if (pc.StreamCount > 0)
-            {
-                pc.Streams[0] = stream0;
-                if (pc.Streams[0])
-                    pc.Streams[0]->AddRef();
-                pc.Offsets[0] = offset0;
-                pc.Strides[0] = stride0;
-                for (uint32_t i = 1; i < pc.StreamCount; ++i)
-                    device->GetStreamSource(i, &pc.Streams[i], &pc.Offsets[i], &pc.Strides[i]);
-            }
-            device->GetRenderState(D3DRS_CULLMODE, &pc.CullMode);
-            PlayerShadowCaptures.push_back(pc);
-        }
-
-        if (!bCapturing)
+        const auto& declInfo = GetDeclInfo(decl);
+        DrawRecord draw;
+        if (!declInfo.Streams || declInfo.Streams > MaxStreams ||
+            FAILED(device->GetStreamSource(0, &stream0, &offset0, &stride0)) ||
+            FAILED(device->GetVertexShaderConstantF(0, draw.World, 4)) ||
+            (declInfo.Skinned && !ReadBonePalette(device, draw.Bones)))
         {
             decl->Release();
             indices->Release();
@@ -989,43 +998,28 @@ public:
             return;
         }
 
-        DrawRecord draw;
-        draw.IndexBuffer = indices;
-        draw.VertexBuffer = stream0;
-        draw.StartIndex = startIndex;
-        draw.PrimitiveCount = primitiveCount;
-        draw.NumVertices = numVertices;
-        device->GetVertexShaderConstantF(0, draw.World, 4);
-        if (declInfo.Skinned)
+        // Shadow-only captures share the current pose pool even with TAA off.
+        // OnSceneEnd moves it to BonesPrevious before deferred lighting.
+        const DrawRecord* previous = nullptr;
+        if (bCapturing)
         {
-            draw.Bones = static_cast<int32_t>(BonesCurrent.size());
-            BonesCurrent.resize(BonesCurrent.size() + BoneTexels * 4);
-            device->GetVertexShaderConstantF(64, &BonesCurrent[draw.Bones], BoneTexels);
+            draw.IndexBuffer = indices;
+            draw.VertexBuffer = stream0;
+            draw.StartIndex = startIndex;
+            draw.PrimitiveCount = primitiveCount;
+            draw.NumVertices = numVertices;
+            auto& draws = EntitiesCurrent[entity].Draws;
+            if (!TemporalAA::CurrentCamera.Cut)
+                previous = FindPrevious(entity, draws.size(), draw);
+            draws.push_back(draw);
         }
 
-        // Record this frame's draw for the next frame
-        auto& record = EntitiesCurrent[entity];
-        auto ordinal = record.Draws.size();
-        record.Draws.push_back(draw);
-
-        // Only draws that moved since the previous frame need their own motion vectors, the rest is
-        // covered by the camera motion reprojected from depth
-        auto previous = FindPrevious(entity, ordinal, draw);
-        bool moved = false;
-        int32_t prevBones = -1;
-        if (previous)
-        {
-            moved = std::memcmp(previous->World, draw.World, sizeof(draw.World)) != 0;
-
-            if (declInfo.Skinned && previous->Bones >= 0 && static_cast<size_t>(previous->Bones + BoneTexels * 4) <= BonesPrevious.size())
-            {
-                prevBones = previous->Bones;
-                if (!moved)
-                    moved = std::memcmp(&BonesPrevious[prevBones], &BonesCurrent[draw.Bones], BoneTexels * 4 * sizeof(float)) != 0;
-            }
-        }
-
-        if (!moved)
+        const bool worldMoved = previous && std::memcmp(previous->World, draw.World, sizeof(draw.World)) != 0;
+        const float* prior = previous && declInfo.Skinned && bSkinnedMotionVectors && BoneRT && BoneRT->mD3DTexture
+            ? PreviousBones(*previous) : nullptr;
+        const bool poseMoved = prior && std::memcmp(prior, &BonesCurrent[draw.Bones], BoneFloats * sizeof(float)) != 0;
+        const bool moved = worldMoved || poseMoved;
+        if (!moved && !shadow)
         {
             decl->Release();
             indices->Release();
@@ -1042,27 +1036,41 @@ public:
         capture.NumVertices = numVertices;
         capture.StartIndex = startIndex;
         capture.PrimitiveCount = primitiveCount;
-        capture.StreamCount = std::min(declInfo.Streams, MaxStreams);
+        capture.StreamCount = declInfo.Streams;
         capture.Skinned = declInfo.Skinned;
         capture.Bones = draw.Bones;
-        capture.PrevBones = prevBones;
         std::memcpy(capture.World, draw.World, sizeof(capture.World));
-        std::memcpy(capture.PrevWorld, previous->World, sizeof(capture.PrevWorld));
 
         capture.Streams[0] = stream0;
         capture.Offsets[0] = offset0;
         capture.Strides[0] = stride0;
         for (uint32_t i = 1; i < capture.StreamCount; ++i)
-            device->GetStreamSource(i, &capture.Streams[i], &capture.Offsets[i], &capture.Strides[i]);
-        if (capture.StreamCount == 0)
-            SAFE_RELEASE(capture.Streams[0]);
+        {
+            if (FAILED(device->GetStreamSource(i, &capture.Streams[i], &capture.Offsets[i], &capture.Strides[i])))
+            {
+                capture.ReleaseBuffers();
+                return;
+            }
+        }
 
-        device->GetVertexShaderConstantF(8, capture.WorldViewProj, 4);
-        device->GetRenderState(D3DRS_CULLMODE, &capture.CullMode);
-
+        // Motion releases its references at G-buffer end. Shadows keep
+        // theirs through deferred lighting.
+        if (shadow)
+        {
+            if (moved) capture.RetainBuffers();
+            PlayerShadowCaptures.push_back(capture);
+        }
+        if (!moved) return;
+        if (FAILED(device->GetVertexShaderConstantF(8, capture.WorldViewProj, 4)) ||
+            FAILED(device->GetRenderState(D3DRS_CULLMODE, &capture.CullMode)))
+        {
+            capture.ReleaseBuffers();
+            return;
+        }
+        capture.PrevBones = poseMoved ? previous->Bones : -1;
+        std::memcpy(capture.PrevWorld, previous->World, sizeof(capture.PrevWorld));
         if (!SceneDepthSurface)
             device->GetDepthStencilSurface(&SceneDepthSurface);
-
         Captures.push_back(capture);
     }
 
@@ -1117,7 +1125,7 @@ public:
         IDirect3DBaseTexture9* texture0 = nullptr;
         IDirect3DBaseTexture9* vertexTexture0 = nullptr;
         std::array<float, Geometry ? 22 * 4 : 0> vsConstants{};
-        std::array<float, Geometry ? BoneTexels * 4 : 0> vsBones{};
+        std::array<float, Geometry ? BoneFloats : 0> vsBones{};
         float psConstants[7 * 4]{};
 
         static constexpr D3DRENDERSTATETYPE RenderStates[] =
@@ -1395,6 +1403,7 @@ public:
         }
         std::swap(BonesPrevious, BonesCurrent);
         BonesCurrent.clear();
+        PlayerShadowFrame = SceneFrame;
     }
 
     static inline uint32_t MotionFrame = 0;
@@ -1413,7 +1422,7 @@ public:
             return false;
 
         auto& camera = CurrentCamera;
-        auto& previous = PreviousCamera.Valid ? PreviousCamera : CurrentCamera;
+        const auto& previous = MotionCamera();
 
         // current view space -> previous clip space, without jitter
         const auto reproject = camera.InverseView * previous.ViewProjectionNoJitter;
@@ -1484,7 +1493,7 @@ public:
                 return;
 
             capture.BoneRow = rows;
-            std::memcpy(static_cast<uint8_t*>(locked.pBits) + rows * locked.Pitch, &BonesPrevious[capture.PrevBones], BoneTexels * 4 * sizeof(float));
+            std::memcpy(static_cast<uint8_t*>(locked.pBits) + rows * locked.Pitch, &BonesPrevious[capture.PrevBones], BoneFloats * sizeof(float));
             ++rows;
         }
 
@@ -1603,7 +1612,8 @@ public:
     static bool RenderPlayerShadowAtlas(IDirect3DDevice9* device, TemporalAA::PlayerShadowTileRequest* tiles, uint32_t count,
         bool drawHeadProxy, const float headPos[3])
     {
-        if (!device || !tiles || count == 0 || PlayerShadowCaptures.empty())
+        if (!device || !tiles || !count || PlayerShadowCaptures.empty() ||
+            !PlayerShadowFrame || PlayerShadowFrame != TemporalAA::SceneFrame)
             return false;
         LoadShaders(device);
         if (!PlayerShadowRigidVS || !PlayerShadowSkinnedVS || !PlayerShadowPS)
@@ -1732,9 +1742,9 @@ public:
                 device->SetIndices(capture.Indices);
                 device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
                 device->SetVertexShaderConstantF(0, capture.World, 4);
-                if (capture.Skinned && capture.Bones >= 0 && static_cast<size_t>(capture.Bones + BoneTexels * 4) <= PlayerShadowBones.size())
+                if (capture.Skinned && capture.Bones >= 0 && static_cast<size_t>(capture.Bones + BoneFloats) <= BonesPrevious.size())
                 {
-                    device->SetVertexShaderConstantF(64, &PlayerShadowBones[capture.Bones], BoneTexels);
+                    device->SetVertexShaderConstantF(64, &BonesPrevious[capture.Bones], BoneTexels);
                     device->SetVertexShader(PlayerShadowSkinnedVS);
                 }
                 else
@@ -2313,12 +2323,12 @@ public:
             TemporalMath::Matrix invVp;
             if (!(relativeView * CurrentCamera.ProjectionNoJitter).TryInverse(invVp))
                 return false;
-            const auto& prevVp = PreviousCamera.Valid ? PreviousCamera.ViewProjectionNoJitter : CurrentCamera.ViewProjectionNoJitter;
+            const auto& previous = MotionCamera();
             // Fold the current eye into the previous projection in double precision.
             auto toWorld = TemporalMath::Matrix::Identity();
             for (int axis = 0; axis < 3; ++axis)
                 toWorld.m[3][axis] = world.m[3][axis];
-            const auto relativeToPrevious = toWorld * prevVp;
+            const auto relativeToPrevious = toWorld * previous.ViewProjectionNoJitter;
             for (int row = 0; row < 4; ++row)
             {
                 for (int col = 0; col < 4; ++col)
@@ -2331,8 +2341,8 @@ public:
             }
             rtInput.Jitter[0] = CurrentCamera.JitterPixels[0];
             rtInput.Jitter[1] = CurrentCamera.JitterPixels[1];
-            rtInput.PreviousJitter[0] = PreviousCamera.Valid ? PreviousCamera.JitterPixels[0] : CurrentCamera.JitterPixels[0];
-            rtInput.PreviousJitter[1] = PreviousCamera.Valid ? PreviousCamera.JitterPixels[1] : CurrentCamera.JitterPixels[1];
+            rtInput.PreviousJitter[0] = previous.JitterPixels[0];
+            rtInput.PreviousJitter[1] = previous.JitterPixels[1];
             for (int i = 0; i < 3; ++i)
             {
                 rtInput.SunDirection[i] = rtTargets.SunDirection[i];
