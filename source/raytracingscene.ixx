@@ -6062,17 +6062,27 @@ namespace
             const float buildingReach = Scan::GuardTravel + (includeBuildings ? outer : (std::min)(outer, Protocol::StorefrontRange + 20.f))
                 + (outer > 250.f ? 64.f : 0.f);
             const float dummyReach = Scan::GuardTravel + (std::min)(outer, 100.f);
-            auto distant = [&](uintptr_t entity, float reach)
+            const float edge = outer + Scan::GuardTravel;
+            const bool warmAhead = includeBuildings && travelSquared > 1.f &&
+                cacheUsage.Fits(4u<<20,false,CacheBudget,PedCacheReserve);
+            auto distant = [&](uintptr_t entity, float reach, bool building)
             {
                 uint16_t index;
                 if (!Copy(&index,entity + 0x2e,sizeof(index)) || index >= ModelCount) return false;
                 const auto& model = modelFor(index,false);
                 Placement placement;
                 if (!model.valid || model.movingRoot || !GetPlacement(entity,placement)) return false;
-                return WorldBounds(placement,model).DistanceSquared(staticCache.centre) > reach * reach;
+                const auto bounds = WorldBounds(placement,model);
+                const float distance = bounds.DistanceSquared(staticCache.centre);
+                // Reuse bounds from the pool scan. Only consider the outer
+                // band on the side the player is moving towards.
+                if (building && warmAhead && distance > buildingRadiusSquared && distance <= edge*edge &&
+                    bounds.DistanceSquared(centre) < distance)
+                    staticCache.lodWarmup.Enqueue(index,true);
+                return distance > reach * reach;
             };
-            staticCache.buildingsScan.Advance(buildingPool,[&](uintptr_t e) { return distant(e,buildingReach); });
-            staticCache.dummyScan.Advance(dummyPool,[&](uintptr_t e) { return distant(e,dummyReach); });
+            staticCache.buildingsScan.Advance(buildingPool,[&](uintptr_t e) { return distant(e,buildingReach,true); });
+            staticCache.dummyScan.Advance(dummyPool,[&](uintptr_t e) { return distant(e,dummyReach,false); });
         }
         if (camera.water) CollectWaterBlasts(now,centre);
         const auto reflections = ReflectedPriorityFrusta(camera);
@@ -6181,7 +6191,12 @@ namespace
         static std::unordered_map<uint32_t, ModelBatch> batches;
         constexpr uint32_t buildingKey = 1u << 24;
         const bool stageLod = stageEnabled && includeBuildings;
-        if (refreshStatic) staticCache.lodWarmup.Begin();
+        std::unordered_map<uint32_t, MeshList> byModel;
+        if (refreshStatic)
+        {
+            if (staged) byModel.reserve(staticCache.lodWarmup.models.size());
+            staticCache.lodWarmup.Begin();
+        }
         if (invalidateBatches) batches.clear();
         else if (refreshStatic)
         {
@@ -6194,7 +6209,6 @@ namespace
                     additiveModels.contains(static_cast<uint16_t>(entry.first));
             });
         }
-        std::unordered_map<uint32_t, MeshList> byModel;
         auto hasWorldGeometry = [](const auto& meshes)
         {
             return std::ranges::any_of(meshes, [](const auto& mesh) { return !mesh->storefront && !mesh->emissiveOnly; });
@@ -6232,7 +6246,7 @@ namespace
                 const auto info = models[modelIndex].info;
                 ModelIdentity identity{info,drawable,Read<uintptr_t>(info+8),Read<uintptr_t>(drawable+8),
                     Read<uintptr_t>(drawable+0x0c),{}};
-                if (building && refreshStatic) staticCache.lodWarmup.models.push_back(modelIndex);
+                if (building && refreshStatic) staticCache.lodWarmup.Enqueue(modelIndex);
                 // Only consume warmed building batches at refresh. Do not seed
                 // the next refresh with a half-second-old drawable list.
                 const bool cacheable = (object || allowSkinned || (building && (!refreshStatic || staged))) &&
@@ -6320,7 +6334,7 @@ namespace
         {
             static const CpuScopes::Id staticId("DXR.Collect.Static");
             static const CpuScopes::Id scanId("DXR.Static.Scan"), rankId("DXR.Static.Rank"),
-                lodId("DXR.Static.LodMeshes"), emitId("DXR.Static.Instances");
+                lodId("DXR.Static.LodMeshes"), groupId("DXR.Static.LodGroups"), emitId("DXR.Static.Instances");
             const CpuScopes::Scope staticScope(staticId);
             std::optional<CpuScopes::Scope> phase(std::in_place,scanId);
             staticCache.movingRoots.clear();
@@ -6395,6 +6409,7 @@ namespace
                 return a.distance != b.distance ? a.distance < b.distance : a.candidate->entity < b.candidate->entity;
             });
             phase.emplace(lodId);
+            std::optional<CpuScopes::Scope> groupScope(std::in_place,groupId);
             struct BuildingLodGroup
             {
                 const Candidate* parent = nullptr;
@@ -6467,6 +6482,7 @@ namespace
                 if (item.group) item.group->keepDetail = true;
             }
 
+            groupScope.reset();
             for (auto& item : selections)
             {
                 const auto& candidate = *item.candidate;
@@ -6874,12 +6890,11 @@ namespace
         posesScope.reset();
         // Warm streamed CPU meshes after the visible scene has had first
         // claim on the copy budget. Never request game streaming or force LODs.
-        if (stageLod && staged && !refreshStatic && ageMs >= 160 &&
-            staticCache.lodWarmup.cursor < staticCache.lodWarmup.models.size())
+        if (stageLod && staged && !refreshStatic && ageMs >= Scan::StartMs && staticCache.lodWarmup.Pending())
         {
             static const CpuScopes::Id warmId("DXR.Static.WarmLod");
             const CpuScopes::Scope warmScope(warmId);
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(350);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(ageMs < 160 ? 200 : 350);
             const auto start = stats.copied.total;
             staticCache.lodWarmup.Advance([&](uint16_t index)
             {

@@ -1,31 +1,49 @@
 #pragma once
 
 #include <algorithm>
+#include <bitset>
 #include <cstdint>
 #include <cstddef>
 #include <vector>
 
 namespace GtaIV
 {
-    // Work on previously visible model IDs only. Native pointers, placement
-    // and LOD decisions are always read again when the next scan commits.
+    // Queue only model IDs. Native pointers, placement and LOD decisions
+    // are always read again when the next scan commits.
     struct LodWarmup
     {
-        std::vector<uint16_t> models;
-        size_t cursor = 0;
+        std::vector<uint16_t> models, approaching;
+        std::bitset<1u << 16> queued;
+        size_t cursor = 0, incoming = 0;
 
         void Begin()
         {
             models.clear();
-            cursor = 0;
+            approaching.clear();
+            queued.reset();
+            cursor = incoming = 0;
         }
+
+        void Enqueue(uint16_t model, bool ahead = false)
+        {
+            if (queued[model] || (ahead && approaching.size() >= 96)) return;
+            queued.set(model);
+            (ahead ? approaching : models).push_back(model);
+        }
+
+        bool Pending() const { return cursor < models.size() || incoming < approaching.size(); }
 
         template<class Visit>
         void Advance(Visit visit)
         {
-            const size_t end = (std::min)(models.size(),cursor + 48);
-            while (cursor < end)
-                if (!visit(models[cursor++])) break;
+            // Share the existing slice and byte budget. Give approaching
+            // buildings one in four visits while both queues have work.
+            for (unsigned i = 0; i < 48 && Pending(); ++i)
+            {
+                const bool ahead = cursor == models.size() ||
+                    (incoming < approaching.size() && (cursor+incoming)%4 == 3);
+                if (!visit(ahead ? approaching[incoming++] : models[cursor++])) break;
+            }
         }
     };
 

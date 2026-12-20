@@ -225,7 +225,7 @@ namespace
 TEST(scene_lod_warmup_bounds_work_and_discards_the_old_view)
 {
     GtaIV::LodWarmup queue;
-    for (uint16_t i = 0; i < 53; ++i) queue.models.push_back(i);
+    for (uint16_t i = 0; i < 53; ++i) queue.Enqueue(i);
     unsigned expected = 0;
     queue.Advance([&](uint16_t model) { CHECK(model == expected++); return true; });
     CHECK(expected == 48);
@@ -234,6 +234,30 @@ TEST(scene_lod_warmup_bounds_work_and_discards_the_old_view)
     queue.Begin();
     queue.Advance([](uint16_t) { CHECK(false); return false; });
     CHECK(queue.cursor == 0 && queue.models.empty());
+}
+
+TEST(scene_lod_warmup_interleaves_approaching_models_and_preserves_partial_slices)
+{
+    GtaIV::LodWarmup queue;
+    for (uint16_t i = 0; i < 6; ++i) queue.Enqueue(i);
+    queue.Enqueue(2,true);
+    queue.Enqueue(65535,true);
+    queue.Enqueue(65535,true);
+    queue.Enqueue(7,true);
+    constexpr uint16_t expected[]{0,1,2,65535,3,4,5,7};
+    unsigned n = 0;
+    for (unsigned i = 0; i < 8; ++i)
+        queue.Advance([&](uint16_t id) { CHECK(id == expected[n++]); return false; });
+    CHECK(n == 8 && !queue.Pending());
+    queue.Enqueue(2,true);
+    CHECK(!queue.Pending());
+    queue.Begin();
+    for (uint16_t i = 0; i < 100; ++i) queue.Enqueue(i,true);
+    CHECK(queue.approaching.size() == 96);
+    queue.Advance([](uint16_t) { return true; });
+    CHECK(queue.incoming == 48 && queue.Pending());
+    queue.Begin();
+    CHECK(!queue.Pending());
 }
 
 TEST(scene_staged_pool_scan_survives_a_driving_refresh_but_not_a_camera_jump)
