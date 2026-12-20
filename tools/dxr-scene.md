@@ -77,6 +77,10 @@ Full packet CPU scopes separate residency and placement checks (`DXR.Publish.Adm
 
 Actor arrivals and departures still require a membership packet. If the static suffix is byte-identical, preserve physical slots in the overlap and move only the displaced edge. The helper rechecks GPU descriptor blocks against their previous contents, including newly exposed slots on growth. Compare `DXR scene upload per build`, full packet CPU time and TLAS decisions during a drive. Exercise removal, reappearance and camera cuts with mirrors and storefronts visible.
 
+`DXR slowest scene CPU frame` breaks down the longest scene build in the same interval as `DXR scene CPU`. The packet interval includes the reported fence wait. Residency covers resource reclamation and eviction. Textures include command list setup and the atlas. Geometry includes skinning, BLAS commands, detail and attributes. Instances covers packing and metadata preparation. The last interval includes buffer copies, TLAS commands and submission. These are CPU durations. Use `DXR scene GPU` for execution times.
+
+The scene queue uploads textures. Each of three fenced 32 MiB upload slots holds the headers, opacity maps and texture footprints. Oversized transfers use temporary staging resources. The scene memory estimate includes this ring in uploads and reports texture payload bytes separately from allocation overhead. For texture streaming checks, drive past cutout fences, leaves and signs, then revisit the same street after a scene reset.
+
 The helper batches skinning dispatches before BLAS refits. Adjacent meshes with identical matrix bytes can share a palette upload. Each mesh keeps its own output buffer and scratch range. Check the shared palette byte counter, render-thread pose traffic and helper BLAS timings separately.
 
 ### Static scene collection

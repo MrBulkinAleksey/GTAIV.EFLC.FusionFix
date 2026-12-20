@@ -174,7 +174,8 @@ namespace DxrScene
                 traceWriter=(shared->Frame.Flags & Protocol::ReflectionFlags::Profile) ? log : nullptr;
                 changedGroups={};
                 const auto oldRefits = updatedPoses, oldReuses = reusedPoses;
-                const auto built = Build(warmingUp);
+                BuildStages stages{};
+                const auto built = Build(warmingUp,stages);
                 freshBottoms = built;
                 poseRefits = updatedPoses-oldRefits;
                 poseReuse = reusedPoses-oldReuses;
@@ -258,17 +259,29 @@ namespace DxrScene
                 }
                 const uint64_t elapsed = end.QuadPart - begin.QuadPart;
                 buildTicks += elapsed;
-                maxBuildTicks = (std::max)(maxBuildTicks, elapsed);
+                if (!buildCount || elapsed > maxBuildTicks)
+                {
+                    maxBuildTicks = elapsed;
+                    stages.begin = begin;
+                    stages.end = end;
+                    stages.wait = waitTicks - oldWait;
+                    stages.frame = shared->Frame.FrameIndex;
+                    stages.textureBytes = shared->TextureBytes;
+                    stages.meshes = built;
+                    stages.refits = poseRefits;
+                    slowest = stages;
+                }
                 ++buildCount;
-                ReportMemory(log);
+                const auto now = GetTickCount64();
+                ReportMemory(log,now);
                 if (firstBuild)
                     log("DXR scene startup CPU: allocate scene resources %llu ms, prepare and submit first build %llu ms (%u new meshes, %u KiB geometry, %u KiB textures)",
                         buildStart - initStart, GetTickCount64() - buildStart, built, shared->GeometryBytes / 1024, shared->TextureBytes / 1024);
                 shared->SeenSerial = shared->Serial;
                 shared->Result = Protocol::Status::Ready;
-                if (GetTickCount64() >= nextLog)
+                if (now >= nextLog)
                 {
-                    nextLog = GetTickCount64() + 3000;
+                    nextLog = now + 3000;
                     if (hardwareOpacity)
                         log("DXR uniform opacity maps: %zu resident meshes",size_t(std::count_if(bottoms.begin(),bottoms.end(),
                             [](const auto& pair){ return pair.second.opacitySlot!=0; })));
@@ -2523,6 +2536,14 @@ namespace DxrScene
         uint32_t evictions = 0, repacks = 0;
         uint32_t attributeGrows = 0;
         uint64_t migratedBytes = 0, maxAttributeTicks = 0, maxResizeTicks = 0;
+        // Keep a single coherent breakdown of the slowest build in the
+        // reporting window. Unrelated stage peaks can occur on different frames.
+        struct BuildStages
+        {
+            LARGE_INTEGER begin, packet, residency, textures, geometry, instances, end;
+            uint64_t wait;
+            uint32_t frame, textureBytes, meshes, refits;
+        } slowest{};
         uint64_t buildTicks = 0, maxBuildTicks = 0;
         uint32_t buildCount = 0;
 
@@ -2693,7 +2714,7 @@ namespace DxrScene
             if (grow || repack) maxResizeTicks = (std::max)(maxResizeTicks,elapsed);
         }
 
-        void ReportMemory(LogFunction log)
+        void ReportMemory(LogFunction log, uint64_t now)
         {
             auto bytes = [](const ComPtr<ID3D12Resource>& r) -> uint64_t
             {
@@ -2712,7 +2733,6 @@ namespace DxrScene
             const auto texMem = bytes(texturePool) + residentTextureBytes;
             const auto total = residentBytes + texMem + normalCapacityBytes + scratch + tables + uploads + transient;
             peakBytes = (std::max)(peakBytes, total);
-            const auto now = GetTickCount64();
             if (!sampleStart) sampleStart = now;
             if (now < nextLog) return;
             constexpr double mib = 1048576.0;
@@ -2725,8 +2745,18 @@ namespace DxrScene
                 log("DXR scene CPU (including previous build fence): %u builds, avg %.3f ms, max %.3f ms",
                     buildCount, 1000.0 * buildTicks / hz.QuadPart / buildCount, 1000.0 * maxBuildTicks / hz.QuadPart);
             if (buildCount && hz.QuadPart)
+            {
+                const double ms = 1000.0 / hz.QuadPart;
+                const auto& s = slowest;
+                auto span = [ms](LARGE_INTEGER a, LARGE_INTEGER b) { return (b.QuadPart - a.QuadPart) * ms; };
+                log("DXR slowest scene CPU frame %u ms: packet %.3f (wait %.3f), residency %.3f, textures %.3f (%u KiB), "
+                    "geometry %.3f (%u new, %u refits), instances %.3f, TLAS and submit %.3f",
+                    s.frame, span(s.begin,s.packet), s.wait*ms, span(s.packet,s.residency),
+                    span(s.residency,s.textures), s.textureBytes/1024, span(s.textures,s.geometry), s.meshes,
+                    s.refits, span(s.geometry,s.instances), span(s.instances,s.end));
                 log("DXR scene allocator wait %.3f ms/build, TLAS %u rebuilds, %u updates, %u unchanged",
-                    1000.0 * waitTicks / hz.QuadPart / buildCount, rebuilt, updated, skipped);
+                    ms * waitTicks / buildCount, rebuilt, updated, skipped);
+            }
             if (maxAttributeTicks && hz.QuadPart)
                 log("DXR attributes: %u GPU migrations, %.1f MiB copied, CPU max %.3f ms, resize or repack max %.3f ms",
                     attributeGrows,migratedBytes/mib,1000.0*maxAttributeTicks/hz.QuadPart,1000.0*maxResizeTicks/hz.QuadPart);
@@ -2953,7 +2983,7 @@ namespace DxrScene
 
         unsigned lastSubsetPaths = ~0u;
 
-        uint32_t Build(bool warmingUp)
+        uint32_t Build(bool warmingUp, BuildStages& stages)
         {
             if (shared->GeometryBytes > Protocol::GeometryCapacity || shared->InstanceCount > Protocol::MaxInstances ||
                 shared->DynamicCount > shared->InstanceCount)
@@ -3058,6 +3088,7 @@ namespace DxrScene
             // Overlap packet validation and membership lookup with the previous
             // GPU submission. Wait before touching staging or command allocators.
             if (sparse) BeginPacket();
+            QueryPerformanceCounter(&stages.packet);
             ReclaimRetired();
             if (scanInstances)
             {
@@ -3096,6 +3127,7 @@ namespace DxrScene
                 evicted = bottoms.size() != beforeEvict;
             }
             evicted |= TrimDetail();
+            QueryPerformanceCounter(&stages.residency);
             Check(allocator->Reset(), "could not reset scene allocator");
             Check(list->Reset(allocator.Get(), nullptr), "could not reset scene list");
             frameCompactCount = 0;
@@ -3106,6 +3138,7 @@ namespace DxrScene
             UploadAtlas();
             staticDiffuseChanged = false;
             UploadTextures();
+            QueryPerformanceCounter(&stages.textures);
             opacitySlots.clear();
             if (hardwareOpacity && hasNewMeshes)
                 for (uint32_t i=shared->DynamicCount;i<shared->InstanceCount;++i)
@@ -3200,6 +3233,7 @@ namespace DxrScene
             PrepareDetail(added);
             const bool pageUpload = added.size()!=baseAdded;
             UploadAttributes(added, updatedBottoms);
+            QueryPerformanceCounter(&stages.geometry);
 
             void* mapped = nullptr;
             void* metaMapped = nullptr;
@@ -3778,6 +3812,7 @@ namespace DxrScene
                 staticGridValid = false;
             }
             lastTransforms.assign(sceneInput, sceneInput + (std::min)(dynamic, total));
+            QueryPerformanceCounter(&stages.instances);
             lastMotionFrame = shared->Frame.FrameIndex;
             const bool gaps = placed < writeCount;
             gapPackets += gaps;
