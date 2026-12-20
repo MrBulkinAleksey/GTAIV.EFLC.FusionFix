@@ -243,6 +243,13 @@ Use normal gameplay rendering and compare the same camera, weather, time and res
 3. **Night lighting and fog.** Compare a quiet street with a dense intersection. Check fog in wet pavement, glass and water while rotating the camera. Record CPU frame time and GPU reflection and lighting times. At 64 or more lights the helper builds a tree each frame. Shaders use it outside the grid and in cells with more than 48 candidates. Reflected fog integrates one or two samples along the reflected segment. Check for changes at the grid boundary.
 4. **Water.** Start, turn and stop a speedboat, then move the camera along the wake. Check foam decay, spray occlusion against the hull, camera cuts and frame time near several boats. Compare a quay and a shallow beach with refraction and caustics on and off. Shore contact uses visible neighbours. Shallow breakers also use a bottom hit when available. Surf changes shading inside the water mask. Spray uses up to four clusters of six procedural drops per pixel.
 
+### Shader regression checks
+
+- Drive past a painted car at grazing angles. Check the reflected normal map as its mip level changes and verify that metallic grain stays attached to the panel. The compact driver fallback retains isotropic mip selection and omits the second normal sample and paint grain.
+- In checkerboard mode, track a moving vehicle across a glossy surface with enhanced upscaler inputs enabled. Compare FSR and DLSS at a normal resolution and one with a partial 8 × 8 tile. Watch the right and bottom edges, thin wires and transparent particles. Check reflections for alternating trails.
+- Inspect road markings at a shallow angle with and without bit 1 of `RayTracingPerfDisable`. With ray counters enabled, compare `DXR decals per frame`. The culled count should be zero with the bit set. Unknown bounds always trigger traversal. Repeat while crossing a grid boundary.
+- Look through closed refractive surfaces toward both the sky and opaque objects. Check silhouettes, partial alpha cutouts, overlapping boundaries and total internal reflection. Check a camera cut and a rapid lighting change for stale radiance.
+
 ## Volumetric light
 
 Enable `RayTracedVolumeFog = 1` under `[REFLECTIONS]`. Textured signs follow `RayTracedEmissive` and the GI master switch. The moving sun shadow field follows the game's cloud shadow settings. It samples the same deck as deferred lighting on an 8 × 8 grid covering the projected 96 m fog volume.
@@ -323,6 +330,8 @@ For timing, turn off `RayTracingRayCounters` and the lens inspection view. Check
 
 The first successful upscale can occur before any DXR pipeline has finished compiling. In the helper log, compare each `DXR driver begin` with its corresponding `DXR driver end`. The rendering thread reports ready pipelines separately.
 
+Compare the first launch of a new shader package with a second launch on the same driver. For a stalled stage, save the last `DXR PSO` line between the begin and end markers. `LoadComputePipeline` looks up a cached pipeline, `CreateComputePipelineState` builds one and `StorePipeline` adds it to the library. An unmatched begin marker identifies an outstanding call. It cannot establish the cause of a device loss by itself.
+
 A normal reflection startup requests only `TraceSorted`. With bit 32 of `RayTracingPerfDisable` set it requests only `Trace`. Toggle the bit during play and check that `DXR active paths` switches the sorted hits flag once the new pipeline is ready. A working pipeline stays active during the switch. If the driver rejects `TraceSorted` on a healthy device the helper tries `Trace` before reducing quality. When the adapter name contains RADV, the primary reflection shader uses DirectTrace with the full material model, ordinary lamp lists and no material sorting. Bit 32 therefore has no effect on that path.
 
 During warmup the game collects the helper response before it queues the dependent output copy. The helper checks GPU completion and postpones optional GPU instance gathering until the requested pipelines are ready. The `DXR startup GPU complete` line marks the return to normal submission. For stalls, retain both Upscaler and UpscalerHelper logs including UpscalerHelperPrevious if present.
@@ -346,13 +355,28 @@ Use the ASI and helper together from one package (upscaler protocol 36). With on
 
 If the process exits with code 3 while creating `TraceSorted`, `Trace` or `DirectTrace`, the game can restart it once using CompactTrace for the session. Look for `DXR recovery` followed by `DXR startup GPU complete` and regular `DXR GPU` timings. This fallback reduces secondary lighting detail in reflections. It preserves primary lighting and shadows when startup succeeds. A prior startup retry consumes the same allowance. An unrelated startup crash or another failure can still leave the session running with upscaling alone. A running helper and a nonzero upscaler time are insufficient to establish that DXR is active.
 
+## Shader source map
+
+`source/helper/dxrreflections.hlsl` declares the shared bindings and includes the pass implementations in dependency order. `compile_shaders.ps1` selects the entry points and variants. The following modules share the `dxr` prefix and `.hlsli` extension.
+
+| Area | Modules |
+| --- | --- |
+| Flags, buffer layouts and sampling | `flags`, `instance`, `mis`, `textures` |
+| Materials, emission and optical layers | `material`, `decal`, `emission`, `transmission`, `layers`, `media` |
+| Lighting of secondary hits | `lights`, `direct`, `shading`, `radiance` |
+| Receiver selection and reflections | `classify`, `gbuffer`, `trace`, `reflectionfilter` |
+| Surface lighting | `lightinghistory`, `shadow`, `locallights`, `gi`, `lighting` |
+| Probes, atmosphere, water and final composition | `probes`, `fog`, `volume`, `water`, `resolve` |
+
+`upscaleinputs.hlsl` prepares the upscaler textures in a separate dispatch. The shared motion texture carries object displacement until `Filter` converts it to previous minus current UV.
+
 ## Comparing DXR costs on one build
 
 Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each active bit disables a path. Add the values to combine them. The default is 0. Use 27 to disable the first four paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch, 458752 for the fifth batch, 3670016 for the sixth batch, 29360128 for the seventh batch, 234881024 for the eighth batch, 805306368 for the ninth batch, 1073741824 for texture slot reuse or 2147483647 for all selectable paths. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
 
 | Value | Path disabled | Check in UpscalerHelper.log |
 | --- | --- | --- |
-| 1 | Empty glass and emitter segment rejection and spatial grouping of local reflection sprites | Empty segments, trace time and composite time with more than eight sprites |
+| 1 | Empty glass, emitter and decal segment rejection and spatial grouping of local reflection sprites | Empty segments, `DXR decals per frame`, trace time and composite time with more than eight sprites |
 | 2 | Compact glass and emitter TLAS | Subset counts, TLAS build and trace time |
 | 4 | Reserved | Ignored in existing masks. |
 | 8 | Sun, primary local light (including the reservoir sample), storefront and cross-frame secondary blocker reuse | Compare DXR sun segments, verified opaque blockers, traversals and surface time in daylight with local lights off to isolate sun reuse |
