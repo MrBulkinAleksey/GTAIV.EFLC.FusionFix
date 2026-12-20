@@ -31,6 +31,25 @@
 
 namespace RS = RenderScene;
 
+TEST(scene_distant_shadow_and_material_queries_choose_complementary_lods)
+{
+    using DxrReflections::KeepLodSample;
+    CHECK(KeepLodSample(0u,254u));
+    CHECK(KeepLodSample(RS::SurfaceFlags::LodParent,0u));
+    for (unsigned coverage = 0; coverage <= 255; ++coverage)
+    {
+        const auto child = RS::SurfaceFlags::LodTransition | (coverage << 16u) | 0x83000000u;
+        const auto parent = child | RS::SurfaceFlags::LodParent;
+        unsigned accepted = 0;
+        for (unsigned draw = 0; draw < 255; ++draw)
+        {
+            CHECK(KeepLodSample(child,draw) != KeepLodSample(parent,draw));
+            accepted += KeepLodSample(child,draw);
+        }
+        CHECK(accepted == coverage);
+    }
+}
+
 TEST(scene_cutout_mips_keep_close_details_and_limit_minification)
 {
     using DxrReflections::CutoutLod;

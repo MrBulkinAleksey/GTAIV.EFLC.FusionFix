@@ -18,6 +18,14 @@ static DXR_SHARED const DXR_UINT LightSurface = 1u << 31;
 static DXR_SHARED const DXR_UINT MirrorSlots = 262144u;
 static DXR_SHARED const DXR_UINT EventCount = 80u;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
+static DXR_SHARED const DXR_UINT HasLodTransitions = 16u; // passOptions.w
+
+DXR_SHARED bool KeepLodSample(DXR_UINT surface, DXR_UINT draw)
+{
+    if (!(surface & 1024u)) return true;
+    bool detail = draw < ((surface >> 16u) & 255u);
+    return (surface & 512u) ? !detail : detail;
+}
 
 // Each hint is one plus a two-bit face index and a 15-bit instance
 // index. The final face of instance 32767 therefore needs bit 17 too.

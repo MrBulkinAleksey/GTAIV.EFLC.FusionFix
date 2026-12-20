@@ -692,6 +692,7 @@ namespace DxrScene
         struct Reflector { float Transform[3][4]; };
         const auto& Reflectors() const { return reflectors; }
         bool HasMedia() const { return media[0] || media[1]; }
+        bool HasLodTransitions() const { return lodTransitions[0] || lodTransitions[1]; }
         bool HasStorefronts() const { return placedStorefronts != 0 && shared && shared->Result == Protocol::Status::Ready; }
         bool HasEmissive() const { return placedEmissive != 0 && shared && shared->Result == Protocol::Status::Ready; }
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
@@ -1478,6 +1479,7 @@ namespace DxrScene
         // Keep static optical placements across pose-only updates.
         std::array<std::vector<Reflector>,2> reflectors;
         std::array<bool,2> media{};
+        std::array<bool,2> lodTransitions{};
         InstanceIndex transformIndex, meshIndex, orderIndex;
         // Publication order follows distance and budget. Keep a separate
         // physical order for TLAS descriptors and the metadata they index.
@@ -3114,6 +3116,7 @@ namespace DxrScene
             lastTransforms.clear();
             for (auto& group : reflectors) group.clear();
             media.fill(false);
+            lodTransitions.fill(false);
             emissionControls.Begin(false);
             footprints.clear();
             fixedReceivers.valid=false;
@@ -3567,10 +3570,12 @@ namespace DxrScene
             uint32_t emissives = 0;
             reflectors[1].clear();
             media[1] = false;
+            lodTransitions[1] = false;
             if (!reuseStatic)
             {
                 reflectors[0].clear();
                 media[0] = false;
+                lodTransitions[0] = false;
                 staticStorefronts = staticEmissives = 0;
                 if (!reuseFootprints)
                 {
@@ -3701,7 +3706,9 @@ namespace DxrScene
                 // A producer can reuse an opaque BLAS for a thin sheet. The
                 // mixed world query must see the sheet as a candidate, never
                 // commit it as the solid surface behind the refracted ray.
-                if ((desc.InstanceMask & 8u) || (instance.Surface & Protocol::SurfaceFlags::LodTransition))
+                const bool fading = (instance.Surface & Protocol::SurfaceFlags::LodTransition) != 0;
+                if (fading) lodTransitions[i < dynamic] = true;
+                if ((desc.InstanceMask & 8u) || fading)
                     desc.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
 #ifdef FF_DXR_OMM
                 const auto omm=found->second.opacitySlot;

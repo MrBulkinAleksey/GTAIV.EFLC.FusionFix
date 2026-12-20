@@ -111,7 +111,7 @@ cbuffer NeeGuides : register(b1)
     float4 ripplePower[8];
     uint4 rippleCells[256];
     uint4 sprayMotion[8];
-    uint4 passOptions; // sharp reflection layer, fast lighting, light hierarchy, optical and spray flags
+    uint4 passOptions; // sharp reflection layer, fast lighting, light hierarchy, optics/spray/LOD flags
     float4 lightNodes[256]; // min position / max power, max position / min inverse radius
     uint4 lightOrder[64];
     uint4 denseLightCells[2];
@@ -746,8 +746,15 @@ bool KeepLod(uint surface, float3 direction)
     uint3 bits = asuint(direction);
     uint temporal = (flags & FlagHistoryValid) ? (frame*131u) : 0u;
     uint seed = Hash(bits.x ^ Hash(bits.y) ^ Hash(bits.z) ^ (surface >> 24u) ^ temporal);
-    bool detail = (seed % 255u) < ((surface >> 16u) & 255u);
-    return (surface & 512u) ? !detail : detail;
+    return KeepLodSample(surface,seed % 255u);
+}
+
+// Coarse rays can skip texture reads but must still pick exactly one
+// side of a geometry transition.
+bool KeepDistantLod(uint instanceId, float3 direction)
+{
+    if (!(passOptions.w & HasLodTransitions)) return true;
+    return KeepLod(instanceMeta.Load(instanceId * MetaStride + MetaSurface),direction);
 }
 
 float PixelCone();
@@ -755,8 +762,10 @@ float MaterialLod(uint slot, float footprint);
 float3x4 InstanceTransform(uint instanceId);
 float ProjectedTextureLod(uint slot, uint normalBase, uint uvBase, uint tri, float3x4 transform,
     float3 direction, float distanceToLayer, float uvArea);
-bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3 direction, float rayT = 0.0)
+bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3 direction, float rayT = 0.0,
+    bool lodOnly = false)
 {
+    [branch] if (lodOnly) return KeepDistantLod(instanceId,direction);
     const uint4 meta = instanceMeta.Load4(instanceId * MetaStride);
     const uint diffuseSlot = meta.z;
     uint surfaceBits = instanceMeta.Load(instanceId * MetaStride + MetaSurface);
@@ -842,8 +851,8 @@ bool TraceDistance(RayDesc ray, out float distanceHit, bool staticOnly = false, 
     while (q.Proceed())
     {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            ((q.CandidateTriangleRayT() > 25.0) ||
-                AcceptCandidateAlpha(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.WorldRayDirection(),q.CandidateTriangleRayT())))
+            AcceptCandidateAlpha(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),
+                q.WorldRayDirection(),q.CandidateTriangleRayT(),q.CandidateTriangleRayT() > 25.0))
             q.CommitNonOpaqueTriangleHit();
     }
     distanceHit = -1.0;
@@ -2233,8 +2242,8 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
             }
             continue;
         }
-        if ((coarse && query.CandidateTriangleRayT() > 25.0) ||
-            AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection(),query.CandidateTriangleRayT()))
+        if (AcceptCandidateAlpha(query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics(),
+            query.WorldRayDirection(),query.CandidateTriangleRayT(),coarse && query.CandidateTriangleRayT() > 25.0))
             query.CommitNonOpaqueTriangleHit();
     }
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
@@ -2562,11 +2571,25 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     while (masked.Proceed())
     {
         if (masked.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            ((masked.CandidateTriangleRayT() > 18.0) ||
-                AcceptCandidateAlpha(masked.CandidateInstanceID(), masked.CandidatePrimitiveIndex(), masked.CandidateTriangleBarycentrics(), masked.WorldRayDirection(),masked.CandidateTriangleRayT())))
+            AcceptCandidateAlpha(masked.CandidateInstanceID(),masked.CandidatePrimitiveIndex(),masked.CandidateTriangleBarycentrics(),
+                dir,masked.CandidateTriangleRayT(),masked.CandidateTriangleRayT() > 18.0))
             masked.CommitNonOpaqueTriangleHit();
     }
     if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    // Forced opacity bypasses candidate callbacks. Only a rejected first
+    // hit requires another traversal. Restart at the original TMin because
+    // an accept-first traversal does not guarantee nearest-hit ordering.
+    [branch] if (extraFlags && (passOptions.w & HasLodTransitions) &&
+        !KeepDistantLod(masked.CommittedInstanceID(),dir))
+    {
+        CountEvent(5);
+        masked.TraceRayInline(shadowScene,RAY_FLAG_NONE,WorldMask,ray);
+        while (masked.Proceed())
+            if (masked.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+                KeepDistantLod(masked.CandidateInstanceID(),dir))
+                masked.CommitNonOpaqueTriangleHit();
+        if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    }
     uint instanceId = masked.CommittedInstanceID();
     TrackBlocker(instanceId,masked.CommittedPrimitiveIndex(),masked.CommittedTriangleBarycentrics(),true);
     uint info = instanceMeta.Load(instanceId * MetaStride + MetaBlockerInfo);
