@@ -31,6 +31,26 @@
 
 namespace RS = RenderScene;
 
+TEST(scene_receiver_materials_keep_identity_and_finish_separate)
+{
+    using namespace DxrReflections;
+    CHECK(ReceiverCells(1,1) == 1u);
+    CHECK(ReceiverCells(1919,1079) == 960u*540u);
+    CHECK(ReceiverCells(1920,1080) == 960u*540u);
+    const unsigned key = ReceiverIdentity(32767,8192,true);
+    CHECK((key & 32767u) == 32767u);
+    CHECK((key >> 16u) == 8192u);
+    CHECK((key ^ ReceiverIdentity(32767,8192,false)) == 32768u);
+    const unsigned finish = ReceiverFinish(0xa58f,23,11,45);
+    CHECK((finish & 65535u) == 0xa58fu);
+    CHECK(((finish >> 16u) & 31u) == 23u);
+    CHECK(((finish >> 21u) & 31u) == 11u);
+    CHECK((finish >> 26u) == 45u);
+    CHECK(ReceiverDiffuseWeight(0.5f,1.f,0.04f) == 0.f);
+    CHECK(ReceiverDiffuseWeight(1.f,0.f,0.04f) == 1.f);
+    CHECK(ReceiverDiffuseWeight(0.f,0.f,0.5f) == 0.5f);
+}
+
 TEST(scene_diffuse_ray_reach_excludes_empty_emitters_and_preserves_edited_lights)
 {
     using DxrReflections::DiffuseReach;

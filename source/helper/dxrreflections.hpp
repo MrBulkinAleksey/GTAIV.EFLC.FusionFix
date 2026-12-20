@@ -47,6 +47,8 @@
 namespace DxrReflections
 {
     namespace Protocol = RenderScene;
+    static_assert(Protocol::MaxInstances <= 32768u);
+    static_assert(Protocol::MaxTextureSlots <= 65535u);
     static_assert(4ull * Protocol::MaxInstances <= ShadowKeyMask);
     using Microsoft::WRL::ComPtr;
     using LogFunction = void (*)(const char*, ...);
@@ -769,6 +771,23 @@ namespace DxrReflections
                 const bool reuse = (cb.flags & Protocol::ReflectionFlags::Adaptive) || cb.budgetPressure > 0;
                 auto quantize = [](float x) { return std::isfinite(x) ? uint32_t(int(std::clamp(x, -10000.f, 10000.f) * 32.f)) : 0u; };
                 cb.qualityFlags = frame->Fx.Paint.DisabledQuality;
+                const bool wantMaterials = lighting && surfaceLighting &&
+                    !(cb.qualityFlags & DisableReceiverMaterials);
+                if (wantMaterials && !receiverMaterials && !materialsFailed)
+                {
+                    try
+                    {
+                        const UINT bytes = ReceiverCells(texWidth,texHeight) * 2u * sizeof(uint32_t);
+                        receiverMaterials = MakeBuffer(bytes);
+                        log("DXR receiver materials allocated, %.1f MiB", double(bytes) / 1048576.0);
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        materialsFailed = true;
+                        log("DXR keeping host material fallback: %s", ex.what());
+                    }
+                }
+                const bool useMaterials = wantMaterials && receiverMaterials;
                 SceneExtras extras{};
                 // Both samples must be inside the unfaded lighting range.
                 // Keep a margin for the rotating subpixel and camera motion.
@@ -808,7 +827,8 @@ namespace DxrReflections
                 const auto sampling = cb.flags & (Protocol::ReflectionFlags::Adaptive | Protocol::ReflectionFlags::RoughRays |
                     Protocol::ReflectionFlags::FastChecker | Protocol::ReflectionFlags::Tiles | Protocol::ReflectionFlags::Budget |
                     Protocol::ReflectionFlags::Reflections | Protocol::ReflectionFlags::Lighting |
-                    Protocol::ReflectionFlags::ScreenAO | Protocol::ReflectionFlags::ScreenGI | F::Reservoirs | F::Probes | F::Fog);
+                    Protocol::ReflectionFlags::ScreenAO | Protocol::ReflectionFlags::ScreenGI | F::Reservoirs | F::Probes | F::Fog |
+                    F::HasDiffuse);
                 // A host fallback only changes the residual AO / GI contribution.
                 // Preserve unrelated reflection, fog and shadow histories.
                 constexpr uint32_t coverage = F::ScreenAO | F::ScreenGI;
@@ -1132,7 +1152,8 @@ namespace DxrReflections
                 const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u,
                     surfaceLighting && fastLighting ? 1u : 0u, useTree ? 1u : 0u,
                     (spray ? 1u : 0u) | (layers && layerHistory ? 2u : 0u) | (hasMedia ? 4u : 0u) |
-                    (hasMirrors ? 8u : 0u) | (scene.HasLodTransitions() ? HasLodTransitions : 0u) };
+                    (hasMirrors ? 8u : 0u) | (scene.HasLodTransitions() ? HasLodTransitions : 0u) |
+                    (useMaterials ? HasReceiverMaterials : 0u) };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));
@@ -1566,7 +1587,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
         static constexpr UINT SrvCount = 33;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 38;
+        static constexpr UINT UavCount = 39;
         static constexpr UINT BindlessBase = UavBase + UavCount;
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
@@ -1800,6 +1821,8 @@ namespace DxrReflections
         ComPtr<ID3D12Resource> giReservoirs, oldGiReservoirs;
         ComPtr<ID3D12Resource> receivers;
         bool receiverFailed = false;
+        ComPtr<ID3D12Resource> receiverMaterials;
+        bool materialsFailed = false;
         bool giFailed = false, lastGi = false;
         ComPtr<ID3D12Resource> probes, nextProbes, froxels, reservoirs, previousReservoirs;
         bool probeReady = false;
@@ -2307,6 +2330,8 @@ namespace DxrReflections
         void ReleaseSizeDependent()
         {
             gbuffer.Reset();
+            receiverMaterials.Reset();
+            materialsFailed = false;
             workList.Reset();
             dispatchArgs.Reset();
             reflectionGuide.Reset();
@@ -2536,6 +2561,7 @@ namespace DxrReflections
             bufferView(35, receivers.Get(), 24);
             bufferView(36, gbuffer.Get(), sizeof(uint32_t));
             bufferView(37, layerHistory.Get(), MirrorStride);
+            bufferView(38, receiverMaterials.Get());
             bufferView(32, fogCells.Get(), 16);
             bufferView(33, oldFogCells.Get(), 16);
             bufferView(12, dispatchArgs.Get());

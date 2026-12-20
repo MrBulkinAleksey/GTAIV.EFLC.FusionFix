@@ -1726,6 +1726,19 @@ float3 PreviousPose(float3 position, uint tableOffset, uint primitiveId, float2 
         PoseDelta(words.y)*bary.x + PoseDelta(words.z)*bary.y;
 }
 
+// The middle byte is a wetness limit on procedural finishes and a
+// metallic factor on imported materials. A zero code keeps the default.
+void ApplyPbrCodes(uint packed, uint profile, float2 roughMetal, inout float rough,
+    inout float metal, inout float spec, inout float wetLimit)
+{
+    const uint3 codes = uint3(packed, packed >> 8u, packed >> 16u) & 255u;
+    const float3 values = (float3(codes) - 1.0) / 254.0;
+    if (codes.x) rough = (codes.x == 1u && codes.y >= 250u) ? 0.01 : max(0.045, values.x * roughMetal.x);
+    if (profile >= 1u && profile <= 4u) wetLimit = values.y;
+    else if (codes.y) metal = values.y * roughMetal.y;
+    if (codes.z) spec = values.z;
+}
+
 bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instanceId,
     uint primitiveId, float2 bary, float3x4 objectToWorld, float3 objectPosition, float coneWidth = 0.0)
 {
@@ -2049,12 +2062,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     if (info.customPbr)
     {
         if (!profile && (info.family & 2048u)) info.coatCode = meta.w>>27u;
-        const uint3 codes = uint3(meta.w, meta.w >> 8u, meta.w >> 16u) & 255u;
-        const float3 values = (float3(codes) - 1.0) / 254.0;
-        if (codes.x) info.roughness = (codes.x == 1u && codes.y >= 250u) ? 0.01 : max(0.045, values.x * roughMetal.x);
-        if (profile >= 1u && profile <= 4u) wetLimit = values.y;
-        else if (codes.y) info.metallic = values.y * roughMetal.y;
-        if (codes.z) info.specular = values.z;
+        ApplyPbrCodes(meta.w,profile,roughMetal,info.roughness,info.metallic,info.specular,wetLimit);
     }
     if (profile >= 1u && profile <= 4u)
     {
@@ -4722,8 +4730,15 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
     const uint local = ClassifyPixel(lane,frame);
     const uint2 p = group.xy * 8u + uint2(local & 7u, local >> 3u);
     const bool inside = all(p < renderSize);
-    uint receiver = ResolveVisibility(p,inside,sharedMask);
+    uint2 material;
+    uint receiver = ResolveVisibility(p,inside,sharedMask,material);
     if (inside) rasterSurfaces[SurfaceIndex(p)] = receiver;
+    if ((receiver & LightSurface) && (passOptions.w & HasReceiverMaterials))
+    {
+        uint index = ReceiverIndex(p >> 1u);
+        receiverMaterials[index] = material.x;
+        receiverMaterials[index + ReceiverCells(renderSize.x,renderSize.y)] = material.y;
+    }
     // Uniform exit. Direct trace and lighting still consume the same buffer.
     if (!(flags & FlagReflections) || !(flags & FlagTiles)) return;
     uint tileFlags = 0u;
@@ -7674,11 +7689,6 @@ bool ScreenDiffuse(RayDesc ray, out uint2 q, out float travel)
     return true;
 }
 
-uint ReceiverIndex(uint2 cell)
-{
-    return cell.x + cell.y * ((renderSize.x + 1u) >> 1u);
-}
-
 // The current GI reservoir doubles as an eight-word hit record before
 // resampling. Invalid and recycled tags never refer to a real instance.
 bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
@@ -8768,6 +8778,8 @@ struct ResolveTap
     float3 relativePos;
     float3 normal;
     float4 delta;
+    float4 material; // fallback base colour and diffuse response
+    uint identity;
     uint valid;
 };
 
@@ -8788,6 +8800,15 @@ ResolveTap LoadResolveTap(int2 cell)
     sampleData.delta = lightingDelta[cell];
     if (!all(isfinite(sampleData.delta))) return sampleData;
     sampleData.normal = DecodeGBufferNormal(gbufferNormal[tap]);
+    if (passOptions.w & HasReceiverMaterials)
+    {
+        uint index = ReceiverIndex(uint2(cell));
+        sampleData.identity = receiverMaterials[index];
+        uint finish = receiverMaterials[index + ReceiverCells(renderSize.x,renderSize.y)];
+        float3 base = 0.0;
+        if (!(flags & FlagHasDiffuse)) base = ReceiverBase(finish);
+        sampleData.material = float4(base,ReceiverDiffuse(finish));
+    }
     sampleData.valid = 1u;
     return sampleData;
 }
@@ -8893,6 +8914,22 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const int2 localCell = int2((id.xy & 7u) >> 1u);
     const int firstTap = localCell.y * 6 + localCell.x;
     const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
+    const bool materials = (passOptions.w & HasReceiverMaterials) != 0u;
+    float4 materialSum = 0.0;
+    float baseWeight = 0.0;
+    // Only trust the centre's identity on the same plane. It belongs to
+    // a rotating subpixel and can lie across a silhouette.
+    uint centreIdentity = 0u;
+    bool useIdentity = false;
+    if (materials)
+    {
+        ResolveTap owner;
+        if (tiled) owner = resolveTile[firstTap + 7];
+        else owner = LoadResolveTap(int2(home));
+        centreIdentity = owner.identity;
+        useIdentity = owner.valid && dot(owner.normal,n) > 0.97 &&
+            abs(dot(owner.relativePos-relativePos,n)) < max(0.01,depth*0.001);
+    }
     float4 sum = 0.0;
     float total = 0.0;
     float3 brightest = 0.0, second = 0.0;
@@ -8912,7 +8949,20 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const float planeError = abs(dot(sampleData.relativePos - relativePos, n)) / max(0.05, depth * 0.005);
         const float similarity = saturate(dot(n, sampleData.normal));
         const float2 offset = float2(tap - pixel);
-        const float w = exp2(-0.2 * dot(offset, offset) - 2.0 * planeError) * pow(similarity, 16.0);
+        float w = exp2(-0.2 * dot(offset, offset) - 2.0 * planeError) * pow(similarity, 16.0);
+        if (materials)
+        {
+            if (useIdentity && sampleData.identity != centreIdentity)
+            {
+                // Different meshes can share a continuous material. Do
+                // not mistake two missing textures for a shared finish.
+                const bool sharedTexture = (centreIdentity >> 16u) &&
+                    ((sampleData.identity ^ centreIdentity) & 0xffff8000u) == 0u;
+                if (!sharedTexture) w *= 0.35;
+            }
+            materialSum += sampleData.material * w;
+            if (any(sampleData.material.rgb > 0.0)) baseWeight += w;
+        }
         const float4 sampleDelta = sampleData.delta;
         if (i == 4) centre = sampleDelta;
         sum += sampleDelta * w;
@@ -8983,8 +9033,11 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // as the 2x2 lattice rotates. Fade weak support continuously.
     const float4 correction = sum * (smoothstep(0.01,0.12,total) / max(total,0.05));
     // Fall back to the HDR chromaticity on builds without a compatible diffuse buffer.
-    const float3 tint = (flags & FlagHasDiffuse) ? gbufferDiffuse[pixel].rgb :
+    float3 tint = (flags & FlagHasDiffuse) ? gbufferDiffuse[pixel].rgb :
         saturate((max(source.rgb, 0.0) + 0.04) / (max(RadiancePeak(source.rgb), 0.0) + 0.16));
+    if (!(flags & FlagHasDiffuse) && baseWeight > 0.0)
+        tint = lerp(tint,materialSum.rgb/baseWeight,smoothstep(0.05,0.5,baseWeight));
+    float diffuse = materials && total > 0.0 ? saturate(materialSum.w/total) : 1.0;
     // Bound the shadow correction by the direct-light headroom above the ambient estimate.
     float3 shadowable = source.rgb;
     if ((flags & FlagHasDiffuse) && (flags & (FlagSunShadows | FlagLocalShadows)))
@@ -8995,7 +9048,8 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // Signed storefront corrections share the bilateral lighting resolve. Never
     // remove ambient light or energy already taken by flash and generic shadows.
     const float3 remaining = max(0.0, shadowable - flashShadow) * (1.0 - correction.w);
-    const float3 adjustment = max(tint * correction.rgb, -0.9 * remaining);
+    const float3 transfer = min(correction.rgb,0.0) + max(correction.rgb,0.0) * diffuse;
+    const float3 adjustment = max(tint * transfer, -0.9 * remaining);
     const float3 lit = source.rgb - flashShadow - (shadowable - flashShadow) * correction.w + adjustment;
     litComposite[id.xy] = float4(lerp(lit * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
 }

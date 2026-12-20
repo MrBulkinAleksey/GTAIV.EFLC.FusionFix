@@ -19,6 +19,32 @@ static DXR_SHARED const DXR_UINT MirrorSlots = 262144u;
 static DXR_SHARED const DXR_UINT EventCount = 84u;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
 static DXR_SHARED const DXR_UINT HasLodTransitions = 16u; // passOptions.w
+static DXR_SHARED const DXR_UINT HasReceiverMaterials = 32u; // passOptions.w
+static DXR_SHARED const DXR_UINT DisableReceiverMaterials = 1u << 31; // qualityFlags
+
+// Two words per rotating lighting owner. Never compare TLAS indices
+// across frames. The material slot is the resident base texture, if any.
+DXR_SHARED DXR_UINT ReceiverCells(DXR_UINT width, DXR_UINT height)
+{
+    return ((width + 1u) >> 1u) * ((height + 1u) >> 1u);
+}
+
+DXR_SHARED DXR_UINT ReceiverIdentity(DXR_UINT instanceId, DXR_UINT diffuseSlot, bool emissive)
+{
+    return (instanceId & 32767u) | (emissive ? 32768u : 0u) | (diffuseSlot << 16u);
+}
+
+DXR_SHARED DXR_UINT ReceiverFinish(DXR_UINT rgb565, DXR_UINT rough, DXR_UINT metal, DXR_UINT spec)
+{
+    return (rgb565 & 65535u) | ((rough & 31u) << 16u) | ((metal & 31u) << 21u) | ((spec & 63u) << 26u);
+}
+
+DXR_SHARED float ReceiverDiffuseWeight(float rough, float metal, float spec)
+{
+    // A rough dielectric still receives diffuse light. Protect polished
+    // specular highlights and keep diffuse transfer off pure conductors.
+    return (1.0f - metal) * (1.0f - (1.0f - rough) * spec);
+}
 
 // Edited area lights trace their own connections. Only a diffuse
 // bounce or an actual emissive mesh needs a long hemisphere ray.

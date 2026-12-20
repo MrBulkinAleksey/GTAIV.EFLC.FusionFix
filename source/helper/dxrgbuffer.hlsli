@@ -2,7 +2,60 @@
 // weight. The scene supplies an independent normal and confirms coverage.
 // Bits 0..21 are an octahedral normal, 22..29 roughness, 30..31 consumers.
 RWStructuredBuffer<uint> rasterSurfaces : register(u36);
+RWStructuredBuffer<uint> receiverMaterials : register(u38);
 static const uint FlagReflections = 1u << 24;
+
+uint ReceiverIndex(uint2 cell)
+{
+    return cell.x + cell.y * ((renderSize.x + 1u) >> 1u);
+}
+
+// Keep the full-resolution host diffuse when available. Only a missing
+// diffuse input or an authored roughness/metallic map needs texture UVs.
+uint2 CaptureReceiverMaterial(SurfaceHit hit, float distanceToEye)
+{
+    uint address = hit.instanceId * MetaStride;
+    uint3 meta = instanceMeta.Load3(address + MetaAlbedoAndFlags);
+    bool emissive = (meta.x & (32u << 24u)) != 0u;
+    uint surface = instanceMeta.Load(address + MetaSurface);
+    bool pbr = !emissive && (surface & 16384u);
+    uint map = 0u;
+    if (pbr && (surface & 32768u) && meta.y)
+        map = instanceMeta.Load(address + MetaMaterialSlots) >> 16u;
+    float3 base = UnpackRgba8(meta.x).rgb;
+    float2 roughMetal = 1.0;
+    bool readBase = !(flags & FlagHasDiffuse) && meta.y && !emissive;
+    [branch] if (readBase || map)
+    {
+        uint offset = instanceMeta.Load(address + MetaUvOffset);
+        float2 uv = SurfaceUV(offset,hit.primitiveId,float3(1.0-hit.bary.x-hit.bary.y,hit.bary));
+        float lod = clamp(log2(max(distanceToEye,1.0)*0.125),0.0,5.0);
+        if (readBase)
+        {
+            base = SampleTextureRGBALod(meta.y,uv,lod).rgb;
+            if (surface & 64u) base *= UnpackRgba8(instanceMeta.Load(address + MetaTint)).rgb;
+            base = clamp(base,0.02,0.92);
+        }
+        if (map) roughMetal = SampleTextureRGBALod(map,uv,lod).gb;
+    }
+    float rough = 0.45, metal = 0.0, spec = 0.04, wetLimit = 0.14;
+    if (pbr) ApplyPbrCodes(meta.z,(meta.z >> 24u) & 7u,roughMetal,rough,metal,spec,wetLimit);
+    uint3 rgb = uint3(round(saturate(base)*float3(31,63,31)));
+    uint3 finish = uint3(round(saturate(float3(rough,metal,spec))*float3(31,31,63)));
+    return uint2(ReceiverIdentity(hit.instanceId,meta.y,emissive),
+        ReceiverFinish(rgb.r | (rgb.g << 5u) | (rgb.b << 11u),finish.x,finish.y,finish.z));
+}
+
+float3 ReceiverBase(uint finish)
+{
+    return float3(finish & 31u,(finish >> 5u) & 63u,(finish >> 11u) & 31u) / float3(31,63,31);
+}
+
+float ReceiverDiffuse(uint finish)
+{
+    return ReceiverDiffuseWeight(float((finish >> 16u) & 31u)/31.0,
+        float((finish >> 21u) & 31u)/31.0,float(finish >> 26u)/63.0);
+}
 
 uint2 LightingPixel(uint2 cell)
 {
@@ -101,14 +154,15 @@ uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 ho
     return ReceiverRequest(consumers,uint(round(rough*255.0)));
 }
 
-uint ConfirmReceiver(uint request, float3 relative, float3 host, out bool planar)
+uint ConfirmReceiver(uint request, float3 relative, float3 host, out bool planar, out uint2 material)
 {
     planar = false;
+    material = 0u;
     float distanceToEye = length(relative);
 
     // The host has already resolved visibility. Only query its depth interval
     // in the existing TLAS. Reuse the same alpha and vertex-normal streams
-    // as reflections without decoding albedo, emission or the full BSDF.
+    // as reflections without evaluating the full BSDF.
     CountEvent(64);
     float radius = ReceiverTolerance(distanceToEye);
     RayDesc ray;
@@ -126,6 +180,8 @@ uint ConfirmReceiver(uint request, float3 relative, float3 host, out bool planar
     float3 n = ShadingNormal(offset,surface.primitiveId,surface.bary,transform,ray.Direction,face,0.0);
     if (!(dot(n,host) > 0.45)) return 0u;
     CountEvent(65);
+    if ((request & LightSurface) && (passOptions.w & HasReceiverMaterials))
+        material = CaptureReceiverMaterial(surface,distanceToEye);
     uint2 oct = uint2(round(saturate(PackOctNormal(n)*0.5+0.5)*2047.0));
     planar = (instanceMeta.Load(address + MetaBlockerInfo) & 1u) &&
         dot(face,n) > 0.999 && dot(face,host) > 0.992 && abs(surface.t-distanceToEye) < 0.012;
@@ -137,9 +193,11 @@ uint ConfirmReceiver(uint request, float3 relative, float3 host, out bool planar
 // retain their own query. All lanes participate, including partial tiles.
 groupshared float3 patchPosition[4];
 groupshared uint patchNormal[4], patchMaterial[4];
+groupshared uint2 patchFinish[4];
 
-uint ResolveVisibility(uint2 p, bool inside, bool sharedMask)
+uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out uint2 finish)
 {
+    finish = 0u;
     float3 relative = 0.0, host = 0.0;
     uint request = 0u;
     if (inside) request = SelectReceiver(p,sharedMask,relative,host);
@@ -147,7 +205,7 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask)
     if (!HasLightingReceivers() || debugView)
     {
         if (!request) return 0u;
-        return ConfirmReceiver(request,relative,host,planar);
+        return ConfirmReceiver(request,relative,host,planar,finish);
     }
     uint patchIndex = ((p.x >> 2u) & 1u) + ((p.y >> 1u) & 2u);
     uint2 offset = uint2(frame & 1u,(frame >> 1u) & 1u);
@@ -158,7 +216,7 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask)
     uint result = 0u;
     planar = false;
     bool exact = anchor || (request & ReflectSurface);
-    if (exact && request) result = ConfirmReceiver(request,relative,host,planar);
+    if (exact && request) result = ConfirmReceiver(request,relative,host,planar,finish);
     if (anchor)
     {
         patchNormal[patchIndex] = 0u;
@@ -170,6 +228,7 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask)
             {
                 patchNormal[patchIndex] = result;
                 patchMaterial[patchIndex] = uint(materialId[p]*255.0+0.5);
+                patchFinish[patchIndex] = finish;
             }
         }
     }
@@ -185,10 +244,11 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask)
             SameReceiverPlane(dot(planeNormal,host),abs(dot(planeNormal,delta)),dot(delta,delta)))
         {
             CountEvent(68);
+            finish = patchFinish[patchIndex];
             return LightSurface | (witness & 0x3fffffu);
         }
     }
-    return ConfirmReceiver(request,relative,host,planar);
+    return ConfirmReceiver(request,relative,host,planar,finish);
 }
 
 // A screen hit needs a continuous front-to-back crossing, a small metric
