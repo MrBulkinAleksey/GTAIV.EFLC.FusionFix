@@ -20,6 +20,26 @@ float3 TriangleNormal(uint triangleIndex, float3x4 objectToWorld, float3 directi
     return TriangleNormal(triangleIndex,objectToWorld,direction,unused);
 }
 
+// Protocol 39 PBR imports can place octahedral normals in the colour
+// stream. A dedicated stream always wins over this legacy layout.
+bool HasPbrMaps(uint surface)
+{
+    return (surface & 0xc000u) == 0xc000u;
+}
+
+uint CornerNormalOffset(uint address, uint dedicated, bool pbrMaps)
+{
+    if (!dedicated && pbrMaps) return instanceMeta.Load(address + MetaColorOffset);
+    return dedicated;
+}
+
+uint CornerNormalOffset(uint address)
+{
+    uint dedicated = instanceMeta.Load(address + MetaMotionAndNormals) >> 1u;
+    if (dedicated) return dedicated;
+    return CornerNormalOffset(address,0u,HasPbrMaps(instanceMeta.Load(address + MetaSurface)));
+}
+
 // The same corner stream is used for opaque surfaces and thin interfaces.
 // Cofactors transform normals correctly under nonuniform scales and reflection.
 float3 ShadingNormal(uint offset, uint face, float2 bary, float3x4 transform,
@@ -193,12 +213,9 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
 
     const uint diffuseSlot = meta.z;
     const uint albedoRgb = meta.y & 0x00ffffffu;
-    const bool pbrMaps = (surface.x & 0xc000u) == 0xc000u;
-    // Protocol 39 PBR imports use the color stream. Live rigid meshes
-    // carry an independent normal stream alongside artist colors or UV1.
+    const bool pbrMaps = HasPbrMaps(surface.x);
     const uint normalOffset = stamp.y >> 1u;
-    uint baseNormal = normalOffset;
-    if (!baseNormal && pbrMaps) baseNormal = instanceMeta.Load(address + MetaColorOffset);
+    const uint baseNormal = CornerNormalOffset(address,normalOffset,pbrMaps);
     const uint family = stamp.w & 0x00ffffffu;
     const bool plainWorld = ((meta.y >> 24u) & 255u) <= 3u && !(stamp.y & 1u) &&
         !(family & ~(524288u | 8388608u)) && (surface.x & 2u) &&

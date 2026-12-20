@@ -67,16 +67,17 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
         if (coverage <= 0.005) continue;
         uint tri = instanceMeta.Load(address) + q.CandidatePrimitiveIndex();
         float3 normal = TriangleNormal(tri,q.CandidateObjectToWorld3x4(),ray.Direction);
-        bool eligiblePane = captureAll || (captureVehicle && (instanceMeta.Load(address + MetaAlbedoAndFlags) & 0x04000000u));
+        const bool rigid = (instanceMeta.Load(address + MetaAlbedoAndFlags) & 0x04000000u) != 0u;
+        bool eligiblePane = captureAll || (captureVehicle && rigid);
         if (eligiblePane)
         {
-            float3 smoothN = ShadingNormal(instanceMeta.Load(address+MetaMotionAndNormals)>>1u,q.CandidatePrimitiveIndex(),
+            float3 smoothN = ShadingNormal(CornerNormalOffset(address),q.CandidatePrimitiveIndex(),
                 q.CandidateTriangleBarycentrics(),q.CandidateObjectToWorld3x4(),ray.Direction,normal,0.5);
             // Keep the reflection above the actual sheet near silhouettes.
             if (dot(reflect(ray.Direction,smoothN),normal) > 0.0) normal = smoothN;
         }
         float cosine = saturate(-dot(ray.Direction,normal));
-        float4 optics = PaneOptics(address,(instanceMeta.Load(address+MetaAlbedoAndFlags) & 0x04000000u) != 0u);
+        float4 optics = PaneOptics(address,rigid);
         float cosInside = sqrt(max(0.01,1.0 - (1.0-cosine*cosine)/(optics.y*optics.y)));
         float r = (optics.y-1.0)/(optics.y+1.0);
         float fresnel = optics.y == 1.0 ? 0.0 : lerp(r*r,1.0,pow(1.0-cosine,5.0));

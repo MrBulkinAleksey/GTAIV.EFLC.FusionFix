@@ -93,7 +93,7 @@ uint2 CaptureReceiverMaterial(ReceiverHit hit)
     uint surface = instanceMeta.Load(address + MetaSurface);
     bool pbr = (surface & 16384u) != 0u;
     uint map = 0u;
-    if (pbr && (surface & 32768u) && meta.y)
+    if (HasPbrMaps(surface) && meta.y)
         map = instanceMeta.Load(address + MetaMaterialSlots) >> 16u;
     float2 roughMetal = 1.0;
     bool readBase = !(flags & FlagHasDiffuse) && meta.y;
@@ -245,7 +245,7 @@ uint ConfirmReceiver(uint request, float3 relative, float3 host, float distanceT
     uint address = surface.instanceId * MetaStride;
     uint triangleId = instanceMeta.Load(address) + surface.primitiveId;
     float3 face = TriangleNormal(triangleId,transform,ray.Direction);
-    uint offset = instanceMeta.Load(address + MetaMotionAndNormals) >> 1u;
+    uint offset = CornerNormalOffset(address);
     float3 n = ShadingNormal(offset,surface.primitiveId,surface.bary,transform,ray.Direction,face,0.0);
     if (!(dot(n,host) > 0.45)) return 0u;
     CountEvent(65);
