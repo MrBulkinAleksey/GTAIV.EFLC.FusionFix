@@ -10,17 +10,10 @@
 
 namespace DxrReflections
 {
-    // Choose before queueing work on the single driver compilation thread.
-    // Pending deferred pipelines are not a reason to compile the inline one.
-    enum class LightingPath { NoBounce, Deferred, Inline };
-
-    constexpr LightingPath SelectLightingPath(uint32_t flags, uint32_t disabled,
-        bool haveGiBuffers, bool deferredFailed)
+    // Keep all other surface effects when GI history or a GI pipeline is unavailable.
+    constexpr uint32_t SurfaceLightingFlags(uint32_t requested, bool haveGiBuffers, bool giPipelineFailed)
     {
-        if (!(flags & RenderScene::ReflectionFlags::DiffuseGI)) return LightingPath::NoBounce;
-        if (!haveGiBuffers || deferredFailed || (disabled & RenderScene::PerfDisable::Deferred))
-            return LightingPath::Inline;
-        return LightingPath::Deferred;
+        return haveGiBuffers && !giPipelineFailed ? requested : requested & ~RenderScene::ReflectionFlags::DiffuseGI;
     }
 
     // Surface and fog spots use max(1.5 * (1 - d^2/r^2)^2 - 0.5, 0).

@@ -325,7 +325,7 @@ The first successful upscale can occur before any DXR pipeline has finished comp
 
 During warmup the game collects the helper response before it queues the dependent output copy. The helper checks GPU completion and postpones optional GPU instance gathering until the requested pipelines are ready. The `DXR startup GPU complete` line marks the return to normal submission. For stalls, retain both Upscaler and UpscalerHelper logs including UpscalerHelperPrevious if present.
 
-Surface lighting requires `ResolveLighting` and the shader path selected for the frame. With diffuse GI and its history available, look for both `TraceDiffuseHits` and `ShadeLighting`. The helper queues `TraceLighting` for inline GI if history is unavailable, the deferred path fails or performance bit 4 is set. With diffuse GI off, other surface effects use `NoBounceLighting`. Reflection timings can appear before any of these surface paths is ready. Check for `DXR receiver materials allocated` when testing surface materials and confirm nonzero lighting times after warmup.
+Surface lighting requires `ResolveLighting` and the shader path selected for the frame. With diffuse GI and its history available, look for both `TraceDiffuseHits` and `ShadeLighting`. Surface lighting starts when both pipelines are ready. If diffuse GI is off, its history buffers are unavailable or either GI pipeline fails on a working device, `NoBounceLighting` handles shadows, AO and other surface effects. Reflection timings can appear before any of these surface paths is ready. Check for `DXR receiver materials allocated` when testing surface materials and confirm nonzero lighting times after warmup.
 
 For a device loss, compare the game's failed copy operation and frame number with the helper's device status and any DRED messages. A pipeline failure logged after the game stopped can reflect an earlier device loss. A confirmed `VK_ERROR_DEVICE_LOST` stops helper retries and G-buffer callbacks for that DXVK session. A configuration retry alone does not establish device loss. To check for stalls when streaming grass, enable `GpuGrassLog` under `[DEBUG]` and compare the wrap count and maximum lock time while driving through areas with grass.
 
@@ -335,16 +335,16 @@ If the process exits with code 3 while creating DirectTrace, the game can restar
 
 ## Comparing DXR costs on one build
 
-Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each bit disables a path. Add the values to combine them. The default is 0. Use 31 to disable the first five paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch, 458752 for the fifth batch, 3670016 for the sixth batch, 29360128 for the seventh batch, 234881024 for the eighth batch, 805306368 for the ninth batch, 1073741824 for texture slot reuse or 2147483647 for all thirty-one selectable paths. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
+Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each active bit disables a path. Add the values to combine them. The default is 0. Use 27 to disable the first four paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch, 458752 for the fifth batch, 3670016 for the sixth batch, 29360128 for the seventh batch, 234881024 for the eighth batch, 805306368 for the ninth batch, 1073741824 for texture slot reuse or 2147483647 for all selectable paths. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
 
 | Value | Path disabled | Check in UpscalerHelper.log |
 | --- | --- | --- |
 | 1 | Empty glass and emitter segment rejection and spatial grouping of local reflection sprites | Empty segments, trace time and composite time with more than eight sprites |
 | 2 | Compact glass and emitter TLAS | Subset counts, TLAS build and trace time |
-| 4 | Separate diffuse hit pass | Surface time including traversal, with diffuse GI and reservoirs active |
+| 4 | Reserved | Ignored in existing masks. |
 | 8 | Sun, primary local light (including the reservoir sample), storefront and cross-frame secondary blocker reuse | Compare DXR sun segments, verified opaque blockers, traversals and surface time in daylight with local lights off to isolate sun reuse |
 | 16 | Overlapping scene scans, sparse metadata spans and full-packet TLAS reuse | Scene CPU, allocator wait, upload KiB and TLAS counts |
-| 32 | Reflection material queues and diffuse ray octant sorting within 8×8 tiles | Compare surface time with diffuse GI and reservoirs active, bit 4 clear and reflections off to isolate diffuse sorting. Compare trace time on wet roads for reflections. |
+| 32 | Reflection material queues and diffuse ray octant sorting within 8×8 tiles | To isolate diffuse sorting, compare surface time with diffuse GI and reservoirs enabled and reflections off. Compare trace time on wet roads for reflections. |
 | 64 | Separate shadow TLAS | Shadow instance count, TLAS build and surface time |
 | 128 | GPU descriptor gathering, including the shadow TLAS | GPU gather, scene CPU, upload KiB and build time |
 | 256 | Second strongest local lamp blocker reuse | Verified blockers with bit 8 clear, especially at night |

@@ -39,7 +39,6 @@
 #include "dxr_IntegrateFog.h"
 #include "dxr_ClassifyWater.h"
 #include "dxr_TraceWater.h"
-#include "dxr_TraceLighting.h"
 #include "dxr_NoBounceLighting.h"
 #include "dxr_TraceDiffuseHits.h"
 #include "dxr_ShadeLighting.h"
@@ -285,11 +284,10 @@ namespace DxrReflections
             psoTemporal.Reset();
             psoFilter.Reset();
             psoGlass.Reset();
-            psoLighting.Reset();
             psoNoBounce.Reset();
             psoDiffuseHits.Reset();
             psoShadeLighting.Reset();
-            deferredFailed = false;
+            giPipelineFailed = false;
             psoProbes.Reset();
             psoFog.Reset();
             psoBuildGrid.Reset();
@@ -535,13 +533,15 @@ namespace DxrReflections
                     }
                 }
 
+                Constants cb{};
+                cb.flags = frame->Flags;
                 ID3D12PipelineState* surfacePipeline = nullptr;
                 if (lighting)
                 {
                     try
                     {
                         const bool resolveReady = Pipeline(psoResolve, log, "ResolveLighting", DxrResolveLightingShader);
-                        if (wantsSurface) surfacePipeline = PrepareSurfaceLighting(frame->Flags, disabled, log);
+                        if (wantsSurface) surfacePipeline = PrepareSurfaceLighting(cb.flags, log);
                         lighting = resolveReady && (!wantsSurface || surfacePipeline);
                     }
                     catch (const std::exception& ex)
@@ -552,7 +552,7 @@ namespace DxrReflections
                     }
                 }
                 const bool surfaceLighting = lighting && wantsSurface;
-                const bool deferred = surfaceLighting && surfacePipeline == psoShadeLighting.Get();
+                const bool diffuseGi = surfaceLighting && (cb.flags & F::DiffuseGI);
 
                 if (lighting && traceWater && !waterDelta)
                 {
@@ -596,7 +596,6 @@ namespace DxrReflections
                 }
 
                 // Update constants
-                Constants cb{};
                 std::memcpy(cb.clipToRelativeWorld, frame->ClipToRelativeWorld, sizeof(cb.clipToRelativeWorld));
                 std::memcpy(cb.eyePosition, frame->EyePosition, sizeof(frame->EyePosition));
                 std::memcpy(cb.worldToClip, frame->WorldToClip, sizeof(cb.worldToClip));
@@ -645,7 +644,6 @@ namespace DxrReflections
                 cb.wetness = frame->Wetness;
                 cb.nearClip = frame->NearClip;
                 cb.farClip = frame->FarClip;
-                cb.flags = frame->Flags;
                 if (!lighting) cb.flags &= ~(F::Lighting | F::Reservoirs);
                 // Keep individual optional passes independent on low-memory devices.
                 auto prepare = [&](uint32_t flag, auto create)
@@ -705,7 +703,7 @@ namespace DxrReflections
                     previousReservoirs = make();
                     reservoirs.Swap(first);
                 });
-                if (surfaceLighting && (cb.flags & F::DiffuseGI) && previousLighting && giReservoirs)
+                if (diffuseGi)
                     cb.giMode = lastGi ? RasterGiReuse : RasterGiSeed;
                 cb.eyePosition[3] = frame->FogDensity;
                 cb.gridOrigin[2] = frame->CloudCover;
@@ -761,7 +759,7 @@ namespace DxrReflections
                 // Keep a margin for the rotating subpixel and camera motion.
                 extras.reuseDistance = LightingReuseDistance(cb.budgetPressure,previousLightingPressure,travel);
                 extras.interiorFactor = std::clamp(frame->InteriorFactor, 0.0f, 1.0f);
-                if (deferred && !(cb.qualityFlags & 33554432u))
+                if (diffuseGi && !(cb.qualityFlags & 33554432u))
                 {
                     if (!receivers && !receiverFailed)
                     {
@@ -1416,7 +1414,7 @@ namespace DxrReflections
                     if (!overlap) integrate(cmd);
                     if (queryHeap)
                         cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 9);
-                    if (deferred)
+                    if (diffuseGi)
                     {
                         cmd->SetPipelineState(psoDiffuseHits.Get());
                         cmd->Dispatch((width + 31) / 32, (height + 15) / 16, 1);
@@ -1462,7 +1460,7 @@ namespace DxrReflections
                     {
                         if (fastLighting) fastLighting.Swap(oldFastLighting);
                         // GI resolve writes the cleaned centre directly to u13
-                        // after the TraceLighting UAV barrier. Other modes keep
+                        // after the surface UAV barrier. Other modes keep
                         // the original ping-pong without a resolve write.
                         if (!(cb.flags & (F::DiffuseGI | F::Emissive)))
                             lightingDelta.Swap(previousLighting);
@@ -1706,12 +1704,12 @@ namespace DxrReflections
         float pressure = 0, target = 0;
         float previousLightingPressure = 1.f;
         bool lastPressure = false, lastFeedback = false;
-        ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass, psoLighting, psoResolve;
+        ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass, psoResolve;
         ComPtr<ID3D12PipelineState> psoDiffuseHits, psoShadeLighting, psoNoBounce;
         ComPtr<ID3D12PipelineState> psoSorted;
         bool sortedFailed = false, gridFailed = false;
         UINT lastPaths = ~0u;
-        bool deferredFailed = false;
+        bool giPipelineFailed = false;
         ComPtr<ID3D12DescriptorHeap> srvUavHeap, clearCpuHeap;
         ComPtr<ID3D12QueryHeap> queryHeap;
         ComPtr<ID3D12Resource> queryReadback;
@@ -1887,8 +1885,6 @@ namespace DxrReflections
             return ready;
         }
 
-        // A missing history target or a failed allocation keeps the inline
-        // cosine estimator usable without a second GI dispatch.
         void PrepareGiHistory(LogFunction log)
         {
             if (giReservoirs || giFailed || !previousLighting) return;
@@ -1904,25 +1900,22 @@ namespace DxrReflections
             }
             catch (const std::exception& ex)
             {
+                if (FAILED(device->GetDeviceRemovedReason())) throw;
                 giFailed = true;
-                log("DXR GI reservoir fallback: %s", ex.what());
+                log("DXR diffuse GI disabled for this size: %s", ex.what());
             }
         }
 
-        ID3D12PipelineState* PrepareSurfaceLighting(uint32_t flags, uint32_t disabled, LogFunction log)
+        ID3D12PipelineState* PrepareSurfaceLighting(uint32_t& flags, LogFunction log)
         {
-            if (flags & Protocol::ReflectionFlags::DiffuseGI) PrepareGiHistory(log);
-            const auto path = SelectLightingPath(flags, disabled, previousLighting && giReservoirs, deferredFailed);
-            if (path == LightingPath::NoBounce)
-                return Pipeline(psoNoBounce, log, "NoBounceLighting", DxrNoBounceLightingShader) ?
-                    psoNoBounce.Get() : nullptr;
-
-            if (path == LightingPath::Deferred)
+            constexpr auto gi = Protocol::ReflectionFlags::DiffuseGI;
+            if ((flags & gi) && !giPipelineFailed) PrepareGiHistory(log);
+            flags = SurfaceLightingFlags(flags, previousLighting && giReservoirs, giPipelineFailed);
+            if (flags & gi)
             {
                 try
                 {
-                    // Enqueue both even on the first poll. Never put the large
-                    // inline fallback ahead of the shaders we actually dispatch.
+                    // Queue both on the first poll. Only a failure switches to NoBounceLighting.
                     const bool hits = Pipeline(psoDiffuseHits, log, "TraceDiffuseHits", DxrTraceDiffuseHitsShader);
                     const bool shade = Pipeline(psoShadeLighting, log, "ShadeLighting", DxrShadeLightingShader);
                     return hits && shade ? psoShadeLighting.Get() : nullptr;
@@ -1930,11 +1923,13 @@ namespace DxrReflections
                 catch (const std::exception& ex)
                 {
                     if (FAILED(device->GetDeviceRemovedReason())) throw;
-                    deferredFailed = true;
-                    log("DXR keeping inline diffuse traversal: %s", ex.what());
+                    giPipelineFailed = true;
+                    flags &= ~gi;
+                    log("DXR diffuse GI pipeline unavailable: %s", ex.what());
                 }
             }
-            return Pipeline(psoLighting, log, "TraceLighting", DxrTraceLightingShader) ? psoLighting.Get() : nullptr;
+            return Pipeline(psoNoBounce, log, "NoBounceLighting", DxrNoBounceLightingShader) ?
+                psoNoBounce.Get() : nullptr;
         }
 
         bool PrepareCore(LogFunction log)

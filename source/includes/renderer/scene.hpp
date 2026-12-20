@@ -660,7 +660,7 @@ namespace RenderScene
     {
         constexpr uint32_t EmptySegments = 1u;
         constexpr uint32_t Subsets = 2u;
-        constexpr uint32_t Deferred = 4u;
+        // Value 4 is reserved for older captures that disabled the diffuse hit pass.
         constexpr uint32_t Blockers = 8u;
         constexpr uint32_t SparseUploads = 16u;
         constexpr uint32_t Sort = 32u;

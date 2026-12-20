@@ -7952,9 +7952,6 @@ bool WriteLightingSample(uint3 id)
         shadowBlockers[uint2(id.x * 2u, id.y)] = 0u;
         shadowBlockers[uint2(id.x * 2u + 1u, id.y)] = 0u;
     }
-#ifndef DEFERRED_DIFFUSE
-    if (giMode) giReservoirs[id.xy * uint2(4,2) + uint2(3,0)] = 0u;
-#endif
     if (flags & FlagReservoirs) reservoirs[uint2(id.x * 2u, id.y)] = 0u;
     const uint2 pixel = LightingPixel(id.xy);
     float3 relativePos, n;
@@ -8085,15 +8082,7 @@ bool WriteLightingSample(uint3 id)
         giReservoirs[hitTag] = 0u;
 #else
         bool screenHit = ScreenDiffuse(ray,screenPixel,hit.t);
-        if (!screenHit)
-        {
-#ifndef DXR_NO_DIFFUSE_GI
-            if (flags & FlagDiffuseGI)
-                solid = TraceMaterial(ray, RAY_FLAG_NONE, budgetPressure > 0.0 || (flags & FlagAdaptive), hit);
-            else
-#endif
-                solid = TraceDistance(ray, hit.t);
-        }
+        if (!screenHit) solid = TraceDistance(ray, hit.t);
 #endif
         if (screenHit)
         {
@@ -8116,7 +8105,7 @@ bool WriteLightingSample(uint3 id)
             float contact = ContactHorizon(pixel,relativePos,n,distanceToEye);
             occlusion.a = ResidualOcclusion(obscured,contact,visibility);
         }
-#ifndef DXR_NO_DIFFUSE_GI
+#ifdef DEFERRED_DIFFUSE
         if (solid && (flags & FlagDiffuseGI))
         {
             const float3 at = origin + ray.Direction * hit.t;
@@ -8165,7 +8154,7 @@ bool WriteLightingSample(uint3 id)
             const float3 direct = shop.area + WindowLight(origin, n, state, shop.covered);
             directEmission = max(guided, direct) - shop.nativeFill;
         }
-#ifndef DXR_NO_DIFFUSE_GI
+#ifdef DEFERRED_DIFFUSE
         // Only the diffuse bounce participates. Emissive sampling and native
         // storefront corrections stay current even when the bounce is reused.
         if (giMode && solid && !screenHit)
@@ -8207,7 +8196,7 @@ bool WriteLightingSample(uint3 id)
 }
 
 [numthreads(8, 8, 1)]
-void TraceLighting(uint3 id : SV_DispatchThreadID)
+void ShadeLighting(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy * 2u >= renderSize)) return;
     // Each thread owns one cell. Keep reservoir and blocker initialization
@@ -9116,7 +9105,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             RejectGiOutlier(home, limit);
         }
     }
-    // TraceLighting has finished all reads of the old history. Exactly
+    // Surface shading has finished all reads of the old history. Exactly
     // one lane per cell writes here, including on odd-sized targets.
     // Early exits for missing receivers have an invalid lightingSurface.
     if (historyOwner) previousLighting[home] = centre;
