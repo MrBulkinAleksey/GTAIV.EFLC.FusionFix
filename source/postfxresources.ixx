@@ -802,6 +802,7 @@ public:
     IDirect3DTexture9* RayCloudTex = nullptr;
     IDirect3DSurface9* RayCloudSurf = nullptr;
     uint32_t nRayCloudFrame = 0;
+    uint32_t rayCloudFullUpdates = 0, rayCloudTileUpdates = 0;
     // The march's sums at half size, which CloudsLight lights: (transmittance, sun, shade, silver)
     // and (glow, first hit).
     rage::grcRenderTargetPC* CloudMarchTex[2] = {};

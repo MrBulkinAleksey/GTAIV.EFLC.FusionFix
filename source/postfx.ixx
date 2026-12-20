@@ -117,6 +117,56 @@ private:
         }
     }
 
+    static void ReleaseTarget(rage::grcRenderTargetPC*& texture, IDirect3DSurface9*& surface)
+    {
+        SAFE_RELEASE(surface);
+        if (texture)
+        {
+            texture->Destroy();
+            texture = nullptr;
+        }
+    }
+
+    // These maps are in world directions or use the game's own reflection
+    // viewports. Changing FSR's render size must not restart their histories.
+    static void ReleaseSkyTargets()
+    {
+        auto& R = PostFxResources;
+        ReleaseTarget(R.RTEnvironmentTex, R.RTEnvironmentSurf);
+        R.environmentFrame = 0;
+        for (auto& target : R.CloudReflectionHalf)
+        {
+            SAFE_RELEASE(target.surf);
+            SAFE_RELEASE(target.tex);
+            target = {};
+        }
+        R.cloudHalfRetryStart = R.rayCloudRetryStart = 0;
+        SAFE_RELEASE(R.RayCloudSurf);
+        SAFE_RELEASE(R.RayCloudTex);
+        R.nRayCloudFrame = 0;
+        R.rayCloudFullUpdates = R.rayCloudTileUpdates = 0;
+        R.rayCloudSize = R.rayCloudRequest = 0;
+        ReleaseTarget(R.CloudSkyRefTex, R.CloudSkyRefSurf);
+        R.nCloudSkyRefFrame = 0;
+        ReleaseTarget(R.SkyTransmittanceTex, R.SkyTransmittanceSurf);
+        ReleaseTarget(R.SkyMultiScatterTex, R.SkyMultiScatterSurf);
+        ReleaseTarget(R.SkyViewTex, R.SkyViewSurf);
+        R.fSkyTablesHaze = -1.0f;
+        R.nSkyViewFrame = 0;
+    }
+
+    static void CreateSkyTargets()
+    {
+        auto& R = PostFxResources;
+        auto desc = rage::OwnRenderTargetDesc(rage::GRCFMT_A16B16G16R16F);
+        R.RTEnvironmentTex = rage::CreateEmptyRenderTarget("RTEnvironmentTex",
+            Upscaler::EnvironmentSide, Upscaler::EnvironmentSide, 64, desc, R.RTEnvironmentSurf);
+        R.CloudSkyRefTex = rage::CreateEmptyRenderTarget("CloudSkyRefTex", 1, 1, 64, desc, R.CloudSkyRefSurf);
+        R.SkyTransmittanceTex = rage::CreateEmptyRenderTarget("SkyTransmittanceTex", 256, 64, 64, desc, R.SkyTransmittanceSurf);
+        R.SkyMultiScatterTex = rage::CreateEmptyRenderTarget("SkyMultiScatterTex", 32, 32, 64, desc, R.SkyMultiScatterSurf);
+        R.SkyViewTex = rage::CreateEmptyRenderTarget("SkyViewTex", 192, 108, 64, desc, R.SkyViewSurf);
+    }
+
     // SSR, contact shadow and debug targets are D3DPOOL_DEFAULT, and the SSR effect keeps a
     // reference to every texture set on it. Reset fails while any of that is still held, so
     // this runs on device loss, before Reset, and again ahead of recreating them.
@@ -162,13 +212,6 @@ private:
         {
             PostFxResources.SSRHistoryTex->Destroy();
             PostFxResources.SSRHistoryTex = nullptr;
-        }
-        PostFxResources.environmentFrame = 0;
-        SAFE_RELEASE(PostFxResources.RTEnvironmentSurf);
-        if (PostFxResources.RTEnvironmentTex)
-        {
-            PostFxResources.RTEnvironmentTex->Destroy();
-            PostFxResources.RTEnvironmentTex = nullptr;
         }
         SAFE_RELEASE(PostFxResources.RTReflectionSurf);
         if (PostFxResources.RTReflectionTex)
@@ -290,39 +333,6 @@ private:
             }
         }
         PostFxResources.nCloudAccumFrame = 0;
-        for (auto& target : PostFxResources.CloudReflectionHalf)
-        {
-            SAFE_RELEASE(target.surf);
-            SAFE_RELEASE(target.tex);
-            target = {};
-        }
-        PostFxResources.cloudHalfRetryStart = PostFxResources.rayCloudRetryStart = 0;
-        SAFE_RELEASE(PostFxResources.RayCloudSurf);
-        SAFE_RELEASE(PostFxResources.RayCloudTex);
-        PostFxResources.nRayCloudFrame = 0;
-        PostFxResources.rayCloudSize = PostFxResources.rayCloudRequest = 0;
-        SAFE_RELEASE(PostFxResources.CloudSkyRefSurf);
-        if (PostFxResources.CloudSkyRefTex)
-        {
-            PostFxResources.CloudSkyRefTex->Destroy();
-            PostFxResources.CloudSkyRefTex = nullptr;
-        }
-        {
-            auto& R = PostFxResources;
-            std::pair<rage::grcRenderTargetPC**, IDirect3DSurface9**> skyTables[] =
-                { { &R.SkyTransmittanceTex, &R.SkyTransmittanceSurf }, { &R.SkyMultiScatterTex, &R.SkyMultiScatterSurf }, { &R.SkyViewTex, &R.SkyViewSurf } };
-            for (auto [tex, surf] : skyTables)
-            {
-                SAFE_RELEASE(*surf);
-                if (*tex)
-                {
-                    (*tex)->Destroy();
-                    *tex = nullptr;
-                }
-            }
-            R.fSkyTablesHaze = -1.0f;
-            R.nSkyViewFrame = 0;
-        }
         for (int i = 0; i < 2; ++i)
         {
             SAFE_RELEASE(PostFxResources.CloudMarchSurf[i]);
@@ -365,6 +375,7 @@ private:
         SAFE_RELEASE(PostFxResources.GlassParamsTex);
         VehicleBoxShadows::ReleaseShapes();
         ReleaseScreenSpaceTargets();
+        ReleaseSkyTargets();
         TemporalAA::ReleaseResources();
         // PostFxResources.mSpecularAoRT    =nullptr;
         PostFxResources.mNormalRT = nullptr;
@@ -515,6 +526,7 @@ private:
             PostFxResources.HiZEffect->OnResetDevice();
 
         CreateScreenSpaceTargets(width, height);
+        CreateSkyTargets();
         bDeviceLost = false;
     }
 
@@ -582,8 +594,6 @@ private:
 
             PostFxResources.SSRHistoryTex = rage::CreateEmptyRenderTarget("SSRHistoryTex", width, height, 64, aoDesc, PostFxResources.SSRHistorySurf);
 
-            PostFxResources.RTEnvironmentTex = rage::CreateEmptyRenderTarget("RTEnvironmentTex",
-                Upscaler::EnvironmentSide, Upscaler::EnvironmentSide, 64, aoDesc, PostFxResources.RTEnvironmentSurf);
             PostFxResources.RTReflectionTex = rage::CreateEmptyRenderTarget("RTReflectionTex", width, height, 64, aoDesc, PostFxResources.RTReflectionSurf);
             if (PostFxResources.RTReflectionSurf && pDevice)
                 pDevice->ColorFill(PostFxResources.RTReflectionSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
@@ -603,23 +613,9 @@ private:
                 for (int i = 0; i < 3; ++i)
                     PostFxResources.CloudTex[i] = rage::CreateEmptyRenderTarget(cloudNames[i], width / cloudDiv, height / cloudDiv, 64, aoDesc, PostFxResources.CloudSurf[i]);
                 PostFxResources.nCloudAccumFrame = 0;
-                PostFxResources.CloudSkyRefTex = rage::CreateEmptyRenderTarget("CloudSkyRefTex", 1, 1, 64, aoDesc, PostFxResources.CloudSkyRefSurf);
                 static const char* marchNames[2] = { "CloudMarchTex0", "CloudMarchTex1" };
                 for (int i = 0; i < 2; ++i)
                     PostFxResources.CloudMarchTex[i] = rage::CreateEmptyRenderTarget(marchNames[i], width / cloudDiv, height / cloudDiv, 64, aoDesc, PostFxResources.CloudMarchSurf[i]);
-                // Cleared: it is only ever blended into, and a NaN left in it would stay for good.
-                if (PostFxResources.CloudSkyRefSurf && pDevice)
-                    pDevice->ColorFill(PostFxResources.CloudSkyRefSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
-                PostFxResources.nCloudSkyRefFrame = 0;
-            }
-            {
-                // The PBR sky's tables (pbrsky.ixx), of fixed sizes; drawn again before their first use.
-                auto& R = PostFxResources;
-                R.SkyTransmittanceTex = rage::CreateEmptyRenderTarget("SkyTransmittanceTex", 256, 64, 64, aoDesc, R.SkyTransmittanceSurf);
-                R.SkyMultiScatterTex = rage::CreateEmptyRenderTarget("SkyMultiScatterTex", 32, 32, 64, aoDesc, R.SkyMultiScatterSurf);
-                R.SkyViewTex = rage::CreateEmptyRenderTarget("SkyViewTex", 192, 108, 64, aoDesc, R.SkyViewSurf);
-                R.fSkyTablesHaze = -1.0f;
-                R.nSkyViewFrame = 0;
             }
             PostFxResources.SSRHalfDenoisedTex = rage::CreateEmptyRenderTarget("SSRHalfDenoisedTex", width / 2, height / 2, 64, aoDesc, PostFxResources.SSRHalfDenoisedSurf);
             {
@@ -2149,8 +2145,10 @@ private:
                         R.szCloudsReflectionStatus, R.nCloudReflectionCalls, R.nCloudWaterReflectionCalls, R.CloudReflectionViewport.X, R.CloudReflectionViewport.Y,
                         R.CloudReflectionViewport.Width, R.CloudReflectionViewport.Height, R.CloudReflectionTarget[0], R.CloudReflectionTarget[1]);
                 if (R.rayCloudRequest)
-                    log.Printf("DXR cloud map requested %u, allocated %u, tile %u, last frame %u\n",
-                        R.rayCloudRequest, R.rayCloudSize, R.rayCloudSize ? R.RayCloudTileSize() : 0u, R.nRayCloudFrame);
+                    log.Printf("DXR cloud map requested %u, allocated %u, tile %u, last frame %u, updates since last log %u full and %u tiled\n",
+                        R.rayCloudRequest, R.rayCloudSize, R.rayCloudSize ? R.RayCloudTileSize() : 0u, R.nRayCloudFrame,
+                        R.rayCloudFullUpdates, R.rayCloudTileUpdates);
+                R.rayCloudFullUpdates = R.rayCloudTileUpdates = 0;
                 R.nCloudReflectionCalls = 0;
                 R.nCloudWaterReflectionCalls = 0;
                 log.Component("WaterRings");

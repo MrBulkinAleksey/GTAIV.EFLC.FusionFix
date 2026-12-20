@@ -746,7 +746,14 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             }
             if (FAILED(effect->EndPass())) drawn = false;
         }
-        return SUCCEEDED(effect->End()) && drawn;
+        if (FAILED(effect->End()) || !drawn)
+            return false;
+        if (target == R.RayCloudSurf)
+        {
+            if (tile) ++R.rayCloudTileUpdates;
+            else ++R.rayCloudFullUpdates;
+        }
+        return true;
     };
 
     const bool halfReflection = paraboloid ? R.bCarCloudReflectionsHalfRes : R.bVolumetricCloudsReflectionsHalfRes;
