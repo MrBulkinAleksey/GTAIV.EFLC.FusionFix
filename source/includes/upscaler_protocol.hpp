@@ -31,7 +31,7 @@
 // (PresentFenceHandle) once it is done with Present and HudLess, which the game's next copy into them waits for. With
 // AmdPacing, AMD's frame generation swap chain generates the frame in its Present and paces both (PresentDelay unused).
 //
-// Frame generation (ConfigureFlags::FrameGeneration, FSR only): Evaluate also prepares the frame generation with
+// Frame generation (ConfigureFlags::FrameGeneration): Evaluate can also prepare FSR frame generation with
 // the depth and motion vectors of the frame. Generate then takes the finished frame (Present, the size of the
 // output) and writes the frame between it and the previous one into Generated, synchronized like Evaluate.
 
@@ -41,7 +41,13 @@
 
 namespace UpscalerProtocol
 {
-    constexpr uint32_t Version = 36;
+    constexpr uint32_t Version = 37;
+
+    constexpr bool NeedsGenerationReset(uint64_t previous, uint64_t current, bool cut)
+    {
+        return cut || !previous || !current || previous + 1 != current;
+    }
+
     constexpr uint32_t EnvironmentSide = 256;
     constexpr uint32_t PathLength = 520;
 
@@ -228,11 +234,11 @@ namespace UpscalerProtocol
         float CameraRight[3];
         float CameraForward[3];
         uint64_t FrameId;             // +1 every frame, anything else resets the frame generation
-        uint32_t HudLess;             // Generate of this frame comes with HudLess
+        uint32_t HudLess;             // Prepare generation only for a planned pre-HUD capture
 
         // Generate (WaitValue and SignalValue as for Evaluate)
         float MaxLuminance;           // nits, HDR output
-        uint32_t GenerateReset;
+        uint32_t GenerateReset;      // Evaluate sets the Prepare reset. Generate/Present can add a late cut.
 
         // Presentation by the helper. Configure: the game's window; answer: the helper's child window over it and its
         // present fence, duplicated into the game.

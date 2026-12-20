@@ -1409,7 +1409,9 @@ export namespace FrameGeneration
     // The frame before the HUD will be captured: tells Evaluate, which comes earlier in the frame
     bool UsesHudLess()
     {
-        return mode != Mode::Off;
+        // Keep the SDK context across menus, but skip Prepare and the
+        // full-size colour copy when this frame cannot be interpolated.
+        return mode != Mode::Off && !IsMenuActive();
     }
 
     // HelperPresent: the window the helper presents over, null while it does not

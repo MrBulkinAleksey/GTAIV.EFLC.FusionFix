@@ -1858,7 +1858,6 @@ namespace
     uint64_t preparedFrameId = 0;      // 0: this frame was not prepared
     uint64_t generatedFrameId = 0;
     bool preparedReset = false;
-    bool preparedHudLess = false;
     bool generatedReset = false;       // the last Generate had nothing to interpolate from
     uint64_t generatedValue = 0;       // the helper signals it once the frame posted by PostGenerate is generated; 0 when none waits
 
@@ -2000,6 +1999,17 @@ namespace
                 nextReport = now + 60000;
             }
         }
+    }
+
+    // A pacing reset can arrive between Evaluate and the HUD capture.
+    // Recheck the previous ID here before either presentation path submits.
+    void SetGenerationRequest(Protocol::Shared& shared, uint64_t id, float maxLuminance)
+    {
+        shared.FrameId = id;
+        shared.MaxLuminance = maxLuminance;
+        generatedReset = Protocol::NeedsGenerationReset(generatedFrameId,id,preparedReset);
+        shared.GenerateReset = generatedReset;
+        generatedFrameId = id;
     }
 
     void RetryGeneration()
@@ -2607,7 +2617,14 @@ export namespace Upscaler
             shared.CameraForward[i] = frame.CameraForward[i];
         }
         shared.FrameId = ++frameId;
-        shared.HudLess = frame.HudLess ? 1 : 0;
+        if (generationFailed && GetTickCount64() >= generationRetryAt)
+            generationFailed = false;
+        const bool prepareGeneration = frame.HudLess && bridge->frameGeneration && !generationFailed;
+        shared.HudLess = prepareGeneration;
+        // Prepare must see the same discontinuities as Generate. A menu,
+        // missing HUD capture or retry can interrupt FG while FSR keeps upscaling.
+        const bool resetGeneration = Protocol::NeedsGenerationReset(generatedFrameId,frameId,frame.Reset);
+        shared.GenerateReset = resetGeneration;
         const auto publishStart = logDxrEvaluate ? GetTickCount64() : 0;
         const auto sceneBegin = Timing::exchange ? Timing::Now() : 0;
         if (publishScene)
@@ -2618,17 +2635,11 @@ export namespace Upscaler
             Log("DXR first Evaluate requested for frame %llu: prepare and submit inputs %llu ms, publish scene %llu ms",
                 frameId, publishStart - prepareInputsStart, GetTickCount64() - publishStart);
 
-        // The helper prepares the frame generation with this frame
-        if (generationFailed && GetTickCount64() >= generationRetryAt)
-            generationFailed = false;
-        bool prepared = bridge->frameGeneration && !generationFailed;
         auto prepare = [&]()
         {
-            if (!prepared)
-                return;
+            if (!prepareGeneration) return;
             preparedFrameId = frameId;
-            preparedReset = frame.Reset;
-            preparedHudLess = frame.HudLess;
+            preparedReset = resetGeneration;
         };
         const auto copyOutputs = [&]()
         {
@@ -2766,7 +2777,7 @@ export namespace Upscaler
     bool PostGenerate(IDirect3DTexture9* present, IDirect3DTexture9* hudLess, float maxLuminance)
     {
         generatedValue = 0;
-        if (!IsFrameGenerationReady() || !present || !hudLess || !preparedHudLess)
+        if (!IsFrameGenerationReady() || !present || !hudLess)
         {
             generatedFrameId = 0;
             return false;
@@ -2797,12 +2808,7 @@ export namespace Upscaler
         auto& shared = *helper.shared;
         shared.WaitValue = inputValue;
         shared.SignalValue = outputValue;
-        shared.FrameId = id;
-        shared.MaxLuminance = maxLuminance;
-        // The frame before this one was not generated from: there is nothing to interpolate from
-        shared.GenerateReset = !generatedFrameId || preparedReset || generatedFrameId + 1 != id ? 1 : 0;
-        generatedReset = shared.GenerateReset != 0;
-        generatedFrameId = id;
+        SetGenerationRequest(shared,id,maxLuminance);
 
         if (!bridge->WaitOnCpu())
         {
@@ -2896,7 +2902,7 @@ export namespace Upscaler
             *generated = false;
         if (!IsPresentReady() || !frame)
             return false;
-        bool withGeneration = generate && hudLess && preparedHudLess && IsFrameGenerationReady();
+        bool withGeneration = generate && hudLess && IsFrameGenerationReady();
         auto id = preparedFrameId;
         preparedFrameId = 0;
         if (!CollectPending() || !IsPresentReady())
@@ -2930,12 +2936,7 @@ export namespace Upscaler
         if (!withGeneration) generatedFrameId = 0;
         if (withGeneration)
         {
-            shared.FrameId = id;
-            shared.MaxLuminance = maxLuminance;
-            // The frame before this one was not generated from: there is nothing to interpolate from
-            shared.GenerateReset = !generatedFrameId || preparedReset || generatedFrameId + 1 != id ? 1 : 0;
-            generatedReset = shared.GenerateReset != 0;
-            generatedFrameId = id;
+            SetGenerationRequest(shared,id,maxLuminance);
             if (generated)
                 *generated = !generatedReset;
         }

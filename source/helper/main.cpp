@@ -881,7 +881,6 @@ namespace
         float cameraRight[3]{};
         float cameraForward[3]{};
         uint64_t frameId = 0;
-        bool hudLess = false;
     };
 
     // -----------------------------------------------------------------------------------------------
@@ -1286,14 +1285,14 @@ namespace
 
         // The configuration and the preparation of one frame, with its depth and motion vectors. Must come before
         // GenerateFrame of the same frame.
-        bool PrepareFrame(ID3D12GraphicsCommandList* cmd, Device& d, const FrameParams& frame)
+        bool PrepareFrame(ID3D12GraphicsCommandList* cmd, Device& d, const FrameParams& frame, bool reset)
         {
             if (!frameGeneration)
                 return false;
 
             // Written by Generate of this frame, read by its dispatch: the HUD is what differs from Present. AMD's swap chain
             // keeps what the last Present chose: it restarts its present thread on every change.
-            auto* hud = frame.hudLess ? d.Texture(Protocol::Texture::HudLess) : nullptr;
+            auto* hud = d.Texture(Protocol::Texture::HudLess);
             if (!ConfigureGeneration(amdSwapChain ? swapChainEnabled : true, frame.frameId, hud, d.asyncGeneration))
             {
                 if (!d.asyncGeneration) return false;
@@ -1313,7 +1312,7 @@ namespace
             prepare.jitterOffset = { frame.jitterX, frame.jitterY };
             prepare.motionVectorScale = { frame.motionScaleX, frame.motionScaleY };
             prepare.frameTimeDelta = frame.frameTimeMs;
-            prepare.reset = frame.reset;
+            prepare.reset = reset;
             prepare.cameraNear = frame.cameraNear;
             prepare.cameraFar = frame.cameraFar;
             prepare.cameraFovAngleVertical = frame.cameraFovY;
@@ -2610,7 +2609,6 @@ namespace
                 frame.cameraForward[i] = shared.CameraForward[i];
             }
             frame.frameId = shared.FrameId;
-            frame.hudLess = shared.HudLess != 0;
 
             using T = Protocol::Texture;
             const auto* rtFrame = renderer.Frame();
@@ -2711,24 +2709,23 @@ namespace
             device.Stamp(cmd);
             // A failed preparation leaves the upscaled frame: Generate of this frame fails instead
             // Recorded into the same command list, which is not executed when the upscaler failed
-            preparedFrame = evaluated && fsr.HasFrameGeneration() && fsr.PrepareFrame(cmd, device, frame);
+            const bool prepareGeneration = evaluated && fsr.HasFrameGeneration() && shared.HudLess;
+            const bool resetGeneration = frame.reset || shared.GenerateReset != 0;
+            preparedFrame = prepareGeneration && fsr.PrepareFrame(cmd,device,frame,resetGeneration);
             shared.Prepared = preparedFrame ? 1u : 0u;
             preparedAt = preparedFrame ? ClockMs() : 0.0;
-            if (fsr.HasFrameGeneration())
-                device.Stamp(cmd);
-            if (fsr.HasFrameGeneration())
+            if (prepareGeneration)
             {
+                device.Stamp(cmd);
                 ++generationStats.prepares;
                 generationStats.prepareFailed += !preparedFrame;
-                generationStats.prepareResets += frame.reset;
+                generationStats.prepareResets += resetGeneration;
                 generationStats.prepareGaps += preparedFrameId != 0 && frame.frameId != preparedFrameId + 1;
-                generationStats.hudLess += frame.hudLess;
+                preparedFrameId = frame.frameId;
             }
             if (frame.motion) inputs.Transition(cmd, false);
             if (!native && frame.litColor)
                 renderer.TransitionLighting(cmd, frame.litColor, false);
-            preparedFrameId = frame.frameId;
-            preparedHudLess = frame.hudLess;
             device.Transition(cmd, false, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
 
             if (!evaluated)
@@ -2825,12 +2822,11 @@ namespace
         double preparedAt = 0.0;
         bool preparedFrame = false;
         uint64_t preparedFrameId = 0;
-        bool preparedHudLess = false;
 
         // What the frame generation was asked, logged every 300 Generate requests
         struct GenerationStats
         {
-            uint32_t prepares = 0, prepareFailed = 0, prepareResets = 0, prepareGaps = 0, hudLess = 0;
+            uint32_t prepares = 0, prepareFailed = 0, prepareResets = 0, prepareGaps = 0;
             uint32_t generates = 0, unprepared = 0, resets = 0, failed = 0, gaps = 0;
             uint64_t lastId = 0;
         } generationStats;
@@ -2857,9 +2853,9 @@ namespace
             if (g.generates < 300) return;
             if (g.unprepared || g.failed || g.gaps || g.prepareFailed || g.prepareGaps || g.resets > 2)
                 Log("Frame generation over %u %s: %u not prepared, %u reset, %u failed, %u with a gap in the frame numbers; "
-                    "%u Prepare: %u failed, %u reset, %u with a gap, %u with the frame before the HUD",
+                    "%u Prepare: %u failed, %u reset, %u with a gap",
                     g.generates, request, g.unprepared, g.resets, g.failed, g.gaps, g.prepares,
-                    g.prepareFailed, g.prepareResets, g.prepareGaps, g.hudLess);
+                    g.prepareFailed, g.prepareResets, g.prepareGaps);
             g = {};
             g.lastId = shared.FrameId;
         }
@@ -2965,7 +2961,7 @@ namespace
             bool generate = shared.PresentGenerate && prepared;
             fsr.SetSwapChainReset(shared.GenerateReset != 0);
             using T = Protocol::Texture;
-            auto* hud = generate && preparedHudLess ? device.Texture(T::HudLess) : nullptr;
+            auto* hud = generate ? device.Texture(T::HudLess) : nullptr;
             bool configured = fsr.ConfigureGeneration(generate, shared.FrameId, hud);
             if (!configured && generate)
             {

@@ -31,9 +31,24 @@
 #ifdef _WIN32
 #include <filesystem>
 #include <process.h>
+#include "upscaler_protocol.hpp"
 #endif
 
 namespace RS = RenderScene;
+
+#ifdef _WIN32
+TEST(frame_generation_resets_preparation_after_gaps_and_late_cuts)
+{
+    using UpscalerProtocol::NeedsGenerationReset;
+    CHECK(NeedsGenerationReset(0,1,false));
+    CHECK(!NeedsGenerationReset(1,2,false));
+    CHECK(NeedsGenerationReset(2,2,false));
+    CHECK(NeedsGenerationReset(2,4,false));
+    CHECK(NeedsGenerationReset(4,5,true));
+    CHECK(NeedsGenerationReset(0,5,false));
+    CHECK(!NeedsGenerationReset(5,6,false));
+}
+#endif
 
 // Keep the GPU switches aligned with the capture protocol.
 static_assert(DxrReflections::DisableEmptySegments == RS::PerfDisable::EmptySegments);
