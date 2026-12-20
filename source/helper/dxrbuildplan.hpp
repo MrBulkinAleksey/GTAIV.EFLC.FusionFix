@@ -20,6 +20,39 @@ namespace DxrScene
         return !busy && sceneBytes && headroom >= reserve && headroom - reserve >= sceneBytes;
     }
 
+    // Texture headers and opacity maps share slot indices. Only adjacent
+    // writes can merge since untouched upload slots contain older packets.
+    struct TextureUpdates
+    {
+        std::array<uint64_t,(RenderScene::MaxTextureSlots + 63) / 64> words{};
+
+        void Mark(uint32_t index)
+        {
+            words[index / 64] |= 1ull << (index % 64);
+        }
+
+        template<class Copy>
+        void ForEachSpan(Copy copy) const
+        {
+            uint32_t first = 0, count = 0;
+            for (uint32_t word = 0; word < words.size(); ++word)
+            {
+                for (auto mask = words[word]; mask; mask &= mask - 1)
+                {
+                    const uint32_t slot = 64u * word + std::countr_zero(mask);
+                    if (count && slot != first + count)
+                    {
+                        copy(first,count);
+                        count = 0;
+                    }
+                    if (!count) first = slot;
+                    ++count;
+                }
+            }
+            if (count) copy(first,count);
+        }
+    };
+
     // Both pinned-slot comparability and static reuse need the same byte
     // comparison. Motion packets can bypass it entirely.
     struct StaticTailMatch

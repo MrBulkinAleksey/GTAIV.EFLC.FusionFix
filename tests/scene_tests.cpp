@@ -46,6 +46,25 @@ static_assert(DxrReflections::DisableSignWeights == RS::PerfDisable::SignWeights
 static_assert(DxrReflections::DisableLightingStores == RS::PerfDisable::LightingStores);
 static_assert(DxrReflections::DisableLightingTaps == RS::PerfDisable::LightingTaps);
 
+TEST(scene_texture_updates_skip_gaps_and_merge_across_words)
+{
+    DxrScene::TextureUpdates updates;
+    unsigned calls = 0;
+    auto visit = [&](uint32_t first, uint32_t count)
+    {
+        if (calls == 0) CHECK(first == 0 && count == 1);
+        if (calls == 1) CHECK(first == 62 && count == 4);
+        if (calls == 2) CHECK(first == RS::MaxTextureSlots-1 && count == 1);
+        ++calls;
+    };
+    updates.ForEachSpan(visit);
+    CHECK(calls == 0);
+    for (auto slot : {65u,0u,62u,64u,RS::MaxTextureSlots-1,65u,63u})
+        updates.Mark(slot);
+    updates.ForEachSpan(visit);
+    CHECK(calls == 3);
+}
+
 TEST(scene_opacity_selectors_handle_cutouts_and_solid_blocks)
 {
     using DxrScene::BlockOpacity;

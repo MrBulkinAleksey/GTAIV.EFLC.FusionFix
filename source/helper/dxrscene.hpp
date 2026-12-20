@@ -1720,7 +1720,7 @@ namespace DxrScene
                 throw std::runtime_error("could not map texture metadata upload");
 
             size_t offset = 0;
-            bool transitioned = false;
+            TextureUpdates updates;
             while (shared->TextureBytes - offset >= sizeof(Protocol::TextureRecord))
             {
                 Protocol::TextureRecord record{};
@@ -1761,14 +1761,7 @@ namespace DxrScene
                     const uint64_t at = uint64_t(index) * sizeof(header);
                     std::memcpy(dst + at, header, sizeof(header));
                     std::memcpy(dst + TextureHeaderBytes + at, opacity, sizeof(opacity));
-                    if (!transitioned)
-                    {
-                        Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                        transitioned = true;
-                    }
-                    list->CopyBufferRegion(texturePool.Get(), TextureHeaderBytes + at, headers,
-                        headerOffset + TextureHeaderBytes + at, sizeof(opacity));
-                    list->CopyBufferRegion(texturePool.Get(), at, headers, headerOffset + at, sizeof(header));
+                    updates.Mark(index);
                 };
                 if (bcFormat && bindlessIdx < Protocol::MaxBindlessTextures)
                 {
@@ -1913,6 +1906,20 @@ namespace DxrScene
                 offset = pixelsOffset + pixelBytes;
             }
             if (headerFallback) headerFallback->Unmap(0, nullptr);
+            bool transitioned = false;
+            updates.ForEachSpan([&](uint32_t first, uint32_t count)
+            {
+                if (!transitioned)
+                {
+                    Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                    transitioned = true;
+                }
+                const uint64_t at = uint64_t(first) * 16;
+                const uint64_t bytes = uint64_t(count) * 16;
+                list->CopyBufferRegion(texturePool.Get(), at, headers, headerOffset + at, bytes);
+                list->CopyBufferRegion(texturePool.Get(), TextureHeaderBytes + at, headers,
+                    headerOffset + TextureHeaderBytes + at, bytes);
+            });
             if (transitioned)
             {
                 Transition(texturePool.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
