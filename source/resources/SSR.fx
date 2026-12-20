@@ -413,9 +413,14 @@ float3 SampleHistoryBlurred(float2 uv, float radiusPixels)
 #define NUM_REFINE_STEPS 8
 #endif
 
+float DecodeDepth(float rawDepth)
+{
+    return pow(fFarDivNear, rawDepth) * fNearPlane;
+}
+
 float LinearDepth(float2 uv)
 {
-    return pow(fFarDivNear, tex2Dlod(DepthTex, float4(uv, 0, 0)).r) * fNearPlane;
+    return DecodeDepth(tex2Dlod(DepthTex, float4(uv, 0, 0)).r);
 }
 
 // Last frame's view depth at uv. Its log depth goes back to view depth with last frame's near and
@@ -806,17 +811,19 @@ float4 HitColour(float4 hit, float blurPixels)
 // While it rains, ground facing up (roads, pavements) reflects too though its gloss is under
 // fGlossCutoff: the game keeps the gloss it has dry and only strengthens its own sky reflection
 // in the rain. wetOnly is how much of the weight comes from that alone, for SSR_PS to brighten.
-float SSRSurfaceWeight(float2 uv, out float wetOnly)
+float SSRSurfaceWeight(float2 uv, out float wetOnly, out float rawDepth, out float gloss)
 {
     wetOnly = 0.0;
-    if (tex2Dlod(DepthTex, float4(uv, 0, 0)).r >= 0.9999)
+    gloss = 0.0;
+    rawDepth = tex2Dlod(DepthTex, float4(uv, 0, 0)).r;
+    if (rawDepth >= 0.9999)
         return 0.0; // sky
     if (fGlossCutoff < 0.0)
         return 1.0; // no specular G-buffer bound
     float3 spec = saturate(tex2Dlod(SpecularTex, float4(uv, 0, 0)).xyz);
     if (min(spec.x, spec.z) < 0.5 / 255.0)
         return 0.0;
-    float gloss = spec.y;
+    gloss = spec.y;
     float weight = smoothstep(fGlossCutoff, fGlossCutoff + 0.2, gloss) * (1.0 + fGlossBoost * gloss);
     [branch]
     if (fWetness > 0.0)
@@ -834,8 +841,8 @@ float SSRSurfaceWeight(float2 uv, out float wetOnly)
 
 float SSRSurfaceWeight(float2 uv)
 {
-    float wetOnly;
-    return SSRSurfaceWeight(uv, wetOnly);
+    float wetOnly, rawDepth, gloss;
+    return SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss);
 }
 
 // A reflection for rays hidden behind something well nearer the camera than the reflecting
@@ -1291,7 +1298,7 @@ float3 ViewToWorld(float3 v)
 
 // Reprojects last frame's DXR reflection result (RayReflectionsTex: HDR rgb, linear view depth in .a)
 // with depth-aware 2x2 bilinear filtering and ring-search disocclusion fallback (ported from FEAR).
-float4 SampleRayReflections(float2 uv, float3 C)
+float4 SampleRayReflections(float2 uv, float3 C, float gloss)
 {
     float4 old = C.x * vec4ViewToPrevClip[0]
                + C.y * vec4ViewToPrevClip[1]
@@ -1302,6 +1309,10 @@ float4 SampleRayReflections(float2 uv, float3 C)
 
     bool checkDepth = true;
     float2 source = TemporalHistoryUV(uv, C, checkDepth);
+    // A newly exposed part of the frame has no corresponding texels.
+    // Searching from a clamped position stretches the border into it.
+    if (any(source <= 0.0) || any(source >= 1.0))
+        return 0.0;
     float3 raySum = 0.0;
     float hitWeight = 0.0;
     float coveredWeight = 0.0;
@@ -1309,7 +1320,6 @@ float4 SampleRayReflections(float2 uv, float3 C)
     float2 invSize = vec2RayReflectionInvSize;
     float2 maxTexel = (1.0 / invSize) - 1.0;
 
-    if (all(source > 0.0) && all(source < 1.0))
     {
         float2 oldQ = max(0.0, source / invSize - 0.5);
         float2 oldBase = floor(oldQ);
@@ -1392,7 +1402,7 @@ float4 SampleRayReflections(float2 uv, float3 C)
         [branch] if (fFineReflections > 0.0 && fGlossCutoff >= 0.0)
         {
             // Filter premultiplied light and transmittance together.
-            float rough = 1.0 - saturate(tex2Dlod(SpecularTex,float4(uv,0,0)).g);
+            float rough = 1.0 - gloss;
             float2 r = rough * rough * (float2(2.0,1.0) / 768.0);
             cloud = (2.0*cloud + tex2Dlod(RayCloudTex,float4(cloudUV+r,0,0)) +
                 tex2Dlod(RayCloudTex,float4(cloudUV-r,0,0)) +
@@ -1414,15 +1424,18 @@ float4 SampleRayReflections(float2 uv, float3 C)
 float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
     float4 hit = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
-    bool currentRayFrame = HasCurrentRayFrame();
-    if (!currentRayFrame && NoSurface(hit))
+    // SSRTrace marks non-receivers. With DXR alone the trace is transparent
+    // everywhere, so reject those surfaces here before searching history.
+    if (NoSurface(hit))
         return 0.0;
-    float wetOnly;
-    float surfaceWeight = SSRSurfaceWeight(uv, wetOnly);
-
     if (fDebugMode > 2.5 && fDebugMode < 3.5)
         return hit;
-    float4 r = NoSurface(hit) ? 0.0 : hit;
+    float wetOnly, rawDepth, gloss;
+    float surfaceWeight = SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss);
+    [branch]
+    if (surfaceWeight <= 0.0)
+        return 0.0;
+    float4 r = hit;
     if (fDebugMode < -0.5) r.rgb = float3(0,0,1);
     float2 mask = 0.0;
     [branch]
@@ -1433,14 +1446,14 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     // wherever the helper could not confirm a receiver.
     float4 dxr = 0.0;
     [branch]
-    if (currentRayFrame && r.a < 0.85)
+    if (r.a < 0.85 && HasCurrentRayFrame())
     {
-        float3 C = ReconstructViewPos(vPos, LinearDepth(uv));
+        float3 C = ReconstructViewPos(vPos, DecodeDepth(rawDepth));
         float nearWeight = 1.0 - smoothstep(35.0, 45.0, length(C));
         [branch]
         if (nearWeight > 0.0)
         {
-            dxr = SampleRayReflections(uv, C);
+            dxr = SampleRayReflections(uv, C, gloss);
             dxr.a *= nearWeight;
         }
     }
