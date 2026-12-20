@@ -8,6 +8,7 @@ module;
 #include <bitset>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cfloat>
 #include <cmath>
 #include <condition_variable>
@@ -460,6 +461,7 @@ namespace
     struct StaticCache
     {
         GtaIV::StaticPoolScan buildingsScan, dummyScan;
+        GtaIV::LodWarmup lodWarmup;
         std::vector<Instance> instances;
         std::vector<Instance> storefronts;
         std::vector<BuildingPart> movingParts;
@@ -587,6 +589,8 @@ namespace
             uint32_t lastPoseFrame = 0;
             uint64_t lastSeen = 0;
             uint64_t admitted = 0; // zero means never admitted or rejected by the helper
+            uint32_t poseSlot = UINT32_MAX;
+            uint64_t requested = 0;
         };
         struct TextureSlot
         {
@@ -615,7 +619,7 @@ namespace
         uint32_t newMeshLimit = StartupMeshBatchStep;
         std::shared_ptr<const Snapshot> sent;
         std::vector<uint32_t> dynamicSlots, remappedSlots;
-        RenderScene::PublishedPoses<SkinMatrix> publishedPoses;
+        RenderScene::PublishedPoses<SkinMatrix> publishedPoses, previousPoses;
         uint64_t motionPoses = 0, skippedPoses = 0, savedPoseBytes = 0;
         DxrScene::InstanceIndex motionIndex, poseIndex;
         std::vector<SignBinding> signs;
@@ -623,6 +627,10 @@ namespace
         std::array<uintptr_t, Protocol::MaxEmissiveDraws> signTextures{};
         std::unordered_map<SignKey, SignSample, SignHash> signSamples;
         uint64_t fastPackets = 0, fullPackets = 0, remapAttempts = 0, remapSuccesses = 0;
+        // Indexed by immutable world input, independent of the number of actors.
+        // Entries precede placement pinning. Never cache a retained fallback.
+        std::vector<Protocol::Instance> packedWorld;
+        uint64_t worldHits = 0, worldRequests = 0;
         uint64_t fullGeneration = 1;
         struct TextureLookup
         {
@@ -663,7 +671,9 @@ namespace
             newMeshLimit = StartupMeshBatchStep;
             sent.reset();
             dynamicSlots.clear();
+            packedWorld.clear();
             publishedPoses.Reset(0);
+            previousPoses.Reset(0);
             signs.clear();
             displays.clear();
             signTextures.fill(0);
@@ -6160,6 +6170,9 @@ namespace
             bool additive;
         };
         static std::unordered_map<uint32_t, ModelBatch> batches;
+        constexpr uint32_t buildingKey = 1u << 24;
+        const bool stageLod = stagedStaticScan.load(std::memory_order_relaxed) && includeBuildings;
+        if (refreshStatic) staticCache.lodWarmup.Begin();
         if (invalidateBatches) batches.clear();
         else if (refreshStatic)
         {
@@ -6167,7 +6180,8 @@ namespace
             // static refresh. Blend observations can appear or disappear.
             std::erase_if(batches, [&](const auto& entry)
             {
-                return now >= entry.second.expires || entry.second.additive ||
+                return ((!stageLod || !staged) && (entry.first & buildingKey)) ||
+                    now >= entry.second.expires || entry.second.additive ||
                     additiveModels.contains(static_cast<uint16_t>(entry.first));
             });
         }
@@ -6197,7 +6211,8 @@ namespace
             }
             const bool animated = candidate.animatedHandle >= 0;
             const bool distantVehicle = allowSkinned && candidate.distanceSquared > nonBuildingRadiusSquared;
-            const uint32_t key = (distantVehicle ? (1u << 23) : 0u) |
+            const bool building = stageLod && !animated && (candidate.flags & Protocol::InstanceFlags::Building);
+            const uint32_t key = (building ? buildingKey : 0u) | (distantVehicle ? (1u << 23) : 0u) |
                 uint32_t(modelIndex) | (uint32_t(selection) << 16) | (animated ? (1u << 22) : 0u) |
                 (allowSkinned ? (1u << 20) : 0u) | ((candidate.flags & Protocol::InstanceFlags::Object) ? (1u << 21) : 0u);
             auto [entry, added] = byModel.try_emplace(key);
@@ -6208,14 +6223,23 @@ namespace
                 const auto info = models[modelIndex].info;
                 ModelIdentity identity{info,drawable,Read<uintptr_t>(info+8),Read<uintptr_t>(drawable+8),
                     Read<uintptr_t>(drawable+0x0c),{}};
-                const bool cacheable = (object || allowSkinned) && !animated && drawable && identity.group &&
+                if (building && refreshStatic) staticCache.lodWarmup.models.push_back(modelIndex);
+                // Only consume warmed building batches at refresh. Do not seed
+                // the next refresh with a half-second-old drawable list.
+                const bool cacheable = (object || allowSkinned || (building && (!refreshStatic || staged))) &&
+                    !animated && drawable && identity.group &&
                     Copy(identity.lod,drawable+0x40,sizeof(identity.lod));
                 if (cacheable)
                 {
                     auto saved = batches.find(key);
                     if (saved != batches.end() && now < saved->second.expires && saved->second.identity == identity)
                     {
-                        entry->second = saved->second.meshes;
+                        if (building && refreshStatic)
+                        {
+                            entry->second = std::move(saved->second.meshes);
+                            batches.erase(saved);
+                        }
+                        else entry->second = saved->second.meshes;
                         stats.meshes[size_t(MeshStatus::Ready)] += uint32_t(entry->second.size());
                         return entry->second;
                     }
@@ -6273,10 +6297,11 @@ namespace
                         }
                     }
                 }
-                if (cacheable && !entry->second.empty() && !stats.incompleteModels.test(modelIndex) &&
+                if (cacheable && !(building && refreshStatic) && !entry->second.empty() && !stats.incompleteModels.test(modelIndex) &&
                     before[size_t(MeshStatus::Buffers)] == stats.meshes[size_t(MeshStatus::Buffers)] &&
                     before[size_t(MeshStatus::Invalid)] == stats.meshes[size_t(MeshStatus::Invalid)])
-                    batches.emplace(key,ModelBatch{identity,now + 48u + (modelIndex*17u % 48u),
+                    batches.emplace(key,ModelBatch{identity,building ? staticCache.lastRefresh + Scan::RefreshMs + 60 :
+                        now + 48u + (modelIndex*17u % 48u),
                         entry->second,additiveModels.contains(modelIndex)});
             }
             return entry->second;
@@ -6835,6 +6860,26 @@ namespace
         posesScope.reset();
         // Warm streamed CPU meshes after the visible scene has had first
         // claim on the copy budget. Never request game streaming or force LODs.
+        if (stageLod && staged && !refreshStatic && ageMs >= 160 &&
+            staticCache.lodWarmup.cursor < staticCache.lodWarmup.models.size())
+        {
+            static const CpuScopes::Id warmId("DXR.Static.WarmLod");
+            const CpuScopes::Scope warmScope(warmId);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(350);
+            const auto start = stats.copied.total;
+            staticCache.lodWarmup.Advance([&](uint16_t index)
+            {
+                const auto& model = modelFor(index);
+                if (model.valid && !model.movingRoot)
+                {
+                    Candidate candidate{};
+                    candidate.model = index;
+                    candidate.flags = Protocol::InstanceFlags::Building;
+                    resolveModelMeshes(candidate);
+                }
+                return stats.copied.total-start < (128u<<10) && std::chrono::steady_clock::now() < deadline;
+            });
+        }
         if (!prefetch.empty())
         {
             const size_t count = (std::min)(size_t(24),prefetch.size());
@@ -8087,8 +8132,12 @@ namespace
             if (debugSceneLog)
                 FusionLog::Write("RayTracing", "Transfers", "motion-only %llu, full %llu, remapped %llu/%llu\n",
                     link.fastPackets, link.fullPackets, link.remapSuccesses, link.remapAttempts);
+            if (debugSceneLog && link.worldRequests)
+                FusionLog::Write("RayTracing","Transfers","static rows reused %llu/%llu across actor changes\n",
+                    link.worldHits,link.worldRequests);
+            link.worldHits = link.worldRequests = 0;
             if (debugSceneLog && link.motionPoses)
-                FusionLog::Write("RayTracing","Transfers","unchanged motion poses %llu/%llu, skipped %llu bytes\n",
+                FusionLog::Write("RayTracing","Transfers","unchanged poses %llu/%llu, skipped %llu bytes\n",
                     link.skippedPoses,link.motionPoses,link.savedPoseBytes);
             link.skippedPoses = link.motionPoses = link.savedPoseBytes = 0;
             if (debugSceneLog && link.lookupRequests)
@@ -8178,6 +8227,7 @@ namespace
         link.signs.clear();
         link.windowSlots.clear();
         link.dynamicSlots.assign(snapshot ? snapshot->instances.size() : 0, UINT32_MAX);
+        std::swap(link.previousPoses, link.publishedPoses);
         link.publishedPoses.Reset(link.dynamicSlots.size());
         const auto serial = shared.Serial + 1;
         link.nextTextureRetry = 0;
@@ -8221,6 +8271,11 @@ namespace
         uint32_t skippedByBudget = 0;
         // One full packet per interval. Motion-only packets reuse the membership.
         const bool audit = debugSceneLog && snapshot && now >= link.nextAudit;
+        const bool cacheWorld = snapshot && snapshot->world && !audit &&
+            !(shared.Frame.Fx.DisabledOptimizations & Protocol::PerfDisable::StableVisibility);
+        if (!cacheWorld || !link.sent || snapshot->world != link.sent->world || sceneChanged)
+            link.packedWorld.clear();
+        if (cacheWorld) link.packedWorld.resize(snapshot->worldCount);
         struct PacketAudit
         {
             uint32_t oversized = 0, deferred = 0, poseDeferred = 0, invalid = 0;
@@ -8245,19 +8300,32 @@ namespace
         link.placements.Begin(nextGeneration);
         // Decide readiness from the last acknowledged packet, before updating
         // admission. Sharing a newly sent mesh must not bypass the barrier.
-        std::unordered_set<uint64_t> incoming;
+        // References into both maps survive insertion. Discard these before
+        // placement commit or cache eviction can erase an element.
+        struct Admission { Connection::MeshCost* cost; Sets::Set* group; bool posed; };
+        static std::vector<Admission> admissions;
+        admissions.clear();
         if (snapshot)
         {
+            admissions.reserve(snapshot->Size());
             for (size_t i=0; i<snapshot->Size(); ++i)
             {
                 const auto& inst = snapshot->At(i);
-                const auto id = inst.dynamicMeshId ? inst.dynamicMeshId : inst.mesh->id;
-                const auto known = link.meshCosts.find(id);
-                const bool ready = known != link.meshCosts.end() && known->second.admitted == link.fullGeneration;
-                if (!ready && incoming.insert(id).second) ++uploads.remaining[lane(inst)];
+                const bool posed = inst.dynamicMeshId && inst.palette && !inst.palette->empty() &&
+                    (inst.deform || inst.mesh->skin.size() == inst.mesh->positions.size());
+                const auto id = posed ? inst.dynamicMeshId : inst.mesh->id;
+                auto& cost = link.meshCosts[id];
+                const bool ready = cost.admitted == link.fullGeneration;
+                if (!ready && cost.requested != nextGeneration)
+                {
+                    cost.requested = nextGeneration;
+                    ++uploads.remaining[lane(inst)];
+                }
+                auto& request = admissions.emplace_back(Admission{&cost,nullptr,posed});
                 if (inst.placementSet)
                 {
                     auto& set = link.placements.Expect(inst.placementSet);
+                    request.group = &set;
                     if (inst.incomplete) set.Reject(Reason::Source);
                     else if (!ready) set.Reject(Reason::Awaiting);
                 }
@@ -8273,7 +8341,8 @@ namespace
             for (size_t index = 0; index < snapshot->Size(); ++index)
             {
                 const auto& instance = snapshot->At(index);
-                auto* group = link.placements.Find(instance.placementSet);
+                auto* group = admissions[index].group;
+                auto& cost = *admissions[index].cost;
                 const auto reject = [&](Reason reason) {
                     if (group) group->Reject(reason);
                     if (audit)
@@ -8282,8 +8351,7 @@ namespace
                             instance.dynamicMeshId ? instance.dynamicMeshId : instance.mesh->id,Sets::Name(reason));
                 };
                 const auto& mesh = *instance.mesh;
-                const bool isDynamic = instance.dynamicMeshId && instance.palette && !instance.palette->empty() &&
-                    (instance.deform || mesh.skin.size() == mesh.positions.size());
+                const bool isDynamic = admissions[index].posed;
                 const uint32_t boneCount = isDynamic ? uint32_t(instance.palette->size()) : 0u;
                 // New bind streams share the packet with resident palettes.
                 // Keep room for every pending update, even on a full upload.
@@ -8293,19 +8361,13 @@ namespace
                 const auto& posVec = mesh.positions;
                 const bool allowNormals = !isDynamic || dynamicNormals;
                 const bool hasNormals = allowNormals && !mesh.normals.empty() && mesh.normals.size() == posVec.size();
-                const auto known = link.meshCosts.find(meshId);
-                const bool firstInstance = known == link.meshCosts.end() || known->second.admitted != nextGeneration;
+                const bool firstInstance = cost.admitted != nextGeneration;
                 auto& freeBytes = mesh.storefront ? freeStorefrontBytes : freeWorldBytes;
-                uint32_t requiredBytes = 0;
+                const uint32_t requiredBytes = cost.bytes;
                 if (firstInstance)
                 {
-                    // Charge each unique BLAS once, including residents. Unselected residents can then be evicted.
-                    requiredBytes = Protocol::BlasAlignment;
-                    if (known != link.meshCosts.end())
-                    {
-                        known->second.lastSeen = now;
-                        requiredBytes = known->second.bytes;
-                    }
+                    // Charge each unique BLAS once, including residents.
+                    cost.lastSeen = now;
                     if (requiredBytes > freeBytes)
                     {
                         reject(Reason::Capacity);
@@ -8313,7 +8375,7 @@ namespace
                         continue;
                     }
                 }
-                const bool newMesh = known == link.meshCosts.end() || known->second.admitted != link.fullGeneration;
+                const bool newMesh = cost.admitted != link.fullGeneration;
                 bool uploadedPose = false;
                 if (firstInstance && newMesh)
                 {
@@ -8372,25 +8434,36 @@ namespace
                     ++newMeshes;
                 }
                 else if (isDynamic && firstInstance &&
-                    poseCadence.Due(shared.Frame,instance.objectToWorld,PosePhase(instance),known->second.lastPoseFrame))
+                    poseCadence.Due(shared.Frame,instance.objectToWorld,PosePhase(instance),cost.lastPoseFrame))
                 {
-                    const Protocol::Geometry record{
-                        meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),
-                        Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate |
-                        (instance.deform ? Protocol::GeometryFlags::Deform : 0u), boneCount
-                    };
-                    RenderScene::MeshView source;
-                    source.palette = RenderScene::Raw(*instance.palette);
-                    if (!RenderScene::AppendGeometry(shared,bytes,record,source))
+                    ++link.motionPoses;
+                    if (!(shared.Frame.Flags & Protocol::ReflectionFlags::ResetCache) &&
+                        link.previousPoses.Matches(cost.poseSlot,meshId,instance.palette))
                     {
-                        reject(Reason::Pose);
-                        ++counts.poseDeferred;
-                        // Never pair an old pose with the new transform. Leave this mesh out until it fits.
-                        link.moreToSend = true;
-                        continue;
+                        ++link.skippedPoses;
+                        link.savedPoseBytes += sizeof(Protocol::Geometry) + boneCount * sizeof(SkinMatrix);
+                        uploadedPose = true; // identical to the acknowledged input
                     }
-                    uploadedPose = true;
-                    known->second.lastPoseFrame = shared.Frame.FrameIndex;
+                    else
+                    {
+                        const Protocol::Geometry record{
+                            meshId, uint32_t(posVec.size()), uint32_t(mesh.indices.size()),
+                            Protocol::GeometryFlags::Dynamic | Protocol::GeometryFlags::VertexUpdate |
+                            (instance.deform ? Protocol::GeometryFlags::Deform : 0u), boneCount
+                        };
+                        RenderScene::MeshView source;
+                        source.palette = RenderScene::Raw(*instance.palette);
+                        if (!RenderScene::AppendGeometry(shared,bytes,record,source))
+                        {
+                            reject(Reason::Pose);
+                            ++counts.poseDeferred;
+                            // Never pair an old pose with the new transform. Leave this mesh out until it fits.
+                            link.moreToSend = true;
+                            continue;
+                        }
+                        uploadedPose = true;
+                    }
+                    cost.lastPoseFrame = shared.Frame.FrameIndex;
                 }
                 uint32_t diffuseSlot = 0;
                 uintptr_t diffuse = mesh.grcTexture;
@@ -8439,21 +8512,42 @@ namespace
                 if (firstInstance)
                 {
                     freeBytes -= requiredBytes;
-                    if (known == link.meshCosts.end())
-                        link.meshCosts.emplace(meshId, Connection::MeshCost{requiredBytes,shared.Frame.FrameIndex,now,nextGeneration});
-                    else
-                    {
-                        if (isDynamic && newMesh) known->second.lastPoseFrame = shared.Frame.FrameIndex;
-                        known->second.admitted = nextGeneration;
-                    }
+                    if (isDynamic && newMesh) cost.lastPoseFrame = shared.Frame.FrameIndex;
+                    cost.admitted = nextGeneration;
                 }
                 if (group) group->slots.push_back(instances);
                 if (index < link.dynamicSlots.size())
                 {
                     link.dynamicSlots[index] = instances;
-                    if (uploadedPose) link.publishedPoses.Record(instances,meshId,instance.palette);
+                    if (isDynamic && firstInstance)
+                    {
+                        if (uploadedPose) link.publishedPoses.Record(instances,meshId,instance.palette);
+                        else if (!newMesh) link.publishedPoses.Carry(instances,link.previousPoses,cost.poseSlot,meshId);
+                        cost.poseSlot = instances;
+                    }
                 }
                 auto& destination = shared.Instances[instances++];
+                // Admission, texture liveness and placement membership are
+                // checked every packet. Only reuse the immutable packed row.
+                // Animated and multi-texture materials need fresh bindings.
+                Protocol::Instance* cached = nullptr;
+                if (cacheWorld && index >= snapshot->instances.size())
+                {
+                    ++link.worldRequests;
+                    auto& row = link.packedWorld[index-snapshot->instances.size()];
+                    if (row.Id && row.Id == meshId && row.DiffuseTextureSlot == diffuseSlot)
+                    {
+                        if (std::memcmp(&destination,&row,sizeof(row))) destination = row;
+                        ++link.worldHits;
+                        continue;
+                    }
+                    namespace I = Protocol::InstanceFlags;
+                    if (!isDynamic && !instance.reflectorOptics && !instance.playerHead &&
+                        !mesh.emissive && !mesh.scriptDisplay && !mesh.window && !mesh.IsSignal() &&
+                        !((instance.flags | mesh.materialFlags) & (I::Ped | I::Vehicle | I::CarPaint | I::VehicleLamp)) &&
+                        !(instance.detailedTexture && (mesh.normalTexture || mesh.specTexture)))
+                        cached = &row;
+                }
                 Protocol::Instance out{};
                 out.Id = meshId;
                 out.Contact = instance.part ? 0u : instance.contact;
@@ -8611,10 +8705,12 @@ namespace
                     Protocol::SetPaneOptics(out,(out.Flags & Protocol::InstanceFlags::Vehicle) ? 0.005f : 0.012f,1.5f,
                         instance.lensGlass && diffuseSlot);
                 PublishTransform(out,instance,*snapshot,shared.Frame.EyePosition);
+                if (cached) *cached = out;
                 // Membership can change for a single actor while most of the
                 // acknowledged world remains byte-identical.
                 if (std::memcmp(&destination,&out,sizeof(out))) destination = out;
             }
+        admissions.clear();
         // Old geometry stays pinned until the entire replacement is resident.
         // No game pointers are retained by the fallback.
         const uint32_t firstRetained = instances;

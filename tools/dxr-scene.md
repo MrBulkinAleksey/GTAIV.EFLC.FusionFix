@@ -43,9 +43,15 @@ With counters off, reflection-only pixels covered by the shared SSR mask can ski
 - Compare first blockers against single emitter queries. Check dimmer-controlled lenses and layered signs in front of opaque walls. Keep exposure, budget and camera position consistent.
 - For periodic CPU spikes compare `DXR.Collect.Static` with `DXR.Static.Scan`, `DXR.Static.Rank`, `DXR.Static.LodMeshes` and `DXR.Static.Instances`. The latter four measure pool traversal, visibility and sorting, parent selection and model resolution, and placement assembly. These are nested timings. Use a capture long enough for several refreshes and compare p95 and p99 frame times.
 - `DXR.Pose.Skeleton` covers skeleton reads and conversion within `DXR.Collect.Poses`. Compare similar pedestrian counts and nearby traffic. The adapter batches matrix and translation reads without changing the pose cadence or LOD thresholds.
-- `DXR.Publish.Motion` measures the attempt to reuse the instance table. A rejected attempt can be followed by `DXR.Publish.Full` in the same frame. Both are part of `DXR.Publish`. With scene logging enabled, `unchanged motion poses` counts skipped records out of due motion updates. Saved bytes refer to the shared packet. The helper already filters duplicate poses before GPU work.
+- `DXR.Publish.Motion` measures the attempt to reuse the instance table. A rejected attempt can be followed by `DXR.Publish.Full` in the same frame. Both are part of `DXR.Publish`. With scene logging enabled, `unchanged poses` counts skipped records across motion and membership updates. Saved bytes refer to the shared packet. `static rows reused` counts packed material and transform records reused after checking admission and texture bindings.
+
+Actor arrivals and departures still require a membership packet. If the static suffix is byte-identical, preserve physical slots in the overlap and move only the displaced edge. The helper rechecks GPU descriptor blocks against their previous contents, including newly exposed slots on growth. Compare `DXR scene upload per build`, full packet CPU time and TLAS decisions during a drive. Exercise removal, reappearance and camera cuts with mirrors and storefronts visible.
+
+The helper batches skinning dispatches before BLAS refits. Adjacent meshes with identical matrix bytes can share a palette upload. Each mesh keeps its own output buffer and scratch range. Check the shared palette byte counter, render-thread pose traffic and helper BLAS timings separately.
 
 ### Static scene collection
+
+With staged scanning enabled, the adapter starts preparing previously visible building models after 160 ms. `DXR.Static.WarmLod` processes at most 48 IDs per update and stops after the current model at 350 microseconds or 128 KiB of mesh copies. The refresh validates drawable, fragment, shader group, skeleton and LOD identities before consuming a batch. In-place material changes that preserve these identities can lag by one refresh. Animated roots and additive models are excluded from reuse.
 
 The GTA IV adapter starts rejecting distant buildings and dummy objects 340 ms after each static refresh. It checks up to one eighth of each pool per game update. It keeps only excluded slot generations. Bounds are measured from the previous collection centre with room for 12 m of player travel, radius tolerance and building prefetch. Moving roots stay eligible. The animated building pool is always scanned live.
 
@@ -263,7 +269,7 @@ The triangle cache reserves 2 MiB for static matte hits. It keys samples by tria
 
 The main TLAS keeps a dynamic prefix and a static range. A full packet can update it after warmup if the layout stays compatible and changes stay within the movement and replacement limits. Streaming and changes in instance count may still require a rebuild. The static range can retain its ordering even when a texture upload requires refreshing its metadata.
 
-Stable lighting reuse covers receivers 12–35 m away. A five-frame pattern selects one phase below 0.5 pressure and two nonconsecutive phases at or above 0.5. Adaptive sampling also admits a second phase at low pressure on converged patches away from penumbrae. Reprojection, local light and caster hashes, depth, normals, luminance and short-term variance must pass. Check for one-frame lag at shadow boundaries. Debug views disable this path.
+Stable lighting reuse covers receivers 12–35 m away. Adaptive GI can reuse one phase out to 50 m for low-variance surfaces outside penumbrae. Camera travel and the current and previous pressure limit this extension to the unfaded range. A five-frame pattern selects one phase below 0.5 pressure and two nonconsecutive phases at or above 0.5. Adaptive sampling also admits a second phase at low pressure on converged patches away from penumbrae. Reprojection, local light and caster hashes, depth, normals, luminance and short-term variance must pass. Check for one-frame lag at shadow boundaries. Debug views disable this path.
 
 With `RayTracedTargetMs = 0`, DXR starts at 60% of the target frame interval (3–12 ms). Reloading unrelated settings preserves the learned target. The controller discards both extremes of each 30-sample scene window and reduces the target above 104% load. With at least 15 valid helper timings in that window, it limits reductions to 90% of measured DXR cost during overload and 96% when stable. This keeps the helper able to shed work under load and stops further pressure increases near the frame target. Upward corrections are limited to 0.5 ms per window. Missing DXR timings leave the scene controller active with a 3 ms floor.
 
@@ -274,6 +280,8 @@ The extra GI segment uses one in eight eligible proposals below 0.75 pressure. A
 Enable `RayTracingRayCounters` for a diagnostic run. In `DXR reuse per frame`, surface counts show hits and attempts. SSR edge and stable tile skips count additional ray eliminations. GI links show successful reconnections and fresh extension attempts separately. They can come from different frames. Disable counters for timing.
 
 Probe updates write a second 112 × 128 FP16 atlas. Readers use the previous completed atlas. Repeated diffuse bounces converge over frames. A change in nearby lamps or moving casters raises update priority within the wave budget. The main and reflected fog paths approximate multiple scattering using the previous light field and a wider solar phase function.
+
+The helper keeps the aggregate `resolve` interval for comparison. `DXR resolve GPU avg ms` splits it into queue join and setup, shader dispatch, and output transitions. These timestamps measure direct-queue intervals, including dependencies. Inspect the split before attributing a change to the shader. With bit 65536 clear, each half-resolution cell checks only its own nine taps for activity and bright outliers. Flashes still use full-resolution receivers.
 
 For timing, turn off `RayTracingRayCounters` and the lens inspection view. Check `DXR active paths` in the helper log. Compare total time with `RayTracingPerfDisable` at 0 and 1024. The latter runs fog and probes on the direct queue, which makes the individual timestamps meaningful. Compare 32 with 0 for material and directional sorting, 128 for GPU compaction and 8 for blocker reuse. Keep the same resolution and adaptive pressure.
 
@@ -310,14 +318,14 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 262144 | Shared temporal samples and skipping unused neighbourhood statistics | Temporal on moving vehicles and after camera cuts |
 | 524288 | Indexed matching of reordered instances and previous transforms | Scene CPU, game DXR.Publish scope and RayTracing transfer counts |
 | 1048576 | Reuse of static visibility columns | Static visibility rebuilds and hits with bit 1 clear |
-| 2097152 | Packed attribute uploads and combined vertex read states | Pose staging ranges, transitions avoided, GPU uploads and BLAS time |
+| 2097152 | Batched skinning, packed attribute uploads and combined vertex read states | Pose staging ranges, transitions avoided, GPU uploads and BLAS time |
 | 4194304 | Reusable mesh membership and pose checks | DXR.Publish and scene CPU time with pedestrians and repeated meshes |
 | 8388608 | Per-buffer tracking of changed instance descriptors | Instance KiB in DXR scene upload per build, including subset lists |
 | 16777216 | Reuse of emitter sampling data in each frame buffer | Helper CPU time with a steady view and during sign changes |
 | 33554432 | Skip diffuse proposal weights on emitter misses | Surface time near illuminated signs and on open streets |
 | 67108864 | Skip initial clears of valid lighting cells | Surface time with nearby geometry filling the screen |
 | 134217728 | Reuse matching lighting history taps and skip zero weights | Surface time with motion and at rest |
-| 268435456 | Static visibility reuse across full packets | Static visibility rebuilds and hits with bits 1 and 1048576 clear |
+| 268435456 | Static row, slot and visibility reuse across full packets | Static visibility rebuilds and hits with bits 1 and 1048576 clear |
 | 536870912 | Reuse of transformed emitter triangles | DXR emitter geometry rebuilds and full packets reused |
 | 1073741824 | In-packet texture slot reuse | Game DXR.Publish time and texture slot hits in RayTracing.Transfers |
 

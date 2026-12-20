@@ -1370,6 +1370,7 @@ namespace DxrScene
         ComPtr<ID3D12QueryHeap> buildQueries;
         ComPtr<ID3D12Resource> buildResults;
         uint64_t gpuHz = 0, blasTicks = 0, tlasTicks = 0, waitTicks = 0;
+        uint64_t sharedPaletteBytes = 0;
         unsigned reusedPoses = 0, updatedPoses = 0, unweightedChanges = 0, mergedPoses = 0, skippedPoseMaps = 0;
         unsigned gpuSamples = 0, skipped = 0, rebuilt = 0, updated = 0;
         float drift = 0;
@@ -1479,7 +1480,7 @@ namespace DxrScene
         std::vector<uint8_t> assigned;
         std::vector<Protocol::Instance> staticPacket;
         uint64_t matchedSlots = 0, examinedSlots = 0;
-        uint32_t staticReuses = 0, staticStorefronts = 0, staticEmissives = 0;
+        uint32_t staticReuses = 0, shiftedTails = 0, staticStorefronts = 0, staticEmissives = 0;
 
         void OrderRange(uint32_t begin, uint32_t end, uint32_t oldBegin, uint32_t oldEnd, bool fixed)
         {
@@ -2201,29 +2202,67 @@ namespace DxrScene
             }
         }
 
-        D3D12_RESOURCE_STATES Skin(ID3D12Resource* input, ID3D12Resource* output, D3D12_GPU_VIRTUAL_ADDRESS palette,
-            uint32_t vertices, uint32_t indices, uint32_t bones, uint32_t poseFlags, D3D12_RESOURCE_STATES before)
+        struct SkinDispatch
+        {
+            ID3D12Resource *input, *output;
+            D3D12_GPU_VIRTUAL_ADDRESS palette;
+            uint32_t vertices, indices, bones, flags;
+            D3D12_RESOURCE_STATES before;
+        };
+        std::vector<SkinDispatch> skinDispatches;
+        std::vector<D3D12_RESOURCE_BARRIER> skinBarriers;
+
+        // PosePlan emits one job per unique destination. Group independent
+        // vertex dispatches and face dispatches around a single UAV barrier
+        // batch. Refit only after every output is readable by the BLAS builder.
+        D3D12_RESOURCE_STATES SkinBatch(const SkinDispatch* jobs, size_t count)
         {
             EnsureGeometryPipelines();
-            if (before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-                Transition(output, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            list->SetComputeRootSignature(skinRoot.Get());
-            list->SetComputeRootShaderResourceView(0, input->GetGPUVirtualAddress());
-            list->SetComputeRootShaderResourceView(1, palette);
-            list->SetComputeRootUnorderedAccessView(2, output->GetGPUVirtualAddress());
-            const uint32_t counts[]{ vertices, indices, bones, poseFlags };
-            list->SetComputeRoot32BitConstants(3, 4, counts, 0);
-            list->SetPipelineState(skinVertices.Get());
-            list->Dispatch((vertices + 63) / 64, 1, 1);
-            Barrier(output);
-            list->SetPipelineState(skinFaces.Get());
-            list->Dispatch((indices / 3 + 63) / 64, 1, 1);
-            // The acceleration structure reads positions and the attribute
-            // copy reads face normals from the same buffer. Both are reads.
             auto state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             if (!(shared->Frame.Fx.DisabledOptimizations & Protocol::PerfDisable::PoseCopies))
                 state |= D3D12_RESOURCE_STATE_COPY_SOURCE;
-            Transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, state);
+            const auto barriers = [&](unsigned phase)
+            {
+                skinBarriers.clear();
+                for (size_t i = 0; i < count; ++i)
+                {
+                    const auto& job = jobs[i];
+                    if (!phase && job.before == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) continue;
+                    D3D12_RESOURCE_BARRIER barrier{};
+                    if (phase == 1)
+                    {
+                        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                        barrier.UAV.pResource = job.output;
+                    }
+                    else
+                    {
+                        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        barrier.Transition.pResource = job.output;
+                        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                        barrier.Transition.StateBefore = phase ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : job.before;
+                        barrier.Transition.StateAfter = phase ? state : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    }
+                    skinBarriers.push_back(barrier);
+                }
+                if (!skinBarriers.empty()) list->ResourceBarrier(UINT(skinBarriers.size()),skinBarriers.data());
+            };
+            list->SetComputeRootSignature(skinRoot.Get());
+            for (unsigned phase = 0; phase < 2; ++phase)
+            {
+                barriers(phase);
+                list->SetPipelineState(phase ? skinFaces.Get() : skinVertices.Get());
+                for (size_t i = 0; i < count; ++i)
+                {
+                    const auto& job = jobs[i];
+                    list->SetComputeRootShaderResourceView(0, job.input->GetGPUVirtualAddress());
+                    list->SetComputeRootShaderResourceView(1, job.palette);
+                    list->SetComputeRootUnorderedAccessView(2, job.output->GetGPUVirtualAddress());
+                    const uint32_t counts[]{job.vertices,job.indices,job.bones,job.flags};
+                    list->SetComputeRoot32BitConstants(3, 4, counts, 0);
+                    list->Dispatch(((phase ? job.indices / 3 : job.vertices) + 63) / 64, 1, 1);
+                }
+            }
+            barriers(2);
             return state;
         }
 
@@ -2519,8 +2558,9 @@ namespace DxrScene
                 if (persistentIb) persistentIb->SetName(L"DxrDynBindIb");
                 list->CopyBufferRegion(persistentIb.Get(), 0, upload.Get(), 0, bindBytes);
                 Transition(persistentIb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                vertexState = Skin(persistentIb.Get(), persistentVb.Get(), upload->GetGPUVirtualAddress() + paletteOffset,
-                    mesh.Vertices, mesh.Indices, (mesh.Flags & Protocol::GeometryFlags::Deform) ? 0u : mesh.Reserved, poseFlags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                const SkinDispatch bind{persistentIb.Get(),persistentVb.Get(),upload->GetGPUVirtualAddress()+paletteOffset,
+                    mesh.Vertices,mesh.Indices,(mesh.Flags & Protocol::GeometryFlags::Deform) ? 0u : mesh.Reserved,poseFlags,D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                vertexState = SkinBatch(&bind,1);
                 inputs->VertexBuffer.StartAddress = persistentVb->GetGPUVirtualAddress();
                 inputs->IndexBuffer = persistentIb->GetGPUVirtualAddress();
             }
@@ -2665,16 +2705,10 @@ namespace DxrScene
             return true;
         }
 
-        void UpdateBottom(Bottom& bottom, const uint8_t* palette, uint32_t bones, bool deform, uint8_t* dynMapped,
-            uint64_t& dynUploadCursor, uint64_t& dynScratchCursor)
+        void UpdateBottom(Bottom& bottom, uint64_t& dynScratchCursor)
         {
             constexpr UINT PositionSize = 3 * sizeof(float);
-            std::memcpy(dynMapped + dynUploadCursor, palette, bones * 48);
-            bottom.vertexState = Skin(bottom.indexBuffer.Get(), bottom.vertexBuffer.Get(), dynamicUpload->GetGPUVirtualAddress() + dynUploadCursor,
-                bottom.vertices, bottom.indices, deform ? 0u : bones, bottom.poseFlags | Bottom::Refit, bottom.vertexState);
             bottom.refitFrame = shared->Frame.FrameIndex;
-            dynUploadCursor += bones * 48;
-
             D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
             geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
             geometry.Flags = bottom.emissive ? D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION :
@@ -2920,7 +2954,8 @@ namespace DxrScene
             reusedIndices = reusedStructures = skippedWorld = skippedGathers = shadowUpdates = 0;
             log("DXR scene slots: %llu/%llu retained, %u full packets reused static tail",
                 matchedSlots, examinedSlots, staticReuses);
-            matchedSlots = examinedSlots = staticReuses = 0;
+            if (shiftedTails) log("DXR scene reused %u static permutations after prefix resize",shiftedTails);
+            matchedSlots = examinedSlots = staticReuses = shiftedTails = 0;
             log("DXR TLAS decisions: %u full packet updates, %u size rebuilds, %u high churn rebuilds",
                 fullRefits,sizeRebuilds,churnRebuilds);
             fullRefits = sizeRebuilds = churnRebuilds = 0;
@@ -2935,6 +2970,9 @@ namespace DxrScene
                 log("DXR dynamic BLAS: %u refits, %u unchanged poses reused, %u unused bone changes skipped, %u merged, %u upload maps avoided",
                     updatedPoses, reusedPoses, unweightedChanges, mergedPoses, skippedPoseMaps);
             updatedPoses = reusedPoses = unweightedChanges = mergedPoses = skippedPoseMaps = 0;
+            if (sharedPaletteBytes)
+                log("DXR shared pose uploads saved %.2f MiB",sharedPaletteBytes/mib);
+            sharedPaletteBytes = 0;
             if (skippedStaging || skippedTransitions)
                 log("DXR pose copies: %.2f MiB staging ranges omitted, %llu transitions avoided",
                     skippedStaging/mib, skippedTransitions);
@@ -3176,7 +3214,8 @@ namespace DxrScene
             };
             // Every pointer retained by the plan must survive the eviction loop.
             poses.Prepare(options.weightedPoses,
-                [&](uint64_t id) { return !scanInstances || inUse(id); });
+                [&](uint64_t id) { return !scanInstances || inUse(id); },
+                !(disabled & Protocol::PerfDisable::PoseCopies));
             const auto totalDynUploadBytes = poses.uploadBytes;
             const auto totalDynScratchBytes = poses.scratchBytes;
             reusedPoses += poses.unchanged;
@@ -3247,7 +3286,6 @@ namespace DxrScene
                 }
 
             uint8_t* dynMapped = nullptr;
-            uint64_t dynUploadCursor = 0;
             uint64_t dynScratchCursor = 0;
             if (totalDynUploadBytes > 0)
             {
@@ -3275,10 +3313,25 @@ namespace DxrScene
             std::vector<Bottom*> added;
             shared->MeshResultCount = 0;
             rejectedMeshes = 0;
+            skinDispatches.clear();
             for (const auto& job : poses.jobs)
             {
                 auto& bottom = *job.target;
-                UpdateBottom(bottom,job.palette,job.bones,job.deform,dynMapped,dynUploadCursor,dynScratchCursor);
+                if (job.copy) std::memcpy(dynMapped + job.offset,job.palette,job.bones * 48u);
+                else sharedPaletteBytes += job.bones * 48u;
+                skinDispatches.push_back({bottom.indexBuffer.Get(),bottom.vertexBuffer.Get(),
+                    dynamicUpload->GetGPUVirtualAddress()+job.offset,bottom.vertices,bottom.indices,
+                    job.deform ? 0u : job.bones,bottom.poseFlags | Bottom::Refit,bottom.vertexState});
+            }
+            const bool batch = skinDispatches.size() > 1 && !(disabled & Protocol::PerfDisable::PoseCopies);
+            const auto batchState = batch ? SkinBatch(skinDispatches.data(),skinDispatches.size()) :
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            for (size_t i = 0; i < poses.jobs.size(); ++i)
+            {
+                const auto& job = poses.jobs[i];
+                auto& bottom = *job.target;
+                bottom.vertexState = batch ? batchState : SkinBatch(&skinDispatches[i],1);
+                UpdateBottom(bottom,dynScratchCursor);
                 bottom.pose.assign(job.palette,job.palette + job.bones * 48u);
                 bottom.deform = job.deform;
                 updatedBottoms.push_back(&bottom);
@@ -3355,6 +3408,7 @@ namespace DxrScene
                 (unsigned(!comparable)<<6) | (unsigned(previousDynamicCount!=dynamic)<<7) |
                 (unsigned(!sameOrdering || !sameKeys)<<8);
             bool reuseStatic = motion;
+            bool reuseFootprints = false;
             bool geometryChanged = false;
             if (!motion)
             {
@@ -3371,12 +3425,27 @@ namespace DxrScene
                     std::all_of(prefixBegin,fixed,dense);
                 if (ordered)
                 {
-                    slotOrder.resize(total);
-                    slotKeys.resize(total);
+                    const bool movedTail = !geometryChanged && dynamic != previousDynamicCount &&
+                        total > dynamic && oldSize == previousDynamicCount + (total-dynamic) &&
+                        !(disabled & Protocol::PerfDisable::StableVisibility);
+                    if (movedTail)
+                    {
+                        // Footprints are independent of slot IDs and actor order.
+                        // Recheck descriptors and material bindings even on a hit.
+                        reuseFootprints = sameKeys && sameLayout && !staticDiffuseChanged &&
+                            !newBottoms && !pageUpload && !evicted && placedInstances + previousStaticPins == oldSize;
+                        MoveWorldSlots(slotOrder,slotKeys,previousDynamicCount,dynamic);
+                        ++shiftedTails;
+                    }
+                    else
+                    {
+                        slotOrder.resize(total);
+                        slotKeys.resize(total);
+                    }
                     assigned.resize(total);
                     OrderRange(0,dynamic,0,(std::min)(previousDynamicCount,oldSize),false);
                     if (reuseStatic) ++staticReuses;
-                    if (!sameTail)
+                    if (!sameTail && !movedTail)
                     {
                         OrderRange(dynamic,total,previousDynamicCount,oldSize,true);
                         staticPacket.assign(fixed,fixed+(total-dynamic));
@@ -3447,10 +3516,13 @@ namespace DxrScene
                 reflectors[0].clear();
                 media[0] = false;
                 staticStorefronts = staticEmissives = 0;
-                staticDiffuse.reset();
-                footprints.clear();
-                fixedReceivers.valid=false;
-                gridCached = false;
+                if (!reuseFootprints)
+                {
+                    staticDiffuse.reset();
+                    footprints.clear();
+                    fixedReceivers.valid=false;
+                    gridCached = false;
+                }
             }
             glassBounds[1].clear();
             emissionControls.Begin(reuseStatic);
@@ -3485,7 +3557,7 @@ namespace DxrScene
                 // A normal-only page never replaces the parent's shadow geometry.
                 // Keep one key for the unmodified placement. Displaced covers
                 // still hash the actual geometry, including all page IDs.
-                if (i >= dynamic && !(canonical && role==1))
+                if (!reuseFootprints && i >= dynamic && !(canonical && role==1))
                 {
                     auto physical = instance;
                     if (canonical && role==3) physical.SetCameraVisible(true);
@@ -3586,15 +3658,22 @@ namespace DxrScene
                         old.AccelerationStructure != desc.AccelerationStructure;
                 }
                 const bool replaced = comparable && previousMeshes[placed] != instance.Id;
-                const bool different = !comparable || replaced || std::memcmp(&previousDescs[placed], &desc, sizeof(desc));
+                // Recompute subset offsets when the actor count changes,
+                // but upload only changed descriptors. An exposed slot may
+                // contain padding in an older rotating buffer.
+                const bool exposed = placed >= placedInstances;
+                const bool different = exposed || replaced || std::memcmp(&previousDescs[placed],&desc,sizeof(desc));
                 previousMeshes[placed] = instance.Id;
+                if (different)
+                {
+                    blockRevision[placed / DescsPerBlock] = revision;
+                    if (exposed || std::memcmp(reinterpret_cast<const uint8_t*>(&previousDescs[placed])+48,
+                        reinterpret_cast<const uint8_t*>(&desc)+48,16))
+                        tailRevision[placed / DescsPerBlock] = revision;
+                }
                 if (comparable && different)
                 {
                     ++changed;
-                    blockRevision[placed / DescsPerBlock] = revision;
-                    if (std::memcmp(reinterpret_cast<const uint8_t*>(&previousDescs[placed])+48,
-                        reinterpret_cast<const uint8_t*>(&desc)+48,16))
-                        tailRevision[placed / DescsPerBlock] = revision;
                     const auto oldMask = previousDescs[placed].InstanceMask;
                     if (oldMask != desc.InstanceMask)
                     {
@@ -3854,7 +3933,9 @@ namespace DxrScene
             if (comparable)
                 for (uint32_t i = count; i < placedInstances; ++i)
                     subsetBlocks[i/64].Adjust(previousDescs[i].InstanceMask,-1);
-            if (!comparable || count != placedInstances)
+            // A dense packet can still lose placements after admission.
+            // In that case the subset accounting above used the old layout.
+            if (comparable && count != placedInstances)
             {
                 blockRevision.fill(revision);
                 tailRevision.fill(revision);

@@ -43,6 +43,15 @@ DXR_SHARED DXR_UINT ClusterWords(DXR_UINT header, bool primary)
     return (header >> (primary ? 8u : 0u)) & 255u;
 }
 
+// A 6x6 tile includes a one-cell halo. Each tap contributes only to
+// owners whose 3x3 neighbourhood contains it. Owners use row-major bits.
+DXR_SHARED DXR_UINT ResolveOwners(DXR_UINT x, DXR_UINT y)
+{
+    DXR_UINT columns = ((7u << x) >> 2u) & 15u;
+    DXR_UINT rows = (0xfffu << (4u * y)) >> 8u;
+    return (columns * 0x1111u) & rows;
+}
+
 // Return the row-major pixel inside an 8x8 group. Pack all sixteen
 // lighting owners together, starting with the four plane witnesses.
 DXR_SHARED DXR_UINT ClassifyPixel(DXR_UINT lane, DXR_UINT phase)

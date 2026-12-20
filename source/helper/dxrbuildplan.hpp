@@ -1,7 +1,9 @@
 #pragma once
 
 #include "renderer/scene.hpp"
+#include <algorithm>
 #include <array>
+#include <type_traits>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -53,6 +55,40 @@ namespace DxrScene
         constexpr bool Main(bool compact) const { return !compact || (build & World); }
     };
 
+    // Shift a byte-identical static suffix when the actor count changes.
+    // Both slot keys and input indices are in physical order. The common
+    // actor prefix stays in place. The caller rebuilds changed actor slots.
+    template<class Key>
+    void MoveWorldSlots(std::vector<uint32_t>& order, std::vector<Key>& keys,
+        uint32_t previous, uint32_t current)
+    {
+        static_assert(std::is_trivially_copyable_v<Key>);
+        const auto count = order.size() - previous;
+        const auto size = current + count;
+        if (current > previous)
+        {
+            order.resize(size);
+            keys.resize(size);
+        }
+        // Preserve absolute descriptor IDs in the intersection. Move only
+        // the displaced edge to the space freed at the opposite end.
+        const auto moved = (std::min)(count,size_t(current > previous ? current-previous : previous-current));
+        if (moved)
+        {
+            const size_t from = current > previous ? previous : previous + count - moved;
+            const size_t to = current > previous ? size - moved : current;
+            std::memmove(keys.data()+to,keys.data()+from,moved*sizeof(Key));
+            std::memmove(order.data()+to,order.data()+from,moved*sizeof(uint32_t));
+            for (size_t i = current; i < size; ++i)
+                order[i] = order[i] - previous + current;
+        }
+        if (current < previous)
+        {
+            order.resize(size);
+            keys.resize(size);
+        }
+    }
+
     struct PoseState
     {
         bool deform = false;
@@ -86,6 +122,8 @@ namespace DxrScene
             const uint8_t* palette;
             uint32_t bones;
             bool deform;
+            uint64_t offset = 0;
+            bool copy = true;
         };
         std::vector<Job> jobs;
         uint64_t uploadBytes = 0, scratchBytes = 0;
@@ -113,7 +151,7 @@ namespace DxrScene
         }
 
         template<class Keep>
-        void Prepare(bool weighted, Keep keep)
+        void Prepare(bool weighted, Keep keep, bool sharePalettes = true)
         {
             size_t count = 0;
             for (const auto& job : jobs)
@@ -128,8 +166,16 @@ namespace DxrScene
                     ++unweighted;
                 else
                 {
-                    jobs[count++] = job;
-                    uploadBytes += size;
+                    // Consecutive clothing pieces share the same rig. Bind the
+                    // same immutable upload range while retaining separate BLAS.
+                    auto& dst = jobs[count];
+                    dst = job;
+                    const bool share = sharePalettes && count && jobs[count-1].bones == job.bones &&
+                        !std::memcmp(jobs[count-1].palette,job.palette,size);
+                    dst.offset = share ? jobs[count-1].offset : uploadBytes;
+                    dst.copy = !share;
+                    if (!share) uploadBytes += size;
+                    ++count;
                     scratchBytes = ((scratchBytes + 255) & ~uint64_t(255)) + mesh.updateScratchBytes;
                 }
             }

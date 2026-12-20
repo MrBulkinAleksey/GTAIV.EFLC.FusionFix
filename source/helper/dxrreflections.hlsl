@@ -111,7 +111,7 @@ cbuffer NeeGuides : register(b1)
     float4 ripplePower[8];
     uint4 rippleCells[256];
     uint4 sprayMotion[8];
-    uint4 passOptions; // sharp reflection layer, fast lighting, light hierarchy, spray
+    uint4 passOptions; // sharp reflection layer, fast lighting, light hierarchy, optical and spray flags
     float4 lightNodes[256]; // min position / max power, max position / min inverse radius
     uint4 lightOrder[64];
     uint4 denseLightCells[2];
@@ -120,6 +120,7 @@ cbuffer NeeGuides : register(b1)
     float interiorFactor;
     uint changedCoverage;
     uint guideFeedback; // 0 off, 1 initialise, 2 consume previous frame
+    float reuseDistance;
     uint4 probeGeometry[64];
     EmissionBand emissionBands[16];
     NormalLayout normalLayouts[4];
@@ -4895,6 +4896,7 @@ bool ProbeInset(uint2 pixel, float3 direction, float reach, out RayDesc ray,
     contact = normal = oldCentre = oldNormal = 0.0;
     owner = 0u;
     tracked = false;
+    if (!(passOptions.w & 8u)) return false;
     uint2 tile = min(uint2(63,35),pixel*uint2(64,36)/renderSize);
     if (!(reflectorTiles[tile.y>>1u][(tile.y&1u)*2u+(tile.x>>5u)] & (1u<<(tile.x&31u)))) return false;
     RayDesc probe;
@@ -7479,9 +7481,11 @@ bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
 {
     const uint required = FlagLightingHistory | FlagHistoryValid | FlagDiffuseGI | 0x80000000u;
     if (changedCoverage || (flags & required) != required || !passOptions.y || (qualityFlags & 1048576u) ||
-        debugView || areaCount || dist < 12.0 || dist > 35.0) return false;
+        debugView || areaCount || dist < 12.0 || dist > reuseDistance) return false;
     const uint phase = (frame + (cell.x >> 3u) + 2u * (cell.y >> 3u)) % 5u;
     const bool adaptive = !(qualityFlags & 2097152u) && (flags & FlagAdaptive);
+    const bool distant = dist > 35.0;
+    if (distant && (!adaptive || phase != 0u)) return false;
     if (phase != 0u && !(phase == 2u && (adaptive || budgetPressure >= 0.5))) return false;
     int2 tile = int2(floor((EyePosition().xy + relative.xy - gridOrigin.xy) / 24.0));
     if (any(tile < 0) || any(tile >= 16)) return false;
@@ -7502,7 +7506,7 @@ bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
     {
         float noise = 0.006 + 0.04 * RadiancePeak(abs(recent.rgb));
         // Reserve the extra phase for converged patches away from penumbrae.
-        if (phase == 2u && budgetPressure < 0.5 &&
+        if ((distant || (phase == 2u && budgetPressure < 0.5)) &&
             (recent.a > noise*noise || (slow.a > 0.05 && slow.a < 0.55))) return false;
         if (recent.a > 4.0*noise*noise) return false;
     }
@@ -8624,8 +8628,8 @@ struct ResolveTap
 
 groupshared ResolveTap resolveTile[36];
 groupshared uint resolveActivity;
-static const uint ResolveNonzero = 1u;
-static const uint ResolveBright = 2u;
+// Low 16 bits select owners with nonzero corrections, high 16 select
+// owners with a potentially bright outlier. Flashes bypass this mask.
 
 ResolveTap LoadResolveTap(int2 cell)
 {
@@ -8662,10 +8666,11 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             resolveTile[lane] = tap;
             if (tap.valid && any(tap.delta != 0.0))
             {
-                activity = ResolveNonzero;
+                const uint owners = ResolveOwners(lane % 6u,lane / 6u);
+                activity = owners;
                 // The outlier limit below is at least 0.03. Include the
                 // entire border and leave a margin for float rounding.
-                if (RadiancePeak(tap.delta.rgb) >= 0.029) activity |= ResolveBright;
+                if (RadiancePeak(tap.delta.rgb) >= 0.029) activity |= owners << 16u;
             }
         }
         uint combined = WaveActiveBitOr(activity);
@@ -8706,7 +8711,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         float3 nearPoint = UnprojectRelative(float2(pixel)+0.5,0.0,opticalValid);
         opticalDir = normalize(nearPoint);
     }
-    [branch] if (opticalValid)
+    [branch] if ((passOptions.w & 12u) && opticalValid)
     {
         if (OpticalPrimary(id.xy,opticalDir,opticalReach,mirrorLight,mirrorGuide))
         {
@@ -8729,16 +8734,17 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const bool gi = (flags & (FlagDiffuseGI | FlagEmissive)) != 0u;
     const uint2 home = id.xy / 2u;
     const bool historyOwner = gi && (flags & FlagLightingHistory) && all(id.xy == LightingPixel(home));
-    const uint activity = tiled ? resolveActivity : (ResolveNonzero | ResolveBright);
+    const uint ownerBit = 1u << ((home.x & 3u) + 4u * (home.y & 3u));
+    const uint activity = tiled ? resolveActivity & (ownerBit | (ownerBit << 16u)) : 0xffffffffu;
     const uint flashes = FlashWordMask(relativePos);
     // Flashes use full-resolution receivers even on empty half-res tiles.
-    if (!(activity & ResolveNonzero) && !flashes)
+    if (!activity && !flashes)
     {
         if (historyOwner) previousLighting[home] = 0.0;
         litComposite[id.xy] = float4(lerp(source.rgb * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
         return;
     }
-    const bool checkOutliers = gi && (activity & ResolveBright);
+    const bool checkOutliers = gi && (activity >> 16u);
     const int2 localCell = int2((id.xy & 7u) >> 1u);
     const int firstTap = localCell.y * 6 + localCell.x;
     const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);

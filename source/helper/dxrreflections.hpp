@@ -114,7 +114,8 @@ namespace DxrReflections
     struct alignas(16) SceneExtras
     {
         float interiorFactor;
-        uint32_t changedCoverage, guideFeedback, padding;
+        uint32_t changedCoverage, guideFeedback;
+        float reuseDistance;
     };
     static_assert(sizeof(SceneExtras) == 16);
 
@@ -761,6 +762,9 @@ namespace DxrReflections
                 auto quantize = [](float x) { return std::isfinite(x) ? uint32_t(int(std::clamp(x, -10000.f, 10000.f) * 32.f)) : 0u; };
                 cb.qualityFlags = frame->Fx.Paint.DisabledQuality;
                 SceneExtras extras{};
+                // Both samples must be inside the unfaded lighting range.
+                // Keep a margin for the rotating subpixel and camera motion.
+                extras.reuseDistance = LightingReuseDistance(cb.budgetPressure,previousLightingPressure,travel);
                 extras.interiorFactor = std::clamp(frame->InteriorFactor, 0.0f, 1.0f);
                 if (deferred && !(cb.qualityFlags & 33554432u))
                 {
@@ -1115,7 +1119,7 @@ namespace DxrReflections
                 }
                 const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u,
                     surfaceLighting && fastLighting ? 1u : 0u, useTree ? 1u : 0u,
-                    (spray ? 1u : 0u) | (layers && layerHistory ? 2u : 0u) | (hasMedia ? 4u : 0u) };
+                    (spray ? 1u : 0u) | (layers && layerHistory ? 2u : 0u) | (hasMedia ? 4u : 0u) | (hasMirrors ? 8u : 0u) };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));
@@ -1444,8 +1448,12 @@ namespace DxrReflections
                     // The direct queue joins async integration before this transition.
                     if (cb.flags & F::Fog) TransitionLighting(cmd, froxels.Get(), true);
                     if (layers && layerHistory) UavBarrier(cmd,layerHistory.Get());
+                    if (queryHeap)
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 13);
                     cmd->SetPipelineState(psoResolve.Get());
                     cmd->Dispatch(gx, gy, 1);
+                    if (queryHeap)
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 14);
                     if (cb.flags & F::Fog) TransitionLighting(cmd, froxels.Get(), false);
                     if (surfaceLighting && previousLighting)
                     {
@@ -1470,7 +1478,7 @@ namespace DxrReflections
                 if (queryHeap)
                 {
                     if (lighting)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 13);
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 15);
                     cmd->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase, lighting ? TimestampsPerFrame : 8,
                         queryReadback.Get(), uint64_t(qBase) * sizeof(uint64_t));
                     targetAtSubmit[slot] = target;
@@ -1517,6 +1525,7 @@ namespace DxrReflections
                 lastWater = cb.waterFlags;
                 std::memcpy(waterForward, cb.worldToClip[3], sizeof(waterForward));
                 lastSampling = sampling;
+                previousLightingPressure = cb.budgetPressure;
                 lastPressure = cb.budgetPressure > 0;
                 lastFeedback = extras.guideFeedback != 0;
                 lastLightingEpoch = cb.cacheEpoch;
@@ -1552,7 +1561,7 @@ namespace DxrReflections
         uint32_t uploadedBindlessVersion[FrameSlots]{};
         uint32_t uploadedBindlessSlots[FrameSlots][Protocol::MaxBindlessTextures]{};
         bool bindlessInitialized[FrameSlots]{};
-        static constexpr UINT TimestampsPerFrame = 14;
+        static constexpr UINT TimestampsPerFrame = 16;
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
         static constexpr UINT64 RippleOffset = NeeOffset + sizeof(NeeCache::Data);
         static constexpr UINT64 OptionsOffset = RippleOffset + sizeof(Ripples::Data);
@@ -1690,6 +1699,7 @@ namespace DxrReflections
         double gpuMs[300]{}, budgetSum = 0;
         unsigned budgetSamples = 0;
         float pressure = 0, target = 0;
+        float previousLightingPressure = 1.f;
         bool lastPressure = false, lastFeedback = false;
         ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass, psoLighting, psoResolve;
         ComPtr<ID3D12PipelineState> psoDiffuseHits, psoShadeLighting;
@@ -2092,14 +2102,20 @@ namespace DxrReflections
                 const double tTemp = timingSumsMs[4] * inv;
                 const double tFilter = timingSumsMs[5] * inv;
                 const double tGlass = timingSumsMs[6] * inv;
+                // Keep the historical aggregate for comparisons. Slot 12
+                // includes the queue join, slot 14 includes output transitions.
+                const double tResolve = (timingSumsMs[12] + timingSumsMs[13] + timingSumsMs[14]) * inv;
                 const double tLighting = (timingSumsMs[7] + timingSumsMs[8] + timingSumsMs[9] +
-                    timingSumsMs[10] + timingSumsMs[11] + timingSumsMs[12]) * inv;
+                    timingSumsMs[10] + timingSumsMs[11]) * inv + tResolve;
                 log("DXR GPU (%u frames avg): total %.2f ms (trace %.2f, fill %.2f, temporal %.2f, filter %.2f, glass %.2f, lighting %.2f)",
                     timingSamples, tTrace + tFill + tTemp + tFilter + tGlass + tLighting, tTrace, tFill, tTemp, tFilter, tGlass, tLighting);
                 if (tLighting > 0)
                     log("DXR lighting GPU avg ms: probes %.2f, fog %.2f, surface %.2f, water %.2f, resolve %.2f (surface includes diffuse traversal %.2f)",
                         timingSumsMs[7] * inv, timingSumsMs[8] * inv, (timingSumsMs[9] + timingSumsMs[10]) * inv,
-                        timingSumsMs[11] * inv, timingSumsMs[12] * inv, timingSumsMs[9] * inv);
+                        timingSumsMs[11] * inv, tResolve, timingSumsMs[9] * inv);
+                if (tResolve > 0)
+                    log("DXR resolve GPU avg ms: join and setup %.3f, dispatch %.3f, output %.3f",
+                        timingSumsMs[12]*inv, timingSumsMs[13]*inv, timingSumsMs[14]*inv);
                 std::sort(gpuMs, gpuMs + timingSamples);
                 log("DXR GPU p95 %.2f ms p99 %.2f ms, target %.2f ms, pressure %.3f",
                     gpuMs[284], gpuMs[296], target, pressure);

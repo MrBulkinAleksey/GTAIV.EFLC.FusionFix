@@ -10,6 +10,14 @@
 
 namespace DxrReflections
 {
+    // One metre of slack for the rotating receiver and depth tolerance.
+    // Preserve the original 35 m limit at maximum pressure.
+    inline float LightingReuseDistance(float pressure, float previousPressure, float travelSquared)
+    {
+        const float previous = 65.f - 30.f * previousPressure - std::sqrt(travelSquared);
+        return std::clamp((std::min)(previous,65.f - 30.f * pressure) - 1.f,35.f,50.f);
+    }
+
     // Sparse cells index the submission, dense cells index the tree permutation.
     struct ShadowLightMasks
     {

@@ -34,6 +34,14 @@ namespace RenderScene
             if (slot < slots.size()) slots[slot] = {mesh,palette};
         }
 
+        // Preserve the actual last upload across a membership change, including
+        // skipped cadence frames. A recycled index alone never identifies a pose.
+        void Carry(size_t slot, const PublishedPoses& old, size_t prior, uint64_t mesh)
+        {
+            if (slot < slots.size() && prior < old.slots.size() && old.slots[prior].mesh == mesh)
+                slots[slot] = old.slots[prior];
+        }
+
         bool Matches(size_t slot, uint64_t mesh, const Palette& palette) const
         {
             if (slot >= slots.size() || slots[slot].mesh != mesh || !palette || palette->empty()) return false;

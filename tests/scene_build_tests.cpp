@@ -20,6 +20,39 @@ namespace
     constexpr auto KeepAll = [](uint64_t) { return true; };
 }
 
+TEST(scene_world_slot_permutation_survives_actor_arrivals_and_departures)
+{
+    std::vector<uint32_t> order{0,3,1,2};
+    std::vector<unsigned> keys{10,13,11,12};
+    DxrScene::MoveWorldSlots(order,keys,1,3);
+    CHECK(order.size() == 6 && order[0] == 0 && order[3] == 4 && order[4] == 5 && order[5] == 3);
+    CHECK(keys.size() == 6 && keys[0] == 10 && keys[3] == 12 && keys[4] == 13 && keys[5] == 11);
+    DxrScene::MoveWorldSlots(order,keys,3,0);
+    CHECK(order.size() == 3 && order[0] == 1 && order[1] == 2 && order[2] == 0);
+    CHECK(keys.size() == 3 && keys[0] == 12 && keys[1] == 13 && keys[2] == 11);
+    for (unsigned oldCount = 0; oldCount <= 9; ++oldCount)
+        for (unsigned current = 0; current <= 9; ++current)
+        {
+            std::vector<uint32_t> slots(oldCount+6), ids(oldCount+6);
+            for (unsigned j = 0; j < 6; ++j)
+            {
+                slots[oldCount+j] = oldCount + 5-j;
+                ids[oldCount+j] = 100+j;
+            }
+            DxrScene::MoveWorldSlots(slots,ids,oldCount,current);
+            unsigned seen = 0;
+            for (unsigned i = current; i < current+6; ++i)
+            {
+                CHECK(ids[i] >= 100 && ids[i] < 106);
+                if (ids[i] < 100 || ids[i] >= 106) continue;
+                seen |= 1u << (ids[i]-100);
+                CHECK(slots[i] == current + 105-ids[i]);
+                if (i >= oldCount && i < oldCount+6) CHECK(ids[i] == 100+i-oldCount);
+            }
+            CHECK(seen == 63u);
+        }
+}
+
 TEST(scene_pose_batch_filters_before_sizing_gpu_buffers)
 {
     Mesh a, b;
@@ -36,7 +69,7 @@ TEST(scene_pose_batch_filters_before_sizing_gpu_buffers)
     plan.Begin();
     plan.Queue(b,B,unused.data());
     plan.Queue(a,A,unused.data());
-    plan.Prepare(false,KeepAll);
+    plan.Prepare(false,KeepAll,false);
     CHECK(plan.jobs.size() == 2 && plan.uploadBytes == 2*3*48);
     CHECK(plan.scratchBytes == 512+257);
 }
@@ -63,6 +96,31 @@ TEST(scene_pose_batch_uses_final_write_and_drops_evicted_meshes)
     if (!plan.jobs.empty())
         CHECK(plan.jobs[0].target == &b && plan.jobs[0].palette == changed.data());
     CHECK(plan.uploadBytes == 3*48 && plan.scratchBytes == 257);
+}
+
+TEST(scene_pose_batch_shares_only_identical_palette_bytes)
+{
+    Mesh a, b, c;
+    auto first = a.pose;
+    first[48] = 1;
+    auto same = first;
+    auto other = first;
+    other.back() = 9;
+    auto third = A;
+    third.Id = 3;
+    DxrScene::PosePlan<Mesh> plan;
+    plan.Begin();
+    plan.Queue(a,A,first.data());
+    plan.Queue(b,B,same.data());
+    plan.Queue(c,third,other.data());
+    plan.Prepare(true,KeepAll);
+    CHECK(plan.jobs.size() == 3 && plan.uploadBytes == 2*3*48);
+    if (plan.jobs.size() == 3)
+    {
+        CHECK(plan.jobs[0].copy && !plan.jobs[1].copy && plan.jobs[2].copy);
+        CHECK(plan.jobs[0].offset == 0 && plan.jobs[1].offset == 0 && plan.jobs[2].offset == 3*48);
+        CHECK(plan.scratchBytes == 1024+257);
+    }
 }
 
 TEST(scene_deformation_updates_do_not_use_the_bone_mask)

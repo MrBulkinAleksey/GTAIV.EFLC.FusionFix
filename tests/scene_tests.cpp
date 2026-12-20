@@ -222,6 +222,20 @@ namespace
     };
 }
 
+TEST(scene_lod_warmup_bounds_work_and_discards_the_old_view)
+{
+    GtaIV::LodWarmup queue;
+    for (uint16_t i = 0; i < 53; ++i) queue.models.push_back(i);
+    unsigned expected = 0;
+    queue.Advance([&](uint16_t model) { CHECK(model == expected++); return true; });
+    CHECK(expected == 48);
+    queue.Advance([&](uint16_t model) { CHECK(model == 48); return false; });
+    CHECK(queue.cursor == 49);
+    queue.Begin();
+    queue.Advance([](uint16_t) { CHECK(false); return false; });
+    CHECK(queue.cursor == 0 && queue.models.empty());
+}
+
 TEST(scene_staged_pool_scan_rechecks_recycled_slots_and_unfinished_tail)
 {
     ScanPool pool;
@@ -298,6 +312,12 @@ TEST(scene_motion_reuses_only_uploaded_palettes_in_shared_slot_order)
     poses.Record(1,42,b);
     poses.Record(0,43,a);
     CHECK(poses.Matches(1,42,b) && poses.Matches(0,43,same));
+    RS::PublishedPoses<uint32_t> next;
+    next.Reset(3);
+    next.Carry(2,poses,1,42);
+    next.Carry(0,poses,1,43);
+    next.Carry(1,poses,UINT32_MAX,42);
+    CHECK(next.Matches(2,42,b) && !next.Matches(0,43,b) && !next.Matches(1,42,b));
     CHECK(!poses.Matches(1,42,a));
     poses.Reset(2);
     CHECK(!poses.Matches(1,42,b));
@@ -1302,6 +1322,31 @@ TEST(scene_cluster_keeps_fills_for_secondary_hits_and_windows_for_primary_shadow
     }
     masks.Build(lights,33,nullptr);
     CHECK(masks.sparse[1] == 1u && !masks.sparse[2] && !masks.dense[0]);
+}
+
+TEST(scene_stable_lighting_extension_respects_both_frames_and_camera_travel)
+{
+    using DxrReflections::LightingReuseDistance;
+    CHECK(LightingReuseDistance(0.f,0.f,0.f) == 50.f);
+    CHECK(LightingReuseDistance(1.f,0.f,0.f) == 35.f);
+    CHECK(LightingReuseDistance(0.f,1.f,0.f) == 35.f);
+    CHECK(LightingReuseDistance(0.f,0.5f,9.f) == 46.f);
+    CHECK(LightingReuseDistance(0.f,0.f,1024.f) == 35.f);
+}
+
+TEST(scene_resolve_activity_matches_all_owner_footprints_including_halo)
+{
+    for (unsigned y = 0; y < 6; ++y)
+        for (unsigned x = 0; x < 6; ++x)
+        {
+            unsigned mask = DxrReflections::ResolveOwners(x,y);
+            CHECK(mask && mask <= 0xffffu);
+            for (unsigned i = 0; i < 16; ++i)
+            {
+                unsigned u = i % 4, v = i / 4;
+                CHECK(bool(mask & (1u << i)) == (x >= u && x <= u+2 && y >= v && y <= v+2));
+            }
+        }
 }
 
 TEST(scene_classification_visits_each_pixel_and_groups_lighting_owners)
