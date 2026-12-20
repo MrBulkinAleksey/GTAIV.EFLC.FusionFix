@@ -34,6 +34,7 @@
 #include "renderer/acceleration.hpp"
 #include "effectorder.hpp"
 #include "dxrbuildplan.hpp"
+#include "dxropacity.hpp"
 #include "dxrglassbounds.hpp"
 #include "dxrlightbudget.hpp"
 #include "dxrinstance.hlsli"
@@ -1709,8 +1710,6 @@ namespace DxrScene
                 return true;
             };
 
-            // One 8x8, two-bit opacity map per slot. Each cell covers the full
-            // bilinear footprint, including wrap, so mixed cells always fall back.
             // Use this packet's fenced ring slot for both tables as well as
             // the pixel footprints. Keep a staging resource if the ring failed.
             ID3D12Resource* headers = nullptr;
@@ -1833,76 +1832,10 @@ namespace DxrScene
                             const uint8_t* mip0 = shared->TextureData + pixelsOffset;
                             const uint32_t bw = (record.Width + 3u) / 4u;
                             const uint32_t bh = (record.Height + 3u) / 4u;
-                            auto blockState = [&](uint32_t bx, uint32_t by) -> unsigned
+                            BuildOpacityMap(opacity,bw,bh,[&](uint32_t x, uint32_t y)
                             {
-                                const uint8_t* blk = mip0 + (size_t(by) * bw + bx) * blockBytes;
-                                if (bcFormat == Protocol::TextureFlags::Bc1)
-                                {
-                                    const uint16_t c0 = uint16_t(blk[0]) | (uint16_t(blk[1]) << 8);
-                                    const uint16_t c1 = uint16_t(blk[2]) | (uint16_t(blk[3]) << 8);
-                                    if (c0 > c1) return 2u;
-                                    uint32_t bits = uint32_t(blk[4]) | (uint32_t(blk[5]) << 8) |
-                                        (uint32_t(blk[6]) << 16) | (uint32_t(blk[7]) << 24);
-                                    unsigned st = 3u;
-                                    for (int k = 0; k < 16 && st; ++k, bits >>= 2)
-                                        st &= ((bits & 3u) == 3u) ? 1u : 2u;
-                                    return st;
-                                }
-                                if (bcFormat == Protocol::TextureFlags::Bc2)
-                                {
-                                    uint64_t a = 0;
-                                    std::memcpy(&a, blk, 8);
-                                    if (a == 0ull) return 1u;
-                                    if (a == ~0ull) return 2u;
-                                    return 0u;
-                                }
-                                const uint8_t a0 = blk[0], a1 = blk[1];
-                                uint64_t bits = 0;
-                                std::memcpy(&bits, blk + 2, 6);
-                                if (a0 == 255 && a1 == 255)
-                                {
-                                    for (int k = 0; k < 16; ++k, bits >>= 3)
-                                        if ((bits & 7u) == 6u) return 0u;
-                                    return 2u;
-                                }
-                                if (a0 == 0 && a1 == 0)
-                                {
-                                    for (int k = 0; k < 16; ++k, bits >>= 3)
-                                        if ((bits & 7u) == 7u) return 0u;
-                                    return 1u;
-                                }
-                                unsigned st = 3u;
-                                for (int k = 0; k < 16 && st; ++k, bits >>= 3)
-                                {
-                                    const unsigned c = unsigned(bits & 7u);
-                                    uint32_t alpha;
-                                    if (c == 0u) alpha = a0;
-                                    else if (c == 1u) alpha = a1;
-                                    else if (a0 > a1) alpha = ((8u - c) * a0 + (c - 1u) * a1 + 3u) / 7u;
-                                    else if (c == 6u) alpha = 0u;
-                                    else if (c == 7u) alpha = 255u;
-                                    else alpha = ((6u - c) * a0 + (c - 1u) * a1 + 2u) / 5u;
-                                    st &= alpha == 0u ? 1u : alpha == 255u ? 2u : 0u;
-                                }
-                                return st;
-                            };
-                            for (unsigned y = 0; y < 8; ++y)
-                                for (unsigned x = 0; x < 8; ++x)
-                                {
-                                    unsigned state = 3u;
-                                    const int y0 = int(y * bh / 8) - 1;
-                                    const int y1 = int(((y + 1) * bh + 7) / 8);
-                                    const int x0 = int(x * bw / 8) - 1;
-                                    const int x1 = int(((x + 1) * bw + 7) / 8);
-                                    for (int j = y0; state && j <= y1; ++j)
-                                        for (int i = x0; state && i <= x1; ++i)
-                                        {
-                                            const uint32_t u = uint32_t((i % int(bw) + int(bw)) % int(bw));
-                                            const uint32_t v = uint32_t((j % int(bh) + int(bh)) % int(bh));
-                                            state &= blockState(u, v);
-                                        }
-                                    opacity[y / 2] |= state << (2 * (x + 8 * (y & 1)));
-                                }
+                                return BlockOpacity(mip0 + (size_t(y)*bw + x)*blockBytes,bcFormat);
+                            });
                             publish(tex, dxgiFmt, static_cast<uint32_t>(payloadBytes), opacity);
                         }
                     }
@@ -1968,20 +1901,11 @@ namespace DxrScene
                                 bytes += 4u*std::max(1u,record.Width>>m)*std::max(1u,record.Height>>m);
 
                             uint32_t opacity[4]{};
-                            for (unsigned y=0;y<8;++y)
-                                for (unsigned x=0;x<8;++x)
-                                {
-                                    unsigned state=3;
-                                    for (int j=int(y*record.Height/8)-1;state && j<=int(((y+1)*record.Height+7)/8);++j)
-                                        for (int i=int(x*record.Width/8)-1;state && i<=int(((x+1)*record.Width+7)/8);++i)
-                                        {
-                                            const auto u=(i+int(record.Width))%int(record.Width);
-                                            const auto v=(j+int(record.Height))%int(record.Height);
-                                            const auto alpha=pixels[4*(v*record.Width+u)+3];
-                                            state &= alpha==0 ? 1u : alpha==255 ? 2u : 0u;
-                                        }
-                                    opacity[y/2] |= state << (2*(x+8*(y&1)));
-                                }
+                            BuildOpacityMap(opacity,record.Width,record.Height,[&](uint32_t x, uint32_t y)
+                            {
+                                const auto alpha = pixels[4*(y*record.Width + x) + 3];
+                                return alpha == 0 ? 1u : alpha == 255 ? 2u : 0u;
+                            });
                             publish(tex, texDesc.Format, bytes, opacity);
                         }
                     }

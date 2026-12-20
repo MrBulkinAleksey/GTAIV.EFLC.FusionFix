@@ -14,6 +14,7 @@
 #include "helper/dxrflags.hlsli"
 #include "helper/dxrglassbounds.hpp"
 #include "helper/dxrbuildplan.hpp"
+#include "helper/dxropacity.hpp"
 #include "helper/transmissionstudy.hpp"
 #include "helper/dxrspritegroups.hpp"
 #include "helper/effectorder.hpp"
@@ -44,6 +45,59 @@ static_assert(DxrReflections::DisableTemporalTile == RS::PerfDisable::TemporalTi
 static_assert(DxrReflections::DisableSignWeights == RS::PerfDisable::SignWeights);
 static_assert(DxrReflections::DisableLightingStores == RS::PerfDisable::LightingStores);
 static_assert(DxrReflections::DisableLightingTaps == RS::PerfDisable::LightingTaps);
+
+TEST(scene_opacity_selectors_handle_cutouts_and_solid_blocks)
+{
+    using DxrScene::BlockOpacity;
+    namespace T = RS::TextureFlags;
+    uint8_t block[16]{};
+    CHECK(BlockOpacity(block,T::Bc1) == 2u);
+    std::memset(block+4,255,4);
+    CHECK(BlockOpacity(block,T::Bc1) == 1u);
+    block[0] = 1;
+    CHECK(BlockOpacity(block,T::Bc1) == 2u);
+    for (unsigned i = 0; i < 16; ++i)
+    {
+        std::memset(block,0,sizeof(block));
+        const uint32_t selector = 3u << (2*i);
+        std::memcpy(block+4,&selector,4);
+        CHECK(BlockOpacity(block,T::Bc1) == 0u);
+        for (uint8_t alpha : {0,255})
+        {
+            block[0] = block[1] = alpha;
+            const uint64_t special = uint64_t(alpha ? 6u : 7u) << (3*i);
+            std::memcpy(block+2,&special,6);
+            CHECK(BlockOpacity(block,T::Bc3) == 0u);
+            const uint64_t same = uint64_t(alpha ? 7u : 6u) << (3*i);
+            std::memcpy(block+2,&same,6);
+            CHECK(BlockOpacity(block,T::Bc3) == (alpha ? 2u : 1u));
+        }
+    }
+    std::memset(block,255,8);
+    CHECK(BlockOpacity(block,T::Bc2) == 2u);
+    block[7] = 0;
+    CHECK(BlockOpacity(block,T::Bc2) == 0u);
+}
+
+TEST(scene_opacity_map_matches_wrapped_bilinear_footprints)
+{
+    for (int w : {1,2,7,8,11,32})
+        for (int h : {1,3,8,13,16})
+        {
+            auto state = [](unsigned x, unsigned y) { return x || y ? 2u : 1u; };
+            uint32_t words[4]{};
+            DxrScene::BuildOpacityMap(words,w,h,state);
+            for (int y = 0; y < 8; ++y)
+                for (int x = 0; x < 8; ++x)
+                {
+                    unsigned expected = 3u;
+                    for (int j = y*h/8-1; j <= ((y+1)*h+7)/8; ++j)
+                        for (int i = x*w/8-1; i <= ((x+1)*w+7)/8; ++i)
+                            expected &= state((i+w)%w,(j+h)%h);
+                    CHECK(((words[y/2] >> (2*(x+8*(y&1)))) & 3u) == expected);
+                }
+        }
+}
 
 TEST(scene_release_requires_room_for_one_overlapping_epoch)
 {
