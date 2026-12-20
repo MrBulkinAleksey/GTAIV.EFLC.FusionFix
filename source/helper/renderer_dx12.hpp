@@ -51,10 +51,10 @@ namespace RenderScene::DX12
         bool allowStableTop = true;
 
     public:
-        void SetAdapter(UINT vendor, UINT id, bool radv, const wchar_t* cacheFolder = nullptr)
+        void SetAdapter(UINT vendor, UINT id, bool radv, const wchar_t* cacheFolder = nullptr, TraceStartup* startup = nullptr)
         {
             allowStableTop = DxrScene::TopPlan::SupportsStableTop(vendor,id,radv);
-            pass.SetAdapter(vendor,id,radv,cacheFolder);
+            pass.SetAdapter(vendor,id,radv,cacheFolder,startup);
         }
         bool Ready() const { return Frame() && scene->HasTop(); }
         bool HasStorefronts() const { return Ready() && scene->HasStorefronts(); }

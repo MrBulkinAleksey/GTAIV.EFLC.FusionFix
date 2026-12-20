@@ -2910,8 +2910,9 @@ namespace
             device.adapter->GetDesc1(&adapterDesc);
             Log("Adapter: %ls", adapterDesc.Description);
             const bool radv = RenderScene::DX12::IsRadv(adapterDesc);
-            renderer.SetAdapter(adapterDesc.VendorId, adapterDesc.DeviceId, radv, L"FusionFix");
-            if (radv) Log("RADV: using direct DXR reflection shading without material queues");
+            renderer.SetAdapter(adapterDesc.VendorId, adapterDesc.DeviceId, radv, L"FusionFix", &shared.Trace);
+            if (shared.Trace.compact) Log("DXR recovery: using compact reflection shading for this session");
+            else if (radv) Log("RADV: using direct DXR reflection shading without material queues");
 
             // The runtimes are shipped in the game folder, next to vulkan.dll
             std::vector<std::wstring> searchPaths = { shared.GameDirectory, shared.PluginsDirectory };

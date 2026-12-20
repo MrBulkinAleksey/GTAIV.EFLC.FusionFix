@@ -15,6 +15,7 @@
 #include <thread>
 #include <unordered_map>
 #include "dxrpipelinecache.hpp"
+#include "renderer/trace_startup.hpp"
 
 namespace DxrReflections
 {
@@ -93,7 +94,7 @@ namespace DxrReflections
         template<size_t N>
         bool Poll(Pipeline& target, ID3D12Device5* device, ID3D12RootSignature* root,
             uint64_t adapter, uint64_t rootHash, D3D12_PIPELINE_STATE_FLAGS flags, void (*log)(const char*, ...),
-            const char* stage, const unsigned char (&code)[N])
+            const char* stage, const unsigned char (&code)[N], RenderScene::TraceStartup* trace)
         {
             if (target) return true;
             auto it = pending.find(code);
@@ -108,7 +109,7 @@ namespace DxrReflections
                     });
                 Job job([this, dev, rootHash,
                     signature = Microsoft::WRL::ComPtr<ID3D12RootSignature>(root),
-                    bytes = &code[0], flags, stage, log]
+                    bytes = &code[0], flags, stage, log, trace]
                 {
                     D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
                     desc.pRootSignature = signature.Get();
@@ -117,7 +118,11 @@ namespace DxrReflections
                     Result built{};
                     const auto start = GetTickCount64();
                     log("DXR driver begin %s (%zu bytes)", stage, N);
-                    const auto hr = cache.Create(dev.Get(), desc, rootHash, built.pipeline.GetAddressOf(), built.hit);
+                    HRESULT hr;
+                    {
+                        RenderScene::TraceBuildScope building(trace);
+                        hr = cache.Create(dev.Get(), desc, rootHash, built.pipeline.GetAddressOf(), built.hit);
+                    }
                     built.milliseconds = GetTickCount64() - start;
                     log("DXR driver end %s in %llu ms (0x%08lX)", stage, built.milliseconds, static_cast<unsigned long>(hr));
                     if (FAILED(hr))

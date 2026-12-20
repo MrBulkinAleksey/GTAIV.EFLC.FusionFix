@@ -2,6 +2,23 @@
 #include "helper/dxrbuildplan.hpp"
 #include "helper/dxremittercluster.hpp"
 #include "renderer/acceleration.hpp"
+#include "renderer/trace_startup.hpp"
+
+TEST(scene_abort_during_direct_trace_build_allows_one_compact_start)
+{
+    RenderScene::TraceStartup state{};
+    CHECK(!state.RetryCompact(3u,false));
+    {
+        RenderScene::TraceBuildScope build(&state);
+        CHECK(state.RetryCompact(3u,false));
+        CHECK(!state.RetryCompact(3u,true));
+        CHECK(!state.RetryCompact(0u,false));
+        CHECK(!state.RetryCompact(1460u,false));
+        state.compact = 1u;
+        CHECK(!state.RetryCompact(3u,false));
+    }
+    CHECK(state.building == 0u);
+}
 
 namespace
 {

@@ -37,10 +37,11 @@
 
 #include <cstdint>
 #include <cstddef>
+#include "renderer/trace_startup.hpp"
 
 namespace UpscalerProtocol
 {
-    constexpr uint32_t Version = 35;
+    constexpr uint32_t Version = 36;
     constexpr uint32_t EnvironmentSide = 256;
     constexpr uint32_t PathLength = 520;
 
@@ -259,6 +260,7 @@ namespace UpscalerProtocol
         float Environment[8]; // capture centre + age in frames plus one (zero absent), projected XY basis
         uint32_t HasRtHudOverlay; // Evaluate: 2D HUD RGBA overlay was copied
         uint32_t CameraLayers; // CameraLayer flags for the independent camera.
+        RenderScene::TraceStartup Trace;
     };
 #pragma pack(pop)
 
@@ -266,7 +268,8 @@ namespace UpscalerProtocol
     static_assert(offsetof(Shared, WaitValue) % 8 == 0);
     static_assert(offsetof(Shared, TextureHandles) % 8 == 0);
     static_assert(offsetof(Shared, Progress) == 4228);
-    static_assert(sizeof(Shared) == 4272, "The layout must be identical in the x86 and x64 builds");
+    static_assert(offsetof(Shared, Trace) == 4272);
+    static_assert(sizeof(Shared) == 4280, "The layout must be identical in the x86 and x64 builds");
 
     inline const wchar_t* MappingSuffix = L".Mapping";
     inline const wchar_t* RequestSuffix = L".Request";

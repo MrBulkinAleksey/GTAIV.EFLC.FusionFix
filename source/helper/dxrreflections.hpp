@@ -216,11 +216,12 @@ namespace DxrReflections
     class Pass
     {
     public:
-        void SetAdapter(UINT vendor, UINT id, bool radv, const wchar_t* cacheFolder)
+        void SetAdapter(UINT vendor, UINT id, bool radv, const wchar_t* cacheFolder, Protocol::TraceStartup* startup)
         {
             compiler.SetCacheFolder(cacheFolder);
             adapterKey = (uint64_t(vendor) << 32) | id;
             directTrace = radv;
+            traceStartup = startup;
         }
 
         static void TransitionLighting(ID3D12GraphicsCommandList* cmd, ID3D12Resource* resource, bool read)
@@ -1675,6 +1676,7 @@ namespace DxrReflections
         static_assert(ConstantStride % 256 == 0);
 
         PipelineCompiler compiler;
+        Protocol::TraceStartup* traceStartup = nullptr;
         uint64_t adapterKey = 0, rootHash = 0;
         bool pipelinesPending = false;
         bool directTrace = false, compactTrace = false, coreReady = false, clearedReflection = false;
@@ -1874,9 +1876,10 @@ namespace DxrReflections
         }
 
         template<size_t N>
-        bool Pipeline(ComPtr<ID3D12PipelineState>& target, LogFunction log, const char* stage, const unsigned char (&code)[N])
+        bool Pipeline(ComPtr<ID3D12PipelineState>& target, LogFunction log, const char* stage, const unsigned char (&code)[N],
+            Protocol::TraceStartup* startup = nullptr)
         {
-            const bool ready = compiler.Poll(target, device, rootSig.Get(), adapterKey, rootHash, pipelineFlags, log, stage, code);
+            const bool ready = compiler.Poll(target, device, rootSig.Get(), adapterKey, rootHash, pipelineFlags, log, stage, code, startup);
             if (!ready) pipelinesPending = true;
             return ready;
         }
@@ -1898,13 +1901,14 @@ namespace DxrReflections
                     log("Optional DXR tile pipeline: %s", ex.what());
                 }
             }
+            if (traceStartup && traceStartup->compact) compactTrace = true;
             if (!compactTrace)
             {
                 try
                 {
                     // RADV startup can stall before the full Trace PSO returns.
                     // Keep the full material model and use ordinary light lists.
-                    if (directTrace) ready &= Pipeline(psoTrace, log, "DirectTrace", DxrDirectTraceShader);
+                    if (directTrace) ready &= Pipeline(psoTrace, log, "DirectTrace", DxrDirectTraceShader, traceStartup);
                     else ready &= Pipeline(psoTrace, log, "Trace", DxrTraceShader);
                 }
                 catch (const std::runtime_error& ex)

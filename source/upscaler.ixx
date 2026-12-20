@@ -1617,7 +1617,7 @@ namespace
         Protocol::Shared* shared = nullptr;
         uint32_t serial = 0;
 
-        bool Start(const std::filesystem::path& exe, const LUID& luid)
+        bool Start(const std::filesystem::path& exe, const LUID& luid, bool compact = false)
         {
             auto name = std::wstring(L"Local\\GTAIV.EFLC.FusionFix.Upscaler.") + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
 
@@ -1633,6 +1633,7 @@ namespace
 
             std::memset(shared, 0, sizeof(Protocol::Shared));
             shared->Version = Protocol::Version;
+            shared->Trace.compact = compact ? 1u : 0u;
             shared->GameProcessId = GetCurrentProcessId();
             shared->AdapterLuidLow = luid.LowPart;
             shared->AdapterLuidHigh = luid.HighPart;
@@ -1799,6 +1800,7 @@ namespace
     // Survives Lost(), which clears configuredBackend and thus resets suppressRt.
     bool retryWithoutDxr = false;
     bool retriedDxrStartup = false;
+    bool compactDxrStartup = false;
     bool firstEvaluation = false;
     bool firstDxrPending = false;
     constexpr DWORD StartupEvaluateTimeout = 8000;
@@ -1873,9 +1875,14 @@ namespace
         if (firstDxrPending)
         {
             firstDxrPending = false;
-            // A cold driver may have cached some pipelines before our watchdog
-            // fired. Retry once, only for this timeout, never for a crash.
-            if (!retriedDxrStartup && helper.shared && helper.shared->Progress == Protocol::EvaluateStage::Lighting &&
+            // An abort during DirectTrace creation cannot reach the in-process
+            // fallback. Never try that shader again in this session.
+            if (hasExitCode && helper.shared && helper.shared->Trace.RetryCompact(exitCode,retriedDxrStartup))
+            {
+                retriedDxrStartup = compactDxrStartup = true;
+                Log("Helper exited during DirectTrace creation. Retrying once with compact DXR reflections");
+            }
+            else if (!retriedDxrStartup && helper.shared && helper.shared->Progress == Protocol::EvaluateStage::Lighting &&
                 hasExitCode && exitCode == ERROR_TIMEOUT)
             {
                 retriedDxrStartup = true;
@@ -1912,7 +1919,7 @@ namespace
         generatedValue = 0;
         presentWindow = nullptr;    // went with the helper
         presentedValue = 0;
-        if (!helper.Start(HelperPath(), bridge->luid))
+        if (!helper.Start(HelperPath(), bridge->luid, compactDxrStartup))
         {
             Log("The helper could not be started: error %lu", GetLastError());
             helper.Stop(false);
@@ -2307,7 +2314,7 @@ export namespace Upscaler
 
             MoveFileExW(FusionLog::PathFor("UpscalerHelper").c_str(), FusionLog::PathFor("UpscalerHelperPreviousRun").c_str(),
                 MOVEFILE_REPLACE_EXISTING);
-            if (!helper.Start(HelperPath(), bridge->luid))
+            if (!helper.Start(HelperPath(), bridge->luid, compactDxrStartup))
             {
                 Log("The helper could not be started: error %lu", GetLastError());
                 helper.Stop(false);
