@@ -1868,35 +1868,6 @@ float4 ContactShadows_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     return float4(saturate(occlusion * fade * fCSIntensity), 0.0, 0.0, 1.0);
 }
 
-// Contact shadows marched at half size (SSRResultTex), brought up to full size: each of the four
-// half size pixels around this one weighs by how near it is, as bilinear filtering would, and
-// by how close the depth it marched from is to this pixel's, so a shadow on the ground does not
-// spread up a ped's leg or onto the wall behind a kerb. vec2InvViewportSize is the full size.
-float4 ContactUpsample_PS(float2 uv : TEXCOORD0) : COLOR0
-{
-    float z = LinearDepth(uv);
-    float2 halfSize = floor(0.5 / vec2InvViewportSize);
-    float2 p = uv * halfSize - 0.5;
-    float2 f = frac(p);
-    float2 base = (floor(p) + 0.5) / halfSize;
-    float sum = 0.0, weightSum = 0.0;
-    [unroll]
-    for (int y = 0; y < 2; ++y)
-    {
-        [unroll]
-        for (int x = 0; x < 2; ++x)
-        {
-            float2 tapUV = base + float2(x, y) / halfSize;
-            float bilinear = (x ? f.x : 1.0 - f.x) * (y ? f.y : 1.0 - f.y);
-            // The depth the half size pass read at that pixel's centre, as it read it.
-            float w = bilinear * (saturate(1.0 - abs(LinearDepth(tapUV) - z) / (z * 0.02)) + 1e-3);
-            sum += w * tex2Dlod(SSRResultTex, float4(tapUV, 0, 0)).r;
-            weightSum += w;
-        }
-    }
-    return float4(sum / max(weightSum, 1e-6), 0.0, 0.0, 1.0);
-}
-
 // Blends this frame's contact shadows (SSRResultTex, after smoothing) with last frame's
 // accumulation (SSRAccumTex), taken where the surface was last frame; a shadow lies on its
 // surface, so that is where it was. The history is clamped between the least and the most
@@ -2227,46 +2198,6 @@ float4 SSGI_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     return float4(gi, occlusion);
 }
 
-// Indirect light from half to full resolution, for deferred_lighting. Of the four half size
-// texels around a pixel, those whose depth is close to the pixel's weigh most, so light from
-// behind an object's outline does not spill onto it as bilinear filtering let it. The share of
-// the ambient it replaces (alpha) comes along. vec2InvViewportSize is the full size pixel.
-float4 GIUpsample_PS(float2 uv : TEXCOORD0) : COLOR0
-{
-    float rawDepth = tex2Dlod(DepthTex, float4(uv, 0, 0)).r;
-    if (rawDepth >= 0.9999)
-        return 0.0;
-    float z = DecodeDepth(rawDepth);
-
-    float2 halfTexel = vec2InvViewportSize * 2.0;
-    float2 pos = uv / halfTexel - 0.5;
-    float2 base = floor(pos);
-    float2 f = pos - base;
-    float4 sum = 0.0;
-    float weightSum = 0.0;
-    float4 nearest = 0.0;
-    float nearestDiff = 1e30;
-    static const float2 corners[4] = { float2(0.0, 0.0), float2(1.0, 0.0), float2(0.0, 1.0), float2(1.0, 1.0) };
-    [unroll]
-    for (int i = 0; i < 4; ++i)
-    {
-        float2 o = corners[i];
-        float2 tuv = (base + o + 0.5) * halfTexel;
-        float4 gi = tex2Dlod(SSRResultTex, float4(tuv, 0, 0));
-        float diff = abs(LinearDepth(tuv) - z);
-        float2 b = lerp(1.0 - f, f, o);
-        float w = b.x * b.y / (1.0 + diff / (0.02 * z + 0.02));
-        sum += gi * w;
-        weightSum += w;
-        if (diff < nearestDiff)
-        {
-            nearestDiff = diff;
-            nearest = gi;
-        }
-    }
-    return weightSum > 1e-3 ? sum / weightSum : nearest;
-}
-
 // Indirect light and contact shadows, both marched at half size, go through their smoothing, accumulation and
 // bringing up to full size together (FusedLightingPasses): each of these passes does for both what
 // SSRDenoise_PS, SSRTemporal_PS (fTemporalAnySurface 1) and GIUpsample_PS do for indirect light in SSRResultTex
@@ -2306,6 +2237,8 @@ GIContactOutput GIContactDenoise_PS(float2 uv : TEXCOORD0)
         float4 tapUV = float4(uv + taps[i] * radius, 0, 0);
         giSame = giSame && all(tex2Dlod(SSRResultTex, tapUV) == o.gi);
         contactSame = contactSame && tex2Dlod(ContactInTex, tapUV).r == o.contact.r;
+        if (!giSame && !contactSame)
+            break;
     }
     [branch]
     if (giSame && contactSame)
@@ -2393,16 +2326,22 @@ GIContactOutput GIContactTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
     return o;
 }
 
-// vec2InvViewportSize is the full size pixel here. The half size grid is ContactUpsample_PS's, the targets' own
-// size (half the full size, rounded down); GIUpsample_PS's, twice the full size pixel, is the same for an even width.
-GIContactOutput GIContactUpsample_PS(float2 uv : TEXCOORD0)
+// All three techniques use the same four half-resolution texel centres and
+// their full-resolution depths. The flags are constants at each entry point.
+GIContactOutput UpsampleLighting(float2 uv, bool giEnabled, bool contactEnabled)
 {
+    GIContactOutput o;
+    o.gi = 0.0;
+    o.contact = float4(0.0, 0.0, 0.0, 1.0);
     float rawDepth = tex2Dlod(DepthTex, float4(uv, 0, 0)).r;
+    if (rawDepth >= 0.9999)
+        return o;
     float z = DecodeDepth(rawDepth);
-    float2 halfSize = floor(0.5 / vec2InvViewportSize);
+    // Round the reconstructed full dimensions before integer division.
+    float2 halfSize = max(floor(0.5 / vec2InvViewportSize + 0.25), 1.0);
     float2 p = uv * halfSize - 0.5;
     float2 f = frac(p);
-    float2 base = (floor(p) + 0.5) / halfSize;
+    float2 base = floor(p);
 
     float4 giSum = 0.0, nearest = 0.0;
     float giWeightSum = 0.0, nearestDiff = 1e30;
@@ -2413,28 +2352,52 @@ GIContactOutput GIContactUpsample_PS(float2 uv : TEXCOORD0)
         [unroll]
         for (int x = 0; x < 2; ++x)
         {
-            float2 tapUV = base + float2(x, y) / halfSize;
+            float2 tapUV = (clamp(base + float2(x, y), 0.0, halfSize - 1.0) + 0.5) / halfSize;
             float bilinear = (x ? f.x : 1.0 - f.x) * (y ? f.y : 1.0 - f.y);
             float diff = abs(LinearDepth(tapUV) - z);
-            float4 gi = tex2Dlod(SSRResultTex, float4(tapUV, 0, 0));
-            float wg = bilinear / (1.0 + diff / (0.02 * z + 0.02));
-            giSum += gi * wg;
-            giWeightSum += wg;
-            if (diff < nearestDiff)
+            if (giEnabled)
             {
-                nearestDiff = diff;
-                nearest = gi;
+                float4 gi = tex2Dlod(SSRResultTex, float4(tapUV, 0, 0));
+                float wg = bilinear / (1.0 + diff / (0.02 * z + 0.02));
+                giSum += gi * wg;
+                giWeightSum += wg;
+                if (diff < nearestDiff)
+                {
+                    nearestDiff = diff;
+                    nearest = gi;
+                }
             }
-            float wc = bilinear * (saturate(1.0 - diff / (z * 0.02)) + 1e-3);
-            contactSum += wc * tex2Dlod(ContactInTex, float4(tapUV, 0, 0)).r;
-            contactWeightSum += wc;
+            if (contactEnabled)
+            {
+                float wc = bilinear * (saturate(1.0 - diff / (z * 0.02)) + 1e-3);
+                float shadow = giEnabled ? tex2Dlod(ContactInTex, float4(tapUV, 0, 0)).r
+                                         : tex2Dlod(SSRResultTex, float4(tapUV, 0, 0)).r;
+                contactSum += wc * shadow;
+                contactWeightSum += wc;
+            }
         }
     }
 
-    GIContactOutput o;
-    o.gi = rawDepth >= 0.9999 ? 0.0 : (giWeightSum > 1e-3 ? giSum / giWeightSum : nearest);
-    o.contact = float4(contactSum / max(contactWeightSum, 1e-6), 0.0, 0.0, 1.0);
+    if (giEnabled)
+        o.gi = giWeightSum > 1e-3 ? giSum / giWeightSum : nearest;
+    if (contactEnabled)
+        o.contact.r = contactSum / max(contactWeightSum, 1e-6);
     return o;
+}
+
+float4 ContactUpsample_PS(float2 uv : TEXCOORD0) : COLOR0
+{
+    return UpsampleLighting(uv, false, true).contact;
+}
+
+float4 GIUpsample_PS(float2 uv : TEXCOORD0) : COLOR0
+{
+    return UpsampleLighting(uv, true, false).gi;
+}
+
+GIContactOutput GIContactUpsample_PS(float2 uv : TEXCOORD0)
+{
+    return UpsampleLighting(uv, true, true);
 }
 
 // Light scattering under the skin (separable screen space subsurface scattering, Jimenez et
