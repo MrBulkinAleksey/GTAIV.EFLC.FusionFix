@@ -12,6 +12,24 @@
 // CPU decisions shared by the live and offline DXR scene builders.
 namespace DxrScene
 {
+    // Both pinned-slot comparability and static reuse need the same byte
+    // comparison. Motion packets can bypass it entirely.
+    struct StaticTailMatch
+    {
+        bool checked = false, equal = false;
+
+        template<class Compare>
+        bool Matches(Compare compare)
+        {
+            if (!checked)
+            {
+                equal = compare();
+                checked = true;
+            }
+            return equal;
+        }
+    };
+
     // Attribute offsets are in words, GPU allocations and copies in bytes.
     // Repack only when reclaiming holes avoids allocating a larger buffer.
     struct AttributePlan

@@ -3441,10 +3441,15 @@ namespace DxrScene
             const bool sameLayout = detail.layout==detail.previousLayout;
             const bool motionPacket = sameKeys && shared->MotionOnly && sameLayout;
             const auto* fixed = prefixBegin + dynamic;
+            StaticTailMatch tail;
+            const auto compareTail = [&] {
+                return staticPacket.size() == total-dynamic &&
+                    (total == dynamic || !std::memcmp(staticPacket.data(),fixed,(total-dynamic)*sizeof(*fixed)));
+            };
             const bool pinnedTail = previousStaticPins && previousDynamicCount == dynamic &&
                 previousDescs.size() == total && placedInstances + previousStaticPins == total &&
                 staticPacket.size() == total-dynamic &&
-                (motionPacket || !std::memcmp(staticPacket.data(),fixed,(total-dynamic)*sizeof(*fixed)));
+                (motionPacket || tail.Matches(compareTail));
             const bool comparable = previousDescs.size() == total && !residentMeta.empty() &&
                 (placedInstances == total || pinnedTail);
             // Compaction can move a BLAS without changing its mesh ID. A
@@ -3468,8 +3473,7 @@ namespace DxrScene
                 // Texture uploads may invalidate metadata without changing
                 // any input slots. Keep the permutation in that case too.
                 // Moving actors can change the prefix length without changing the world.
-                geometryChanged = staticPacket.size() != total-dynamic ||
-                    (total > dynamic && std::memcmp(staticPacket.data(),fixed,(total-dynamic)*sizeof(*fixed)) != 0);
+                geometryChanged = !tail.Matches(compareTail);
                 const bool sameTail = ordered && oldSize == total && previousDynamicCount == dynamic &&
                     total > dynamic && !geometryChanged;
                 reuseStatic = sameKeys && sameTail && comparable && !newBottoms && !pageUpload && !staticDiffuseChanged && !evicted &&

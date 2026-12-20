@@ -20,6 +20,20 @@ namespace
     constexpr auto KeepAll = [](uint64_t) { return true; };
 }
 
+TEST(scene_static_tail_comparison_is_lazy_and_caches_mismatches_too)
+{
+    for (bool same : {false,true})
+    {
+        DxrScene::StaticTailMatch tail;
+        unsigned calls = 0;
+        auto compare = [&] { ++calls; return same; };
+        CHECK(!tail.checked);
+        CHECK(tail.Matches(compare) == same);
+        CHECK(tail.Matches(compare) == same);
+        CHECK(calls == 1);
+    }
+}
+
 TEST(scene_attribute_growth_copies_only_the_old_prefix_and_preserves_offsets)
 {
     using Plan = DxrScene::AttributePlan;
