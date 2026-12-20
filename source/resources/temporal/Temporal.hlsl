@@ -114,36 +114,6 @@ float4 PS_Velocity(VelocityOut i, out float depth : DEPTH) : COLOR0
 }
 
 // ---------------------------------------------------------------------------------------------
-// Previous bone upload: one point per texel
-
-struct BoneWriteVertex
-{
-    float4 Position : POSITION;
-    float4 Value    : TEXCOORD0;
-};
-
-struct BoneWriteOut
-{
-    float4 Position : POSITION;
-    float4 Value    : TEXCOORD0;
-    float  Size     : PSIZE;
-};
-
-BoneWriteOut VS_BoneWrite(BoneWriteVertex i)
-{
-    BoneWriteOut o;
-    o.Position = i.Position;
-    o.Value = i.Value;
-    o.Size = 1.0;
-    return o;
-}
-
-float4 PS_BoneWrite(float4 value : TEXCOORD0) : COLOR0
-{
-    return value;
-}
-
-// ---------------------------------------------------------------------------------------------
 // Camera motion vectors, reprojected from the depth buffer, and in the same pass the depth for the resolve, DLSS
 // and FSR: the standard [0, 1] depth of a perspective projection, from the logarithmic one, taken like the motion
 // vectors before transparent geometry is drawn

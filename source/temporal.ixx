@@ -25,8 +25,6 @@ import inireload;
 #define IDR_TEMPORAL_VS_RIGID           3001
 #define IDR_TEMPORAL_VS_SKINNED         3002
 #define IDR_TEMPORAL_PS_VELOCITY        3003
-#define IDR_TEMPORAL_VS_BONEWRITE       3004
-#define IDR_TEMPORAL_PS_BONEWRITE       3005
 #define IDR_TEMPORAL_PS_CAMERA          3006
 #define IDR_TEMPORAL_PS_RESOLVE         3007
 #define IDR_TEMPORAL_PS_OPAQUE_LUMA     3009
@@ -300,8 +298,6 @@ public:
     static inline IDirect3DVertexShader9* VelocityRigidVS = nullptr;
     static inline IDirect3DVertexShader9* VelocitySkinnedVS = nullptr;
     static inline IDirect3DPixelShader9* VelocityPS = nullptr;
-    static inline IDirect3DVertexShader9* BoneWriteVS = nullptr;
-    static inline IDirect3DPixelShader9* BoneWritePS = nullptr;
     static inline IDirect3DPixelShader9* CameraMotionPS = nullptr;
     static inline IDirect3DPixelShader9* ResolvePS = nullptr;
     static inline IDirect3DPixelShader9* OpaqueLumaPS = nullptr;
@@ -312,13 +308,12 @@ public:
     static inline IDirect3DVertexShader9* PlayerShadowRigidVS = nullptr;
     static inline IDirect3DVertexShader9* PlayerShadowSkinnedVS = nullptr;
     static inline IDirect3DPixelShader9* PlayerShadowPS = nullptr;
-    static inline IDirect3DVertexDeclaration9* BoneWriteDecl = nullptr;
     static inline IDirect3DTexture9* PlayerShadowTex = nullptr;
     static inline IDirect3DSurface9* PlayerShadowDS = nullptr;
 
     static bool ObjectShadersLoaded()
     {
-        return VelocityRigidVS && VelocitySkinnedVS && VelocityPS && BoneWriteVS && BoneWritePS && BoneWriteDecl;
+        return VelocityRigidVS && VelocitySkinnedVS && VelocityPS;
     }
 
     static void LoadShaders(IDirect3DDevice9* pDevice)
@@ -344,8 +339,6 @@ public:
         loadCompiledShader(IDR_TEMPORAL_VS_RIGID, VelocityRigidVS);
         loadCompiledShader(IDR_TEMPORAL_VS_SKINNED, VelocitySkinnedVS);
         loadCompiledShader(IDR_TEMPORAL_PS_VELOCITY, VelocityPS);
-        loadCompiledShader(IDR_TEMPORAL_VS_BONEWRITE, BoneWriteVS);
-        loadCompiledShader(IDR_TEMPORAL_PS_BONEWRITE, BoneWritePS);
         loadCompiledShader(IDR_TEMPORAL_PS_CAMERA, CameraMotionPS);
         loadCompiledShader(IDR_TEMPORAL_PS_RESOLVE, ResolvePS);
         loadCompiledShader(IDR_TEMPORAL_PS_OPAQUE_LUMA, OpaqueLumaPS);
@@ -356,17 +349,6 @@ public:
         loadCompiledShader(IDR_TEMPORAL_VS_PLAYER_RIGID, PlayerShadowRigidVS);
         loadCompiledShader(IDR_TEMPORAL_VS_PLAYER_SKINNED, PlayerShadowSkinnedVS);
         loadCompiledShader(IDR_TEMPORAL_PS_PLAYER_SHADOW, PlayerShadowPS);
-
-        if (!BoneWriteDecl)
-        {
-            D3DVERTEXELEMENT9 elements[] =
-            {
-                { 0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
-                { 0, 16, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
-                D3DDECL_END()
-            };
-            pDevice->CreateVertexDeclaration(elements, &BoneWriteDecl);
-        }
 
         IDirect3D9* d3d = nullptr;
         if (pDevice->GetDirect3D(&d3d) == S_OK && d3d)
