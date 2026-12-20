@@ -206,7 +206,7 @@ Both renderers use the exact diffuse names in `source/includes/surface_catalog.h
 
 A single diffuse can use different packed specular maps. Deferred shaders use `specMapIntMask` (c73) and DXR reads the same parameter when collecting the mesh. On an atlas surface, a brighter selected channel reduces dry roughness by up to 0.04 in DXR and increases deferred gloss by up to 0.0125. DXR skips this variation on coarse rays, missing maps and masks without a unique unit channel. The inspector reports `atlas-spec-R/G/B` for the channels selected across the model. For example, inspect model 7316 in Alderney with the road and pavement in view. Check the actual sampler and c73 per draw when comparing channels.
 
-Each 256-square procedural slice contains two slopes, roughness variation and relief. D3D9 binds a wrapping mip chain on s13. DXR stores the four slices together after the texture and opacity tables. Both use four repeats per diffuse UV and fade detail between 12 and 28 metres. DXR skips the extra fetch for coarse rays. The deferred rain pass still uses its existing film and puddle model. The wet column applies to rebuilt ray hits.
+Each 256-square procedural slice contains two slopes, roughness variation and relief. D3D9 binds a wrapping mip chain on s13. DXR stores the four slices together after the texture metadata table. Both use four repeats per diffuse UV and fade detail between 12 and 28 metres. DXR skips the extra fetch for coarse rays. The deferred rain pass still uses its existing film and puddle model. The wet column applies to rebuilt ray hits.
 
 Compare the same road, kerb and wall in regular view and DXR reflection albedo view (1). The material inspector reports atlas families present on the selected model. Check that lane markings, drainage grates and advertisements retain their original colours. Use mode 1 to compare the dry surface and wet film and inspect distant surfaces for shimmer.
 
@@ -226,7 +226,7 @@ At night, hold the camera still near two headlights and a traffic signal. Check 
 3. Pick one source and one model, change them, save each, reload and verify persistence. Check an overnight interval and replay a named cutscene twice.
 4. Compare smoke and sparks in reflections with their native draws. Captured lit sprite batches use geometric billboard extents and procedural falloff. Dynamic buffers require a warm-up draw and a bounded streaming write. Other effects can still use light proxies. Set RayTracingParticleStreams to 0 under REFLECTIONS and restart to isolate buffer capture issues.
 5. Check water impulses, wakes and the reflection of a moving vehicle. Inspect windows while strafing. The two targets track reflected hit depth separately from receiver depth.
-6. Check the helper's opacity map log and the scene inspector. With recent headers and DXR 1.2 the helper can use uniform triangle indices. Mixed coverage uses shader evaluation. Compare foliage silhouettes, frame time and mesh rejection counts with a DXR 1.1 device.
+6. Check the helper's opacity map log and the scene inspector. With recent headers and DXR 1.2 the helper can use uniform triangle indices. Coverage must agree through mip level two for both the shader shortcut and hardware micromaps. Mixed coverage uses shader evaluation. Compare foliage silhouettes, frame time and mesh rejection counts with a DXR 1.1 device.
 
 ## Vehicle glass reflected in paint
 

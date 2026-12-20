@@ -260,9 +260,11 @@ DXR_SHARED DXR_UINT LocalShadowKey(DXR_UINT low, DXR_UINT high, DXR_UINT index)
 
 // Keep small masked features sharp and cap the footprint at a 4x4
 // texel area. Invalid or absent density falls back to the base level.
+static DXR_SHARED const DXR_UINT MaxCutoutMip = 2u;
+
 DXR_SHARED float CutoutLod(float projected)
 {
-    return !(projected > 0.5f) ? 0.0f : projected >= 2.5f ? 2.0f : projected - 0.5f;
+    return !(projected > 0.5f) ? 0.0f : projected >= MaxCutoutMip + 0.5f ? float(MaxCutoutMip) : projected - 0.5f;
 }
 
 static DXR_SHARED const DXR_UINT LightFlagSpot = 1u;

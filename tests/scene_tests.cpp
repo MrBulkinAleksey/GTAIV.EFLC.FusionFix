@@ -183,6 +183,42 @@ TEST(scene_opacity_map_matches_wrapped_bilinear_footprints)
         }
 }
 
+TEST(scene_opacity_requires_agreement_through_the_last_cutout_mip)
+{
+    namespace T = RS::TextureFlags;
+    RS::TextureRecord bc{1,8,8,T::Bc1 | (4u << T::MipShift)};
+    uint8_t chain[32+8+8+8]{};
+    uint32_t words[4]{};
+    std::memset(chain+48+4,255,4); // level 3 is outside the cutout filter
+    DxrScene::BuildTextureOpacity(words,bc,chain,4);
+    for (auto word : words) CHECK(word == 0xaaaaaaaau);
+    std::memset(chain+40+4,255,4); // level 2 disagrees with the base
+    DxrScene::BuildTextureOpacity(words,bc,chain,4);
+    for (auto word : words) CHECK(!word);
+
+    RS::TextureRecord rgba{1,32,1,0};
+    uint8_t pixels[32*4];
+    std::memset(pixels,255,sizeof(pixels));
+    pixels[29*4+3] = 0; // wrapped neighbour at level 2
+    DxrScene::BuildTextureOpacity(words,rgba,pixels,1);
+    CHECK((words[0] & 3u) == 2u);
+    DxrScene::BuildTextureOpacity(words,rgba,pixels,6);
+    CHECK((words[0] & 3u) == 0u && ((words[0] >> 8) & 3u) == 2u);
+}
+
+TEST(scene_opacity_wraps_non_aligned_compressed_mip_edges)
+{
+    for (unsigned width : {1u,2u,5u,6u,11u,32u,65u})
+        for (unsigned x=0; x<8; ++x)
+        {
+            const auto span = DxrScene::OpacityInterval(x,width,0,true);
+            const auto blocks = (width+3)/4;
+            CHECK(span.count <= blocks && span.first < blocks);
+            for (auto i = width + x*width/8-1; i <= width + ((x+1)*width+7)/8; ++i)
+                CHECK(((i % width)/4 + blocks - span.first) % blocks < span.count);
+        }
+}
+
 TEST(scene_release_requires_room_for_one_overlapping_epoch)
 {
     using DxrScene::CanDeferSceneRelease;

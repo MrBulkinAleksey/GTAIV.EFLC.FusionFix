@@ -1832,23 +1832,7 @@ namespace DxrScene
                     bytes = entry.bytes;
                     for (UINT m = copies; m < desc.MipLevels; ++m)
                         bytes += 4u*std::max(1u,record.Width>>m)*std::max(1u,record.Height>>m);
-                    if (bc)
-                    {
-                        const uint32_t blockBytes = bc == Protocol::TextureFlags::Bc1 ? 8u : 16u;
-                        const uint32_t bw = record.Width / 4u;
-                        BuildOpacityMap(header.opacity,bw,record.Height / 4u,[&](uint32_t x, uint32_t y)
-                        {
-                            return BlockOpacity(pixels + (size_t(y)*bw + x)*blockBytes,bc);
-                        });
-                    }
-                    else
-                    {
-                        BuildOpacityMap(header.opacity,record.Width,record.Height,[&](uint32_t x, uint32_t y)
-                        {
-                            const auto alpha = pixels[4*(y*record.Width + x) + 3];
-                            return alpha == 0 ? 1u : alpha == 255 ? 2u : 0u;
-                        });
-                    }
+                    BuildTextureOpacity(header.opacity,record,pixels,desc.MipLevels);
                 }
                 else ++failedTextureUploads;
                 staticTexturesChanged |= staticTextures[index];
