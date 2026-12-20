@@ -3257,7 +3257,7 @@ namespace
         bool failed[SurfaceAtlas::Count]{};
         IDirect3DBaseTexture9* previous = nullptr;
         bool active = false, samplerSaved = false;
-        std::vector<uint32_t> pixels;
+        const uint32_t* pixels = nullptr;
         static constexpr DWORD stage = 13;
         static constexpr D3DSAMPLERSTATETYPE states[] = { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV,
             D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_SRGBTEXTURE, D3DSAMP_MAXMIPLEVEL, D3DSAMP_MIPMAPLODBIAS };
@@ -3268,7 +3268,7 @@ namespace
             using namespace SurfaceAtlas;
             if (slices[index] || failed[index]) return slices[index];
             failed[index] = true;
-            if (pixels.empty()) return nullptr;
+            if (!pixels) return nullptr;
             IDirect3DTexture9* texture = nullptr;
             if (FAILED(real->CreateTexture(Side,Side,Levels,0,D3DFMT_A8R8G8B8,D3DPOOL_MANAGED,&texture,nullptr))) return nullptr;
             unsigned offset = index * SliceWords;
@@ -3282,7 +3282,7 @@ namespace
                 }
                 const unsigned n = Side >> level;
                 for (unsigned y = 0; y < n; ++y)
-                    std::memcpy(static_cast<uint8_t*>(lock.pBits)+y*lock.Pitch, pixels.data()+offset+y*n, n*4);
+                    std::memcpy(static_cast<uint8_t*>(lock.pBits)+y*lock.Pitch, pixels+offset+y*n, n*4);
                 texture->UnlockRect(level);
                 offset += n*n;
             }
@@ -8857,9 +8857,7 @@ namespace
                 ReadMaterialRules(ini);
                 if (atlasMode)
                 {
-                    atlasSampler.pixels.resize(SurfaceAtlas::Bytes / 4);
-                    for (unsigned i = 0; i < SurfaceAtlas::Count; ++i)
-                        SurfaceAtlas::Generate(i, atlasSampler.pixels.data() + i * SurfaceAtlas::SliceWords);
+                    atlasSampler.pixels = SurfaceAtlas::Pixels().data();
                     CRenderPhaseDeferredLighting_SceneToGBuffer::OnAfterBuildRenderList() += []()
                     {
                         auto* cb = new T_CB_Generic_NoArgs([]() { atlasSampler.EndPass(); });

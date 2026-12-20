@@ -94,4 +94,18 @@ namespace SurfaceAtlas
             dst = next;
         }
     }
+
+    // One immutable copy per process, shared by texture uploads and relief
+    // sampling. Keep it across device resets and helper scene rebuilds.
+    inline const std::vector<uint32_t>& Pixels()
+    {
+        static const auto pixels = []
+        {
+            std::vector<uint32_t> data(SliceWords*Count);
+            for (unsigned i = 0; i < Count; ++i)
+                Generate(i,data.data()+i*SliceWords);
+            return data;
+        }();
+        return pixels;
+    }
 }

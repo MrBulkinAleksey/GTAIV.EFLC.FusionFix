@@ -50,47 +50,15 @@ float4 SampleTextureRGBA(uint slot, float2 uv)
     return SampleTextureRGBALod(slot, uv, 0.0);
 }
 
-// Four independent wrapping A8R8G8B8 mip chains after the opacity table.
-// The UV repeat matches s13 in the deferred world shaders.
-float4 DetailLevel(uint id, float2 uv, uint level)
-{
-    uint side = 256u >> level;
-    uint start = SurfaceAtlasOffset/4u + (id-1u)*87296u + (65536u - side*side)*4u/3u;
-    float2 coord = frac(uv * 4.0) * side - 0.5;
-    uint2 a = uint2(int2(floor(coord))) & (side-1u);
-    uint2 b = (a+1u) & (side-1u);
-    float2 w = frac(coord);
-    uint4 indices = uint4(a.x,b.x,a.x,b.x) + side*uint4(a.y,a.y,b.y,b.y);
-    float4 values[4];
-    [unroll] for (uint j = 0; j < 4; ++j)
-    {
-        uint p = texturePool.Load(4u*(start+indices[j]));
-        values[j] = float4((p>>16)&255u,(p>>8)&255u,p&255u,p>>24) / 255.0 - 0.5;
-    }
-    return lerp(lerp(values[0],values[1],w.x),lerp(values[2],values[3],w.x),w.y);
-}
-
+// Separate array slices let the sampler wrap and filter within a single
+// surface profile. Match the four UV repeats of the deferred s13 sampler.
 float4 SurfaceDetail(uint id, float2 uv, float distanceToEye, float4 gradients)
 {
-    bool projected = any(gradients != 0.0);
-    float major = length(gradients.xy), minor = length(gradients.zw);
-    float lod = projected ? clamp(log2(max(1.0,1024.0*max(minor,0.5*major))),0.0,4.0) :
-        min(4.0,floor(log2(max(1.0,distanceToEye*0.6))));
-    uint level = uint(lod);
-    bool split = major-minor >= max(0.25/1024.0,0.12*minor);
-    float2 delta = split ? gradients.xy * (0.25*saturate((major-minor)*1024.0)) : 0.0;
-    // Keep one bilinear decoder in DXIL for all footprints. Never fetch
-    // a second mip at integral LOD or the opposite tap on circular footprints.
-    uint taps = split ? 2u : 1u;
-    uint levels = frac(lod) > 0.0 ? 2u : 1u;
-    float4 result = 0.0;
-    [loop] for (uint j = 0u; j < levels*taps; ++j)
-    {
-        uint next = uint(j >= taps);
-        float weight = next ? frac(lod) : 1.0-frac(lod);
-        result += weight * DetailLevel(id,uv + ((j & 1u) ? delta : -delta),level+next);
-    }
-    return result / float(taps);
+    float3 coord = float3(uv*4.0,float(id-1u));
+    [branch] if (any(gradients != 0.0))
+        return surfaceAtlas.SampleGrad(anisoSampler,coord,gradients.xy*4.0,gradients.zw*4.0) - 0.5;
+    float lod = log2(max(1.0,distanceToEye*0.6));
+    return surfaceAtlas.SampleLevel(linearSampler,coord,lod) - 0.5;
 }
 
 float3 SampleTexturePool(uint slot, float2 uv)

@@ -167,12 +167,7 @@ static float DetailHeight(uint32_t profile,Protocol::Detail::V uv)
     if (!profile || profile>SurfaceAtlas::Count) return 0.f;
     // The existing atlas carries normalized contrast, not metric heights.
     // Use its low-frequency relief with small explicit amplitudes in metres.
-    static const auto atlas=[]{
-        std::vector<uint32_t> data(SurfaceAtlas::SliceWords*SurfaceAtlas::Count);
-        for (unsigned i=0;i<SurfaceAtlas::Count;++i)
-            SurfaceAtlas::Generate(i,data.data()+i*SurfaceAtlas::SliceWords);
-        return data;
-    }();
+    const auto& atlas = SurfaceAtlas::Pixels();
     constexpr float amplitude[]={0.003f,0.002f,0.006f,0.004f};
     const auto x=unsigned(int(std::floor(uv.x*256.f)))&63u;
     const auto y=unsigned(int(std::floor(uv.y*256.f)))&63u;

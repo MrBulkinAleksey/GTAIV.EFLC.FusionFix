@@ -109,8 +109,8 @@ namespace DxrScene
             uint32_t opacity[4];
         };
         static_assert(sizeof(TextureMeta) == TextureMetaStride && offsetof(TextureMeta,opacity) == TextureOpacityOffset);
-        static constexpr uint64_t TextureTableBytes = SurfaceAtlasOffset + SurfaceAtlas::Bytes;
-        static_assert(SurfaceAtlas::SliceWords == 87296 && SurfaceAtlas::Count == 4);
+        static constexpr uint64_t TextureTableBytes = TextureSlotCount * TextureMetaStride;
+        static_assert(SurfaceAtlas::Side == 256 && SurfaceAtlas::Count == 4 && SurfaceAtlas::Levels == 5);
         static_assert(Protocol::MaxBindlessTextures == Protocol::MaxTextureSlots);
         static_assert(Protocol::MaxTextureSlots == TextureSlotCount && std::has_single_bit(TextureSlotCount));
 
@@ -724,6 +724,7 @@ namespace DxrScene
         bool HasLodTransitions() const { return lodTransitions[0] || lodTransitions[1]; }
         bool HasStorefronts() const { return placedStorefronts != 0 && shared && shared->Result == Protocol::Status::Ready; }
         bool HasEmissive() const { return placedEmissive != 0 && shared && shared->Result == Protocol::Status::Ready; }
+        ID3D12Resource* SurfaceDetails() const { return atlasTexture.Get(); }
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
         uint32_t TexturePoolWords() const { return static_cast<uint32_t>(TextureTableBytes / 4); }
         uint32_t RasterDisabled() const { return shared->RasterDisabled; }
@@ -917,7 +918,8 @@ namespace DxrScene
         bool hardwareOpacity=false;
         std::unordered_map<uint64_t,uint32_t> opacitySlots;
         uint32_t failedTextureUploads = 0;
-        bool atlasUploaded = false;
+        ComPtr<ID3D12Resource> atlasTexture;
+        uint64_t atlasBytes = 0;
         std::vector<ComPtr<ID3D12Resource>> staging;
         struct RetiredResource
         {
@@ -1558,12 +1560,13 @@ namespace DxrScene
             metaBuffer = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             billboardBuffer = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::MaxBlasBudgetMiB);
-            // All 8192 texture slots (both BC1/BC2/BC3 and uncompressed RGBA8) live in bindless Texture2D resources;
-            // texturePool only stores headers, 8x8 opacity maps, and the procedural SurfaceAtlas (~1.5 MiB vs ~582 MiB).
+            // Material SRVs use the slot index directly. The table stores
+            // only the LOD scale and opacity bits.
 #ifdef FF_DXR_OMM
             hardwareOpacity=SupportsOpacityMaps(device.Get());
 #endif
-            atlasUploaded = false;
+            atlasTexture.Reset();
+            atlasBytes = 0;
             texturePool = Buffer(TextureTableBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             return true;
         }
@@ -1587,24 +1590,100 @@ namespace DxrScene
             list->ResourceBarrier(1, &barrier);
         }
 
+        // Source mip chains are tightly packed in D3D12 subresource order.
+        // Row padding and placement alignment belong only to the upload heap.
+        struct TextureFootprints
+        {
+            static constexpr UINT Capacity = SurfaceAtlas::Levels * SurfaceAtlas::Count;
+            static_assert(Capacity >= Protocol::MaxTextureMips);
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT layouts[Capacity];
+            UINT rows[Capacity];
+            UINT64 pitches[Capacity], bytes = 0;
+            UINT count;
+
+            TextureFootprints(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc, UINT subresources)
+                : count(subresources)
+            {
+                if (!count || count > Capacity) throw std::runtime_error("invalid DXR texture layout");
+                device->GetCopyableFootprints(&desc,0,count,0,layouts,rows,pitches,&bytes);
+            }
+
+            bool Fits(uint64_t sourceBytes) const
+            {
+                if (!bytes || bytes == UINT64_MAX) return false;
+                for (UINT m = 0; m < count; ++m)
+                {
+                    const uint64_t size = pitches[m]*rows[m];
+                    if (size > sourceBytes) return false;
+                    sourceBytes -= size;
+                }
+                return sourceBytes == 0;
+            }
+
+            void Write(uint8_t* mapped, const uint8_t* src) const
+            {
+                for (UINT m = 0; m < count; ++m)
+                {
+                    auto* row = mapped + layouts[m].Offset;
+                    if (pitches[m] == layouts[m].Footprint.RowPitch)
+                    {
+                        const size_t size = size_t(pitches[m])*rows[m];
+                        std::memcpy(row,src,size);
+                        src += size;
+                        continue;
+                    }
+                    for (UINT r = 0; r < rows[m]; ++r)
+                    {
+                        std::memcpy(row + size_t(r)*layouts[m].Footprint.RowPitch,src,size_t(pitches[m]));
+                        src += pitches[m];
+                    }
+                }
+            }
+
+            void Copy(ID3D12GraphicsCommandList* cmd, ID3D12Resource* tex, ID3D12Resource* upload, UINT64 offset) const
+            {
+                for (UINT m = 0; m < count; ++m)
+                {
+                    D3D12_TEXTURE_COPY_LOCATION to{ tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+                    to.SubresourceIndex = m;
+                    D3D12_TEXTURE_COPY_LOCATION from{ upload, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+                    from.PlacedFootprint = layouts[m];
+                    from.PlacedFootprint.Offset += offset;
+                    cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+                }
+            }
+        };
+
         void UploadAtlas()
         {
-            if (atlasUploaded) return;
-            auto upload = Buffer(SurfaceAtlas::Bytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrAtlasUpload");
-            // Generate in cached memory. The mip builder reads previous levels.
-            std::vector<uint32_t> pixels(SurfaceAtlas::Bytes / 4);
-            for (unsigned i = 0; i < SurfaceAtlas::Count; ++i)
-                SurfaceAtlas::Generate(i, pixels.data() + i * SurfaceAtlas::SliceWords);
+            if (atlasTexture) return;
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Width = desc.Height = SurfaceAtlas::Side;
+            desc.DepthOrArraySize = SurfaceAtlas::Count;
+            desc.MipLevels = SurfaceAtlas::Levels;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+            ComPtr<ID3D12Resource> atlas;
+            Check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,
+                nullptr,IID_PPV_ARGS(&atlas)),"could not create DXR surface atlas");
+            atlas->SetName(L"DxrSurfaceAtlas");
+            const TextureFootprints layout(device.Get(),desc,SurfaceAtlas::Count*SurfaceAtlas::Levels);
+            if (!layout.Fits(SurfaceAtlas::Bytes)) throw std::runtime_error("invalid DXR atlas layout");
+            const auto& pixels = SurfaceAtlas::Pixels();
+            auto upload = Buffer(layout.bytes,true,D3D12_RESOURCE_STATE_GENERIC_READ,true,L"DxrAtlasUpload");
             void* mapped = nullptr;
             const D3D12_RANGE noRead{0,0};
-            Check(upload->Map(0, &noRead, &mapped), "could not map surface atlas");
-            std::memcpy(mapped, pixels.data(), SurfaceAtlas::Bytes);
-            upload->Unmap(0, nullptr);
-            Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-            list->CopyBufferRegion(texturePool.Get(), SurfaceAtlasOffset, upload.Get(), 0, SurfaceAtlas::Bytes);
-            Transition(texturePool.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Check(upload->Map(0,&noRead,&mapped),"could not map surface atlas");
+            layout.Write(static_cast<uint8_t*>(mapped),reinterpret_cast<const uint8_t*>(pixels.data()));
+            upload->Unmap(0,nullptr);
+            layout.Copy(list.Get(),atlas.Get(),upload.Get(),0);
+            Transition(atlas.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             staging.push_back(std::move(upload));
-            atlasUploaded = true;
+            atlasBytes = device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
+            if (!atlasBytes || atlasBytes == UINT64_MAX) atlasBytes = SurfaceAtlas::Bytes;
+            atlasTexture = std::move(atlas);
         }
 
         // Each descriptor page lives until BeginPacket waits on the matching
@@ -1734,7 +1813,7 @@ namespace DxrScene
             uint64_t headerOffset = 0;
             uint8_t* dst = nullptr;
             ComPtr<ID3D12Resource> headerFallback;
-            if (!allocTexUpload(SurfaceAtlasOffset, headers, headerOffset, dst, headerFallback))
+            if (!allocTexUpload(TextureTableBytes, headers, headerOffset, dst, headerFallback))
                 throw std::runtime_error("could not map texture metadata upload");
 
             TextureUpdates updates;
@@ -1783,38 +1862,16 @@ namespace DxrScene
                 }
                 if (tex)
                 {
-                    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[Protocol::MaxTextureMips]{};
-                    UINT rows[Protocol::MaxTextureMips]{};
-                    UINT64 pitches[Protocol::MaxTextureMips]{}, totalBytes = 0;
-                    device->GetCopyableFootprints(&desc,0,copies,0,footprints,rows,pitches,&totalBytes);
+                    const TextureFootprints layout(device.Get(),desc,copies);
                     ID3D12Resource* upload = nullptr;
                     uint64_t uploadOffset = 0;
                     uint8_t* mapped = nullptr;
                     ComPtr<ID3D12Resource> fallback;
-                    if (totalBytes && totalBytes != UINT64_MAX && allocTexUpload(totalBytes,upload,uploadOffset,mapped,fallback))
+                    if (layout.Fits(entry.bytes) && allocTexUpload(layout.bytes,upload,uploadOffset,mapped,fallback))
                     {
-                        // The packet stores tight rows, including partial BC blocks
-                        // at the tail. Only the D3D12 destination adds padding.
-                        auto* src = pixels;
-                        for (UINT m = 0; m < copies; ++m)
-                        {
-                            auto* row = mapped + footprints[m].Offset;
-                            for (UINT r = 0; r < rows[m]; ++r)
-                            {
-                                std::memcpy(row + size_t(r)*footprints[m].Footprint.RowPitch,src,size_t(pitches[m]));
-                                src += pitches[m];
-                            }
-                        }
+                        layout.Write(mapped,pixels);
                         if (fallback) fallback->Unmap(0,nullptr);
-                        for (UINT m = 0; m < copies; ++m)
-                        {
-                            D3D12_TEXTURE_COPY_LOCATION to{ tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
-                            to.SubresourceIndex = m;
-                            D3D12_TEXTURE_COPY_LOCATION from{ upload, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
-                            from.PlacedFootprint = footprints[m];
-                            from.PlacedFootprint.Offset += uploadOffset;
-                            list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
-                        }
+                        layout.Copy(list.Get(),tex.Get(),upload,uploadOffset);
                         Transition(tex.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                         if (desc.MipLevels > copies) GenerateMips(tex.Get(),desc,viewFormat,mipCursor);
                         if (fallback) staging.push_back(std::move(fallback));
@@ -2657,7 +2714,7 @@ namespace DxrScene
                 uploads += bytes(p.instances) + bytes(p.metaUpload) + bytes(p.dynamicUpload) + bytes(p.normalPatchUpload);
                 for (const auto& r : p.staging) transient += bytes(r);
             }
-            const auto texMem = bytes(texturePool) + textures.allocated;
+            const auto texMem = bytes(texturePool) + atlasBytes + textures.allocated;
             const auto total = residentBytes + texMem + normalCapacityBytes + scratch + tables + uploads + transient;
             peakBytes = (std::max)(peakBytes, total);
             if (!sampleStart) sampleStart = now;

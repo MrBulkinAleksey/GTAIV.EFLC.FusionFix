@@ -254,6 +254,7 @@ ByteAddressBuffer surfaceNormals : register(t5);
 ByteAddressBuffer instanceMeta : register(t6);
 ByteAddressBuffer surfaceUvs : register(t7);
 ByteAddressBuffer texturePool : register(t8);
+Texture2DArray<float4> surfaceAtlas : register(t21);
 SamplerState anisoSampler : register(s1);
 SamplerState linearSampler : register(s2);
 Texture2D<float4> bindlessTextures[TextureSlotCount] : register(t0, space1);

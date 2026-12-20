@@ -37,7 +37,6 @@ DXR_META MetaPoseDeltaOffset = 164u;
 DXR_META TextureSlotCount = 8192u;
 DXR_META TextureMetaStride = 20u;
 DXR_META TextureOpacityOffset = 4u;
-DXR_META SurfaceAtlasOffset = TextureSlotCount * TextureMetaStride;
 
 #undef DXR_META
 #ifdef __cplusplus

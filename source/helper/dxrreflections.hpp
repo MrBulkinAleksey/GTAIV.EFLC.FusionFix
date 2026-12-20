@@ -2636,6 +2636,13 @@ namespace DxrReflections
             makeRawSrv(6, scene.InstanceMetaBuffer(), scene.PlacedInstances() * UINT(sizeof(DxrScene::InstanceMeta) / 4));
             makeRawSrv(7, scene.SurfaceUvs(), scene.SurfaceUvWords());
             makeRawSrv(8, scene.TexturePool(), scene.TexturePoolWords());
+            D3D12_SHADER_RESOURCE_VIEW_DESC atlas{};
+            atlas.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            atlas.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            atlas.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            atlas.Texture2DArray.ArraySize = SurfaceAtlas::Count;
+            atlas.Texture2DArray.MipLevels = SurfaceAtlas::Levels;
+            device->CreateShaderResourceView(scene.SurfaceDetails(),&atlas,CpuHandle(21));
             makeTexSrv(9, ssr, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(10, glassColor, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(11, diffuse, DXGI_FORMAT_B8G8R8A8_UNORM);
