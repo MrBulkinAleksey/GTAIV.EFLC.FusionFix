@@ -677,6 +677,7 @@ public:
     {
         using namespace TemporalAA;
 
+        FrameGeneration::BeginScene();
         RenderScale::BeginScene();
 
         // A missing camera still separates two scenes. Never reuse a pose from before the gap.

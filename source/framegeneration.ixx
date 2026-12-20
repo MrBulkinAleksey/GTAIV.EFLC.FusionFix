@@ -1392,6 +1392,15 @@ export namespace FrameGeneration
         return bInPresent;
     }
 
+    // A second scene before Present replaces the first. Never combine
+    // motion from either one with a pre-HUD image from the other.
+    void BeginScene()
+    {
+        Upscaler::DiscardFramePreparation();
+        bHudLessCaptured = false;
+        bSharpenDeferred = false;
+    }
+
     // Evaluate prepares the frame generation
     bool IsEnabled()
     {

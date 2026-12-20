@@ -2750,6 +2750,13 @@ export namespace Upscaler
         return state == State::Ready && !configureFailed && rtGlassCopySubmitted;
     }
 
+    // Expire only the depth and motion prepared for a possible Generate.
+    // The previous pair may still wait for TakeGenerated inside a draw.
+    void DiscardFramePreparation()
+    {
+        preparedFrameId = 0;
+    }
+
     // The frame generation is set up and prepared with this frame's Evaluate
     bool IsFrameGenerationReady()
     {
@@ -2954,6 +2961,9 @@ export namespace Upscaler
     // Render thread: the game presented this frame itself, the helper's window would hide it
     void PresentedByGame()
     {
+        // PostPresent consumes its own preparation. The game may skip
+        // PostGenerate entirely if a copy or HUD capture failed.
+        DiscardFramePreparation();
         // Hidden by the helper, which shows it again with the next frame it presents: a hide from here lost the race with
         // the frame it still had queued, which showed the window again over the game's own frames (switched to exclusive
         // fullscreen, the picture froze)
