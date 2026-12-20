@@ -121,7 +121,6 @@ namespace
     // The frames waiting for their Present are sharpened as they go, straight into the back buffer, with the frame
     // before the HUD only while HudLessRT still holds theirs: a frame that ends first has put its own there
     bool bPendingRenderedSharpen = false;
-    bool bPendingRenderedHudLess = false;
     uint32_t FrameNumber = 0;       // of the frame that ended last
     uint32_t HudLessFrame = 0;      // the frame HudLessRT holds
     uint32_t PendingFrame = 0;      // the frame the waiting frames came from
@@ -160,7 +159,6 @@ namespace
     bool bPendingGenerated = false;
     bool bGeneratedTaken = false;           // copied out of the helper into GeneratedRT
     bool bPendingGeneratedSharpen = false;  // sharpened as it is shown
-    bool bPendingGeneratedHudLess = false;
     bool bSkipPresent = false;
     bool bDeferredFlow = false;             // the waiting frames came from the deferred flow
     LARGE_INTEGER PendingGeneratedDue{};
@@ -541,19 +539,21 @@ namespace
         HudLessFrame = 0;
     }
 
-    // All at the back buffer's size, in the format of the helper's textures: A8R8G8B8 as the back buffer without HDR,
-    // where the helper can write it, 16-bit float otherwise. The finished frame always, the one before the HUD with hudLess
-    // (not while the helper only presents, without the frame generation); full: also the generated frame and the saved
-    // back buffer, which only the game's own presentation of the frames needs.
-    bool CreateTargets(uint32_t width, uint32_t height, bool full = false, bool hudLess = true)
+    enum class Targets { Present, Capture, ManualGeneration };
+
+    // Add targets as needed without discarding a pre-HUD capture of this frame.
+    bool CreateTargets(uint32_t width, uint32_t height, Targets use)
     {
+        const bool hudLess = use != Targets::Present;
+        const bool full = use == Targets::ManualGeneration;
+        const bool save = full && mode == Mode::On;
         // The game resets the device on the main thread while this thread draws: a target made now would be alive at the
         // Reset (DD3D80), and the ones there may be released under it
-        if (rage::grcDevice::IsDeviceLost())
+        if (!width || !height || rage::grcDevice::IsDeviceLost())
             return false;
         bool eightBit = Upscaler::IsPresentEightBit();
         bool same = TargetWidth == width && TargetHeight == height && bTargetsEightBit == eightBit;
-        if (same && PresentRT && (!hudLess || HudLessRT) && (!full || (GeneratedRT && SavedRT)))
+        if (same && PresentRT && (!hudLess || HudLessRT) && (!full || GeneratedRT) && (!save || SavedRT))
             return true;
         if (!same)
             ReleaseTargets();
@@ -567,7 +567,7 @@ namespace
             return rt && rt->mD3DTexture;
         };
         bool made = make(PresentRT, "FrameGenerationPresent") && (!hudLess || make(HudLessRT, "FrameGenerationHudLess")) &&
-            (!full || (make(GeneratedRT, "FrameGenerationGenerated") && make(SavedRT, "FrameGenerationSaved")));
+            (!full || make(GeneratedRT, "FrameGenerationGenerated")) && (!save || make(SavedRT, "FrameGenerationSaved"));
         if (!made)
         {
             ReleaseTargets();
@@ -634,7 +634,7 @@ namespace
     // Deferred: the generated frame into the back buffer, sharpened as it is shown when the post processing left it
     bool FillGenerated(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer)
     {
-        if (bPendingGeneratedSharpen && SharpenFrame(device, GeneratedRT, backBuffer, bPendingGeneratedHudLess && HudLessFrame == PendingFrame))
+        if (bPendingGeneratedSharpen && SharpenFrame(device, GeneratedRT, backBuffer, HudLessFrame == PendingFrame))
             return true;
         return CopyFrom(device, GeneratedRT, backBuffer);
     }
@@ -642,7 +642,7 @@ namespace
     // The rendered frame into the back buffer, sharpened as it is shown when the post processing left it
     bool FillRendered(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer)
     {
-        if (bPendingRenderedSharpen && SharpenFrame(device, PresentRT, backBuffer, bPendingRenderedHudLess && HudLessFrame == PendingFrame))
+        if (bPendingRenderedSharpen && SharpenFrame(device, PresentRT, backBuffer, HudLessFrame == PendingFrame))
             return true;
         return CopyFrom(device, PresentRT, backBuffer);
     }
@@ -989,31 +989,30 @@ namespace
     // before the HUD too: the frame generation takes what differs for the HUD, the whole frame otherwise. Drawn here,
     // where the console gamma itself is drawn and nothing of the game follows; through the game's device wrapper, which
     // its effect was made with.
-    void ApplyFinishingPasses()
+    bool ApplyFinishingPasses()
     {
-        if ((!ConsoleGamma::IsActive() && !HDROutput::IsActive()) || !HudLessRT)
-            return;
+        const bool gamma = ConsoleGamma::IsActive();
+        if (!gamma && !HDROutput::IsActive()) return true;
         auto device = rage::grcDevice::GetD3DDevice();
-        if (!device)
-            return;
+        if (!device || !HudLessRT || !HudLessRT->mD3DTexture) return false;
         IDirect3DSurface9* oldTarget = nullptr;
         IDirect3DSurface9* hudLessSurface = nullptr;
         D3DVIEWPORT9 oldViewport{};
-        device->GetRenderTarget(0, &oldTarget);
-        device->GetViewport(&oldViewport);
-        HudLessRT->mD3DTexture->GetSurfaceLevel(0, &hudLessSurface);
-        // In their order at the end of the frame: the console gamma at EndScene, the HDR output after it
-        if (hudLessSurface && SUCCEEDED(device->SetRenderTarget(0, hudLessSurface)))
+        bool ok = SUCCEEDED(device->GetRenderTarget(0, &oldTarget)) && oldTarget &&
+            SUCCEEDED(device->GetViewport(&oldViewport)) &&
+            SUCCEEDED(HudLessRT->mD3DTexture->GetSurfaceLevel(0, &hudLessSurface)) && hudLessSurface &&
+            SUCCEEDED(device->SetRenderTarget(0, hudLessSurface));
+        if (ok)
         {
-            if (ConsoleGamma::IsActive())
-                ConsoleGamma::Apply(device);
+            // In their order at the end of the frame: console gamma, then HDR.
+            if (gamma) ConsoleGamma::Apply(device);
             HDROutput::ApplyToRenderTarget();
+            ok = SUCCEEDED(device->SetRenderTarget(0, oldTarget));
+            if (FAILED(device->SetViewport(&oldViewport))) ok = false;
         }
-        if (oldTarget)
-            device->SetRenderTarget(0, oldTarget);
-        device->SetViewport(&oldViewport);
         SAFE_RELEASE(hudLessSurface);
         SAFE_RELEASE(oldTarget);
+        return ok;
     }
 
     // The frame in a target sharpened into target. The HUD is where PresentRT differs from HudLessRT, which has had the
@@ -1032,11 +1031,9 @@ namespace
             return;
         D3DSURFACE_DESC desc{};
         backBuffer->GetDesc(&desc);
-        if (presentCopied || (CreateTargets(desc.Width, desc.Height) && CopyInto(device, backBuffer, PresentRT)))
+        if (presentCopied || (CreateTargets(desc.Width, desc.Height, Targets::Present) && CopyInto(device, backBuffer, PresentRT)))
         {
-            if (hudLess && !presentCopied)
-                ApplyFinishingPasses();
-            if (!SharpenFrame(device, PresentRT, backBuffer, hudLess))
+            if (!SharpenFrame(device, PresentRT, backBuffer, hudLess && HudLessFrame == FrameNumber))
                 LogOnce(7, "The frame could not be sharpened");
         }
         backBuffer->Release();
@@ -1050,7 +1047,7 @@ namespace
 
     // HelperPresent: the finished frame copied for the helper, which presents it, with generate the generated frame before
     // it too, from the frame before the HUD (hudLess: captured this frame); the game's Present is left out
-    bool PresentThroughHelper(IDirect3DDevice9* device, bool generate, bool hudLess)
+    bool PresentThroughHelper(IDirect3DDevice9* device, bool generate)
     {
         if (!bHelperPresent || bHelperPresentBroken)
             return false;
@@ -1096,13 +1093,11 @@ namespace
         backBuffer->GetDesc(&desc);
         bool posted = false;
         bool generated = false;
-        if (CreateTargets(desc.Width, desc.Height, false, mode != Mode::Off) && CopyInto(device, backBuffer, PresentRT))
+        if (CreateTargets(desc.Width, desc.Height, Targets::Present) && CopyInto(device, backBuffer, PresentRT))
         {
-            generate = generate && hudLess && HudLessFrame == FrameNumber;
-            if (generate)
-                ApplyFinishingPasses();
+            generate = generate && HudLessRT && HudLessFrame == FrameNumber;
             auto hdr = HDROutput::IsActive();
-            posted = Upscaler::PostPresent(PresentRT->mD3DTexture, generate && hudLess ? HudLessRT->mD3DTexture : nullptr, GameSyncInterval,
+            posted = Upscaler::PostPresent(PresentRT->mD3DTexture, generate ? HudLessRT->mD3DTexture : nullptr, GameSyncInterval,
                 generate, hdr ? HDROutput::GetPeakNits() : 0.0f, fDelay, &generated);
         }
         backBuffer->Release();
@@ -1146,6 +1141,9 @@ namespace
             bGpuRecording = false;
             return;
         }
+        // Finish a capture once, before choosing a presentation path. If
+        // handoff fails, the same pixels may be used for local sharpening.
+        if (hudLess && !ApplyFinishingPasses()) hudLess = false;
         static bool wasHelper = false;
         if (!wasHelper && IsHelperPresenting()) ResetPacing();
         // The helper presents the frames, and generates them: the game neither keeps nor presents any
@@ -1159,7 +1157,7 @@ namespace
                 Upscaler::DropGenerated();
             }
             bool generate = mode != Mode::Off && hudLess && Upscaler::IsFrameGenerationReady() && !IsMenuActive();
-            bPresentedByHelper = PresentThroughHelper(device, generate, hudLess);
+            bPresentedByHelper = PresentThroughHelper(device, generate);
             if (bPresentedByHelper)
             {
                 wasHelper = true;
@@ -1251,7 +1249,7 @@ namespace
 
         D3DSURFACE_DESC desc{};
         backBuffer->GetDesc(&desc);
-        if (!CreateTargets(desc.Width, desc.Height, true) || HudLessFrame != FrameNumber)
+        if (!CreateTargets(desc.Width, desc.Height, Targets::ManualGeneration) || HudLessFrame != FrameNumber)
         {
             Upscaler::ResetGenerationHistory();
             LogOnce(1, "Frame generation targets unavailable or resized after HUD capture");
@@ -1259,26 +1257,24 @@ namespace
             return;
         }
 
-        // The output of the upscaler, and so of the frame generation, is the size of the screen
+        // Deferred presentation takes the generated surface in the next frame.
+        const bool deferred = pacing && bDeferredSetting && !bDeferredBroken && !bEndOfFrameOnly && !(nDebug & Debug::Similarity);
         IDirect3DSurface9* presentSurface = nullptr;
         IDirect3DSurface9* generatedSurface = nullptr;
         PresentRT->mD3DTexture->GetSurfaceLevel(0, &presentSurface);
-        GeneratedRT->mD3DTexture->GetSurfaceLevel(0, &generatedSurface);
+        if (!deferred) GeneratedRT->mD3DTexture->GetSurfaceLevel(0, &generatedSurface);
 
         Profile(device, Upscaler::ProfilePart::FrameGeneration, true);
         Profile(device, Upscaler::ProfilePart::FrameGenerationCopies, true);
-        bool copied = presentSurface && generatedSurface && SUCCEEDED(device->StretchRect(backBuffer, nullptr, presentSurface, nullptr, D3DTEXF_POINT));
+        bool copied = presentSurface && (deferred || generatedSurface) && SUCCEEDED(device->StretchRect(backBuffer, nullptr, presentSurface, nullptr, D3DTEXF_POINT));
         auto hdr = HDROutput::IsActive();
-        if (copied && hudLess)
-            ApplyFinishingPasses();
         Profile(device, Upscaler::ProfilePart::FrameGenerationCopies, false);
 
         // Deferred: the helper generates while the next frame renders, both frames go inside it, the game's Present not
-        bool deferred = pacing && bDeferredSetting && !bDeferredBroken && !bEndOfFrameOnly && !(nDebug & Debug::Similarity);
         if (copied && deferred)
         {
             Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, true);
-            bool posted = Upscaler::PostGenerate(PresentRT->mD3DTexture, hudLess ? HudLessRT->mD3DTexture : nullptr, hdr ? HDROutput::GetPeakNits() : 0.0f);
+            bool posted = Upscaler::PostGenerate(PresentRT->mD3DTexture, HudLessRT->mD3DTexture, hdr ? HDROutput::GetPeakNits() : 0.0f);
             Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, false);
             // Not a frame generated without a previous one, nor before the frame time is known: the game's Present shows
             // this frame as it is
@@ -1292,10 +1288,8 @@ namespace
                 first = false;
 
                 bPendingRenderedSharpen = sharpen;
-                bPendingRenderedHudLess = hudLess;
                 PendingFrame = FrameNumber;
                 bPendingGeneratedSharpen = sharpen;
-                bPendingGeneratedHudLess = hudLess;
                 bGeneratedTaken = false;
                 bPendingGenerated = true;
                 bPending = true;
@@ -1318,7 +1312,7 @@ namespace
         else if (copied)
         {
             Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, true);
-            bool generated = Upscaler::Generate(PresentRT->mD3DTexture, hudLess ? HudLessRT->mD3DTexture : nullptr, GeneratedRT->mD3DTexture,
+            bool generated = Upscaler::Generate(PresentRT->mD3DTexture, HudLessRT->mD3DTexture, GeneratedRT->mD3DTexture,
                 hdr ? HDROutput::GetPeakNits() : 0.0f);
             Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, false);
             if (generated)
@@ -1337,8 +1331,7 @@ namespace
                         GeneratedSmall.clear();
                     }
                     IDirect3DSurface9* hudLessSurface = nullptr;
-                    if (hudLess)
-                        HudLessRT->mD3DTexture->GetSurfaceLevel(0, &hudLessSurface);
+                    HudLessRT->mD3DTexture->GetSurfaceLevel(0, &hudLessSurface);
                     CompareGenerated(device, presentSurface, generatedSurface, hudLessSurface);
                     SAFE_RELEASE(hudLessSurface);
                 }
@@ -1351,7 +1344,6 @@ namespace
                 if (paced)
                 {
                     bPendingRenderedSharpen = sharpen;
-                    bPendingRenderedHudLess = hudLess;
                     PendingFrame = FrameNumber;
                 }
                 if (mode == Mode::ShowGenerated || paced)
@@ -1463,14 +1455,13 @@ export namespace FrameGeneration
 
         D3DSURFACE_DESC desc{};
         backBuffer->GetDesc(&desc);
-        if (!CreateTargets(desc.Width, desc.Height))
+        if (!CreateTargets(desc.Width, desc.Height, Targets::Capture))
             return;
         // The console gamma it needs is drawn at the end of the frame (ApplyFinishingPasses), not here in the middle of the
         // post processing, where its effect's state saving would go through the game's device wrapper
         bHudLessCaptured = CopyInto(device, backBuffer, HudLessRT);
         // Of the frame that ends next
-        if (bHudLessCaptured)
-            HudLessFrame = FrameNumber + 1;
+        HudLessFrame = bHudLessCaptured ? FrameNumber + 1 : 0;
         if (!bHudLessCaptured)
             LogOnce(4, "The frame before the HUD could not be copied");
     }
