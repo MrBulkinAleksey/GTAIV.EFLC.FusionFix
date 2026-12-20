@@ -208,6 +208,7 @@ static const uint FlagGlassCull = 1u << 18;
 static const uint FlagFilter = 1u << 21;
 static const uint FlagScreenAO = 1u << 25;
 static const uint FlagScreenGI = 1u << 26;
+static const uint FlagLightingHistory = 1u << 27;
 static const uint FlagProfile = 1u << 22;
 static const uint FlagReuseGlass = 1u << 23;
 static const uint FlagFastChecker = 2u;
@@ -6230,7 +6231,6 @@ RWTexture2D<float4> litComposite : register(u10);
 RWTexture2D<float4> previousLighting : register(u13);
 RWTexture2D<float4> lightingSurface : register(u14);
 RWTexture2D<float4> previousSurface : register(u15);
-static const uint FlagLightingHistory = 1u << 27;
 
 float3 SurfaceWaveNormal(float2 xy, float3 pos, out float2 nearWake, out float2 ripple);
 // Motion is previous minus current UV without jitter. The camera transform
@@ -8068,12 +8068,12 @@ bool WriteLightingSample(uint3 id)
             hit.worldNormal = DecodeGBufferNormal(gbufferNormal[screenPixel]);
             if (dot(hit.worldNormal,ray.Direction) > 0.0) hit.worldNormal = -hit.worldNormal;
         }
-        if (solid && (flags & FlagAmbientOcclusion))
+        if (flags & FlagAmbientOcclusion)
         {
             // The blue G-buffer channel already includes material and screen-space visibility.
             const float visibility = (flags & FlagScreenAO) ? saturate(gbufferSpecular[pixel].b) : 1.0;
-            float obscured = 0.35 * saturate(1.0 - hit.t / 1.8);
-            if (!(qualityFlags & 268435456u) && hit.t < 0.45 && distanceToEye < 18.0)
+            float obscured = solid ? 0.35 * saturate(1.0 - hit.t / 1.8) : 0.0;
+            if (solid && !(qualityFlags & 268435456u) && hit.t < 0.45 && distanceToEye < 18.0)
             {
                 // Short rays closing against the receiver have stronger
                 // contact. Keep grazing rays and native AO from doubling it.
@@ -8081,7 +8081,8 @@ bool WriteLightingSample(uint3 id)
                 float close = (1.0-smoothstep(0.06,0.45,hit.t)) * (1.0-smoothstep(12.0,18.0,distanceToEye));
                 obscured += 0.14 * facing * close * saturate(dot(n,ray.Direction));
             }
-            occlusion.a = max(0.0, obscured - (1.0 - visibility)) / max(visibility, 0.01);
+            float contact = ContactHorizon(pixel,relativePos,n,distanceToEye);
+            occlusion.a = ResidualOcclusion(obscured,contact,visibility);
         }
         if (solid && (flags & FlagDiffuseGI))
         {
@@ -9094,7 +9095,10 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     {
         float3 ambient = min(max(source.rgb,0.0),max(0.0,tint * ambientColor * (ambientScale*0.85*diffuse)));
         shadowable = max(0.0,source.rgb - ambient);
-        ambientLoss = ambient * occlusion.a;
+        float ao = occlusion.a;
+        if (!(flags & FlagScreenAO) && !(qualityFlags & 268435456u))
+            ao = AmbientBounceLoss(ao,saturate(dot(tint,float3(0.2126,0.7152,0.0722))));
+        ambientLoss = ambient * ao;
     }
     else if ((flags & FlagHasDiffuse) && (flags & (FlagSunShadows | FlagLocalShadows)))
         shadowable = max(0.0, source.rgb - tint * ambientColor * ambientScale * 0.85);

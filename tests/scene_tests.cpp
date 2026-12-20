@@ -66,6 +66,28 @@ TEST(scene_ambient_and_local_visibility_keep_channels_and_frames_separate)
     CHECK(BlockedChannel(0.f,2.f) == 0.f);
 }
 
+TEST(scene_ambient_visibility_accounts_for_host_contacts_once)
+{
+    using namespace DxrReflections;
+    CHECK(ResidualOcclusion(0.f,0.f,1.f) == 0.f);
+    CHECK(ResidualOcclusion(0.25f,0.25f,1.f) == 0.25f);
+    CHECK(ResidualOcclusion(0.f,0.25f,1.f) == 0.25f);
+    CHECK(ResidualOcclusion(0.25f,0.f,0.75f) == 0.f);
+    CHECK(ResidualOcclusion(0.25f,0.f,0.f) == 0.f);
+    CHECK(std::abs(0.75f*(1.f-ResidualOcclusion(0.4f,0.2f,0.75f))-0.6f) < 1e-6f);
+    CHECK(AmbientBounceLoss(0.f,1.f) == 0.f);
+    CHECK(AmbientBounceLoss(0.35f,0.95f) < AmbientBounceLoss(0.35f,0.05f));
+    for (int i = 0; i <= 100; ++i)
+    {
+        float loss = float(i)/100.f;
+        for (float albedo : {0.f,0.5f,1.f})
+        {
+            float corrected = AmbientBounceLoss(loss,albedo);
+            CHECK(corrected >= 0.f && corrected <= loss);
+        }
+    }
+}
+
 TEST(scene_diffuse_ray_reach_excludes_empty_emitters_and_preserves_edited_lights)
 {
     using DxrReflections::DiffuseReach;

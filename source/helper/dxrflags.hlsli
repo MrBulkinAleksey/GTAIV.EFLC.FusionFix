@@ -40,6 +40,27 @@ DXR_SHARED float BlockedChannel(float value, float peak)
     return value > 0.0f && peak > 0.0f ? value / peak : 0.0f;
 }
 
+// Keep the stronger estimate of the same contact. The host may have
+// already multiplied the ambient term by a visibility below one.
+DXR_SHARED float ResidualOcclusion(float rayLoss, float horizonLoss, float visibility)
+{
+    float loss = rayLoss > horizonLoss ? rayLoss : horizonLoss;
+    float remaining = loss - (1.0f - visibility);
+    return remaining > 0.0f ? remaining / (visibility > 0.01f ? visibility : 0.01f) : 0.0f;
+}
+
+// Jimenez et al. multi-bounce fit, as in the host GTAO pass. Return
+// a loss so the estimate can never add light to an unoccluded receiver.
+DXR_SHARED float AmbientBounceLoss(float loss, float albedo)
+{
+    float v = 1.0f - loss;
+    float a = 2.0404f * albedo - 0.3324f;
+    float b = -4.7951f * albedo + 0.6417f;
+    float c = 2.7552f * albedo + 0.6903f;
+    float corrected = 1.0f - ((v * a + b) * v + c) * v;
+    return corrected < 0.0f ? 0.0f : corrected < loss ? corrected : loss;
+}
+
 DXR_SHARED DXR_UINT ReceiverIdentity(DXR_UINT instanceId, DXR_UINT diffuseSlot, bool emissive)
 {
     return (instanceId & 32767u) | (emissive ? 32768u : 0u) | (diffuseSlot << 16u);

@@ -264,6 +264,72 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out uint2 finish)
     return ConfirmReceiver(request,relative,host,planar,finish);
 }
 
+// Integrate only the missing arc of a cosine-weighted GTAO slice. The
+// tangent is the open horizon, so a clear plane gives zero loss even
+// with a single azimuth and an oblique view.
+float HorizonLoss(float horizon, float cosN, float sinN)
+{
+    if (horizon <= -sinN) return 0.0;
+    float arc = acos(-sinN) - acos(horizon);
+    float sinH = sqrt(saturate(1.0-horizon*horizon));
+    return max(0.0,0.5*(cosN*horizon*horizon + sinN*(arc + horizon*sinH)));
+}
+
+// Two depths on either side of one rotating slice. Keep the world-space
+// reach short and fade the estimate out smoothly as pressure rises.
+float ContactHorizon(uint2 pixel, float3 relative, float3 n, float distanceToEye)
+{
+    if (!(passOptions.w & HasReceiverMaterials) || (flags & FlagScreenAO) ||
+        (qualityFlags & 268435456u) || debugView || distanceToEye >= 18.0 || budgetPressure >= 0.9)
+        return 0.0;
+    float3 view = -relative / max(distanceToEye,0.001);
+    float facing = dot(view,n);
+    if (facing <= 0.03) return 0.0;
+    const float radius = 0.32;
+    float pixelSize = PixelCone() * dot(worldToClip[3].xyz,relative);
+    float footprint = min(24.0,radius / max(0.001,pixelSize));
+    // LightingPixel repeats every four frames. Advance the azimuth
+    // between cycles as well, so each subpixel sees every orientation.
+    uint phase = (flags & FlagLightingHistory) ? frame + (frame >> 2u) : 0u;
+    uint slice = (Hash(ReceiverIndex(pixel >> 1u)) + phase) & 3u;
+    int2 stepDir = slice == 0u ? int2(1,0) : slice == 1u ? int2(1,1) :
+        slice == 2u ? int2(0,1) : int2(-1,1);
+    if (slice & 1u) footprint *= 0.707107;
+    if (footprint < 2.0) return 0.0;
+    float2 ndc = float2(stepDir) * float2(2,-2) / float2(renderSize);
+    float3 tangent = mul(clipToRelativeWorld,float4(ndc,0,0)).xyz;
+    tangent -= view * dot(view,tangent);
+    tangent *= rsqrt(max(1e-14,dot(tangent,tangent)));
+    float side = dot(tangent,n);
+    float projected = sqrt(facing*facing + side*side);
+    float cosN = saturate(facing/projected);
+    float sinN = clamp(side/projected,-1.0,1.0);
+    float2 low = float2(-sinN,sinN);
+    float2 horizon = low;
+    int nearStep = max(1,int(round(footprint*0.10)));
+    int farStep = max(nearStep+1,int(round(footprint*0.55)));
+    [loop] for (uint i = 0; i < 4u; ++i)
+    {
+        uint s = i & 1u;
+        int2 tap = int2(pixel) + stepDir * (s ? -1 : 1) * (i < 2u ? nearStep : farStep);
+        if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
+        if (waterFlags && waterGuide[tap].z > 0.0) continue;
+        bool valid;
+        float3 delta = RelativeWorldAt(tap,valid) - relative;
+        if (!valid || dot(delta,n) <= 0.003) continue;
+        float d2 = dot(delta,delta);
+        float along = dot(delta,view);
+        // A depth jump across a thin foreground silhouette should fade
+        // sooner than a blocker at the same lateral distance.
+        float weight = saturate((1.0 - (d2 + 1.5*along*along)/(radius*radius))*1.4);
+        float sampleCos = clamp((along-0.002)*rsqrt(max(d2,1e-6)),-1.0,1.0);
+        horizon[s] = max(horizon[s],lerp(low[s],sampleCos,weight));
+    }
+    float blocked = projected * (HorizonLoss(horizon.x,cosN,sinN) + HorizonLoss(horizon.y,cosN,-sinN));
+    return 0.35*saturate(blocked) * (1.0-smoothstep(12.0,18.0,distanceToEye)) *
+        (1.0-smoothstep(0.5,0.9,budgetPressure));
+}
+
 // A screen hit needs a continuous front-to-back crossing, a small metric
 // residual and a facing surface. Give ambiguous edges and misses to DXR.
 bool ScreenContact(float3 start, float3 dir, float reach, out uint2 samplePixel, out float travel, uint steps = 8u)
