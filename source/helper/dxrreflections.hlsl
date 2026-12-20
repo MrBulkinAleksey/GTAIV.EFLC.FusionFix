@@ -5127,6 +5127,8 @@ bool OpticalPrimary(uint2 pixel, float3 direction, inout float reach, out float3
     uint owner;
     bool tracked;
     RayDesc ray;
+    SurfaceHit endpoint = (SurfaceHit)0;
+    bool resolved = false;
     bool mirror = ProbeInset(pixel,direction,reach,ray,contact,normal,oldCentre,oldNormal,owner,tracked);
     float3 through = 1.0, specular = 0.0;
     [branch] if ((passOptions.w & 4u) && reach > nearClip && all(isfinite(direction)) && dot(direction,direction)>0.5)
@@ -5138,7 +5140,7 @@ bool OpticalPrimary(uint2 pixel, float3 direction, inout float reach, out float3
         camera.TMax = mirror ? min(reach,length(contact-camera.Origin)) : reach;
         float first;
         float3 transmission, fresnel;
-        if (RefractMedia(camera,true,first,transmission,fresnel))
+        if (RefractMedia(camera,true,first,transmission,fresnel,endpoint,resolved))
         {
             ray = camera;
             reach = first;
@@ -5150,7 +5152,7 @@ bool OpticalPrimary(uint2 pixel, float3 direction, inout float reach, out float3
         else
         {
             RayDesc reflectedRay = ray;
-            if (RefractMedia(reflectedRay,false,first,transmission,fresnel))
+            if (RefractMedia(reflectedRay,false,first,transmission,fresnel,endpoint,resolved))
             {
                 ray = reflectedRay;
                 through = transmission;
@@ -5161,8 +5163,14 @@ bool OpticalPrimary(uint2 pixel, float3 direction, inout float reach, out float3
         }
     }
     else if (!mirror) return false;
-    HitInfo hit;
-    bool found = TraceMaterial(ray,RAY_FLAG_NONE,false,hit);
+    float3x4 transform = (float3x4)0;
+    bool found = endpoint.t > 0.0;
+    if (!resolved)
+        found = IntersectMaterial(ray,RAY_FLAG_NONE,false,false,endpoint,transform);
+    else if (found)
+        transform = InstanceTransform(endpoint.instanceId);
+    HitInfo hit = (HitInfo)0;
+    if (found) found = EvaluateSurface(ray,false,endpoint,transform,hit);
     float distanceHit = found ? hit.t : ray.TMax;
     float4 haze = float4(0,0,0,-1);
     // All visible emitters on a short segment are in the clear region too.

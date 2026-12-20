@@ -17,8 +17,13 @@ float MediumIndex(uint entry)
     return float(instanceMeta.Load(MediumAddress(entry)+MetaMeshSlot)&4095u)*0.001;
 }
 
-bool RefractMedia(inout RayDesc ray, bool knownOpaque, out float firstT, out float3 throughput, out float3 reflected)
+bool RefractMedia(inout RayDesc ray, bool knownOpaque, out float firstT, out float3 throughput, out float3 reflected,
+    out SurfaceHit endpoint, out bool resolved)
 {
+    // Only a query including WorldMask can certify a sky miss. Leave the
+    // endpoint unresolved on overflow or invalid medium transitions.
+    endpoint = (SurfaceHit)0;
+    resolved = false;
     firstT = 0.0;
     throughput = 1.0;
     reflected = 0.0;
@@ -41,6 +46,7 @@ bool RefractMedia(inout RayDesc ray, bool knownOpaque, out float firstT, out flo
         if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         {
             if (any(activeMedia)) return false;
+            resolved = stepId != 0u || !knownOpaque;
             break;
         }
         uint before = DominantMedium(activeMedia);
@@ -52,7 +58,19 @@ bool RefractMedia(inout RayDesc ray, bool knownOpaque, out float firstT, out flo
         }
         uint id = q.CommittedInstanceID();
         uint address = id*MetaStride;
-        if (!(instanceMeta.Load(address+MetaExtraFlags)&8u)) break;
+        if (!(instanceMeta.Load(address+MetaExtraFlags)&8u))
+        {
+            // The final segment already used the same mask and cutout test
+            // as IntersectMaterial with pane bending disabled.
+            endpoint.instanceId = id;
+            endpoint.primitiveId = q.CommittedPrimitiveIndex();
+            endpoint.front = q.CommittedTriangleFrontFace();
+            endpoint.t = t;
+            endpoint.bary = q.CommittedTriangleBarycentrics();
+            endpoint.local = mul(q.CommittedWorldToObject3x4(),float4(ray.Origin+ray.Direction*t,1));
+            resolved = true;
+            break;
+        }
         if (!stepId) firstT = t;
         uint code = instanceMeta.Load(address+MetaMeshSlot);
         uint entry = (((code>>16u)&255u)<<24u) | (id+1u);
