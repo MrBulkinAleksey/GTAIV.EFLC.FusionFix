@@ -17,7 +17,6 @@ float3 FlashShadow(float3 relativePos, float3 n, float3 tint, float3 source, flo
     const float distanceToEye = length(relativePos);
     const float fade = 1.0 - smoothstep(65.0 - 30.0 * budgetPressure, 100.0 - 40.0 * budgetPressure, distanceToEye);
     if (fade <= 0.0) return 0.0;
-    if (dot(n, relativePos) > 0.0) n = -n;
     const float3 origin = EyePosition() + (relativePos + n * max(0.035, distanceToEye * 0.001));
     float3 incident = 0.0, blocked = 0.0;
     [loop]
@@ -148,7 +147,7 @@ ResolveTap LoadResolveTap(int2 cell)
     if (!ok) return sampleData;
     sampleData.delta = lightingDelta[cell];
     if (!all(isfinite(sampleData.delta))) return sampleData;
-    sampleData.normal = DecodeGBufferNormal(gbufferNormal[tap]);
+    sampleData.normal = FacingGBufferNormal(tap,sampleData.relativePos);
     if (passOptions.w & HasReceiverMaterials)
     {
         uint index = ReceiverIndex(uint2(cell));
@@ -277,7 +276,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const bool checkOutliers = gi && (activity >> 16u);
     const int2 localCell = int2((id.xy & 7u) >> 1u);
     const int firstTap = localCell.y * 6 + localCell.x;
-    const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
+    const float3 n = FacingGBufferNormal(pixel,relativePos);
     const bool materials = (passOptions.w & HasReceiverMaterials) != 0u;
     float4 materialSum = 0.0;
     float3 emissionSum = 0.0;

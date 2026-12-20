@@ -401,6 +401,14 @@ float3 DecodeGBufferNormal(float4 g)
     return lenSq > 1e-6 ? n * rsqrt(lenSq) : float3(0.0, 0.0, 1.0);
 }
 
+// Orient two-sided surfaces consistently for visibility, shading and
+// bilateral reconstruction. The incident vector need not be normalized.
+float3 FacingGBufferNormal(int2 pixel, float3 incident)
+{
+    const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
+    return dot(n,incident) > 0.0 ? -n : n;
+}
+
 float2 ReadNormalChannels(float4 texel, uint layoutIndex)
 {
     if (!layoutIndex || layoutIndex > 4u) return texel.rg * 2.0 - 1.0;

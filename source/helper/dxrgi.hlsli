@@ -356,9 +356,7 @@ bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
     float3 relative = RelativeWorldAt(int2(pixel),valid);
     float dist = length(relative);
     if (!valid || dist >= 100.0 - 40.0 * budgetPressure) return false;
-    float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
-    if (dot(n,relative) > 0.0) n = -n;
-    n = ReceiverNormal(packed,n);
+    const float3 n = ReceiverNormal(packed,FacingGBufferNormal(int2(pixel),relative));
     const bool reuse = CanReuseLighting(cell, pixel, relative, dist, n);
     if (!reuse)
     {

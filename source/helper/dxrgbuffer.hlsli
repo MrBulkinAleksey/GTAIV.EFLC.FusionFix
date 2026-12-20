@@ -188,8 +188,7 @@ uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 ho
     distanceToEye = sqrt(d2);
     const uint possible = ReceiverMask(distanceToEye,budgetPressure,candidate,lighting);
     if (!possible) return 0u;
-    host = DecodeGBufferNormal(gbufferNormal[p]);
-    if (dot(host, relative) > 0.0) host = -host;
+    host = FacingGBufferNormal(int2(p),relative);
 
     uint consumers = 0u;
     float rough = 0.0;
@@ -437,8 +436,7 @@ bool ScreenContact(float3 start, float3 dir, float reach, out uint2 samplePixel,
                 continue;
             }
             if (waterFlags && waterGuide[q].z > 0.0) return false;
-            float3 n = DecodeGBufferNormal(gbufferNormal[q]);
-            if (dot(n,seen) > 0.0) n = -n;
+            const float3 n = FacingGBufferNormal(q,seen);
             if (dot(n,dir) >= -0.15) return false;
             samplePixel = uint2(q);
             travel = t;

@@ -33,9 +33,7 @@ bool LoadLightingReceiver(uint2 cell, out LightingReceiver r)
         bool valid;
         r.relative = RelativeWorldAt(int2(r.pixel), valid);
         if (!valid) return false;
-        r.n = DecodeGBufferNormal(gbufferNormal[r.pixel]);
-        if (dot(r.n, r.relative) > 0.0) r.n = -r.n;
-        r.n = ReceiverNormal(packed,r.n);
+        r.n = ReceiverNormal(packed,FacingGBufferNormal(int2(r.pixel),r.relative));
     }
     r.distanceToEye = length(r.relative);
     r.fade = 1.0 - smoothstep(65.0 - 30.0 * budgetPressure, 100.0 - 40.0 * budgetPressure, r.distanceToEye);
@@ -234,8 +232,7 @@ bool WriteLightingSample(uint3 id)
 #endif
         if (screenHit)
         {
-            hit.worldNormal = DecodeGBufferNormal(gbufferNormal[screenPixel]);
-            if (dot(hit.worldNormal,ray.Direction) > 0.0) hit.worldNormal = -hit.worldNormal;
+            hit.worldNormal = FacingGBufferNormal(int2(screenPixel),ray.Direction);
         }
         if (flags & FlagAmbientOcclusion)
         {

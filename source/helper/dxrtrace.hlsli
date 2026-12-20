@@ -389,11 +389,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     const float dist = length(relativePos);
     const float3 forward = dist > 1e-5 ? relativePos / dist : float3(0.0, 1.0, 0.0);
 
-    float3 normal = DecodeGBufferNormal(gbufferNormal[pixel]);
-    if (dot(normal, forward) > 0.0)
-        normal = -normal;
-
-    normal = ReceiverNormal(receiver,normal);
+    const float3 normal = ReceiverNormal(receiver,FacingGBufferNormal(pixel,relativePos));
     const float4 material = gbufferSpecular[pixel];
     const float rough = ReceiverGlossRoughness(receiver);
 
