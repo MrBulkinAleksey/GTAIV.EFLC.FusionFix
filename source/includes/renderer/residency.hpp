@@ -8,6 +8,7 @@
 #include <memory>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace RenderScene
@@ -51,20 +52,34 @@ namespace RenderScene
         }
     };
 
-    // Compare the visible sequence in place. Avoid allocating a replacement
-    // snapshot and incrementing every mesh reference when nothing changed.
-    template<class T, class Keep>
-    bool MatchesFiltered(const std::vector<T>& previous, const std::vector<T>& current, Keep keep)
+    // Only the visibility list changes when a live prop replaces a static
+    // one. Older snapshots own their own indices and share the source rows.
+    template<class T>
+    struct FilteredInstances
     {
-        size_t next = 0;
-        for (const auto& value : current)
+        std::shared_ptr<const std::vector<T>> source;
+        std::vector<size_t> rows;
+
+        template<class Keep>
+        FilteredInstances(std::shared_ptr<const std::vector<T>> data, Keep keep) : source(std::move(data))
         {
-            if (!keep(value)) continue;
-            if (next == previous.size() || !(previous[next] == value)) return false;
-            ++next;
+            rows.reserve(source->size());
+            for (size_t i=0; i<source->size(); ++i)
+                if (keep((*source)[i])) rows.push_back(i);
         }
-        return next == previous.size();
-    }
+
+        size_t size() const { return rows.size(); }
+        const T& operator[](size_t i) const { return (*source)[rows[i]]; }
+
+        bool Matches(const FilteredInstances& other) const
+        {
+            if (source == other.source) return rows == other.rows;
+            if (size() != other.size()) return false;
+            for (size_t i=0; i<size(); ++i)
+                if (!((*this)[i] == other[i])) return false;
+            return true;
+        }
+    };
 
     // Half-open range to copy into a persistent GPU buffer. A shorter
     // draw only changes the count when its entire prefix is unchanged.
@@ -104,6 +119,52 @@ namespace RenderScene
             allowance[lane] -= (std::min)(allowance[lane],cost);
             free -= cost;
             return true;
+        }
+    };
+
+    // World rows usually survive changes in the actor prefix. Recheck the
+    // mesh ID on every access so a reorder or a clipped tail needs no rebuild.
+    // Map node addresses survive rehash. Invalidate before any erasure.
+    template<class Cost>
+    class MeshCosts
+    {
+        using Map = std::unordered_map<uint64_t,Cost>;
+        Map entries;
+        std::vector<typename Map::value_type*> world;
+
+    public:
+        MeshCosts() = default;
+        MeshCosts(const MeshCosts&) = delete;
+        MeshCosts& operator=(const MeshCosts&) = delete;
+
+        Cost& operator[](uint64_t id) { return entries[id]; }
+        Cost& At(uint64_t id) { return entries.at(id); }
+        Cost* Find(uint64_t id)
+        {
+            const auto it = entries.find(id);
+            return it == entries.end() ? nullptr : &it->second;
+        }
+
+        void SetWorldSize(size_t count) { world.resize(count,nullptr); }
+        Cost& World(size_t row, uint64_t id)
+        {
+            auto& node = world[row];
+            if (!node || node->first != id)
+                node = &*entries.try_emplace(id).first;
+            return node->second;
+        }
+
+        void Clear()
+        {
+            world.clear();
+            entries.clear();
+        }
+
+        template<class Expired>
+        void Sweep(Expired expired)
+        {
+            world.clear();
+            std::erase_if(entries,[&](const auto& pair) { return expired(pair.second); });
         }
     };
 
@@ -158,6 +219,16 @@ namespace RenderScene
             }
             ++set.expected;
             return set;
+        }
+
+        // A cursor belongs to one admission pass. Do not retain it across
+        // Commit, which erases absent placements.
+        struct Cursor { uint64_t id = 0; Set* set = nullptr; };
+        Set& Expect(uint64_t id, Cursor& cursor)
+        {
+            if (cursor.set && cursor.id == id) ++cursor.set->expected;
+            else cursor = {id,&Expect(id)};
+            return *cursor.set;
         }
 
         // An explicitly reported live owner can temporarily lose every draw.

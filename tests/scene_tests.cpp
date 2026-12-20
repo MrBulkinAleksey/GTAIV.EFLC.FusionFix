@@ -236,14 +236,26 @@ TEST(scene_lod_warmup_bounds_work_and_discards_the_old_view)
     CHECK(queue.cursor == 0 && queue.models.empty());
 }
 
+TEST(scene_staged_pool_scan_survives_a_driving_refresh_but_not_a_camera_jump)
+{
+    using Scan = GtaIV::StaticPoolScan;
+    CHECK(!Scan::RefreshDue(300,12.f*12.f));
+    CHECK(Scan::RefreshDue(300,13.f*13.f));
+    CHECK(Scan::CanConsume(300,13.f*13.f));
+    CHECK(Scan::CanConsume(300,18.f*18.f));
+    CHECK(!Scan::CanConsume(300,19.f*19.f));
+    CHECK(Scan::RefreshDue(500,0.f));
+    CHECK(!Scan::CanConsume(601,0.f));
+    CHECK(Scan::StartMs + Scan::Slices * 25 <= Scan::RefreshMs);
+}
+
 TEST(scene_staged_pool_scan_rechecks_recycled_slots_and_unfinished_tail)
 {
     ScanPool pool;
     GtaIV::StaticPoolScan scan;
     pool.flags[1] = 0x80;
     auto distant = [](uintptr_t) { return true; };
-    scan.Advance(&pool,distant); // slots 0..2
-    scan.Advance(&pool,distant); // slots 3..5
+    for (int i=0; i<3; ++i) scan.Advance(&pool,distant); // slots 0..5
     pool.flags[0] = 1;    // replacement
     pool.flags[1] = 2;    // new occupant
     pool.flags[4] = 0x80; // removed
@@ -268,7 +280,7 @@ TEST(scene_staged_pool_scan_preserves_order_and_invalidates_changed_layout)
         ++tested;
         return (reinterpret_cast<int*>(entity) - pool.data) % 2 == 0;
     };
-    for (int i = 0; i < 10; ++i) scan.Advance(&pool,distant);
+    for (int i = 0; i < scan.Slices; ++i) scan.Advance(&pool,distant);
     CHECK(tested == 19);
     unsigned count = 0;
     const bool consumed = scan.Consume(&pool,[&](uintptr_t entity)
@@ -327,13 +339,49 @@ TEST(scene_motion_reuses_only_uploaded_palettes_in_shared_slot_order)
 
 TEST(scene_filtered_snapshot_checks_order_additions_and_removals)
 {
-    const std::vector<int> previous{1,2};
+    using View = RS::FilteredInstances<int>;
     auto keep = [](int v) { return v > 0; };
-    CHECK(RS::MatchesFiltered(previous,{0,1,-1,2,0},keep));
-    CHECK(!RS::MatchesFiltered(previous,{1,2,3},keep));
-    CHECK(!RS::MatchesFiltered(previous,{1,-2},keep));
-    CHECK(!RS::MatchesFiltered(previous,{2,1},keep));
-    CHECK(RS::MatchesFiltered(std::vector<int>{},{0,-1},keep));
+    auto visible = [&](std::vector<int> rows) { return View(std::make_shared<const std::vector<int>>(std::move(rows)),keep); };
+    const auto previous = visible({1,2});
+    CHECK(previous.Matches(visible({0,1,-1,2,0})));
+    CHECK(!previous.Matches(visible({1,2,3})));
+    CHECK(!previous.Matches(visible({1,-2})));
+    CHECK(!previous.Matches(visible({2,1})));
+    CHECK(visible({}).Matches(visible({0,-1})));
+}
+
+TEST(scene_visible_rows_share_geometry_without_reassigning_cached_materials)
+{
+    using View = RS::FilteredInstances<int>;
+    auto data = std::make_shared<const std::vector<int>>(std::vector<int>{7,8,9});
+    const View before(data,[](int v) { return v != 9; });
+    const View after(data,[](int v) { return v != 7; });
+    CHECK(!before.Matches(after));
+    CHECK(before.Matches(View(data,[](int v) { return v != 9; })));
+    CHECK(before.rows[1] == after.rows[0]);
+    CHECK(&before[1] == &after[0]);
+    CHECK(before[0] == 7 && after[1] == 9);
+}
+
+TEST(scene_mesh_cost_rows_follow_reorders_feedback_and_eviction)
+{
+    RS::MeshCosts<unsigned> costs;
+    costs.SetWorldSize(2);
+    costs.World(0,42) = 17;
+    CHECK(costs.World(1,42) == 17);
+    for (unsigned i=100; i<5000; ++i) costs[i] = i;
+    costs[42] = 23;
+    CHECK(costs.World(0,42) == 23);
+    CHECK(costs.World(0,150) == 150);
+    costs.SetWorldSize(1);
+    costs.Sweep([](unsigned cost) { return cost == 150; });
+    CHECK(!costs.Find(150));
+    costs.SetWorldSize(2);
+    CHECK(costs.World(0,150) == 0);
+    CHECK(costs.World(1,42) == 23);
+    costs.Clear();
+    costs.SetWorldSize(1);
+    CHECK(costs.World(0,42) == 0);
 }
 
 TEST(scene_building_swaps_refresh_on_replacement_and_reversal)
@@ -954,6 +1002,18 @@ TEST(scene_admission_reserves_busy_lanes_and_lends_idle_capacity)
     CHECK(!b.Admit(b.Actor,1));
     CHECK(b.Admit(b.Rigid,2));
     CHECK(!b.Admit(b.World,1));
+}
+
+TEST(scene_placement_cursor_counts_repeated_materials_and_revisited_groups)
+{
+    RS::PlacementSets sets;
+    RS::PlacementSets::Cursor cursor;
+    sets.Begin(1);
+    auto& first = sets.Expect(15,cursor);
+    CHECK(&sets.Expect(15,cursor) == &first);
+    auto& other = sets.Expect(17,cursor);
+    CHECK(&sets.Expect(15,cursor) == &first);
+    CHECK(first.expected == 3 && other.expected == 1);
 }
 
 TEST(scene_complete_sets_wait_for_residency_and_drop_removed_owners)

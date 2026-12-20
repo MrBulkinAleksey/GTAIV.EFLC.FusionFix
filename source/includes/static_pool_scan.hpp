@@ -54,8 +54,22 @@ namespace GtaIV
 
     public:
         static constexpr uint64_t RefreshMs = 500;
-        static constexpr uint64_t StartMs = 340;
+        static constexpr uint64_t StartMs = 64;
+        static constexpr int32_t Slices = 16;
         static constexpr float Travel = 12.f;
+        // A vehicle can cross the refresh threshold between samples. Cull
+        // against the larger radius so this does not discard the entire scan.
+        static constexpr float GuardTravel = 18.f;
+
+        static constexpr bool RefreshDue(uint64_t age, float travelSquared)
+        {
+            return age >= RefreshMs || travelSquared > Travel * Travel;
+        }
+
+        static constexpr bool CanConsume(uint64_t age, float travelSquared)
+        {
+            return age <= RefreshMs + 100 && travelSquared <= GuardTravel * GuardTravel;
+        }
 
         void Discard() { scanned = 0; }
 
@@ -70,8 +84,7 @@ namespace GtaIV
                 scanned = 0;
                 excluded.resize(layout.count);
             }
-            constexpr int32_t slices = 8;
-            const auto end = (std::min)(layout.count, scanned + (layout.count + slices - 1) / slices);
+            const auto end = (std::min)(layout.count, scanned + (layout.count + Slices - 1) / Slices);
             for (; scanned < end; ++scanned)
             {
                 const auto entity = pool->GetSlot(scanned);

@@ -239,9 +239,11 @@ namespace
 
     using VehicleLamps = RayTracingSceneProtocol::VehicleLamps;
 
+    using WorldView = RenderScene::FilteredInstances<Instance>;
+
     struct Snapshot
     {
-        std::shared_ptr<const std::vector<Instance>> world;
+        std::shared_ptr<const WorldView> world;
         std::shared_ptr<const WindowList> windows;
         uint32_t swapRevision = 0;
         size_t worldCount = 0;
@@ -462,12 +464,13 @@ namespace
     {
         GtaIV::StaticPoolScan buildingsScan, dummyScan;
         GtaIV::LodWarmup lodWarmup;
-        std::vector<Instance> instances;
+        std::shared_ptr<const std::vector<Instance>> instances;
+        std::vector<size_t> windowRows;
         std::vector<Instance> storefronts;
         std::vector<BuildingPart> movingParts;
         std::vector<int32_t> movingRoots; // generation-checked handles in the ordinary building pool
         std::vector<SignTrack> signTracks;
-        std::shared_ptr<const std::vector<Instance>> filtered;
+        std::shared_ptr<const WorldView> filtered;
         std::shared_ptr<const WindowList> windows;
         std::unordered_set<uintptr_t> replacements;
         std::unordered_map<uintptr_t, uint64_t> visibleUntil;
@@ -649,7 +652,7 @@ namespace
         size_t textureBytes = 0;
         uint32_t displayUploads = 0, lastDisplayUpload = 0;
         uint64_t nextTextureRetry = 0;
-        std::unordered_map<uint64_t, MeshCost> meshCosts;
+        RenderScene::MeshCosts<MeshCost> meshCosts;
         std::unordered_map<uint64_t, uint32_t> windowSlots;
         uint64_t nextCacheSweep = 0, nextAudit = 0;
         uint32_t auditSerial = 0, auditSubmitted = 0;
@@ -691,7 +694,7 @@ namespace
             textureBytes = 0;
             displayUploads = lastDisplayUpload = 0;
             nextTextureRetry = 0;
-            meshCosts.clear();
+            meshCosts.Clear();
             nextCacheSweep = 0;
             moreToSend = false;
         }
@@ -1711,6 +1714,7 @@ namespace
         float box[2][4]{};
         uint32_t timeMask = 0;
         bool movingRoot = false;
+        bool checkedTime = false;
         bool timed = false;
         bool valid = false;
     };
@@ -5812,12 +5816,11 @@ namespace
             staticCache.includeBuildings != includeBuildings;
         using Scan = GtaIV::StaticPoolScan;
         const auto ageMs = now - staticCache.lastRefresh;
-        const bool urgent = invalidateBatches ||
-            (dxC * dxC + dyC * dyC + dzC * dzC > Scan::Travel * Scan::Travel) ||
-            (std::abs(radius - staticCache.radius) > 0.5f);
-        const bool refreshStatic = urgent || ageMs >= Scan::RefreshMs;
-        const bool staged = stagedStaticScan.load(std::memory_order_relaxed) && !urgent &&
-            ageMs <= Scan::RefreshMs + 100;
+        const float travelSquared = dxC*dxC + dyC*dyC + dzC*dzC;
+        const bool invalidated = invalidateBatches || std::abs(radius - staticCache.radius) > 0.5f;
+        const bool refreshStatic = invalidated || Scan::RefreshDue(ageMs,travelSquared);
+        const bool stageEnabled = stagedStaticScan.load(std::memory_order_relaxed);
+        const bool staged = stageEnabled && !invalidated && Scan::CanConsume(ageMs,travelSquared);
         if (!staged)
         {
             staticCache.buildingsScan.Discard();
@@ -5898,7 +5901,7 @@ namespace
         auto* buildingPool = CBuilding::GetBuildingPool();
         auto* animatedPool = game ? CBuilding::AnimatedPool() : nullptr;
         auto* dummyPool = CDummyObject::GetDummyObjectsPool();
-        auto modelFor = [&](uint16_t index) -> const Model&
+        auto modelFor = [&](uint16_t index, bool checkTime) -> const Model&
         {
             auto& model = models[index];
             if (!seenModels[index])
@@ -5909,6 +5912,14 @@ namespace
                 model.valid = model.info && Copy(model.box, model.info + 0x20, sizeof(model.box));
                 // Ambient 747s are ordinary CBuildings whose entire root moves in flight.
                 model.movingRoot = model.valid && Read<uint32_t>(model.info + 0x3c) == 0xE63C5DAFu;
+                for (int axis = 0; model.valid && axis < 3; ++axis)
+                    model.valid = std::isfinite(model.box[0][axis]) && std::isfinite(model.box[1][axis]) && model.box[0][axis] <= model.box[1][axis];
+            }
+            // The prefilter and LOD warmup need bounds only. A later live
+            // visit to the same model must still evaluate its time mask.
+            if (checkTime && model.valid && !model.checkedTime)
+            {
+                model.checkedTime = true;
                 // CTimeModelInfo: vtable type returns 3 and GetTimeInfo returns this+0x60. CE 0x9DEB61 tests its
                 // first word against 1 << the game hour (for example 0x01f0007f for city windows at night).
                 const auto vtable = Read<uintptr_t>(model.info);
@@ -5917,8 +5928,6 @@ namespace
                 if ((Read<uint32_t>(typeMethod) & 0x00ffffffu) == 0x00c303b0u &&
                     Read<uint32_t>(timeMethod) == 0xc360418du)
                     model.timed = Copy(&model.timeMask, model.info + 0x60, sizeof(model.timeMask));
-                for (int axis = 0; model.valid && axis < 3; ++axis)
-                    model.valid = std::isfinite(model.box[0][axis]) && std::isfinite(model.box[1][axis]) && model.box[0][axis] <= model.box[1][axis];
             }
             return model;
         };
@@ -5928,7 +5937,7 @@ namespace
             uint16_t index;
             if (!Copy(&index, entity + 0x2e, sizeof(index)) || index >= ModelCount)
                 return;
-            const auto& model = modelFor(index);
+            const auto& model = modelFor(index,true);
             const bool movingRoot = collection == Collection::MovingRoot;
             if (movingRoot && !model.movingRoot) return;
             if (collection == Collection::Static && (flags & Protocol::InstanceFlags::Building) && animatedHandle < 0 && model.movingRoot)
@@ -6050,14 +6059,14 @@ namespace
             // Use one fixed centre across slices. Include the entire movement
             // allowance, radius tolerance and potential building prefetch band.
             const float outer = staticCache.radius + 0.5f;
-            const float buildingReach = Scan::Travel + (includeBuildings ? outer : (std::min)(outer, Protocol::StorefrontRange + 20.f))
+            const float buildingReach = Scan::GuardTravel + (includeBuildings ? outer : (std::min)(outer, Protocol::StorefrontRange + 20.f))
                 + (outer > 250.f ? 64.f : 0.f);
-            const float dummyReach = Scan::Travel + (std::min)(outer, 100.f);
+            const float dummyReach = Scan::GuardTravel + (std::min)(outer, 100.f);
             auto distant = [&](uintptr_t entity, float reach)
             {
                 uint16_t index;
                 if (!Copy(&index,entity + 0x2e,sizeof(index)) || index >= ModelCount) return false;
-                const auto& model = modelFor(index);
+                const auto& model = modelFor(index,false);
                 Placement placement;
                 if (!model.valid || model.movingRoot || !GetPlacement(entity,placement)) return false;
                 return WorldBounds(placement,model).DistanceSquared(staticCache.centre) > reach * reach;
@@ -6171,7 +6180,7 @@ namespace
         };
         static std::unordered_map<uint32_t, ModelBatch> batches;
         constexpr uint32_t buildingKey = 1u << 24;
-        const bool stageLod = stagedStaticScan.load(std::memory_order_relaxed) && includeBuildings;
+        const bool stageLod = stageEnabled && includeBuildings;
         if (refreshStatic) staticCache.lodWarmup.Begin();
         if (invalidateBatches) batches.clear();
         else if (refreshStatic)
@@ -6486,11 +6495,13 @@ namespace
                     group->transition = 0; // keep the parent solid if a child failed to stream
             }
             phase.emplace(emitId);
-            staticCache.instances.clear();
+            auto world = std::make_shared<std::vector<Instance>>();
+            const size_t previousSize = staticCache.instances ? staticCache.instances->size() : 0;
+            world->reserve((std::min)(Protocol::MaxInstances,(std::max)(previousSize,staticCandidates.size()*2)));
+            staticCache.windowRows.clear();
             staticCache.movingParts.clear();
             staticCache.signTracks.clear();
             staticCache.storefronts.clear();
-            staticCache.instances.reserve(staticCandidates.size() * 2);
             uint32_t omittedLod = 0;
             for (const auto& item : selections)
             {
@@ -6521,7 +6532,7 @@ namespace
                     if ((mesh->decal && candidate.distanceSquared > decalRadiusSquared) ||
                         (mesh->storefront && candidate.distanceSquared > storefrontRadiusSquared))
                         continue;
-                    auto& instances = mesh->storefront ? staticCache.storefronts : staticCache.instances;
+                    auto& instances = mesh->storefront ? staticCache.storefronts : *world;
                     if (instances.size() == Protocol::MaxInstances)
                         continue;
                     auto& instance = instances.emplace_back();
@@ -6557,8 +6568,11 @@ namespace
                         staticCache.movingParts.push_back({std::move(instance), candidate.animatedHandle});
                         instances.pop_back();
                     }
+                    else if (!mesh->storefront && (mesh->window || mesh->facade))
+                        staticCache.windowRows.push_back(instances.size()-1);
                 }
             }
+            staticCache.instances = std::move(world);
             staticCache.centre[0] = centre[0];
             staticCache.centre[1] = centre[1];
             staticCache.centre[2] = centre[2];
@@ -6869,7 +6883,7 @@ namespace
             const auto start = stats.copied.total;
             staticCache.lodWarmup.Advance([&](uint16_t index)
             {
-                const auto& model = modelFor(index);
+                const auto& model = modelFor(index,false);
                 if (model.valid && !model.movingRoot)
                 {
                     Candidate candidate{};
@@ -6940,16 +6954,14 @@ namespace
             {
                 return !inst.sourceEntity || !activeDummyObjects.contains(inst.sourceEntity);
             };
-            if (!staticCache.filtered || !RenderScene::MatchesFiltered(*staticCache.filtered,staticCache.instances,keep))
+            auto filtered = std::make_shared<WorldView>(staticCache.instances,keep);
+            if (!staticCache.filtered || !filtered->Matches(*staticCache.filtered))
             {
-                auto filtered = std::make_shared<std::vector<Instance>>();
-                filtered->reserve(staticCache.instances.size());
                 auto windows = std::make_shared<WindowList>();
-                for (const auto& inst : staticCache.instances)
+                for (const auto row : staticCache.windowRows)
                 {
-                    if (!keep(inst)) continue;
-                    filtered->push_back(inst);
-                    CollectWindows(inst, *windows);
+                    const auto& inst = (*staticCache.instances)[row];
+                    if (keep(inst)) CollectWindows(inst,*windows);
                 }
                 staticCache.windows = std::move(windows);
                 staticCache.filtered = std::move(filtered);
@@ -7962,9 +7974,9 @@ namespace
             out.Contact = inst.part ? 0u : inst.contact;
             out.WaterZ = inst.waterZ;
             if (!inst.dynamicMeshId) continue;
-            auto cost = link.meshCosts.find(inst.dynamicMeshId);
-            if (cost != link.meshCosts.end() &&
-                !poseCadence.Due(shared.Frame,inst.objectToWorld,PosePhase(inst),cost->second.lastPoseFrame)) continue;
+            auto* cost = link.meshCosts.Find(inst.dynamicMeshId);
+            if (cost &&
+                !poseCadence.Due(shared.Frame,inst.objectToWorld,PosePhase(inst),cost->lastPoseFrame)) continue;
             // The producer waits for SeenSerial before publishing a delta.
             // Compare against the last upload, even across cadence gaps and reordering.
             ++link.motionPoses;
@@ -7973,7 +7985,7 @@ namespace
             {
                 ++link.skippedPoses;
                 link.savedPoseBytes += sizeof(Protocol::Geometry) + inst.palette->size() * sizeof(SkinMatrix);
-                if (cost != link.meshCosts.end()) cost->second.lastPoseFrame = shared.Frame.FrameIndex;
+                if (cost) cost->lastPoseFrame = shared.Frame.FrameIndex;
                 continue;
             }
             const Protocol::Geometry record{ inst.dynamicMeshId, uint32_t(inst.mesh->positions.size()),
@@ -7983,7 +7995,7 @@ namespace
             source.palette = RenderScene::Raw(*inst.palette);
             if (!RenderScene::AppendGeometry(shared,written,record,source)) return false;
             link.publishedPoses.Record(slot,inst.dynamicMeshId,inst.palette);
-            if (cost != link.meshCosts.end()) cost->second.lastPoseFrame = shared.Frame.FrameIndex;
+            if (cost) cost->lastPoseFrame = shared.Frame.FrameIndex;
         }
         shared.GeometryBytes = static_cast<uint32_t>(written);
         shared.MotionOnly = 1;
@@ -8273,9 +8285,12 @@ namespace
         const bool audit = debugSceneLog && snapshot && now >= link.nextAudit;
         const bool cacheWorld = snapshot && snapshot->world && !audit &&
             !(shared.Frame.Fx.DisabledOptimizations & Protocol::PerfDisable::StableVisibility);
-        if (!cacheWorld || !link.sent || snapshot->world != link.sent->world || sceneChanged)
+        // Visibility can change without changing the source geometry. Key
+        // packed rows by their original index, never by the filtered order.
+        if (!cacheWorld || !link.sent || !link.sent->world ||
+            snapshot->world->source != link.sent->world->source || sceneChanged)
             link.packedWorld.clear();
-        if (cacheWorld) link.packedWorld.resize(snapshot->worldCount);
+        if (cacheWorld) link.packedWorld.resize(snapshot->world->source->size());
         struct PacketAudit
         {
             uint32_t oversized = 0, deferred = 0, poseDeferred = 0, invalid = 0;
@@ -8297,7 +8312,11 @@ namespace
         const float pressure = std::clamp(shared.Frame.EffectPressure,0.f,1.f);
         Budget uploads{};
         uploads.Begin(uint32_t(link.newMeshLimit*(1.f-pressure*0.75f)));
+        static const CpuScopes::Id admissionId("DXR.Publish.Admission"), packId("DXR.Publish.Pack"),
+            commitId("DXR.Publish.Commit");
+        std::optional<CpuScopes::Scope> publishPhase(std::in_place,admissionId);
         link.placements.Begin(nextGeneration);
+        link.meshCosts.SetWorldSize(link.packedWorld.size());
         // Decide readiness from the last acknowledged packet, before updating
         // admission. Sharing a newly sent mesh must not bypass the barrier.
         // References into both maps survive insertion. Discard these before
@@ -8308,13 +8327,15 @@ namespace
         if (snapshot)
         {
             admissions.reserve(snapshot->Size());
+            Sets::Cursor placementCursor;
             for (size_t i=0; i<snapshot->Size(); ++i)
             {
                 const auto& inst = snapshot->At(i);
                 const bool posed = inst.dynamicMeshId && inst.palette && !inst.palette->empty() &&
                     (inst.deform || inst.mesh->skin.size() == inst.mesh->positions.size());
                 const auto id = posed ? inst.dynamicMeshId : inst.mesh->id;
-                auto& cost = link.meshCosts[id];
+                auto& cost = cacheWorld && i >= snapshot->instances.size()
+                    ? link.meshCosts.World(snapshot->world->rows[i-snapshot->instances.size()],id) : link.meshCosts[id];
                 const bool ready = cost.admitted == link.fullGeneration;
                 if (!ready && cost.requested != nextGeneration)
                 {
@@ -8324,7 +8345,7 @@ namespace
                 auto& request = admissions.emplace_back(Admission{&cost,nullptr,posed});
                 if (inst.placementSet)
                 {
-                    auto& set = link.placements.Expect(inst.placementSet);
+                    auto& set = link.placements.Expect(inst.placementSet,placementCursor);
                     request.group = &set;
                     if (inst.incomplete) set.Reject(Reason::Source);
                     else if (!ready) set.Reject(Reason::Awaiting);
@@ -8336,6 +8357,7 @@ namespace
                 for (auto k=snapshot->worldCount; k<snapshot->world->size(); ++k)
                     link.placements.Clip((*snapshot->world)[k].placementSet);
         }
+        publishPhase.emplace(packId);
         size_t remainingPoses = snapshot ? snapshot->poseBytes : 0;
         if (snapshot)
             for (size_t index = 0; index < snapshot->Size(); ++index)
@@ -8534,7 +8556,7 @@ namespace
                 if (cacheWorld && index >= snapshot->instances.size())
                 {
                     ++link.worldRequests;
-                    auto& row = link.packedWorld[index-snapshot->instances.size()];
+                    auto& row = link.packedWorld[snapshot->world->rows[index-snapshot->instances.size()]];
                     if (row.Id && row.Id == meshId && row.DiffuseTextureSlot == diffuseSlot)
                     {
                         if (std::memcmp(&destination,&row,sizeof(row))) destination = row;
@@ -8711,16 +8733,17 @@ namespace
                 if (std::memcmp(&destination,&out,sizeof(out))) destination = out;
             }
         admissions.clear();
+        publishPhase.emplace(commitId);
         // Old geometry stays pinned until the entire replacement is resident.
         // No game pointers are retained by the fallback.
         const uint32_t firstRetained = instances;
         const auto retained = link.placements.Commit(shared.Instances,instances,uint32_t(Protocol::MaxInstances),
             [&](const Protocol::Instance& old) {
-                const auto it = link.meshCosts.find(old.Id);
-                return it != link.meshCosts.end() && it->second.admitted >= link.fullGeneration;
+                const auto* cost = link.meshCosts.Find(old.Id);
+                return cost && cost->admitted >= link.fullGeneration;
             },
             [&](Protocol::Instance& old, const Sets::Set& set) {
-                auto& cost = link.meshCosts.at(old.Id);
+                auto& cost = link.meshCosts.At(old.Id);
                 cost.admitted = nextGeneration;
                 cost.lastSeen = now;
                 RenderScene::RefreshPlacement(old,set,shared.Instances,link.recycled);
@@ -8730,6 +8753,7 @@ namespace
                     FusionLog::Write("RayTracing","Coverage","serial %u set %llx ready slots %zu/%u reason %s retained %u\n",
                         serial,id,set.slots.size(),set.expected,Sets::Name(set.reason),unsigned(kept));
             });
+        publishPhase.reset();
         // Upload and pose deferrals already requested another full packet.
         // Clipping and invalid sources alone need new input to make progress.
         if (retained.awaiting || retained.kept) link.moreToSend = true;
@@ -8737,7 +8761,7 @@ namespace
             FusionLog::Write("RayTracing","Coverage","serial %u sets waiting %u retained %u pinned meshes %u\n",
                 serial,retained.pending,retained.kept,retained.pinned);
         if (sweepCaches)
-            std::erase_if(link.meshCosts, [now](const auto& entry) { return now - entry.second.lastSeen > cacheSweepInterval; });
+            link.meshCosts.Sweep([now](const auto& cost) { return now - cost.lastSeen > cacheSweepInterval; });
         PublishSigns(shared, snapshot.get());
         if (audit)
         {
