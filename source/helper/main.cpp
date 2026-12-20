@@ -1624,6 +1624,9 @@ namespace
         std::mutex mutex;
         std::condition_variable changed;
         std::deque<Job> jobs;
+        // Updated under mutex with the queue. The final pacing spin needs
+        // only a hint to stop waiting and never inspects the queue itself.
+        std::atomic<bool> interruptPacing{false};
         bool stopping = false;
         bool busy = false;
         std::atomic<bool> failed{false};
@@ -1811,19 +1814,20 @@ namespace
                 WaitLocal(copied, 2000);
                 auto shownAt = Now();
                 auto aim = std::clamp(frameMs * job.delay, 0.0, 50.0);
-                bool cut = false;
+                bool cut = failed.load() || interruptPacing.load(std::memory_order_relaxed);
+                if (!cut && aim > 1.5)
                 {
                     std::unique_lock lock(mutex);
-                    auto remaining = aim - (Now() - shownAt);
+                    const auto remaining = aim - (Now() - shownAt);
                     if (remaining > 1.5)
                         cut = changed.wait_for(lock, std::chrono::microseconds(static_cast<int64_t>((remaining - 1.0) * 1000.0)),
                             [&] { return stopping || !jobs.empty(); });
                 }
-                // The last millisecond spun, the sleep is coarser
+                // Do not contend with Post for the mutex in the last millisecond.
                 while (!cut && Now() - shownAt < aim)
                 {
-                    std::lock_guard lock(mutex);
-                    cut = stopping || !jobs.empty();
+                    YieldProcessor();
+                    cut = interruptPacing.load(std::memory_order_relaxed);
                 }
                 ++stats.generated;
                 stats.cut += cut;
@@ -1910,6 +1914,7 @@ namespace
                         return;
                     job = jobs.front();
                     jobs.pop_front();
+                    interruptPacing.store(stopping || !jobs.empty(), std::memory_order_relaxed);
                     busy = true;
                 }
                 Process(job);
@@ -2075,6 +2080,9 @@ namespace
             // Bind runs after draining the preceding configuration. Keep the
             // two presentation modes and their timing windows separate.
             stats = {};
+            lastJob = {};
+            frameMs = 0.0;
+            untilShow = {};
             if (amd) amd->TakeCallbackCounts();
             presentTexture = present;
             generatedTexture = generated;
@@ -2094,6 +2102,7 @@ namespace
             {
                 std::lock_guard lock(mutex);
                 jobs.push_back(job);
+                interruptPacing.store(true, std::memory_order_relaxed);
                 hidden = false;
             }
             changed.notify_all();
@@ -2123,6 +2132,7 @@ namespace
                 {
                     std::lock_guard lock(mutex);
                     stopping = true;
+                    interruptPacing.store(true, std::memory_order_relaxed);
                 }
                 changed.notify_all();
                 thread.join();
