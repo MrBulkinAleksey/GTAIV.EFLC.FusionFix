@@ -40,6 +40,7 @@
 #include "dxr_ClassifyWater.h"
 #include "dxr_TraceWater.h"
 #include "dxr_TraceLighting.h"
+#include "dxr_NoBounceLighting.h"
 #include "dxr_TraceDiffuseHits.h"
 #include "dxr_ShadeLighting.h"
 #include "dxr_ResolveLighting.h"
@@ -285,6 +286,7 @@ namespace DxrReflections
             psoFilter.Reset();
             psoGlass.Reset();
             psoLighting.Reset();
+            psoNoBounce.Reset();
             psoDiffuseHits.Reset();
             psoShadeLighting.Reset();
             deferredFailed = false;
@@ -465,23 +467,7 @@ namespace DxrReflections
                 const bool hasMedia = scene.HasMedia();
                 const bool hasMirrors = std::any_of(mirrorTiles.begin(),mirrorTiles.end(),[](uint32_t bits) { return bits != 0; });
                 const bool resolveColour = hasMedia || hasMirrors || (frame->Flags & F::Lighting);
-                bool lighting = !lightingFailed && ((traceWater && !detectWater) || resolveColour);
                 const bool wantsSurface = (frame->Flags & (F::Lighting & ~F::Fog)) != 0;
-                if (lighting)
-                {
-                    try
-                    {
-                        const bool resolveReady = Pipeline(psoResolve, log, "ResolveLighting", DxrResolveLightingShader);
-                        const bool surfaceReady = !wantsSurface || Pipeline(psoLighting, log, "TraceLighting", DxrTraceLightingShader);
-                        lighting = resolveReady && surfaceReady;
-                    }
-                    catch (const std::exception& ex)
-                    {
-                        lighting = false;
-                        lightingFailed = true;
-                        log("DXR lighting disabled: %s", ex.what());
-                    }
-                }
                 if (detectWater) traceWater = false;
                 if (traceWater)
                 {
@@ -493,11 +479,10 @@ namespace DxrReflections
                         log("DXR water disabled: %s", ex.what());
                     }
                 }
-                lighting = lighting && (traceWater || resolveColour);
-                const bool surfaceLighting = lighting && wantsSurface;
-                if ((reflections || surfaceLighting) && !gbuffer)
+                bool lighting = !lightingFailed && (traceWater || resolveColour);
+                if ((reflections || (lighting && wantsSurface)) && !gbuffer)
                     gbuffer = MakeBuffer(texWidth * texHeight * sizeof(uint32_t));
-                if (surfaceLighting && (frame->Flags & (F::LocalShadows | F::SunShadows)) && !blockers && !blockersFailed)
+                if (lighting && wantsSurface && (frame->Flags & (F::LocalShadows | F::SunShadows)) && !blockers && !blockersFailed)
                 {
                     try { blockers = CreateUavTexture(((texWidth+1)/2)*2, (texHeight+1)/2, DXGI_FORMAT_R32_UINT); }
                     catch (const std::exception& ex)
@@ -506,12 +491,12 @@ namespace DxrReflections
                         log("DXR opaque blocker cache unavailable: %s", ex.what());
                     }
                 }
-                if (lighting && ((!nativeOutput && !litComposite) || (surfaceLighting && !lightingDelta)))
+                if (lighting && ((!nativeOutput && !litComposite) || (wantsSurface && !lightingDelta)))
                 {
                     try
                     {
                         if (!nativeOutput && !litComposite) litComposite = CreateUavTexture(texWidth, texHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
-                        if (surfaceLighting && !lightingDelta)
+                        if (wantsSurface && !lightingDelta)
                         {
                             lightingDelta = CreateUavTexture((texWidth + 1) / 2, (texHeight + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT);
                             // History is optional on devices close to their memory budget.
@@ -549,6 +534,25 @@ namespace DxrReflections
                         log("DXR lighting disabled: %s", ex.what());
                     }
                 }
+
+                ID3D12PipelineState* surfacePipeline = nullptr;
+                if (lighting)
+                {
+                    try
+                    {
+                        const bool resolveReady = Pipeline(psoResolve, log, "ResolveLighting", DxrResolveLightingShader);
+                        if (wantsSurface) surfacePipeline = PrepareSurfaceLighting(frame->Flags, disabled, log);
+                        lighting = resolveReady && (!wantsSurface || surfacePipeline);
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        lighting = false;
+                        lightingFailed = true;
+                        log("DXR lighting disabled: %s", ex.what());
+                    }
+                }
+                const bool surfaceLighting = lighting && wantsSurface;
+                const bool deferred = surfaceLighting && surfacePipeline == psoShadeLighting.Get();
 
                 if (lighting && traceWater && !waterDelta)
                 {
@@ -701,44 +705,8 @@ namespace DxrReflections
                     previousReservoirs = make();
                     reservoirs.Swap(first);
                 });
-                // Each half-resolution GI reservoir occupies eight R32 words. Fall back
-                // to the original cosine estimator independently of direct-light reuse.
-                if (surfaceLighting && previousLighting && (cb.flags & F::DiffuseGI) && !giFailed)
-                {
-                    if (!giReservoirs)
-                    {
-                        const UINT w = (texWidth + 1) / 2, h = (texHeight + 1) / 2;
-                        try
-                        {
-                            if (w > 4096 || uint64_t(w) * h * 64 > 160ull * 1024 * 1024)
-                                throw std::runtime_error("history exceeds 160 MiB or texture width limit");
-                            auto first = CreateUavTexture(w * 4, h * 2, DXGI_FORMAT_R32_UINT);
-                            oldGiReservoirs = CreateUavTexture(w * 4, h * 2, DXGI_FORMAT_R32_UINT);
-                            giReservoirs.Swap(first);
-                            log("DXR GI reservoirs: %.1f MiB", double(w) * h * 64 / 1048576.0);
-                        }
-                        catch (const std::exception& ex)
-                        {
-                            giFailed = true;
-                            log("DXR GI reservoir fallback: %s", ex.what());
-                        }
-                    }
-                    if (giReservoirs) cb.giMode = lastGi ? RasterGiReuse : RasterGiSeed;
-                }
-                bool deferred = false;
-                if (cb.giMode && !deferredFailed && !(disabled & Protocol::PerfDisable::Deferred))
-                {
-                    try
-                    {
-                        deferred = Pipeline(psoDiffuseHits, log, "TraceDiffuseHits", DxrTraceDiffuseHitsShader) &&
-                            Pipeline(psoShadeLighting, log, "ShadeLighting", DxrShadeLightingShader);
-                    }
-                    catch (const std::exception& ex)
-                    {
-                        deferredFailed = true;
-                        log("DXR keeping inline diffuse traversal: %s", ex.what());
-                    }
-                }
+                if (surfaceLighting && (cb.flags & F::DiffuseGI) && previousLighting && giReservoirs)
+                    cb.giMode = lastGi ? RasterGiReuse : RasterGiSeed;
                 cb.eyePosition[3] = frame->FogDensity;
                 cb.gridOrigin[2] = frame->CloudCover;
                 cb.gridOrigin[3] = frame->ScreenGIIntensity;
@@ -1460,7 +1428,7 @@ namespace DxrReflections
                     if (surfaceLighting)
                     {
                         blockersValid = changes.blockerCount != 0;
-                        cmd->SetPipelineState(deferred ? psoShadeLighting.Get() : psoLighting.Get());
+                        cmd->SetPipelineState(surfacePipeline);
                         cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
                         UavBarrier(cmd, nullptr);
                     }
@@ -1739,7 +1707,7 @@ namespace DxrReflections
         float previousLightingPressure = 1.f;
         bool lastPressure = false, lastFeedback = false;
         ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass, psoLighting, psoResolve;
-        ComPtr<ID3D12PipelineState> psoDiffuseHits, psoShadeLighting;
+        ComPtr<ID3D12PipelineState> psoDiffuseHits, psoShadeLighting, psoNoBounce;
         ComPtr<ID3D12PipelineState> psoSorted;
         bool sortedFailed = false, gridFailed = false;
         UINT lastPaths = ~0u;
@@ -1917,6 +1885,56 @@ namespace DxrReflections
             const bool ready = compiler.Poll(target, device, rootSig.Get(), adapterKey, rootHash, pipelineFlags, log, stage, code, startup);
             if (!ready) pipelinesPending = true;
             return ready;
+        }
+
+        // A missing history target or a failed allocation keeps the inline
+        // cosine estimator usable without a second GI dispatch.
+        void PrepareGiHistory(LogFunction log)
+        {
+            if (giReservoirs || giFailed || !previousLighting) return;
+            const UINT w = (texWidth + 1) / 2, h = (texHeight + 1) / 2;
+            try
+            {
+                if (w > 4096 || uint64_t(w) * h * 64 > 160ull * 1024 * 1024)
+                    throw std::runtime_error("history exceeds 160 MiB or texture width limit");
+                auto first = CreateUavTexture(w * 4, h * 2, DXGI_FORMAT_R32_UINT);
+                oldGiReservoirs = CreateUavTexture(w * 4, h * 2, DXGI_FORMAT_R32_UINT);
+                giReservoirs.Swap(first);
+                log("DXR GI reservoirs: %.1f MiB", double(w) * h * 64 / 1048576.0);
+            }
+            catch (const std::exception& ex)
+            {
+                giFailed = true;
+                log("DXR GI reservoir fallback: %s", ex.what());
+            }
+        }
+
+        ID3D12PipelineState* PrepareSurfaceLighting(uint32_t flags, uint32_t disabled, LogFunction log)
+        {
+            if (flags & Protocol::ReflectionFlags::DiffuseGI) PrepareGiHistory(log);
+            const auto path = SelectLightingPath(flags, disabled, previousLighting && giReservoirs, deferredFailed);
+            if (path == LightingPath::NoBounce)
+                return Pipeline(psoNoBounce, log, "NoBounceLighting", DxrNoBounceLightingShader) ?
+                    psoNoBounce.Get() : nullptr;
+
+            if (path == LightingPath::Deferred)
+            {
+                try
+                {
+                    // Enqueue both even on the first poll. Never put the large
+                    // inline fallback ahead of the shaders we actually dispatch.
+                    const bool hits = Pipeline(psoDiffuseHits, log, "TraceDiffuseHits", DxrTraceDiffuseHitsShader);
+                    const bool shade = Pipeline(psoShadeLighting, log, "ShadeLighting", DxrShadeLightingShader);
+                    return hits && shade ? psoShadeLighting.Get() : nullptr;
+                }
+                catch (const std::exception& ex)
+                {
+                    if (FAILED(device->GetDeviceRemovedReason())) throw;
+                    deferredFailed = true;
+                    log("DXR keeping inline diffuse traversal: %s", ex.what());
+                }
+            }
+            return Pipeline(psoLighting, log, "TraceLighting", DxrTraceLightingShader) ? psoLighting.Get() : nullptr;
         }
 
         bool PrepareCore(LogFunction log)

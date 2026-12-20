@@ -31,6 +31,22 @@
 
 namespace RS = RenderScene;
 
+TEST(scene_lighting_compiles_only_the_requested_surface_path)
+{
+    using DxrReflections::LightingPath;
+    using DxrReflections::SelectLightingPath;
+    constexpr auto surfaces = RS::ReflectionFlags::Lighting & ~RS::ReflectionFlags::DiffuseGI;
+    constexpr auto gi = RS::ReflectionFlags::DiffuseGI;
+    constexpr auto off = RS::PerfDisable::Deferred;
+    CHECK(SelectLightingPath(surfaces,0,false,false) == LightingPath::NoBounce);
+    CHECK(SelectLightingPath(surfaces,off,true,true) == LightingPath::NoBounce);
+    CHECK(SelectLightingPath(gi,0,true,false) == LightingPath::Deferred);
+    CHECK(SelectLightingPath(gi | surfaces,RS::PerfDisable::ReceiverMaterials,true,false) == LightingPath::Deferred);
+    CHECK(SelectLightingPath(gi,off,true,false) == LightingPath::Inline);
+    CHECK(SelectLightingPath(gi,0,false,false) == LightingPath::Inline);
+    CHECK(SelectLightingPath(gi,0,true,true) == LightingPath::Inline);
+}
+
 TEST(scene_receiver_materials_keep_identity_and_finish_separate)
 {
     using namespace DxrReflections;

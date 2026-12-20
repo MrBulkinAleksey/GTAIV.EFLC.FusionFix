@@ -10,6 +10,19 @@
 
 namespace DxrReflections
 {
+    // Choose before queueing work on the single driver compilation thread.
+    // Pending deferred pipelines are not a reason to compile the inline one.
+    enum class LightingPath { NoBounce, Deferred, Inline };
+
+    constexpr LightingPath SelectLightingPath(uint32_t flags, uint32_t disabled,
+        bool haveGiBuffers, bool deferredFailed)
+    {
+        if (!(flags & RenderScene::ReflectionFlags::DiffuseGI)) return LightingPath::NoBounce;
+        if (!haveGiBuffers || deferredFailed || (disabled & RenderScene::PerfDisable::Deferred))
+            return LightingPath::Inline;
+        return LightingPath::Deferred;
+    }
+
     // Surface and fog spots use max(1.5 * (1 - d^2/r^2)^2 - 0.5, 0).
     // The last nonzero distance is just below 0.651r. Paired sources
     // can shift horizontally in either direction, never in height.

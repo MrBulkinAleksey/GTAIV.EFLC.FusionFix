@@ -8087,9 +8087,11 @@ bool WriteLightingSample(uint3 id)
         bool screenHit = ScreenDiffuse(ray,screenPixel,hit.t);
         if (!screenHit)
         {
+#ifndef DXR_NO_DIFFUSE_GI
             if (flags & FlagDiffuseGI)
                 solid = TraceMaterial(ray, RAY_FLAG_NONE, budgetPressure > 0.0 || (flags & FlagAdaptive), hit);
             else
+#endif
                 solid = TraceDistance(ray, hit.t);
         }
 #endif
@@ -8114,6 +8116,7 @@ bool WriteLightingSample(uint3 id)
             float contact = ContactHorizon(pixel,relativePos,n,distanceToEye);
             occlusion.a = ResidualOcclusion(obscured,contact,visibility);
         }
+#ifndef DXR_NO_DIFFUSE_GI
         if (solid && (flags & FlagDiffuseGI))
         {
             const float3 at = origin + ray.Direction * hit.t;
@@ -8143,6 +8146,7 @@ bool WriteLightingSample(uint3 id)
             if (!screenHit) glossy = GlossyTransfer(hit,at,ray.Direction,bounce)*attenuation;
 
         }
+#endif
         float3 directEmission = 0.0;
         if ((flags & FlagEmissive) && (flags & FlagHasEmissive))
         {
@@ -8161,6 +8165,7 @@ bool WriteLightingSample(uint3 id)
             const float3 direct = shop.area + WindowLight(origin, n, state, shop.covered);
             directEmission = max(guided, direct) - shop.nativeFill;
         }
+#ifndef DXR_NO_DIFFUSE_GI
         // Only the diffuse bounce participates. Emissive sampling and native
         // storefront corrections stay current even when the bounce is reused.
         if (giMode && solid && !screenHit)
@@ -8168,6 +8173,7 @@ bool WriteLightingSample(uint3 id)
             float4 unusedConnection;
             indirect = ResampleGi(id.xy, pixel, relativePos, origin, n, ray, hit, indirect, state, giReuse, unusedConnection);
         }
+#endif
         indirect += directEmission + glossy;
     }
     if (areaCount && (flags & FlagEmissive))
