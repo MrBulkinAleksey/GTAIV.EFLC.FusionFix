@@ -62,7 +62,7 @@ float3 FlashShadow(float3 relativePos, float3 n, float3 tint, float3 source, flo
 
 // Evaluate small ballistic spray clusters only in tiles covered by live impacts.
 // The same ray distance test clips drops against water, hulls and the shoreline.
-float4 WaterSpray(uint2 pixel, float3 relative, bool valid)
+float4 WaterSpray(uint2 pixel, float limit)
 {
     if (!(passOptions.w & HasSpray)) return 0.0;
     uint2 tile = pixel*16u/renderSize;
@@ -72,7 +72,6 @@ float4 WaterSpray(uint2 pixel, float3 relative, bool valid)
     float3 ray = UnprojectRelative(float2(pixel)+0.5,0.0,ok);
     if (!ok || dot(ray,ray) < 1e-12) return 0.0;
     ray = normalize(ray);
-    float limit = valid ? length(relative) : 50.0;
     float opacity = 0.0, nearest = limit;
     uint budget = 4u;
     [loop] while (mask && budget)
@@ -210,52 +209,61 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         {
             const float3 litWater = max(0.0, source.rgb + ResolveWater(id.xy,guide));
             float4 air = float4(0,0,0,1);
-            float3 waterPos = WaterRelative(id.xy,guide.z);
-            if (flags & FlagFog) air = FogAt(id.xy,length(waterPos));
-            float4 spray = WaterSpray(id.xy,waterPos,true);
+            float reach = 0.0;
+            if ((flags & FlagFog) || (passOptions.w & HasSpray)) reach = length(WaterRelative(id.xy,guide.z));
+            if (flags & FlagFog) air = FogAt(id.xy,reach);
+            float4 spray = WaterSpray(id.xy,reach);
             litComposite[id.xy] = float4(lerp(litWater * air.a + air.rgb,spray.rgb,spray.a), source.a);
             return;
         }
     }
     bool valid;
     const float3 relativePos = RelativeWorldAt(pixel, valid);
-    float4 fog = float4(0,0,0,1);
-    if (flags & FlagFog) fog = FogAt(id.xy, valid ? length(relativePos) : 96.0);
-    float4 spray = WaterSpray(id.xy,relativePos,valid);
     const float depth = dot(worldToClip[3].xyz, relativePos);
-    float3 mirrorLight;
-    LayerGuide mirrorGuide;
-    float opticalReach = valid ? length(relativePos) : farClip;
-    float3 opticalDir = relativePos/max(0.01,opticalReach);
-    bool opticalValid = valid && depth > 0.01;
-    if (!valid && (passOptions.w & HasMedia))
-    {
-        float3 nearPoint = UnprojectRelative(float2(pixel)+0.5,0.0,opticalValid);
-        opticalDir = normalize(nearPoint);
-    }
-    [branch] if ((passOptions.w & (HasMedia | HasMirrors)) && opticalValid)
-    {
-        if (OpticalPrimary(id.xy,opticalDir,opticalReach,mirrorLight,mirrorGuide))
-        {
-            RayDesc camera;
-            camera.Origin = EyePosition();
-            camera.Direction = opticalDir;
-            camera.TMin = nearClip;
-            camera.TMax = opticalReach;
-            if (flags & FlagFog) fog = FogAt(id.xy,opticalReach);
-            mirrorLight *= PaneTransmission(camera,camera.TMax,8u | StorefrontMask);
-            litComposite[id.xy] = float4(lerp(mirrorLight*fog.a+fog.rgb,spray.rgb,spray.a),source.a);
-            return;
-        }
-    }
-    if (!valid || !surface || depth <= 0.01 || depth > 100.0)
-    {
-        litComposite[id.xy] = float4(lerp(source.rgb * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
-        return;
-    }
     const bool gi = (flags & (FlagDiffuseGI | FlagEmissive)) != 0u;
     const uint2 home = id.xy / 2u;
     const bool historyOwner = gi && (flags & FlagLightingHistory) && all(id.xy == LightingPixel(home));
+    float reach = valid ? length(relativePos) : 96.0;
+    float3 front = source.rgb;
+    bool optical = false;
+    [branch] if (passOptions.w & (HasMedia | HasMirrors))
+    {
+        float opticalReach = valid ? reach : farClip;
+        float3 opticalDir = relativePos/max(0.01,opticalReach);
+        bool opticalValid = valid && depth > 0.01;
+        if (!valid && (passOptions.w & HasMedia))
+        {
+            float3 nearPoint = UnprojectRelative(float2(pixel)+0.5,0.0,opticalValid);
+            opticalDir = normalize(nearPoint);
+        }
+        if (opticalValid)
+        {
+            float3 mirrorLight;
+            LayerGuide mirrorGuide;
+            optical = OpticalPrimary(id.xy,opticalDir,opticalReach,mirrorLight,mirrorGuide);
+            if (optical)
+            {
+                RayDesc camera;
+                camera.Origin = EyePosition();
+                camera.Direction = opticalDir;
+                camera.TMin = nearClip;
+                camera.TMax = opticalReach;
+                front = mirrorLight * PaneTransmission(camera,camera.TMax,8u | StorefrontMask);
+                reach = opticalReach;
+                // This owner bypasses the GI history store. Never validate
+                // stale radiance against the newly shaded opaque surface.
+                if (historyOwner) lightingSurface[home] = 0.0;
+            }
+        }
+    }
+    float4 fog = float4(0,0,0,1);
+    if (flags & FlagFog) fog = FogAt(id.xy,reach);
+    float4 spray = WaterSpray(id.xy,(valid || optical) ? reach : 50.0);
+    if (optical || !valid || !surface || depth <= 0.01 || depth > 100.0)
+    {
+        litComposite[id.xy] = float4(lerp(front * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
+        return;
+    }
     const uint ownerBit = 1u << ((home.x & 3u) + 4u * (home.y & 3u));
     const uint activity = tiled ? resolveActivity & (ownerBit | (ownerBit << 16u)) : 0xffffffffu;
     const uint flashes = FlashWordMask(relativePos);
