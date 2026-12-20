@@ -1736,22 +1736,25 @@ float4 SSRDenoise_PS(float2 uv : TEXCOORD0) : COLOR0
         float2( 0.473, -0.480), float2(-0.473,  0.480)
     };
 
-    // Most of the screen is sky, roads and walls, which SSR does not trace and deferred_lighting
-    // would not show a reflection on: twelve taps there were spent for nothing. Contact shadows,
-    // smoothed here too, fall on those surfaces, so they skip this.
-    if (fDenoiseSSROnly > 0.0 && SSRSurfaceWeight(uv) <= 0.0)
-        return 0.0;
+    // The point sampler holds the original trace for both SSR modes.
+    // Its negative alpha already encodes the depth, gloss and wetness test.
+    float confidence = 0.0;
+    [branch]
+    if (fDenoiseSSROnly > 0.0)
+    {
+        float4 trace = tex2Dlod(SSRFallbackTex, float4(uv, 0, 0));
+        if (NoSurface(trace)) return 0.0;
+        confidence = trace.a;
+    }
 
     float4 centre = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
     // A native HDR peak can be narrower than this kernel.
     if (fDenoiseSSROnly > 0.0 && max(centre.r, max(centre.g, centre.b)) > HISTORY_CLAMP)
         return centre;
-    // During this pass the fallback sampler holds the original SSR trace.
     // On a miss the helper already filtered the reflection. A second blur
     // dilutes narrow lamps into the surrounding vehicle paint.
     [branch]
-    if (fDenoiseSSROnly > 1.5 && HasCurrentRayFrame() && centre.a > 0.0 &&
-        tex2Dlod(SSRFallbackTex, float4(uv, 0, 0)).a <= 0.0)
+    if (fDenoiseSSROnly > 1.5 && confidence <= 0.0 && centre.a > 0.0 && HasCurrentRayFrame())
         return centre;
     float2 radius = fDenoiseRadius * vec2InvViewportSize;
 

@@ -3373,11 +3373,7 @@ public:
         BindSampler(pDevice, 8, R.GIResult ? static_cast<IDirect3DBaseTexture9*>(R.GIResult) : R.TransparentTex(), D3DTEXF_LINEAR);
         R.bGIBound = true;
 
-        IDirect3DBaseTexture9* tex = R.TransparentTex();
-        if (R.SSRResult)
-            tex = R.SSRResult;
-        else if (R.SSRTex && R.SSRTex->mD3DTexture)
-            tex = R.SSRTex->mD3DTexture; // cleared while SSR is off
+        IDirect3DBaseTexture9* tex = R.SSRResult ? R.SSRResult : R.TransparentTex();
         SetTextureBoth(pDevice, 3, tex);
         SSRTrace::Line("bind for lighting: s3 %s, ssr valid this frame %d", SSRTrace::TextureName(tex).c_str(), int(R.bSSRValidThisFrame));
         pDevice->SetSamplerState(3, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);

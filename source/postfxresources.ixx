@@ -1314,10 +1314,16 @@ public:
             if (pDevice && SUCCEEDED(pDevice->CreateTexture(1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &TransparentTexture, nullptr)))
             {
                 D3DLOCKED_RECT locked = {};
-                if (SUCCEEDED(TransparentTexture->LockRect(0, &locked, nullptr, 0)))
+                HRESULT hr = TransparentTexture->LockRect(0, &locked, nullptr, 0);
+                if (SUCCEEDED(hr))
                 {
                     *static_cast<uint32_t*>(locked.pBits) = 0;
-                    TransparentTexture->UnlockRect(0);
+                    hr = TransparentTexture->UnlockRect(0);
+                }
+                if (FAILED(hr))
+                {
+                    TransparentTexture->Release();
+                    TransparentTexture = nullptr;
                 }
             }
         }
