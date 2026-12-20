@@ -1360,8 +1360,8 @@ public:
         const auto reproject = camera.InverseView * previous.ViewProjectionNoJitter;
 
         float constants[7 * 4]{};
-        constants[0] = static_cast<float>(camera.Projection.m[0][0]);
-        constants[1] = static_cast<float>(camera.Projection.m[1][1]);
+        constants[0] = static_cast<float>(1.0 / camera.Projection.m[0][0]);
+        constants[1] = static_cast<float>(1.0 / camera.Projection.m[1][1]);
         constants[2] = static_cast<float>(camera.Projection.m[2][0]);
         constants[3] = static_cast<float>(camera.Projection.m[2][1]);
         constants[4] = camera.JitterNdc[0];
@@ -1369,7 +1369,7 @@ public:
         constants[6] = camera.Near;
         constants[7] = std::log2(camera.Far / camera.Near);
         reproject.To(&constants[8]);
-        constants[24] = camera.Far;
+        constants[24] = camera.Far / (camera.Far - camera.Near);
 
         // The same depth, as standard [0, 1] depth, for the resolve, DLAA and FSR, into the second target: both are
         // the render size and 32 bits a pixel

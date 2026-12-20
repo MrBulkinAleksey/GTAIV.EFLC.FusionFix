@@ -86,8 +86,10 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         if (gatherAlpha) coverage = max(coverage, 0.5 * tileTransparency[index]);
     }
     const float2 receiver = velocity[p];
-    const bool validMotion = all(isfinite(receiver));
-    float2 mv = validMotion ? receiver : 0.0;
+    // Keep an off-screen vector for disocclusion, but never mix it with
+    // reflection motion or spread it to adjacent background pixels.
+    const bool validMotion = all(abs(receiver) < 1.0);
+    float2 mv = all(isfinite(receiver)) ? receiver : 0.0;
     float reactive = validMotion ? alpha : 1.0;
     // Keep a wire's own motion even where a second silhouette crosses it.
     const bool thin = farCount >= 5;
@@ -96,7 +98,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     {
         const float2 foreground = velocity[source];
         const float separation = length((mv - foreground) * float2(renderSize));
-        if (isfinite(separation))
+        if (all(abs(foreground) < 1.0))
         {
             if (dilate && (separation > 0.5 || !validMotion)) mv = foreground;
             reactive = max(reactive, (thin ? 0.18 : 0.45) * smoothstep(0.5, 5.0, separation));

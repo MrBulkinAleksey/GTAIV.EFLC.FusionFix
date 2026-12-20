@@ -97,12 +97,20 @@ VelocityOut VS_VelocitySkinned(float4 position : POSITION, float4 weights : BLEN
 
 float4 gDepthParams : register(c0); // x: 1 / near, y: 1 / log2(far / near), z: depth bias
 
+// A point on or behind the previous eye plane has no history. Move it
+// off screen even if dividing by negative w would mirror it into the frame.
+// One viewport is enough to reject history and fits in the half-float target.
+float2 MotionUV(float2 current, float3 previous)
+{
+    float2 delta = previous.xy / max(previous.z, 1e-5) - current;
+    return previous.z > 1e-5 ? clamp(delta * float2(0.5, -0.5), -1.0, 1.0) : float2(1.0, 1.0);
+}
+
 float4 PS_Velocity(VelocityOut i, out float depth : DEPTH) : COLOR0
 {
-    depth = log2(i.ClipW * gDepthParams.x) * gDepthParams.y - gDepthParams.z;
-    float2 current = i.Current.xy / i.Current.z;
-    float2 previous = i.Previous.xy / i.Previous.z;
-    return float4((previous - current) * float2(0.5, -0.5), 0.0, 1.0);
+    depth = log2(max(i.ClipW * gDepthParams.x, 1e-5)) * gDepthParams.y - gDepthParams.z;
+    float2 current = i.Current.xy / max(i.Current.z, 1e-5);
+    return float4(MotionUV(current, i.Previous), 0.0, 1.0);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -142,10 +150,10 @@ float4 PS_BoneWrite(float4 value : TEXCOORD0) : COLOR0
 
 sampler2D SceneDepth : register(s0);
 
-float4 gProjection : register(c0); // P00, P11, P20 and P21 of the (jittered) projection
+float4 gProjection : register(c0); // 1/P00, 1/P11, P20 and P21 of the (jittered) projection
 float4 gJitter     : register(c1); // xy: jitter in NDC, z: near, w: log2(far / near)
 row_major float4x4 gReproject : register(c2); // current view space -> previous clip space, jitter excluded
-float4 gDepthRange : register(c6); // x: far
+float4 gDepthRange : register(c6); // x: far / (far - near)
 
 struct CameraMotionOut
 {
@@ -157,18 +165,17 @@ CameraMotionOut PS_CameraMotion(float2 uv : TEXCOORD0)
 {
     float z = tex2Dlod(SceneDepth, float4(uv, 0.0, 0.0)).r;
     float near = gJitter.z;
-    float far = gDepthRange.x;
     float distance = near * exp2(z * gJitter.w);
 
     float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    float3 view = float3(distance * (ndc.x + gProjection.z) / gProjection.x, distance * (ndc.y + gProjection.w) / gProjection.y, -distance);
+    float3 view = float3((ndc + gProjection.zw) * gProjection.xy, -1.0) * distance;
 
     float4 previous = mul(float4(view, 1.0), gReproject);
     float2 current = ndc + gJitter.xy;
 
     CameraMotionOut o;
-    o.Motion = float4((previous.xy / previous.w - current) * float2(0.5, -0.5), 0.0, 1.0);
-    o.Depth = (far * (distance - near) / (distance * (far - near))).xxxx;
+    o.Motion = float4(MotionUV(current, previous.xyw), 0.0, 1.0);
+    o.Depth = z >= 1.0 ? 1.0 : saturate(gDepthRange.x * ((distance - near) / distance));
     return o;
 }
 
