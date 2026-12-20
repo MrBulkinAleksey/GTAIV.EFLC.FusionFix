@@ -2686,6 +2686,7 @@ namespace
                 Log("%s Evaluate frame %llu: %llu ms total (scene %llu, begin frame %llu, reflections %llu, upscaler %llu, submit%s %llu)",
                     logDxrEvaluate ? "DXR first" : "Slow", frame.frameId, end - evaluateStart, beginFrameStart - evaluateStart, reflectionsStart - beginFrameStart,
                     upscalerStart - reflectionsStart, submitStart - upscalerStart, device.cpuSync ? " and wait" : "", end - submitStart);
+                if (dxrFrame && dxrStartup != DxrStartup::Ready) device.ReportVideoMemory();
             }
             // Release() clears Failed(). Retire a failed DXR pass even if the upscaler also failed.
             if (runRtReflections && rendered.failed)
@@ -2945,6 +2946,11 @@ namespace
                 const auto wait = WaitForMultipleObjects(2, handles, FALSE, 50);
                 if (wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT)
                     break;
+
+                // DXVK can stop sending frames before a background PSO returns.
+                // Capture DRED even when no further queue submission is attempted.
+                if (wait == WAIT_TIMEOUT && device.device)
+                    RequireGpu(SUCCEEDED(device.device->GetDeviceRemovedReason()), "idle device check");
 
                 MemoryBarrier();
                 const auto serial = shared.RequestSerial;

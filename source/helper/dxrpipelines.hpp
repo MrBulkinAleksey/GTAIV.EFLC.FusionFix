@@ -40,7 +40,7 @@ namespace DxrReflections
         std::wstring cacheFolder = L"RenderScene";
         std::thread worker;
 
-        void Run()
+        void Run(ID3D12Device5* device)
         {
             for (;;)
             {
@@ -59,10 +59,10 @@ namespace DxrReflections
                 if (!wake.wait_for(lock, std::chrono::milliseconds(200), [&] { return stopping || !jobs.empty(); }))
                 {
                     lock.unlock();
-                    cache.Flush();
+                    cache.Flush(device);
                 }
             }
-            cache.Flush();
+            cache.Flush(device);
         }
 
     public:
@@ -105,12 +105,20 @@ namespace DxrReflections
                     worker = std::thread([this, dev, adapter, log]
                     {
                         cache.Open(dev.Get(), adapter, log, cacheFolder.c_str());
-                        Run();
+                        Run(dev.Get());
                     });
                 Job job([this, dev, rootHash,
                     signature = Microsoft::WRL::ComPtr<ID3D12RootSignature>(root),
                     bytes = &code[0], flags, stage, log, trace]
                 {
+                    // Finish queued futures without asking a removed device
+                    // to compile more shaders, even if the host stopped polling.
+                    const auto status = dev->GetDeviceRemovedReason();
+                    if (FAILED(status))
+                    {
+                        log("DXR skipping %s on removed device (0x%08lX)", stage, static_cast<unsigned long>(status));
+                        throw std::runtime_error("DXR pipeline skipped after device loss");
+                    }
                     D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
                     desc.pRootSignature = signature.Get();
                     desc.CS = { bytes, N };
@@ -130,6 +138,7 @@ namespace DxrReflections
                         char message[160]{};
                         std::snprintf(message, sizeof(message), "DXR %s compute PSO failed (HRESULT 0x%08lX, device status 0x%08lX)",
                             stage, static_cast<unsigned long>(hr), static_cast<unsigned long>(dev->GetDeviceRemovedReason()));
+                        log("%s", message);
                         throw std::runtime_error(message);
                     }
                     return built;

@@ -131,11 +131,14 @@ namespace DxrReflections
             {
                 const auto shader = Hash(desc.CS.pShaderBytecode, desc.CS.BytecodeLength);
                 std::swprintf(key, 64, L"%016llx-%016llx-%08x", rootHash, shader, unsigned(desc.Flags));
-                if (SUCCEEDED(library->LoadComputePipeline(key, &desc, IID_PPV_ARGS(result))))
+                const auto loaded = library->LoadComputePipeline(key, &desc, IID_PPV_ARGS(result));
+                if (SUCCEEDED(loaded))
                 {
                     hit = true;
                     return S_OK;
                 }
+                // A failed library load can also be the first report of device loss.
+                if (FAILED(device->GetDeviceRemovedReason())) return loaded;
             }
             const auto hr = device->CreateComputePipelineState(&desc, IID_PPV_ARGS(result));
             if (SUCCEEDED(hr) && library)
@@ -147,10 +150,11 @@ namespace DxrReflections
             return hr;
         }
 
-        void Flush() noexcept
+        void Flush(ID3D12Device5* device) noexcept
         {
             if (!dirty) return;
             dirty = false;
+            if (FAILED(device->GetDeviceRemovedReason())) return;
             try { if (Write()) return; }
             catch (...) {}
             log("DXR library save failed, keeping previous file");
