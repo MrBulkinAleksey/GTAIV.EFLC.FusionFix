@@ -729,15 +729,14 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         // The sky's brightness first, blended into its 1 x 1 target; the march reads it.
         if (R.CloudSkyRefSurf)
         {
-            // Cleared after frames without it (a loading screen), since it keeps 0.9 of itself a frame and whatever
-            // a loading frame left in it stayed, then blended 30 times to 96% of this frame's sky.
-            if (!skyRefRecent)
-                RealDevice(pDevice)->ColorFill(R.CloudSkyRefSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
+            // A cold target used to be cleared and blended with the same
+            // measurement 30 times. Write (1 - 0.9^30) of it directly.
+            const float weight = skyRefRecent ? 0.1f : 0.95760884f;
             const D3DXVECTOR4 skyRefProj = ProjInfo(proj, 1.0f, 1.0f);
             effect->SetVector(effect->GetParameterByName(nullptr, "vec4SkyRefProj"), &skyRefProj);
-            for (int i = skyRefRecent ? 1 : 30; i > 0; --i)
-                drawPass("CloudsSkyRef", R.CloudSkyRefSurf, 1.0f, 1.0f, true, kProfCloudsSkyRef);
-            R.nCloudSkyRefFrame = FrameHistory::Frame();
+            effect->SetFloat(effect->GetParameterByName(nullptr, "fSkyRefWeight"), weight);
+            R.nCloudSkyRefFrame = drawPass("CloudsSkyRef", R.CloudSkyRefSurf, 1.0f, 1.0f, skyRefRecent, kProfCloudsSkyRef)
+                ? FrameHistory::Frame() : 0;
         }
         // SSR resolves before the next fog pass. Store the upper hemisphere
         // in scene exposure for directions outside the camera frustum.

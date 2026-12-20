@@ -1020,8 +1020,19 @@ float3 SkyTableMean()
 }
 
 float4 vec4SkyRefProj;    // ProjInfo for a 1 x 1 viewport: the view ray of a point in texture coordinates
+float fSkyRefWeight;
 float4 CloudsSkyRef_PS(float2 uv : TEXCOORD0) : COLOR0
 {
+    float3 table = 0.0;
+    [branch]
+    if (vec4SkyTable.x > 0.0)
+    {
+        table = Finite(SkyTableMean());
+        // At full physical sky strength the screen grid has no weight.
+        [branch]
+        if (vec4SkyTable.x == 1.0)
+            return float4(fSkyRefWeight * table, 1.0 - fSkyRefWeight);
+    }
     float3 sum = 0.0;
     float count = 0.0;
     [loop]
@@ -1041,13 +1052,10 @@ float4 CloudsSkyRef_PS(float2 uv : TEXCOORD0) : COLOR0
             count += 1.0;
         }
     }
-    [branch]
-    if (vec4SkyTable.x > 0.0)
-    {
-        float3 table = Finite(SkyTableMean());
-        return float4(0.1 * lerp(count > 0.0 ? sum / count : table, table, vec4SkyTable.x), 0.9);
-    }
-    return count > 0.0 ? float4(0.1 * sum / count, 0.9) : float4(0.0, 0.0, 0.0, 1.0);
+    if (count == 0.0 && vec4SkyTable.x <= 0.0)
+        return float4(0.0, 0.0, 0.0, 1.0);
+    float3 sky = count > 0.0 ? lerp(sum / max(1.0, count), table, vec4SkyTable.x) : table;
+    return float4(fSkyRefWeight * sky, 1.0 - fSkyRefWeight);
 }
 
 technique CloudsSkyRef
