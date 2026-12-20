@@ -129,7 +129,7 @@ namespace DxrReflections
                     HRESULT hr;
                     {
                         RenderScene::TraceBuildScope building(trace);
-                        hr = cache.Create(dev.Get(), desc, rootHash, built.pipeline.GetAddressOf(), built.hit);
+                        hr = cache.Create(dev.Get(), desc, rootHash, stage, built.pipeline.GetAddressOf(), built.hit);
                     }
                     built.milliseconds = GetTickCount64() - start;
                     log("DXR driver end %s in %llu ms (0x%08lX)", stage, built.milliseconds, static_cast<unsigned long>(hr));

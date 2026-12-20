@@ -124,13 +124,14 @@ namespace DxrReflections
         }
 
         HRESULT Create(ID3D12Device5* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
-            uint64_t rootHash, ID3D12PipelineState** result, bool& hit)
+            uint64_t rootHash, const char* stage, ID3D12PipelineState** result, bool& hit)
         {
             wchar_t key[64]{};
             if (library)
             {
                 const auto shader = Hash(desc.CS.pShaderBytecode, desc.CS.BytecodeLength);
                 std::swprintf(key, 64, L"%016llx-%016llx-%08x", rootHash, shader, unsigned(desc.Flags));
+                log("DXR PSO %s LoadComputePipeline key %ls", stage, key);
                 const auto loaded = library->LoadComputePipeline(key, &desc, IID_PPV_ARGS(result));
                 if (SUCCEEDED(loaded))
                 {
@@ -139,10 +140,13 @@ namespace DxrReflections
                 }
                 // A failed library load can also be the first report of device loss.
                 if (FAILED(device->GetDeviceRemovedReason())) return loaded;
+                log("DXR PSO %s CreateComputePipelineState after library result 0x%08lX", stage, static_cast<unsigned long>(loaded));
             }
+            else log("DXR PSO %s CreateComputePipelineState without library", stage);
             const auto hr = device->CreateComputePipelineState(&desc, IID_PPV_ARGS(result));
             if (SUCCEEDED(hr) && library)
             {
+                log("DXR PSO %s StorePipeline", stage);
                 const auto stored = library->StorePipeline(key, *result);
                 if (SUCCEEDED(stored)) dirty = true;
                 else log("DXR library store failed (0x%08lX)", static_cast<unsigned long>(stored));
