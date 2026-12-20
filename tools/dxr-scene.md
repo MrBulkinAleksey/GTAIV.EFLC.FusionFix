@@ -18,6 +18,10 @@ GTA IV map lights describe illumination volumes. The adapter keeps the source hi
 
 For first-person mirrors, drive past vertical posts at constant speed and then turn the camera with the car stopped. Check both door mirrors and the interior mirror. The adapter poses the glass and its target together. Full and motion packets aim the centre ray from the rendered eye, keeping the outline fixed. Native mirror passes use the final seat position when available in that frame.
 
+Planar mirror insets fade distant surfaces into the directional sky from 60% of the reflected ray limit. Emission starts fading at 75%. Both reach the same background at the limit (at most 200 m in the game adapter). The fade remains active without volumetric fog. With fog enabled, the existing air density strengthens it without additional visibility rays. Interior blending limits the background to ambient light in enclosed spaces. The fade runs before glass tint and mirror history. Debug views and refracted paths bypass it.
+
+Check a long straight road in the centre and side mirrors. Compare a clear day, wet dusk and a tunnel entrance. Near vehicles should stay sharp, distant headlights should outlast the road detail, and the horizon should not flash as geometry crosses the limit. Geometry omitted inside the clear range can still pop.
+
 ## Screen effects and fallback
 
 `[REFLECTIONS] RayTracedScreenEffects` controls which overlapping FusionFix passes yield to DX12. The default 15 enables all four handoffs. Add the desired bits or set 0 to keep all enabled D3D9 passes.

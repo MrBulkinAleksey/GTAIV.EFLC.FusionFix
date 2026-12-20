@@ -505,7 +505,7 @@ bool EnvironmentSky(float3 dir, out float3 sky)
     return true;
 }
 
-float3 SkyRadiance(float3 dir)
+float3 SkyRadiance(float3 dir, float sunVisibility = 1.0)
 {
     const float up = saturate(dir.z);
     const float3 ambFloor = ambientColor * ambientScale;
@@ -517,7 +517,7 @@ float3 SkyRadiance(float3 dir)
         const float sunCos = saturate(dot(dir, sunDirection));
         const float disc = smoothstep(0.9985, 0.9998, sunCos);
         const float halo = pow(sunCos, 64.0) * 0.35;
-        sky += sunColor * sunIntensity * (disc * 6.0 + halo);
+        sky += sunColor * sunIntensity * (disc * 6.0 + halo) * sunVisibility;
     }
     return max(sky, 0.0);
 }
@@ -1289,7 +1289,17 @@ void InsertSprite(inout SpriteStack stack, float t, float3 rgb, float opacity, b
     }
 }
 
-void SpriteGlow(SceneSprite s, RayDesc ray, float limit, float blocker, float3 shape, inout SpriteStack stack)
+// Emission layers store premultiplied light and the remaining transmission.
+// An additive glow fades to zero, an opaque source fades to the same air as
+// the geometry. Preserve coverage so a fading lamp cannot reveal its back.
+float4 InsetEmission(float4 layer, float t, float limit, float4 haze)
+{
+    if (haze.a >= 0.0)
+        layer.rgb = lerp(haze.rgb*(1.0-layer.a),layer.rgb,InsetVisibility(t,limit,haze.a,true));
+    return layer;
+}
+
+void SpriteGlow(SceneSprite s, RayDesc ray, float limit, float blocker, float3 shape, inout SpriteStack stack, float4 haze)
 {
     float3 offset = s.position - ray.Origin;
     float centre = dot(offset,ray.Direction);
@@ -1329,7 +1339,10 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, float blocker, float3 s
             color *= clamp(env, 0.15, 3.0);
         }
     }
-    InsertSprite(stack,t,color*alpha,blended ? alpha : 0.0,flash);
+    // Fade at the actual depth before the weighted tail collapses several sprites.
+    float opacity = blended ? alpha : 0.0;
+    float4 layer = InsetEmission(float4(color*alpha,1.0-opacity),t,ray.TMax,haze);
+    InsertSprite(stack,t,layer.rgb,opacity,flash);
 }
 
 // Test the finite ray segment against up to eight spatial groups. Each
@@ -1357,7 +1370,7 @@ uint2 LocalSpriteCandidates(RayDesc ray, float limit)
     return mask;
 }
 
-SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, bool camera)
+SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, bool camera, float4 haze)
 {
     SpriteStack stack = (SpriteStack)0;
     stack.first.t = stack.second.t = stack.tailDepth = NoSprite;
@@ -1380,7 +1393,7 @@ SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, bool 
             idx = word*32u+firstbitlow(candidates[word]);
             candidates[word] &= candidates[word]-1u;
         }
-        SpriteGlow(particles[idx],ray,solidDistance,blocker,particleShape[idx].xyz,stack);
+        SpriteGlow(particles[idx],ray,solidDistance,blocker,particleShape[idx].xyz,stack,haze);
     }
 
     // Distant proxies extend misses beyond the resident geometry.
@@ -1400,7 +1413,7 @@ SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, bool 
                 uint idx = k*32u + firstbitlow(bits);
                 if (idx >= distantCount) break;
                 bits &= bits-1u;
-                SpriteGlow(farLights[idx],ray,limit,blocker,0.0,stack);
+                SpriteGlow(farLights[idx],ray,limit,blocker,0.0,stack,haze);
             }
         }
     }
@@ -1409,7 +1422,7 @@ SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, bool 
 
 float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission,
     uint coverOwner, uint paneMask, bool mainReflection, bool skipLampSpheres,
-    bool diffuseOnly, out float3 cosineOnly)
+    bool diffuseOnly, out float3 cosineOnly, float4 haze)
 {
     cosineOnly = 0.0;
     dynamicEmission = 0u;
@@ -1436,7 +1449,9 @@ float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance
     // analytic light proxies represent a visible source only on glossy rays.
     SpriteStack sprites = (SpriteStack)0;
     sprites.first.t = NoSprite;
-    if (!diffuseOnly) sprites = GatherSprites(ray,solidDistance,blocker,skipLampSpheres);
+    // A distant proxy outside the inset range must not enter the sprite tail.
+    if (haze.a >= 0.0) blocker = min(blocker,ray.TMax);
+    if (!diffuseOnly) sprites = GatherSprites(ray,solidDistance,blocker,skipLampSpheres,haze);
     if (sprites.tag) dynamicEmission = sprites.tag;
     if (!sprites.tag)
     {
@@ -1444,7 +1459,7 @@ float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance
         {
             if (aperture.w <= 0.0) return float4(0,0,0,1);
             firstDistance = aperture.w;
-            return float4(aperture.rgb,0.0);
+            return InsetEmission(float4(aperture.rgb,0.0),firstDistance,ray.TMax,haze);
         }
         if (hits.layers[0].a == 0.0 || (hits.count == 1u && aperture.w <= 0.0))
         {
@@ -1454,7 +1469,7 @@ float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance
                 cosineOnly = hits.layers[0].rgb;
                 return float4(0,0,0,hits.layers[0].a);
             }
-            return hits.layers[0];
+            return InsetEmission(hits.layers[0],firstDistance,ray.TMax,haze);
         }
     }
     float3 scatter = sprites.blended.rgb * ((1.0-sprites.transmission)/max(0.0001,sprites.blended.a));
@@ -1482,14 +1497,14 @@ float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance
         }
         else if (meshIndex < hits.count)
         {
-            layer = hits.layers[meshIndex];
+            layer = InsetEmission(hits.layers[meshIndex],t,ray.TMax,haze);
             ++meshIndex;
         }
         else
         {
             if (aperture.w <= 0.0) break;
             t = aperture.w;
-            layer = float4(aperture.rgb,0.0);
+            layer = InsetEmission(float4(aperture.rgb,0.0),t,ray.TMax,haze);
         }
         if (firstDistance < 0.0) firstDistance = t;
         else if (paneMask && t > lastT) tint *= BetweenEmitters(ray,lastT,t,paneMask);
@@ -1506,11 +1521,12 @@ float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance
 }
 
 float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission,
-    uint coverOwner, uint paneMask, bool mainReflection = false, bool skipLampSpheres = false)
+    uint coverOwner, uint paneMask, bool mainReflection = false, bool skipLampSpheres = false,
+    float4 haze = float4(0,0,0,-1))
 {
     float3 unused;
     return SurfaceEmission(ray,solidDistance,firstDistance,dynamicEmission,coverOwner,paneMask,
-        mainReflection,skipLampSpheres,false,unused);
+        mainReflection,skipLampSpheres,false,unused,haze);
 }
 
 float3 TransformSurfaceNormal(float3x4 transform, float3 local)
@@ -4966,6 +4982,20 @@ bool ProbeInset(uint2 pixel, float3 direction, float reach, out RayDesc ray,
 
 #include "dxrmedia.hlsli"
 
+// Share the extinction profile with reflected fog without sampling local
+// lights or tracing shadows. Fade both hits and misses to one directional
+// background, keeping the sun above the horizon and out of enclosed spaces.
+float4 InsetHaze(RayDesc ray)
+{
+    float skyWeight = smoothstep(0.0,0.16,ray.Direction.z);
+    float3 sky = SkyRadiance(ray.Direction,skyWeight);
+    float3 enclosed = min(sky,max(0.0,ambientColor*ambientScale));
+    float opacity = 0.0;
+    if (HasSegmentFog(ray.TMax))
+        opacity = saturate(AirWeights(ray.Origin+0.5*ray.TMax*ray.Direction,ray.TMax).x);
+    return float4(lerp(sky,enclosed,interiorFactor),opacity);
+}
+
 bool OpticalPrimary(uint2 pixel, float3 direction, inout float reach, out float3 radiance, out LayerGuide guide)
 {
     guide = (LayerGuide)0;
@@ -5011,13 +5041,21 @@ bool OpticalPrimary(uint2 pixel, float3 direction, inout float reach, out float3
     HitInfo hit;
     bool found = TraceMaterial(ray,RAY_FLAG_NONE,false,hit);
     float distanceHit = found ? hit.t : ray.TMax;
+    float4 haze = float4(0,0,0,-1);
+    // All visible emitters on a short segment are in the clear region too.
+    if (mirror && !debugView && distanceHit > InsetClearFraction*ray.TMax) haze = InsetHaze(ray);
     float3 background;
-    if (found) background = RebuiltLight(hit,ray.Origin+hit.t*ray.Direction,-ray.Direction,SurfaceLightOptions(true));
-    else background = SkyRadiance(ray.Direction);
+    if (found)
+    {
+        background = RebuiltLight(hit,ray.Origin+hit.t*ray.Direction,-ray.Direction,SurfaceLightOptions(true));
+        if (haze.a >= 0.0)
+            background = lerp(haze.rgb,background,InsetVisibility(distanceHit,ray.TMax,haze.a,false));
+    }
+    else background = haze.a >= 0.0 ? haze.rgb : SkyRadiance(ray.Direction);
     float source;
     uint tag;
     uint mask = 8u | StorefrontMask;
-    float4 emission = ReflectionEmission(ray,distanceHit,source,tag,EmitterCoverOwner(hit),mask);
+    float4 emission = ReflectionEmission(ray,distanceHit,source,tag,EmitterCoverOwner(hit),mask,false,false,haze);
     radiance = CompositeThroughPanes(ray,distanceHit,mask,background,emission,source,tag,0.0);
     radiance = specular+through*radiance;
     if (mirror && found && all(isfinite(oldNormal)))

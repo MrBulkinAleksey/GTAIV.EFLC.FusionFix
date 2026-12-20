@@ -441,6 +441,29 @@ TEST(scene_reflector_optics_keep_flat_defaults_and_pack_clearance)
     CHECK(!RS::PackReflectorOptics(1.f,0.256f));
 }
 
+TEST(scene_inset_haze_preserves_nearby_detail_and_meets_the_sky_at_any_range)
+{
+    using DxrReflections::InsetVisibility;
+    for (float limit : {25.f, 100.f, 200.f})
+    {
+        CHECK(InsetVisibility(0.60f*limit,limit,1.f,false) == 1.f);
+        CHECK(InsetVisibility(0.75f*limit,limit,1.f,true) == 1.f);
+        CHECK(InsetVisibility(0.85f*limit,limit,0.f,false) < InsetVisibility(0.85f*limit,limit,0.f,true));
+        CHECK(InsetVisibility(0.85f*limit,limit,1.f,true) < InsetVisibility(0.85f*limit,limit,0.f,true));
+        for (bool emitter : {false,true})
+        {
+            float previous = 1.f;
+            for (int step=0; step<=101; ++step)
+            {
+                float v = InsetVisibility(limit*float(step)/100.f,limit,0.35f,emitter);
+                CHECK(v >= 0.f && v <= previous);
+                if (step >= 100) CHECK(v == 0.f);
+                previous = v;
+            }
+        }
+    }
+}
+
 TEST(plate_capture_checks_the_active_material_independently_of_geometry)
 {
     const GtaIV::PlateBinding plate{10,20,30,40};

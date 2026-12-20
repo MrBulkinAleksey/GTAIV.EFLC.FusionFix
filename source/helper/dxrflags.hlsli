@@ -62,6 +62,20 @@ DXR_SHARED DXR_UINT ClassifyPixel(DXR_UINT lane, DXR_UINT phase)
     return x + y * 8u;
 }
 
+// Keep the near field exact. Fade radiance later than geometry, but reach
+// the same background at the trace limit. Opacity is the full air column.
+static DXR_SHARED const float InsetClearFraction = 0.60f;
+
+DXR_SHARED float InsetVisibility(float distanceHit, float limit, float opacity, bool emitter)
+{
+    float start = limit * (emitter ? 0.75f : InsetClearFraction);
+    if (distanceHit >= limit) return 0.0f;
+    if (distanceHit <= start) return 1.0f;
+    float t = (distanceHit-start)/(limit-start);
+    float fade = t*t*(3.0f-2.0f*t);
+    return (1.0f-fade)*(1.0f-opacity*fade);
+}
+
 // Distances are in metres. Clamp both the depth search and its growth
 // with distance so neighbouring sheets cannot share a broad interval.
 DXR_SHARED float ReceiverTolerance(float distanceToEye)
