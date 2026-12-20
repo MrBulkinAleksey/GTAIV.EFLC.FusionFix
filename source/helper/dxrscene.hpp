@@ -113,13 +113,6 @@ namespace DxrScene
 
         ~Scene()
         {
-            if (copyEvent)
-            {
-                if (copyFence && copyFenceValue && copyFence->GetCompletedValue() < copyFenceValue &&
-                    SUCCEEDED(copyFence->SetEventOnCompletion(copyFenceValue, copyEvent)))
-                    WaitForSingleObject(copyEvent, 2000);
-                CloseHandle(copyEvent);
-            }
             if (event)
             {
                 if (fenceValue && fence->GetCompletedValue() < fenceValue && SUCCEEDED(fence->SetEventOnCompletion(fenceValue, event)))
@@ -319,11 +312,10 @@ namespace DxrScene
         }
 
         // For permanent removal after the host has drained both render
-        // queues. The upload and detail queues belong to this scene.
+        // queues. The detail queue belongs to this scene.
         bool RetireAfterDrain(LogFunction log, uint64_t headroom)
         {
             if (!fence || fence->GetCompletedValue() != fenceValue) return false;
-            WaitForCopyFence(copyFenceValue);
             detail.batch.Drain();
             return DeferDrainedScene(log,headroom);
         }
@@ -1234,28 +1226,20 @@ namespace DxrScene
             return ok;
         }
 
-        // Persistent 64 MiB (2 x 32 MiB) texture upload ring + dedicated DMA Copy Queue.
-        static constexpr uint64_t TexRingHalfBytes = 32ull * 1024 * 1024;
+        // Upload on the scene queue. Cross-queue texture copies caused
+        // hangs on RDNA3. BeginPacket waits for the slot before reuse.
+        static constexpr uint64_t TexRingSlotBytes = 32ull * 1024 * 1024;
         ComPtr<ID3D12Resource> texUploadRing;
         uint8_t* texUploadRingMapped = nullptr;
-        ComPtr<ID3D12CommandQueue> copyQueue;
-        ComPtr<ID3D12CommandAllocator> copyAllocators[2];
-        ComPtr<ID3D12GraphicsCommandList> copyList;
-        ComPtr<ID3D12Fence> copyFence;
-        HANDLE copyEvent = nullptr;
-        uint64_t copyFenceValue = 0;
-        uint64_t copyDone[2]{};
-        uint64_t pendingCopyWait = 0;
-        bool asyncCopyInit = false;
+        bool textureRingAttempted = false;
 
-        void EnsureTextureUploadInfra()
+        void EnsureTextureUploadRing()
         {
-            if (asyncCopyInit) return;
-            asyncCopyInit = true;
-            // Persistent 32 MiB upload ring buffer (eliminates per-texture CreateCommittedResource/Map/Unmap).
+            if (textureRingAttempted) return;
+            textureRingAttempted = true;
             try
             {
-                auto ring = Buffer(TexRingHalfBytes * 3ull, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrTexRingUpload");
+                auto ring = Buffer(TexRingSlotBytes * 3ull, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrTexRingUpload");
                 D3D12_RANGE noRead{ 0, 0 };
                 void* p = nullptr;
                 if (SUCCEEDED(ring->Map(0, &noRead, &p)) && p)
@@ -1265,36 +1249,6 @@ namespace DxrScene
                 }
             }
             catch (...) {}
-
-            // Dedicated DMA Copy Queue for overlapping texture uploads with graphics/DXR work.
-            D3D12_COMMAND_QUEUE_DESC qd{};
-            qd.Type = D3D12_COMMAND_LIST_TYPE_COPY;
-            if (SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&copyQueue))) &&
-                SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&copyAllocators[0]))) &&
-                SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&copyAllocators[1]))) &&
-                SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, copyAllocators[0].Get(), nullptr, IID_PPV_ARGS(&copyList))) &&
-                SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&copyFence))))
-            {
-                copyList->Close();
-                copyEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            }
-            else
-            {
-                copyQueue.Reset();
-                copyAllocators[0].Reset();
-                copyAllocators[1].Reset();
-                copyList.Reset();
-                copyFence.Reset();
-            }
-        }
-
-        void WaitForCopyFence(uint64_t target)
-        {
-            if (!copyFence || !target || copyFence->GetCompletedValue() >= target) return;
-            if (copyEvent && SUCCEEDED(copyFence->SetEventOnCompletion(target, copyEvent)))
-                WaitForSingleObject(copyEvent, INFINITE);
-            else
-                while (copyFence->GetCompletedValue() < target) SwitchToThread();
         }
 
         void RetireBindlessTexture(uint32_t bindlessIdx)
@@ -1825,25 +1779,20 @@ namespace DxrScene
             if (shared->TextureBytes == 0 || shared->TextureBytes > Protocol::TextureCapacity)
                 return;
 
-            EnsureTextureUploadInfra();
+            EnsureTextureUploadRing();
             const uint32_t ringSlot = packetIndex % 3u;
             uint64_t ringCursor = 0;
             UINT mipCursor = 0;
-            // Upload directly on the scene Direct command list (using the persistent 64 MiB upload ring)
-            // to avoid cross-queue SDMA/COPY-queue hangs on Windows AMD RDNA3 drivers.
-            const bool useCopyQueue = false;
-            ID3D12GraphicsCommandList* texCopyList = useCopyQueue ? copyList.Get() : list.Get();
-            uint32_t asyncCopyCount = 0;
             auto allocTexUpload = [&](uint64_t bytes, ID3D12Resource*& outBuf, uint64_t& outOffset,
                 uint8_t*& outPtr, ComPtr<ID3D12Resource>& fallbackOwner) -> bool
             {
                 if (texUploadRing && texUploadRingMapped)
                 {
                     const uint64_t aligned = (ringCursor + 511ull) & ~511ull;
-                    if (aligned + bytes <= TexRingHalfBytes)
+                    if (aligned + bytes <= TexRingSlotBytes)
                     {
                         outBuf = texUploadRing.Get();
-                        outOffset = uint64_t(ringSlot) * TexRingHalfBytes + aligned;
+                        outOffset = uint64_t(ringSlot) * TexRingSlotBytes + aligned;
                         outPtr = texUploadRingMapped + outOffset;
                         ringCursor = aligned + bytes;
                         return true;
@@ -1941,7 +1890,6 @@ namespace DxrScene
                                 mh = mh > 1u ? (mh >> 1u) : 1u;
                             }
                             if (fallbackUpload) fallbackUpload->Unmap(0, nullptr);
-                            const bool useAsyncForThis = useCopyQueue && !texAliased;
                             if (texAliased)
                             {
                                 D3D12_RESOURCE_BARRIER ab{};
@@ -1950,7 +1898,6 @@ namespace DxrScene
                                 ab.Aliasing.pResourceAfter = tex.Get();
                                 list->ResourceBarrier(1, &ab);
                             }
-                            ID3D12GraphicsCommandList* dstCmd = useAsyncForThis ? texCopyList : list.Get();
                             for (UINT m = 0; m < mipCount; ++m)
                             {
                                 D3D12_TEXTURE_COPY_LOCATION dstLoc{ tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
@@ -1958,11 +1905,9 @@ namespace DxrScene
                                 D3D12_TEXTURE_COPY_LOCATION srcLoc{ texUploadRes, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
                                 srcLoc.PlacedFootprint = footprints[m];
                                 srcLoc.PlacedFootprint.Offset += texUploadOff;
-                                dstCmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+                                list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
                             }
-                            if (useAsyncForThis) ++asyncCopyCount;
-                            Transition(tex.Get(), useAsyncForThis ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                            Transition(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                             if (fallbackUpload) staging.push_back(std::move(fallbackUpload));
                             RetireBindlessTexture(bindlessIdx);
                             bindlessTextures[bindlessIdx] = std::move(tex);
@@ -2118,7 +2063,6 @@ namespace DxrScene
                                 std::memcpy(dstMip + size_t(r) * footprint.Footprint.RowPitch, pixels + size_t(r) * srcPitch, srcPitch);
                             if (fallbackUpload) fallbackUpload->Unmap(0, nullptr);
 
-                            const bool useAsyncForThis = useCopyQueue && !texAliased && texDesc.MipLevels == 1;
                             if (texAliased)
                             {
                                 D3D12_RESOURCE_BARRIER ab{};
@@ -2127,16 +2071,13 @@ namespace DxrScene
                                 ab.Aliasing.pResourceAfter = tex.Get();
                                 list->ResourceBarrier(1, &ab);
                             }
-                            ID3D12GraphicsCommandList* dstCmd = useAsyncForThis ? texCopyList : list.Get();
                             D3D12_TEXTURE_COPY_LOCATION dstLoc{ tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
                             dstLoc.SubresourceIndex = 0;
                             D3D12_TEXTURE_COPY_LOCATION srcLoc{ texUploadRes, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
                             srcLoc.PlacedFootprint = footprint;
                             srcLoc.PlacedFootprint.Offset += texUploadOff;
-                            dstCmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-                            if (useAsyncForThis) ++asyncCopyCount;
-                            Transition(tex.Get(), useAsyncForThis ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                            list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+                            Transition(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                             if (texDesc.MipLevels > 1) GenerateMips(tex.Get(),texDesc,record.Flags,mipCursor);
                             if (fallbackUpload) staging.push_back(std::move(fallbackUpload));
                             RetireBindlessTexture(bindlessIdx);
@@ -2189,20 +2130,6 @@ namespace DxrScene
                     }
                 }
                 offset = pixelsOffset + pixelBytes;
-            }
-            if (useCopyQueue)
-            {
-                copyList->Close();
-                if (asyncCopyCount > 0)
-                {
-                    ID3D12CommandList* cLists[] = { copyList.Get() };
-                    copyQueue->ExecuteCommandLists(1, cLists);
-                    if (SUCCEEDED(copyQueue->Signal(copyFence.Get(), ++copyFenceValue)))
-                    {
-                        copyDone[ringSlot] = copyFenceValue;
-                        pendingCopyWait = copyFenceValue;
-                    }
-                }
             }
             upload->Unmap(0, nullptr);
             if (transitioned)
@@ -3115,9 +3042,7 @@ namespace DxrScene
             const auto start = GetTickCount64();
             Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal DXR scene reset");
             WaitForSceneFence(fenceValue);
-            WaitForCopyFence(copyFenceValue);
             const auto drained = GetTickCount64();
-            pendingCopyWait = 0;
             for (auto& p : spare) p = {};
             singlePacket = false;
             packetIndex = nextPacket = 0;
@@ -4279,11 +4204,6 @@ namespace DxrScene
             Check(list->Close(), "could not close scene build");
             if (pageUpload || (placed && dirty) || dirtyBytes || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
             {
-                if (pendingCopyWait && copyFence)
-                {
-                    Check(queue->Wait(copyFence.Get(), pendingCopyWait), "could not wait for scene uploads");
-                    pendingCopyWait = 0;
-                }
                 ID3D12CommandList* lists[] = { list.Get() };
                 queue->ExecuteCommandLists(1, lists);
                 Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal scene build");
