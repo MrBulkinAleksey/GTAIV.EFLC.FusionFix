@@ -284,14 +284,12 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             }
 #endif
         }
-        // Resolve the header, footprint and base texel once for both paths.
-        uint4 baseHeader = TextureHeader(diffuseSlot);
-        float lod = MaterialLod(baseHeader,footprint);
+        float lod = MaterialLod(diffuseSlot,footprint);
         if (coarse)
             lod = footprint > 0.0 ? max(1.0,lod) : clamp(log2(max(info.t,1.0)*0.25),2.0,6.0);
         else if (footprint <= 0.0 && info.t > 45.0)
             lod = clamp(log2(info.t*0.022),0.0,1.5);
-        float3 tex = SampleTextureHeader(baseHeader,uv,lod,gradients).rgb;
+        float3 tex = SampleMaterial(diffuseSlot,uv,lod,gradients).rgb;
         // Dry opaque world hits with no auxiliary maps only need albedo.
         // Match the common family clamps and retain all cache identifiers.
         [branch] if (simpleOpaque)
@@ -311,9 +309,8 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         }
         if (!coarse && normalSlot && material.z)
         {
-            uint4 normalHeader = TextureHeader(normalSlot);
-            float normalLod = MaterialLod(normalHeader,footprint);
-            float4 bump = SampleTextureHeader(normalHeader,uv,normalLod,gradients);
+            float normalLod = MaterialLod(normalSlot,footprint);
+            float4 bump = SampleMaterial(normalSlot,uv,normalLod,gradients);
             uint scaleCode = ((surface.x & 1024u) || pbrMaps) ? 0u : surface.x >> 25u;
             float normalScale = scaleCode ? float(scaleCode-1u)/32.0 : (pbrMaps ? 1.0 : 0.65);
             float2 xy = ReadNormalChannels(bump,normalLayout);
@@ -321,7 +318,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             if (normalLod > 0.0)
             {
                 // Approximate slope variance lost to minification from two adjacent footprints.
-                float4 detailBump = SampleTextureHeader(normalHeader,uv,max(0.0,normalLod-1.0),0.0);
+                float4 detailBump = SampleTextureRGBALod(normalSlot,uv,max(0.0,normalLod-1.0));
                 float2 fine = ReadNormalChannels(detailBump,normalLayout);
                 float2 delta = (xy-fine) * (scaleCode ? normalScale : 1.0);
                 normalVariance = min(0.12,0.5*dot(delta,delta));
@@ -341,8 +338,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         float4 mapValue = 0.0;
         if (specSlot && (pbrMaps || !coarse))
         {
-            uint4 specHeader = TextureHeader(specSlot);
-            mapValue = SampleTextureHeader(specHeader,uv,MaterialLod(specHeader,footprint),gradients);
+            mapValue = SampleMaterial(specSlot,uv,MaterialLod(specSlot,footprint),gradients);
         }
         if (pbrMaps && specSlot)
             roughMetal = mapValue.gb;

@@ -1,9 +1,3 @@
-float3 DecodeSrgb(float3 value)
-{
-    const float3 decoded = pow((value + 0.055) / 1.055, 2.4);
-    return lerp(decoded, value / 12.92, step(value, 0.04045));
-}
-
 float2 UnpackHalf2(uint packed)
 {
     return float2(f16tof32(packed & 0xffffu), f16tof32(packed >> 16));
@@ -24,59 +18,31 @@ float2 SurfaceUV(uint base, uint tri, float3 weights)
     return UnpackHalf2(uv.x)*weights.x + UnpackHalf2(uv.y)*weights.y + UnpackHalf2(uv.z)*weights.z;
 }
 
-uint4 TextureHeader(uint slot)
+// All material and emitter slots are checked for residency on the CPU.
+// Explicit mip and alpha samples can address the descriptor directly.
+uint TextureIndex(uint slot)
 {
-    return texturePool.Load4((slot-1u)*16u);
+    // Keep speculative loads within the descriptor table even for inactive
+    // lanes where a missing map uses the zero sentinel.
+    return (slot-1u) & (TextureSlotCount-1u);
 }
 
-float MaterialLod(uint4 info, float footprint)
+float MaterialLod(uint slot, float footprint)
 {
-    return log2(max(1.0,footprint*sqrt(float(info.y)*float(info.z))));
-}
-
-float4 SampleTextureHeader(uint4 info, float2 uv, float lod, float4 gradients)
-{
-    if (info.y == 0u || info.z == 0u)
-        return float4(0.24, 0.24, 0.25, 0.0);
-    if ((info.w & (1u << 16u)) != 0u)
-    {
-        uint idx = (info.w >> 17u) & 8191u;
-        float4 s;
-        [branch] if (any(gradients != 0.0))
-            s = bindlessTextures[NonUniformResourceIndex(idx)].SampleGrad(anisoSampler,uv,gradients.xy,gradients.zw);
-        else
-            s = bindlessTextures[NonUniformResourceIndex(idx)].SampleLevel(linearSampler,uv,lod);
-        if ((info.w & 1u) != 0u)
-            s.rgb = DecodeSrgb(s.rgb);
-        return s;
-    }
-    // A legacy linear pool has only level zero. Expand the four taps over
-    // the cone footprint without reading beyond the slot's base image.
-    const int2 extent = int2(info.yz);
-    const int stepSize = int(1u << uint(clamp(floor(lod),0.0,10.0)));
-    const float2 texel = frac(uv) * float2(extent) - 0.5;
-    const int2 corner = int2(floor(texel));
-    const float2 weight = stepSize == 1 ? frac(texel) : float2(0.5,0.5);
-    int2 spread = min(stepSize/2,extent-1);
-    const int2 a = int2(uint2(corner-spread+extent*2)%uint2(extent));
-    const int2 b = int2(uint2(corner+1+spread)%uint2(extent));
-    const int2 coords[4] = { a, int2(b.x, a.y), int2(a.x, b.y), b };
-    float4 c[4];
-    [unroll]
-    for (uint k = 0; k < 4; ++k)
-    {
-        const uint packed = texturePool.Load(info.x + 4u * (uint(coords[k].x) + info.y * uint(coords[k].y)));
-        float3 rgb = float3(packed & 255u, (packed >> 8) & 255u, (packed >> 16) & 255u) * (1.0 / 255.0);
-        if ((info.w & 1u) != 0u)
-            rgb = DecodeSrgb(rgb);
-        c[k] = float4(rgb, float(packed >> 24) / 255.0);
-    }
-    return lerp(lerp(c[0], c[1], weight.x), lerp(c[2], c[3], weight.x), weight.y);
+    float scale = asfloat(texturePool.Load(TextureIndex(slot)*TextureMetaStride));
+    return log2(max(1.0,footprint*scale));
 }
 
 float4 SampleTextureRGBALod(uint slot, float2 uv, float lod)
 {
-    return SampleTextureHeader(TextureHeader(slot),uv,lod,0.0);
+    return bindlessTextures[NonUniformResourceIndex(TextureIndex(slot))].SampleLevel(linearSampler,uv,lod);
+}
+
+float4 SampleMaterial(uint slot, float2 uv, float lod, float4 gradients)
+{
+    [branch] if (any(gradients != 0.0))
+        return bindlessTextures[NonUniformResourceIndex(TextureIndex(slot))].SampleGrad(anisoSampler,uv,gradients.xy,gradients.zw);
+    return SampleTextureRGBALod(slot,uv,lod);
 }
 
 float4 SampleTextureRGBA(uint slot, float2 uv)
@@ -89,7 +55,7 @@ float4 SampleTextureRGBA(uint slot, float2 uv)
 float4 DetailLevel(uint id, float2 uv, uint level)
 {
     uint side = 256u >> level;
-    uint start = 8192u*8u + (id-1u)*87296u + (65536u - side*side)*4u/3u;
+    uint start = SurfaceAtlasOffset/4u + (id-1u)*87296u + (65536u - side*side)*4u/3u;
     float2 coord = frac(uv * 4.0) * side - 0.5;
     uint2 a = uint2(int2(floor(coord))) & (side-1u);
     uint2 b = (a+1u) & (side-1u);
@@ -134,18 +100,7 @@ float3 SampleTexturePool(uint slot, float2 uv)
 
 float SampleTextureAlpha(uint slot, float2 uv)
 {
-    const uint4 info = TextureHeader(slot);
-    if (info.y == 0u || info.z == 0u)
-        return 1.0;
-    if ((info.w & (1u << 16u)) != 0u)
-    {
-        uint idx = (info.w >> 17u) & 8191u;
-        return bindlessTextures[NonUniformResourceIndex(idx)].SampleLevel(linearSampler, uv, 0.0).a;
-    }
-    const uint2 extent = info.yz;
-    const uint2 coord = min(uint2(frac(uv) * float2(extent)), extent - 1u);
-    const uint packed = texturePool.Load(info.x + 4u * (coord.x + extent.x * coord.y));
-    return float((packed >> 24) & 255u) * (1.0 / 255.0);
+    return SampleTextureRGBA(slot,uv).a;
 }
 
 // Emissive materials reserve the upper half of materialSlots for the draw index.
@@ -203,13 +158,13 @@ float ProjectedFootprint(uint uvBase, uint tri, float3 areaNormal, float3 direct
     return isfinite(footprint) ? footprint : 0.0;
 }
 
-float ProjectedTextureLod(uint4 header, uint normalBase, uint uvBase, uint tri, float3x4 transform,
+float ProjectedTextureLod(uint slot, uint normalBase, uint uvBase, uint tri, float3x4 transform,
     float3 direction, float distanceToLayer, float uvArea)
 {
     float3 local = UnpackOctUint(surfaceNormals.Load((normalBase+tri)*4u));
     float footprint = ProjectedFootprint(uvBase,tri,TransformSurfaceNormal(transform,local),
         direction,distanceToLayer,uvArea);
-    return footprint > 0.0 ? MaterialLod(header,footprint) : 0.0;
+    return footprint > 0.0 ? MaterialLod(slot,footprint) : 0.0;
 }
 
 bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3 direction, float rayT = 0.0,
@@ -238,7 +193,7 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
     uint family = instanceMeta.Load(instanceId * MetaStride + MetaExtraFlags);
     {
         uint2 cell = min(uint2(frac(uv)*8.0),7u);
-        uint packedMap = texturePool.Load(8192u*16u + (diffuseSlot-1u)*16u + (cell.y>>1u)*4u);
+        uint packedMap = texturePool.Load(TextureIndex(diffuseSlot)*TextureMetaStride + TextureOpacityOffset + (cell.y>>1u)*4u);
         uint opacityState = (packedMap >> (2u*(cell.x+8u*(cell.y&1u)))) & 3u;
         if (opacityState==1u) return false;
         if (opacityState==2u) return true;
@@ -253,12 +208,11 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
         if (cutoff <= 0.0) cutoff = baseCutoff;
         // Only ambiguous coverage cells pay for the projected footprint.
         // The clipped ray length is a conservative estimate on secondary paths.
-        uint4 header = TextureHeader(diffuseSlot);
         float lod = 0.0;
         if (rayT > 0.0)
-            lod = CutoutLod(ProjectedTextureLod(header,meta.x,UVWords(baseUV),primitiveId,
+            lod = CutoutLod(ProjectedTextureLod(diffuseSlot,meta.x,UVWords(baseUV),primitiveId,
                 InstanceTransform(instanceId),direction,rayT,uvArea));
-        float coverage = SampleTextureHeader(header,uv,lod,0.0).a;
+        float coverage = SampleTextureRGBALod(diffuseSlot,uv,lod).a;
         // A moving strand has no stable history behind it. Keep the filtered
         // coverage test fixed across frames and across adjacent triangles.
         if (family & 16384u)

@@ -256,7 +256,7 @@ ByteAddressBuffer surfaceUvs : register(t7);
 ByteAddressBuffer texturePool : register(t8);
 SamplerState anisoSampler : register(s1);
 SamplerState linearSampler : register(s2);
-Texture2D<float4> bindlessTextures[8192] : register(t0, space1);
+Texture2D<float4> bindlessTextures[TextureSlotCount] : register(t0, space1);
 Texture2D<float4> ssrTrace : register(t9);
 Texture2D<float4> glassSceneColor : register(t10);
 Texture2D<float4> gbufferDiffuse : register(t11);

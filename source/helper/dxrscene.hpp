@@ -103,12 +103,16 @@ namespace DxrScene
     class Scene
     {
     public:
-        static constexpr uint64_t TextureHeaderBytes = uint64_t(Protocol::MaxTextureSlots) * 16;
-        static constexpr uint64_t AtlasOffset = TextureHeaderBytes * 2;
-        static constexpr uint64_t TextureTableBytes = AtlasOffset + SurfaceAtlas::Bytes;
+        struct TextureMeta
+        {
+            float scale;
+            uint32_t opacity[4];
+        };
+        static_assert(sizeof(TextureMeta) == TextureMetaStride && offsetof(TextureMeta,opacity) == TextureOpacityOffset);
+        static constexpr uint64_t TextureTableBytes = SurfaceAtlasOffset + SurfaceAtlas::Bytes;
         static_assert(SurfaceAtlas::SliceWords == 87296 && SurfaceAtlas::Count == 4);
         static_assert(Protocol::MaxBindlessTextures == Protocol::MaxTextureSlots);
-        static_assert(Protocol::MaxTextureSlots == 8192); // shader opacity table offset
+        static_assert(Protocol::MaxTextureSlots == TextureSlotCount && std::has_single_bit(TextureSlotCount));
 
         explicit Scene(bool allowStableTop = true, std::future<void>* release = nullptr)
             : stableTopSupported(allowStableTop), releaseJob(release) {}
@@ -1597,7 +1601,7 @@ namespace DxrScene
             std::memcpy(mapped, pixels.data(), SurfaceAtlas::Bytes);
             upload->Unmap(0, nullptr);
             Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-            list->CopyBufferRegion(texturePool.Get(), AtlasOffset, upload.Get(), 0, SurfaceAtlas::Bytes);
+            list->CopyBufferRegion(texturePool.Get(), SurfaceAtlasOffset, upload.Get(), 0, SurfaceAtlas::Bytes);
             Transition(texturePool.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             staging.push_back(std::move(upload));
             atlasUploaded = true;
@@ -1653,12 +1657,12 @@ namespace DxrScene
             return true;
         }
 
-        void GenerateMips(ID3D12Resource* tex, const D3D12_RESOURCE_DESC& desc, UINT flags, UINT& cursor)
+        void GenerateMips(ID3D12Resource* tex, const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT viewFormat, UINT& cursor)
         {
             const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             list->SetComputeRootSignature(mipRoot.Get());
             list->SetPipelineState(mipPipeline.Get());
-            list->SetComputeRoot32BitConstant(1,flags & Protocol::TextureFlags::Srgb,0);
+            list->SetComputeRoot32BitConstant(1,viewFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,0);
             for (UINT level=1;level<desc.MipLevels;++level,cursor+=2)
             {
                 auto* heap = mipPages[packetIndex][cursor/MipPageSize].Get();
@@ -1668,7 +1672,7 @@ namespace DxrScene
                 cpu.ptr += (cursor%MipPageSize)*stride;
                 gpu.ptr += (cursor%MipPageSize)*stride;
                 D3D12_SHADER_RESOURCE_VIEW_DESC src{};
-                src.Format = desc.Format;
+                src.Format = viewFormat;
                 src.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                 src.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 src.Texture2D.MostDetailedMip = level-1;
@@ -1676,7 +1680,7 @@ namespace DxrScene
                 device->CreateShaderResourceView(tex,&src,cpu);
                 cpu.ptr += stride;
                 D3D12_UNORDERED_ACCESS_VIEW_DESC dst{};
-                dst.Format = desc.Format;
+                dst.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
                 dst.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 dst.Texture2D.MipSlice = level;
                 device->CreateUnorderedAccessView(tex,nullptr,&dst,cpu);
@@ -1724,13 +1728,13 @@ namespace DxrScene
                 return true;
             };
 
-            // Use this packet's fenced ring slot for both tables as well as
+            // Use this packet's fenced ring slot for metadata as well as
             // the pixel footprints. Keep a staging resource if the ring failed.
             ID3D12Resource* headers = nullptr;
             uint64_t headerOffset = 0;
             uint8_t* dst = nullptr;
             ComPtr<ID3D12Resource> headerFallback;
-            if (!allocTexUpload(AtlasOffset, headers, headerOffset, dst, headerFallback))
+            if (!allocTexUpload(SurfaceAtlasOffset, headers, headerOffset, dst, headerFallback))
                 throw std::runtime_error("could not map texture metadata upload");
 
             TextureUpdates updates;
@@ -1747,9 +1751,17 @@ namespace DxrScene
                 desc.Height = record.Height;
                 desc.DepthOrArraySize = 1;
                 desc.MipLevels = UINT16(copies);
-                desc.Format = bc == Protocol::TextureFlags::Bc1 ? DXGI_FORMAT_BC1_UNORM :
-                    bc == Protocol::TextureFlags::Bc2 ? DXGI_FORMAT_BC2_UNORM :
-                    bc == Protocol::TextureFlags::Bc3 ? DXGI_FORMAT_BC3_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+                // Let the SRV decode sRGB before filtering. Generated mips
+                // write encoded RGBA through a separate linear UAV.
+                const bool srgb = (record.Flags & Protocol::TextureFlags::Srgb) != 0;
+                const DXGI_FORMAT viewFormat = bc == Protocol::TextureFlags::Bc1 ?
+                    (srgb ? DXGI_FORMAT_BC1_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM) :
+                    bc == Protocol::TextureFlags::Bc2 ?
+                    (srgb ? DXGI_FORMAT_BC2_UNORM_SRGB : DXGI_FORMAT_BC2_UNORM) :
+                    bc == Protocol::TextureFlags::Bc3 ?
+                    (srgb ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC3_UNORM) :
+                    (srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM);
+                desc.Format = viewFormat;
                 desc.SampleDesc.Count = 1;
                 if (!bc)
                 {
@@ -1757,6 +1769,7 @@ namespace DxrScene
                     if (PrepareMips(mipCursor,levels))
                     {
                         desc.MipLevels = UINT16(levels);
+                        if (srgb) desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
                         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
                     }
                 }
@@ -1764,6 +1777,7 @@ namespace DxrScene
                 if (!CreateBindlessTexture(desc,tex) && desc.MipLevels > copies)
                 {
                     desc.MipLevels = 1;
+                    desc.Format = viewFormat;
                     desc.Flags = D3D12_RESOURCE_FLAG_NONE;
                     CreateBindlessTexture(desc,tex);
                 }
@@ -1802,7 +1816,7 @@ namespace DxrScene
                             list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
                         }
                         Transition(tex.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                        if (desc.MipLevels > copies) GenerateMips(tex.Get(),desc,record.Flags,mipCursor);
+                        if (desc.MipLevels > copies) GenerateMips(tex.Get(),desc,viewFormat,mipCursor);
                         if (fallback) staging.push_back(std::move(fallback));
                     }
                     else tex.Reset();
@@ -1810,12 +1824,11 @@ namespace DxrScene
 
                 // Slot reuse can change the material completely. Publish a null
                 // descriptor and empty coverage on failure, never its old owner.
-                uint32_t opacity[4]{}, header[4]{}, bytes = 0;
+                TextureMeta header{};
+                uint32_t bytes = 0;
                 if (tex)
                 {
-                    header[1] = record.Width;
-                    header[2] = record.Height;
-                    header[3] = (record.Flags & 255u) | (1u << 16u) | (index << 17u);
+                    header.scale = std::sqrt(float(record.Width * record.Height));
                     bytes = entry.bytes;
                     for (UINT m = copies; m < desc.MipLevels; ++m)
                         bytes += 4u*std::max(1u,record.Width>>m)*std::max(1u,record.Height>>m);
@@ -1823,14 +1836,14 @@ namespace DxrScene
                     {
                         const uint32_t blockBytes = bc == Protocol::TextureFlags::Bc1 ? 8u : 16u;
                         const uint32_t bw = record.Width / 4u;
-                        BuildOpacityMap(opacity,bw,record.Height / 4u,[&](uint32_t x, uint32_t y)
+                        BuildOpacityMap(header.opacity,bw,record.Height / 4u,[&](uint32_t x, uint32_t y)
                         {
                             return BlockOpacity(pixels + (size_t(y)*bw + x)*blockBytes,bc);
                         });
                     }
                     else
                     {
-                        BuildOpacityMap(opacity,record.Width,record.Height,[&](uint32_t x, uint32_t y)
+                        BuildOpacityMap(header.opacity,record.Width,record.Height,[&](uint32_t x, uint32_t y)
                         {
                             const auto alpha = pixels[4*(y*record.Width + x) + 3];
                             return alpha == 0 ? 1u : alpha == 255 ? 2u : 0u;
@@ -1840,16 +1853,15 @@ namespace DxrScene
                 else ++failedTextureUploads;
                 staticTexturesChanged |= staticTextures[index];
                 RetireResource(std::move(bindlessTextures[index]));
-                bindlessFormats[index] = tex ? desc.Format : DXGI_FORMAT_UNKNOWN;
+                bindlessFormats[index] = tex ? viewFormat : DXGI_FORMAT_UNKNOWN;
                 bindlessTextures[index] = std::move(tex);
                 ++bindlessSlotVersions[index];
                 ++bindlessVersion;
                 textures.Set(index,bytes,bytes ? device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes : 0);
-                std::memcpy(coverage[index].words,opacity,sizeof(opacity));
+                std::memcpy(coverage[index].words,header.opacity,sizeof(header.opacity));
                 ++coverage[index].version;
                 const uint64_t at = uint64_t(index) * sizeof(header);
-                std::memcpy(dst + at,header,sizeof(header));
-                std::memcpy(dst + TextureHeaderBytes + at,opacity,sizeof(opacity));
+                std::memcpy(dst + at,&header,sizeof(header));
                 updates.Mark(index);
             }
             if (headerFallback) headerFallback->Unmap(0, nullptr);
@@ -1861,11 +1873,8 @@ namespace DxrScene
                     Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
                     transitioned = true;
                 }
-                const uint64_t at = uint64_t(first) * 16;
-                const uint64_t bytes = uint64_t(count) * 16;
-                list->CopyBufferRegion(texturePool.Get(), at, headers, headerOffset + at, bytes);
-                list->CopyBufferRegion(texturePool.Get(), TextureHeaderBytes + at, headers,
-                    headerOffset + TextureHeaderBytes + at, bytes);
+                const uint64_t at = uint64_t(first) * sizeof(TextureMeta);
+                list->CopyBufferRegion(texturePool.Get(),at,headers,headerOffset + at,uint64_t(count)*sizeof(TextureMeta));
             });
             if (transitioned)
             {

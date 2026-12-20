@@ -175,11 +175,10 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
         if (solidBand) texel = float4(bandColour, 1.0);
         else
         {
-            uint4 header = TextureHeader(meta.z);
             float lod = 0.0;
             if (!controlledEmitter && !banded)
-                lod = ProjectedTextureLod(header,meta.x,UVWords(offsets.x),tri,query.CandidateObjectToWorld3x4(),ray.Direction,t,uvArea);
-            texel = SampleTextureHeader(header,coord,lod,0.0);
+                lod = ProjectedTextureLod(meta.z,meta.x,UVWords(offsets.x),tri,query.CandidateObjectToWorld3x4(),ray.Direction,t,uvArea);
+            texel = SampleTextureRGBALod(meta.z,coord,lod);
         }
         // Controlled emitters use texture coverage exclusively.
         const float alpha = EmitterAlpha(controlledEmitter,offsets.w,texel.a,vertex.a);

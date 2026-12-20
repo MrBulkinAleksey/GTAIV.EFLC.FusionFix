@@ -183,22 +183,18 @@ void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 or
             saturate(pane.strength) * smoothstep(0.0, 0.3, range);
         if (pane.slot != 0u && blend > 0.0)
         {
-            const uint2 dimensions = texturePool.Load2((pane.slot - 1u) * 16u + 4u);
-            if (all(dimensions > 0u))
-            {
-                // Approximate deferred_lighting PS11/12's cone-free diffuse lobe.
-                // Keep specular, other lamps and the ambient floor in the native frame.
-                const float cosine = dot(n, toLamp) * rsqrt(max(d2, 0.01));
-                const float3 nativeFill = lamp.color * PointFillAttenuation(range, cosine);
-                const float4 irradiance = SamplePane(pane, origin, n, seed, split);
-                const float3 emission = irradiance.rgb * min(pane.strength, 8.0);
-                const float3 area = LimitRadiance(emission * lamp.color, RadiancePeak(lamp.color));
-                result.nativeFill += nativeFill * blend;
-                result.area += lerp(LimitRadiance(emission, 1.5), area, blend);
-                result.shadow += power * irradiance.w * (1.0 - blend);
-                result.covered |= 1u << paneIndex;
-                return;
-            }
+            // Approximate deferred_lighting PS11/12's cone-free diffuse lobe.
+            // Keep specular, other lamps and the ambient floor in the native frame.
+            const float cosine = dot(n, toLamp) * rsqrt(max(d2, 0.01));
+            const float3 nativeFill = lamp.color * PointFillAttenuation(range, cosine);
+            const float4 irradiance = SamplePane(pane, origin, n, seed, split);
+            const float3 emission = irradiance.rgb * min(pane.strength, 8.0);
+            const float3 area = LimitRadiance(emission * lamp.color, RadiancePeak(lamp.color));
+            result.nativeFill += nativeFill * blend;
+            result.area += lerp(LimitRadiance(emission, 1.5), area, blend);
+            result.shadow += power * irradiance.w * (1.0 - blend);
+            result.covered |= 1u << paneIndex;
+            return;
         }
     }
     result.shadow += power * WindowOcclusion(lamp, origin, n, seed, split);

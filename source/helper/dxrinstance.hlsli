@@ -33,6 +33,12 @@ DXR_META MetaCurrent = 112u;
 DXR_META MetaHistoryOwner = 160u;
 DXR_META MetaPoseDeltaOffset = 164u;
 
+// One scale and four packed 8x8 coverage words per bindless slot.
+DXR_META TextureSlotCount = 8192u;
+DXR_META TextureMetaStride = 20u;
+DXR_META TextureOpacityOffset = 4u;
+DXR_META SurfaceAtlasOffset = TextureSlotCount * TextureMetaStride;
+
 #undef DXR_META
 #ifdef __cplusplus
 }

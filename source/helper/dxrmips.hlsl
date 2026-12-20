@@ -4,10 +4,8 @@ cbuffer Reduction : register(b0) { uint srgb; }
 
 float4 LoadLinearMip(uint2 p)
 {
-    float4 value = sourceMip.Load(int3(p,0));
-    if (srgb) value.rgb = pow(max((value.rgb+0.055)/1.055,0.0),2.4) *
-        step(0.04045,value.rgb) + value.rgb/12.92*(1.0-step(0.04045,value.rgb));
-    return value;
+    // The source SRV performs any sRGB decode, leaving alpha linear.
+    return sourceMip.Load(int3(p,0));
 }
 
 [numthreads(8,8,1)]

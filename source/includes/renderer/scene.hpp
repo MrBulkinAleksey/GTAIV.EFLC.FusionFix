@@ -49,16 +49,6 @@ namespace RenderScene
         return base;
     }
     constexpr uint32_t MaxTextureSlots = TextureBase(TextureTier::Count);
-    constexpr uint32_t TexturePoolOffset(uint32_t budget, TextureTier tier)
-    {
-        uint32_t bytes = 0;
-        for (uint32_t i = 0; i < uint32_t(tier); ++i)
-        {
-            const auto side = TextureSide(TextureTier(i));
-            bytes += TextureSlots(budget, TextureTier(i)) * side * side * 4u;
-        }
-        return bytes;
-    }
 
     namespace GeometryFlags
     {
@@ -105,7 +95,7 @@ namespace RenderScene
     namespace TextureFlags
     {
         constexpr uint32_t Srgb = 1u << 0;
-        constexpr uint32_t FormatMask = 7u << 1; // 0: RGBA8 pool, 1: BC1, 2: BC2, 3: BC3
+        constexpr uint32_t FormatMask = 7u << 1; // 0: RGBA8, 1: BC1, 2: BC2, 3: BC3
         constexpr uint32_t Bc1 = 1u << 1;
         constexpr uint32_t Bc2 = 2u << 1;
         constexpr uint32_t Bc3 = 3u << 1;
