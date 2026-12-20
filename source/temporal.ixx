@@ -1104,8 +1104,12 @@ public:
     // ---------------------------------------------------------------------------------------------
     // Render thread: motion vectors after the G-buffer pass
 
-    struct StateBackup
+    // A pretransformed quad only changes stream 0. Keep the index buffer,
+    // vertex textures and bone palette untouched outside geometry passes.
+    template<bool Geometry>
+    struct SavedState
     {
+        static constexpr DWORD StreamCount = Geometry ? MaxStreams : 1;
         IDirect3DDevice9* device = nullptr;
         IDirect3DSurface9* rt[4]{};
         IDirect3DSurface9* ds = nullptr;
@@ -1114,14 +1118,14 @@ public:
         IDirect3DPixelShader9* ps = nullptr;
         IDirect3DVertexDeclaration9* decl = nullptr;
         DWORD fvf = 0;
-        IDirect3DVertexBuffer9* streams[MaxStreams]{};
-        UINT offsets[MaxStreams]{};
-        UINT strides[MaxStreams]{};
+        IDirect3DVertexBuffer9* streams[StreamCount]{};
+        UINT offsets[StreamCount]{};
+        UINT strides[StreamCount]{};
         IDirect3DIndexBuffer9* indices = nullptr;
         IDirect3DBaseTexture9* texture0 = nullptr;
         IDirect3DBaseTexture9* vertexTexture0 = nullptr;
-        float vsConstants[22 * 4]{};
-        float vsBones[BoneTexels * 4]{};
+        std::array<float, Geometry ? 22 * 4 : 0> vsConstants{};
+        std::array<float, Geometry ? BoneTexels * 4 : 0> vsBones{};
         float psConstants[7 * 4]{};
 
         static constexpr D3DRENDERSTATETYPE RenderStates[] =
@@ -1142,7 +1146,7 @@ public:
         DWORD samplerStates0[std::size(SamplerStates)]{};
         DWORD vertexSamplerStates0[std::size(SamplerStates)]{};
 
-        explicit StateBackup(IDirect3DDevice9* dev) : device(dev)
+        explicit SavedState(IDirect3DDevice9* dev) : device(dev)
         {
             for (DWORD i = 0; i < 4; ++i)
                 device->GetRenderTarget(i, &rt[i]);
@@ -1152,24 +1156,28 @@ public:
             device->GetPixelShader(&ps);
             device->GetVertexDeclaration(&decl);
             device->GetFVF(&fvf);
-            for (DWORD i = 0; i < MaxStreams; ++i)
+            for (DWORD i = 0; i < StreamCount; ++i)
                 device->GetStreamSource(i, &streams[i], &offsets[i], &strides[i]);
-            device->GetIndices(&indices);
+            if constexpr (Geometry)
+            {
+                device->GetIndices(&indices);
+                device->GetTexture(D3DVERTEXTEXTURESAMPLER0, &vertexTexture0);
+                device->GetVertexShaderConstantF(0, vsConstants.data(), 22);
+                device->GetVertexShaderConstantF(64, vsBones.data(), BoneTexels);
+            }
             device->GetTexture(0, &texture0);
-            device->GetTexture(D3DVERTEXTEXTURESAMPLER0, &vertexTexture0);
-            device->GetVertexShaderConstantF(0, vsConstants, 22);
-            device->GetVertexShaderConstantF(64, vsBones, BoneTexels);
             device->GetPixelShaderConstantF(0, psConstants, 7);
             for (size_t i = 0; i < std::size(RenderStates); ++i)
                 device->GetRenderState(RenderStates[i], &renderStates[i]);
             for (size_t i = 0; i < std::size(SamplerStates); ++i)
             {
                 device->GetSamplerState(0, SamplerStates[i], &samplerStates0[i]);
-                device->GetSamplerState(D3DVERTEXTEXTURESAMPLER0, SamplerStates[i], &vertexSamplerStates0[i]);
+                if constexpr (Geometry)
+                    device->GetSamplerState(D3DVERTEXTEXTURESAMPLER0, SamplerStates[i], &vertexSamplerStates0[i]);
             }
         }
 
-        ~StateBackup()
+        ~SavedState()
         {
             for (DWORD i = 0; i < 4; ++i)
                 device->SetRenderTarget(i, rt[i]);
@@ -1181,20 +1189,24 @@ public:
                 device->SetVertexDeclaration(decl);
             else
                 device->SetFVF(fvf);
-            for (DWORD i = 0; i < MaxStreams; ++i)
+            for (DWORD i = 0; i < StreamCount; ++i)
                 device->SetStreamSource(i, streams[i], offsets[i], strides[i]);
-            device->SetIndices(indices);
+            if constexpr (Geometry)
+            {
+                device->SetIndices(indices);
+                device->SetTexture(D3DVERTEXTEXTURESAMPLER0, vertexTexture0);
+                device->SetVertexShaderConstantF(0, vsConstants.data(), 22);
+                device->SetVertexShaderConstantF(64, vsBones.data(), BoneTexels);
+            }
             device->SetTexture(0, texture0);
-            device->SetTexture(D3DVERTEXTEXTURESAMPLER0, vertexTexture0);
-            device->SetVertexShaderConstantF(0, vsConstants, 22);
-            device->SetVertexShaderConstantF(64, vsBones, BoneTexels);
             device->SetPixelShaderConstantF(0, psConstants, 7);
             for (size_t i = 0; i < std::size(RenderStates); ++i)
                 device->SetRenderState(RenderStates[i], renderStates[i]);
             for (size_t i = 0; i < std::size(SamplerStates); ++i)
             {
                 device->SetSamplerState(0, SamplerStates[i], samplerStates0[i]);
-                device->SetSamplerState(D3DVERTEXTEXTURESAMPLER0, SamplerStates[i], vertexSamplerStates0[i]);
+                if constexpr (Geometry)
+                    device->SetSamplerState(D3DVERTEXTEXTURESAMPLER0, SamplerStates[i], vertexSamplerStates0[i]);
             }
 
             for (auto& s : rt)
@@ -1210,6 +1222,9 @@ public:
             SAFE_RELEASE(vertexTexture0);
         }
     };
+
+    using StateBackup = SavedState<true>;
+    using FullscreenBackup = SavedState<false>;
 
     // A sampler's texture and states, put back when it goes out of scope (StateBackup keeps sampler 0 only)
     struct SamplerBackup
@@ -1771,7 +1786,7 @@ public:
         {
             bInternalDraw = true;
             {
-                StateBackup backup(device);
+                FullscreenBackup backup(device);
                 device->SetRenderTarget(0, opaqueSurface);
                 for (DWORD i = 1; i < 4; ++i)
                     device->SetRenderTarget(i, nullptr);
@@ -1817,7 +1832,7 @@ public:
 
         bInternalDraw = true;
         {
-            StateBackup backup(device);
+            FullscreenBackup backup(device);
 
             // StateBackup keeps sampler 0, the mask also uses 1
             IDirect3DBaseTexture9* oldTextures[2]{};
@@ -1992,7 +2007,7 @@ public:
         {
             bInternalDraw = true;
             {
-                StateBackup backup(device);
+                FullscreenBackup backup(device);
                 SamplerBackup sampler1(device, 1);
                 device->SetRenderTarget(0, RainLayerSurface);
                 for (DWORD i = 1; i < 4; ++i)
@@ -2039,7 +2054,7 @@ public:
 
         bInternalDraw = true;
         {
-            StateBackup backup(device);
+            FullscreenBackup backup(device);
             device->SetRenderTarget(0, target);
             for (DWORD i = 1; i < 4; ++i)
                 device->SetRenderTarget(i, nullptr);
@@ -2102,7 +2117,7 @@ public:
 
         bInternalDraw = true;
         {
-            StateBackup backup(device);
+            FullscreenBackup backup(device);
             SamplerBackup sampler2(device, 2);
             device->SetRenderTarget(0, copy);
             for (DWORD i = 1; i < 4; ++i)
@@ -2181,7 +2196,7 @@ public:
 
         bInternalDraw = true;
         {
-            StateBackup backup(device);
+            FullscreenBackup backup(device);
             SamplerBackup sampler1(device, 1);
             SamplerBackup sampler2(device, 2);
             device->SetRenderTarget(0, surface);
@@ -2770,7 +2785,7 @@ private:
         {
             // Draws with its own quad: it runs inside a draw of the game's post processing, whose vertex shader
             // depends on the pass
-            StateBackup backup(device);
+            FullscreenBackup backup(device);
 
             // StateBackup keeps sampler 0, the resolve also uses 1-4
             constexpr DWORD Samplers = 5;
