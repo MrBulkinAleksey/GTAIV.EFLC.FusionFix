@@ -205,6 +205,7 @@ public:
 
     // Pre alpha pass depth texture copy
     rage::grcRenderTargetPC* PreAlphaDepthCopyRT = nullptr;
+    uint32_t nPreAlphaDepthFrame = 0;
     // This frame's depth at the render size, copied at the end of the G-buffer pass (CopySceneDepth) for the passes
     // of the lighting phase, see LightingDepth; the frame it was copied in.
     rage::grcRenderTargetPC* SceneDepthTex = nullptr;
@@ -244,8 +245,6 @@ public:
     //IDirect3DSurface9* pShadowBlurSurf1 = nullptr;
     //IDirect3DSurface9* pShadowBlurSurf2 = nullptr;
 
-    IDirect3DSurface9* PreAlphaDepthSurface = nullptr;
-    IDirect3DSurface9* HDRFullScreenSurface = nullptr;
 
     // shaders
     IDirect3DPixelShader9* FxaaPS = nullptr;
@@ -323,7 +322,6 @@ public:
     // Set once the fog pass has copied this frame's scene into SSRHistoryTex; SSR runs before
     // that and sees last frame's, water may run after it.
     bool bSSRHistoryThisFrame = false;
-    bool bSSRHistorySuspended = false; // wait for a fresh fog capture before sampling history again
     // FrameHistory::Frame() of the scene in SSRHistoryTex, 0 if none; indirect light reprojects it.
     uint32_t nSSRHistoryFrame = 0;
 
@@ -2112,6 +2110,7 @@ public:
             FullScreenDownsampleTex2 = nullptr;
         }
 
+        nPreAlphaDepthFrame = 0;
         if (PreAlphaDepthCopyRT)
         {
             PreAlphaDepthCopyRT->Destroy();

@@ -86,15 +86,11 @@ static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, I
             MatrixMultiply(prevViewProj, *(const D3DXMATRIX*)vp->mViewMatrix, *(const D3DXMATRIX*)vp->mProjectionMatrix);
         D3DXVECTOR4 reprojRows[4];
         ViewToClipRows(vp, prevViewProj, reprojRows);
-        // Last frame's fog pass copied its depth; this frame's has not run yet.
-        const bool prevDepth = R.PreAlphaDepthCopyRT && R.PreAlphaDepthCopyRT->mD3DTexture;
 
         const int prev = R.nContactAccumIndex, next = prev ^ 1;
         effect->SetTexture(h.SSRResultTex2D, result);
         effect->SetTexture(h.SSRAccumTex2D, R.ContactAccumTex[prev]->mD3DTexture);
-        effect->SetTexture(h.PrevDepthTex2D, prevDepth ? R.PreAlphaDepthCopyRT->mD3DTexture : nullptr);
-        effect->SetFloat(h.fUsePrevDepth, prevDepth ? 1.0f : 0.0f);
-        SetPrevDepthRange(effect, h);
+        BindHistoryDepth(effect, h);
         effect->SetVectorArray(h.vec4ViewToPrevClip, reprojRows, 4);
         BindMotionVectors(effect, accumWasValid);
         effect->SetFloat(h.fTemporalBlend, accumWasValid ? R.fContactTemporalBlend : 0.0f);

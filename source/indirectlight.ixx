@@ -183,12 +183,9 @@ export void RenderIndirectLight()
     SetTargetSize(effect, h, proj, width, height);
 
     const bool hasNormals = R.mNormalRT && R.mNormalRT->mD3DTexture;
-    const bool prevDepth = R.PreAlphaDepthCopyRT && R.PreAlphaDepthCopyRT->mD3DTexture;
     effect->SetTexture(h.DepthTex2D, LightingDepth());
     effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture);
-    effect->SetTexture(h.PrevDepthTex2D, prevDepth ? R.PreAlphaDepthCopyRT->mD3DTexture : nullptr);
-    effect->SetFloat(h.fUsePrevDepth, prevDepth ? 1.0f : 0.0f);
-    SetPrevDepthRange(effect, h);
+    BindHistoryDepth(effect, h);
     if (hasNormals)
         effect->SetTexture(h.NormalTex2D, R.mNormalRT->mD3DTexture);
     effect->SetFloat(h.fUseGBufferNormals, (hasNormals && R.bSSRGBufferNormals) ? 1.0f : 0.0f);

@@ -240,7 +240,8 @@ export void RenderWaterReflections()
 
     R.waterGuideFrame = 0;
     const bool capture = R.RTWaterFlags() && TemporalAA::UsesRayTracingBridge();
-    const bool ssr = R.SSREnabled() && R.bSSRReprojValid && R.fSSRWaterIntensity > 0.0f;
+    const bool history = R.bSSRHistoryThisFrame || FrameHistory::CanReproject(R.nSSRHistoryFrame);
+    const bool ssr = history && R.SSREnabled() && R.bSSRReprojValid && R.fSSRWaterIntensity > 0.0f;
     if ((!capture && !ssr) || !R.SSREffect || !R.mDepthRT || !R.SSRHistoryTex)
         return;
 
@@ -276,7 +277,7 @@ export void RenderWaterReflections()
 
     effect->SetTexture(h.DepthTex2D, LightingDepth());
     effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture);
-    BindMotionVectors(effect, !R.bSSRHistoryThisFrame && FrameHistory::CanReproject(R.nSSRHistoryFrame));
+    BindMotionVectors(effect, ssr && !R.bSSRHistoryThisFrame);
     effect->SetTexture(h.SkinIDTex2D, R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr);
 
     SetTargetSize(effect, h, proj, width, height);
@@ -294,9 +295,7 @@ export void RenderWaterReflections()
     else
         effect->SetVectorArray(h.vec4ViewToPrevClip, R.SSRReprojRows, 4);
     effect->SetVector(h.vec4WaterPlane, &plane);
-    effect->SetTexture(h.PrevDepthTex2D, R.PreAlphaDepthCopyRT ? R.PreAlphaDepthCopyRT->mD3DTexture : nullptr);
-    effect->SetFloat(h.fUsePrevDepth, R.PreAlphaDepthCopyRT && R.PreAlphaDepthCopyRT->mD3DTexture ? 1.0f : 0.0f);
-    SetPrevDepthRange(effect, h);
+    BindHistoryDepth(effect, h, R.bSSRHistoryThisFrame);
 
     // Without both copies the pass falls back to the whole water plane.
     const bool waterMask = R.bWaterMaskCaptured && CopyRenderTargetToWaterMask(1);

@@ -246,10 +246,7 @@ export void RenderAmbientOcclusion()
                 D3DXVECTOR4 reprojRows[4];
                 ViewToClipRows(currGrcViewport, prevViewProj, reprojRows);
                 effect->SetVectorArray(h.vec4ViewToPrevClip, reprojRows, 4);
-                const bool prevDepth = R.PreAlphaDepthCopyRT && R.PreAlphaDepthCopyRT->mD3DTexture;
-                effect->SetTexture(h.PrevDepthTex2D, prevDepth ? R.PreAlphaDepthCopyRT->mD3DTexture : nullptr);
-                effect->SetFloat(h.fUsePrevDepth, prevDepth ? 1.0f : 0.0f);
-                SetPrevDepthRange(effect, h);
+                BindHistoryDepth(effect, h);
                 auto motion = history ? FrameHistory::MotionVectors() : nullptr;
                 auto jitter = FrameHistory::JitterDeltaUV();
                 effect->SetTexture(h.MotionTex2D, motion);

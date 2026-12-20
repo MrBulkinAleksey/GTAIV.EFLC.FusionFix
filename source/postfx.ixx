@@ -345,7 +345,7 @@ private:
         PostFxResources.bSSRTraceHalfValid = false;
         PostFxResources.bSSRValidThisFrame = false;
         PostFxResources.nSSRHistoryFrame = 0;
-        PostFxResources.bSSRHistorySuspended = false;
+        PostFxResources.nPreAlphaDepthFrame = 0;
         PostFxResources.bSSRReprojValid = false;
     }
 
@@ -986,7 +986,8 @@ private:
         if (!pDevice || !R.SceneDepthSurf || !R.Blit_PS || !R.mDepthRT || !R.mDepthRT->mD3DTexture)
             return;
         ProfilerScope timed(pDevice, kProfDepthCopy);
-        pDevice->SetRenderTarget(0, R.SceneDepthSurf);
+        R.nSceneDepthFrame = 0;
+        if (FAILED(pDevice->SetRenderTarget(0, R.SceneDepthSurf))) return;
         for (DWORD i = 1; i < 4; ++i)
             pDevice->SetRenderTarget(i, nullptr);
         pDevice->SetDepthStencilSurface(nullptr);
@@ -1006,7 +1007,7 @@ private:
         pDevice->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
         pDevice->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
         pDevice->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
-        BlitToTarget(pDevice, R.SceneDepthSurf);
+        if (!BlitToTarget(pDevice, R.SceneDepthSurf)) return;
         R.nSceneDepthFrame = FrameHistory::Frame();
         if (SSRTrace::Active())
         {
@@ -1271,27 +1272,25 @@ private:
     // own quad was drawn by the game's vertex shader, which RenderScale feeds the render size (globalScreenSize): on a
     // target of the screen size it covered the copy otherwise than the texture, and with FSR's render scale last
     // frame's depth sat elsewhere than this frame's, so every accumulation dropped its history on every pixel.
-    static void BlitToTarget(IDirect3DDevice9* pDevice, IDirect3DSurface9* target)
+    static bool BlitToTarget(IDirect3DDevice9* pDevice, IDirect3DSurface9* target)
     {
         D3DSURFACE_DESC desc = {};
-        if (!target || FAILED(target->GetDesc(&desc)))
-            return;
+        if (!target || !PostFxResources.Blit_PS || FAILED(target->GetDesc(&desc)))
+            return false;
         // DrawPrimitiveUP leaves stream 0 unbound, and the fog pass draws from it after the copies.
         IDirect3DVertexShader9* oldVS = nullptr;
-        pDevice->GetVertexShader(&oldVS);
+        if (FAILED(pDevice->GetVertexShader(&oldVS))) return false;
         SavedVertexInput savedVertexInput(pDevice);
 
         D3DVIEWPORT9 vp = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
-        pDevice->SetViewport(&vp);
-        pDevice->SetVertexShader(nullptr);
-        pDevice->SetFVF(kScreenVertexFVF);
-        const float w = float(desc.Width), h = float(desc.Height);
-        const ScreenQuad quad = ScreenQuad::Full(w, h);
-        pDevice->SetPixelShader(PostFxResources.Blit_PS);
-        quad.Draw(pDevice);
-
+        const bool ok = SUCCEEDED(pDevice->SetViewport(&vp)) &&
+                        SUCCEEDED(pDevice->SetVertexShader(nullptr)) &&
+                        SUCCEEDED(pDevice->SetFVF(kScreenVertexFVF)) &&
+                        SUCCEEDED(pDevice->SetPixelShader(PostFxResources.Blit_PS)) &&
+                        SUCCEEDED(ScreenQuad::Full(float(desc.Width), float(desc.Height)).Draw(pDevice));
         pDevice->SetVertexShader(oldVS);
         SAFE_RELEASE(oldVS);
+        return ok;
     }
 
     static void NewFog()
@@ -1299,6 +1298,12 @@ private:
         RefreshGBufferTargets();
         IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
         ProfilerScope timed(pDevice, kProfFogPass);
+        auto& R = PostFxResources;
+        R.nPreAlphaDepthFrame = 0;
+        R.nSSRHistoryFrame = 0;
+        R.bSSRHistoryThisFrame = false;
+        D3DVIEWPORT9 fogViewport{};
+        const bool restoreViewport = SUCCEEDED(pDevice->GetViewport(&fogViewport));
 
         IDirect3DSurface9* prevSurface = nullptr;
         IDirect3DSurface9* prevDepthStencilSurface = nullptr;
@@ -1333,54 +1338,44 @@ private:
         pDevice->GetTexture(1, &prevTex[1]);
 
         pDevice->GetPixelShader(&prevPS);
+        if (!prevPS || !prevSurface || !restoreViewport)
+        {
+            SAFE_RELEASE(prevSurface);
+            SAFE_RELEASE(prevDepthStencilSurface);
+            SAFE_RELEASE(prevTex[0]);
+            SAFE_RELEASE(prevTex[1]);
+            SAFE_RELEASE(prevPS);
+            hbDrawPrimitivePostFX.fun();
+            return;
+        }
 
         {
-            if (PostFxResources.PreAlphaDepthCopyRT)
+            IDirect3DSurface9* preAlpha = nullptr;
+            if (R.PreAlphaDepthCopyRT && R.PreAlphaDepthCopyRT->mD3DTexture && R.mDepthRT && R.mDepthRT->mD3DTexture &&
+                R.Blit_PS && SUCCEEDED(R.PreAlphaDepthCopyRT->mD3DTexture->GetSurfaceLevel(0, &preAlpha)) &&
+                SUCCEEDED(pDevice->SetDepthStencilSurface(nullptr)) && SUCCEEDED(pDevice->SetRenderTarget(0, preAlpha)))
             {
-                PostFxResources.PreAlphaDepthCopyRT->mD3DTexture->GetSurfaceLevel(0, &PostFxResources.PreAlphaDepthSurface);
+                // s0 can still hold a different texture from the game's previous draw.
+                if (SSRTrace::Active()) SSRTrace::Line("fog pass: depth copy, s0 held %s", SSRTrace::TextureName(prevTex[0]).c_str());
+                SetTextureBoth(pDevice, 0, R.mDepthRT->mD3DTexture);
+                SetSamplerStateBoth(pDevice, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+                SetSamplerStateBoth(pDevice, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+                SetSamplerStateBoth(pDevice, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+                if (BlitToTarget(pDevice, preAlpha))
+                    R.nPreAlphaDepthFrame = FrameHistory::Frame();
 
-                // Blit depth to texture 
-                if (PostFxResources.Blit_PS)
+                if (SSRTrace::Active())
                 {
-                    if (PostFxResources.PreAlphaDepthSurface)
-                    {
-                        pDevice->SetRenderTarget(0, PostFxResources.PreAlphaDepthSurface);
-                        pDevice->SetDepthStencilSurface(nullptr);
-
-                        // _DEFERRED_GBUFFER_3_, bound here and not taken from what the game left on s0: whatever that
-                        // was, last frame's depth disagreed with this one's everywhere and every accumulation (SSR, SSGI,
-                        // contact shadows, GTAO) dropped its history on every pixel.
-                        if (SSRTrace::Active())
-                        {
-                            IDirect3DBaseTexture9* bound = nullptr;
-                            pDevice->GetTexture(0, &bound);
-                            SSRTrace::Line("fog pass: depth copy, s0 held %s", SSRTrace::TextureName(bound).c_str());
-                            SAFE_RELEASE(bound);
-                        }
-                        if (PostFxResources.mDepthRT && PostFxResources.mDepthRT->mD3DTexture)
-                        {
-                            SetTextureBoth(pDevice, 0, PostFxResources.mDepthRT->mD3DTexture);
-                            SetSamplerStateBoth(pDevice, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-                            SetSamplerStateBoth(pDevice, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-                            SetSamplerStateBoth(pDevice, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-                        }
-
-                        BlitToTarget(pDevice, PostFxResources.PreAlphaDepthSurface);
-
-                        if (SSRTrace::Active())
-                        {
-                            const auto& camera = FrameHistory::Current();
-                            SSRTrace::DepthProbe(pDevice, "fog depth", PostFxResources.mDepthRT ? PostFxResources.mDepthRT->mD3DTexture : nullptr,
-                                                 camera.Near, camera.Far);
-                            SSRTrace::DepthProbe(pDevice, "fog depth copy", PostFxResources.PreAlphaDepthCopyRT->mD3DTexture, camera.Near, camera.Far);
-                        }
-                        SetTextureBoth(pDevice, 0, prevTex[0]);
-                        SetSamplerStateBoth(pDevice, 0, D3DSAMP_MINFILTER, prevMinFilter[0]);
-                        SetSamplerStateBoth(pDevice, 0, D3DSAMP_MAGFILTER, prevMagFilter[0]);
-                        SetSamplerStateBoth(pDevice, 0, D3DSAMP_MIPFILTER, prevMipFilter[0]);
-                    }
+                    const auto& camera = FrameHistory::Current();
+                    SSRTrace::DepthProbe(pDevice, "fog depth", R.mDepthRT->mD3DTexture, camera.Near, camera.Far);
+                    SSRTrace::DepthProbe(pDevice, "fog depth copy", R.PreAlphaDepthCopyRT->mD3DTexture, camera.Near, camera.Far);
                 }
+                SetTextureBoth(pDevice, 0, prevTex[0]);
+                SetSamplerStateBoth(pDevice, 0, D3DSAMP_MINFILTER, prevMinFilter[0]);
+                SetSamplerStateBoth(pDevice, 0, D3DSAMP_MAGFILTER, prevMagFilter[0]);
+                SetSamplerStateBoth(pDevice, 0, D3DSAMP_MIPFILTER, prevMipFilter[0]);
             }
+            SAFE_RELEASE(preAlpha);
 
             // The lit scene, sampler 1 of the fog pass: the volumetric clouds drawn into the game's own scene first, then
             // the light scattered under the skin if that runs, from a copy that has the clouds; the fog, the copy below
@@ -1395,80 +1390,68 @@ private:
                 ProfilerMark(pDevice, kProfSkin, false);
             }
 
-            if (PostFxResources.FullScreenTex_temp1)
+            // Keep the display-size copy for rain refraction. When the game renders
+            // below display size, copy history straight from the lit scene to avoid
+            // resampling its highlights up and down before SSR reads them.
+            IDirect3DSurface9* hdr = nullptr;
+            bool copied = false;
+            if (scene && R.Blit_PS && R.FullScreenTex_temp1 && R.FullScreenTex_temp1->mD3DTexture &&
+                SUCCEEDED(R.FullScreenTex_temp1->mD3DTexture->GetSurfaceLevel(0, &hdr)) &&
+                SUCCEEDED(pDevice->SetDepthStencilSurface(nullptr)) && SUCCEEDED(pDevice->SetRenderTarget(0, hdr)))
             {
-                // Get custom rendertarget D3D surfaces
-                PostFxResources.FullScreenTex_temp1->mD3DTexture->GetSurfaceLevel(0, &PostFxResources.HDRFullScreenSurface);
-
-                // Copy HDR fullscreen buffer at this stage to use it later in raindrop refraction shader
-                if (PostFxResources.HDRFullScreenSurface && PostFxResources.Blit_PS)
+                auto setSampler = [&](int i)
                 {
-                    pDevice->SetSamplerState(0, D3DSAMP_MINFILTER, prevMinFilter[1]);
-                    pDevice->SetSamplerState(0, D3DSAMP_MAGFILTER, prevMagFilter[1]);
-                    pDevice->SetSamplerState(0, D3DSAMP_MIPFILTER, prevMipFilter[1]);
-                    pDevice->SetSamplerState(0, D3DSAMP_ADDRESSU, prevAddressU[1]);
-                    pDevice->SetSamplerState(0, D3DSAMP_ADDRESSV, prevAddressV[1]);
-
-                    pDevice->SetRenderTarget(0, PostFxResources.HDRFullScreenSurface);
-                    pDevice->SetDepthStencilSurface(nullptr);
-
-                    SetTextureBoth(pDevice, 0, scene);
-
-                    // Its own quad, as for the depth copy above: SSR's and SSGI's history is taken from this copy and
-                    // read where last frame's depth copy is.
-                    BlitToTarget(pDevice, PostFxResources.HDRFullScreenSurface);
-
-                    pDevice->SetSamplerState(0, D3DSAMP_MINFILTER, prevMinFilter[0]);
-                    pDevice->SetSamplerState(0, D3DSAMP_MAGFILTER, prevMagFilter[0]);
-                    pDevice->SetSamplerState(0, D3DSAMP_MIPFILTER, prevMipFilter[0]);
-                    pDevice->SetSamplerState(0, D3DSAMP_ADDRESSU, prevAddressU[0]);
-                    pDevice->SetSamplerState(0, D3DSAMP_ADDRESSV, prevAddressV[0]);
-                    SetTextureBoth(pDevice, 0, prevTex[0]);
-
-                    if ((PostFxResources.SSREnabled() || PostFxResources.RTReflectionsEnabled() || PostFxResources.RTWaterFlags() || PostFxResources.SSGIEnabled()) && PostFxResources.SSRHistorySurf && PostFxResources.SSRSurf)
-                    {
-                        D3DVIEWPORT9 vpBeforeCapture;
-                        pDevice->GetViewport(&vpBeforeCapture);
-
-                        pDevice->SetRenderTarget(0, PostFxResources.SSRSurf);
-                        const bool captured = SUCCEEDED(pDevice->StretchRect(PostFxResources.HDRFullScreenSurface,
-                            nullptr, PostFxResources.SSRHistorySurf, nullptr, D3DTEXF_NONE));
-                        pDevice->SetRenderTarget(0, PostFxResources.HDRFullScreenSurface);
-                        RenderSkip::glassReplays = 0;
-                        RenderSkip::tickerReplays = RenderSkip::lensReplays = RenderSkip::signalReplays = RenderSkip::sirenReplays = 0;
-                        PostFxResources.bSSRHistorySuspended = !captured;
-                        PostFxResources.bSSRHistoryThisFrame = captured;
-                        SSRTrace::Line("fog pass: history %s", captured ? "copied" : "copy failed");
-                        PostFxResources.nSSRHistoryFrame = captured ? FrameHistory::Frame() : 0;
-
-                        pDevice->SetViewport(&vpBeforeCapture);
-                    }
-                }
+                    SetSamplerStateBoth(pDevice, 0, D3DSAMP_MINFILTER, prevMinFilter[i]);
+                    SetSamplerStateBoth(pDevice, 0, D3DSAMP_MAGFILTER, prevMagFilter[i]);
+                    SetSamplerStateBoth(pDevice, 0, D3DSAMP_MIPFILTER, prevMipFilter[i]);
+                    SetSamplerStateBoth(pDevice, 0, D3DSAMP_ADDRESSU, prevAddressU[i]);
+                    SetSamplerStateBoth(pDevice, 0, D3DSAMP_ADDRESSV, prevAddressV[i]);
+                };
+                setSampler(1);
+                SetTextureBoth(pDevice, 0, scene);
+                copied = BlitToTarget(pDevice, hdr);
+                setSampler(0);
+                SetTextureBoth(pDevice, 0, prevTex[0]);
             }
 
-            // Restore fog pass
-            if (prevPS)
+            const bool restored = SUCCEEDED(pDevice->SetRenderTarget(0, prevSurface));
+            if ((R.SSREnabled() || R.RTReflectionsEnabled() || R.RTWaterFlags() || R.SSGIEnabled()) && R.SSRHistorySurf)
             {
-                if (prevSurface)
+                bool captured = false;
+                if (scene && RenderScale::IsActive() && scene->GetType() == D3DRTYPE_TEXTURE)
                 {
-                    pDevice->SetRenderTarget(0, prevSurface);
-                    pDevice->SetDepthStencilSurface(prevDepthStencilSurface);
-
-                    pDevice->SetPixelShader(prevPS);
-
-                    SetTextureBoth(pDevice, 1, scene);
-                    // The air the fog pass and the forward shaders after it look through
-                    AerialPerspectiveBind(pDevice);
-                    ProfilerMark(pDevice, kProfFog, true);
-                    hbDrawPrimitivePostFX.fun();
-                    ProfilerMark(pDevice, kProfFog, false);
-                    SetTextureBoth(pDevice, 1, prevTex[1]);
+                    IDirect3DSurface9* source = nullptr;
+                    D3DSURFACE_DESC src{}, dst{};
+                    if (SUCCEEDED(static_cast<IDirect3DTexture9*>(scene)->GetSurfaceLevel(0, &source)) &&
+                        SUCCEEDED(source->GetDesc(&src)) && SUCCEEDED(R.SSRHistorySurf->GetDesc(&dst)) &&
+                        src.Width == dst.Width && src.Height == dst.Height && src.Format == dst.Format)
+                        captured = SUCCEEDED(pDevice->StretchRect(source, nullptr, R.SSRHistorySurf, nullptr, D3DTEXF_NONE));
+                    SAFE_RELEASE(source);
                 }
+                if (!captured && copied && restored)
+                    captured = SUCCEEDED(pDevice->StretchRect(hdr, nullptr, R.SSRHistorySurf, nullptr, D3DTEXF_NONE));
+                RenderSkip::glassReplays = 0;
+                RenderSkip::tickerReplays = RenderSkip::lensReplays = RenderSkip::signalReplays = RenderSkip::sirenReplays = 0;
+                R.bSSRHistoryThisFrame = captured;
+                R.nSSRHistoryFrame = captured ? FrameHistory::Frame() : 0;
+                SSRTrace::Line("fog pass: history %s", captured ? "copied" : "copy failed");
+            }
+            SAFE_RELEASE(hdr);
+
+            // Restore the original viewport after switching back to the fog target.
+            const HRESULT depthHr = pDevice->SetDepthStencilSurface(prevDepthStencilSurface);
+            const HRESULT viewHr = pDevice->SetViewport(&fogViewport);
+            const HRESULT shaderHr = pDevice->SetPixelShader(prevPS);
+            if (restored && SUCCEEDED(depthHr) && SUCCEEDED(viewHr) && SUCCEEDED(shaderHr))
+            {
+                SetTextureBoth(pDevice, 1, scene);
+                AerialPerspectiveBind(pDevice);
+                ProfilerMark(pDevice, kProfFog, true);
+                hbDrawPrimitivePostFX.fun();
+                ProfilerMark(pDevice, kProfFog, false);
+                SetTextureBoth(pDevice, 1, prevTex[1]);
             }
         }
-
-        SAFE_RELEASE(PostFxResources.PreAlphaDepthSurface);
-        SAFE_RELEASE(PostFxResources.HDRFullScreenSurface);
 
         SAFE_RELEASE(prevSurface);
         SAFE_RELEASE(prevDepthStencilSurface);
@@ -2249,7 +2232,10 @@ private:
     {
         if (auto steady = TemporalAA::GetSteadyDepth())
             return steady;
-        return PostFxResources.PreAlphaDepthCopyRT->mD3DTexture;
+        auto& R = PostFxResources;
+        if (R.nPreAlphaDepthFrame && R.nPreAlphaDepthFrame == FrameHistory::Frame() && R.PreAlphaDepthCopyRT)
+            return R.PreAlphaDepthCopyRT->mD3DTexture;
+        return LightingDepth();
     }
 
     // With temporal anti-aliasing, DLAA or FSR the stipple filter runs before them, on the scene at the render size,
@@ -3527,6 +3513,8 @@ public:
         SetGlassInsideTint(pDevice, FirstPersonInVehicle());
 
         bool ok = R.bGlassFrameValid && R.bGlassReflections && R.SSREnabled() && R.PreAlphaDepthCopyRT &&
+                  R.nPreAlphaDepthFrame && R.nPreAlphaDepthFrame == R.nSSRHistoryFrame &&
+                  (R.nSSRHistoryFrame == FrameHistory::Frame() || FrameHistory::CanReproject(R.nSSRHistoryFrame)) &&
                   R.PreAlphaDepthCopyRT->mD3DTexture && R.SSRHistoryTex && R.SSRHistoryTex->mD3DTexture;
         R.bGlassFrameValid = false;
 

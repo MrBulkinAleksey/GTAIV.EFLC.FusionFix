@@ -178,7 +178,7 @@ export void RenderScreenSpaceReflections()
     const bool rtOn = R.RTReflectionsEnabled() && R.bRTReflectionValid && R.RTReflectionTex &&
                       R.RTReflectionTex->mD3DTexture && FrameHistory::CanReproject(R.nRTReflectionFrame);
     const bool ssrOn = R.SSREnabled() && !(rtOn && R.HelperScreenEffect(R.ScreenReflection)) &&
-                       !R.bSSRHistorySuspended && FrameHistory::CanReproject(R.nSSRHistoryFrame);
+                       FrameHistory::CanReproject(R.nSSRHistoryFrame);
     if (!ssrOn && !rtOn)
     {
         discard();
@@ -246,10 +246,7 @@ export void RenderScreenSpaceReflections()
     BindMotionVectors(effect, ssrOn || rtOn);
     // Last frame's fog pass copied this depth along with the history; this frame's has not
     // run yet.
-    const bool prevDepth = R.PreAlphaDepthCopyRT && R.PreAlphaDepthCopyRT->mD3DTexture;
-    effect->SetTexture(h.PrevDepthTex2D, prevDepth ? R.PreAlphaDepthCopyRT->mD3DTexture : nullptr);
-    effect->SetFloat(h.fUsePrevDepth, prevDepth ? 1.0f : 0.0f);
-    SetPrevDepthRange(effect, h);
+    BindHistoryDepth(effect, h);
 
     // _DEFERRED_GBUFFER_2_ is (specular intensity, gloss, AO). Gloss decides what reflects:
     // car paint sits around 0.8, roads and walls around 0.2-0.35. Car paint stores almost no
@@ -548,7 +545,7 @@ export void RenderScreenSpaceReflections()
     }
 
     // Camera for the car glass shaders, which draw after lighting.
-    if (R.bGlassReflections && !R.bSSRHistorySuspended && FrameHistory::CanReproject(R.nSSRHistoryFrame))
+    if (R.bGlassReflections && FrameHistory::CanReproject(R.nSSRHistoryFrame))
     {
         const float params[20] =
         {

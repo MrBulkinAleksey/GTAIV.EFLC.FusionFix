@@ -670,14 +670,17 @@ namespace PostFxPass
         effect->SetFloat(h.fFarDivNear, farClip / nearClip);
     }
 
-    // vec2PrevDepthRange: fNearPlane and fFarDivNear of the scene PrevDepthTex was drawn in, the one
-    // before this. The game moves the near plane as the camera closes in on a wall, and last frame's
-    // depth decoded with this frame's planes failed every history's depth test.
+    // The fog pass replaces this depth partway through the frame. Only
+    // use a copy that belongs to the camera used for history coordinates.
     export template <typename Handles>
-    void SetPrevDepthRange(ID3DXEffect* effect, const Handles& h)
+    void BindHistoryDepth(ID3DXEffect* effect, const Handles& h, bool current = false)
     {
-        const auto& prev = FrameHistory::Previous();
-        const auto& camera = prev.Valid ? prev : FrameHistory::Current();
+        const auto& R = PostFxResources;
+        const auto& camera = current ? FrameHistory::Current() : FrameHistory::Previous();
+        const bool valid = camera.Valid && R.nPreAlphaDepthFrame && R.nPreAlphaDepthFrame == camera.Frame;
+        auto* depth = valid && R.PreAlphaDepthCopyRT ? R.PreAlphaDepthCopyRT->mD3DTexture : nullptr;
+        effect->SetTexture(h.PrevDepthTex2D, depth);
+        effect->SetFloat(h.fUsePrevDepth, depth ? 1.0f : 0.0f);
         const float range[] = { camera.Near, camera.Near > 0.0f ? camera.Far / camera.Near : 1.0f };
         effect->SetFloatArray(h.vec2PrevDepthRange, range, 2);
     }
