@@ -56,6 +56,27 @@ static_assert(sizeof(DirectLighting) == 80);
 #undef LightingRgb
 #endif
 
+// A cache texel pair is published with two 32-bit exchanges. The stamp
+// repeats the key tag. Screen cache entries have two spare bits for the
+// low frame bits so a torn refresh of the same key can also be rejected.
+static DXR_SHARED const DXR_UINT RadiancePeriod = 262143u;
+DXR_SHARED DXR_UINT RadianceTime(DXR_UINT frameId)
+{
+    return frameId % RadiancePeriod + 1u;
+}
+
+DXR_SHARED DXR_UINT ScreenRadianceTag(DXR_UINT key, DXR_UINT timeCode)
+{
+    return (key >> 20u) | ((timeCode & 3u) << 12u);
+}
+
+DXR_SHARED bool ValidRadiance(DXR_UINT packed, DXR_UINT stamp, DXR_UINT tag, DXR_UINT now, DXR_UINT lifetime)
+{
+    DXR_UINT stored = stamp >> 14u;
+    return stored && now >= stored && now-stored <= lifetime &&
+        (stamp & 16383u) == tag && (packed >> 18u) == tag;
+}
+
 // Two words per rotating lighting owner. Never compare TLAS indices
 // across frames. The material slot is the resident base texture, if any.
 DXR_SHARED DXR_UINT ReceiverCells(DXR_UINT width, DXR_UINT height)

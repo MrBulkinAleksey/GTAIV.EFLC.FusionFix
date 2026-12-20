@@ -595,7 +595,8 @@ namespace DxrReflections
                 const bool sceneChanged = sceneEpoch != frame->SceneEpoch;
                 if (sceneChanged)
                     hasHistory = false;
-                const bool resetCache = sceneChanged || !cacheCleared || (frame->Flags & Protocol::ReflectionFlags::ResetCache) != 0;
+                const bool resetCache = sceneChanged || !cacheCleared ||
+                    lastFrame / RadiancePeriod != frame->FrameIndex / RadiancePeriod || (frame->Flags & Protocol::ReflectionFlags::ResetCache) != 0;
                 if (resetCache)
                 {
                     const UINT zeros[4] = { 0, 0, 0, 0 };

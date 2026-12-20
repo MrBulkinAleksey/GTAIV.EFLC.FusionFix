@@ -31,6 +31,25 @@
 
 namespace RS = RenderScene;
 
+TEST(scene_radiance_rejects_mismatched_colour_and_stamp)
+{
+    using namespace DxrReflections;
+    constexpr unsigned key = 0xfff12345u;
+    constexpr unsigned now = RadianceTime(6u);
+    constexpr unsigned tag = ScreenRadianceTag(key,now);
+    constexpr unsigned colour = (tag << 18u) | 0x1234u;
+    constexpr unsigned stamp = (now << 14u) | tag;
+    CHECK(ValidRadiance(colour,stamp,tag,now+7u,7u));
+    CHECK(!ValidRadiance(colour,stamp,tag,now+8u,7u));
+    CHECK(!ValidRadiance(colour,stamp,tag,now-1u,7u));
+    CHECK(!ValidRadiance(colour,stamp ^ 1u,tag,now,7u));
+    CHECK(!ValidRadiance(colour ^ (1u << 18u),stamp,tag,now,7u));
+    CHECK(!ValidRadiance(colour,stamp,ScreenRadianceTag(key,now+1u),now,7u));
+    CHECK(!ValidRadiance(0u,0u,0u,1u,7u));
+    CHECK(RadianceTime(RadiancePeriod-1u) == RadiancePeriod);
+    CHECK(RadianceTime(RadiancePeriod) == 1u);
+}
+
 TEST(scene_lighting_drops_only_diffuse_gi_when_unavailable)
 {
     using DxrReflections::SurfaceLightingFlags;

@@ -2668,31 +2668,37 @@ uint2 RadianceTexel(uint key)
     return uint2((key & 1023u) * 2u, (key >> 10) & 1023u);
 }
 
-uint RadianceTag(uint key)
+void PublishRadiance(uint2 at, uint tag, uint now, float3 color)
 {
-    return 1u + (key >> 20);
+    if (!all(isfinite(color))) return;
+    uint3 rgb = uint3(round(saturate(PackCacheHdr(color*0.25))*63.0));
+    uint unused;
+    InterlockedExchange(radianceCache[at],(tag<<18u)|(rgb.b<<12u)|(rgb.g<<6u)|rgb.r,unused);
+    InterlockedExchange(radianceCache[at+uint2(1,0)],(now<<14u)|tag,unused);
+}
+
+float3 DecodeRadiance(uint packed)
+{
+    float3 rgb = float3(packed & 63u,(packed>>6u)&63u,(packed>>12u)&63u)/63.0;
+    return UnpackCacheHdr(rgb)*4.0;
 }
 
 void StoreRadiance(uint key, float3 color)
 {
     const uint2 at = RadianceTexel(key);
     const uint old = radianceCache[at];
-    const uint last = radianceCache[at + uint2(1u, 0u)];
-    if ((old >> 18) == RadianceTag(key) && last != 0u && frame + 1u - last < 8u)
+    const uint stamp = radianceCache[at + uint2(1u, 0u)];
+    const uint now = RadianceTime(frame);
+    const uint last = stamp >> 14u;
+    if (ValidRadiance(old,stamp,ScreenRadianceTag(key,last),now,7u))
     {
-        if (last == frame + 1u) return;
-        const float3 rgbOld = float3(old & 63u, (old >> 6) & 63u, (old >> 12) & 63u) / 63.0;
-        const float3 previous = UnpackCacheHdr(rgbOld) * 4.0;
+        if (last == now) return;
+        const float3 previous = DecodeRadiance(old);
         // A newly cast shadow or a change of light colour invalidates the old estimate.
         const float delta = RadiancePeak(abs(previous - color)) / (0.08 + max(RadiancePeak(previous), RadiancePeak(color)));
         color = lerp(color, previous, 0.65 * (1.0 - smoothstep(0.15, 0.55, delta)));
     }
-    const float3 encoded = PackCacheHdr(color * 0.25);
-    const uint3 rgb = uint3(round(saturate(encoded) * 63.0));
-    const uint packed = (RadianceTag(key) << 18) | (rgb.b << 12) | (rgb.g << 6) | rgb.r;
-    uint unused;
-    InterlockedExchange(radianceCache[at], packed, unused);
-    InterlockedExchange(radianceCache[at + uint2(1u, 0u)], frame + 1u, unused);
+    PublishRadiance(at,ScreenRadianceTag(key,now),now,color);
 }
 
 bool ReadRadiance(uint key, out float3 color, uint lifetime)
@@ -2701,14 +2707,13 @@ bool ReadRadiance(uint key, out float3 color, uint lifetime)
     const uint2 at = RadianceTexel(key);
     const uint packed = radianceCache[at];
     const uint stored = radianceCache[at + uint2(1u, 0u)];
-    if (stored == 0u || frame + 1u - stored > lifetime || (packed >> 18) != RadianceTag(key))
+    if (!ValidRadiance(packed,stored,ScreenRadianceTag(key,stored >> 14u),RadianceTime(frame),lifetime))
     {
         color = 0.0;
         return false;
     }
-    const float3 rgb = float3(packed & 63u, (packed >> 6) & 63u, (packed >> 12) & 63u) * (1.0 / 63.0);
     CountEvent(6);
-    color = UnpackCacheHdr(rgb) * 4.0;
+    color = DecodeRadiance(packed);
     return true;
 }
 
@@ -3942,22 +3947,17 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         !areaCount && !debugView && screenCacheWeight >= 1.0 && cacheBlend < 0.05)
     {
         CountEvent(53);
-        uint material = Hash(hit.triangleKey ^ Hash(hit.slot) ^ Hash(hit.diffuseSlot) ^ (frame / 262143u));
+        uint material = Hash(hit.triangleKey ^ Hash(hit.slot) ^ Hash(hit.diffuseSlot));
         uint salt = ScreenSlot(hitPos,material) ^ RadianceSurface(hit.family,viewDir,hit.frontFace);
         uint key = RadianceKey(int3(floor(hitPos * (road ? 8.0 : 4.0))),salt,hit.worldNormal,hit.frontFace);
         uint2 at = uint2((key & 1023u)*2u,1024u+((key >> 10u) & 255u));
         uint tag = key >> 18u;
         uint packed = radianceCache[at];
         uint stamp = radianceCache[at+uint2(1,0)];
-        uint now = frame % 262143u + 1u;
-        uint then = stamp >> 14u;
-        float3 scale = max(hit.albedo,0.12);
-        if ((flags & FlagHistoryValid) && then && now >= then && now-then <= (road ? 3u : 10u) &&
-            (stamp & 16383u) == tag && (packed >> 18u) == tag)
+        if ((flags & FlagHistoryValid) && ValidRadiance(packed,stamp,tag,RadianceTime(frame),road ? 3u : 10u))
         {
             CountEvent(54);
-            float3 rgb = float3(packed & 63u,(packed>>6u)&63u,(packed>>12u)&63u)/63.0;
-            return UnpackCacheHdr(rgb)*4.0*scale;
+            return DecodeRadiance(packed)*max(hit.albedo,0.12);
         }
         writeMode = 2u;
         writeKey = key;
@@ -3986,15 +3986,10 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     float3 irradiance = rebuilt / max(hit.albedo,0.12);
     if (writeMode == 1u) StoreRadiance(writeKey,irradiance);
 #ifndef DXR_COMPACT_TRACE
-    else if (all(isfinite(irradiance)))
+    else
     {
         uint2 at = uint2((writeKey & 1023u)*2u,1024u+((writeKey >> 10u) & 255u));
-        uint tag = writeKey >> 18u;
-        uint now = frame % 262143u + 1u;
-        uint3 rgb = uint3(round(saturate(PackCacheHdr(irradiance*0.25))*63.0));
-        uint unused;
-        InterlockedExchange(radianceCache[at],(tag<<18u)|(rgb.b<<12u)|(rgb.g<<6u)|rgb.r,unused);
-        InterlockedExchange(radianceCache[at+uint2(1,0)],(now<<14u)|tag,unused);
+        PublishRadiance(at,writeKey >> 18u,RadianceTime(frame),irradiance);
     }
 #endif
     return rebuilt;
