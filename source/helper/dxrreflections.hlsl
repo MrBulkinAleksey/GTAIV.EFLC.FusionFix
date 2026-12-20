@@ -2563,33 +2563,23 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     ray.Direction = dir;
     ray.TMin = minT;
     ray.TMax = maxDist;
-    // Treat distant shadow casters as opaque to limit alpha texture reads.
+    // Keep a single traversal at each call site. A second TraceRayInline
+    // here also expands every inlined shadow path in reflection shaders.
+    // During transitions the TLAS exposes both LODs as candidates. Distant
+    // queries still skip alpha textures and just select the active side.
     float3 toEye = origin - EyePosition();
-    uint extraFlags = (dot(toEye,toEye) > 35.0*35.0) ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
+    const bool distant = dot(toEye,toEye) > 35.0*35.0;
+    uint extraFlags = distant && !(passOptions.w & HasLodTransitions) ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> masked;
     masked.TraceRayInline(shadowScene, extraFlags, WorldMask, ray);
     while (masked.Proceed())
     {
         if (masked.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
             AcceptCandidateAlpha(masked.CandidateInstanceID(),masked.CandidatePrimitiveIndex(),masked.CandidateTriangleBarycentrics(),
-                dir,masked.CandidateTriangleRayT(),masked.CandidateTriangleRayT() > 18.0))
+                dir,masked.CandidateTriangleRayT(),distant || masked.CandidateTriangleRayT() > 18.0))
             masked.CommitNonOpaqueTriangleHit();
     }
     if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-    // Forced opacity bypasses candidate callbacks. Only a rejected first
-    // hit requires another traversal. Restart at the original TMin because
-    // an accept-first traversal does not guarantee nearest-hit ordering.
-    [branch] if (extraFlags && (passOptions.w & HasLodTransitions) &&
-        !KeepDistantLod(masked.CommittedInstanceID(),dir))
-    {
-        CountEvent(5);
-        masked.TraceRayInline(shadowScene,RAY_FLAG_NONE,WorldMask,ray);
-        while (masked.Proceed())
-            if (masked.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-                KeepDistantLod(masked.CandidateInstanceID(),dir))
-                masked.CommitNonOpaqueTriangleHit();
-        if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-    }
     uint instanceId = masked.CommittedInstanceID();
     TrackBlocker(instanceId,masked.CommittedPrimitiveIndex(),masked.CommittedTriangleBarycentrics(),true);
     uint info = instanceMeta.Load(instanceId * MetaStride + MetaBlockerInfo);
