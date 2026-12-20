@@ -154,6 +154,14 @@ float3 CurrentNormal(float2 encoded, int index)
     return temporalNormal[index];
 }
 
+// Temporal and the upscaler must follow the same virtual point. A zero
+// motion tag may carry an emission identifier in xyz, never a translation.
+float3 PreviousMirrorPoint(float3 relative, float travel, float3 normal, float4 displacement)
+{
+    float3 delta = displacement.w > 0.0 ? reflect(displacement.xyz,normal) : 0.0;
+    return relative + normalize(relative)*travel + delta;
+}
+
 [numthreads(8, 8, 1)]
 void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
@@ -261,8 +269,9 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 }
             }
         }
-        const float3 mirrored = objectMotion.w > 0.0 ? reflect(objectMotion.xyz, UnpackOctNormal(guide.xy)) : 0.0;
-        const float3 followed = virtualImage ? relativePos + normalize(relativePos) * guide.z + mirrored : relativePos;
+        const float3 receiverNormal = CurrentNormal(guide.xy,centreIndex);
+        const float3 followed = virtualImage ?
+            PreviousMirrorPoint(relativePos,guide.z,receiverNormal,objectMotion) : relativePos;
 
         if ((flags & FlagHistoryValid) != 0u && valid && (!transientHit || expectedTag < TransientEmission))
         {
@@ -273,7 +282,6 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 const float2 pixel = (ndc * float2(0.5, -0.5) + 0.5) * float2(renderSize) + previousJitter - 0.5;
                 const int2 base = int2(floor(pixel));
                 const float2 f = frac(pixel);
-                const float3 normal = UnpackOctNormal(guide.xy);
                 float4 history = 0.0;
                 float total = 0.0, hitTotal = 0.0, hitWeight = 0.0;
                 [unroll]
@@ -284,7 +292,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
                     const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
                     if ((transientHit ? old.w != expectedTag : old.w <= TransientEmission) || old.z <= 0.0 || (!virtualImage && abs(old.z - previous.w) > max(0.08, previous.w * 0.02)) ||
-                        dot(normal, UnpackOctNormal(old.xy)) < 0.94) continue;
+                        dot(receiverNormal, UnpackOctNormal(old.xy)) < 0.94) continue;
                     const bool currentHit = guide.z > 0.0, oldHit = old.w > 0.0;
                     if (!transientHit && currentHit != oldHit) continue;
                     if (!transientHit && currentHit && (movingHit || guide.w < 0.2) &&
@@ -331,7 +339,6 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         float count = 1.0;
         // Do not include the centre in its own outlier bound.
         float maxNeighbor = 0.0;
-        const float3 receiverNormal = CurrentNormal(guide.xy,centreIndex);
         const bool fresh = blend >= 1.0;
         // A fresh smooth or moving hit uses neither the history clamp nor
         // the rough-surface outlier limit.
@@ -536,7 +543,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     {
         bool valid;
         const float3 relativePos = RelativeWorldAt(int2(coord), valid);
-        const float3 virtualPos = relativePos + normalize(relativePos) * guide.z + reflect(displacement.xyz, normal);
+        const float3 virtualPos = PreviousMirrorPoint(relativePos,guide.z,normal,displacement);
         const float4 old = mul(relativeWorldToPreviousClip, float4(virtualPos, 1.0));
         if (valid && old.w > 0.01)
         {

@@ -120,7 +120,7 @@ float4 SurfaceDetail(uint id, float2 uv, float distanceToEye, float4 gradients)
     float4 result = 0.0;
     [loop] for (uint j = 0u; j < levels*taps; ++j)
     {
-        uint next = j / taps;
+        uint next = uint(j >= taps);
         float weight = next ? frac(lod) : 1.0-frac(lod);
         result += weight * DetailLevel(id,uv + ((j & 1u) ? delta : -delta),level+next);
     }
@@ -134,7 +134,7 @@ float3 SampleTexturePool(uint slot, float2 uv)
 
 float SampleTextureAlpha(uint slot, float2 uv)
 {
-    const uint4 info = texturePool.Load4((slot - 1u) * 16u);
+    const uint4 info = TextureHeader(slot);
     if (info.y == 0u || info.z == 0u)
         return 1.0;
     if ((info.w & (1u << 16u)) != 0u)

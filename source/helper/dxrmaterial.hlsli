@@ -237,12 +237,16 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             float unused = 0.0;
             float uvArea;
             uv = EmissionUV(material.w, uv, unused, animated, uvArea);
-            footprint *= isfinite(uvArea) ? sqrt(uvArea) : 0.0;
+            footprint *= isfinite(uvArea) && uvArea > 0.0 ? sqrt(uvArea) : 0.0;
             info.emissionChanged = animated || (nightChanged != 0u && ((meta.y >> 24) & 128u) != 0u);
             info.dynamic = info.dynamic || info.emissionChanged;
         }
         float3 tangent = 0.0, bitangent = 0.0;
-        if (!coarse && !emissive && material.z && (normalSlot || footprint > 0.0))
+        bool stretch = false;
+#ifndef DXR_COMPACT_TRACE
+        stretch = footprint > 0.0 && incidence < 0.95;
+#endif
+        if (!coarse && !emissive && material.z && (normalSlot || stretch))
         {
             const uint2 axes = surfaceUvs.Load2(material.z * 4u + primitiveId * 8u);
             const float3x3 rotation = (float3x3)objectToWorld;
@@ -251,7 +255,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
 #ifndef DXR_COMPACT_TRACE
             // Preserve projected UV area while stretching the footprint
             // along the grazing axis. Reuse the normal map's tangent frame.
-            if (footprint > 0.0 && incidence < 0.95 && abs(dot(cross(tangent,bitangent),geometricNormal)) > 1e-8)
+            if (stretch && abs(dot(cross(tangent,bitangent),geometricNormal)) > 1e-8)
             {
                 float2 major = float2(dot(ray.Direction,normalize(tangent)),dot(ray.Direction,normalize(bitangent)));
                 float len2 = dot(major,major);
@@ -361,7 +365,10 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         }
         if (profile >= 1u && profile <= 4u && !coarse && info.t < 28.0)
         {
-            detail = SurfaceDetail(profile,uv,info.t,gradients);
+            // Isotropic detail filtering still uses UV density on faces
+            // without a tangent stream and at near-normal incidence.
+            float4 detailGradients = any(gradients != 0.0) ? gradients : float4(footprint,0.0,0.0,footprint);
+            detail = SurfaceDetail(profile,uv,info.t,detailGradients);
             detail.z += specVariation;
             detail *= saturate((28.0-info.t)/16.0);
             float3 relief = float3(detail.xy,detail.x-detail.y);
