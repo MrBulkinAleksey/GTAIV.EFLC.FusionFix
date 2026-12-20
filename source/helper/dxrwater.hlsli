@@ -130,7 +130,7 @@ float3 WaterSunSlope(float3 relativePos)
 // Opposite samples cancel uniform tilt. The six axes have sum(axis * axis^T) = 3 I.
 float WaterFocus(float3 relativePos, float drop)
 {
-    if (drop < 0.06 || drop > 6.0) return 0.0;
+    if (drop < 0.06 || drop >= 6.0) return 0.0;
     const float radius = 0.12 + 0.06 * saturate(drop * 0.5);
     float2 dx = 0.0, dy = 0.0;
     float support = 0.0;
@@ -193,7 +193,7 @@ float ShoreFoam(float3 relativePos, float2 slope, float dist, out float2 breaker
 {
     breaker = 0.0;
     float2 shore = 0.0;
-    if (dist > 42.0) return 0.0;
+    if (dist >= 42.0) return 0.0;
     float contact = 0.0;
     [unroll]
     for (int i = 0; i < 8; ++i)
@@ -227,10 +227,14 @@ uint WaterTileBase()
     return WORK_LIST_HEADER + 2u * grid.x * grid.y;
 }
 
+float WaterReach()
+{
+    return min(maxRayDistance, 160.0) * (1.0 - 0.45 * budgetPressure);
+}
+
 bool WaterSample(float4 g)
 {
-    const float reach = min(maxRayDistance, 160.0) * (1.0 - 0.45 * budgetPressure);
-    return g.z > 0.0 && g.z < reach && all(isfinite(g));
+    return g.z > 0.0 && g.z < WaterReach() && all(isfinite(g));
 }
 
 [numthreads(8,8,1)]
@@ -258,26 +262,15 @@ void ClassifyWater(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uin
     }
 }
 
-[numthreads(8,8,1)]
-void TraceWater(uint3 id : SV_DispatchThreadID)
+float4 EvaluateWater(uint2 pixel, out uint stamp)
 {
-    if (waterHistory & 2u)
-    {
-        const uint index = (id.y >> 3) * 256u + (id.x >> 3);
-        if (index >= workList[WATER_TILE_COUNT]) return;
-        const uint tile = workList[WaterTileBase() + index];
-        id.xy = uint2(tile & 65535u, tile >> 16) * 8u + (id.xy & 7u);
-    }
-    if (any(id.xy * 2u >= renderSize)) return;
-    waterDelta[id.xy] = 0.0;
-    waterNormals[id.xy] = 0u;
-    const uint2 pixel = LightingPixel(id.xy);
+    stamp = 0u;
     const float4 g = waterGuide[pixel];
-    if (!WaterSample(g)) return;
+    if (!WaterSample(g)) return 0.0;
     const float3 relativePos = WaterRelative(pixel,g.z);
     const float dist = length(relativePos);
-    const float reach = min(maxRayDistance, 160.0) * (1.0 - 0.45 * budgetPressure);
-    if (dist < 0.05 || dist >= reach) return;
+    const float reach = WaterReach();
+    if (dist < 0.05 || dist >= reach) return 0.0;
     const float3 pos = EyePosition() + relativePos;
     const float3 view = relativePos / dist;
     float2 nearWake, ripple;
@@ -285,7 +278,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     float surf = ShoreFoam(relativePos,g.xy,dist,breaker);
     const float3 n = normalize(SurfaceWaveNormal(g.xy,pos,nearWake,ripple)+float3(breaker,0.0));
     const float cosine = saturate(dot(-view,n));
-    if (cosine <= 0.0) return;
+    if (cosine <= 0.0) return 0.0;
     CountEvent(11);
     const float fresnel = 0.0204 + 0.9796 * pow(1.0 - cosine, 5.0);
     const float3 base = max(sceneColor[pixel].rgb,0.0);
@@ -297,12 +290,19 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u + 1u);
     const float3 above = pos + float3(0,0,0.045);
     const float nl = saturate(dot(n,sunDirection));
+    const bool sunlit = sunIntensity > 0.0 && nl > 0.0 && sunDirection.z > 0.0;
+    const bool focusSun = (waterFlags & WaterCaustics) && sunlit && dist < 45.0 && 1.0 - fresnel > 0.02;
     bool blocked = false;
-    if ((waterFlags & (WaterShadow | WaterCaustics)) && sunIntensity > 0.0 && nl > 0.0 && sunDirection.z > 0.0)
+    if ((waterFlags & (WaterShadow | WaterCaustics)) && sunlit)
     {
         const float3 dir = normalize(sunDirection + LightDisk(sunDirection,state) * SunTangent());
-        CountEvent(13);
-        blocked = TraceShadowAny(above,dir,min(maxRayDistance,120.0));
+        // Keep the random sequence for rough reflections. Beyond the foam
+        // and caustics ranges only a shadow on the water needs visibility.
+        if ((waterFlags & WaterShadow) || focusSun || dist < 42.0)
+        {
+            CountEvent(13);
+            blocked = TraceShadowAny(above,dir,min(maxRayDistance,120.0));
+        }
         if (blocked && (waterFlags & WaterShadow))
         {
             const float3 direct = max(0.0, sunColor * sunIntensity * nl);
@@ -353,10 +353,10 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    const bool caustics = (waterFlags & WaterCaustics) && !blocked && sunIntensity > 0.0 && sunDirection.z > 0.0 && nl > 0.0;
+    const bool caustics = focusSun && !blocked;
     // SSR confidence controls the reflection fill, not the visibility of sunlight on the bed.
-    const bool refracting = (waterFlags & WaterRefraction) && transmitted > 0.02;
-    if ((refracting || (caustics && 1.0 - fresnel > 0.02)) && dist < 45.0)
+    const bool refracting = (waterFlags & WaterRefraction) && transmitted > 0.02 && dist < 45.0;
+    if (refracting || caustics)
     {
         RayDesc ray;
         ray.Origin = pos - float3(0,0,0.035);
@@ -372,7 +372,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             moving = moving || bottom.dynamic;
             // Reuse the refraction hit for shallow, gently sloping beaches.
             const float drop = -ray.Direction.z * bottom.t;
-            if (drop < 1.2 && !bottom.dynamic)
+            if (dist < 42.0 && drop < 1.2 && !bottom.dynamic)
             {
                 const float grain = FoamNoise(pos.xy*3.4);
                 const float front = sin(waterTime*2.51327412 + drop*6.0 + grain);
@@ -388,15 +388,21 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             }
             if (caustics)
             {
-                const float focus = WaterFocus(relativePos,-ray.Direction.z * bottom.t);
+                const float focus = WaterFocus(relativePos,drop);
                 delta += transmission * bottom.albedo * sunColor * sunIntensity * (0.55 * nl * focus);
             }
         }
     }
-    const float wakeFoam = max(WakeFoam(pos.xy),smoothstep(0.038,0.105,length(nearWake))) *
-        (0.25 + 0.5 * FoamNoise(pos.xy*1.6 - waterWind.xy*sin(waterTime*0.2513274))) *
-        (1.0-smoothstep(16.0,36.0,dist));
-    const float foam = max(surf,wakeFoam);
+    float foam = surf;
+    [branch] if (dist < 36.0 && wakeGrid.w >= 0.5)
+    {
+        const float wake = max(WakeFoam(pos.xy),smoothstep(0.038,0.105,length(nearWake)));
+        if (wake > 0.0)
+        {
+            const float bubbles = FoamNoise(pos.xy*1.6 - waterWind.xy*sin(waterTime*0.2513274));
+            foam = max(foam,wake * (0.25 + 0.5 * bubbles) * (1.0-smoothstep(16.0,36.0,dist)));
+        }
+    }
     moving = moving || foam > 0.01 || dot(breaker,breaker) > 0.000025;
     if (foam > 0.0)
     {
@@ -405,11 +411,10 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
         delta = lerp(delta,white - base,foam);
     }
     delta *= 1.0 - smoothstep(0.7 * reach,reach,dist);
-    if (!all(isfinite(delta))) return;
+    if (!all(isfinite(delta))) return 0.0;
     const uint2 xy = uint2(round(saturate(n.xy * 0.5 + 0.5) * 1023.0));
-    const uint stamp = xy.x | (xy.y << 10u) | (uint(round(saturate(g.w)*255.0)) << 20u) |
+    stamp = xy.x | (xy.y << 10u) | (uint(round(saturate(g.w)*255.0)) << 20u) |
         (kind << 28u) | (moving ? 0x80000000u : 0u);
-    waterNormals[id.xy] = stamp;
     if ((waterHistory & 1u) && (flags & FlagHistoryValid) && !moving)
     {
         // Project the virtual object for reflection-dominated pixels. Keep
@@ -424,9 +429,10 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             if (all(tap >= 0) && all(tap * 2 < int2(renderSize)))
             {
                 const float4 old = previousWater[tap];
-                const uint tag = previousWaterNormals[tap];
-                if ((tag >> 28u) == kind && old.w > 0.0 && abs(old.w - receiverPrev.w) < max(0.08,0.025 * receiverPrev.w))
+                if (old.w > 0.0 && abs(old.w - receiverPrev.w) < max(0.08,0.025 * receiverPrev.w))
                 {
+                    const uint tag = previousWaterNormals[tap];
+                    if ((tag >> 28u) != kind) return float4(delta, g.z);
                     const float2 oldXY = float2(tag & 1023u,(tag >> 10u) & 1023u) * (2.0 / 1023.0) - 1.0;
                     const float oldSSR = float((tag >> 20u) & 255u) / 255.0;
                     const float keep = (1.0 - smoothstep(0.005,0.08,length(oldXY-n.xy))) *
@@ -437,7 +443,25 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
             }
         }
     }
-    waterDelta[id.xy] = float4(delta, g.z);
+    return float4(delta, g.z);
+}
+
+[numthreads(8,8,1)]
+void TraceWater(uint3 id : SV_DispatchThreadID)
+{
+    if (waterHistory & 2u)
+    {
+        const uint index = (id.y >> 3) * 256u + (id.x >> 3);
+        if (index >= workList[WATER_TILE_COUNT]) return;
+        const uint tile = workList[WaterTileBase() + index];
+        id.xy = uint2(tile & 65535u, tile >> 16) * 8u + (id.xy & 7u);
+    }
+    if (any(id.xy * 2u >= renderSize)) return;
+    uint stamp;
+    const float4 value = EvaluateWater(LightingPixel(id.xy),stamp);
+    waterDelta[id.xy] = value;
+    // As in ClassifyWater, zero depth invalidates any previous normal tag.
+    if (value.w > 0.0) waterNormals[id.xy] = stamp;
 }
 
 float3 ResolveWater(uint2 pixel, float4 guide)
