@@ -107,6 +107,7 @@ namespace DxrScene
         static constexpr uint64_t AtlasOffset = TextureHeaderBytes * 2;
         static constexpr uint64_t TextureTableBytes = AtlasOffset + SurfaceAtlas::Bytes;
         static_assert(SurfaceAtlas::SliceWords == 87296 && SurfaceAtlas::Count == 4);
+        static_assert(Protocol::MaxBindlessTextures == Protocol::MaxTextureSlots);
         static_assert(Protocol::MaxTextureSlots == 8192); // shader opacity table offset
 
         explicit Scene(bool allowStableTop = true, std::future<void>* release = nullptr)
@@ -903,13 +904,14 @@ namespace DxrScene
         };
 #include "dxrdetail.inl"
         std::vector<MeshUpload> meshUploads;
+        std::vector<Protocol::TextureUpload> textureUploads;
         std::vector<Bottom*> updatedBottoms;
         std::array<uint32_t, Protocol::MaxTextureSlots> textureSizes{};
         struct Coverage { uint32_t words[4]{}, version=0; };
         std::vector<Coverage> coverage=std::vector<Coverage>(Protocol::MaxTextureSlots);
         bool hardwareOpacity=false;
         std::unordered_map<uint64_t,uint32_t> opacitySlots;
-        uint32_t residentTextures = 0;
+        uint32_t residentTextures = 0, failedTextureUploads = 0;
         uint64_t residentTextureBytes = 0;
         bool atlasUploaded = false;
         std::vector<ComPtr<ID3D12Resource>> staging;
@@ -1691,8 +1693,7 @@ namespace DxrScene
 
         void UploadTextures()
         {
-            if (shared->TextureBytes == 0 || shared->TextureBytes > Protocol::TextureCapacity)
-                return;
+            if (textureUploads.empty()) return;
 
             EnsureTextureUploadRing();
             const uint32_t ringSlot = packetIndex % 3u;
@@ -1732,191 +1733,128 @@ namespace DxrScene
             if (!allocTexUpload(AtlasOffset, headers, headerOffset, dst, headerFallback))
                 throw std::runtime_error("could not map texture metadata upload");
 
-            size_t offset = 0;
             TextureUpdates updates;
-            while (shared->TextureBytes - offset >= sizeof(Protocol::TextureRecord))
+            for (const auto& entry : textureUploads)
             {
-                Protocol::TextureRecord record{};
-                std::memcpy(&record, shared->TextureData + offset, sizeof(record));
-                const size_t pixelsOffset = offset + sizeof(record);
-                if (!Protocol::ValidTexture(record,blasBudgetMiB)) break;
+                const auto& record = entry.record;
+                const auto* pixels = shared->TextureData + entry.offset;
                 const uint32_t index = record.Slot - 1;
-                const auto tier = Protocol::TierForSlot(record.Slot);
-                const uint32_t tierIndex = index - Protocol::TextureBase(tier);
-                const uint32_t bcFormat = record.Flags & Protocol::TextureFlags::FormatMask;
-                const uint64_t payloadBytes = Protocol::TexturePayloadBytes(record);
-                if (payloadBytes > shared->TextureBytes - pixelsOffset)
-                    break;
-                staticDiffuseChanged |= staticDiffuse[index];
-                constexpr uint32_t closeSlots = Protocol::TextureSlots(Protocol::DefaultBlasBudgetMiB, Protocol::TextureTier::Close);
-                constexpr uint32_t detailedSlots = Protocol::TextureSlots(Protocol::DefaultBlasBudgetMiB, Protocol::TextureTier::Detailed);
-                constexpr uint32_t standardSlots = Protocol::TextureSlots(Protocol::DefaultBlasBudgetMiB, Protocol::TextureTier::Standard);
-                const uint32_t bindlessIdx = tier == Protocol::TextureTier::Close ? tierIndex :
-                    tier == Protocol::TextureTier::Detailed ? (closeSlots + tierIndex) :
-                    tier == Protocol::TextureTier::Standard ? (closeSlots + detailedSlots + tierIndex) :
-                    tier == Protocol::TextureTier::Fallback ? (closeSlots + detailedSlots + standardSlots + tierIndex) : UINT32_MAX;
-                auto publish = [&](ComPtr<ID3D12Resource>& tex, DXGI_FORMAT format, uint32_t bytes,
-                                   const uint32_t (&opacity)[4])
+                const uint32_t bc = record.Flags & Protocol::TextureFlags::FormatMask;
+                const UINT copies = Protocol::TextureUploadLevels(record);
+                D3D12_RESOURCE_DESC desc{};
+                desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                desc.Width = record.Width;
+                desc.Height = record.Height;
+                desc.DepthOrArraySize = 1;
+                desc.MipLevels = UINT16(copies);
+                desc.Format = bc == Protocol::TextureFlags::Bc1 ? DXGI_FORMAT_BC1_UNORM :
+                    bc == Protocol::TextureFlags::Bc2 ? DXGI_FORMAT_BC2_UNORM :
+                    bc == Protocol::TextureFlags::Bc3 ? DXGI_FORMAT_BC3_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+                desc.SampleDesc.Count = 1;
+                if (!bc)
                 {
-                    RetireResource(std::move(bindlessTextures[bindlessIdx]));
-                    bindlessTextures[bindlessIdx] = std::move(tex);
-                    bindlessFormats[bindlessIdx] = format;
-                    ++bindlessSlotVersions[bindlessIdx];
-                    ++bindlessVersion;
-                    if (!textureSizes[index]) ++residentTextures;
-                    residentTextureBytes -= textureSizes[index];
-                    residentTextureBytes += bytes;
-                    textureSizes[index] = bytes;
-                    std::memcpy(coverage[index].words, opacity, sizeof(opacity));
-                    ++coverage[index].version;
-                    const uint32_t header[4] = { 0u, record.Width, record.Height,
-                        record.Flags | (1u << 16u) | (bindlessIdx << 17u) };
-                    const uint64_t at = uint64_t(index) * sizeof(header);
-                    std::memcpy(dst + at, header, sizeof(header));
-                    std::memcpy(dst + TextureHeaderBytes + at, opacity, sizeof(opacity));
-                    updates.Mark(index);
-                };
-                if (bcFormat && bindlessIdx < Protocol::MaxBindlessTextures)
-                {
-                    const DXGI_FORMAT dxgiFmt = bcFormat == Protocol::TextureFlags::Bc1 ? DXGI_FORMAT_BC1_UNORM :
-                        bcFormat == Protocol::TextureFlags::Bc2 ? DXGI_FORMAT_BC2_UNORM : DXGI_FORMAT_BC3_UNORM;
-                    const uint32_t blockBytes = bcFormat == Protocol::TextureFlags::Bc1 ? 8u : 16u;
-                    uint16_t mipCount = static_cast<uint16_t>((record.Flags & Protocol::TextureFlags::MipMask) >> Protocol::TextureFlags::MipShift);
-                    if (!mipCount) mipCount = 1;
-                    if (mipCount > 12) mipCount = 12;
-
-                    D3D12_RESOURCE_DESC texDesc{};
-                    texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-                    texDesc.Width = record.Width;
-                    texDesc.Height = record.Height;
-                    texDesc.DepthOrArraySize = 1;
-                    texDesc.MipLevels = mipCount;
-                    texDesc.Format = dxgiFmt;
-                    texDesc.SampleDesc.Count = 1;
-                    texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-
-                    ComPtr<ID3D12Resource> tex;
-                    if (CreateBindlessTexture(texDesc, tex))
-                    {
-                        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[12]{};
-                        UINT numRows[12]{};
-                        UINT64 rowSizes[12]{};
-                        UINT64 totalBytes = 0;
-                        device->GetCopyableFootprints(&texDesc, 0, mipCount, 0, footprints, numRows, rowSizes, &totalBytes);
-                        ID3D12Resource* texUploadRes = nullptr;
-                        uint64_t texUploadOff = 0;
-                        uint8_t* texMapped = nullptr;
-                        ComPtr<ID3D12Resource> fallbackUpload;
-                        if (allocTexUpload(totalBytes, texUploadRes, texUploadOff, texMapped, fallbackUpload))
-                        {
-                            const uint8_t* srcPtr = shared->TextureData + pixelsOffset;
-                            uint32_t mw = record.Width, mh = record.Height;
-                            for (UINT m = 0; m < mipCount; ++m)
-                            {
-                                const uint32_t srcPitch = ((mw + 3u) / 4u) * blockBytes;
-                                const uint32_t rows = (mh + 3u) / 4u;
-                                uint8_t* dstMip = texMapped + footprints[m].Offset;
-                                for (uint32_t r = 0; r < rows; ++r)
-                                    std::memcpy(dstMip + size_t(r) * footprints[m].Footprint.RowPitch, srcPtr + size_t(r) * srcPitch, srcPitch);
-                                srcPtr += size_t(rows) * srcPitch;
-                                mw = mw > 1u ? (mw >> 1u) : 1u;
-                                mh = mh > 1u ? (mh >> 1u) : 1u;
-                            }
-                            if (fallbackUpload) fallbackUpload->Unmap(0, nullptr);
-                            for (UINT m = 0; m < mipCount; ++m)
-                            {
-                                D3D12_TEXTURE_COPY_LOCATION dstLoc{ tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
-                                dstLoc.SubresourceIndex = m;
-                                D3D12_TEXTURE_COPY_LOCATION srcLoc{ texUploadRes, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
-                                srcLoc.PlacedFootprint = footprints[m];
-                                srcLoc.PlacedFootprint.Offset += texUploadOff;
-                                list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-                            }
-                            Transition(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                            if (fallbackUpload) staging.push_back(std::move(fallbackUpload));
-                            uint32_t opacity[4]{};
-                            const uint8_t* mip0 = shared->TextureData + pixelsOffset;
-                            const uint32_t bw = (record.Width + 3u) / 4u;
-                            const uint32_t bh = (record.Height + 3u) / 4u;
-                            BuildOpacityMap(opacity,bw,bh,[&](uint32_t x, uint32_t y)
-                            {
-                                return BlockOpacity(mip0 + (size_t(y)*bw + x)*blockBytes,bcFormat);
-                            });
-                            publish(tex, dxgiFmt, static_cast<uint32_t>(payloadBytes), opacity);
-                        }
-                    }
-                    offset = pixelsOffset + static_cast<size_t>(payloadBytes);
-                    continue;
-                }
-                const uint32_t pixelBytes = static_cast<uint32_t>(payloadBytes);
-                if (bindlessIdx < Protocol::MaxBindlessTextures)
-                {
-                    D3D12_RESOURCE_DESC texDesc{};
-                    texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-                    texDesc.Width = record.Width;
-                    texDesc.Height = record.Height;
-                    texDesc.DepthOrArraySize = 1;
                     const UINT levels = std::bit_width(std::max(record.Width,record.Height));
-                    texDesc.MipLevels = 1;
                     if (PrepareMips(mipCursor,levels))
                     {
-                        texDesc.MipLevels = UINT16(levels);
-                        texDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-                    }
-                    texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                    texDesc.SampleDesc.Count = 1;
-                    texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-
-                    ComPtr<ID3D12Resource> tex;
-                    if (!CreateBindlessTexture(texDesc, tex) && texDesc.MipLevels > 1)
-                    {
-                        texDesc.MipLevels = 1;
-                        texDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                        CreateBindlessTexture(texDesc, tex);
-                    }
-                    if (tex)
-                    {
-                        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-                        UINT numRows = 0;
-                        UINT64 rowSize = 0, totalBytes = 0;
-                        device->GetCopyableFootprints(&texDesc, 0, 1, 0, &footprint, &numRows, &rowSize, &totalBytes);
-                        ID3D12Resource* texUploadRes = nullptr;
-                        uint64_t texUploadOff = 0;
-                        uint8_t* texMapped = nullptr;
-                        ComPtr<ID3D12Resource> fallbackUpload;
-                        if (allocTexUpload(totalBytes, texUploadRes, texUploadOff, texMapped, fallbackUpload))
-                        {
-                            const auto* pixels = shared->TextureData + pixelsOffset;
-                            const uint32_t srcPitch = record.Width * 4u;
-                            auto* dstMip = texMapped + footprint.Offset;
-                            for (uint32_t r = 0; r < record.Height; ++r)
-                                std::memcpy(dstMip + size_t(r) * footprint.Footprint.RowPitch, pixels + size_t(r) * srcPitch, srcPitch);
-                            if (fallbackUpload) fallbackUpload->Unmap(0, nullptr);
-
-                            D3D12_TEXTURE_COPY_LOCATION dstLoc{ tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
-                            dstLoc.SubresourceIndex = 0;
-                            D3D12_TEXTURE_COPY_LOCATION srcLoc{ texUploadRes, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
-                            srcLoc.PlacedFootprint = footprint;
-                            srcLoc.PlacedFootprint.Offset += texUploadOff;
-                            list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-                            Transition(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                            if (texDesc.MipLevels > 1) GenerateMips(tex.Get(),texDesc,record.Flags,mipCursor);
-                            if (fallbackUpload) staging.push_back(std::move(fallbackUpload));
-                            uint32_t bytes = pixelBytes;
-                            for (UINT m=1;m<texDesc.MipLevels;++m)
-                                bytes += 4u*std::max(1u,record.Width>>m)*std::max(1u,record.Height>>m);
-
-                            uint32_t opacity[4]{};
-                            BuildOpacityMap(opacity,record.Width,record.Height,[&](uint32_t x, uint32_t y)
-                            {
-                                const auto alpha = pixels[4*(y*record.Width + x) + 3];
-                                return alpha == 0 ? 1u : alpha == 255 ? 2u : 0u;
-                            });
-                            publish(tex, texDesc.Format, bytes, opacity);
-                        }
+                        desc.MipLevels = UINT16(levels);
+                        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
                     }
                 }
-                offset = pixelsOffset + pixelBytes;
+                ComPtr<ID3D12Resource> tex;
+                if (!CreateBindlessTexture(desc,tex) && desc.MipLevels > copies)
+                {
+                    desc.MipLevels = 1;
+                    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+                    CreateBindlessTexture(desc,tex);
+                }
+                if (tex)
+                {
+                    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[Protocol::MaxTextureMips]{};
+                    UINT rows[Protocol::MaxTextureMips]{};
+                    UINT64 pitches[Protocol::MaxTextureMips]{}, totalBytes = 0;
+                    device->GetCopyableFootprints(&desc,0,copies,0,footprints,rows,pitches,&totalBytes);
+                    ID3D12Resource* upload = nullptr;
+                    uint64_t uploadOffset = 0;
+                    uint8_t* mapped = nullptr;
+                    ComPtr<ID3D12Resource> fallback;
+                    if (totalBytes && totalBytes != UINT64_MAX && allocTexUpload(totalBytes,upload,uploadOffset,mapped,fallback))
+                    {
+                        // The packet stores tight rows, including partial BC blocks
+                        // at the tail. Only the D3D12 destination adds padding.
+                        auto* src = pixels;
+                        for (UINT m = 0; m < copies; ++m)
+                        {
+                            auto* row = mapped + footprints[m].Offset;
+                            for (UINT r = 0; r < rows[m]; ++r)
+                            {
+                                std::memcpy(row + size_t(r)*footprints[m].Footprint.RowPitch,src,size_t(pitches[m]));
+                                src += pitches[m];
+                            }
+                        }
+                        if (fallback) fallback->Unmap(0,nullptr);
+                        for (UINT m = 0; m < copies; ++m)
+                        {
+                            D3D12_TEXTURE_COPY_LOCATION to{ tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+                            to.SubresourceIndex = m;
+                            D3D12_TEXTURE_COPY_LOCATION from{ upload, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+                            from.PlacedFootprint = footprints[m];
+                            from.PlacedFootprint.Offset += uploadOffset;
+                            list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+                        }
+                        Transition(tex.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        if (desc.MipLevels > copies) GenerateMips(tex.Get(),desc,record.Flags,mipCursor);
+                        if (fallback) staging.push_back(std::move(fallback));
+                    }
+                    else tex.Reset();
+                }
+
+                // Slot reuse can change the material completely. Publish a null
+                // descriptor and empty coverage on failure, never its old owner.
+                uint32_t opacity[4]{}, header[4]{}, bytes = 0;
+                if (tex)
+                {
+                    header[1] = record.Width;
+                    header[2] = record.Height;
+                    header[3] = (record.Flags & 255u) | (1u << 16u) | (index << 17u);
+                    bytes = entry.bytes;
+                    for (UINT m = copies; m < desc.MipLevels; ++m)
+                        bytes += 4u*std::max(1u,record.Width>>m)*std::max(1u,record.Height>>m);
+                    if (bc)
+                    {
+                        const uint32_t blockBytes = bc == Protocol::TextureFlags::Bc1 ? 8u : 16u;
+                        const uint32_t bw = record.Width / 4u;
+                        BuildOpacityMap(opacity,bw,record.Height / 4u,[&](uint32_t x, uint32_t y)
+                        {
+                            return BlockOpacity(pixels + (size_t(y)*bw + x)*blockBytes,bc);
+                        });
+                    }
+                    else
+                    {
+                        BuildOpacityMap(opacity,record.Width,record.Height,[&](uint32_t x, uint32_t y)
+                        {
+                            const auto alpha = pixels[4*(y*record.Width + x) + 3];
+                            return alpha == 0 ? 1u : alpha == 255 ? 2u : 0u;
+                        });
+                    }
+                }
+                else ++failedTextureUploads;
+                staticDiffuseChanged |= staticDiffuse[index];
+                RetireResource(std::move(bindlessTextures[index]));
+                bindlessFormats[index] = tex ? desc.Format : DXGI_FORMAT_UNKNOWN;
+                bindlessTextures[index] = std::move(tex);
+                ++bindlessSlotVersions[index];
+                ++bindlessVersion;
+                if (textureSizes[index]) --residentTextures;
+                if (bytes) ++residentTextures;
+                residentTextureBytes -= textureSizes[index];
+                residentTextureBytes += bytes;
+                textureSizes[index] = bytes;
+                std::memcpy(coverage[index].words,opacity,sizeof(opacity));
+                ++coverage[index].version;
+                const uint64_t at = uint64_t(index) * sizeof(header);
+                std::memcpy(dst + at,header,sizeof(header));
+                std::memcpy(dst + TextureHeaderBytes + at,opacity,sizeof(opacity));
+                updates.Mark(index);
             }
             if (headerFallback) headerFallback->Unmap(0, nullptr);
             bool transitioned = false;
@@ -2735,6 +2673,11 @@ namespace DxrScene
             peakBytes = (std::max)(peakBytes, total);
             if (!sampleStart) sampleStart = now;
             if (now < nextLog) return;
+            if (failedTextureUploads)
+            {
+                log("DXR texture upload failures: %u slots cleared",failedTextureUploads);
+                failedTextureUploads = 0;
+            }
             constexpr double mib = 1048576.0;
             const double seconds = double(now - sampleStart) * 0.001;
             log("DXR scene buffers MiB (estimated, includes uploads): %.1f peak %.1f, BLAS %.1f textures %.1f attributes %.1f TLAS/meta %.1f scratch %.1f uploads %.1f transient %.1f, attribute copies %.1f MiB, repacks %u, evictions %.1f/s",
@@ -2999,6 +2942,14 @@ namespace DxrScene
             // Read only CPU mirrors until the upload packet is actually needed.
             // Decode once, before the allocator wait. Packet storage stays valid
             // until the host receives the acknowledgement for this build.
+            textureUploads.clear();
+            for (size_t pos = 0; pos < shared->TextureBytes;)
+            {
+                Protocol::TextureUpload upload;
+                if (!Protocol::ReadTexture(*shared,blasBudgetMiB,pos,upload))
+                    throw std::runtime_error("invalid DXR texture record");
+                textureUploads.push_back(upload);
+            }
             poses.Begin();
             meshUploads.clear();
             updatedBottoms.clear();

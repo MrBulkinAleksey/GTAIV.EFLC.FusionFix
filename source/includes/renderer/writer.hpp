@@ -128,11 +128,34 @@ namespace RenderScene
                 t.Width >= 4u && t.Height >= 4u && t.Width <= maxDim && t.Height <= maxDim &&
                 (t.Width & 3u) == 0u && (t.Height & 3u) == 0u &&
                 (fmt == TextureFlags::Bc1 || fmt == TextureFlags::Bc2 || fmt == TextureFlags::Bc3) &&
-                mips <= 12u;
+                mips <= MaxTextureMips;
         }
         return t.Slot && t.Slot <= MaxTextureSlots && t.Width && t.Height &&
             t.Width <= TextureSide(tier) && t.Height <= TextureSide(tier) &&
             t.Slot-TextureBase(tier) <= TextureSlots(budget,tier);
+    }
+
+    struct TextureUpload
+    {
+        TextureRecord record;
+        uint32_t offset, bytes;
+    };
+
+    // Texture records are tightly packed. Advance only after both the header
+    // and its entire mip chain have been validated.
+    inline bool ReadTexture(const Packet& packet, uint32_t budget, size_t& pos, TextureUpload& upload)
+    {
+        const size_t end = packet.TextureBytes;
+        if (end > TextureCapacity || pos > end || end-pos < sizeof(TextureRecord)) return false;
+        TextureRecord t;
+        std::memcpy(&t,packet.TextureData+pos,sizeof(t));
+        if (!ValidTexture(t,budget)) return false;
+        const size_t offset = pos+sizeof(t);
+        const uint64_t bytes = TexturePayloadBytes(t);
+        if (bytes > end-offset) return false;
+        upload = {t,uint32_t(offset),uint32_t(bytes)};
+        pos = offset+size_t(bytes);
+        return true;
     }
 
     inline bool AppendTexture(Packet& packet, const TextureRecord& t, Bytes rgba)

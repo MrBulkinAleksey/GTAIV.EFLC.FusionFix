@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -122,19 +123,26 @@ namespace RenderScene
         // Followed by TexturePayloadBytes(*this) bytes
     };
 
+    constexpr uint32_t MaxTextureMips = 12; // 2048 down to 1
+    constexpr uint32_t TextureUploadLevels(const TextureRecord& t)
+    {
+        if (!(t.Flags & TextureFlags::FormatMask)) return 1;
+        const uint32_t requested = (t.Flags & TextureFlags::MipMask) >> TextureFlags::MipShift;
+        const uint32_t levels = std::bit_width(t.Width | t.Height);
+        return requested == 0 ? 1 : requested < levels ? requested : levels;
+    }
+
     inline uint64_t TexturePayloadBytes(const TextureRecord& t)
     {
         const uint32_t fmt = t.Flags & TextureFlags::FormatMask;
         if (!fmt) return uint64_t(t.Width) * t.Height * 4u;
         const uint64_t blockBytes = fmt == TextureFlags::Bc1 ? 8u : 16u;
-        uint32_t mips = (t.Flags & TextureFlags::MipMask) >> TextureFlags::MipShift;
-        if (!mips) mips = 1u;
+        const uint32_t mips = TextureUploadLevels(t);
         uint64_t total = 0;
         uint32_t w = t.Width, h = t.Height;
         for (uint32_t m = 0; m < mips; ++m)
         {
             total += uint64_t((w + 3u) / 4u) * uint64_t((h + 3u) / 4u) * blockBytes;
-            if (w == 1u && h == 1u) break;
             w = w > 1u ? (w >> 1u) : 1u;
             h = h > 1u ? (h >> 1u) : 1u;
         }

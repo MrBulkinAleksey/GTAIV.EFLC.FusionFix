@@ -262,14 +262,8 @@ namespace RenderScene::Archive
         }
         for (size_t offset=0; offset<p.TextureBytes;)
         {
-            TextureRecord t;
-            Require(sizeof(t) <= p.TextureBytes-offset,"incomplete texture header");
-            std::memcpy(&t,p.TextureData+offset,sizeof(t));
-            offset += sizeof(t);
-            const uint64_t payload = TexturePayloadBytes(t);
-            Require(ValidTexture(t,f.BlasBudgetMiB) && payload <= p.TextureBytes-offset,
-                "invalid texture record");
-            offset += size_t(payload);
+            TextureUpload upload;
+            Require(ReadTexture(p,f.BlasBudgetMiB,offset,upload),"invalid texture record");
         }
     }
 

@@ -46,6 +46,35 @@ static_assert(DxrReflections::DisableSignWeights == RS::PerfDisable::SignWeights
 static_assert(DxrReflections::DisableLightingStores == RS::PerfDisable::LightingStores);
 static_assert(DxrReflections::DisableLightingTaps == RS::PerfDisable::LightingTaps);
 
+TEST(scene_texture_uploads_validate_the_whole_chain_before_advancing)
+{
+    namespace T = RS::TextureFlags;
+    auto packet = std::make_unique<RS::Packet>();
+    constexpr auto budget = RS::DefaultBlasBudgetMiB;
+    packet->Frame.BlasBudgetMiB = budget;
+    RS::TextureRecord bc{1,8,4,T::Bc1 | (12u << T::MipShift)};
+    CHECK(RS::TextureUploadLevels(bc) == 4);
+    CHECK(RS::TexturePayloadBytes(bc) == 40); // two blocks followed by three single blocks
+    std::array<uint8_t,40> pixels{};
+    CHECK(RS::AppendTexture(*packet,bc,RS::Raw(pixels)));
+    RS::TextureRecord rgba{2,5,2,T::Srgb};
+    CHECK(RS::TextureUploadLevels(rgba) == 1);
+    CHECK(RS::AppendTexture(*packet,rgba,RS::Raw(pixels)));
+    size_t pos = 0;
+    RS::TextureUpload upload{};
+    CHECK(RS::ReadTexture(*packet,budget,pos,upload));
+    CHECK(upload.offset == sizeof(bc) && upload.bytes == pixels.size());
+    const auto second = pos;
+    --packet->TextureBytes;
+    CHECK(!RS::ReadTexture(*packet,budget,pos,upload) && pos == second);
+    ++packet->TextureBytes;
+    CHECK(RS::ReadTexture(*packet,budget,pos,upload));
+    CHECK(upload.record.Slot == 2 && pos == packet->TextureBytes);
+    CHECK(!RS::ReadTexture(*packet,budget,pos,upload));
+    bc.Flags = T::Bc3;
+    CHECK(RS::TextureUploadLevels(bc) == 1 && RS::TexturePayloadBytes(bc) == 32);
+}
+
 TEST(scene_texture_updates_skip_gaps_and_merge_across_words)
 {
     DxrScene::TextureUpdates updates;
