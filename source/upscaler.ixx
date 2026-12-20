@@ -3,6 +3,7 @@ module;
 #include <common.hxx>
 #include <atomic>
 #include <algorithm>
+#include <iterator>
 #include <vector>
 #include <cstdarg>
 #include <cstdio>
@@ -18,6 +19,7 @@ export module upscaler;
 
 import common;
 import comvars;
+import cpuscopes;
 
 namespace Protocol = UpscalerProtocol;
 
@@ -30,7 +32,8 @@ export namespace Upscaler
         Flush,                  // DXVK's FlushRenderingCommands, which waits for DXVK's command stream thread
         Submit,                 // our submissions to DXVK's queue, LockSubmissionQueue waiting for DXVK's pending ones
         Images,                 // the game's textures looked up (DXVK) or unwrapped (D3D9on12)
-        CpuWait,                // waits on the CPU for the GPU or the helper (Wine without the game's semaphore)
+        CpuWait,                // synchronous helper reply (Wine without the game's semaphore)
+        FenceWait,              // GPU completion before recycling a transfer slot
         Collect,                // the helper's answer to the request before
         Evaluate,               // all of Evaluate
         Generate,               // all of Generate
@@ -109,12 +112,13 @@ namespace
     namespace Timing
     {
         constexpr size_t Parts = static_cast<size_t>(Upscaler::TimingPart::Count);
-        constexpr const char* Names[Parts] =
+        constexpr const char* Names[] =
         {
             "DXVK FlushRenderingCommands",
             "submissions to DXVK's queue",
             "game textures looked up / unwrapped",
-            "waits on the CPU for the GPU or the helper",
+            "synchronous helper response",
+            "GPU transfer fence wait",
             "the helper's answer to the request before",
             "Evaluate, all of it",
             "Generate, all of it",
@@ -123,6 +127,7 @@ namespace
             "submit output copies (CPU)",
             "frames presented inside the next frame",
         };
+        static_assert(std::size(Names) == Parts);
         constexpr uint32_t Frames = 300;
 
         bool enabled = false;
@@ -170,15 +175,31 @@ namespace
 
         int64_t Start()
         {
-            return enabled ? Now() : 0;
+            return (enabled || CpuScopes::bOn.load(std::memory_order_relaxed)) ? Now() : 0;
         }
 
         void Add(Upscaler::TimingPart part, int64_t start)
         {
-            if (!enabled || !start)
-                return;
-            auto i = static_cast<size_t>(part);
-            auto ms = Ms(Now() - start);
+            if (!start) return;
+            const auto i = static_cast<size_t>(part);
+            const auto ticks = Now() - start;
+            // Share the counter reads with the optional rolling log. The
+            // CPU profiler needs neither that log nor GPU timestamp queries.
+            if (CpuScopes::bOn.load(std::memory_order_relaxed))
+            {
+                static const CpuScopes::Id scopes[]{
+                    CpuScopes::Id("Upscaler.Flush"), CpuScopes::Id("Upscaler.QueueSubmit"),
+                    CpuScopes::Id("Upscaler.Images"), CpuScopes::Id("Upscaler.HelperSync"),
+                    CpuScopes::Id("Upscaler.FenceWait"), CpuScopes::Id("Upscaler.CollectPending"),
+                    CpuScopes::Id("Upscaler.Evaluate"), CpuScopes::Id("Upscaler.Generate"),
+                    CpuScopes::Id("Upscaler.FrameGenerationEnd"), CpuScopes::Id("Upscaler.InputCopies"),
+                    CpuScopes::Id("Upscaler.OutputCopies"), CpuScopes::Id("Upscaler.FrameGenerationPresent")
+                };
+                static_assert(std::size(scopes) == Parts);
+                if (scopes[i].index >= 0) CpuScopes::Add(scopes[i].index,ticks);
+            }
+            if (!enabled) return;
+            const auto ms = Ms(ticks);
             sums[i] += ms;
             maxima[i] = std::max(maxima[i], ms);
             ++calls[i];
@@ -993,10 +1014,12 @@ namespace
         bool Acquire(Slot& s)
         {
             if (!s.submitted) return true;
-            Timing::Scope timed(Upscaler::TimingPart::CpuWait);
-            if (vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, 2000000000ull) != VK_SUCCESS ||
-                vk.vkResetFences(device, 1, &s.fence) != VK_SUCCESS)
-                return false;
+            {
+                Timing::Scope timed(Upscaler::TimingPart::FenceWait);
+                if (vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, 2000000000ull) != VK_SUCCESS)
+                    return false;
+            }
+            if (vk.vkResetFences(device, 1, &s.fence) != VK_SUCCESS) return false;
             ReadCopyTiming(s);
             s.submitted = false;
             return true;
@@ -1309,7 +1332,7 @@ namespace
 
         bool WaitFor(uint64_t value)
         {
-            Timing::Scope timed(Upscaler::TimingPart::CpuWait);
+            Timing::Scope timed(Upscaler::TimingPart::FenceWait);
             if (value == UINT64_MAX) return false;
             if (fence->GetCompletedValue() < value &&
                 (FAILED(fence->SetEventOnCompletion(value, event)) || WaitForSingleObject(event, 2000) != WAIT_OBJECT_0))

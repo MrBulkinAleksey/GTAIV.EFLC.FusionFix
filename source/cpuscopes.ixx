@@ -60,10 +60,13 @@ export namespace CpuScopes
         double mean = 0.0;      // ms a frame
         double max = 0.0;       // ms in the frame it took most
         double calls = 0.0;     // a frame
+        double inWorstFrame = 0.0; // ms charged to the longest present interval
+        int peakFrame = 0;      // 1-based interval containing this scope's maximum
     };
     struct Frames
     {
         int count = 0;
+        int worstFrame = 0;
         double mean = 0.0, p50 = 0.0, p95 = 0.0, p99 = 0.0, max = 0.0;  // ms between presents
         double mainMean = 0.0, mainMax = 0.0;                          // ms between the main thread's frames
     };
@@ -80,7 +83,7 @@ export namespace CpuScopes
 
 namespace CpuScopes
 {
-    constexpr int MaxScopes = 128;
+    constexpr int MaxScopes = 192;
     constexpr int Kinds = 3;    // main, render, other
     constexpr const char* KindNames[Kinds] = { "main", "render", "other" };
 
@@ -97,15 +100,21 @@ namespace CpuScopes
     // The measurement's, by the render thread at each present
     struct Sums
     {
-        double ticks[MaxScopes][Kinds] = {};
-        double maxTicks[MaxScopes][Kinds] = {};
-        double calls[MaxScopes][Kinds] = {};
+        struct Sample
+        {
+            double ticks = 0.0, maxTicks = 0.0, calls = 0.0, worstTicks = 0.0;
+            int peakFrame = 0;
+        };
+        Sample samples[MaxScopes][Kinds]{};
+        double worstMs = 0.0;
+        int worstFrame = 0;
         std::vector<double> frameMs, mainMs;   // mainMs under mainMutex: the main thread adds to it
         void Clear()
         {
-            std::fill(&ticks[0][0], &ticks[0][0] + MaxScopes * Kinds, 0.0);
-            std::fill(&maxTicks[0][0], &maxTicks[0][0] + MaxScopes * Kinds, 0.0);
-            std::fill(&calls[0][0], &calls[0][0] + MaxScopes * Kinds, 0.0);
+            for (auto& scope : samples)
+                for (auto& sample : scope) sample = {};
+            worstMs = 0.0;
+            worstFrame = 0;
             frameMs.clear();
             mainMs.clear();
         }
@@ -146,6 +155,9 @@ namespace CpuScopes
     // At each present, on the render thread: the frame's sums into the measurement's
     void EndFrame()
     {
+        // The first present of a new measurement drains stale counters.
+        // Avoid hundreds of atomic exchanges during ordinary gameplay.
+        if (!bOn.load(std::memory_order_relaxed)) return;
         renderThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
@@ -156,7 +168,10 @@ namespace CpuScopes
             sums.Clear();
         }
         const int n = nScopes.load();
-        const bool counting = bOn && !reset && nFramesDone < nFramesWanted;
+        const bool counting = !reset && lastPresent.QuadPart && nFramesDone < nFramesWanted;
+        const int frame = int(sums.frameMs.size()) + 1;
+        const double ms = double(now.QuadPart - lastPresent.QuadPart) * tickMs;
+        const bool worst = counting && ms > sums.worstMs;
         for (int i = 0; i < n; ++i)
             for (int k = 0; k < Kinds; ++k)
             {
@@ -164,13 +179,24 @@ namespace CpuScopes
                 const double c = double(frameCalls[i][k].exchange(0, std::memory_order_relaxed));
                 if (!counting)
                     continue;
-                sums.ticks[i][k] += t;
-                sums.maxTicks[i][k] = (std::max)(sums.maxTicks[i][k], t);
-                sums.calls[i][k] += c;
+                auto& sample = sums.samples[i][k];
+                sample.ticks += t;
+                sample.calls += c;
+                if (worst) sample.worstTicks = t;
+                if (t > sample.maxTicks)
+                {
+                    sample.maxTicks = t;
+                    sample.peakFrame = frame;
+                }
             }
-        if (counting && lastPresent.QuadPart)
+        if (counting)
         {
-            sums.frameMs.push_back(double(now.QuadPart - lastPresent.QuadPart) * tickMs);
+            if (worst)
+            {
+                sums.worstMs = ms;
+                sums.worstFrame = frame;
+            }
+            sums.frameMs.push_back(ms);
             nFramesDone.fetch_add(1);
         }
         lastPresent = now;
@@ -224,6 +250,7 @@ namespace CpuScopes
         std::sort(ms.begin(), ms.end());
         auto at = [&](double share) { return ms.empty() ? 0.0 : ms[(std::min)(size_t(share * double(ms.size())), ms.size() - 1)]; };
         report.frames.count = int(ms.size());
+        report.frames.worstFrame = sums.worstFrame;
         for (double v : ms)
             report.frames.mean += v / double(ms.size());
         report.frames.p50 = at(0.5);
@@ -242,11 +269,11 @@ namespace CpuScopes
         const int n = nScopes.load();
         for (int i = 0; i < n; ++i)
             for (int k = 0; k < Kinds; ++k)
-                if (sums.calls[i][k] > 0.0)
+                if (const auto& sample = sums.samples[i][k]; sample.calls > 0.0)
                 {
                     std::lock_guard lock(namesMutex);
-                    report.rows.push_back({ names[i], KindNames[k], sums.ticks[i][k] * tickMs / count, sums.maxTicks[i][k] * tickMs,
-                                            sums.calls[i][k] / count });
+                    report.rows.push_back({ names[i], KindNames[k], sample.ticks * tickMs / count, sample.maxTicks * tickMs,
+                                            sample.calls / count, sample.worstTicks * tickMs, sample.peakFrame });
                 }
         std::sort(report.rows.begin(), report.rows.end(), [](const Row& a, const Row& b) { return a.mean > b.mean; });
         return report;

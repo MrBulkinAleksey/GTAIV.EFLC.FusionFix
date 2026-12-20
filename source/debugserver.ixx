@@ -616,10 +616,12 @@ namespace DebugServer
         std::vector<std::string> rows;
         for (const auto& row : report.rows)
             rows.push_back(Object({{"name", Quote(row.name)}, {"thread", Quote(row.thread)}, {"ms", number(row.mean)},
-                {"max_ms", number(row.max)}, {"calls", number(row.calls, "%.1f")}}));
+                {"max_ms", number(row.max)}, {"calls", number(row.calls, "%.3f")},
+                {"peak_frame", std::to_string(row.peakFrame)}, {"ms_in_worst_frame", number(row.inWorstFrame)}}));
         const auto& f = report.frames;
         return Object({{"frames", std::to_string(f.count)}, {"frame_ms", number(f.mean)}, {"p50_ms", number(f.p50)},
             {"p95_ms", number(f.p95)}, {"p99_ms", number(f.p99)}, {"max_ms", number(f.max)},
+            {"worst_frame", std::to_string(f.worstFrame)},
             {"main_frame_ms", number(f.mainMean)}, {"main_max_ms", number(f.mainMax)},
             {"main_thread", std::to_string(report.mainThread)}, {"render_thread", std::to_string(report.renderThread)}, {"rows", Array(rows)}});
     }
