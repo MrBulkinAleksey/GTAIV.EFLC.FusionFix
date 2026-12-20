@@ -376,7 +376,9 @@ For the shader changes, compare `classify` and `shading and history` on the same
 | Surface lighting | `lightinghistory`, `shadow`, `locallights`, `gi`, `lighting` |
 | Probes, atmosphere, water and final composition | `probes`, `fog`, `volume`, `water`, `resolve` |
 
-`upscaleinputs.hlsl` prepares the upscaler textures in a separate dispatch. The shared motion texture carries object displacement until `Filter` converts it to previous minus current UV.
+`upscaleinputs.hlsl` prepares the upscaler textures in a separate dispatch. The shared motion texture carries object displacement until `Filter` converts it to previous minus current UV. Camera cuts and debug views skip this export. Check railings, wires and the edges of the active render rectangle with enhanced motion enabled. A single foreground neighbour at a screen edge should never borrow a second vote from outside the frame.
+
+The helper logs local DXGI usage and budget with its 300-frame GPU averages. These samples cover the helper process only and can miss allocation peaks between reports. For AMD presentation, compare accepted generation requests with SDK callback dispatches. Successful dispatches, resets and failures are separate counts. They measure work submitted to the SDK and cannot confirm the number of frames actually displayed.
 
 ## Comparing DXR costs on one build
 

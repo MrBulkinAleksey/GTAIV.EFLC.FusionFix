@@ -470,6 +470,7 @@ namespace
                     Log("  frame generation: prepare %.3f over %u frames, generate %.3f (%.3f at most) over %u frames (%u on the compute queue), Generate's command list %.3f",
                         g.prepare / g.prepares, g.prepares, g.generates ? g.generate / g.generates : 0.0, g.generateMax, g.generates, g.asyncGenerates,
                         g.generates ? g.generateList / g.generates : 0.0);
+                ReportVideoMemory();
                 g = {};
             }
         }
@@ -1068,6 +1069,7 @@ namespace
         ID3D12Resource* swapChainHudLess = nullptr; // configured for the frame it generates, moved into the read state there
         bool swapChainReset = false;
         bool swapChainEnabled = false;              // generating, as configured last
+        std::atomic<uint32_t> callbackOk{0}, callbackReset{0}, callbackFailed{0};
 
         // The versions of an effect the runtime has for this GPU, logged
         uint64_t LogVersions(uint64_t createDescType, const char* effect)
@@ -1404,6 +1406,16 @@ namespace
             return true;
         }
 
+        struct CallbackCounts
+        {
+            uint32_t ok, reset, failed;
+        };
+
+        CallbackCounts TakeCallbackCounts()
+        {
+            return { callbackOk.exchange(0), callbackReset.exchange(0), callbackFailed.exchange(0) };
+        }
+
         // AMD's swap chain, inside its Present on the game queue: the frame between the last one and this
         static ffxReturnCode_t GenerateCallback(ffxDispatchDescFrameGeneration* params, void* user)
         {
@@ -1419,7 +1431,11 @@ namespace
             barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             if (f.swapChainHudLess)
                 cmd->ResourceBarrier(1, &barrier);
+            const bool reset = params->reset;
             auto result = f.functions.Dispatch(&f.frameGeneration, &params->header);
+            if (result != FFX_API_RETURN_OK) ++f.callbackFailed;
+            else if (reset) ++f.callbackReset;
+            else ++f.callbackOk;
             std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
             if (f.swapChainHudLess)
                 cmd->ResourceBarrier(1, &barrier);
@@ -1623,7 +1639,7 @@ namespace
         // Logged every 300 frames
         struct Stats
         {
-            uint32_t frames = 0, generated = 0, cut = 0, failures = 0, amdGenerated = 0;
+            uint32_t frames = 0, generated = 0, cut = 0, amdRequested = 0;
             double presentMs = 0.0, presentMax = 0.0, latencyMs = 0.0, gapMs = 0.0, aimMs = 0.0;
         } stats;
 
@@ -1748,7 +1764,6 @@ namespace
             stats.presentMax = std::max(stats.presentMax, ms);
             if (FAILED(hr) && !failed.exchange(true))
             {
-                ++stats.failures;
                 Log("Present failed: 0x%08X, returning presentation to the game", static_cast<uint32_t>(hr));
                 Hide();
             }
@@ -1833,9 +1848,7 @@ namespace
                     "the latency wait %.3f ms", s.frames, frameMs, job.syncInterval, s.generated, s.generated ? s.gapMs / s.generated : 0.0,
                     s.generated ? s.aimMs / s.generated : 0.0, s.cut, s.presentMs / (s.frames + s.generated), s.presentMax,
                     s.latencyMs / (s.frames + s.generated));
-                auto failures = s.failures;
                 s = {};
-                s.failures = failures;
             }
         }
 
@@ -1865,16 +1878,15 @@ namespace
             FollowParent();
             untilShow.Record("Prepare to AMD display processing", job.preparedAt);
             Show(presentTexture, inputFence, job.inputValue, presentFence, job.presentValue, job.syncInterval);
-            stats.amdGenerated += generated;
+            stats.amdRequested += generated;
             if (++stats.frames >= 300)
             {
                 auto& s = stats;
-                Log("Present over %u frames through AMD's swap chain (sync interval %u): %u with a generated frame before them; "
-                    "Present %.3f ms of the CPU on average (%.3f at most)", s.frames, job.syncInterval, s.amdGenerated,
-                    s.presentMs / s.frames, s.presentMax);
-                auto failures = s.failures;
+                const auto calls = amd->TakeCallbackCounts();
+                Log("Present over %u frames through AMD's swap chain (sync interval %u): %u generation requests accepted, "
+                    "SDK dispatches %u successful, %u reset, %u failed; Present %.3f ms of the CPU on average (%.3f at most)",
+                    s.frames, job.syncInterval, s.amdRequested, calls.ok, calls.reset, calls.failed, s.presentMs / s.frames, s.presentMax);
                 s = {};
-                s.failures = failures;
             }
         }
 
@@ -2060,6 +2072,10 @@ namespace
         // The textures and fences the frames come with, while they exist; null ones at release
         void Bind(ID3D12Resource* present, ID3D12Resource* generated, ID3D12Fence* input, ID3D12Fence* presentDone, ID3D12Fence* generatedDone)
         {
+            // Bind runs after draining the preceding configuration. Keep the
+            // two presentation modes and their timing windows separate.
+            stats = {};
+            if (amd) amd->TakeCallbackCounts();
             presentTexture = present;
             generatedTexture = generated;
             inputFence = input;
