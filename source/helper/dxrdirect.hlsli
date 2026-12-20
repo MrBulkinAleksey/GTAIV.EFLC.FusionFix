@@ -75,24 +75,22 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
 #endif
             // The game adds the sun after the shadow test, outside the
             // generic local-light rolloff and metallic diffuse attenuation.
+            float glint = MicroGlint(worldPos,normal,viewDir,sunDirection,hit.family,hit.flakes);
+            float baseEnergy = CoatTransmission(hit,normal,viewDir,sunDirection);
+            float3 coat = ClearcoatLobe(hit,viewDir,sunDirection);
             if (nativePaint)
             {
                 float3 base = albedo*saturate(nl*paintCurve.x+paintCurve.y) +
-                    PaintSunHighlight(normal,viewDir,hitRoughness,hit.specular) +
-                    MicroGlint(worldPos,normal,viewDir,sunDirection,hit.family,hit.flakes);
-                float3 pSun = sunLight * (base*CoatTransmission(hit,normal,viewDir,sunDirection) +
-                    ClearcoatLobe(hit,viewDir,sunDirection));
+                    PaintSunHighlight(normal,viewDir,hitRoughness,hit.specular) + glint;
+                float3 pSun = sunLight * (base*baseEnergy + coat);
                 separateLight += pSun;
             }
             else
             {
-                float baseEnergy = CoatTransmission(hit,normal,viewDir,sunDirection);
                 float3 sDiff = albedo * sunLight * (max(nl,0.0)*baseEnergy);
                 if (hit.family & 1u)
                     sDiff += SkinSubsurface(normal, viewDir, sunDirection, sunLight, albedo);
-                float3 sSpec = sunLight * (baseEnergy*(GgxHighlight(normal,viewDir,sunDirection,f0,hitRoughness) +
-                    MicroGlint(worldPos,normal,viewDir,sunDirection,hit.family,hit.flakes)) +
-                    ClearcoatLobe(hit,viewDir,sunDirection));
+                float3 sSpec = sunLight * (baseEnergy*(GgxHighlight(normal,viewDir,sunDirection,f0,hitRoughness) + glint) + coat);
                 diffuse += sDiff;
                 highlight += sSpec;
             }

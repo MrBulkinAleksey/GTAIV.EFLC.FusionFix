@@ -549,7 +549,6 @@ struct HitInfo
     bool textured;
     uint diffuseSlot;
     uint meshKey;
-    uint detailCode;
     uint faceOct; // oriented geometric normal, independent of texture and smoothing
     uint triangleKey;
     uint family;
@@ -615,7 +614,7 @@ float2 SurfaceUV(uint base, uint tri, float3 weights)
     return UnpackHalf2(uv.x)*weights.x + UnpackHalf2(uv.y)*weights.y + UnpackHalf2(uv.z)*weights.z;
 }
 
-float4 SampleTextureRGBALod(uint slot, float2 uv, float lod)
+float4 SampleTextureRGBALod(uint slot, float2 uv, float lod, float4 gradients = float4(0,0,0,0))
 {
     const uint4 info = texturePool.Load4((slot - 1u) * 16u);
     if (info.y == 0u || info.z == 0u)
@@ -623,7 +622,11 @@ float4 SampleTextureRGBALod(uint slot, float2 uv, float lod)
     if ((info.w & (1u << 16u)) != 0u)
     {
         uint idx = (info.w >> 17u) & 8191u;
-        float4 s = bindlessTextures[NonUniformResourceIndex(idx)].SampleLevel(linearSampler, uv, lod);
+        float4 s;
+        [branch] if (any(gradients != 0.0))
+            s = bindlessTextures[NonUniformResourceIndex(idx)].SampleGrad(anisoSampler,uv,gradients.xy,gradients.zw);
+        else
+            s = bindlessTextures[NonUniformResourceIndex(idx)].SampleLevel(linearSampler,uv,lod);
         if ((info.w & 1u) != 0u)
             s.rgb = DecodeSrgb(s.rgb);
         return s;
@@ -679,26 +682,25 @@ float4 DetailLevel(uint id, float2 uv, uint level)
 
 float4 SurfaceDetail(uint id, float2 uv, float distanceToEye, float4 gradients)
 {
-    if (!any(gradients != 0.0))
-        return DetailLevel(id,uv,min(4u,(uint)floor(log2(max(1.0,distanceToEye*0.6)))));
-    // Four repeats of a 256 texel tile. Filter along the projected major
-    // axis without discarding the transverse slope at grazing incidence.
-    float2 axis = gradients.xy;
-    float major = length(axis), minor = length(gradients.zw);
-    float lod = clamp(log2(max(1.0,1024.0*max(minor,0.5*major))),0.0,4.0);
+    bool projected = any(gradients != 0.0);
+    float major = length(gradients.xy), minor = length(gradients.zw);
+    float lod = projected ? clamp(log2(max(1.0,1024.0*max(minor,0.5*major))),0.0,4.0) :
+        min(4.0,floor(log2(max(1.0,distanceToEye*0.6))));
     uint level = uint(lod);
-    // Nearly isotropic footprints need only one bilinear sample per mip.
-    [branch] if (major-minor < max(0.25/1024.0,0.12*minor))
+    bool split = major-minor >= max(0.25/1024.0,0.12*minor);
+    float2 delta = split ? gradients.xy * (0.25*saturate((major-minor)*1024.0)) : 0.0;
+    // Keep one bilinear decoder in DXIL for all footprints. Never fetch
+    // a second mip at integral LOD or the opposite tap on circular footprints.
+    uint taps = split ? 2u : 1u;
+    uint levels = frac(lod) > 0.0 ? 2u : 1u;
+    float4 result = 0.0;
+    [loop] for (uint j = 0u; j < levels*taps; ++j)
     {
-        float4 centre = DetailLevel(id,uv,level);
-        if (level == 4u || lod == 0.0) return centre;
-        return lerp(centre,DetailLevel(id,uv,level+1u),frac(lod));
+        uint next = j / taps;
+        float weight = next ? frac(lod) : 1.0-frac(lod);
+        result += weight * DetailLevel(id,uv + ((j & 1u) ? delta : -delta),level+next);
     }
-    float2 delta = axis * (0.25*saturate((major-minor)*1024.0));
-    float4 a = DetailLevel(id,uv-delta,level) + DetailLevel(id,uv+delta,level);
-    if (level == 4u || lod == 0.0) return 0.5*a;
-    float4 b = DetailLevel(id,uv-delta,level+1u) + DetailLevel(id,uv+delta,level+1u);
-    return 0.5*lerp(a,b,frac(lod));
+    return result / float(taps);
 }
 
 float3 SampleTexturePool(uint slot, float2 uv)
@@ -940,17 +942,22 @@ float3 TransformSurfaceNormal(float3x4 transform, float3 local);
 // Each transparent layer can have its own UV tiling and animation. The
 // transformed unit normal has the triangle's world/object area ratio as
 // its length. Project that area onto the plane perpendicular to the ray.
-float ProjectedTextureLod(uint slot, uint normalBase, uint uvBase, uint tri, float3x4 transform,
-    float3 direction, float distanceToLayer, float uvArea)
+float ProjectedFootprint(uint uvBase, uint tri, float3 areaNormal, float3 direction, float distanceToLayer, float uvArea)
 {
     if (uvBase <= tri || uvArea <= 0.0) return 0.0;
     float density = asfloat(surfaceUvs.Load((uvBase-1u-tri)*4u));
     if (!(density > 0.0) || !isfinite(density)) return 0.0;
-    float3 local = UnpackOctUint(surfaceNormals.Load((normalBase+tri)*4u));
-    float3 areaNormal = TransformSurfaceNormal(transform,local);
     float projected = max(abs(dot(areaNormal,direction)),0.15*length(areaNormal));
     float footprint = distanceToLayer*PixelCone()*density*sqrt(uvArea/max(1e-6,projected));
-    return isfinite(footprint) ? MaterialLod(slot,footprint) : 0.0;
+    return isfinite(footprint) ? footprint : 0.0;
+}
+
+float ProjectedTextureLod(uint slot, uint normalBase, uint uvBase, uint tri, float3x4 transform,
+    float3 direction, float distanceToLayer, float uvArea)
+{
+    float3 local = UnpackOctUint(surfaceNormals.Load((normalBase+tri)*4u));
+    return MaterialLod(slot,ProjectedFootprint(uvBase,tri,TransformSurfaceNormal(transform,local),
+        direction,distanceToLayer,uvArea));
 }
 
 struct EmissionHits
@@ -1573,13 +1580,20 @@ float3 TransformSurfaceNormal(float3x4 transform, float3 local)
     return float3(dot(cross(b,c),local),dot(cross(c,a),local),dot(cross(a,b),local));
 }
 
-float3 TriangleNormal(uint triangleIndex, float3x4 objectToWorld, float3 direction)
+float3 TriangleNormal(uint triangleIndex, float3x4 objectToWorld, float3 direction, out float3 areaNormal)
 {
     const float3 objectNormal = UnpackOctUint(surfaceNormals.Load(triangleIndex * 4u));
-    float3 normal = TransformSurfaceNormal(objectToWorld,objectNormal);
+    areaNormal = TransformSurfaceNormal(objectToWorld,objectNormal);
+    float3 normal = areaNormal;
     const float lenSq = dot(normal, normal);
     normal = lenSq > 1e-20 && isfinite(lenSq) ? normal * rsqrt(lenSq) : -direction;
     return dot(normal, direction) > 0.0 ? -normal : normal;
+}
+
+float3 TriangleNormal(uint triangleIndex, float3x4 objectToWorld, float3 direction)
+{
+    float3 unused;
+    return TriangleNormal(triangleIndex,objectToWorld,direction,unused);
 }
 
 // The same corner stream is used for opaque surfaces and thin interfaces.
@@ -1693,25 +1707,6 @@ float MaterialLod(uint slot, float footprint)
     return log2(max(1.0,footprint*sqrt(float(extent.x)*float(extent.y))));
 }
 
-// A conical footprint projects to an ellipse at grazing angles. Its area
-// matches MaterialLod, with the longer axis projected into the UV basis.
-float4 SampleFinishMap(uint slot, float2 uv, float lod, float4 gradients)
-{
-    if (any(gradients != 0.0))
-    {
-        uint flagsTex = texturePool.Load((slot-1u)*16u+12u);
-        if (flagsTex & 65536u)
-        {
-            uint idx = (flagsTex >> 17u) & 8191u;
-            float4 value = bindlessTextures[NonUniformResourceIndex(idx)].SampleGrad(
-                anisoSampler,uv,gradients.xy,gradients.zw);
-            if (flagsTex & 1u) value.rgb = DecodeSrgb(value.rgb);
-            return value;
-        }
-    }
-    return SampleTextureRGBALod(slot,uv,lod);
-}
-
 // Resolve flakes in object space so the grain travels with a moving part.
 // Fade toward the mean before a pixel footprint spans a whole cell.
 float FinishGrain(float3 local, float footprint)
@@ -1759,14 +1754,13 @@ void ApplyPbrCodes(uint packed, uint profile, float2 roughMetal, inout float rou
 }
 
 bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instanceId,
-    uint primitiveId, float2 bary, float3x4 objectToWorld, float3 objectPosition, float coneWidth = 0.0)
+    uint primitiveId, float2 bary, float3x4 objectToWorld, float3 objectPosition)
 {
     const uint4 meta = instanceMeta.Load4(instanceId * MetaStride);
     const uint address = instanceId * MetaStride;
     const uint4 stamp = instanceMeta.Load4(address + MetaMotionFrame);
     const uint4 surface = instanceMeta.Load4(address + MetaSurface);
     uint2 temporal = instanceMeta.Load2(address+MetaHistoryOwner);
-    info.detailCode = (temporal.y & 0x80000000u) ? temporal.y & 15u : 0u;
     info.historyOwner = temporal.x;
     info.dynamic = info.dynamic || temporal.x != 0u;
     info.dry = (surface.x & 1u) != 0u;
@@ -1774,7 +1768,8 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     float4 detail = 0.0;
     float dirtMask = -1.0;
     const uint triIndex = meta.x + primitiveId;
-    info.worldNormal = TriangleNormal(triIndex, objectToWorld, ray.Direction);
+    float3 areaNormal;
+    info.worldNormal = TriangleNormal(triIndex, objectToWorld, ray.Direction, areaNormal);
     float3 geometricNormal = info.worldNormal;
     uint2 faceOct = uint2(round(saturate(PackOctNormal(geometricNormal)*0.5+0.5)*65535.0));
     info.faceOct = max(1u,faceOct.x | (faceOct.y<<16u));
@@ -1801,7 +1796,10 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     const bool flakeFinish = (surface.x & (65536u|1024u)) == 65536u && !pbrMaps;
     const uint normalLayout = ((surface.x & 1024u) || pbrMaps) ? 0u : (surface.x >> 20u) & 7u;
     const bool glossInAlpha = flakeFinish || (surface.x & (524288u|1024u)) == 524288u;
-    float grain = 0.0;
+    // Reflected hits include travel from the eye to the receiver. Coarse
+    // paths include probes with an independent origin and no camera segment.
+    const float pathLength = info.t + (coarse ? 0.0 : length(ray.Origin-EyePosition()));
+    const float incidence = max(0.15,abs(dot(geometricNormal,ray.Direction)));
     const bool isVehicle = ((meta.y >> 24) & 4u) != 0u;
     info.vehicleOwner = isVehicle ? surface.w : 0u;
     info.specular = 0.04;
@@ -1811,7 +1809,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     {
         const uint4 material = instanceMeta.Load4(instanceId * MetaStride + MetaUvOffset);
         float2 uv = SurfaceUV(material.x,primitiveId,float3(1.0-bary.x-bary.y,bary));
-        float footprint = 0.0;
+        float footprint = ProjectedFootprint(UVWords(material.x),primitiveId,areaNormal,ray.Direction,pathLength,1.0);
         float4 gradients = 0.0;
         const bool emissive = ((meta.y >> 24) & 32u) != 0u;
         const uint normalSlot = emissive ? 0u : material.w & 65535u;
@@ -1822,7 +1820,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             float unused = 0.0;
             float uvArea;
             uv = EmissionUV(material.w, uv, unused, animated, uvArea);
-            footprint *= sqrt(uvArea);
+            footprint *= isfinite(uvArea) ? sqrt(uvArea) : 0.0;
             info.emissionChanged = animated || (nightChanged != 0u && ((meta.y >> 24) & 128u) != 0u);
             info.dynamic = info.dynamic || info.emissionChanged;
         }
@@ -1845,17 +1843,36 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             info.slot = meta.w;
             return true;
         }
-        if (!coarse && normalSlot && material.z)
+        float3 tangent = 0.0, bitangent = 0.0;
+        if (!coarse && !emissive && material.z && (normalSlot || footprint > 0.0))
         {
             const uint2 axes = surfaceUvs.Load2(material.z * 4u + primitiveId * 8u);
             const float3x3 rotation = (float3x3)objectToWorld;
-            const float3 tangent = mul(rotation, UnpackOctUint(axes.x));
-            const float3 bitangent = mul(rotation, UnpackOctUint(axes.y));
+            tangent = mul(rotation, UnpackOctUint(axes.x));
+            bitangent = mul(rotation, UnpackOctUint(axes.y));
+#ifndef DXR_COMPACT_TRACE
+            // Preserve projected UV area while stretching the footprint
+            // along the grazing axis. Reuse the normal map's tangent frame.
+            if (footprint > 0.0 && incidence < 0.95 && abs(dot(cross(tangent,bitangent),geometricNormal)) > 1e-8)
+            {
+                float2 major = float2(dot(ray.Direction,normalize(tangent)),dot(ray.Direction,normalize(bitangent)));
+                float len2 = dot(major,major);
+                if (len2 > 1e-8)
+                {
+                    major *= footprint * rsqrt(len2*incidence);
+                    gradients = float4(major,float2(-major.y,major.x)*incidence);
+                }
+            }
+#endif
+        }
+        if (!coarse && normalSlot && material.z)
+        {
             float normalLod = MaterialLod(normalSlot,footprint);
-            float4 bump = SampleFinishMap(normalSlot,uv,normalLod,gradients);
+            float4 bump = SampleTextureRGBALod(normalSlot,uv,normalLod,gradients);
             uint scaleCode = ((surface.x & 1024u) || pbrMaps) ? 0u : surface.x >> 25u;
             float normalScale = scaleCode ? float(scaleCode-1u)/32.0 : (pbrMaps ? 1.0 : 0.65);
             float2 xy = ReadNormalChannels(bump,normalLayout);
+#ifndef DXR_COMPACT_TRACE
             if (normalLod > 0.0)
             {
                 // Approximate slope variance lost to minification from two adjacent footprints.
@@ -1864,6 +1881,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
                 float2 delta = (xy-fine) * (scaleCode ? normalScale : 1.0);
                 normalVariance = min(0.12,0.5*dot(delta,delta));
             }
+#endif
             const float3 n = info.worldNormal;
             if (abs(dot(cross(tangent, bitangent), n)) > 0.01)
             {
@@ -1876,10 +1894,10 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         }
         float specVariation = 0.0;
         if (pbrMaps && specSlot)
-            roughMetal = SampleTextureRGBALod(specSlot,uv,MaterialLod(specSlot,footprint)).gb;
+            roughMetal = SampleTextureRGBALod(specSlot,uv,MaterialLod(specSlot,footprint),gradients).gb;
         else if (!coarse && specSlot)
         {
-            const float4 mapValue = SampleFinishMap(specSlot,uv,MaterialLod(specSlot,footprint),gradients);
+            const float4 mapValue = SampleTextureRGBALod(specSlot,uv,MaterialLod(specSlot,footprint),gradients);
             const float3 spec = mapValue.rgb;
             const uint channel = (meta.w >> 27u) & 3u;
             if (profile && channel)
@@ -1923,7 +1941,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         }
         float lod = coarse ? coarseLod : (footprint > 0.0 ? MaterialLod(diffuseSlot,footprint) :
             (info.t > 45.0 ? clamp(log2(info.t*0.022),0.0,1.5) : 0.0));
-        float3 tex = SampleFinishMap(diffuseSlot,uv,lod,gradients).rgb;
+        float3 tex = SampleTextureRGBALod(diffuseSlot,uv,lod,gradients).rgb;
         if ((surface.x & (8388608u | 1024u)) == 8388608u && albedoRgb != 0u)
         {
             // Preserve coloured decals and dark detail on a neutral base.
@@ -2121,6 +2139,14 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             wetLimit *= lerp(1.0,1.22-0.58*film,fade);
         }
     }
+    if (flakeFinish && !coarse && info.t < 14.0)
+    {
+        float grain = FinishGrain(objectPosition,pathLength*PixelCone()*rsqrt(incidence));
+        grain *= (1.0-saturate(damp))*(1.0-smoothstep(10.0,14.0,info.t));
+        info.albedo = saturate(info.albedo*(1.0+0.22*grain)+0.018*grain);
+        info.specular = saturate(info.specular*(1.0+0.7*grain));
+        info.flakes = 1u+uint(round(saturate(grain)*2.0));
+    }
 #endif
     if (!(qualityFlags & 131072u) && damp > 0.001 && !info.customPbr && !profile)
     {
@@ -2312,7 +2338,7 @@ float3x4 InstanceTransform(uint instanceId)
         asfloat(instanceMeta.Load4(base+32u)));
 }
 
-bool EvaluateSurface(RayDesc ray, bool coarse, SurfaceHit surfaceHit, float3x4 transform, out HitInfo info, float coneWidth = 0.0)
+bool EvaluateSurface(RayDesc ray, bool coarse, SurfaceHit surfaceHit, float3x4 transform, out HitInfo info)
 {
     info = (HitInfo)0;
     info.t = surfaceHit.t;
@@ -2321,7 +2347,7 @@ bool EvaluateSurface(RayDesc ray, bool coarse, SurfaceHit surfaceHit, float3x4 t
     info.dynamic = surfaceHit.moving;
     ray.Origin += surfaceHit.shift;
     return ResolveMaterial(ray,coarse,info,surfaceHit.instanceId,surfaceHit.primitiveId,surfaceHit.bary,
-        transform,surfaceHit.local,coneWidth);
+        transform,surfaceHit.local);
 }
 
 bool TraceMaterial(RayDesc ray, uint rayFlags, bool coarse, out HitInfo info, bool bend = false,
@@ -3646,30 +3672,32 @@ void ShadeLocalMaterial(HitInfo hit, float3 pos, float3 view, float3 l, float3 r
     float3 n = hit.worldNormal;
     rad *= TerminatorWeight(hit,l);
     float3 base = hit.albedo*rad;
-    [branch] if (hit.family & 2048u)
+    bool coated = (hit.family & 2048u) != 0u;
+    float transmission = coated ? CoatTransmission(hit,n,view,l) : 1.0;
+    diffuse += base*transmission;
+    if (!coated)
     {
-        float transmission = CoatTransmission(hit,n,view,l);
-        diffuse += base*transmission;
-        highlight += rad*(transmission*(GgxHighlight(n,view,l,f0,roughness)+
-            MicroGlint(pos,n,view,l,hit.family,hit.flakes))+ClearcoatLobe(hit,view,l));
-        return;
+        if (hit.foliage)
+        {
+            diffuse += base*float3(1.08,1.14,0.82)*(0.22*pow(saturate(dot(-view,l)),2.5));
+            roughness = max(0.62,roughness);
+        }
+        else
+        {
+            if (hit.family & 1u) diffuse += SkinSubsurface(n,view,l,rad,hit.albedo);
+            if (hit.family & 1048576u)
+            {
+                float sheen = pow(1.0-saturate(dot(n,view)),4.0);
+                highlight += base*(0.12*sheen);
+                return;
+            }
+        }
     }
-    diffuse += base;
-    [branch] if (hit.foliage)
-    {
-        diffuse += base*float3(1.08,1.14,0.82)*(0.22*pow(saturate(dot(-view,l)),2.5));
-        highlight += rad*GgxHighlight(n,view,l,f0,max(0.62,roughness));
-        return;
-    }
-    if (hit.family & 1u) diffuse += SkinSubsurface(n,view,l,rad,hit.albedo);
-    if (hit.family & 1048576u)
-    {
-        float sheen = pow(1.0-saturate(dot(n,view)),4.0);
-        highlight += base*(0.12*sheen);
-        return;
-    }
-    highlight += rad*GgxHighlight(n,view,l,f0,roughness);
-    if (hit.family & 8388608u) highlight += rad*MicroGlint(pos,n,view,l,hit.family,hit.flakes);
+    float3 spec = GgxHighlight(n,view,l,f0,roughness);
+    if (coated || (!hit.foliage && (hit.family & 8388608u)))
+        spec += MicroGlint(pos,n,view,l,hit.family,hit.flakes);
+    if (coated) spec = spec*transmission + ClearcoatLobe(hit,view,l);
+    highlight += rad*spec;
 }
 
 // Keep the endpoint gap proportional for close lights. A fixed gap can
@@ -8414,50 +8442,6 @@ float3 SurfaceWaveNormal(float2 xy, float3 pos, out float2 nearWake, out float2 
 }
 
 static const float3 WaterExtinction = float3(0.55,0.26,0.18);
-
-RayDesc WaterBedRay(float3 pos, float3 view, float3 n)
-{
-    RayDesc ray;
-    ray.Origin = pos - float3(0,0,0.035);
-    ray.Direction = refract(view,n,0.7502);
-    ray.TMin = 0.03;
-    ray.TMax = 24.0;
-    return ray;
-}
-
-// Keep one material query and one lighting evaluation in the water path.
-// The standalone transmission pass always selects the bed branch.
-float3 WaterRayRadiance(RayDesc ray, float3 pos, float3 n, bool bedRay, out float travel, out uint owner)
-{
-    owner = 0u;
-    travel = ray.TMax;
-    float3 light = ambientColor * ambientScale;
-    const float nl = saturate(dot(n,sunDirection));
-    [branch] if (bedRay && sunIntensity > 0.0 && nl > 0.0 && sunDirection.z > 0.0)
-    {
-        if (!TraceShadowAny(pos + float3(0,0,0.045),sunDirection,min(maxRayDistance,120.0)))
-            light += sunColor * sunIntensity * nl;
-    }
-    const float3 deep = light * float3(0.012,0.055,0.065);
-    if (bedRay && ray.Direction.z >= -0.02) return deep;
-    HitInfo hit;
-    if (!TraceMaterial(ray,RAY_FLAG_NONE,false,hit))
-    {
-        if (bedRay) return deep;
-        return SkyRadiance(ray.Direction);
-    }
-    travel = hit.t;
-    owner = EmitterCoverOwner(hit);
-    float3 hitPos = ray.Origin+ray.Direction*travel;
-    float3 radiance = RebuiltLight(hit,hitPos,-ray.Direction,SurfaceLightOptions(!bedRay));
-    if (!bedRay) return radiance;
-    float depth = max(0.0,pos.z-hitPos.z);
-    float sunPath = depth/max(0.2,sunDirection.z);
-    // The bed receives attenuated sunlight before the return through water.
-    float sunFraction = saturate(nl*sunIntensity/max(0.001,nl*sunIntensity+RadiancePeak(ambientColor)*ambientScale));
-    radiance *= lerp(1.0,exp(-sunPath*WaterExtinction),sunFraction);
-    return lerp(deep, radiance, exp(-travel * WaterExtinction));
-}
 
 float3 WaterRelative(uint2 pixel, float depth)
 {
