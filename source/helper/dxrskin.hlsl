@@ -178,7 +178,7 @@ void GatherInstances(uint i : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint mask = 0u;
     bool packed = (poseFlags & 16u) != 0u;
     uint tail = packed ? i*16u : i*64u+48u;
-    if (i < vertices) mask = bindMesh.Load(tail) >> 24u;
+    if (i < (vertices & 65535u)) mask = bindMesh.Load(tail) >> 24u;
     uint word = lane >> 5u;
     uint bit = 1u << (lane & 31u);
     bool pane = (mask & 14u) != 0u && !(mask & 4u) && (indices & 65535u) != 0u;
@@ -197,8 +197,25 @@ void GatherInstances(uint i : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     if (caster) InterlockedOr(membership[4u+word],bit);
     if (world) InterlockedOr(membership[6u+word],bit);
     GroupMemoryBarrierWithGroupSync();
+    // The first offset block contains the fixed base of the world list.
+    // Write only its spare slots. A zero mask keeps the live BLAS reference
+    // active for future refits without making the duplicate visible.
+    uint offsets = poseFlags & 0xffff0000u;
+    uint padding = (poseFlags >> 5u) & 2047u;
+    if (i < padding)
+    {
+        uint source = vertices >> 16u;
+        uint dst = (bindMesh.Load(offsets+12u) + (bones >> 16u) + i) * 64u;
+        uint src = source*MetaStride + MetaCurrent;
+        uint4 pad = bindMesh.Load4(source*16u);
+        pad.x &= 0x00ffffffu;
+        posed.Store4(dst,palette.Load4(src));
+        posed.Store4(dst+16u,palette.Load4(src+16u));
+        posed.Store4(dst+32u,palette.Load4(src+32u));
+        posed.Store4(dst+48u,pad);
+    }
     if (!(pane || emitter || caster || world)) return;
-    uint4 starts = bindMesh.Load4((poseFlags & ~31u)+(i >> 6u)*16u);
+    uint4 starts = bindMesh.Load4(offsets+(i >> 6u)*16u);
     // The metadata copy precedes this dispatch. Read the same row-major
     // transform that the hit shader sees, once for all output lists.
     uint4 row0 = palette.Load4(i*MetaStride+MetaCurrent);

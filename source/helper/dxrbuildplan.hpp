@@ -29,8 +29,16 @@ namespace DxrScene
             return radv || vendor != 0x1002u || device != 0x7480u;
         }
 
-        // Only the unpacked world has spare descriptors. Round to two
-        // upload blocks so small streaming changes can use PERFORM_UPDATE.
+        // Enter at 1/12 savings and leave below 1/16. Near the crossover
+        // keep the current layout instead of rebuilding both ways.
+        static constexpr bool CompactWorld(uint32_t count, uint32_t world, bool stable, bool compact)
+        {
+            if (!world || world >= count || count-world < 128u) return false;
+            return !stable || (count-world) * (compact ? 16u : 12u) >= count;
+        }
+
+        // Round both world layouts to two upload blocks so small streaming
+        // changes can use PERFORM_UPDATE. Padding always references live BLAS.
         static constexpr uint32_t Capacity(uint32_t count, bool stable, uint32_t previous = 0)
         {
             constexpr uint32_t block = 128u;
@@ -47,6 +55,11 @@ namespace DxrScene
         static constexpr bool HighChurn(uint32_t count, uint32_t replacements, uint32_t changed)
         {
             return replacements * 16u > count || changed * 2u > count;
+        }
+
+        static constexpr bool SameLayout(uint32_t previous, uint32_t next, uint32_t oldWorld, uint32_t world)
+        {
+            return previous && previous == next && bool(oldWorld) == bool(world);
         }
 
         static constexpr uint32_t Lists(uint32_t masks)

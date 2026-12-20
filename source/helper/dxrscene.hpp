@@ -200,7 +200,7 @@ namespace DxrScene
                             shared->InstanceCount,shared->DynamicCount,placedInstances,shadowCount,built,rejectedMeshes,
                             shared->GeometryBytes,shared->TextureBytes,static_cast<unsigned long long>(metaBytes-oldMeta),
                             static_cast<unsigned long long>(instanceBytes-oldInstances),rebuilt-oldRebuild,updated-oldUpdate,skipped-oldSkip,
-                            worldCount ? worldCount : tlasPoolSize,detail.active,detail.original,detail.triangles,detail.held,staticReject);
+                            tlasPoolSize,detail.active,detail.original,detail.triangles,detail.held,staticReject);
                         std::string groups;
                         static constexpr const char* names[]={"architecture","prop","rigid","skinned","other"};
                         for (unsigned i=0;i<changedGroups.size();++i)
@@ -917,7 +917,7 @@ namespace DxrScene
 
         static_assert(sizeof(D3D12_RAYTRACING_INSTANCE_DESC) == 64);
         static constexpr UINT64 IndexOffset = Protocol::MaxInstances * 64;
-        static_assert(IndexOffset < (1ull<<32) && IndexOffset % 32 == 0);
+        static_assert(IndexOffset < (1ull<<32) && IndexOffset % 65536 == 0 && Protocol::MaxInstances < 65536);
         static_assert((Protocol::MaxInstances + 2 * SubsetCapacity) * 4 <= InstanceBytes - IndexOffset);
         ComPtr<ID3D12Resource> compactInstances, shadowTop;
         ComPtr<ID3D12PipelineState> gatherPipeline;
@@ -926,6 +926,7 @@ namespace DxrScene
         static constexpr UINT FullWorld = 0x80000000u;
         static constexpr UINT StableTop = 0x40000000u;
         uint32_t fullRefits = 0, sizeRebuilds = 0, churnRebuilds = 0;
+        uint32_t layoutSwitches = 0, compactResizes = 0, compactRefits = 0, compactCountRefits = 0;
         uint32_t gapPackets = 0, gapChurn = 0, slotFills = 0, pinnedSlots = 0, missingSlots = 0, capacityRefits = 0;
         uint64_t subsetRevision = 0, uploadedSubsetRevision = 0;
         unsigned reusedIndices = 0, reusedStructures = 0;
@@ -968,6 +969,7 @@ namespace DxrScene
         // shadow hierarchy when removing non-casters saves at least 1/8.
         void GatherSubsets(D3D12_RAYTRACING_INSTANCE_DESC* mapped, UINT count)
         {
+            const bool wasCompact = worldCount != 0;
             subsetCounts[0] = subsetCounts[1] = shadowCount = worldCount = 0;
             gpuLists = false;
             if (count < 512) return;
@@ -995,7 +997,7 @@ namespace DxrScene
             // have dedicated acceleration structures. Preserve InstanceID.
             if (!gatherGlassAndEmitters || (subsetMode & FullWorld) ||
                 subsetCounts[0] > SubsetCapacity || subsetCounts[1] > SubsetCapacity ||
-                count-worldCount < 128u || ((subsetMode & StableTop) && (count-worldCount)*16u < count))
+                !TopPlan::CompactWorld(count,worldCount,(subsetMode & StableTop) != 0,wasCompact))
                 worldCount = 0;
             for (auto& n : subsetCounts) if (n > SubsetCapacity) n = 0;
             if (shadowCount*8u > count*7u) shadowCount = 0;
@@ -1021,15 +1023,25 @@ namespace DxrScene
             }
         }
 
-        void CompactInstances(UINT count, UINT lists)
+        void CompactInstances(UINT count, UINT lists, UINT capacity)
         {
+            // Pad from a world row, so its BLAS lifetime follows the main
+            // gather even when a special-only subset changes independently.
+            const UINT padding = (lists & TopPlan::World) ? capacity - worldCount : 0u;
+            UINT source = 0;
+            if (padding)
+            {
+                while (source < count && !(previousDescs[source].InstanceMask & TopPlan::WorldMask)) ++source;
+                if (source == count || padding >= 2048u || capacity > Protocol::MaxInstances)
+                    throw std::runtime_error("invalid compact TLAS padding");
+            }
             Transition(compactInstances.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             list->SetComputeRootSignature(skinRoot.Get());
             list->SetComputeRootShaderResourceView(0,instances->GetGPUVirtualAddress());
             list->SetComputeRootShaderResourceView(1,metaBuffer->GetGPUVirtualAddress());
             list->SetComputeRootUnorderedAccessView(2,compactInstances->GetGPUVirtualAddress());
-            const UINT args[]{count,subsetCounts[0] | (subsetCounts[1]<<16u),
-                shadowCount | (worldCount << 16u),UINT(IndexOffset) | lists | (worldCount ? 16u : 0u)};
+            const UINT args[]{count | (source << 16u),subsetCounts[0] | (subsetCounts[1]<<16u),
+                shadowCount | (worldCount << 16u),UINT(IndexOffset) | (padding << 5u) | lists | (worldCount ? 16u : 0u)};
             list->SetComputeRoot32BitConstants(3,4,args,0);
             list->SetPipelineState(gatherPipeline.Get());
             list->Dispatch((count+63)/64,1,1);
@@ -2961,6 +2973,9 @@ namespace DxrScene
             matchedSlots = examinedSlots = staticReuses = shiftedTails = 0;
             log("DXR TLAS decisions: %u full packet updates, %u size rebuilds, %u high churn rebuilds",
                 fullRefits,sizeRebuilds,churnRebuilds);
+            log("DXR TLAS compact: %u layout switches, %u compact size rebuilds, %u compact updates, %u with count changes",
+                layoutSwitches,compactResizes,compactRefits,compactCountRefits);
+            layoutSwitches = compactResizes = compactRefits = compactCountRefits = 0;
             log("DXR TLAS packing: %u packets with gaps, %u pins, %u missing BLAS, %u tail fills, %u high churn rebuilds with gaps, %u retained capacity updates",
                 gapPackets,pinnedSlots,missingSlots,slotFills,gapChurn,capacityRefits);
             gapPackets = pinnedSlots = missingSlots = slotFills = gapChurn = capacityRefits = 0;
@@ -3973,7 +3988,8 @@ namespace DxrScene
             subsetsDisabled = (subsetMode & Protocol::PerfDisable::Subsets) != 0;
             const auto priorWorldCount = worldCount;
             const auto priorShadowCount = shadowCount;
-            const uint32_t nextPoolSize = TopPlan::Capacity(count,options.stableTop && !warmingUp,
+            const bool stableTop = options.stableTop && !warmingUp;
+            const uint32_t fullCapacity = TopPlan::Capacity(count,stableTop,
                 priorWorldCount ? 0u : tlasPoolSize);
             // A compact main list and its subsets reside in GPU memory across
             // packet rotation. Pose-only refits do not need the upload heap.
@@ -4001,15 +4017,15 @@ namespace DxrScene
                 }
                 UploadDescriptors(descs,count,dynamic,reuseStatic,
                     !(disabled & Protocol::PerfDisable::DescriptorBlocks));
-                if (!worldCount && count < nextPoolSize)
+                if (!worldCount && count < fullCapacity)
                 {
                     // Masked descriptors must still refer to a live BLAS:
                     // inactive (null) entries cannot become active on refit.
                     // Subsets, shader metadata and draw counts use count.
                     auto pad = previousDescs[0];
                     pad.InstanceMask = 0;
-                    std::fill(descs+count,descs+nextPoolSize,pad);
-                    instanceBytes += uint64_t(nextPoolSize-count)*sizeof(pad);
+                    std::fill(descs+count,descs+fullCapacity,pad);
+                    instanceBytes += uint64_t(fullCapacity-count)*sizeof(pad);
                 }
                 instances->Unmap(0, nullptr);
             }
@@ -4058,6 +4074,8 @@ namespace DxrScene
             if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase + 1);
             const bool layoutChanged = membershipChanged || priorWorldCount != worldCount ||
                 priorShadowCount != shadowCount;
+            const UINT nextSize = worldCount ? TopPlan::Capacity(worldCount,stableTop,
+                priorWorldCount ? tlasPoolSize : 0u) : fullCapacity;
             const TopPlan plan(layoutChanged,changedMasks,poseMasks);
             const bool buildMain = dirty && plan.Main(worldCount != 0);
             if (placed && !buildMain)
@@ -4072,7 +4090,7 @@ namespace DxrScene
                     (subsetCounts[1] ? TopPlan::Emitters : 0u) | (shadowCount ? TopPlan::Shadows : 0u) |
                     (worldCount ? TopPlan::World : 0u);
                 gatherMask = active & plan.gather;
-                if (gatherMask) CompactInstances(placed,gatherMask);
+                if (gatherMask) CompactInstances(placed,gatherMask,nextSize);
                 else ++skippedGathers;
             }
             const char* mainAction = "skip";
@@ -4082,11 +4100,10 @@ namespace DxrScene
                 // A replacement across town should not force a global rebuild
                 // for every streaming packet. Accumulate displacement over the
                 // changed population and guard against mass replacements.
-                const bool stableTop = (subsetMode & StableTop) && !warmingUp;
-                const UINT previousSize = priorWorldCount ? priorWorldCount : tlasPoolSize;
-                const UINT nextSize = worldCount ? worldCount : nextPoolSize;
-                const bool sameLayout = previousSize != 0 && previousSize == nextSize &&
-                    priorWorldCount == worldCount && (!worldCount || !membershipChanged);
+                const UINT previousSize = tlasPoolSize;
+                // Membership changes force a fresh gather. Its masked tail
+                // makes every slot up to NumDescs valid for a refit.
+                const bool sameLayout = TopPlan::SameLayout(previousSize,nextSize,priorWorldCount,worldCount);
                 const bool churn = TopPlan::HighChurn(placed,replacements,changed);
                 drift += (stableTop ? motionSum / float(std::max(1u,changed)) : travel) +
                     float(changed + updatedBottoms.size()) / float(placed);
@@ -4107,12 +4124,19 @@ namespace DxrScene
                     ++updated;
                     refitShadow = stableTop && !layoutChanged && changed <= shadowCount/2;
                     if (!motion) ++fullRefits;
-                    if (!worldCount && nextPoolSize > TopPlan::Capacity(count,stableTop)) ++capacityRefits;
+                    if (worldCount)
+                    {
+                        ++compactRefits;
+                        compactCountRefits += priorWorldCount != worldCount;
+                    }
+                    else if (nextSize > TopPlan::Capacity(count,stableTop)) ++capacityRefits;
                 }
                 else
                 {
                     mainAction = "rebuild";
                     ++rebuilt;
+                    if (previousSize && bool(priorWorldCount) != bool(worldCount)) ++layoutSwitches;
+                    if (priorWorldCount && worldCount && previousSize != nextSize) ++compactResizes;
                     if (previousSize != nextSize) ++sizeRebuilds;
                     else if (churn)
                     {
@@ -4122,7 +4146,7 @@ namespace DxrScene
                     drift = 0;
                     refits = 0;
                 }
-                tlasPoolSize = worldCount ? 0u : nextPoolSize;
+                tlasPoolSize = nextSize;
                 build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
                 build.Inputs.NumDescs = nextSize;
                 build.Inputs.InstanceDescs = worldCount ?
@@ -4151,7 +4175,7 @@ namespace DxrScene
                 Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal scene build");
                 packetDone = fenceValue;
                 buildTrace[packetIndex] = { shared->Frame.FrameIndex, sceneEpoch, shared->Serial, traceWriter,
-                    packetDone, newBottoms, uint32_t(updatedBottoms.size()), placed, worldCount ? worldCount : tlasPoolSize,
+                    packetDone, newBottoms, uint32_t(updatedBottoms.size()), placed, tlasPoolSize,
                     subsetCounts[0], subsetCounts[1], shadowCount, gatherMask, mainAction };
             }
             placedInstances = placed;

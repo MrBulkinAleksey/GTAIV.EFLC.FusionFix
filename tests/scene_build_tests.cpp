@@ -20,6 +20,39 @@ namespace
     constexpr auto KeepAll = [](uint64_t) { return true; };
 }
 
+TEST(scene_compact_world_hysteresis_avoids_streaming_layout_flips)
+{
+    using Plan = DxrScene::TopPlan;
+    CHECK(!Plan::CompactWorld(9586,8975,true,false));
+    CHECK(Plan::CompactWorld(9586,8975,true,true));
+    CHECK(!Plan::CompactWorld(11419,10704,true,false));
+    CHECK(Plan::CompactWorld(11419,10704,true,true));
+    CHECK(Plan::CompactWorld(12000,11000,true,false));
+    CHECK(!Plan::CompactWorld(12000,11001,true,false));
+    CHECK(Plan::CompactWorld(12000,11250,true,true));
+    CHECK(!Plan::CompactWorld(12000,11251,true,true));
+    CHECK(Plan::CompactWorld(12000,11872,false,false));
+    CHECK(!Plan::CompactWorld(12000,11873,false,true));
+    CHECK(!Plan::CompactWorld(12000,0,true,true));
+}
+
+TEST(scene_compact_world_reserve_never_crosses_layout_or_buffer_boundaries)
+{
+    using Plan = DxrScene::TopPlan;
+    const auto size = Plan::Capacity(10704,true);
+    CHECK(Plan::SameLayout(size,Plan::Capacity(10706,true,size),10704,10706));
+    CHECK(!Plan::SameLayout(size,size,10704,0));
+    CHECK(!Plan::SameLayout(size,size,0,10704));
+    CHECK(!Plan::SameLayout(0,0,0,0));
+    CHECK(!Plan::SameLayout(10704,10705,10704,10705));
+    for (uint32_t count=1; count<=RenderScene::MaxInstances; ++count)
+    {
+        const auto capacity = Plan::Capacity(count,true,Plan::Capacity(count,true)+128);
+        CHECK(capacity >= count && capacity <= RenderScene::MaxInstances);
+        CHECK(capacity-count <= 255 && capacity-count < count);
+    }
+}
+
 TEST(scene_sparse_slots_preserve_every_live_descriptor_below_the_new_count)
 {
     // Exhaust all pin/missing masks, including consecutive holes at both
