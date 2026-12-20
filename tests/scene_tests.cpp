@@ -46,6 +46,21 @@ static_assert(DxrReflections::DisableSignWeights == RS::PerfDisable::SignWeights
 static_assert(DxrReflections::DisableLightingStores == RS::PerfDisable::LightingStores);
 static_assert(DxrReflections::DisableLightingTaps == RS::PerfDisable::LightingTaps);
 
+TEST(scene_upload_cursor_separates_packet_slots_and_preserves_space_after_overflow)
+{
+    DxrScene::SceneUploadCursor cursor;
+    constexpr auto bytes = DxrScene::SceneUploadCursor::SlotBytes;
+    CHECK(cursor.Reserve<16>(0,20) == 0u);
+    CHECK(cursor.Reserve<512>(0,31) == 512u);
+    CHECK(cursor.Reserve<16>(0,64) == 544u);
+    CHECK(!cursor.Reserve<512>(0,UINT64_MAX));
+    CHECK(!cursor.Reserve<16>(3,1));
+    CHECK(cursor.Reserve<16>(0,bytes-608) == 608u);
+    CHECK(!cursor.Reserve<16>(0,1));
+    cursor = {};
+    CHECK(cursor.Reserve<512>(2,bytes) == 2*bytes);
+}
+
 TEST(scene_texture_uploads_validate_the_whole_chain_before_advancing)
 {
     namespace T = RS::TextureFlags;

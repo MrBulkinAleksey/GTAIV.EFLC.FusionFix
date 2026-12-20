@@ -125,10 +125,10 @@ namespace DxrScene
                     WaitForSingleObject(event, 2000);
                 CloseHandle(event);
             }
-            if (texUploadRing && texUploadRingMapped)
+            if (sceneUploadRing && sceneUploadRingMapped)
             {
-                texUploadRing->Unmap(0, nullptr);
-                texUploadRingMapped = nullptr;
+                sceneUploadRing->Unmap(0, nullptr);
+                sceneUploadRingMapped = nullptr;
             }
         }
 
@@ -1186,27 +1186,57 @@ namespace DxrScene
 
         // Upload on the scene queue. Cross-queue texture copies caused
         // hangs on RDNA3. BeginPacket waits for the slot before reuse.
-        static constexpr uint64_t TexRingSlotBytes = 32ull * 1024 * 1024;
-        ComPtr<ID3D12Resource> texUploadRing;
-        uint8_t* texUploadRingMapped = nullptr;
-        bool textureRingAttempted = false;
+        SceneUploadCursor uploadCursor;
+        uint32_t ringGeometryUploads = 0, stagedGeometryUploads = 0;
+        ComPtr<ID3D12Resource> sceneUploadRing;
+        uint8_t* sceneUploadRingMapped = nullptr;
+        bool uploadRingAttempted = false;
 
-        void EnsureTextureUploadRing()
+        void EnsureSceneUploadRing()
         {
-            if (textureRingAttempted) return;
-            textureRingAttempted = true;
+            if (uploadRingAttempted) return;
+            uploadRingAttempted = true;
             try
             {
-                auto ring = Buffer(TexRingSlotBytes * 3ull, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrTexRingUpload");
+                auto ring = Buffer(SceneUploadCursor::SlotBytes * SceneUploadCursor::Slots, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrSceneRingUpload");
                 D3D12_RANGE noRead{ 0, 0 };
                 void* p = nullptr;
                 if (SUCCEEDED(ring->Map(0, &noRead, &p)) && p)
                 {
-                    texUploadRing = std::move(ring);
-                    texUploadRingMapped = static_cast<uint8_t*>(p);
+                    sceneUploadRing = std::move(ring);
+                    sceneUploadRingMapped = static_cast<uint8_t*>(p);
                 }
             }
             catch (...) {}
+        }
+
+        struct UploadSlice
+        {
+            ID3D12Resource* buffer = nullptr;
+            uint8_t* data = nullptr;
+            uint64_t offset = 0;
+            bool temporary = false;
+
+            void Finish() const { if (temporary) buffer->Unmap(0,nullptr); }
+            D3D12_GPU_VIRTUAL_ADDRESS Address() const { return buffer->GetGPUVirtualAddress()+offset; }
+        };
+
+        template<uint64_t Alignment>
+        UploadSlice AllocateUpload(uint64_t bytes, const wchar_t* name, bool detailPage = false)
+        {
+            // Detail builds run on a different fence. Their resources must
+            // stay with the detail batch even if the scene ring has room.
+            if (!detailPage && sceneUploadRingMapped)
+                if (auto offset = uploadCursor.Reserve<Alignment>(packetIndex,bytes))
+                    return {sceneUploadRing.Get(),sceneUploadRingMapped+*offset,*offset,false};
+
+            auto owner = Buffer(bytes,true,D3D12_RESOURCE_STATE_GENERIC_READ,true,name);
+            const D3D12_RANGE noRead{0,0};
+            void* ptr = nullptr;
+            if (FAILED(owner->Map(0,&noRead,&ptr)) || !ptr) return {};
+            auto* buffer = owner.Get();
+            (detailPage ? detail.batch.retained : staging).push_back(std::move(owner));
+            return {buffer,static_cast<uint8_t*>(ptr),0,true};
         }
 
         ComPtr<ID3D12Resource> bottomScratch, dynamicUpload, dynamicScratch, normalPatchUpload;
@@ -1385,6 +1415,7 @@ namespace DxrScene
             }
             if (!spare[0].allocator && !spare[1].allocator) packetIndex = 0;
             packetDone = 0;
+            uploadCursor = {};
             staging.clear();
         }
         bool pressure = false;
@@ -1792,43 +1823,10 @@ namespace DxrScene
         {
             if (textureUploads.empty()) return;
 
-            EnsureTextureUploadRing();
-            const uint32_t ringSlot = packetIndex % 3u;
-            uint64_t ringCursor = 0;
+            EnsureSceneUploadRing();
             UINT mipCursor = 0;
-            auto allocTexUpload = [&](uint64_t bytes, ID3D12Resource*& outBuf, uint64_t& outOffset,
-                uint8_t*& outPtr, ComPtr<ID3D12Resource>& fallbackOwner) -> bool
-            {
-                if (texUploadRing && texUploadRingMapped)
-                {
-                    const uint64_t aligned = (ringCursor + 511ull) & ~511ull;
-                    if (aligned + bytes <= TexRingSlotBytes)
-                    {
-                        outBuf = texUploadRing.Get();
-                        outOffset = uint64_t(ringSlot) * TexRingSlotBytes + aligned;
-                        outPtr = texUploadRingMapped + outOffset;
-                        ringCursor = aligned + bytes;
-                        return true;
-                    }
-                }
-                fallbackOwner = Buffer(bytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrTexFallbackUpload");
-                const D3D12_RANGE noR{ 0, 0 };
-                void* p = nullptr;
-                if (FAILED(fallbackOwner->Map(0, &noR, &p)) || !p) return false;
-                outBuf = fallbackOwner.Get();
-                outOffset = 0;
-                outPtr = static_cast<uint8_t*>(p);
-                return true;
-            };
-
-            // Use this packet's fenced ring slot for metadata as well as
-            // the pixel footprints. Keep a staging resource if the ring failed.
-            ID3D12Resource* headers = nullptr;
-            uint64_t headerOffset = 0;
-            uint8_t* dst = nullptr;
-            ComPtr<ID3D12Resource> headerFallback;
-            if (!allocTexUpload(TextureTableBytes, headers, headerOffset, dst, headerFallback))
-                throw std::runtime_error("could not map texture metadata upload");
+            const auto headers = AllocateUpload<16>(TextureTableBytes,L"DxrTextureMetadata");
+            if (!headers.data) throw std::runtime_error("could not map texture metadata upload");
 
             TextureUpdates updates;
             for (const auto& entry : textureUploads)
@@ -1877,18 +1875,15 @@ namespace DxrScene
                 if (tex)
                 {
                     const TextureFootprints layout(device.Get(),desc,copies);
-                    ID3D12Resource* upload = nullptr;
-                    uint64_t uploadOffset = 0;
-                    uint8_t* mapped = nullptr;
-                    ComPtr<ID3D12Resource> fallback;
-                    if (layout.Fits(entry.bytes) && allocTexUpload(layout.bytes,upload,uploadOffset,mapped,fallback))
+                    const auto upload = layout.Fits(entry.bytes) ?
+                        AllocateUpload<D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT>(layout.bytes,L"DxrTexFallbackUpload") : UploadSlice{};
+                    if (upload.data)
                     {
-                        layout.Write(mapped,pixels);
-                        if (fallback) fallback->Unmap(0,nullptr);
-                        layout.Copy(list.Get(),tex.Get(),upload,uploadOffset);
+                        layout.Write(upload.data,pixels);
+                        upload.Finish();
+                        layout.Copy(list.Get(),tex.Get(),upload.buffer,upload.offset);
                         Transition(tex.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                         if (desc.MipLevels > copies) GenerateMips(tex.Get(),desc,viewFormat,mipCursor);
-                        if (fallback) staging.push_back(std::move(fallback));
                     }
                     else tex.Reset();
                 }
@@ -1917,10 +1912,10 @@ namespace DxrScene
                 std::memcpy(coverage[index].words,header.opacity,sizeof(header.opacity));
                 ++coverage[index].version;
                 const uint64_t at = uint64_t(index) * sizeof(header);
-                std::memcpy(dst + at,&header,sizeof(header));
+                std::memcpy(headers.data + at,&header,sizeof(header));
                 updates.Mark(index);
             }
-            if (headerFallback) headerFallback->Unmap(0, nullptr);
+            headers.Finish();
             bool transitioned = false;
             updates.ForEachSpan([&](uint32_t first, uint32_t count)
             {
@@ -1930,13 +1925,10 @@ namespace DxrScene
                     transitioned = true;
                 }
                 const uint64_t at = uint64_t(first) * sizeof(TextureMeta);
-                list->CopyBufferRegion(texturePool.Get(),at,headers,headerOffset + at,uint64_t(count)*sizeof(TextureMeta));
+                list->CopyBufferRegion(texturePool.Get(),at,headers.buffer,headers.offset+at,uint64_t(count)*sizeof(TextureMeta));
             });
             if (transitioned)
-            {
                 Transition(texturePool.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                if (headerFallback) staging.push_back(std::move(headerFallback));
-            }
         }
 
         ComPtr<ID3D12RootSignature> skinRoot;
@@ -2044,7 +2036,7 @@ namespace DxrScene
         // Uniform OMM indices need no persistent OMM array. Bound the entire UV
         // triangle, including every touched cell, and leave all mixed triangles
         // to the shader. Unknown-opaque preserves the full alpha test.
-        ComPtr<ID3D12Resource> UniformOpacity(const Protocol::Geometry& mesh,const uint8_t* data,uint32_t slot)
+        D3D12_GPU_VIRTUAL_ADDRESS UniformOpacity(const Protocol::Geometry& mesh,const uint8_t* data,uint32_t slot,bool detailPage)
         {
             const auto* indices=reinterpret_cast<const uint32_t*>(data+mesh.Vertices*12);
             const auto* uv=indices+mesh.Indices;
@@ -2081,13 +2073,11 @@ namespace DxrScene
                 ++known;
             }
             if (!known) return {};
-            auto upload=Buffer(count*4,true,D3D12_RESOURCE_STATE_GENERIC_READ,true,L"DxrOpacityUpload");
-            void* ptr=nullptr;
-            const D3D12_RANGE empty{0,0};
-            Check(upload->Map(0,&empty,&ptr),"could not map opacity indices");
-            std::memcpy(ptr,values.data(),count*4);
-            upload->Unmap(0,nullptr);
-            return upload;
+            const auto upload = AllocateUpload<16>(count*4ull,L"DxrOpacityUpload",detailPage);
+            if (!upload.data) return 0; // keep shader coverage
+            std::memcpy(upload.data,values.data(),count*4ull);
+            upload.Finish();
+            return upload.Address();
         }
 #endif
 
@@ -2136,13 +2126,12 @@ namespace DxrScene
             D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC linkage{};
             if (hardwareOpacity && cutout && !dynamic && !emissive && !storefront && hasUvs)
                 if (const auto it=opacitySlots.find(mesh.Id);it!=opacitySlots.end())
-                    if (auto indices=UniformOpacity(mesh,data,it->second))
+                    if (auto indices=UniformOpacity(mesh,data,it->second,detailPage))
                     {
                         opacitySlot=it->second;
                         inputs=&triangles;
                         linkage.OpacityMicromapIndexFormat=DXGI_FORMAT_R32_UINT;
-                        linkage.OpacityMicromapIndexBuffer={indices->GetGPUVirtualAddress(),4};
-                        staging.push_back(std::move(indices));
+                        linkage.OpacityMicromapIndexBuffer={indices,4};
                         geometry.Type=D3D12_RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES;
                         geometry.OmmTriangles={&triangles,&linkage};
                         build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DISABLE_OMMS;
@@ -2294,12 +2283,15 @@ namespace DxrScene
             const uint8_t* palette = nullptr;
             const uint8_t* bindWeights = nullptr;
             const UINT64 paletteOffset = (bindBytes + 15) & ~UINT64(15);
-            auto upload = Buffer(dynamic ? paletteOffset + mesh.Reserved * 48 : vertexBytes + indexBytes,
-                true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrBlasUpload");
-            void* mapped = nullptr;
-            const D3D12_RANGE noRead{ 0, 0 };
-            Check(upload->Map(0, &noRead, &mapped), "could not map geometry upload");
-            auto dst = static_cast<uint8_t*>(mapped);
+            const auto upload = AllocateUpload<16>(dynamic ? paletteOffset + mesh.Reserved * 48 : vertexBytes + indexBytes,
+                L"DxrBlasUpload",detailPage);
+            if (!upload.data) throw std::runtime_error("could not map geometry upload");
+            if (!detailPage)
+            {
+                if (upload.temporary) ++stagedGeometryUploads;
+                else ++ringGeometryUploads;
+            }
+            auto* dst = upload.data;
             if (dynamic)
             {
                 const auto bindNormals = data + vertexBytes + indexBytes + uint64_t(mesh.Vertices)*4*(int(hasUvs)+int(hasColors));
@@ -2314,7 +2306,7 @@ namespace DxrScene
                 std::memcpy(dst + paletteOffset, palette, mesh.Reserved * 48);
             }
             else std::memcpy(dst, data, vertexBytes + indexBytes);
-            upload->Unmap(0, nullptr);
+            upload.Finish();
             ComPtr<ID3D12Resource> persistentVb, persistentIb;
             auto vertexState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             if (dynamic)
@@ -2323,9 +2315,9 @@ namespace DxrScene
                 if (persistentVb) persistentVb->SetName(L"DxrDynVb");
                 persistentIb = Buffer(bindBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
                 if (persistentIb) persistentIb->SetName(L"DxrDynBindIb");
-                list->CopyBufferRegion(persistentIb.Get(), 0, upload.Get(), 0, bindBytes);
+                list->CopyBufferRegion(persistentIb.Get(), 0, upload.buffer, upload.offset, bindBytes);
                 Transition(persistentIb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                const SkinDispatch bind{persistentIb.Get(),persistentVb.Get(),upload->GetGPUVirtualAddress()+paletteOffset,
+                const SkinDispatch bind{persistentIb.Get(),persistentVb.Get(),upload.Address()+paletteOffset,
                     mesh.Vertices,mesh.Indices,(mesh.Flags & Protocol::GeometryFlags::Deform) ? 0u : mesh.Reserved,poseFlags,D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
                 vertexState = SkinBatch(&bind,1);
                 inputs->VertexBuffer.StartAddress = persistentVb->GetGPUVirtualAddress();
@@ -2333,8 +2325,8 @@ namespace DxrScene
             }
             else
             {
-                inputs->VertexBuffer.StartAddress = upload->GetGPUVirtualAddress();
-                inputs->IndexBuffer = upload->GetGPUVirtualAddress() + vertexBytes;
+                inputs->VertexBuffer.StartAddress = upload.Address();
+                inputs->IndexBuffer = inputs->VertexBuffer.StartAddress + vertexBytes;
             }
 
             const uint64_t scratchCapacity = bottomScratch ? bottomScratch->GetDesc().Width : 0;
@@ -2356,7 +2348,6 @@ namespace DxrScene
             {
                 detail.batch.list->BuildRaytracingAccelerationStructure(&build,0,nullptr);
                 detail.batch.retained.push_back(std::move(pageScratch));
-                detail.batch.retained.push_back(std::move(upload));
             }
             else if (emitCompact)
             {
@@ -2374,11 +2365,7 @@ namespace DxrScene
             }
             else
                 list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
-            if (!detailPage)
-            {
-                Barrier(bottomScratch.Get());
-                staging.push_back(std::move(upload));
-            }
+            if (!detailPage) Barrier(bottomScratch.Get());
             Bottom entry{};
             entry.sourceFlags = mesh.Flags;
             entry.result = std::move(result);
@@ -2721,7 +2708,7 @@ namespace DxrScene
             };
             const auto scratch = bytes(topScratch) + bytes(subsetScratch) + bytes(bottomScratch) + bytes(dynamicScratch);
             const auto tables = bytes(top) + bytes(metaBuffer) + bytes(subsets[0]) + bytes(subsets[1]) + bytes(shadowTop) + bytes(compactInstances);
-            auto uploads = bytes(texUploadRing) + bytes(normalPatchUpload) + bytes(dynamicUpload) + bytes(instances) + bytes(metaUpload);
+            auto uploads = bytes(sceneUploadRing) + bytes(normalPatchUpload) + bytes(dynamicUpload) + bytes(instances) + bytes(metaUpload);
             uint64_t transient = 0;
             for (const auto& r : staging) transient += bytes(r);
             for (const auto& p : spare)
@@ -2736,6 +2723,9 @@ namespace DxrScene
             if (now < nextLog) return;
             if (textures.unknown || pendingUnknown)
                 log("DXR texture allocation size missing for %u textures, scene estimate incomplete",textures.unknown+pendingUnknown);
+            if (ringGeometryUploads || stagedGeometryUploads)
+                log("DXR BLAS uploads: %u in scene ring, %u temporary buffers",ringGeometryUploads,stagedGeometryUploads);
+            ringGeometryUploads = stagedGeometryUploads = 0;
             if (failedTextureUploads)
             {
                 log("DXR texture upload failures: %u slots cleared",failedTextureUploads);

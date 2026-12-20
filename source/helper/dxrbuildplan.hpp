@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <vector>
 
 // CPU decisions shared by the live and offline DXR scene builders.
@@ -19,6 +20,25 @@ namespace DxrScene
         constexpr uint64_t reserve = 256ull << 20;
         return !busy && sceneBytes && headroom >= reserve && headroom - reserve >= sceneBytes;
     }
+
+    // BeginPacket retires the allocator fence before resetting this cursor.
+    // The slot belongs to a packet, independent of the displayed frame number.
+    struct SceneUploadCursor
+    {
+        static constexpr uint64_t SlotBytes = 32ull << 20;
+        static constexpr uint32_t Slots = 3;
+        uint64_t used = 0;
+
+        template<uint64_t Alignment>
+        std::optional<uint64_t> Reserve(uint32_t slot, uint64_t bytes)
+        {
+            static_assert(std::has_single_bit(Alignment) && SlotBytes % Alignment == 0);
+            const uint64_t start = (used+Alignment-1) & ~(Alignment-1);
+            if (slot >= Slots || !bytes || bytes > SlotBytes-start) return {};
+            used = start+bytes;
+            return slot*SlotBytes+start;
+        }
+    };
 
     // Texture slots are one-based in instance records. A committed texture
     // includes the driver's layout and alignment even for a single BC block.
