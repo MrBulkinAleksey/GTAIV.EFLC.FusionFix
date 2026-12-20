@@ -299,7 +299,6 @@ uniform float4 vec4WaterPlane;  // water plane in reconstruction space, (normal.
 uniform float fWaterBlur;       // reflection blur radius in pixels at max ray distance
 uniform float fWaterNormalStrength; // ripple slope multiplier, 0 gives a flat mirror
 uniform float4 vec4WaterRings;      // the rain's rings: strength, seconds, fade with distance (scale, offset); 0 none
-uniform float fUseWaterMask;        // 1 limits the water pass to pixels the game drew water on
 
 uniform float4 vec4WaterToView[3];
 uniform float4 vec4WaterWorldX;
@@ -1572,12 +1571,9 @@ float4 WaterSample(float2 uv, float2 vPos, bool traceSSR, out float4 guide)
     guide = 0.0;
     // The water plane extends under everything, including tunnels below water level, so
     // only reflect where the game actually drew water this frame.
-    if (fUseWaterMask > 0.0)
-    {
-        float3 diff = abs(tex2Dlod(PostWaterTex, float4(uv, 0, 0)).rgb - tex2Dlod(PreWaterTex, float4(uv, 0, 0)).rgb);
-        if (max(diff.r, max(diff.g, diff.b)) < 1e-4)
-            return 0.0;
-    }
+    float3 diff = abs(tex2Dlod(PostWaterTex, float4(uv, 0, 0)).rgb - tex2Dlod(PreWaterTex, float4(uv, 0, 0)).rgb);
+    if (max(diff.r, max(diff.g, diff.b)) < 1e-4)
+        return 0.0;
 
     float3 dir = float3((vPos + 0.5f) * vec4ProjInfo.xy + vec4ProjInfo.zw, 1.0);
 
@@ -1626,10 +1622,11 @@ void WaterCapture_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS,
     scene = float4(r.rgb * r.a, r.a);
 }
 
-void WaterGuide_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS,
-                   out float4 scene : COLOR0, out float4 guide : COLOR1)
+float4 WaterGuide_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
-    scene = WaterSample(uv, vPos, false, guide);
+    float4 guide;
+    WaterSample(uv, vPos, false, guide);
+    return guide;
 }
 
 // SSR debug view (graphics menu). Built right after the SSR pass, while the G-buffer is intact,

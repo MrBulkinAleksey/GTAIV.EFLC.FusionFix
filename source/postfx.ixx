@@ -2004,9 +2004,8 @@ private:
         const bool mainScene = !bDeviceLost &&
                                ((R.SSREnabled() && R.fSSRWaterIntensity > 0.0f) || rtWater) && R.SSREffect &&
                                !R.bWaterDoneThisFrame &&
-                               (rtWater ? RenderSkip::ShouldCaptureWater() : RenderSkip::WaterPixelsSeen() != 0) &&
-                               RenderTargetIsScreenSized();
-        R.bWaterMaskCaptured = mainScene && CopyRenderTargetToWaterMask(0);
+                               (rtWater ? RenderSkip::ShouldCaptureWater() : RenderSkip::WaterPixelsSeen() != 0);
+        auto* beforeTarget = mainScene ? BeginWaterMask(pProfileDevice) : nullptr;
         ProfilerMark(pProfileDevice, kProfWaterGame, true);
         // The water seen, for WaterReflectionWhenSeen: the game's own draws alone
         const uint32_t beforeWater = RenderSkip::DrawCount();
@@ -2016,15 +2015,15 @@ private:
         ProfilerMark(pProfileDevice, kProfWaterGame, false);
         // Visibility can lag a camera cut. If this call submitted no draws,
         // skip the second copy and leave a later water call eligible.
-        if (mainScene && (!rtWater || !beforeWater || RenderSkip::DrawCount() != beforeWater))
+        if (beforeTarget && (!beforeWater || RenderSkip::DrawCount() != beforeWater))
         {
             auto pDevice = rage::grcDevice::GetD3DDevice();
             ProfilerMark(pDevice, kProfWater, true);
-            RenderWaterReflections();
+            RenderWaterReflections(beforeTarget);
             ProfilerMark(pDevice, kProfWater, false);
             R.bWaterDoneThisFrame = true;
         }
-        R.bWaterMaskCaptured = false;
+        SAFE_RELEASE(beforeTarget);
     }
 
     static inline thread_local bool bInsteadDrawPrimitiveFog = false;

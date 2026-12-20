@@ -135,6 +135,8 @@ export void UpdateReflectionWaterLevel()
 static constexpr RenderStateValue kWaterSSRRenderStates[] =
 {
     { D3DRS_ZENABLE,          FALSE },
+    { D3DRS_SCISSORTESTENABLE, FALSE },
+    { D3DRS_SRGBWRITEENABLE,   FALSE },
     { D3DRS_ZWRITEENABLE,     FALSE },
     { D3DRS_ALPHATESTENABLE,  FALSE },
     { D3DRS_STENCILENABLE,    FALSE },
@@ -150,59 +152,48 @@ static constexpr RenderStateValue kWaterSSRRenderStates[] =
     { D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE },
 };
 
-// Copies the bound render target into WaterMaskTex[index], (re)creating both copies in
-// its size and format when needed.
-export bool CopyRenderTargetToWaterMask(int index)
+static bool CopyWaterColour(IDirect3DDevice9* device, IDirect3DSurface9* source, int index)
 {
-    auto& R = PostFxResources;
-    IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
-    IDirect3DSurface9* rt = nullptr;
-    if (!pDevice || FAILED(pDevice->GetRenderTarget(0, &rt)) || !rt)
-        return false;
-
-    D3DSURFACE_DESC desc = {};
-    rt->GetDesc(&desc);
-    if (R.WaterMaskTex[0] && (desc.Width != R.WaterMaskDesc.Width || desc.Height != R.WaterMaskDesc.Height ||
-        desc.Format != R.WaterMaskDesc.Format))
-        R.ReleaseWaterMask();
-
-    bool ok = true;
-    for (int i = 0; i < 2 && ok; ++i)
-    {
-        if (!R.WaterMaskTex[i])
-            ok = SUCCEEDED(RealDevice(pDevice)->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, desc.Format,
-                                                  D3DPOOL_DEFAULT, &R.WaterMaskTex[i], nullptr));
-    }
-    if (ok)
-    {
-        R.WaterMaskDesc = desc;
-        IDirect3DSurface9* dst = nullptr;
-        ok = SUCCEEDED(R.WaterMaskTex[index]->GetSurfaceLevel(0, &dst)) &&
-             SUCCEEDED(pDevice->StretchRect(rt, nullptr, dst, nullptr, D3DTEXF_NONE));
-        SAFE_RELEASE(dst);
-    }
-    else
-    {
-        R.ReleaseWaterMask();
-    }
-
-    SAFE_RELEASE(rt);
+    auto* texture = PostFxResources.WaterMaskTex[index];
+    IDirect3DSurface9* target = nullptr;
+    const bool ok = texture && SUCCEEDED(texture->GetSurfaceLevel(0, &target)) &&
+                    SUCCEEDED(device->StretchRect(source, nullptr, target, nullptr, D3DTEXF_NONE));
+    SAFE_RELEASE(target);
     return ok;
 }
 
-// Whether the bound render target is the size of the screen, as the main scene's is.
-export bool RenderTargetIsScreenSized()
+// Keep the source alive across the game's water draw. A second view can
+// have the same size, but cannot supply the other half of the mask.
+export IDirect3DSurface9* BeginWaterMask(IDirect3DDevice9* device)
 {
     auto& R = PostFxResources;
-    IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
-    IDirect3DSurface9* rt = nullptr;
-    if (!pDevice || !R.SSRSurf || FAILED(pDevice->GetRenderTarget(0, &rt)) || !rt)
-        return false;
-    D3DSURFACE_DESC desc = {}, screen = {};
-    rt->GetDesc(&desc);
-    R.SSRSurf->GetDesc(&screen);
-    SAFE_RELEASE(rt);
-    return desc.Width == RenderScale::ToRenderWidth(screen.Width) && desc.Height == RenderScale::ToRenderHeight(screen.Height);
+    IDirect3DSurface9* source = nullptr;
+    if (!device || !R.SSRSurf || FAILED(device->GetRenderTarget(0, &source)) || !source)
+        return nullptr;
+    D3DSURFACE_DESC desc{}, screen{};
+    if (FAILED(source->GetDesc(&desc)) || FAILED(R.SSRSurf->GetDesc(&screen)) ||
+        desc.Width != RenderScale::ToRenderWidth(screen.Width) || desc.Height != RenderScale::ToRenderHeight(screen.Height))
+    {
+        source->Release();
+        return nullptr;
+    }
+
+    if (desc.Width != R.WaterMaskDesc.Width || desc.Height != R.WaterMaskDesc.Height || desc.Format != R.WaterMaskDesc.Format)
+        R.ReleaseWaterMask();
+    for (auto& texture : R.WaterMaskTex)
+    {
+        if (!texture && FAILED(RealDevice(device)->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,
+                                                                 desc.Format, D3DPOOL_DEFAULT, &texture, nullptr)))
+        {
+            R.ReleaseWaterMask();
+            source->Release();
+            return nullptr;
+        }
+    }
+    R.WaterMaskDesc = desc;
+    if (CopyWaterColour(device, source, 0)) return source;
+    source->Release();
+    return nullptr;
 }
 
 // The rain's rings on open water (water_rain_rings.patch, c178), set right before the water is
@@ -234,15 +225,16 @@ export void SetWaterRainRings()
         real->SetPixelShaderConstantF(178, c178.data(), 1);
 }
 
-export void RenderWaterReflections()
+export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
 {
     auto& R = PostFxResources;
 
     R.waterGuideFrame = 0;
     const bool capture = R.RTWaterFlags() && TemporalAA::UsesRayTracingBridge();
     const bool history = R.bSSRHistoryThisFrame || FrameHistory::CanReproject(R.nSSRHistoryFrame);
+    auto* depth = LightingDepth();
     const bool ssr = history && R.SSREnabled() && R.bSSRReprojValid && R.fSSRWaterIntensity > 0.0f;
-    if ((!capture && !ssr) || !R.SSREffect || !R.mDepthRT || !R.SSRHistoryTex)
+    if ((!capture && !ssr) || !R.SSREffect || !R.SSREffectHandles.techSSRWater || !depth || (ssr && !R.SSRHistoryTex))
         return;
 
     IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
@@ -261,6 +253,15 @@ export void RenderWaterReflections()
     if (viewInv.m[3][2] <= waterLevel)
         return;
 
+    IDirect3DSurface9* afterWater = nullptr;
+    const bool sameTarget = SUCCEEDED(pDevice->GetRenderTarget(0, &afterWater)) && afterWater && afterWater == beforeWater;
+    SAFE_RELEASE(afterWater);
+    if (!sameTarget || !CopyWaterColour(pDevice, beforeWater, 1))
+    {
+        if (capture) ++R.waterGuideFailures;
+        return;
+    }
+
     D3DMATRIX proj = *(D3DMATRIX*)vp->mProjectionMatrix;
     const float axisSign[3] = { -1.0f, 1.0f, (proj._34 < 0.0f) ? -1.0f : 1.0f };
 
@@ -269,39 +270,43 @@ export void RenderWaterReflections()
                       viewInv.m[2][2] * axisSign[2],
                       viewInv.m[3][2] - waterLevel);
 
-    float width = float(RenderScale::ToRenderWidth(uint32_t(vp->mWidth)));
-    float height = float(RenderScale::ToRenderHeight(uint32_t(vp->mHeight)));
+    const float width = float(R.WaterMaskDesc.Width);
+    const float height = float(R.WaterMaskDesc.Height);
 
     auto& h = R.SSREffectHandles;
     ID3DXEffect* effect = R.SSREffect;
 
-    effect->SetTexture(h.DepthTex2D, LightingDepth());
-    effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture);
-    BindMotionVectors(effect, ssr && !R.bSSRHistoryThisFrame);
-    effect->SetTexture(h.SkinIDTex2D, R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr);
-
+    effect->SetTexture(h.DepthTex2D, depth);
     SetTargetSize(effect, h, proj, width, height);
     SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip);
 
-    // The history and its depth come from one fog pass, this frame's if it already ran.
-    if (R.bSSRHistoryThisFrame)
+    if (ssr)
     {
-        D3DXMATRIX viewProj;
-        MatrixMultiply(viewProj, *(const D3DXMATRIX*)vp->mViewMatrix, *(const D3DXMATRIX*)vp->mProjectionMatrix);
-        D3DXVECTOR4 rows[4];
-        ViewToClipRows(vp, viewProj, rows);
-        effect->SetVectorArray(h.vec4ViewToPrevClip, rows, 4);
-    }
-    else
-        effect->SetVectorArray(h.vec4ViewToPrevClip, R.SSRReprojRows, 4);
-    effect->SetVector(h.vec4WaterPlane, &plane);
-    BindHistoryDepth(effect, h, R.bSSRHistoryThisFrame);
+        effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture);
+        BindMotionVectors(effect, !R.bSSRHistoryThisFrame);
+        effect->SetTexture(h.SkinIDTex2D, R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr);
 
-    // Without both copies the pass falls back to the whole water plane.
-    const bool waterMask = R.bWaterMaskCaptured && CopyRenderTargetToWaterMask(1);
-    effect->SetTexture(h.PreWaterTex2D, waterMask ? R.WaterMaskTex[0] : nullptr);
-    effect->SetTexture(h.PostWaterTex2D, waterMask ? R.WaterMaskTex[1] : nullptr);
-    effect->SetFloat(h.fUseWaterMask, waterMask ? 1.0f : 0.0f);
+        // The history and its depth come from one fog pass, this frame's if it already ran.
+        if (R.bSSRHistoryThisFrame)
+        {
+            D3DXMATRIX viewProj;
+            MatrixMultiply(viewProj, *(const D3DXMATRIX*)vp->mViewMatrix, *(const D3DXMATRIX*)vp->mProjectionMatrix);
+            D3DXVECTOR4 rows[4];
+            ViewToClipRows(vp, viewProj, rows);
+            effect->SetVectorArray(h.vec4ViewToPrevClip, rows, 4);
+        }
+        else
+            effect->SetVectorArray(h.vec4ViewToPrevClip, R.SSRReprojRows, 4);
+        BindHistoryDepth(effect, h, R.bSSRHistoryThisFrame);
+        effect->SetFloat(h.fMaxDistance, R.fSSRMaxDistance);
+        effect->SetFloat(h.fThickness, R.fSSRThickness);
+        effect->SetFloat(h.fEdgeFade, R.fSSREdgeFade);
+        effect->SetFloat(h.fWaterIntensity, R.fSSRWaterIntensity);
+        effect->SetFloat(h.fWaterBlur, R.fSSRWaterBlur);
+    }
+    effect->SetVector(h.vec4WaterPlane, &plane);
+    effect->SetTexture(h.PreWaterTex2D, R.WaterMaskTex[0]);
+    effect->SetTexture(h.PostWaterTex2D, R.WaterMaskTex[1]);
 
     D3DXVECTOR4 toView[3];
     WorldToViewRows(vp, toView);
@@ -312,20 +317,13 @@ export void RenderWaterReflections()
     effect->SetVector(h.vec4WaterWorldX, &worldX);
     effect->SetVector(h.vec4WaterWorldY, &worldY);
 
-    effect->SetFloat(h.fMaxDistance, R.fSSRMaxDistance);
-    effect->SetFloat(h.fThickness, R.fSSRThickness);
-    effect->SetFloat(h.fEdgeFade, R.fSSREdgeFade);
-    effect->SetFloat(h.fWaterIntensity, R.fSSRWaterIntensity);
-    effect->SetFloat(h.fWaterBlur, R.fSSRWaterBlur);
-
     // Put back in the reverse order as the function ends; the reflection draws into the target it found.
     SavedVertexInput savedVertexInput(pDevice);
-    SavedTargets savedTargets(pDevice, false);
+    SavedTargets savedTargets(pDevice, !ssr);
 
-    pDevice->SetDepthStencilSurface(nullptr);
-    pDevice->SetStreamSource(0, nullptr, 0, 0);
-    pDevice->SetVertexDeclaration(nullptr);
-    pDevice->SetFVF(kScreenVertexFVF);
+    if (FAILED(pDevice->SetDepthStencilSurface(nullptr)) || FAILED(pDevice->SetStreamSource(0, nullptr, 0, 0)) ||
+        FAILED(pDevice->SetVertexDeclaration(nullptr)) || FAILED(pDevice->SetFVF(kScreenVertexFVF)))
+        return;
 
     const ScreenQuad screenQuad = ScreenQuad::Full(width, height);
 
@@ -352,55 +350,54 @@ export void RenderWaterReflections()
 
     // The shaders back on both devices, D3DX saves nothing (see SavedShaders); the rest is saved above
     SavedShaders shaders(pDevice);
-    effect->SetTechnique(h.techSSRWater);
-    if (FAILED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE))) return;
-    auto draw = [&](UINT pass)
-    {
-        if (FAILED(effect->BeginPass(pass))) return false;
-        const bool ok = SUCCEEDED(effect->CommitChanges());
-        BindEffectSamplers(pDevice, effect);
-        const bool drawn = ok && SUCCEEDED(screenQuad.Draw(pDevice));
-        effect->EndPass();
-        return drawn;
-    };
-
-    // Never trace the fallback plane through a tunnel when either mask copy failed.
+    if (FAILED(effect->SetTechnique(h.techSSRWater)) || FAILED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE))) return;
     bool captured = false;
-    if (capture && waterMask && passes >= 3)
+    if (capture && passes >= 3)
     {
         const auto& desc = R.WaterMaskDesc;
         if (!R.WaterGuide)
             RealDevice(pDevice)->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,
                 D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &R.WaterGuide, nullptr);
-        IDirect3DSurface9 *guide = nullptr, *old = nullptr;
-        if (R.WaterGuide && SUCCEEDED(R.WaterGuide->GetSurfaceLevel(0, &guide)) &&
-            SUCCEEDED(pDevice->ColorFill(guide, nullptr, 0)))
+        IDirect3DSurface9* guide = nullptr;
+        if (R.WaterGuide && SUCCEEDED(R.WaterGuide->GetSurfaceLevel(0, &guide)))
         {
-            pDevice->GetRenderTarget(1, &old);
-            if (SUCCEEDED(pDevice->SetRenderTarget(1, guide)))
+            if (ssr)
             {
-                static constexpr RenderStateValue captureStates[] = {
-                    { D3DRS_SRCBLEND, D3DBLEND_ONE }, { D3DRS_COLORWRITEENABLE1, 15 }
-                };
-                AppliedRenderStates captureState(pDevice, captureStates);
-                captured = draw(ssr ? 1u : 2u);
-                pDevice->SetRenderTarget(1, old);
-                if (captured)
+                // Both MRTs share the same blend mode. Premultiplied water
+                // overlays the scene and the guide blends over zero.
+                static constexpr RenderStateValue hybrid[] = { { D3DRS_SRCBLEND, D3DBLEND_ONE } };
+                AppliedRenderStates blend(pDevice, hybrid);
+                if (SUCCEEDED(pDevice->ColorFill(guide, nullptr, 0)))
                 {
-                    const auto& view = FrameHistory::Current();
-                    R.waterGuideFrame = view.Valid ? FrameHistory::Frame() : 0;
-                    memcpy(R.waterGuideCamera, &view.ViewProjectionNoJitter._11, sizeof(R.waterGuideCamera));
+                    SecondTarget second(pDevice, guide);
+                    captured = second && DrawBoundEffectPass(pDevice, effect, 1, screenQuad);
                 }
             }
+            else
+            {
+                // GuideOnly writes every pixel, including zero outside water.
+                // No scene colour traffic or clear is needed.
+                static constexpr RenderStateValue direct[] = {
+                    { D3DRS_ALPHABLENDENABLE, FALSE }, { D3DRS_COLORWRITEENABLE, 0xF }
+                };
+                AppliedRenderStates overwrite(pDevice, direct);
+                captured = SUCCEEDED(pDevice->SetRenderTarget(0, guide)) && DrawBoundEffectPass(pDevice, effect, 2, screenQuad);
+            }
         }
-        SAFE_RELEASE(old);
         SAFE_RELEASE(guide);
     }
+    if (ssr && !captured && passes) DrawBoundEffectPass(pDevice, effect, 0, screenQuad);
+    if (FAILED(effect->End())) captured = false;
     if (capture)
     {
-        if (captured) ++R.waterGuideCaptures;
-        else ++R.waterGuideFailures;
+        const auto& view = FrameHistory::Current();
+        if (captured && view.Valid)
+        {
+            R.waterGuideFrame = FrameHistory::Frame();
+            memcpy(R.waterGuideCamera, &view.ViewProjectionNoJitter._11, sizeof(R.waterGuideCamera));
+            ++R.waterGuideCaptures;
+        }
+        else
+            ++R.waterGuideFailures;
     }
-    if (ssr && !captured) draw(0);
-    effect->End();
 }

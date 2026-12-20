@@ -347,7 +347,6 @@ public:
         return flags;
     }
     D3DSURFACE_DESC WaterMaskDesc = {};
-    bool bWaterMaskCaptured = false;
     bool bWaterDoneThisFrame = false; // reset by the SSR pass, which runs before any water
     void ReleaseWaterMask()
     {
@@ -356,7 +355,6 @@ public:
         SAFE_RELEASE(WaterMaskTex[0]);
         SAFE_RELEASE(WaterMaskTex[1]);
         WaterMaskDesc = {};
-        bWaterMaskCaptured = false;
     }
     struct
     {
@@ -364,7 +362,7 @@ public:
         D3DXHANDLE DepthTex2D, HistoryTex2D, SpecularTex2D, SurfaceTex2D;
         D3DXHANDLE NormalTex2D, SSRResultTex2D, DebugTex2D, fDebugMode, techSSRDebug, techSSRDebugCopy;
         D3DXHANDLE fUseGBufferNormals;
-        D3DXHANDLE PreWaterTex2D, PostWaterTex2D, fUseWaterMask, PrevDepthTex2D, fUsePrevDepth, vec2PrevDepthRange;
+        D3DXHANDLE PreWaterTex2D, PostWaterTex2D, PrevDepthTex2D, fUsePrevDepth, vec2PrevDepthRange;
         D3DXHANDLE fDenoiseRadius, fDenoiseSSROnly, techSSRDenoise, fPassThinObjects, fStepJitter, fTowardCamera, fReflectionBlur, fDistanceFade, fFallback, fNeighbourFill, fFillMinDistance, fSpreadRadius, fVehicleScale;
         D3DXHANDLE vec4SunView, fCSLength, fCSThickness, fCSMaxViewDistance, fCSIntensity, fCSGrassGloss, techContactShadows;
         D3DXHANDLE techContactTemporal, vec2NoiseOffset, techContactUpsample;
@@ -1869,7 +1867,6 @@ public:
                 h.fUseGBufferNormals = SSREffect->GetParameterByName(nullptr, "fUseGBufferNormals");
                 h.PreWaterTex2D = SSREffect->GetParameterByName(nullptr, "PreWaterTex2D");
                 h.PostWaterTex2D = SSREffect->GetParameterByName(nullptr, "PostWaterTex2D");
-                h.fUseWaterMask = SSREffect->GetParameterByName(nullptr, "fUseWaterMask");
                 h.fDenoiseRadius = SSREffect->GetParameterByName(nullptr, "fDenoiseRadius");
                 h.fDenoiseSSROnly = SSREffect->GetParameterByName(nullptr, "fDenoiseSSROnly");
                 h.fPassThinObjects = SSREffect->GetParameterByName(nullptr, "fPassThinObjects");
