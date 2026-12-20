@@ -486,6 +486,7 @@ namespace DxrScene
                 return textures.Find(slot) != 0;
             });
         }
+        bool HasTexture(uint32_t slot) const { return textures.Find(slot) != 0; }
         ID3D12Resource* BindlessTexture(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessTextures[i].Get() : nullptr; }
         DXGI_FORMAT BindlessFormat(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessFormats[i] : DXGI_FORMAT_R8G8B8A8_UNORM; }
         uint32_t BindlessVersion() const { return bindlessVersion; }
@@ -778,10 +779,10 @@ namespace DxrScene
         struct GroupUpdates { uint32_t instances{},moving{},triangles{},pages{}; };
         std::array<GroupUpdates,5> changedGroups{};
         uint32_t staticReject = 0;
-        // Only diffuse bindings participate in the static coverage map,
-        // opacity micromaps and resident metadata's missing-texture fallback.
-        std::bitset<Protocol::MaxTextureSlots> staticDiffuse;
-        bool staticDiffuseChanged = false;
+        // Rebuild static metadata when a referenced texture is replaced,
+        // including a failed upload or recovery of an auxiliary map.
+        std::bitset<Protocol::MaxTextureSlots> staticTextures;
+        bool staticTexturesChanged = false;
         mutable bool gridCached = false;
         mutable float gridXY[2]{};
         mutable uint32_t geometryCells[256]{};
@@ -1837,7 +1838,7 @@ namespace DxrScene
                     }
                 }
                 else ++failedTextureUploads;
-                staticDiffuseChanged |= staticDiffuse[index];
+                staticTexturesChanged |= staticTextures[index];
                 RetireResource(std::move(bindlessTextures[index]));
                 bindlessFormats[index] = tex ? desc.Format : DXGI_FORMAT_UNKNOWN;
                 bindlessTextures[index] = std::move(tex);
@@ -3083,7 +3084,7 @@ namespace DxrScene
             if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase);
             Barrier(nullptr);
             UploadAtlas();
-            staticDiffuseChanged = false;
+            staticTexturesChanged = false;
             UploadTextures();
             QueryPerformanceCounter(&stages.textures);
             opacitySlots.clear();
@@ -3217,12 +3218,12 @@ namespace DxrScene
             // Compaction can move a BLAS without changing its mesh ID. A
             // texture delta can invalidate coverage without changing a slot.
             const bool sameOrdering = options.stableSlots == !slotOrder.empty();
-            const bool motion = motionPacket && sameOrdering && !evicted && !staticDiffuseChanged && !newBottoms && !pageUpload &&
+            const bool motion = motionPacket && sameOrdering && !evicted && !staticTexturesChanged && !newBottoms && !pageUpload &&
                 dynamic <= total && comparable && previousDynamicCount == dynamic &&
                 std::all_of(prefixBegin,fixed,dense);
             const bool ordered = options.stableSlots;
             staticReject = unsigned(!shared->MotionOnly) | (unsigned(!sameLayout)<<1) |
-                (unsigned(evicted)<<2) | (unsigned(staticDiffuseChanged)<<3) |
+                (unsigned(evicted)<<2) | (unsigned(staticTexturesChanged)<<3) |
                 (unsigned(newBottoms!=0)<<4) | (unsigned(pageUpload)<<5) |
                 (unsigned(!comparable)<<6) | (unsigned(previousDynamicCount!=dynamic)<<7) |
                 (unsigned(!sameOrdering || !sameKeys)<<8);
@@ -3238,7 +3239,7 @@ namespace DxrScene
                 geometryChanged = !tail.Matches(compareTail);
                 const bool sameTail = ordered && oldSize == total && previousDynamicCount == dynamic &&
                     total > dynamic && !geometryChanged;
-                reuseStatic = sameKeys && sameTail && comparable && !newBottoms && !pageUpload && !staticDiffuseChanged && !evicted &&
+                reuseStatic = sameKeys && sameTail && comparable && !newBottoms && !pageUpload && !staticTexturesChanged && !evicted &&
                     !(disabled & (Protocol::PerfDisable::StableVisibility | Protocol::PerfDisable::EmitterGeometry)) &&
                     std::all_of(prefixBegin,fixed,dense);
                 if (ordered)
@@ -3250,7 +3251,7 @@ namespace DxrScene
                     {
                         // Footprints are independent of slot IDs and actor order.
                         // Recheck descriptors and material bindings even on a hit.
-                        reuseFootprints = sameKeys && sameLayout && !staticDiffuseChanged &&
+                        reuseFootprints = sameKeys && sameLayout && !staticTexturesChanged &&
                             !newBottoms && !pageUpload && !evicted && placedInstances + previousStaticPins == oldSize;
                         MoveWorldSlots(slotOrder,slotKeys,previousDynamicCount,dynamic);
                         ++shiftedTails;
@@ -3338,7 +3339,7 @@ namespace DxrScene
                 staticStorefronts = staticEmissives = 0;
                 if (!reuseFootprints)
                 {
-                    staticDiffuse.reset();
+                    staticTextures.reset();
                     footprints.clear();
                     fixedReceivers.valid=false;
                     gridCached = false;
@@ -3396,11 +3397,27 @@ namespace DxrScene
                     box.key = 2166136261u;
                     for (auto word : std::bit_cast<std::array<uint32_t,sizeof(instance)/4>>(physical))
                         box.key = (box.key ^ word)*16777619u;
-                    if (instance.DiffuseTextureSlot && instance.DiffuseTextureSlot <= coverage.size())
+                    // A missing map can arrive after this static placement.
+                    // Track its slot even when it cannot be bound yet.
+                    auto track = [&](uint32_t slot)
                     {
-                        staticDiffuse.set(instance.DiffuseTextureSlot-1);
-                        box.key ^= coverage[instance.DiffuseTextureSlot-1].version * 0x85ebca6bu;
+                        if (!slot || slot > coverage.size()) return;
+                        staticTextures.set(slot-1);
+                        box.key = (box.key ^ coverage[slot-1].version)*0x85ebca6bu;
+                    };
+                    track(instance.DiffuseTextureSlot);
+                    if (!emissive && instance.MaterialSlots)
+                    {
+                        track(instance.MaterialSlots & 65535u);
+                        track(instance.MaterialSlots >> 16);
                     }
+                    if (instance.Layers)
+                    {
+                        track(instance.Layers & 65535u);
+                        track(instance.Layers >> 16);
+                    }
+                    if (instance.Damage && !(instance.Flags & Protocol::InstanceFlags::DynamicRigid))
+                        track(instance.Damage & 65535u);
                     for (int a=0; a<3; ++a)
                     {
                         const auto& m = desc.Transform[a];
@@ -3641,15 +3658,18 @@ namespace DxrScene
                         2u+uint32_t((std::min)(10.f,millimetres*2.f));
                     meta.poseDeltaOffset=0x80000000u|code;
                 }
-                meta.materialSlots = instance.MaterialSlots;
+                auto resident = [this](uint32_t id) { return HasTexture(id); };
+                // Emission flags and draw indices reuse both halves of MaterialSlots.
+                meta.materialSlots = emissive ? instance.MaterialSlots :
+                    Protocol::FilterTexturePair(instance.MaterialSlots,resident);
                 std::memcpy(meta.current, instance.Transform, sizeof(meta.current));
                 meta.surface = instance.Surface;
                 if (!bottom.cutout && !bottom.emissive && (meta.surface & Protocol::SurfaceFlags::LodTransition))
                     meta.surface |= Protocol::SurfaceFlags::Opaque;
-                meta.layers = instance.Layers;
+                meta.layers = Protocol::FilterTexturePair(instance.Layers,resident);
                 meta.tint = instance.Tint;
                 // Rigid owner and skinned damage share the same metadata word.
-                meta.damage = (instance.Flags & Protocol::InstanceFlags::DynamicRigid) ? instance.Owner : instance.Damage;
+                meta.damage = (instance.Flags & Protocol::InstanceFlags::DynamicRigid) ? instance.Owner : textures.Damage(instance.Damage);
                 // Articulation is consumed on the CPU. Reuse its bit for
                 // the cover in both material queries and the packed G-buffer.
                 constexpr uint32_t coverBit = 1u << 12;
@@ -3675,7 +3695,7 @@ namespace DxrScene
                 // can never decode as material parameters.
                 const bool coating = Protocol::CanSetCoating(instance) && (instance.Reserved & 63u);
                 if (coating) meta.extraFlags |= 1u;
-                const bool maskedFinish = instance.MaskedFinish();
+                const bool maskedFinish = (meta.materialSlots >> 16) && instance.MaskedFinish();
                 if (maskedFinish) meta.extraFlags |= 16u;
                 meta.extraFlags |= instance.SpecularWeightExponent() << 5;
                 meta.meshSlot = (coating || maskedFinish || emissive || (instance.Surface & Protocol::SurfaceFlags::Pbr) || (desc.InstanceMask & (8u | TopPlan::MediumMask | TopPlan::ReflectorMask))) ?

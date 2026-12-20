@@ -300,6 +300,15 @@ namespace RenderScene
         std::unordered_map<uint64_t,Set> sets;
     };
 
+    // Packed normal/specular and dirt/livery slots have independent lifetimes.
+    template<class Valid>
+    inline uint32_t FilterTexturePair(uint32_t pair, Valid valid)
+    {
+        if (!pair) return 0;
+        const uint32_t lo = pair & 65535u, hi = pair >> 16;
+        return (lo && valid(lo) ? lo : 0u) | (hi && valid(hi) ? hi << 16 : 0u);
+    }
+
     // Reuse a complete prior variant. Moving attachments have their own owner
     // transform. Static LOD siblings keep their individual world positions.
     inline void RefreshPlacement(Instance& old, const PlacementSets::Set& set, const Instance* items,
@@ -341,8 +350,8 @@ namespace RenderScene
         const auto valid = [&](uint32_t slot) { return slot <= MaxTextureSlots && recycled[slot] <= set.committed; };
         if (!valid(old.DiffuseTextureSlot)) old.DiffuseTextureSlot = 0;
         if (old.Flags & InstanceFlags::Emissive) old.MaterialSlots &= 0xffffu;
-        else if (!valid(old.MaterialSlots & 65535u) || !valid(old.MaterialSlots >> 16)) old.MaterialSlots = 0;
-        if (!valid(old.Layers & 65535u) || !valid(old.Layers >> 16)) old.Layers = 0;
+        else old.MaterialSlots = FilterTexturePair(old.MaterialSlots,valid);
+        old.Layers = FilterTexturePair(old.Layers,valid);
         if (old.Flags & InstanceFlags::ControlledEmitter) old.Flags &= 0x00ffffffu;
         old.Damage = 0;
         old.Contact = 0;

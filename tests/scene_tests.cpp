@@ -94,6 +94,23 @@ TEST(scene_texture_allocations_track_replacement_and_failed_queries)
     CHECK(!textures.count && !textures.unknown && !textures.payload && !textures.Find(last));
 }
 
+TEST(scene_auxiliary_textures_keep_each_resident_map_and_validate_damage_rows)
+{
+    DxrScene::TextureResidency textures;
+    auto valid = [&](uint32_t slot) { return textures.Find(slot) != 0; };
+    constexpr uint32_t pair = 2u << 16 | 1u;
+    CHECK(!RS::FilterTexturePair(pair,valid));
+    textures.Set(0,4,65536);
+    CHECK(RS::FilterTexturePair(pair,valid) == 1u);
+    CHECK(textures.Damage(pair) == pair && !textures.Damage(1u));
+    CHECK(textures.Damage((64u << 16) | 1u) && !textures.Damage((65u << 16) | 1u));
+    textures.Set(1,4,65536);
+    CHECK(RS::FilterTexturePair(pair,valid) == pair);
+    textures.Set(0,0,0);
+    CHECK(RS::FilterTexturePair(pair,valid) == (2u << 16));
+    CHECK(!textures.Damage(pair));
+}
+
 TEST(scene_texture_updates_skip_gaps_and_merge_across_words)
 {
     DxrScene::TextureUpdates updates;

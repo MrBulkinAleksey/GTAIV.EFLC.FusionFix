@@ -34,6 +34,13 @@ namespace DxrScene
             return slot && slot <= slots.size() && slots[slot-1].payload ? slot : 0;
         }
 
+        uint32_t Damage(uint32_t packed) const
+        {
+            constexpr auto rows = std::extent_v<decltype(RenderScene::Effects::Damage)>;
+            const uint32_t row = packed >> 16;
+            return row && row <= rows && Find(packed & 65535u) ? packed : 0;
+        }
+
         void Set(uint32_t index, uint32_t bytes, uint64_t allocation)
         {
             auto& old = slots[index];

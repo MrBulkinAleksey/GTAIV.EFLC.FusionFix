@@ -841,15 +841,16 @@ namespace DxrReflections
                     cb.rippleCount = ripples.Prepare(scene, cb.eyePosition, cb.gridOrigin, frame->WaterTimeMs,
                         !(cb.waterHistory & 1u) || !(cb.flags & F::HistoryValid), frame->Fx);
                 const bool hashLighting = reuse || reflections || cb.giMode || (cb.flags & F::Probes);
-                UINT signGuides=0,windowCount=0;
+                UINT signGuides=0;
                 if (lighting && (cb.flags & F::Emissive))
                 {
                     for (unsigned j = 0; j < Protocol::MaxWindows; ++j)
                     {
                         const auto& w = frame->Windows[j];
                         if (!w.TextureSlot) break;
+                        // Native fill lights store the original window index.
+                        if (!scene.HasTexture(w.TextureSlot)) continue;
                         cb.windows[j] = w;
-                        ++windowCount;
                         auto edge = [&](int axis, float sign) {
                             const float radius = std::abs(w.Axis[axis]) + 8.0f;
                             return int(std::floor((w.Center[axis] + sign*radius - cb.gridOrigin[axis]) / 24.0f));
