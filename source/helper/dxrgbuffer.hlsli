@@ -34,7 +34,8 @@ bool HasIndirectReceivers()
 
 bool HasLightingReceivers()
 {
-    return (flags & (FlagSunShadows | FlagLocalShadows)) || HasIndirectReceivers();
+    return ((flags & FlagSunShadows) && sunIntensity > 0.0) ||
+        ((flags & FlagLocalShadows) && lightCount) || HasIndirectReceivers();
 }
 
 uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 host)
@@ -89,9 +90,13 @@ uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 ho
     if (possible & LightSurface)
     {
         bool sun = (flags & FlagSunShadows) && sunIntensity > 0.0 && dot(host,sunDirection) > 0.0;
-        bool local = (flags & FlagLocalShadows) && lightCount != 0u;
-        if (sun || local || HasIndirectReceivers())
-            consumers |= LightSurface;
+        if (sun || HasIndirectReceivers()) consumers |= LightSurface;
+        else if ((flags & FlagLocalShadows) && lightCount)
+        {
+            // No other consumer needs this camera ray. Flash correction
+            // has its own full-resolution mask in ResolveLighting.
+            if (HasPrimaryLamp(BeginLights(EyePosition()+relative))) consumers |= LightSurface;
+        }
     }
     return ReceiverRequest(consumers,uint(round(rough*255.0)));
 }

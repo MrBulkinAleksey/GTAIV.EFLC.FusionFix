@@ -50,8 +50,10 @@ namespace DxrReflections
     {
         static_assert(RenderScene::MaxLights == 256);
         uint32_t sparse[8]{}, dense[8]{};
+        uint32_t occupied[8]{};
 
-        void Build(const RenderScene::Light* lights, uint32_t count, const uint32_t* order)
+        void Build(const RenderScene::Light* lights, uint32_t count, const uint32_t* order,
+            const uint32_t (*cells)[8] = nullptr)
         {
             *this = {};
             for (uint32_t i = 0; i < count; ++i)
@@ -60,9 +62,20 @@ namespace DxrReflections
                 if (PrimaryShadowLight(lights[i].Flags)) sparse[i >> 5] |= bit;
                 if (order && PrimaryShadowLight(lights[order[i]].Flags)) dense[i >> 5] |= bit;
             }
+            // These cells always use submission order, even where a later
+            // cluster lookup walks a dense tree. Include matched window fills.
+            if (!cells || !count) return;
+            const uint32_t words = (count+31u)/32u;
+            for (uint32_t i = 0; i < 256; ++i)
+                for (uint32_t w = 0; w < words; ++w)
+                    if (cells[i][w] & sparse[w])
+                    {
+                        occupied[i >> 5u] |= 1u << (i & 31u);
+                        break;
+                    }
         }
     };
-    static_assert(sizeof(ShadowLightMasks) == 64);
+    static_assert(sizeof(ShadowLightMasks) == 96 && offsetof(ShadowLightMasks,occupied) == 64);
 
     // Eight leaves in the same order as the dense cluster masks. Keep
     // special emitters outside the proposal so they are visited exactly once.

@@ -136,6 +136,7 @@ cbuffer NeeGuides : register(b1)
     uint4 reflectorTiles[18]; // two rows of 64 tiles per register
     uint4 secondaryDistant;
     uint4 primaryShadowMasks[4]; // submission order, then tree order
+    uint4 primaryShadowCells[2]; // one bit per coarse XY cell
 };
 
 cbuffer Constants : register(b0)
@@ -3043,6 +3044,13 @@ struct LightIterator
     uint node;
     float3 position;
 };
+
+bool HasPrimaryLamp(LightIterator iter)
+{
+    if (!iter.inGrid || (disabledOptimizations & 4096u)) return true;
+    const uint cell = iter.cellBase >> 1u;
+    return (primaryShadowCells[cell >> 7u][(cell >> 5u) & 3u] & (1u << (cell & 31u))) != 0u;
+}
 
 LightIterator BeginLights(float3 worldPos)
 {
@@ -7250,7 +7258,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     if (!lightCount) return 0.0;
     const uint shadowSeed = Hash(state ^ 0x31a789d5u);
     LightIterator iter = BeginSurfaceLights(position,true);
-    if (iter.cluster && !iter.pendingWords) return 0.0;
+    if (iter.cluster ? !iter.pendingWords : !HasPrimaryLamp(iter)) return 0.0;
     uint2 best = uint2(0xffffffffu, 0xffffffffu);
     float2 powerPair = 0.0;
     float total = 0.0, chosenPower = 0.0;

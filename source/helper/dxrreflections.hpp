@@ -1103,16 +1103,17 @@ namespace DxrReflections
                 if (cb.rippleCount)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + RippleOffset, &ripples.data, sizeof(ripples.data));
                 ShadowLightMasks shadowMasks{};
+                const auto* shadowCells = (cb.flags & (F::LocalShadows | F::Reservoirs)) ? cb.masks : nullptr;
                 const bool useTree = cb.lightCount >= 64;
                 if (useTree)
                 {
                     LightTree tree{};
                     tree.Build(cb);
-                    shadowMasks.Build(cb.lights, cb.lightCount, tree.ids);
+                    shadowMasks.Build(cb.lights, cb.lightCount, tree.ids, shadowCells);
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TreeOffset, &tree, sizeof(tree));
                 }
                 else
-                    shadowMasks.Build(cb.lights, cb.lightCount, nullptr);
+                    shadowMasks.Build(cb.lights, cb.lightCount, nullptr, shadowCells);
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + ShadowMasksOffset,
                     &shadowMasks, sizeof(shadowMasks));
                 const bool layers = lighting && hasMirrors;
@@ -1593,7 +1594,7 @@ namespace DxrReflections
         static constexpr UINT MirrorStride = 24;
         static constexpr UINT64 ShadowMasksOffset = SecondaryDistantOffset + sizeof(Protocol::FrameData::SecondaryDistant);
         static constexpr UINT64 GuideEnd = ShadowMasksOffset + sizeof(ShadowLightMasks);
-        static_assert(GuideEnd - NeeOffset == 30896);
+        static_assert(GuideEnd - NeeOffset == 30928);
         static constexpr UINT64 EffectsOffset = (GuideEnd + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 30336);
         static_assert(ReflectorOffset - NeeOffset == 30528);

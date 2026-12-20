@@ -1511,6 +1511,30 @@ TEST(scene_light_mask_bounds_preserve_spot_pairs_and_reject_unlit_corners)
     CHECK(!LightBounds(lamp).TouchesCell(-12.f-cutoff-0.7f,0.f));
 }
 
+TEST(scene_primary_cells_follow_submission_order_and_drop_stale_coverage)
+{
+    namespace F = RS::LightFlags;
+    RS::Light lamps[RS::MaxLights]{};
+    uint32_t order[RS::MaxLights]{}, cells[256][8]{};
+    for (unsigned i=0; i<RS::MaxLights; ++i) order[i]=RS::MaxLights-1-i;
+    lamps[0].Flags = F::Emergency;
+    lamps[1].Flags = F::Fill;
+    lamps[32].Flags = F::Fill | F::Window;
+    cells[0][0] = 3u;
+    cells[31][1] = 1u;
+    cells[128][0] = 4u;
+    cells[255][7] = 1u << 31u;
+    DxrReflections::ShadowLightMasks masks;
+    masks.Build(lamps,RS::MaxLights,order,cells);
+    CHECK(masks.occupied[0] == 0x80000000u);
+    CHECK(masks.occupied[4] == 1u);
+    CHECK(masks.occupied[7] == 0x80000000u);
+    masks.Build(lamps,32,nullptr,cells);
+    CHECK(!masks.occupied[0] && masks.occupied[4] == 1u && !masks.occupied[7]);
+    masks.Build(lamps,0,nullptr,cells);
+    for (auto bits : masks.occupied) CHECK(!bits);
+}
+
 TEST(scene_cluster_keeps_fills_for_secondary_hits_and_windows_for_primary_shadows)
 {
     namespace F = RS::LightFlags;
