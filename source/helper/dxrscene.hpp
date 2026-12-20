@@ -2779,6 +2779,8 @@ namespace DxrScene
         uint64_t attributeUploads = 0, peakBytes = 0, sampleStart = 0;
         uint64_t skippedStaging = 0, skippedTransitions = 0;
         uint32_t evictions = 0, repacks = 0;
+        uint32_t attributeGrows = 0;
+        uint64_t migratedBytes = 0, maxAttributeTicks = 0, maxResizeTicks = 0;
         uint64_t buildTicks = 0, maxBuildTicks = 0;
         uint32_t buildCount = 0;
 
@@ -2806,12 +2808,15 @@ namespace DxrScene
                 holes.emplace(offset, count);
         }
 
-        // Each mesh owns a contiguous range in a single raw buffer. Only rebuild when
-        // allocation would exceed capacity, compacting holes before deciding to grow.
+        // Each mesh owns a contiguous range in a single raw buffer. When
+        // growing, keep offsets and patch changed rows after the GPU copy.
         void UploadAttributes(std::vector<Bottom*>& added, const std::vector<Bottom*>& updated)
         {
             if (added.empty() && updated.empty())
                 return;
+            LARGE_INTEGER begin{};
+            QueryPerformanceCounter(&begin);
+            const auto previousWords = normalWords;
             for (auto* mesh : added)
             {
                 const auto n = mesh->Words();
@@ -2829,7 +2834,12 @@ namespace DxrScene
                     normalWords += n;
                 }
             }
-            const bool repack = uint64_t(normalWords) * 4 > normalCapacityBytes;
+            uint64_t freeWords = 0;
+            if (uint64_t(normalWords) * 4 > normalCapacityBytes)
+                for (const auto& hole : holes) freeWords += hole.second;
+            const AttributePlan plan(normalCapacityBytes,previousWords,normalWords,freeWords);
+            const bool repack = plan.repack;
+            const bool grow = plan.capacity > normalCapacityBytes;
             if (repack)
             {
                 holes.clear();
@@ -2843,15 +2853,27 @@ namespace DxrScene
                         normalWords += mesh.Words();
                         added.push_back(&mesh);
                     }
-                const uint64_t required = uint64_t(normalWords) * 4;
-                if (required > normalCapacityBytes)
+                if (uint64_t(normalWords) * 4 > normalCapacityBytes)
+                    throw std::runtime_error("inconsistent DXR attribute free ranges");
+            }
+            else if (grow)
+            {
+                constexpr auto readable = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                auto next = Buffer(plan.capacity,false,readable,false,L"DxrNormalBuffer");
+                if (plan.copyBytes)
                 {
-                    if (normalBuffer)
-                        RetireResource(std::move(normalBuffer));
-                    normalCapacityBytes = ((std::max)(required, (std::max)(normalCapacityBytes + normalCapacityBytes / 2, uint64_t(96ull << 20))) + 65535) & ~uint64_t(65535);
-                    normalBuffer = Buffer(normalCapacityBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
-                    if (normalBuffer) normalBuffer->SetName(L"DxrNormalBuffer");
+                    Transition(normalBuffer.Get(),readable,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    Transition(next.Get(),readable,D3D12_RESOURCE_STATE_COPY_DEST);
+                    list->CopyBufferRegion(next.Get(),0,normalBuffer.Get(),0,plan.copyBytes);
+                    // Finish the prefix copy before overlapping patches to
+                    // reused holes and this packet's animated normals.
+                    Transition(next.Get(),D3D12_RESOURCE_STATE_COPY_DEST,readable);
+                    migratedBytes += plan.copyBytes;
+                    ++attributeGrows;
                 }
+                RetireResource(std::move(normalBuffer));
+                normalBuffer = std::move(next);
+                normalCapacityBytes = plan.capacity;
             }
 
             // GPU-skinned normals never pass through mapped memory. Reserve
@@ -2922,6 +2944,11 @@ namespace DxrScene
                 normalPatchCapacity = 0;
             }
             Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            LARGE_INTEGER end{};
+            QueryPerformanceCounter(&end);
+            const auto elapsed = uint64_t(end.QuadPart - begin.QuadPart);
+            maxAttributeTicks = (std::max)(maxAttributeTicks,elapsed);
+            if (grow || repack) maxResizeTicks = (std::max)(maxResizeTicks,elapsed);
         }
 
         void ReportMemory(LogFunction log)
@@ -2958,6 +2985,10 @@ namespace DxrScene
             if (buildCount && hz.QuadPart)
                 log("DXR scene allocator wait %.3f ms/build, TLAS %u rebuilds, %u updates, %u unchanged",
                     1000.0 * waitTicks / hz.QuadPart / buildCount, rebuilt, updated, skipped);
+            if (maxAttributeTicks && hz.QuadPart)
+                log("DXR attributes: %u GPU migrations, %.1f MiB copied, CPU max %.3f ms, resize or repack max %.3f ms",
+                    attributeGrows,migratedBytes/mib,1000.0*maxAttributeTicks/hz.QuadPart,1000.0*maxResizeTicks/hz.QuadPart);
+            maxAttributeTicks = maxResizeTicks = migratedBytes = attributeGrows = 0;
             log("DXR specialised TLAS instances: panes %u, emitters %u, shadows %u (0 uses scene), GPU gather %u", subsetCounts[0], subsetCounts[1], shadowCount, unsigned(gpuLists));
             if (buildCount)
                 log("DXR scene upload per build: metadata %.1f KiB in %.1f spans, instances %.1f KiB",

@@ -12,6 +12,29 @@
 // CPU decisions shared by the live and offline DXR scene builders.
 namespace DxrScene
 {
+    // Attribute offsets are in words, GPU allocations and copies in bytes.
+    // Repack only when reclaiming holes avoids allocating a larger buffer.
+    struct AttributePlan
+    {
+        uint64_t capacity, copyBytes = 0;
+        bool repack = false;
+
+        constexpr AttributePlan(uint64_t bytes, uint32_t previousWords, uint32_t words, uint64_t freeWords)
+            : capacity(bytes)
+        {
+            const uint64_t end = uint64_t(words) * 4;
+            if (end <= bytes) return;
+            if (end - freeWords * 4 <= bytes)
+            {
+                repack = true;
+                return;
+            }
+            const uint64_t grown = (std::max)(bytes + bytes / 2, uint64_t(96) << 20);
+            capacity = ((std::max)(grown,end) + 65535) & ~uint64_t(65535);
+            copyBytes = uint64_t(previousWords) * 4;
+        }
+    };
+
     // The four bits match the output lists of GatherInstances. The visibility
     // masks below are DXR InstanceMask values, not the output list indices.
     struct TopPlan

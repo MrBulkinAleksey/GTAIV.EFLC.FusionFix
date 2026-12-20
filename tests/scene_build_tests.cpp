@@ -20,6 +20,22 @@ namespace
     constexpr auto KeepAll = [](uint64_t) { return true; };
 }
 
+TEST(scene_attribute_growth_copies_only_the_old_prefix_and_preserves_offsets)
+{
+    using Plan = DxrScene::AttributePlan;
+    constexpr uint32_t mib = 1u << 20;
+    constexpr Plan initial(0,0,500,0);
+    CHECK(initial.capacity == 96*mib && !initial.copyBytes && !initial.repack);
+    constexpr Plan grow(initial.capacity,23*mib,26*mib,mib);
+    CHECK(grow.capacity == 144*mib && grow.copyBytes == 92*mib && !grow.repack);
+    constexpr Plan large(initial.capacity,24*mib,40*mib+1,0);
+    CHECK(large.capacity == 160*mib+65536 && large.copyBytes == initial.capacity);
+    constexpr Plan fits(initial.capacity,22*mib,24*mib,mib);
+    CHECK(fits.capacity == initial.capacity && !fits.copyBytes && !fits.repack);
+    constexpr Plan compact(initial.capacity,23*mib,26*mib,2*mib);
+    CHECK(compact.capacity == initial.capacity && !compact.copyBytes && compact.repack);
+}
+
 TEST(scene_compact_world_hysteresis_avoids_streaming_layout_flips)
 {
     using Plan = DxrScene::TopPlan;
