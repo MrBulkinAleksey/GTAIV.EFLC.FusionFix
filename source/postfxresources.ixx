@@ -666,8 +666,7 @@ public:
     // past them) grow by a gigabyte in 10 s, until the streaming let the whole world go
     struct CloudReflectionHalfTarget { IDirect3DTexture9* tex = nullptr; IDirect3DSurface9* surf = nullptr; UINT width = 0, height = 0; uint32_t used = 0; };
     CloudReflectionHalfTarget CloudReflectionHalf[3];
-    IDirect3DTexture9* CloudReflectionHalfTex = nullptr;    // the one for this reflection, set by ReflectionHalfTarget
-    IDirect3DSurface9* CloudReflectionHalfSurf = nullptr;
+    DWORD cloudHalfRetryStart = 0;
 
     // The cloud layer this frame (UpdateCloudLayer): from the weather's preset, blended through the
     // game's weather change, or from the VolumetricClouds* settings with VolumetricCloudsWeather 0.
@@ -797,6 +796,7 @@ public:
     // The upper hemisphere for DXR sky misses, RGB premultiplied and A transmittance.
     bool fineReflections = true;
     UINT rayCloudSize = 0, rayCloudRequest = 0;
+    DWORD rayCloudRetryStart = 0;
     // 3x3 tiles at 1536 and 768, 2x2 at 1024 and 512.
     UINT RayCloudTileSize() const { return rayCloudSize >= 1024u ? 512u : 256u; }
     IDirect3DTexture9* RayCloudTex = nullptr;

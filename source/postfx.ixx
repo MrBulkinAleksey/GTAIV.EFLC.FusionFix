@@ -296,8 +296,7 @@ private:
             SAFE_RELEASE(target.tex);
             target = {};
         }
-        PostFxResources.CloudReflectionHalfSurf = nullptr;
-        PostFxResources.CloudReflectionHalfTex = nullptr;
+        PostFxResources.cloudHalfRetryStart = PostFxResources.rayCloudRetryStart = 0;
         SAFE_RELEASE(PostFxResources.RayCloudSurf);
         SAFE_RELEASE(PostFxResources.RayCloudTex);
         PostFxResources.nRayCloudFrame = 0;

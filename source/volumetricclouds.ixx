@@ -79,43 +79,57 @@ static constexpr struct { D3DRENDERSTATETYPE state; DWORD value; } kCloudRenderS
     { D3DRS_COLORWRITEENABLE1, 0xF },
 };
 
-// The reflections' half size target, made for the reflection's viewport and made again when that changes size
-static bool ReflectionHalfTarget(IDirect3DDevice9* pDevice, float width, float height)
+// Create outside the game's streaming budget. A texture is usable only
+// after we also have its render surface.
+static bool CreateCloudTarget(IDirect3DDevice9* device, UINT width, UINT height,
+                              IDirect3DTexture9*& texture, IDirect3DSurface9*& surface)
+{
+    if (FAILED(RealDevice(device)->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET,
+        D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &texture, nullptr)) || !texture)
+        return false;
+    if (SUCCEEDED(texture->GetSurfaceLevel(0, &surface)) && surface)
+        return true;
+    SAFE_RELEASE(texture);
+    return false;
+}
+
+static bool CloudAllocationCoolingDown(DWORD failedAt)
+{
+    return failedAt && GetTickCount() - failedAt < 2000u;
+}
+
+static PostFxResource::CloudReflectionHalfTarget* ReflectionHalfTarget(IDirect3DDevice9* device, float width, float height)
 {
     auto& R = PostFxResources;
     const UINT w = (std::max)(1u, UINT(width) / 2), h = (std::max)(1u, UINT(height) / 2);
     static uint32_t uses = 0;
-    uses++;
-    PostFxResource::CloudReflectionHalfTarget* slot = nullptr;
+    ++uses;
+    auto* slot = &R.CloudReflectionHalf[0];
     for (auto& target : R.CloudReflectionHalf)
-        if (target.surf && target.width == w && target.height == h)
-            slot = &target;
-    if (!slot)
     {
-        // The emptiest or least lately used slot is made again; made on the real device, past the game's books,
-        // as FusionFix's other textures of its own
-        slot = &R.CloudReflectionHalf[0];
-        for (auto& target : R.CloudReflectionHalf)
-            if (!target.surf || target.used < slot->used)
-                slot = &target;
-        SAFE_RELEASE(slot->surf);
-        SAFE_RELEASE(slot->tex);
-        *slot = {};
-        auto device = RageDirect3DDevice9::RealDevice(pDevice);
-        if (FAILED(device->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &slot->tex, nullptr)) || !slot->tex)
+        if (target.surf && target.width == w && target.height == h)
         {
-            slot->tex = nullptr;
-            R.bVolumetricCloudsReflectionsHalfRes = false;
-            return false;
+            target.used = uses;
+            return &target;
         }
-        slot->tex->GetSurfaceLevel(0, &slot->surf);
-        slot->width = w;
-        slot->height = h;
+        if (!target.surf || (slot->surf && uses - target.used > uses - slot->used))
+            slot = &target;
     }
+    if (CloudAllocationCoolingDown(R.cloudHalfRetryStart))
+        return nullptr;
+    SAFE_RELEASE(slot->surf);
+    SAFE_RELEASE(slot->tex);
+    *slot = {};
+    if (!CreateCloudTarget(device, w, h, slot->tex, slot->surf))
+    {
+        R.cloudHalfRetryStart = GetTickCount();
+        return nullptr;
+    }
+    R.cloudHalfRetryStart = 0;
+    slot->width = w;
+    slot->height = h;
     slot->used = uses;
-    R.CloudReflectionHalfTex = slot->tex;
-    R.CloudReflectionHalfSurf = slot->surf;
-    return slot->surf != nullptr;
+    return slot;
 }
 
 // Only retry a larger map on a settings change or device reset.
@@ -123,8 +137,11 @@ static bool EnsureRayCloudMap(IDirect3DDevice9* device)
 {
     auto& R = PostFxResources;
     const UINT desired = !R.fineReflections ? 512u : R.bCarCloudReflectionsHalfRes ? 768u : 1536u;
-    if (R.RayCloudSurf && R.rayCloudRequest == desired)
-        return true;
+    if (R.rayCloudRequest == desired)
+    {
+        if (R.RayCloudSurf) return true;
+        if (CloudAllocationCoolingDown(R.rayCloudRetryStart)) return false;
+    }
 
     SAFE_RELEASE(R.RayCloudSurf);
     SAFE_RELEASE(R.RayCloudTex);
@@ -132,16 +149,14 @@ static bool EnsureRayCloudMap(IDirect3DDevice9* device)
     R.rayCloudRequest = desired;
     for (UINT candidate : { 1536u, 1024u, 768u, 512u })
     {
-        if (candidate > desired || FAILED(RealDevice(device)->CreateTexture(candidate, candidate, 1, D3DUSAGE_RENDERTARGET,
-            D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &R.RayCloudTex, nullptr)))
-            continue;
-        if (SUCCEEDED(R.RayCloudTex->GetSurfaceLevel(0, &R.RayCloudSurf)))
+        if (candidate <= desired && CreateCloudTarget(device, candidate, candidate, R.RayCloudTex, R.RayCloudSurf))
         {
             R.rayCloudSize = candidate;
+            R.rayCloudRetryStart = 0;
             return true;
         }
-        SAFE_RELEASE(R.RayCloudTex);
     }
+    R.rayCloudRetryStart = GetTickCount();
     return false;
 }
 
@@ -777,18 +792,15 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         else
             R.nCloudAccumFrame = 0;
     }
-    else if (reflection && halfReflection && ReflectionHalfTarget(pDevice, width, height))
+    else if (auto* halfTarget = reflection && halfReflection ? ReflectionHalfTarget(pDevice, width, height) : nullptr)
     {
-        // Into the half size target on its own, every pixel (the reflection's depth buffer is of its own size),
-        // then over the reflection where its depth is the sky's
-        D3DSURFACE_DESC halfDesc = {};
-        R.CloudReflectionHalfSurf->GetDesc(&halfDesc);
+        // Depth-test the upscaled result against the reflection at its original size.
         pDevice->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
-        const bool drawn = drawPass("Clouds", R.CloudReflectionHalfSurf, float(halfDesc.Width), float(halfDesc.Height), false, kProfCloudsMarch, paraboloid);
+        const bool drawn = drawPass("Clouds", halfTarget->surf, float(halfTarget->width), float(halfTarget->height), false, kProfCloudsMarch, paraboloid);
         pDevice->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
         if (drawn)
         {
-            reflectionHalf = R.CloudReflectionHalfTex;
+            reflectionHalf = halfTarget->tex;
             drawPass("CloudsUpscale", sceneSurface, width, height, true, kProfCloudsComposite);
         }
     }
