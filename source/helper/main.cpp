@@ -45,6 +45,7 @@
 #include <dx12/ffx_api_framegeneration_dx12.h>
 
 #include "upscaler_protocol.hpp"
+#include "upscaler_copy.hpp"
 #include "PrepareInputs.h"
 #include "SpatialFallback.h"
 #include "gtaivscene.hpp"
@@ -764,7 +765,8 @@ namespace
 
         // Wine: what the upscaler or the frame generation wrote into the shared texture, both in the common state
         // before and after
-        void CopyFromUav(ID3D12GraphicsCommandList* cmd, Protocol::Texture index)
+        void CopyFromUav(ID3D12GraphicsCommandList* cmd, Protocol::Texture index,
+            UINT activeWidth = 0, UINT activeHeight = 0)
         {
             auto shared = textures[static_cast<size_t>(index)].resource.Get();
             auto uav = uavs[static_cast<size_t>(index)].Get();
@@ -780,7 +782,11 @@ namespace
             barriers[1].Transition.pResource = shared;
             barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
             cmd->ResourceBarrier(2, barriers);
-            cmd->CopyResource(shared, uav);
+            if (activeWidth && activeHeight && !Protocol::IsOutputSize(index))
+                Protocol::CopyActiveRegion(cmd,shared,uav,Protocol::TextureDimension(index,activeWidth,0),
+                    Protocol::TextureDimension(index,activeHeight,0));
+            else
+                cmd->CopyResource(shared,uav);
             for (auto& barrier : barriers)
             {
                 barrier.Transition.StateBefore = barrier.Transition.StateAfter;
@@ -2333,8 +2339,8 @@ namespace
             }
             if (flags & Protocol::ConfigureFlags::RayTracingReflections)
             {
-                const uint32_t ssrW = (std::max)(maxWidth / 2, 1u);
-                const uint32_t ssrH = (std::max)(maxHeight / 2, 1u);
+                const uint32_t ssrW = Protocol::TextureDimension(T::RtSsr,maxWidth,outputWidth);
+                const uint32_t ssrH = Protocol::TextureDimension(T::RtSsr,maxHeight,outputHeight);
                 if (!device.CreateTexture(T::RtNormal, maxWidth, maxHeight, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
                     !device.CreateTexture(T::RtSpecular, maxWidth, maxHeight, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
                     !device.CreateTexture(T::RtReflection, maxWidth, maxHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ||
@@ -2739,10 +2745,13 @@ namespace
             if (device.wine)
             {
                 if (!sideOutputs) device.CopyFromUav(cmd, T::Output);
+                // Only the active render rectangle will be copied back by DXVK.
+                const bool partial = frame.width != maxWidth || frame.height != maxHeight;
+                const UINT w = partial ? frame.width : 0, h = partial ? frame.height : 0;
                 if (evaluated && runRtReflections && rendered.reflectionWritten)
-                    device.CopyFromUav(cmd, T::RtReflection);
+                    device.CopyFromUav(cmd,T::RtReflection,w,h);
                 if (evaluated && rendered.glassWritten)
-                    device.CopyFromUav(cmd, T::RtGlassReflection);
+                    device.CopyFromUav(cmd,T::RtGlassReflection,w,h);
             }
 
             if (logDxrEvaluate) Log("DXR first Evaluate: backend result %d, submitting frame", int(evaluated));

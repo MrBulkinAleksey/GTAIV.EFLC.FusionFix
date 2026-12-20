@@ -143,6 +143,16 @@ namespace UpscalerProtocol
         return texture == Texture::Output || IsFrameGenerationTexture(texture);
     }
 
+    // One axis of either the shared allocation (maximum render size) or
+    // this frame's copy rectangle (active render size).
+    constexpr uint32_t TextureDimension(Texture texture, uint32_t render, uint32_t output)
+    {
+        if (texture == Texture::RtEnvironment) return EnvironmentSide;
+        if (IsOutputSize(texture)) return output;
+        if (IsHalfRenderSize(texture)) return render > 1u ? render / 2u : 1u;
+        return render;
+    }
+
     namespace ConfigureFlags
     {
         constexpr uint32_t EnhancedInputs = 1 << 0; // refine motion and build FSR masks

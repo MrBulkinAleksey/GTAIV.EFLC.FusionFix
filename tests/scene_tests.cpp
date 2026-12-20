@@ -37,6 +37,19 @@
 namespace RS = RenderScene;
 
 #ifdef _WIN32
+TEST(shared_texture_dimensions_distinguish_dynamic_inputs_and_display_outputs)
+{
+    using T = UpscalerProtocol::Texture;
+    using UpscalerProtocol::TextureDimension;
+    CHECK(TextureDimension(T::Depth,799,1080) == 799);
+    CHECK(TextureDimension(T::RtReflection,799,1080) == 799);
+    CHECK(TextureDimension(T::RtGlassReflection,799,1080) == 399);
+    CHECK(TextureDimension(T::RtSsr,1,1080) == 1);
+    CHECK(TextureDimension(T::RtEnvironment,799,1080) == UpscalerProtocol::EnvironmentSide);
+    for (auto texture : {T::Output,T::Generated,T::Present,T::HudLess})
+        CHECK(TextureDimension(texture,799,1080) == 1080);
+}
+
 TEST(frame_generation_resets_preparation_after_gaps_and_late_cuts)
 {
     using UpscalerProtocol::NeedsGenerationReset;

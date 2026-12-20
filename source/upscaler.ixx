@@ -11,6 +11,7 @@ module;
 #include <d3d9on12.h>
 #include <dxvk_interop.hpp>
 #include <upscaler_protocol.hpp>
+#include <upscaler_copy.hpp>
 #include <renderer/dxr_retry.hpp>
 #include <raytracing_scene_protocol.hpp>
 
@@ -364,26 +365,13 @@ namespace
         // SubmitInputs, with no D3D9 call in between, so the game's work has reached the queue already.
         virtual bool SubmitOutputs(Textures& outputs, uint64_t waitValue, bool afterInputs) = 0;
 
-        // Size of a shared texture
         uint32_t Width(size_t index) const
         {
-            const auto tex = static_cast<Protocol::Texture>(index);
-            if (tex == Protocol::Texture::RtEnvironment) return Protocol::EnvironmentSide;
-            if (Protocol::IsOutputSize(tex))
-                return outputWidth;
-            if (Protocol::IsHalfRenderSize(tex))
-                return (std::max)(width / 2, 1u);
-            return width;
+            return Protocol::TextureDimension(static_cast<Protocol::Texture>(index),width,outputWidth);
         }
         uint32_t Height(size_t index) const
         {
-            const auto tex = static_cast<Protocol::Texture>(index);
-            if (tex == Protocol::Texture::RtEnvironment) return Protocol::EnvironmentSide;
-            if (Protocol::IsOutputSize(tex))
-                return outputHeight;
-            if (Protocol::IsHalfRenderSize(tex))
-                return (std::max)(height / 2, 1u);
-            return height;
+            return Protocol::TextureDimension(static_cast<Protocol::Texture>(index),height,outputHeight);
         }
         // The helper won't signal value on the output and present fences any more: the GPU work that waits for it is let go
         // from the CPU
@@ -910,9 +898,8 @@ namespace
                 const auto tex = static_cast<Protocol::Texture>(i);
                 if (!handle && (Protocol::IsFrameGenerationTexture(tex) || Protocol::IsRayTracingTexture(tex)))
                     continue;
-                auto iw = Protocol::IsOutputSize(tex) ? ow : (Protocol::IsHalfRenderSize(tex) ? (std::max)(w / 2, 1u) : w);
-                auto ih = Protocol::IsOutputSize(tex) ? oh : (Protocol::IsHalfRenderSize(tex) ? (std::max)(h / 2, 1u) : h);
-                if (tex == Protocol::Texture::RtEnvironment) iw = ih = Protocol::EnvironmentSide;
+                const auto iw = Protocol::TextureDimension(tex,w,ow);
+                const auto ih = Protocol::TextureDimension(tex,h,oh);
                 ok = handle && ImportImage(images[i], handle, Format(i), iw, ih);
                 if (!ok)
                 {
@@ -1314,6 +1301,7 @@ namespace
         uint32_t slot = 0;
 
         std::array<ID3D12Resource*, TextureCount> images{};
+        std::array<D3D12_RESOURCE_DESC, TextureCount> descriptions{};
         ID3D12Fence* inputFence = nullptr;      // signalled here, waited for by the helper
         ID3D12Fence* outputFence = nullptr;     // signalled by the helper, waited for here
         ID3D12Fence* presentFence = nullptr;    // presentation: the helper is done with Present and HudLess
@@ -1383,30 +1371,16 @@ namespace
             resource = nullptr;
         }
 
-        // A game resource of the given size and format: the inputs are checked against this frame's render size, the
-        // shared texture they copy into being possibly larger (dynamic resolution)
-        bool MatchesSize(ID3D12Resource* resource, uint32_t w, uint32_t h, DXGI_FORMAT format)
+        // Shared descriptions are immutable for this import. Only the game
+        // resource can change between frames, including a render scale change.
+        bool MatchesSize(ID3D12Resource* resource, size_t index) const
         {
-            auto d = resource->GetDesc();
-            return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width == w && d.Height == h &&
-                TypelessFormat(d.Format) == TypelessFormat(format);
-        }
-
-        void Copy(ID3D12GraphicsCommandList* list, ID3D12Resource* destination, ID3D12Resource* source)
-        {
-            D3D12_TEXTURE_COPY_LOCATION to{};
-            to.pResource = destination;
-            to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            to.SubresourceIndex = 0;
-            D3D12_TEXTURE_COPY_LOCATION from{};
-            from.pResource = source;
-            from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            from.SubresourceIndex = 0;
-            // The shared side may be larger than the current active rectangle.
-            auto desc = source->GetDesc();
-            auto dst = destination->GetDesc();
-            D3D12_BOX box{ 0, 0, 0, static_cast<UINT>((std::min)(desc.Width, dst.Width)), (std::min)(desc.Height, dst.Height), 1 };
-            list->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+            const auto d = resource->GetDesc();
+            const auto& shared = descriptions[index];
+            return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1 &&
+                d.Width == Width(index) && d.Height == Height(index) &&
+                d.Width <= shared.Width && d.Height <= shared.Height &&
+                TypelessFormat(d.Format) == TypelessFormat(shared.Format);
         }
 
         void SignalFromCpu(uint64_t value) override
@@ -1454,7 +1428,13 @@ namespace
                 const auto tex = static_cast<Protocol::Texture>(i);
                 if (!handle && (Protocol::IsFrameGenerationTexture(tex) || Protocol::IsRayTracingTexture(tex)))
                     continue;
-                ok = ok && handle && SUCCEEDED(device->OpenSharedHandle(handle, IID_PPV_ARGS(&images[i])));
+                ok = ok && handle && SUCCEEDED(device->OpenSharedHandle(handle, IID_PPV_ARGS(&images[i]))) && images[i];
+                if (!ok) break;
+                descriptions[i] = images[i]->GetDesc();
+                const auto& d = descriptions[i];
+                ok = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1 &&
+                    d.Width == Protocol::TextureDimension(tex,w,ow) && d.Height == Protocol::TextureDimension(tex,h,oh);
+                if (!ok) break;
             }
             auto inputHandle = reinterpret_cast<HANDLE>(shared.InputFenceHandle);
             auto outputHandle = reinterpret_cast<HANDLE>(shared.OutputFenceHandle);
@@ -1519,7 +1499,7 @@ namespace
                     ok = SUCCEEDED(on12->UnwrapUnderlyingResource(inputs[i], queue, IID_PPV_ARGS(&sources[i]))) && sources[i];
                     unwrapped[i] = ok;
                 }
-                ok = ok && images[i] && MatchesSize(sources[i], Width(i), Height(i), images[i]->GetDesc().Format);
+                ok = ok && images[i] && MatchesSize(sources[i],i);
             }
             Timing::Add(Upscaler::TimingPart::Images, imagesStart);
 
@@ -1543,7 +1523,7 @@ namespace
                 s.list->ResourceBarrier(barriers, before);
                 for (size_t i = 0; i < TextureCount; ++i)
                     if (sources[i])
-                        Copy(s.list, images[i], sources[i]);
+                        Protocol::CopyActiveRegion(s.list,images[i],sources[i],Width(i),Height(i));
                 s.list->ResourceBarrier(barriers, after);
                 ok = SUCCEEDED(s.list->Close());
 
@@ -1578,6 +1558,7 @@ namespace
             auto& s = slots[slot];
             if (!Acquire(s)) return false;
             ID3D12Resource* destinations[TextureCount]{};
+            bool compatible[TextureCount]{};
             D3D12_RESOURCE_BARRIER before[TextureCount * 2], after[TextureCount * 2];
             UINT count = 0;
             for (size_t i = 0; i < TextureCount; ++i)
@@ -1590,23 +1571,19 @@ namespace
                     outputs[i] = nullptr;
                     continue;
                 }
-                if (!MatchesSize(dst, Width(i), Height(i), src->GetDesc().Format)) continue;
+                if (!MatchesSize(dst,i)) continue;
+                compatible[i] = true;
                 before[count] = Transition(src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 after[count++] = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
                 before[count] = Transition(dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
                 after[count++] = Transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
             }
             if (count) s.list->ResourceBarrier(count, before);
-            bool copied[TextureCount]{};
             for (size_t i = 0; i < TextureCount; ++i)
-            {
-                auto dst = destinations[i];
-                if (!dst || !MatchesSize(dst, Width(i), Height(i), images[i]->GetDesc().Format)) continue;
-                Copy(s.list, dst, images[i]);
-                copied[i] = true;
-            }
+                if (compatible[i])
+                    Protocol::CopyActiveRegion(s.list,destinations[i],images[i],Width(i),Height(i));
             if (count) s.list->ResourceBarrier(count, after);
-            bool ok = SUCCEEDED(s.list->Close()) && copied[required] && SUCCEEDED(queue->Wait(outputFence, waitValue));
+            bool ok = SUCCEEDED(s.list->Close()) && compatible[required] && SUCCEEDED(queue->Wait(outputFence, waitValue));
             if (ok)
             {
                 ID3D12CommandList* lists[] = { s.list };
@@ -1616,7 +1593,7 @@ namespace
             for (size_t i = 0; i < TextureCount; ++i)
             {
                 if (destinations[i]) Return(outputs[i], destinations[i]);
-                if (!copied[i]) outputs[i] = nullptr;
+                if (!compatible[i]) outputs[i] = nullptr;
             }
             return ok && s.value != UINT64_MAX;
         }
