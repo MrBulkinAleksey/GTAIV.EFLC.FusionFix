@@ -31,6 +31,21 @@
 
 namespace RS = RenderScene;
 
+TEST(scene_checker_motion_sources_never_write_in_the_same_phase)
+{
+    using namespace DxrReflections;
+    for (unsigned y = 1; y < 9; ++y)
+        for (unsigned x = 1; x < 9; ++x)
+        {
+            CHECK(CheckerHole(x,y,0) != CheckerHole(x,y,1));
+            const unsigned phase = CheckerHole(x,y,0) ? 0u : 1u;
+            CHECK(!CheckerHole(x-1,y,phase));
+            CHECK(!CheckerHole(x+1,y,phase));
+            CHECK(!CheckerHole(x,y-1,phase));
+            CHECK(!CheckerHole(x,y+1,phase));
+        }
+}
+
 TEST(scene_radiance_rejects_mismatched_colour_and_stamp)
 {
     using namespace DxrReflections;

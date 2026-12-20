@@ -462,7 +462,7 @@ bool IsRoughSkipped(uint2 coord, float roughness)
 bool IsCheckerSkipped(uint2 coord, float roughness)
 {
     if ((flags & FlagFastChecker) == 0u || IsAnchor(coord)) return false;
-    if (((coord.x ^ coord.y ^ frame) & 1u) == 0u) return false;
+    if (!CheckerHole(coord.x,coord.y,frame)) return false;
     return roughness < fullRoughness;
 }
 
@@ -5930,6 +5930,10 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     objectMotion = reflectionMotion[tap];
                 }
             }
+            // Only -1 checker holes write. Their four axial neighbours have
+            // opposite parity and remain read-only until the Filter dispatch.
+            if ((flags & FlagEnhancedInputs) && !debugView && objectMotion.w > 0.0)
+                reflectionMotion[coord] = objectMotion;
         }
         // A negative hit distance stores the source tag instead of depth.
         // Mixed layers, checker fills and debug colours have no unique source.

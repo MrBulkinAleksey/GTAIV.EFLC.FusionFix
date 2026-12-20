@@ -77,6 +77,11 @@ DXR_SHARED bool ValidRadiance(DXR_UINT packed, DXR_UINT stamp, DXR_UINT tag, DXR
         (stamp & 16383u) == tag && (packed >> 18u) == tag;
 }
 
+DXR_SHARED bool CheckerHole(DXR_UINT x, DXR_UINT y, DXR_UINT frameId)
+{
+    return ((x ^ y ^ frameId) & 1u) != 0u;
+}
+
 // Two words per rotating lighting owner. Never compare TLAS indices
 // across frames. The material slot is the resident base texture, if any.
 DXR_SHARED DXR_UINT ReceiverCells(DXR_UINT width, DXR_UINT height)

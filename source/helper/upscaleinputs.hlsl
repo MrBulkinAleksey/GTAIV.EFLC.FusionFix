@@ -23,17 +23,33 @@ RWTexture2D<float2> currentLighting : register(u4);
 
 float Peak(float3 c) { return max(c.x, max(c.y, c.z)); }
 
+// One 8x8 group shares the 3x3 neighbourhoods, including a clamped border.
+groupshared float tileDepth[100];
+groupshared float tileTransparency[100];
+
 [numthreads(8,8,1)]
-void PrepareInputs(uint3 id : SV_DispatchThreadID)
+void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
+    const int2 last = int2(renderSize) - 1;
+    const int2 origin = int2(id.xy & ~7u) - 1;
+    const bool masks = (features & 8u) != 0;
+    const bool gatherAlpha = masks && (features & 1u);
+    for (uint j = lane; j < 100u; j += 64u)
+    {
+        const int2 tap = clamp(origin + int2(j % 10u,j / 10u), int2(0,0), last);
+        tileDepth[j] = depth[tap];
+        if (gatherAlpha) tileTransparency[j] = transparency[tap];
+    }
+    GroupMemoryBarrierWithGroupSync();
     if (any(id.xy >= renderSize)) return;
     const int2 p = int2(id.xy);
-    const int2 last = int2(renderSize) - 1;
-    const float z = depth[p];
+    const int centre = int(lane / 8u) * 10 + int(lane % 8u) + 11;
+    const float z = tileDepth[centre];
     float closest = z;
     int2 source = p;
-    float alpha = (features & 1u) ? transparency[p] : 0.0;
-    const bool masks = (features & 8u) != 0;
+    float alpha = 0.0;
+    if (gatherAlpha) alpha = tileTransparency[centre];
+    else if (features & 1u) alpha = transparency[p];
     float coverage = alpha;
     const float tolerance = max(1e-6, (1.0 - z) * 0.04);
     int nearCount = 0;
@@ -44,7 +60,8 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID)
         if (i == 4) continue;
         const int2 offset = int2(i % 3, i / 3) - 1;
         const int2 q = clamp(p + offset, int2(0,0), last);
-        const float candidate = depth[q];
+        const int index = centre + offset.x + 10 * offset.y;
+        const float candidate = tileDepth[index];
         if (candidate > 0.0 && candidate < z - tolerance) ++nearCount;
         if (candidate > z + tolerance) ++farCount;
         if (candidate > 0.0 && candidate < closest)
@@ -52,7 +69,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID)
             source = q;
             closest = candidate;
         }
-        if (masks && (features & 1u)) coverage = max(coverage, 0.5 * transparency[q]);
+        if (gatherAlpha) coverage = max(coverage, 0.5 * tileTransparency[index]);
     }
     const float2 receiver = velocity[p];
     float2 mv = receiver;
