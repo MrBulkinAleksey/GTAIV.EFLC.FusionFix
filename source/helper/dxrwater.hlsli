@@ -468,23 +468,30 @@ float3 ResolveWater(uint2 pixel, float4 guide)
 {
     float3 sum = 0.0;
     float weights = 0.0;
-    const int2 low = int2(floor((float2(pixel) - float2(frame & 1u,(frame >> 1u) & 1u)) * 0.5));
+    // Bracket the pixel on each axis. A traced coordinate needs no
+    // neighbour on that axis, including a clamped last row or column.
+    const int2 home = int2(pixel / 2u);
+    const int2 direction = int2(pixel) - int2(LightingPixel(uint2(home)));
+    if (all(direction == 0)) return waterDelta[home].rgb;
     [unroll]
     for (int k = 0; k < 4; ++k)
     {
-        const int2 cell = low + int2(k & 1,k >> 1);
+        const int2 corner = int2(k & 1,k >> 1);
+        if (any(corner > abs(direction))) continue;
+        const int2 cell = home + corner * direction;
         if (any(cell < 0) || any(cell * 2 >= int2(renderSize))) continue;
         const float4 value = waterDelta[cell];
         if (value.w <= 0.0) continue;
-        const uint2 tap = LightingPixel(uint2(cell));
-        const float4 other = waterGuide[tap];
-        const float2 offset = float2(tap) - float2(pixel);
+        const float4 other = waterGuide[LightingPixel(uint2(cell))];
         const float2 slope = other.xy - guide.xy;
-        const float w = exp2(-dot(offset,offset) - 95.0 * dot(slope,slope)) *
+        const float w = exp2(-95.0 * dot(slope,slope)) *
             saturate(1.0 - abs(value.w-guide.z) / max(0.12,0.05 * guide.z)) *
             saturate(1.0 - abs(other.w-guide.w) * 3.0);
         sum += value.rgb * w;
         weights += w;
     }
-    return sum / max(0.12,weights);
+    // All supported samples are equally far away (one or two squared
+    // pixels). Keep the original Gaussian attenuation for weak support.
+    const float minimum = all(direction != 0) ? 0.48 : 0.24;
+    return sum / max(minimum,weights);
 }
