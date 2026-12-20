@@ -6285,6 +6285,19 @@ bool ReuseBuildingShadow(uint2 pixel, float3 relativePos, float3 n)
         dot(UnpackOctNormal(guide.xy), n) > 0.99;
 }
 
+float4 FilterReceiverOcclusion(float4 fresh, float4 prior, float keep)
+{
+    // A lamp can move over stationary asphalt while luma stays constant.
+    // Respond to changes in any channel independently of the GI history.
+    float change = smoothstep(0.035,0.22,RadiancePeak(abs(fresh.rgb-prior.rgb)));
+    float4 filtered = fresh;
+    filtered.rgb = lerp(fresh.rgb,prior.rgb,min(keep,0.75)*(1.0-0.8*change));
+    if (!(changedCoverage & FlagScreenAO))
+        filtered.a = lerp(fresh.a,prior.a,keep);
+    // Avoid holding the final few UNORM steps on a fully lit tile.
+    return max(0.0,filtered - step(fresh,0.0)*(0.5/255.0));
+}
+
 float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float4 sampleValue, bool building,
     inout float4 occlusion, out float4 fastSample)
 {
@@ -6305,6 +6318,11 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     const float4 guide = previousSurface[tap];
     const float4 history = previousLighting[tap];
     float4 result = sampleValue;
+    const bool separate = (passOptions.w & HasReceiverMaterials) != 0u;
+    const float shadowLimit = !separate && (changedCoverage & FlagScreenAO) ? 0.35 : 1.0;
+    const float4 fresh = occlusion;
+    float4 lastOcclusion = 0.0;
+    if (separate) lastOcclusion = UnpackRgba8(receiverMaterials[VisibilityIndex(uint2(tap),parity ^ 1u)]);
     // Keep the nearest fallback when indirect lighting has no reliable footprint.
     if (guide.z > 0.0 && abs(guide.z - prev.w) <= depthLimit && all(isfinite(history)))
     {
@@ -6313,21 +6331,10 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         const float keep = alignment * trust * (1.0 - smoothstep(0.12, 0.55, reactive)) * lerp(0.84, 0.46, saturate(velocity / 16.0));
         // Visibility can change even on a stationary, uniformly lit receiver.
         const float edge = smoothstep(0.12, 0.45, abs(sampleValue.w - history.w));
-        if (isfinite(keep)) result.w = lerp(sampleValue.w, history.w,
-            min(keep, (changedCoverage & FlagScreenAO) ? 0.35 : 1.0) * (1.0 - 0.55 * edge));
-        if ((passOptions.w & HasReceiverMaterials) && isfinite(keep))
+        if (isfinite(keep))
         {
-            const float4 prior = UnpackRgba8(receiverMaterials[VisibilityIndex(uint2(tap),parity ^ 1u)]);
-            // A lamp can move over stationary asphalt while luma stays
-            // constant. React to changes in any channel independently of GI.
-            float change = smoothstep(0.035,0.22,RadiancePeak(abs(occlusion.rgb-prior.rgb)));
-            const float4 fresh = occlusion;
-            occlusion.rgb = lerp(occlusion.rgb,prior.rgb,min(keep,0.75)*(1.0-0.8*change));
-            if (!(changedCoverage & FlagScreenAO))
-                occlusion.a = lerp(occlusion.a,prior.a,keep);
-            // Round-to-nearest can otherwise hold the final few UNORM
-            // steps forever, keeping a fully lit resolve tile active.
-            occlusion = max(0.0,occlusion - step(fresh,0.0)*(0.5/255.0));
+            result.w = lerp(sampleValue.w,history.w,min(keep,shadowLimit)*(1.0-0.55*edge));
+            if (separate) occlusion = FilterReceiverOcclusion(fresh,lastOcclusion,keep);
         }
     }
     if (!(flags & (FlagDiffuseGI | FlagEmissive | FlagProbes)) || trust <= 0.0) return result;
@@ -6341,6 +6348,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     const int2 base = int2(floor(coord));
     const float2 f = frac(coord);
     float4 sum = 0.0;
+    float4 priorOcclusion = 0.0;
     float4 shortSum = 0.0;
     float shortWeight = 0.0;
     float3 positiveSum = 0.0;
@@ -6367,6 +6375,12 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         [branch] if (!sameTap) priorTap = previousLighting[at];
         if (!all(isfinite(priorTap))) continue;
         sum += priorTap * k;
+        if (separate)
+        {
+            float4 loss = lastOcclusion;
+            [branch] if (!sameTap) loss = UnpackRgba8(receiverMaterials[VisibilityIndex(uint2(at),parity ^ 1u)]);
+            priorOcclusion += loss*k;
+        }
         if (passOptions.y)
         {
             float4 recent = oldFastLighting[at];
@@ -6392,9 +6406,10 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         // validated GI footprint, with a short response at moving edges.
         const float priorShadow = sum.w / weight;
         const float edge = smoothstep(0.12, 0.45, abs(sampleValue.w - priorShadow));
-        const float keep = min(trust * lerp(0.84, 0.46, saturate(velocity / 16.0)),
-            (changedCoverage & FlagScreenAO) ? 0.35 : 1.0);
+        const float keep = min(trust * lerp(0.84, 0.46, saturate(velocity / 16.0)),shadowLimit);
         result.w = lerp(result.w, lerp(sampleValue.w, priorShadow, keep * (1.0 - 0.55 * edge)), confidence);
+        if (separate)
+            occlusion = lerp(occlusion,FilterReceiverOcclusion(fresh,priorOcclusion/weight,keep),confidence);
         const float3 prior = sum.rgb / weight;
         // A signed direct-light correction can follow a moving shadow on
         // otherwise stationary pavement. Do not retain it for the full GI history.
@@ -9020,14 +9035,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         float w = exp2(-0.2 * dot(offset, offset) - 2.0 * planeError) * pow(similarity, 16.0);
         if (materials)
         {
-            if (useIdentity && sampleData.identity != centreIdentity)
-            {
-                // Different meshes can share a continuous material. Do
-                // not mistake two missing textures for a shared finish.
-                const bool sharedTexture = (centreIdentity >> 16u) &&
-                    ((sampleData.identity ^ centreIdentity) & 0xffff8000u) == 0u;
-                if (!sharedTexture) w *= 0.35;
-            }
+            if (useIdentity && !SameReceiverMaterial(centreIdentity,sampleData.identity)) w *= 0.35;
             materialSum.w += sampleData.material.w * w;
             if (sampleData.identity & 32768u)
             {

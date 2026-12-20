@@ -41,6 +41,12 @@ TEST(scene_receiver_materials_keep_identity_and_finish_separate)
     CHECK((key & 32767u) == 32767u);
     CHECK((key >> 16u) == 8192u);
     CHECK((key ^ ReceiverIdentity(32767,8192,false)) == 32768u);
+    CHECK(SameReceiverMaterial(key,key));
+    CHECK(!SameReceiverMaterial(key,ReceiverIdentity(32766,8192,true)));
+    CHECK(!SameReceiverMaterial(key,ReceiverIdentity(32767,8192,false)));
+    CHECK(SameReceiverMaterial(ReceiverIdentity(3,19,false),ReceiverIdentity(4,19,false)));
+    CHECK(!SameReceiverMaterial(ReceiverIdentity(3,0,false),ReceiverIdentity(4,0,false)));
+    CHECK(!SameReceiverMaterial(ReceiverIdentity(3,18,false),ReceiverIdentity(4,19,false)));
     const unsigned finish = ReceiverFinish(0xa58f,23,11,45);
     CHECK((finish & 65535u) == 0xa58fu);
     CHECK(((finish >> 16u) & 31u) == 23u);

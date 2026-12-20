@@ -66,6 +66,14 @@ DXR_SHARED DXR_UINT ReceiverIdentity(DXR_UINT instanceId, DXR_UINT diffuseSlot, 
     return (instanceId & 32767u) | (emissive ? 32768u : 0u) | (diffuseSlot << 16u);
 }
 
+// Keep coplanar pieces of one textured surface continuous. Two absent
+// textures do not establish a match, and emission is instance-specific.
+DXR_SHARED bool SameReceiverMaterial(DXR_UINT owner, DXR_UINT tap)
+{
+    return owner == tap || ((owner >> 16u) != 0u && ((owner | tap) & 32768u) == 0u &&
+        (owner >> 16u) == (tap >> 16u));
+}
+
 DXR_SHARED DXR_UINT ReceiverFinish(DXR_UINT rgb565, DXR_UINT rough, DXR_UINT metal, DXR_UINT spec)
 {
     return (rgb565 & 65535u) | ((rough & 31u) << 16u) | ((metal & 31u) << 21u) | ((spec & 63u) << 26u);
