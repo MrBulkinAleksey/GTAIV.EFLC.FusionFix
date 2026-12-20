@@ -18,6 +18,7 @@ module;
 #include <vector>
 #include <unordered_map>
 #include "FusionLog.hpp"
+#include <renderer/half.hpp>
 
 export module ssrtrace;
 
@@ -77,28 +78,6 @@ namespace SSRTrace
             std::to_string(framesLeft.load(std::memory_order_relaxed)) + " " + line + "\n";
     }
 
-    static float Half(uint16_t h)
-    {
-        const uint32_t sign = (h & 0x8000u) << 16, exponent = (h >> 10) & 0x1F, mantissa = h & 0x3FF;
-        uint32_t bits;
-        if (exponent == 0)
-        {
-            if (!mantissa) bits = sign;
-            else
-            {
-                float f = std::ldexp(float(mantissa), -24);
-                return (h & 0x8000u) ? -f : f;
-            }
-        }
-        else if (exponent == 31)
-            bits = sign | 0x7F800000u | (mantissa << 13);
-        else
-            bits = sign | ((exponent + 112) << 23) | (mantissa << 13);
-        float f;
-        std::memcpy(&f, &bits, 4);
-        return f;
-    }
-
     // What a render target holds, read back from the card: its size and format, the pixels with
     // alpha over 0.01, those not finite, the largest colour and alpha and the mean alpha.
     export void Contents(IDirect3DDevice9* pDevice, const char* name, IDirect3DTexture9* texture)
@@ -143,7 +122,7 @@ namespace SSRTrace
             {
                 float v[4];
                 for (int c = 0; c < 4; ++c)
-                    v[c] = isHalf ? Half(row[x * 4 + c]) : row[x * 4 + c] / 65535.0f;
+                    v[c] = isHalf ? RenderScene::DecodeHalf(row[x * 4 + c]) : row[x * 4 + c] / 65535.0f;
                 if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]) || !std::isfinite(v[3]))
                 {
                     ++bad;
@@ -200,9 +179,9 @@ namespace SSRTrace
             case D3DFMT_R32F: return reinterpret_cast<const float*>(row)[x];
             case D3DFMT_G32R32F: return reinterpret_cast<const float*>(row)[x * 2];
             case D3DFMT_A32B32G32R32F: return reinterpret_cast<const float*>(row)[x * 4];
-            case D3DFMT_R16F: return Half(reinterpret_cast<const uint16_t*>(row)[x]);
-            case D3DFMT_G16R16F: return Half(reinterpret_cast<const uint16_t*>(row)[x * 2]);
-            case D3DFMT_A16B16G16R16F: return Half(reinterpret_cast<const uint16_t*>(row)[x * 4]);
+            case D3DFMT_R16F: return RenderScene::DecodeHalf(reinterpret_cast<const uint16_t*>(row)[x]);
+            case D3DFMT_G16R16F: return RenderScene::DecodeHalf(reinterpret_cast<const uint16_t*>(row)[x * 2]);
+            case D3DFMT_A16B16G16R16F: return RenderScene::DecodeHalf(reinterpret_cast<const uint16_t*>(row)[x * 4]);
             case D3DFMT_A8R8G8B8: case D3DFMT_X8R8G8B8: return row[x * 4 + 2] / 255.0f;
             default: return -1.0f;
             }
@@ -255,7 +234,8 @@ namespace SSRTrace
             auto row = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(locked.pBits) + UINT(p[1] * desc.Height) * locked.Pitch);
             auto px = row + UINT(p[0] * desc.Width) * 4;
             char item[96];
-            snprintf(item, sizeof(item), " (%.2f,%.2f) %.3f %.3f %.3f %.0f", p[0], p[1], Half(px[0]), Half(px[1]), Half(px[2]), Half(px[3]));
+            snprintf(item, sizeof(item), " (%.2f,%.2f) %.3f %.3f %.3f %.0f", p[0], p[1],
+                RenderScene::DecodeHalf(px[0]), RenderScene::DecodeHalf(px[1]), RenderScene::DecodeHalf(px[2]), RenderScene::DecodeHalf(px[3]));
             text += item;
         }
         copy->UnlockRect();

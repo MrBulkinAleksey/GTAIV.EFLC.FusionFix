@@ -2025,13 +2025,6 @@ namespace DxrScene
             return state;
         }
 
-        static float halfValue(uint32_t bits)
-        {
-            const int exponent = (bits >> 10) & 31;
-            const float m = float(bits & 1023) + (exponent ? 1024.0f : 0.0f);
-            return std::ldexp((bits & 32768) ? -m : m, (exponent ? exponent : 1) - 25);
-        }
-
 #ifdef FF_DXR_OMM
         // Uniform OMM indices need no persistent OMM array. Bound the entire UV
         // triangle, including every touched cell, and leave all mixed triangles
@@ -2053,11 +2046,15 @@ namespace DxrScene
                 {
                     const auto ix=indices[i*3+j];
                     if (ix>=mesh.Vertices) return {};
+                    if (!unitUV && !Protocol::FiniteHalf2(uv[ix]))
+                    {
+                        valid = false;
+                        break;
+                    }
                     for (int axis=0;axis<2;++axis)
                     {
                         const auto bits=uv[ix]>>(axis*16);
-                        if (!unitUV && (bits&0x7c00)==0x7c00) valid=false;
-                        int v=int(std::floor((unitUV ? Protocol::UnitUVChannel(bits) : halfValue(bits))*8.f));
+                        int v=int(std::floor((unitUV ? Protocol::UnitUVChannel(bits) : Protocol::DecodeHalf(bits))*8.f));
                         lo[axis]=(std::min)(lo[axis],v);
                         hi[axis]=(std::max)(hi[axis],v);
                     }
@@ -2091,7 +2088,7 @@ namespace DxrScene
             const bool hasUvs = (mesh.Flags & Protocol::GeometryFlags::HasUvs) != 0;
             const bool unitUV = (mesh.Flags & Protocol::GeometryFlags::UnitUV) != 0;
             const auto uvChannel = [unitUV](uint32_t bits) {
-                return unitUV ? Protocol::UnitUVChannel(bits) : halfValue(bits);
+                return unitUV ? Protocol::UnitUVChannel(bits) : Protocol::DecodeHalf(bits);
             };
             const bool hasColors = (mesh.Flags & Protocol::GeometryFlags::HasColors) != 0;
             const bool cutout = (mesh.Flags & Protocol::GeometryFlags::Cutout) != 0;

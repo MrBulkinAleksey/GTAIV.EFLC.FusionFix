@@ -4,6 +4,7 @@
 #include "building_swaps.hpp"
 #include "static_pool_scan.hpp"
 #include "interior_visibility.hpp"
+#include "renderer/half.hpp"
 #include "renderer/materials.hpp"
 #include "renderer/ray_budget.hpp"
 #include "renderer/residency.hpp"
@@ -96,6 +97,28 @@ TEST(scene_upload_cursor_separates_packet_slots_and_preserves_space_after_overfl
     CHECK(!cursor.Reserve<16>(0,1));
     cursor = {};
     CHECK(cursor.Reserve<512>(2,bytes) == 2*bytes);
+}
+
+TEST(scene_half_uvs_round_to_even_and_preserve_every_finite_value)
+{
+    for (uint32_t h = 0; h < 65536; ++h)
+    {
+        const float value = RS::DecodeHalf(h | 0xdead0000u);
+        if ((h & 0x7c00u) == 0x7c00u)
+        {
+            CHECK(!std::isfinite(value));
+            CHECK(RS::PackHalfUV(value) == 0u);
+        }
+        else CHECK(RS::PackHalfUV(value) == h);
+    }
+    CHECK(RS::PackHalfUV(0x1p-25f) == 0u);
+    CHECK(RS::PackHalfUV(3.f*0x1p-25f) == 2u);
+    CHECK(RS::PackHalfUV(0x1p-14f - 0x1p-25f) == 0x0400u);
+    CHECK(RS::PackHalf2(1.f+0x1p-11f,1.f+3.f*0x1p-11f) == 0x3c023c00u);
+    CHECK(RS::PackHalf2(1e8f,-1e8f) == 0xfbff7bffu);
+    CHECK(!RS::FiniteHalf2(0x3c007e00u));
+    CHECK(RS::SanitizeHalfUVs(0x3c007e00u) == 0x3c000000u);
+    CHECK(RS::SanitizeHalfUVs(0xfc003c00u) == 0x3c00u);
 }
 
 TEST(scene_geometry_records_validate_streams_before_advancing)

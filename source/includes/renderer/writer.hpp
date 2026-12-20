@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scene.hpp"
+#include "half.hpp"
 #include "emission.hpp"
 #include "view.hpp"
 #include <algorithm>
@@ -322,7 +323,7 @@ namespace RenderScene
                 for (const auto& corner : effect.Corners)
                 {
                     for (float v : corner.Offset) if (!std::isfinite(v)) return false;
-                    if ((corner.UV & 0x7c00u) == 0x7c00u || (corner.UV & 0x7c000000u) == 0x7c000000u) return false;
+                    if (!FiniteHalf2(corner.UV)) return false;
                 }
             }
             else for (unsigned i=0; i<2; ++i)

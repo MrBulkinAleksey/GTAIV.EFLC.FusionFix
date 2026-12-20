@@ -2,6 +2,7 @@ module;
 
 #include <common.hxx>
 #include "FusionLog.hpp"
+#include <renderer/half.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -146,30 +147,12 @@ namespace DrawCapture
             viewport.X, viewport.Y, viewport.Width, viewport.Height, vsNumber, psNumber);
     }
 
-    static float HalfToFloat(uint16_t h)
-    {
-        const uint32_t sign = uint32_t(h & 0x8000) << 16, exponent = (h >> 10) & 0x1F, mantissa = h & 0x3FF;
-        uint32_t bits;
-        if (exponent == 0)
-        {
-            float f = float(mantissa) / 1024.0f / 16384.0f;
-            return sign ? -f : f;
-        }
-        if (exponent == 31)
-            bits = sign | 0x7F800000 | (mantissa << 13);
-        else
-            bits = sign | ((exponent + 112) << 23) | (mantissa << 13);
-        float f;
-        std::memcpy(&f, &bits, sizeof(f));
-        return f;
-    }
-
     // One pixel's four channels as floats; false for a format not read
     bool Decode(D3DFORMAT format, const uint8_t* p, float (&out)[4])
     {
         auto u32 = [&](size_t at) { uint32_t v; std::memcpy(&v, p + at, 4); return v; };
         auto f32 = [&](size_t at) { float v; std::memcpy(&v, p + at, 4); return v; };
-        auto f16 = [&](size_t at) { uint16_t v; std::memcpy(&v, p + at, 2); return HalfToFloat(v); };
+        auto f16 = [&](size_t at) { uint16_t v; std::memcpy(&v, p + at, 2); return RenderScene::DecodeHalf(v); };
         auto u16 = [&](size_t at) { uint16_t v; std::memcpy(&v, p + at, 2); return v / 65535.0f; };
         out[0] = out[1] = out[2] = 0.0f, out[3] = 1.0f;
         switch (format)

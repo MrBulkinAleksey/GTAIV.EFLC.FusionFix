@@ -766,32 +766,6 @@ namespace
         return Copy(&value, address, sizeof(value)) ? value : T{};
     }
 
-    uint16_t FloatToHalf(float value)
-    {
-        if (!std::isfinite(value))
-            return 0;
-        const uint32_t bits = std::bit_cast<uint32_t>(value);
-        const uint32_t sign = (bits >> 16) & 0x8000u;
-        int32_t exp = int32_t((bits >> 23) & 0xffu) - 127 + 15;
-        uint32_t mant = bits & 0x7fffffu;
-        if (exp <= 0)
-        {
-            if (exp < -10)
-                return static_cast<uint16_t>(sign);
-            mant |= 0x800000u;
-            const uint32_t shift = static_cast<uint32_t>(14 - exp);
-            return static_cast<uint16_t>(sign | (mant >> shift));
-        }
-        if (exp >= 31)
-            return static_cast<uint16_t>(sign | 0x7bffu);
-        return static_cast<uint16_t>(sign | (uint32_t(exp) << 10) | (mant >> 13));
-    }
-
-    uint32_t PackHalf2(float u, float v)
-    {
-        return uint32_t(FloatToHalf(u)) | (uint32_t(FloatToHalf(v)) << 16);
-    }
-
     constexpr uint32_t FmtDxt1 = 0x31545844u; // 'DXT1'
     constexpr uint32_t FmtDxt3 = 0x33545844u; // 'DXT3'
     constexpr uint32_t FmtDxt5 = 0x35545844u; // 'DXT5'
@@ -2660,8 +2634,7 @@ namespace
                         if (source.uv1Type == 2)
                         {
                             const auto h = Read<uint16_t>(vAddr + source.uv1Offset + axis*2);
-                            x = std::bit_cast<float>((uint32_t(h & 0x8000u)<<16) |
-                                ((uint32_t(h & 0x7fffu)<<13) + (112u<<23)));
+                            x = RenderScene::DecodeHalf(h);
                         }
                         else x = Read<float>(vAddr + source.uv1Offset + axis*4);
                         return std::isfinite(x) ? uint32_t(std::clamp(x*256.f+512.5f,0.f,1023.f)) : 512u;
@@ -2671,11 +2644,15 @@ namespace
                 }
                 else if (secondUV)
                 {
-                    if (source.uv1Type == 2) mesh->colors[i] = Read<uint32_t>(vAddr + source.uv1Offset);
+                    if (source.uv1Type == 2)
+                    {
+                        const auto uv = Read<uint32_t>(vAddr + source.uv1Offset);
+                        mesh->colors[i] = RenderScene::SanitizeHalfUVs(uv);
+                    }
                     else
                     {
                         float uv[2]{};
-                        if (Copy(uv, vAddr + source.uv1Offset, sizeof(uv))) mesh->colors[i] = PackHalf2(uv[0], uv[1]);
+                        if (Copy(uv, vAddr + source.uv1Offset, sizeof(uv))) mesh->colors[i] = RenderScene::PackHalf2(uv[0], uv[1]);
                     }
                 }
                 else if (!source.damageWeights && !mesh->colors.empty())
@@ -2690,14 +2667,14 @@ namespace
                     if (Copy(uv, vAddr + source.uvOffset, sizeof(uv)))
                     {
                         if (!trimUV.empty()) trimUV[i] = {uv[0],uv[1]};
-                        else mesh->uvs[i] = PackHalf2(uv[0], uv[1]);
+                        else mesh->uvs[i] = RenderScene::PackHalf2(uv[0], uv[1]);
                     }
                 }
                 else if (source.uvType == 2)
                 {
                     uint32_t half2 = 0;
                     if (Copy(&half2, vAddr + source.uvOffset, sizeof(half2)))
-                        mesh->uvs[i] = half2;
+                        mesh->uvs[i] = RenderScene::SanitizeHalfUVs(half2);
                 }
                 if (source.hasSkinning)
                 {
@@ -2739,7 +2716,7 @@ namespace
             for (auto i : indices)
             {
                 const auto [u,v] = trimUV[i];
-                mesh->uvs[i] = mesh->unitUV ? RenderScene::PackUnitUV(u,v) : PackHalf2(u,v);
+                mesh->uvs[i] = mesh->unitUV ? RenderScene::PackUnitUV(u,v) : RenderScene::PackHalf2(u,v);
             }
         }
         // Shared vertex buffers include vertices outside this draw. Validate
@@ -5101,7 +5078,7 @@ namespace
                         valid = false;
                         break;
                     }
-                    v.UV = PackHalf2(uv[0],uv[1]);
+                    v.UV = RenderScene::PackHalf2(uv[0],uv[1]);
                     b.Colors[j] = (argb & 0xff00ff00u) | ((argb >> 16) & 255u) | ((argb & 255u) << 16);
                     for (int k = 0; k < 3; ++k) b.Position[k] += v.Offset[k]/3.f;
                 }

@@ -34,18 +34,6 @@ namespace RenderScene::Detail
         if (z>=0) return Unit({x,y,z});
         return Unit({std::copysign(1.f-std::abs(y),x),std::copysign(1.f-std::abs(x),y),z});
     }
-    inline float Half(uint32_t u)
-    {
-        int e=int((u>>10)&31);
-        return std::ldexp(float((u&1023)+(e?1024:0))*((u&32768)?-1.f:1.f),(e?e:1)-25);
-    }
-    inline uint32_t PackHalf(float x)
-    {
-        const uint32_t sign=x<0.f ? 32768u : 0u;
-        x=(std::min)(65504.f,std::abs(x));
-        if (x<0x1p-14f) return sign | uint32_t(x*16777216.f+0.5f);
-        return sign | ((std::bit_cast<uint32_t>(x)-0x38000000u+4096u)>>13);
-    }
     struct Vertex { V p,n,uv; uint32_t color=0; };
     struct Page
     {
@@ -77,7 +65,7 @@ namespace RenderScene::Detail
         if (layout==Auxiliary::SecondUV)
         {
             auto uv=[&](unsigned shift) {
-                return PackHalf(Dot(w,{Half(a>>shift),Half(b>>shift),Half(c>>shift)}));
+                return PackHalfUV(Dot(w,{DecodeHalf(a>>shift),DecodeHalf(b>>shift),DecodeHalf(c>>shift)}));
             };
             return uv(0)|(uv(16)<<16);
         }
@@ -182,14 +170,14 @@ namespace RenderScene::Detail
                 if (unitUV) v.uv={UnitUVChannel(uv[i]),UnitUVChannel(uv[i]>>16),0};
                 else if (textured)
                 {
-                    if ((uv[i]&0x7c00u)==0x7c00u || (uv[i]&0x7c000000u)==0x7c000000u) return false;
-                    v.uv={Half(uv[i]),Half(uv[i]>>16),0};
+                    if (!FiniteHalf2(uv[i])) return false;
+                    v.uv={DecodeHalf(uv[i]),DecodeHalf(uv[i]>>16),0};
                 }
                 if (colored)
                 {
                     v.color=colors[i];
                     if (auxiliary==Auxiliary::SecondUV &&
-                        ((v.color&0x7c00u)==0x7c00u || (v.color&0x7c000000u)==0x7c000000u)) return false;
+                        !FiniteHalf2(v.color)) return false;
                 }
                 if (g.Flags&GeometryFlags::HasNormals) v.n=Decode(normals[i]);
             }
@@ -489,7 +477,7 @@ namespace RenderScene::Detail
                 for (float x:{v.p.x,v.p.y,v.p.z}) dst.push_back(std::bit_cast<uint32_t>(x));
             dst.insert(dst.end(),indices.begin(),indices.end());
             if (unitUV) for (auto v:points) dst.push_back(PackUnitUV(v.uv.x,v.uv.y));
-            else if (textured) for (auto v:points) dst.push_back(PackHalf(v.uv.x)|(PackHalf(v.uv.y)<<16));
+            else if (textured) for (auto v:points) dst.push_back(PackHalf2(v.uv.x,v.uv.y));
             if (colored) for (auto v:points) dst.push_back(v.color);
             for (auto v:points) dst.push_back(PackOctNormal(v.n.x,v.n.y,v.n.z));
             return out.Valid()?std::move(out):Page{};
