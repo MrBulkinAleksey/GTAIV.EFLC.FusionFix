@@ -75,6 +75,25 @@ TEST(scene_texture_uploads_validate_the_whole_chain_before_advancing)
     CHECK(RS::TextureUploadLevels(bc) == 1 && RS::TexturePayloadBytes(bc) == 32);
 }
 
+TEST(scene_texture_allocations_track_replacement_and_failed_queries)
+{
+    DxrScene::TextureResidency textures;
+    constexpr auto last = RS::MaxTextureSlots;
+    textures.Set(0,8,65536);
+    textures.Set(last-1,1024,131072);
+    CHECK(textures.Find(0) == 0 && textures.Find(1) == 1 && textures.Find(last) == last);
+    CHECK(textures.Find(last+1) == 0);
+    CHECK(textures.payload == 1032 && textures.allocated == 196608 && textures.count == 2);
+    textures.Set(0,64,UINT64_MAX);
+    CHECK(textures.unknown == 1 && textures.allocated == 131072 && textures.Find(1) == 1);
+    textures.Set(0,0,0);
+    CHECK(!textures.unknown && !textures.Find(1) && textures.payload == 1024 && textures.count == 1);
+    textures.Set(last-1,32,0);
+    CHECK(!textures.allocated && textures.unknown == 1);
+    textures.Clear();
+    CHECK(!textures.count && !textures.unknown && !textures.payload && !textures.Find(last));
+}
+
 TEST(scene_texture_updates_skip_gaps_and_merge_across_words)
 {
     DxrScene::TextureUpdates updates;

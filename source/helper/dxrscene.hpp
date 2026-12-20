@@ -292,7 +292,7 @@ namespace DxrScene
                         shared->Serial,placedInstances,shared->InstanceCount,uint32_t(smoothCount));
                     log("DXR scene: %u/%u placed instances (%u storefronts, %u emissive, %zu sign guides), %u resident meshes (%u new, %u rejected), %u textures (%.1f MiB payload), %.1f/%u MiB of geometry (%.1f MiB storefronts), %u instances skipped by budget",
                         shared->BuiltInstances, shared->InstanceCount, placedStorefronts, placedEmissive, signs.size(), shared->ResidentMeshes, built, rejectedMeshes,
-                        residentTextures, residentTextureBytes / 1048576.0,
+                        textures.count, textures.payload / 1048576.0,
                         residentBytes / 1048576.0, blasBudgetMiB, residentStorefrontBytes / 1048576.0, shared->SkippedByBudget);
                 }
             }
@@ -367,7 +367,7 @@ namespace DxrScene
             }
             std::fprintf(out,"%u,%u,%u,%u,%zu,%u,%u,%u,%llu,%llu,%u,%u,%u,%u,%llu,%llu\n",
                 shared->Frame.FrameIndex,freshBottoms,poseRefits,poseReuse,bottoms.size(),dynamic,opaque,cutout,
-                residentBytes,residentTextureBytes,detail.tlas&1u,(detail.tlas>>1u)&1u,(detail.tlas>>2u)&1u,
+                residentBytes,textures.payload,detail.tlas&1u,(detail.tlas>>1u)&1u,(detail.tlas>>2u)&1u,
                 frameCompactCount,queriedBytes,compactBytes);
         }
 
@@ -483,7 +483,7 @@ namespace DxrScene
             if (!shared || !billboardBuffer) return 0;
             return RenderScene::CopyCameraEffects(dest,*shared,[this](uint32_t slot)
             {
-                return slot <= textureSizes.size() && textureSizes[slot-1] != 0;
+                return textures.Find(slot) != 0;
             });
         }
         ID3D12Resource* BindlessTexture(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessTextures[i].Get() : nullptr; }
@@ -906,13 +906,12 @@ namespace DxrScene
         std::vector<MeshUpload> meshUploads;
         std::vector<Protocol::TextureUpload> textureUploads;
         std::vector<Bottom*> updatedBottoms;
-        std::array<uint32_t, Protocol::MaxTextureSlots> textureSizes{};
+        TextureResidency textures;
         struct Coverage { uint32_t words[4]{}, version=0; };
         std::vector<Coverage> coverage=std::vector<Coverage>(Protocol::MaxTextureSlots);
         bool hardwareOpacity=false;
         std::unordered_map<uint64_t,uint32_t> opacitySlots;
-        uint32_t residentTextures = 0, failedTextureUploads = 0;
-        uint64_t residentTextureBytes = 0;
+        uint32_t failedTextureUploads = 0;
         bool atlasUploaded = false;
         std::vector<ComPtr<ID3D12Resource>> staging;
         struct RetiredResource
@@ -1844,11 +1843,7 @@ namespace DxrScene
                 bindlessTextures[index] = std::move(tex);
                 ++bindlessSlotVersions[index];
                 ++bindlessVersion;
-                if (textureSizes[index]) --residentTextures;
-                if (bytes) ++residentTextures;
-                residentTextureBytes -= textureSizes[index];
-                residentTextureBytes += bytes;
-                textureSizes[index] = bytes;
+                textures.Set(index,bytes,bytes ? device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes : 0);
                 std::memcpy(coverage[index].words,opacity,sizeof(opacity));
                 ++coverage[index].version;
                 const uint64_t at = uint64_t(index) * sizeof(header);
@@ -2668,11 +2663,13 @@ namespace DxrScene
                 uploads += bytes(p.instances) + bytes(p.metaUpload) + bytes(p.dynamicUpload) + bytes(p.normalPatchUpload);
                 for (const auto& r : p.staging) transient += bytes(r);
             }
-            const auto texMem = bytes(texturePool) + residentTextureBytes;
+            const auto texMem = bytes(texturePool) + textures.allocated;
             const auto total = residentBytes + texMem + normalCapacityBytes + scratch + tables + uploads + transient;
             peakBytes = (std::max)(peakBytes, total);
             if (!sampleStart) sampleStart = now;
             if (now < nextLog) return;
+            if (textures.unknown)
+                log("DXR texture allocation size missing for %u slots, scene estimate incomplete",textures.unknown);
             if (failedTextureUploads)
             {
                 log("DXR texture upload failures: %u slots cleared",failedTextureUploads);
@@ -2768,7 +2765,8 @@ namespace DxrScene
             if (!releaseJob) return false;
             const bool busy = releaseJob->valid() &&
                 releaseJob->wait_for(std::chrono::seconds(0)) != std::future_status::ready;
-            const auto bytes = residentBytes + residentTextureBytes + normalCapacityBytes;
+            if (textures.unknown) return false;
+            const auto bytes = residentBytes + textures.allocated + normalCapacityBytes;
             if (!CanDeferSceneRelease(headroom,bytes,busy)) return false;
             try
             {
@@ -2823,8 +2821,8 @@ namespace DxrScene
             emitters.clear();
             ++emitterRevision;
             drift = 0;
-            log("DXR scene: discarding %zu meshes (%.1f MiB geometry) and %u texture slots from the previous scene",
-                bottoms.size(), residentBytes / 1048576.0, residentTextures);
+            log("DXR scene: discarding %zu meshes (%.1f MiB geometry) and %u texture slots (%.1f MiB allocated) from the previous scene",
+                bottoms.size(), residentBytes / 1048576.0, textures.count, textures.allocated / 1048576.0);
             const auto detailStart = GetTickCount64();
             ResetDetail();
             const auto detailDone = GetTickCount64();
@@ -2850,9 +2848,7 @@ namespace DxrScene
             tlasPoolSize = 0;
             subsetCounts[0] = subsetCounts[1] = shadowCount = worldCount = shadowRefits = 0;
             gpuLists = false;
-            textureSizes.fill(0);
-            residentTextures = 0;
-            residentTextureBytes = 0;
+            textures.Clear();
             normalBuffer.Reset();
             holes.clear();
             normalWords = 0;
@@ -3096,7 +3092,7 @@ namespace DxrScene
                 {
                     const auto& inst=shared->Instances[i];
                     const uint32_t slot=inst.DiffuseTextureSlot;
-                    if (slot && slot<=Protocol::MaxTextureSlots && textureSizes[slot-1] &&
+                    if (textures.Find(slot) &&
                         !(inst.Surface & (Protocol::SurfaceFlags::Opaque|Protocol::SurfaceFlags::LodTransition)) &&
                         !(inst.Flags & (Protocol::InstanceFlags::Layer|Protocol::InstanceFlags::ThinGlass)))
                         opacitySlots.try_emplace(inst.Id,slot);
@@ -3531,7 +3527,7 @@ namespace DxrScene
                     previousDescs[placed] = desc;
                 if (found->second.dynamic) found->second.instanceMasks |= desc.InstanceMask;
                 const uint32_t slot = instance.DiffuseTextureSlot;
-                const uint32_t texSlot = slot && slot <= Protocol::MaxTextureSlots && textureSizes[slot - 1] ? slot : 0;
+                const uint32_t texSlot = textures.Find(slot);
                 if ((desc.InstanceMask & 4u) && texSlot && (instance.Flags & Protocol::MaterialTraits::ControlledEmitter))
                     emissionControls.Add(instance,coverage[texSlot-1].version,i < dynamic);
                 InstanceMeta meta{};

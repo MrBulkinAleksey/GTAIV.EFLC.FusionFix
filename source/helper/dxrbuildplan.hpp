@@ -20,6 +20,48 @@ namespace DxrScene
         return !busy && sceneBytes && headroom >= reserve && headroom - reserve >= sceneBytes;
     }
 
+    // Texture slots are one-based in instance records. A committed texture
+    // includes the driver's layout and alignment even for a single BC block.
+    struct TextureResidency
+    {
+        struct Size { uint32_t payload, allocation; };
+        std::vector<Size> slots = std::vector<Size>(RenderScene::MaxTextureSlots);
+        uint64_t payload = 0, allocated = 0;
+        uint32_t count = 0, unknown = 0;
+
+        uint32_t Find(uint32_t slot) const
+        {
+            return slot && slot <= slots.size() && slots[slot-1].payload ? slot : 0;
+        }
+
+        void Set(uint32_t index, uint32_t bytes, uint64_t allocation)
+        {
+            auto& old = slots[index];
+            if (old.payload)
+            {
+                --count;
+                payload -= old.payload;
+                allocated -= old.allocation;
+                if (!old.allocation) --unknown;
+            }
+            old = {};
+            if (!bytes) return;
+            // Each slot is at most 2048 square. Don't truncate a failed
+            // allocation query (UINT64_MAX) into a plausible size.
+            old = {bytes, allocation && allocation <= UINT32_MAX ? uint32_t(allocation) : 0u};
+            ++count;
+            payload += bytes;
+            allocated += old.allocation;
+            if (!old.allocation) ++unknown;
+        }
+
+        void Clear()
+        {
+            std::fill(slots.begin(),slots.end(),Size{});
+            payload = allocated = count = unknown = 0;
+        }
+    };
+
     // Texture headers and opacity maps share slot indices. Only adjacent
     // writes can merge since untouched upload slots contain older packets.
     struct TextureUpdates
