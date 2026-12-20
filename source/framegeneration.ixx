@@ -537,6 +537,8 @@ namespace
             }
         }
         TargetWidth = TargetHeight = 0;
+        bHudLessCaptured = false;
+        HudLessFrame = 0;
     }
 
     // All at the back buffer's size, in the format of the helper's textures: A8R8G8B8 as the back buffer without HDR,
@@ -1096,7 +1098,8 @@ namespace
         bool generated = false;
         if (CreateTargets(desc.Width, desc.Height, false, mode != Mode::Off) && CopyInto(device, backBuffer, PresentRT))
         {
-            if (generate && hudLess)
+            generate = generate && hudLess && HudLessFrame == FrameNumber;
+            if (generate)
                 ApplyFinishingPasses();
             auto hdr = HDROutput::IsActive();
             posted = Upscaler::PostPresent(PresentRT->mD3DTexture, generate && hudLess ? HudLessRT->mD3DTexture : nullptr, GameSyncInterval,
@@ -1126,7 +1129,7 @@ namespace
         ++FrameNumber;
         if (resetAfterDeviceLoss.exchange(false)) ResetPacing();
         UpdateMode();
-        bool hudLess = bHudLessCaptured;
+        bool hudLess = bHudLessCaptured && HudLessFrame == FrameNumber && HudLessRT;
         bHudLessCaptured = false;
         bool sharpen = bSharpenDeferred;
         bSharpenDeferred = false;
@@ -1155,7 +1158,7 @@ namespace
                 bPending = bPendingGenerated = false;
                 Upscaler::DropGenerated();
             }
-            bool generate = mode != Mode::Off && Upscaler::IsFrameGenerationReady() && !IsMenuActive();
+            bool generate = mode != Mode::Off && hudLess && Upscaler::IsFrameGenerationReady() && !IsMenuActive();
             bPresentedByHelper = PresentThroughHelper(device, generate, hudLess);
             if (bPresentedByHelper)
             {
@@ -1213,9 +1216,10 @@ namespace
             PresentWaiting(device, true, false);
         bBackBufferDrawn = false;
 
-        // Not in the menus: the generation starts over once they close
-        if (!Upscaler::IsFrameGenerationReady() || IsMenuActive())
+        // Finish the previous pair before invalidating its generated texture.
+        if (!Upscaler::IsFrameGenerationReady() || IsMenuActive() || !hudLess)
         {
+            Upscaler::ResetGenerationHistory();
             if (sharpen)
                 SharpenBackBuffer(device, hudLess, false);
             return;
@@ -1247,9 +1251,10 @@ namespace
 
         D3DSURFACE_DESC desc{};
         backBuffer->GetDesc(&desc);
-        if (!CreateTargets(desc.Width, desc.Height, true))
+        if (!CreateTargets(desc.Width, desc.Height, true) || HudLessFrame != FrameNumber)
         {
-            LogOnce(1, "The targets could not be created");
+            Upscaler::ResetGenerationHistory();
+            LogOnce(1, "Frame generation targets unavailable or resized after HUD capture");
             backBuffer->Release();
             return;
         }

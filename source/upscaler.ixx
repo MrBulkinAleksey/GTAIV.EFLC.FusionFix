@@ -2752,8 +2752,11 @@ export namespace Upscaler
     bool PostGenerate(IDirect3DTexture9* present, IDirect3DTexture9* hudLess, float maxLuminance)
     {
         generatedValue = 0;
-        if (!IsFrameGenerationReady() || !present)
+        if (!IsFrameGenerationReady() || !present || !hudLess || !preparedHudLess)
+        {
+            generatedFrameId = 0;
             return false;
+        }
         Timing::Scope timed(TimingPart::Generate);
         auto id = preparedFrameId;
         preparedFrameId = 0;
@@ -2766,9 +2769,9 @@ export namespace Upscaler
 
         Textures inputs{};
         inputs[static_cast<size_t>(Protocol::Texture::Present)] = present;
-        // What Evaluate was told: without the frame before the HUD, the HUD can't be told apart and is interpolated
-        inputs[static_cast<size_t>(Protocol::Texture::HudLess)] = preparedHudLess ? (hudLess ? hudLess : present) : nullptr;
-        if (!bridge->SubmitInputs(inputs, inputValue))
+        inputs[static_cast<size_t>(Protocol::Texture::HudLess)] = hudLess;
+        // A previous helper Present may still own both textures during handover.
+        if (!bridge->SubmitInputs(inputs, inputValue, presentedValue))
         {
             static uint32_t reported = 0;
             if (Report(reported))
@@ -2879,7 +2882,7 @@ export namespace Upscaler
             *generated = false;
         if (!IsPresentReady() || !frame)
             return false;
-        bool withGeneration = generate && IsFrameGenerationReady();
+        bool withGeneration = generate && hudLess && preparedHudLess && IsFrameGenerationReady();
         auto id = preparedFrameId;
         preparedFrameId = 0;
         if (!CollectPending() || !IsPresentReady())
@@ -2890,9 +2893,8 @@ export namespace Upscaler
         auto presentValue = ++fenceValue;
         Textures inputs{};
         inputs[static_cast<size_t>(Protocol::Texture::Present)] = frame;
-        // What Evaluate was told: without the frame before the HUD, the HUD can't be told apart and is interpolated
         if (withGeneration)
-            inputs[static_cast<size_t>(Protocol::Texture::HudLess)] = preparedHudLess ? (hudLess ? hudLess : frame) : nullptr;
+            inputs[static_cast<size_t>(Protocol::Texture::HudLess)] = hudLess;
         // The copies wait on the GPU for the helper to have copied the frame before out of Present
         if (!bridge->SubmitInputs(inputs, inputValue, presentedValue))
         {

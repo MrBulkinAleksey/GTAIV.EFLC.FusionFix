@@ -1219,7 +1219,7 @@ namespace
         // Frame generation: the game or the present thread below shows the frames, or AMD's swap chain (AmdPacing), which
         // generates them itself in its Present and paces them
 
-        bool CreateFrameGeneration(uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight, bool hdr, bool eightBit)
+        bool CreateFrameGeneration(uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight, bool hdr, bool eightBit, bool async)
         {
             ReleaseFrameGeneration();
             if (!frameGenerationAvailable)
@@ -1239,6 +1239,7 @@ namespace
             create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
             create.header.pNext = &version.header;
             create.flags = hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0;
+            if (async) create.flags |= FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT;
             create.displaySize = { outputWidth, outputHeight };
             create.maxRenderSize = { width, height };
             create.backBufferFormat = eightBit ? FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM : FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
@@ -1274,8 +1275,16 @@ namespace
 
             // Written by Generate of this frame, read by its dispatch: the HUD is what differs from Present. AMD's swap chain
             // keeps what the last Present chose: it restarts its present thread on every change.
-            if (!ConfigureGeneration(amdSwapChain ? swapChainEnabled : true, frame.frameId, frame.hudLess ? d.Texture(Protocol::Texture::HudLess) : nullptr))
-                return false;
+            auto* hud = frame.hudLess ? d.Texture(Protocol::Texture::HudLess) : nullptr;
+            if (!ConfigureGeneration(amdSwapChain ? swapChainEnabled : true, frame.frameId, hud, d.asyncGeneration))
+            {
+                if (!d.asyncGeneration) return false;
+                // Retire any generation already on compute before switching queues.
+                RequireGpu(d.Flush(), "switch frame generation to direct");
+                d.asyncGeneration = false;
+                Log("Async generation configuration rejected, using the direct queue");
+                if (!ConfigureGeneration(true, frame.frameId, hud)) return false;
+            }
 
             ffxDispatchDescFrameGenerationPrepareV2 prepare{};
             prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
@@ -1344,14 +1353,15 @@ namespace
 
         // The frame generation's configuration of frameId: once a frame before its preparation, and with AMD's swap chain
         // again before its Present, which generates the frame from the last configuration (another frame's resets it)
-        bool ConfigureGeneration(bool enabled, uint64_t frameId, ID3D12Resource* hudLess)
+        bool ConfigureGeneration(bool enabled, uint64_t frameId, ID3D12Resource* hudLess, bool async = false)
         {
             ffxConfigureDescFrameGeneration configure{};
             configure.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
             configure.swapChain = amdSwapChain;
             configure.frameGenerationEnabled = enabled;
-            // On the game queue: the frame before the HUD is the game's again once Present returned
-            configure.allowAsyncWorkloads = false;
+            // AMD Present owns its callback on the direct queue. Manual generation may
+            // overlap the next Prepare only with SDK resources indexed by frameID.
+            configure.allowAsyncWorkloads = async && !amdSwapChain;
             configure.flags = amdSwapChain ? 0u : static_cast<uint32_t>(FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY);
             if (amdSwapChain)
             {
@@ -1581,7 +1591,9 @@ namespace
         std::deque<Job> jobs;
         bool stopping = false;
         bool busy = false;
+        std::atomic<bool> failed{false};
         bool hidden = false;                // Hide: the game presents itself, until the next job
+        bool showRequested = false;          // SW_HIDE may still be pending on the window thread
 
         // Pacing, the present thread's
         double frameMs = 0.0;               // smoothed time between two frames' jobs
@@ -1706,20 +1718,30 @@ namespace
             auto copied = fenceValue;
 
             auto start = Now();
-            auto hr = swapChain->Present(syncInterval, syncInterval == 0 && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+            // The generated Present may already have failed. Still retire the
+            // rendered copy and its fence so the game can reuse the textures.
+            auto hr = failed.load() ? E_FAIL :
+                swapChain->Present(syncInterval, syncInterval == 0 && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
             if (signalFence && amd)
                 RequireGpu(SUCCEEDED(q->Signal(signalFence, signalValue)), "queue submission");
             auto ms = Now() - start;
             stats.presentMs += ms;
             stats.presentMax = std::max(stats.presentMax, ms);
-            if (FAILED(hr) && stats.failures++ < 5)
-                Log("Present failed: 0x%08X", static_cast<uint32_t>(hr));
+            if (FAILED(hr) && !failed.exchange(true))
+            {
+                ++stats.failures;
+                Log("Present failed: 0x%08X, returning presentation to the game", static_cast<uint32_t>(hr));
+                Hide();
+            }
             // Shown with its first frame, and again after Hide with the next Present: not by one queued before Hide
             if (SUCCEEDED(hr))
             {
                 std::lock_guard lock(mutex);
-                if (!hidden && !IsWindowVisible(window))
+                if (!hidden && (showRequested || !IsWindowVisible(window)))
+                {
                     ShowWindowAsync(window, SW_SHOWNA);
+                    showRequested = false;
+                }
             }
             return copied;
         }
@@ -1727,7 +1749,7 @@ namespace
         void Process(const Job& job)
         {
             // Without a swap chain the textures are let go all the same, or the game waits for them
-            if (!swapChain || !presentTexture)
+            if (failed.load() || !swapChain || !presentTexture)
             {
                 RequireGpu(SUCCEEDED(queue->Wait(inputFence, job.inputValue)), "queue submission");
                 if (job.generatedValue)
@@ -1808,6 +1830,10 @@ namespace
                 RequireGpu(SUCCEEDED(gameQueue->Signal(presentFence, job.presentValue)), "queue submission");
                 return;
             }
+            {
+                std::lock_guard lock(mutex);
+                hidden = false;
+            }
             FollowParent();
             untilShow.Record("Prepare to AMD display processing", job.preparedAt);
             Show(presentTexture, inputFence, job.inputValue, presentFence, job.presentValue, job.syncInterval);
@@ -1823,6 +1849,8 @@ namespace
                 s.failures = failures;
             }
         }
+
+        bool Failed() const { return failed.load(); }
 
         bool AmdPacing() const
         {
@@ -1870,8 +1898,9 @@ namespace
             if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
                 return false;
             fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!fenceEvent) return false;
             thread = std::thread([this] { Run(); });
-            return fenceEvent != nullptr;
+            return true;
         }
 
         void ReleaseSwapChain()
@@ -1903,8 +1932,11 @@ namespace
         {
             if (window && parent != gameWindow)
                 Release();
+            if (failed.exchange(false)) ReleaseSwapChain();
             if (!queue && !CreateQueue(d3d))
             {
+                queue.Reset();
+                Release();
                 Log("Present: the queue could not be made");
                 return false;
             }
@@ -2050,6 +2082,14 @@ namespace
                 changed.notify_all();
                 thread.join();
             }
+            stopping = false;
+            if (fenceEvent) CloseHandle(fenceEvent);
+            fenceEvent = nullptr;
+            queue.Reset();
+            fence.Reset();
+            list.Reset();
+            for (auto& allocator : allocators) allocator.Reset();
+            allocatorValues.fill(0);
             ReleaseSwapChain();
             if (window)
                 PostMessageW(window, WM_CLOSE, 0, 0);
@@ -2070,6 +2110,7 @@ namespace
         {
             std::lock_guard lock(mutex);
             hidden = true;
+            showRequested = true;
             if (window)
                 ShowWindowAsync(window, SW_HIDE);
         }
@@ -2165,6 +2206,7 @@ namespace
             // be presented included. AMD's swap chain is told first to generate nothing: it keeps the context.
             fsr.StopSwapChainGeneration();
             display.Drain();
+            display.Hide();
             display.Bind(nullptr, nullptr, nullptr, nullptr, nullptr);
             RequireGpu(device.Flush(), "queue drain");
             dlss.Release();
@@ -2332,7 +2374,16 @@ namespace
                     shared.Flags = flags;
                 }
                 auto format = eightBit ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
-                bool generation = fsr.CreateFrameGeneration(maxWidth, maxHeight, outputWidth, outputHeight, hdr, eightBit) &&
+                bool async = (flags & Protocol::ConfigureFlags::AsyncGeneration) != 0;
+                bool createdFG = fsr.CreateFrameGeneration(maxWidth, maxHeight, outputWidth, outputHeight, hdr, eightBit, async);
+                if (!createdFG && async)
+                {
+                    Log("Retrying frame generation on the direct queue");
+                    flags &= ~Protocol::ConfigureFlags::AsyncGeneration;
+                    shared.Flags = flags;
+                    createdFG = fsr.CreateFrameGeneration(maxWidth, maxHeight, outputWidth, outputHeight, hdr, eightBit, false);
+                }
+                bool generation = createdFG &&
                     device.CreateTexture(T::Present, outputWidth, outputHeight, format, false) &&
                     device.CreateTexture(T::Generated, outputWidth, outputHeight, format, true) &&
                     device.CreateTexture(T::HudLess, outputWidth, outputHeight, format, false);
@@ -2373,6 +2424,8 @@ namespace
                     presenting = display.Configure(device.factory, device.device.Get(), window, outputWidth, outputHeight, format, hdr);
                 if (!amd)
                     flags &= ~Protocol::ConfigureFlags::AmdPacing;
+                else if (presenting)
+                    flags &= ~Protocol::ConfigureFlags::AsyncGeneration;
                 if (presenting)
                 {
                     display.Bind(device.Texture(T::Present), generation ? device.Texture(T::Generated) : nullptr, device.inputFence.Get(),
@@ -2774,6 +2827,17 @@ namespace
             return generated;
         }
 
+        // The display thread may first observe a failed Present after we have
+        // acknowledged its job. Acknowledge the failure on the next job only
+        // after every accepted input has a matching present fence signal.
+        bool CheckPresentation()
+        {
+            if (!display.Failed()) return true;
+            fsr.StopSwapChainGeneration();
+            display.Stop();
+            return false;
+        }
+
         // Presentation: with PresentGenerate the frame between the one before and this one is generated first, on the
         // compute queue with FrameGenerationAsyncCompute; the present thread shows both
         bool Present()
@@ -2796,7 +2860,7 @@ namespace
             if (display.AmdPacing())
                 return PresentAmd(job);
             bool ok = true;
-            if (shared.PresentGenerate && fsr.HasFrameGeneration())
+            if (!display.Failed() && shared.PresentGenerate && fsr.HasFrameGeneration())
             {
                 // Only after the preparation of the same frame
                 bool prepared = preparedFrame && preparedFrameId == shared.FrameId;
@@ -2842,7 +2906,7 @@ namespace
             static uint32_t reported = 0;
             if (!ok && reported++ < 5)
                 Log("Frame generation failed: the rendered frame alone");
-            return true;
+            return CheckPresentation();
         }
 
         // AmdPacing: configured for this frame again, the last configuration before its Present, which generates the frame
@@ -2881,7 +2945,7 @@ namespace
             }
             shared.GenerationAccepted = generate;
             display.ShowAmd(job, generate);
-            return true;
+            return CheckPresentation();
         }
 
     public:
