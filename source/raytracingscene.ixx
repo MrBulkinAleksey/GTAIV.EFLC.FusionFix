@@ -7767,6 +7767,9 @@ namespace
         out.Fx.Paint = currentFrame.Fx.Paint;
         out.Fx.Paint.DisabledQuality = disabledQuality.load(std::memory_order_relaxed);
         out.Fx.DisabledOptimizations = disabledOptimizations.load(std::memory_order_relaxed);
+        static auto receiverMaterials = FusionFixSettings.GetRef("PREF_RT_RECEIVERS");
+        if (receiverMaterials && !receiverMaterials->get())
+            out.Fx.DisabledOptimizations |= Protocol::PerfDisable::ReceiverMaterials;
         out.LegacyFog = legacyFog.load(std::memory_order_relaxed);
         {
             std::lock_guard lock(editorMutex);

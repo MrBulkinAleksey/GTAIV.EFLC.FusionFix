@@ -689,6 +689,7 @@ namespace RenderScene
         constexpr uint32_t StableVisibility = 268435456u;
         constexpr uint32_t EmitterGeometry = 536870912u;
         constexpr uint32_t TextureLookups = 1073741824u;
+        constexpr uint32_t ReceiverMaterials = 1u << 31;
     }
 
     // High bit of the per-frame quality word selects a camera diagnostic.

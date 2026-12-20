@@ -51,6 +51,21 @@ TEST(scene_receiver_materials_keep_identity_and_finish_separate)
     CHECK(ReceiverDiffuseWeight(0.f,0.f,0.5f) == 0.5f);
 }
 
+TEST(scene_ambient_and_local_visibility_keep_channels_and_frames_separate)
+{
+    using namespace DxrReflections;
+    const auto count = ReceiverCells(1025,513);
+    CHECK(VisibilityOffset(count,0) == 2u*count);
+    CHECK(VisibilityOffset(count,1) == 3u*count);
+    CHECK(VisibilityOffset(count,2) == VisibilityOffset(count,0));
+    CHECK(VisibilityOffset(count,1) + count - 1u < 4u*count);
+    CHECK(BlockedChannel(0.f,0.f) == 0.f);
+    CHECK(BlockedChannel(-0.2f,2.f) == 0.f);
+    CHECK(BlockedChannel(2.f,2.f) == 1.f);
+    CHECK(BlockedChannel(0.5f,2.f) == 0.25f);
+    CHECK(BlockedChannel(0.f,2.f) == 0.f);
+}
+
 TEST(scene_diffuse_ray_reach_excludes_empty_emitters_and_preserves_edited_lights)
 {
     using DxrReflections::DiffuseReach;

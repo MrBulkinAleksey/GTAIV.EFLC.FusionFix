@@ -10,6 +10,19 @@ uint ReceiverIndex(uint2 cell)
     return cell.x + cell.y * ((renderSize.x + 1u) >> 1u);
 }
 
+uint VisibilityIndex(uint2 cell, uint phase)
+{
+    return VisibilityOffset(ReceiverCells(renderSize.x,renderSize.y),phase) + ReceiverIndex(cell);
+}
+
+void StoreReceiverOcclusion(uint2 cell, float4 value)
+{
+    if (!(passOptions.w & HasReceiverMaterials)) return;
+    uint4 bytes = uint4(round(saturate(value)*255.0));
+    receiverMaterials[VisibilityIndex(cell,parity)] =
+        bytes.x | (bytes.y << 8u) | (bytes.z << 16u) | (bytes.w << 24u);
+}
+
 // Keep the full-resolution host diffuse when available. Only a missing
 // diffuse input or an authored roughness/metallic map needs texture UVs.
 uint2 CaptureReceiverMaterial(SurfaceHit hit, float distanceToEye)

@@ -2192,6 +2192,7 @@ public:
             { 0, "PREF_RT_CAUSTICS", "REFLECTIONS", "RayTracedWaterCaustics", "", 0, nullptr, 0, 1 },
             { 0, "PREF_RT_QUALITY", "REFLECTIONS", "RayTracingQuality", "MENU_DISPLAY_RT_QUALITY", 2, nullptr, 0, 3 },
             { 0, "PREF_RT_GEOMETRY", "REFLECTIONS", "RayTracingGeometryDetail", "", 1, nullptr, 0, 1 },
+            { 0, "PREF_RT_RECEIVERS", "REFLECTIONS", "RayTracedReceiverMaterials", "", 1, nullptr, 0, 1 },
         };
 
         for (auto& setting : arr)
@@ -2525,6 +2526,7 @@ public:
             AddRow(category, "RTLocalShadows", "PREF_RT_LOCAL", 2, toggle);
             AddRow(category, "RTDiffuseGI", "PREF_RT_GI", 2, toggle);
             AddRow(category, "RTAO", "PREF_RT_AO", 2, toggle);
+            AddRow(category, "RTMaterials", "PREF_RT_RECEIVERS", 2, toggle);
             AddRow(category, "RTWater", "PREF_RT_WATER_FX", 2, toggle);
             AddRow(category, "RTFog", "PREF_RT_FOG", 2, toggle);
             AddRow(category, "FF_RT_QUALITY", "PREF_RT_QUALITY", 4, "MENU_DISPLAY_RT_QUALITY");

@@ -772,12 +772,12 @@ namespace DxrReflections
                 auto quantize = [](float x) { return std::isfinite(x) ? uint32_t(int(std::clamp(x, -10000.f, 10000.f) * 32.f)) : 0u; };
                 cb.qualityFlags = frame->Fx.Paint.DisabledQuality;
                 const bool wantMaterials = lighting && surfaceLighting &&
-                    !(cb.qualityFlags & DisableReceiverMaterials);
+                    !(disabled & Protocol::PerfDisable::ReceiverMaterials);
                 if (wantMaterials && !receiverMaterials && !materialsFailed)
                 {
                     try
                     {
-                        const UINT bytes = ReceiverCells(texWidth,texHeight) * 2u * sizeof(uint32_t);
+                        const UINT bytes = ReceiverCells(texWidth,texHeight) * 4u * sizeof(uint32_t);
                         receiverMaterials = MakeBuffer(bytes);
                         log("DXR receiver materials allocated, %.1f MiB", double(bytes) / 1048576.0);
                     }
@@ -811,7 +811,8 @@ namespace DxrReflections
                     }
                     if (!receivers) cb.qualityFlags |= 33554432u;
                 }
-                if (cb.qualityFlags != lastQualityFlags) cb.flags &= ~F::HistoryValid;
+                if (cb.qualityFlags != lastQualityFlags || useMaterials != lastReceiverMaterials)
+                    cb.flags &= ~F::HistoryValid;
                 cb.cacheEpoch = cb.qualityFlags * 0x9e3779b9u ^ quantize(cb.sunIntensity) ^ (quantize(cb.ambientScale) << 16);
                 for (int i = 0; i < 3; ++i)
                     cb.cacheEpoch = cb.cacheEpoch * 16777619u + quantize(cb.sunDirection[i]) +
@@ -1565,6 +1566,7 @@ namespace DxrReflections
                 lastLightingEpoch = cb.cacheEpoch;
                 haveCellKeys = trackCells;
                 lastQualityFlags = cb.qualityFlags;
+                lastReceiverMaterials = useMaterials;
                 lastFrame = frame->FrameIndex;
                 sceneEpoch = frame->SceneEpoch;
                 if ((reflections || surfaceLighting) && (!wantsSurface || lighting))
@@ -1822,7 +1824,7 @@ namespace DxrReflections
         ComPtr<ID3D12Resource> receivers;
         bool receiverFailed = false;
         ComPtr<ID3D12Resource> receiverMaterials;
-        bool materialsFailed = false;
+        bool materialsFailed = false, lastReceiverMaterials = false;
         bool giFailed = false, lastGi = false;
         ComPtr<ID3D12Resource> probes, nextProbes, froxels, reservoirs, previousReservoirs;
         bool probeReady = false;
@@ -2331,7 +2333,7 @@ namespace DxrReflections
         {
             gbuffer.Reset();
             receiverMaterials.Reset();
-            materialsFailed = false;
+            materialsFailed = lastReceiverMaterials = false;
             workList.Reset();
             dispatchArgs.Reset();
             reflectionGuide.Reset();

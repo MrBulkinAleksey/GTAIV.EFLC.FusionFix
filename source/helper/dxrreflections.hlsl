@@ -6271,7 +6271,7 @@ bool ReuseBuildingShadow(uint2 pixel, float3 relativePos, float3 n)
 }
 
 float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float4 sampleValue, bool building,
-    out float4 fastSample)
+    inout float4 occlusion, out float4 fastSample)
 {
     const float depth = dot(worldToClip[3].xyz, relativePos);
     const float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
@@ -6300,6 +6300,20 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         const float edge = smoothstep(0.12, 0.45, abs(sampleValue.w - history.w));
         if (isfinite(keep)) result.w = lerp(sampleValue.w, history.w,
             min(keep, (changedCoverage & FlagScreenAO) ? 0.35 : 1.0) * (1.0 - 0.55 * edge));
+        if ((passOptions.w & HasReceiverMaterials) && isfinite(keep))
+        {
+            const float4 prior = UnpackRgba8(receiverMaterials[VisibilityIndex(uint2(tap),parity ^ 1u)]);
+            // A lamp can move over stationary asphalt while luma stays
+            // constant. React to changes in any channel independently of GI.
+            float change = smoothstep(0.035,0.22,RadiancePeak(abs(occlusion.rgb-prior.rgb)));
+            const float4 fresh = occlusion;
+            occlusion.rgb = lerp(occlusion.rgb,prior.rgb,min(keep,0.75)*(1.0-0.8*change));
+            if (!(changedCoverage & FlagScreenAO))
+                occlusion.a = lerp(occlusion.a,prior.a,keep);
+            // Round-to-nearest can otherwise hold the final few UNORM
+            // steps forever, keeping a fully lit resolve tile active.
+            occlusion = max(0.0,occlusion - step(fresh,0.0)*(0.5/255.0));
+        }
     }
     if (!(flags & (FlagDiffuseGI | FlagEmissive | FlagProbes)) || trust <= 0.0) return result;
 
@@ -7176,11 +7190,11 @@ float ResampleLocalShadow(uint2 cell, uint2 pixel, float3 relativePos, float3 po
 
 // Keep a single inline traversal site for ordinary lamps, pairs and the
 // reservoir. Revalidate each hint on its own finite shadow segment.
-float SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tailPower, float incident,
+float3 SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tailPower, float incident,
     float3 position, float3 origin, float3 n, uint seed, inout uint2 hints, out float3 absorption)
 {
     absorption = 0.0;
-    float blocked = 0.0;
+    float3 blocked = 0.0;
     uint pairHint = 0u;
     [loop]
     for (uint rank = 0u; rank < 3u; ++rank)
@@ -7239,7 +7253,16 @@ float SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tailP
             else if (!side || occluded > 0.0) visible = sampleDelta;
         }
         if (weak > 0.0 && occluded > 0.0 && occluded < 1.0) CountEvent(82);
-        blocked += occluded * power;
+        // Power already includes the peak intensity, falloff and cone.
+        // A neutral lamp reproduces the scalar correction exactly.
+        float3 channels = 1.0;
+        if ((passOptions.w & HasReceiverMaterials) && occluded > 0.0)
+        {
+            float peak = RadiancePeak(lamp.color);
+            channels = float3(BlockedChannel(lamp.color.r,peak),BlockedChannel(lamp.color.g,peak),
+                BlockedChannel(lamp.color.b,peak));
+        }
+        blocked += channels * (occluded * power);
         if (cache && rank < 2u)
         {
             if (!rank) hints.x = retained;
@@ -7265,7 +7288,7 @@ float SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tailP
 
 // Keep the two dominant lamps out of both the fresh and reused reservoirs.
 // Otherwise a visible lamp and an occluded one alternate across adjacent pixels.
-float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float3 origin, inout uint state,
+float3 LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float3 origin, inout uint state,
     inout uint2 hints, out StorefrontLighting shop)
 {
     shop = (StorefrontLighting)0;
@@ -7650,8 +7673,16 @@ bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
     {
         float noise = 0.006 + 0.04 * RadiancePeak(abs(recent.rgb));
         // Reserve the extra phase for converged patches away from penumbrae.
-        if ((distant || (phase == 2u && budgetPressure < 0.5)) &&
-            (recent.a > noise*noise || (slow.a > 0.05 && slow.a < 0.55))) return false;
+        if (distant || (phase == 2u && budgetPressure < 0.5))
+        {
+            float shadow = slow.a;
+            if (passOptions.w & HasReceiverMaterials)
+            {
+                float4 prior = UnpackRgba8(receiverMaterials[VisibilityIndex(cell,parity ^ 1u)]);
+                shadow += RadiancePeak(prior.rgb) + prior.a;
+            }
+            if (recent.a > noise*noise || (shadow > 0.05 && shadow < 0.55)) return false;
+        }
         if (recent.a > 4.0*noise*noise) return false;
     }
     return all(isfinite(slow)) && recent.a >= 0.0 && recent.a < 0.0004 &&
@@ -7845,6 +7876,7 @@ bool ShadeDiffuseHit(uint2 cell, RayDesc ray, bool coarse, inout HitInfo hit)
 void ClearLightingSample(uint2 cell)
 {
     lightingDelta[cell] = 0.0;
+    StoreReceiverOcclusion(cell,0.0);
     if (passOptions.y) fastLighting[cell] = float4(0,0,0,-1);
     if (flags & FlagLightingHistory) lightingSurface[cell] = 0.0;
 }
@@ -7939,13 +7971,16 @@ bool WriteLightingSample(uint3 id)
 #endif
         lightingDelta[id.xy] = previousLighting[id.xy];
         fastLighting[id.xy] = oldFastLighting[id.xy];
+        if (passOptions.w & HasReceiverMaterials)
+            receiverMaterials[VisibilityIndex(id.xy,parity)] = receiverMaterials[VisibilityIndex(id.xy,parity ^ 1u)];
         float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126,0.7152,0.0722));
         lightingSurface[id.xy] = float4(PackOctNormal(n), dot(worldToClip[3].xyz, relativePos), luma);
         CountEvent(60);
         return true;
     }
     float3 windowAbsorption = 0.0;
-    float occlusion = 0.0;
+    float sunShadow = 0.0;
+    float4 occlusion = 0.0;
     bool building = false;
     // One lane owns both words. Read once before either light path and
     // preserve unused keys when only the sun or the local pair changes.
@@ -7974,7 +8009,7 @@ bool WriteLightingSample(uint3 id)
         if (!blocked && dot(n, direction) > 0.0)
             blocked = SunShadowSegment(sunHint, origin, direction, min(120.0, maxRayDistance), building);
         if (blocked)
-            occlusion += 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
+            sunShadow = 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
         else if (budgetPressure < 0.75)
         {
             RayDesc paneRay;
@@ -7988,7 +8023,7 @@ bool WriteLightingSample(uint3 id)
     }
     StorefrontLighting shop = (StorefrontLighting)0;
     if (flags & (FlagLocalShadows | FlagReservoirs))
-        occlusion += LocalOcclusion(id.xy, pixel, relativePos, n, origin, shadowState, localHints, shop);
+        occlusion.rgb = LocalOcclusion(id.xy, pixel, relativePos, n, origin, shadowState, localHints, shop);
     if (blockerCount)
     {
         uint low = LocalShadowKeys(localHints.x,localHints.y);
@@ -8046,7 +8081,7 @@ bool WriteLightingSample(uint3 id)
                 float close = (1.0-smoothstep(0.06,0.45,hit.t)) * (1.0-smoothstep(12.0,18.0,distanceToEye));
                 obscured += 0.14 * facing * close * saturate(dot(n,ray.Direction));
             }
-            occlusion += max(0.0, obscured - (1.0 - visibility)) / max(visibility, 0.01);
+            occlusion.a = max(0.0, obscured - (1.0 - visibility)) / max(visibility, 0.01);
         }
         if (solid && (flags & FlagDiffuseGI))
         {
@@ -8114,13 +8149,21 @@ bool WriteLightingSample(uint3 id)
         const float gain = (flags & FlagDiffuseGI) ? 0.08 : lerp(0.24, 0.08, screenWeight);
         indirect += probes * gain * (1.0 - giReuse);
     }
-    const float shadow = shop.shadow + (1.0 - shop.shadow) * min(occlusion, 0.65);
+    if (passOptions.w & HasReceiverMaterials)
+    {
+        // Reserve headroom for the sun and for the dedicated fill pass.
+        occlusion.rgb = min(occlusion.rgb,0.65-sunShadow) * (1.0-shop.shadow);
+        occlusion *= fade;
+    }
+    else sunShadow += occlusion.r + occlusion.a;
+    const float shadow = shop.shadow + (1.0 - shop.shadow) * min(sunShadow, 0.65);
     const float4 result = float4(indirect - windowAbsorption - shop.absorption, shadow) * fade;
-    if (!all(isfinite(result))) return false;
+    if (!all(isfinite(result)) || !all(isfinite(occlusion))) return false;
     float4 filtered = result;
     float4 fastSample = float4(0,0,0,-1);
     if (flags & FlagLightingHistory)
-        filtered = AccumulateLighting(id.xy, pixel, relativePos, n, result, building, fastSample);
+        filtered = AccumulateLighting(id.xy, pixel, relativePos, n, result, building, occlusion, fastSample);
+    StoreReceiverOcclusion(id.xy,occlusion);
     if (passOptions.y) fastLighting[id.xy] = fastSample;
     lightingDelta[id.xy] = filtered;
     return true;
@@ -8779,6 +8822,7 @@ struct ResolveTap
     float3 normal;
     float4 delta;
     float4 material; // fallback base colour and diffuse response
+    float4 occlusion; // coloured local visibility loss, ambient visibility loss
     uint identity;
     uint valid;
 };
@@ -8808,6 +8852,7 @@ ResolveTap LoadResolveTap(int2 cell)
         float3 base = 0.0;
         if (!(flags & FlagHasDiffuse)) base = ReceiverBase(finish);
         sampleData.material = float4(base,ReceiverDiffuse(finish));
+        sampleData.occlusion = UnpackRgba8(receiverMaterials[VisibilityIndex(uint2(cell),parity)]);
     }
     sampleData.valid = 1u;
     return sampleData;
@@ -8830,7 +8875,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             int2 origin = int2(id.xy >> 3u) * 4 - 1;
             ResolveTap tap = LoadResolveTap(origin + int2(lane % 6u,lane / 6u));
             resolveTile[lane] = tap;
-            if (tap.valid && any(tap.delta != 0.0))
+            if (tap.valid && (any(tap.delta != 0.0) || any(tap.occlusion != 0.0)))
             {
                 const uint owners = ResolveOwners(lane % 6u,lane / 6u);
                 activity = owners;
@@ -8916,6 +8961,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     const bool materials = (passOptions.w & HasReceiverMaterials) != 0u;
     float4 materialSum = 0.0;
+    float4 occlusionSum = 0.0;
     float baseWeight = 0.0;
     // Only trust the centre's identity on the same plane. It belongs to
     // a rotating subpixel and can lie across a silhouette.
@@ -8961,6 +9007,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 if (!sharedTexture) w *= 0.35;
             }
             materialSum += sampleData.material * w;
+            occlusionSum += sampleData.occlusion * w;
             if (any(sampleData.material.rgb > 0.0)) baseWeight += w;
         }
         const float4 sampleDelta = sampleData.delta;
@@ -9031,7 +9078,9 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // A thin receiver can miss every half-resolution tap and still cast or receive a flash shadow.
     // Thin trim can alternate between one marginal tap and no support
     // as the 2x2 lattice rotates. Fade weak support continuously.
-    const float4 correction = sum * (smoothstep(0.01,0.12,total) / max(total,0.05));
+    const float normalization = smoothstep(0.01,0.12,total) / max(total,0.05);
+    const float4 correction = sum * normalization;
+    const float4 occlusion = occlusionSum * normalization;
     // Fall back to the HDR chromaticity on builds without a compatible diffuse buffer.
     float3 tint = (flags & FlagHasDiffuse) ? gbufferDiffuse[pixel].rgb :
         saturate((max(source.rgb, 0.0) + 0.04) / (max(RadiancePeak(source.rgb), 0.0) + 0.16));
@@ -9040,16 +9089,24 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float diffuse = materials && total > 0.0 ? saturate(materialSum.w/total) : 1.0;
     // Bound the shadow correction by the direct-light headroom above the ambient estimate.
     float3 shadowable = source.rgb;
-    if ((flags & FlagHasDiffuse) && (flags & (FlagSunShadows | FlagLocalShadows)))
+    float3 ambientLoss = 0.0;
+    if (materials)
+    {
+        float3 ambient = min(max(source.rgb,0.0),max(0.0,tint * ambientColor * (ambientScale*0.85*diffuse)));
+        shadowable = max(0.0,source.rgb - ambient);
+        ambientLoss = ambient * occlusion.a;
+    }
+    else if ((flags & FlagHasDiffuse) && (flags & (FlagSunShadows | FlagLocalShadows)))
         shadowable = max(0.0, source.rgb - tint * ambientColor * ambientScale * 0.85);
     float3 flashShadow = 0.0;
     if (flashes)
         flashShadow = FlashShadow(relativePos, n, tint, source.rgb, max(0.0, shadowable), flashes);
     // Signed storefront corrections share the bilateral lighting resolve. Never
     // remove ambient light or energy already taken by flash and generic shadows.
-    const float3 remaining = max(0.0, shadowable - flashShadow) * (1.0 - correction.w);
+    const float3 shadow = saturate(correction.w + occlusion.rgb);
+    const float3 remaining = max(0.0, shadowable - flashShadow) * (1.0 - shadow);
     const float3 transfer = min(correction.rgb,0.0) + max(correction.rgb,0.0) * diffuse;
     const float3 adjustment = max(tint * transfer, -0.9 * remaining);
-    const float3 lit = source.rgb - flashShadow - (shadowable - flashShadow) * correction.w + adjustment;
+    const float3 lit = source.rgb - ambientLoss - flashShadow - (shadowable - flashShadow) * shadow + adjustment;
     litComposite[id.xy] = float4(lerp(lit * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
 }

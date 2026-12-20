@@ -20,13 +20,24 @@ static DXR_SHARED const DXR_UINT EventCount = 84u;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
 static DXR_SHARED const DXR_UINT HasLodTransitions = 16u; // passOptions.w
 static DXR_SHARED const DXR_UINT HasReceiverMaterials = 32u; // passOptions.w
-static DXR_SHARED const DXR_UINT DisableReceiverMaterials = 1u << 31; // qualityFlags
 
 // Two words per rotating lighting owner. Never compare TLAS indices
 // across frames. The material slot is the resident base texture, if any.
 DXR_SHARED DXR_UINT ReceiverCells(DXR_UINT width, DXR_UINT height)
 {
     return ((width + 1u) >> 1u) * ((height + 1u) >> 1u);
+}
+
+// Two additional planes store local RGB occlusion and ambient occlusion
+// in alternating frames. Current and reprojected cells never alias.
+DXR_SHARED DXR_UINT VisibilityOffset(DXR_UINT count, DXR_UINT parity)
+{
+    return count * (2u + (parity & 1u));
+}
+
+DXR_SHARED float BlockedChannel(float value, float peak)
+{
+    return value > 0.0f && peak > 0.0f ? value / peak : 0.0f;
 }
 
 DXR_SHARED DXR_UINT ReceiverIdentity(DXR_UINT instanceId, DXR_UINT diffuseSlot, bool emissive)
