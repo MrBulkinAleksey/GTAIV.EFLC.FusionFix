@@ -152,11 +152,13 @@ namespace DxrReflections
             {
                 const auto& l = cb.lights[ids[j]];
                 const float fogBound = 1.f + Protocol::LightFlags::VolumeGain(l.Flags);
+                const float offset = LightBounds(l).offset;
                 for (unsigned k = 0; k < 3; ++k)
                 {
-                    if (first == j) box.lo[k] = box.hi[k] = l.Position[k];
-                    box.lo[k] = (std::min)(box.lo[k], l.Position[k]);
-                    box.hi[k] = (std::max)(box.hi[k], l.Position[k]);
+                    const float margin = k < 2 ? offset : 0.f;
+                    const float lo = l.Position[k] - margin, hi = l.Position[k] + margin;
+                    box.lo[k] = first == j ? lo : (std::min)(box.lo[k],lo);
+                    box.hi[k] = first == j ? hi : (std::max)(box.hi[k],hi);
                     box.power = (std::max)(box.power, l.Color[k]*fogBound);
                 }
                 box.inverseRadius = (std::min)(box.inverseRadius, std::abs(l.InverseRadius));
@@ -958,7 +960,7 @@ namespace DxrReflections
                 for (uint32_t i = 0; i < cb.lightCount; ++i)
                 {
                     const auto& l = frame->Lights[i];
-                    const float r = l.InverseRadius > 0.0f ? 1.0f / l.InverseRadius : 1e20f;
+                    const LightBounds bounds(l);
                     uint32_t fogSlabs = 0;
                     if (fog.enabled && !(l.Flags & Protocol::LightFlags::Fill))
                     {
@@ -970,9 +972,8 @@ namespace DxrReflections
                         const float z = l.Position[2] - cb.eyePosition[2];
                         // The paired headlamp offsets are horizontal. Both
                         // apertures use the same spot falloff in height.
-                        const float reach = (l.Flags & Protocol::LightFlags::Spot) ? r * 0.651f : r;
                         for (unsigned h = 0; h < 8; ++h)
-                            if (std::abs(z - (12.f * h - 42.f)) <= reach + 6.05f)
+                            if (std::abs(z - (12.f * h - 42.f)) <= bounds.reach + 6.05f)
                             {
                                 fog.height[h][i / 32] |= bit;
                                 fogSlabs |= 1u << (24u + h);
@@ -990,9 +991,12 @@ namespace DxrReflections
                         const float scale = (l.Flags & Protocol::LightFlags::Emergency) ? 0.25f : 1.0f;
                         lamps[lampCount++] = { (dx*dx + dy*dy + dz*dz) * scale, i };
                     }
-                    const float radius = r + ((l.Flags & Protocol::LightFlags::Spot) ? std::max(0.f,l.HalfSpacing) : 0.f);
+                    const float radius = bounds.Horizontal();
                     const int x0 = (std::max)(0, cell(l, 0, -radius)), x1 = (std::min)(15, cell(l, 0, radius));
                     const int y0 = (std::max)(0, cell(l, 1, -radius)), y1 = (std::min)(15, cell(l, 1, radius));
+                    if (x1 < x0 || y1 < y0) continue;
+                    const float cx = l.Position[0] - cb.gridOrigin[0] - 12.f;
+                    const float cy = l.Position[1] - cb.gridOrigin[1] - 12.f;
                     uint32_t lightKey = quantize(l.InverseRadius) ^ (l.Flags & ~Protocol::LightFlags::VolumeMask) ^ (quantize(l.HalfSpacing)*0x9e3779b9u) ^
                         (quantize(l.InnerCos) << 8) ^ (quantize(l.OuterCos) << 16);
                     if (hashLighting || traceWater)
@@ -1002,6 +1006,7 @@ namespace DxrReflections
                     for (int y = y0; y <= y1; ++y)
                         for (int x = x0; x <= x1; ++x)
                         {
+                            if (!bounds.TouchesCell(cx - 24.f*x, cy - 24.f*y)) continue;
                             const int index = y * 16 + x;
                             cb.masks[index][i / 32] |= 1u << (i % 32);
                             cb.windowMasks[index] |= fogSlabs;

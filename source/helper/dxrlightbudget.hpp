@@ -10,6 +10,33 @@
 
 namespace DxrReflections
 {
+    // Surface and fog spots use max(1.5 * (1 - d^2/r^2)^2 - 0.5, 0).
+    // The last nonzero distance is just below 0.651r. Paired sources
+    // can shift horizontally in either direction, never in height.
+    struct LightBounds
+    {
+        float reach, offset;
+
+        explicit LightBounds(const RenderScene::Light& lamp)
+        {
+            const bool spot = (lamp.Flags & RenderScene::LightFlags::Spot) != 0;
+            const float radius = lamp.InverseRadius > 0.f ? 1.f / lamp.InverseRadius : 1e20f;
+            reach = spot ? 0.651f * radius : radius;
+            offset = spot ? (std::max)(0.f,lamp.HalfSpacing) : 0.f;
+        }
+
+        float Horizontal() const { return reach + offset + 0.05f; }
+
+        // Distances from the centre of a 24 m mask cell. Include tangent
+        // cells to tolerate rounding between the CPU and shader grids.
+        bool TouchesCell(float dx, float dy) const
+        {
+            dx = (std::max)(0.f,std::abs(dx)-12.f);
+            dy = (std::max)(0.f,std::abs(dy)-12.f);
+            return dx*dx + dy*dy <= Horizontal()*Horizontal();
+        }
+    };
+
     // One metre of slack for the rotating receiver and depth tolerance.
     // Preserve the original 35 m limit at maximum pressure.
     inline float LightingReuseDistance(float pressure, float previousPressure, float travelSquared)

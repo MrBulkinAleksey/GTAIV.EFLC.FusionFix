@@ -1459,6 +1459,33 @@ TEST(scene_ray_budget_ignores_invalid_or_sparse_feedback_and_resets_for_fps)
     CHECK(budget.targetMs == 3.f && !budget.smoothedLoad);
 }
 
+TEST(scene_light_mask_bounds_preserve_spot_pairs_and_reject_unlit_corners)
+{
+    using DxrReflections::LightBounds;
+    RS::Light lamp{};
+    lamp.InverseRadius = 1.f/40.f;
+    lamp.HalfSpacing = 0.7f;
+    const LightBounds point(lamp);
+    CHECK(point.offset == 0.f && point.TouchesCell(52.f,0.f));
+    CHECK(!point.TouchesCell(50.f,50.f));
+    lamp.Flags = RS::LightFlags::Spot;
+    const LightBounds pair(lamp);
+    const float cutoff = 40.f*std::sqrt(1.f-std::sqrt(1.f/3.f));
+    CHECK(pair.reach > cutoff && pair.reach < cutoff+0.1f);
+    CHECK(pair.TouchesCell(12.f+cutoff+0.7f,0.f));
+    CHECK(!pair.TouchesCell(12.f+cutoff+1.f,0.f));
+    CHECK(!pair.TouchesCell(35.f,35.f));
+    for (int k = 0; k < 360; ++k)
+    {
+        const float angle = k * (3.14159265f/180.f);
+        const float x = (cutoff+lamp.HalfSpacing)*std::cos(angle);
+        const float y = (cutoff+lamp.HalfSpacing)*std::sin(angle);
+        CHECK(pair.TouchesCell(x+std::copysign(12.f,x),y+std::copysign(12.f,y)));
+    }
+    lamp.HalfSpacing = 0.f;
+    CHECK(!LightBounds(lamp).TouchesCell(-12.f-cutoff-0.7f,0.f));
+}
+
 TEST(scene_cluster_keeps_fills_for_secondary_hits_and_windows_for_primary_shadows)
 {
     namespace F = RS::LightFlags;
