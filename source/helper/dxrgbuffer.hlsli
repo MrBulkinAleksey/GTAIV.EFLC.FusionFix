@@ -23,26 +23,84 @@ void StoreReceiverOcclusion(uint2 cell, float4 value)
         bytes.x | (bytes.y << 8u) | (bytes.z << 16u) | (bytes.w << 24u);
 }
 
-// Keep the full-resolution host diffuse when available. Only a missing
-// diffuse input or an authored roughness/metallic map needs texture UVs.
-uint2 CaptureReceiverMaterial(SurfaceHit hit, float distanceToEye)
+uint ReceiverRgb565(float3 colour)
+{
+    uint3 rgb = uint3(round(saturate(colour)*float3(31,63,31)));
+    return rgb.r | (rgb.g << 5u) | (rgb.b << 11u);
+}
+
+// Carry only the material inputs across the tile barrier. Decode once
+// after the exact and shared visibility paths have reconverged.
+struct ReceiverHit
+{
+    uint instanceId, primitiveId;
+    float2 bary;
+    float t;
+};
+
+// Only a solid surface with an emissive layer can reach the camera
+// query. Keep separate forward layers and banded emitters on their
+// existing paths. Emission here reserves HDR energy, never adds it.
+float3 ReceiverEmission(ReceiverHit hit, uint address, uint3 meta, float lod)
+{
+    if (!(flags & FlagHasEmissive) || !meta.y || (meta.x & (64u << 24u))) return 0.0;
+    uint4 offsets = instanceMeta.Load4(address + MetaUvOffset);
+    uint family = instanceMeta.Load(address + MetaExtraFlags);
+    float strength = asfloat(meta.z);
+    float3 weights = float3(1.0-hit.bary.x-hit.bary.y,hit.bary);
+    float2 uv = SurfaceUV(offsets.x,hit.primitiveId,weights);
+    uint3 colours = 0xffffffffu;
+    if (offsets.y) colours = surfaceUvs.Load3(offsets.y*4u + hit.primitiveId*12u);
+    float4 vertex = 1.0;
+    bool controlled = (family & 8192u) != 0u;
+    if (controlled)
+    {
+        uint table = family >> 24u;
+        if (!table || table > 64u) return 0.0;
+        uint base = (table-1u)*4u;
+        if (strength < 0.0) strength = dimmers[base + 3u].w;
+        vertex.rgb = ControlledTriangle(colours,weights,base);
+    }
+    else
+    {
+        bool animated;
+        float uvArea;
+        uv = EmissionUV(offsets.w,uv,strength,animated,uvArea);
+        vertex = EmitterVertexColour(colours,weights);
+    }
+    if (meta.x & (128u << 24u)) strength *= nightEmission;
+    if (!(strength > 0.0) || !isfinite(strength)) return 0.0;
+    float4 texel = SampleTextureRGBALod(meta.y,uv,controlled ? 0.0 : lod);
+    float alpha = EmitterAlpha(controlled,offsets.w,texel.a,vertex.a);
+    return texel.rgb * vertex.rgb * (strength*alpha);
+}
+
+// Ordinary receivers retain the host's full-resolution diffuse when
+// available. Emissive solids use the finish bits for the HDR estimate.
+uint2 CaptureReceiverMaterial(ReceiverHit hit)
 {
     uint address = hit.instanceId * MetaStride;
     uint3 meta = instanceMeta.Load3(address + MetaAlbedoAndFlags);
     bool emissive = (meta.x & (32u << 24u)) != 0u;
+    uint identity = ReceiverIdentity(hit.instanceId,meta.y,emissive);
+    float3 base = UnpackRgba8(meta.x).rgb;
+    float lod = clamp(log2(max(hit.t,1.0)*0.125),0.0,5.0);
+    [branch] if (emissive)
+    {
+        float3 emitted = ReceiverEmission(hit,address,meta,lod);
+        return uint2(identity,ReceiverRgb565(base) | (ReceiverRgb565(PackCacheHdr(emitted)) << 16u));
+    }
     uint surface = instanceMeta.Load(address + MetaSurface);
-    bool pbr = !emissive && (surface & 16384u);
+    bool pbr = (surface & 16384u) != 0u;
     uint map = 0u;
     if (pbr && (surface & 32768u) && meta.y)
         map = instanceMeta.Load(address + MetaMaterialSlots) >> 16u;
-    float3 base = UnpackRgba8(meta.x).rgb;
     float2 roughMetal = 1.0;
-    bool readBase = !(flags & FlagHasDiffuse) && meta.y && !emissive;
+    bool readBase = !(flags & FlagHasDiffuse) && meta.y;
     [branch] if (readBase || map)
     {
         uint offset = instanceMeta.Load(address + MetaUvOffset);
         float2 uv = SurfaceUV(offset,hit.primitiveId,float3(1.0-hit.bary.x-hit.bary.y,hit.bary));
-        float lod = clamp(log2(max(distanceToEye,1.0)*0.125),0.0,5.0);
         if (readBase)
         {
             base = SampleTextureRGBALod(meta.y,uv,lod).rgb;
@@ -53,10 +111,8 @@ uint2 CaptureReceiverMaterial(SurfaceHit hit, float distanceToEye)
     }
     float rough = 0.45, metal = 0.0, spec = 0.04, wetLimit = 0.14;
     if (pbr) ApplyPbrCodes(meta.z,(meta.z >> 24u) & 7u,roughMetal,rough,metal,spec,wetLimit);
-    uint3 rgb = uint3(round(saturate(base)*float3(31,63,31)));
     uint3 finish = uint3(round(saturate(float3(rough,metal,spec))*float3(31,31,63)));
-    return uint2(ReceiverIdentity(hit.instanceId,meta.y,emissive),
-        ReceiverFinish(rgb.r | (rgb.g << 5u) | (rgb.b << 11u),finish.x,finish.y,finish.z));
+    return uint2(identity,ReceiverFinish(ReceiverRgb565(base),finish.x,finish.y,finish.z));
 }
 
 float3 ReceiverBase(uint finish)
@@ -167,10 +223,10 @@ uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 ho
     return ReceiverRequest(consumers,uint(round(rough*255.0)));
 }
 
-uint ConfirmReceiver(uint request, float3 relative, float3 host, out bool planar, out uint2 material)
+uint ConfirmReceiver(uint request, float3 relative, float3 host, out bool planar, out ReceiverHit hit)
 {
     planar = false;
-    material = 0u;
+    hit = (ReceiverHit)0;
     float distanceToEye = length(relative);
 
     // The host has already resolved visibility. Only query its depth interval
@@ -193,8 +249,10 @@ uint ConfirmReceiver(uint request, float3 relative, float3 host, out bool planar
     float3 n = ShadingNormal(offset,surface.primitiveId,surface.bary,transform,ray.Direction,face,0.0);
     if (!(dot(n,host) > 0.45)) return 0u;
     CountEvent(65);
-    if ((request & LightSurface) && (passOptions.w & HasReceiverMaterials))
-        material = CaptureReceiverMaterial(surface,distanceToEye);
+    hit.instanceId = surface.instanceId;
+    hit.primitiveId = surface.primitiveId;
+    hit.bary = surface.bary;
+    hit.t = surface.t;
     uint2 oct = uint2(round(saturate(PackOctNormal(n)*0.5+0.5)*2047.0));
     planar = (instanceMeta.Load(address + MetaBlockerInfo) & 1u) &&
         dot(face,n) > 0.999 && dot(face,host) > 0.992 && abs(surface.t-distanceToEye) < 0.012;
@@ -206,11 +264,11 @@ uint ConfirmReceiver(uint request, float3 relative, float3 host, out bool planar
 // retain their own query. All lanes participate, including partial tiles.
 groupshared float3 patchPosition[4];
 groupshared uint patchNormal[4], patchMaterial[4];
-groupshared uint2 patchFinish[4];
+groupshared ReceiverHit patchHit[4];
 
-uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out uint2 finish)
+uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out ReceiverHit hit)
 {
-    finish = 0u;
+    hit = (ReceiverHit)0;
     float3 relative = 0.0, host = 0.0;
     uint request = 0u;
     if (inside) request = SelectReceiver(p,sharedMask,relative,host);
@@ -218,7 +276,7 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out uint2 finish)
     if (!HasLightingReceivers() || debugView)
     {
         if (!request) return 0u;
-        return ConfirmReceiver(request,relative,host,planar,finish);
+        return ConfirmReceiver(request,relative,host,planar,hit);
     }
     uint patchIndex = ((p.x >> 2u) & 1u) + ((p.y >> 1u) & 2u);
     uint2 offset = uint2(frame & 1u,(frame >> 1u) & 1u);
@@ -229,7 +287,7 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out uint2 finish)
     uint result = 0u;
     planar = false;
     bool exact = anchor || (request & ReflectSurface);
-    if (exact && request) result = ConfirmReceiver(request,relative,host,planar,finish);
+    if (exact && request) result = ConfirmReceiver(request,relative,host,planar,hit);
     if (anchor)
     {
         patchNormal[patchIndex] = 0u;
@@ -241,7 +299,7 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out uint2 finish)
             {
                 patchNormal[patchIndex] = result;
                 patchMaterial[patchIndex] = uint(materialId[p]*255.0+0.5);
-                patchFinish[patchIndex] = finish;
+                patchHit[patchIndex] = hit;
             }
         }
     }
@@ -257,11 +315,11 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out uint2 finish)
             SameReceiverPlane(dot(planeNormal,host),abs(dot(planeNormal,delta)),dot(delta,delta)))
         {
             CountEvent(68);
-            finish = patchFinish[patchIndex];
+            hit = patchHit[patchIndex];
             return LightSurface | (witness & 0x3fffffu);
         }
     }
-    return ConfirmReceiver(request,relative,host,planar,finish);
+    return ConfirmReceiver(request,relative,host,planar,hit);
 }
 
 // Integrate only the missing arc of a cosine-weighted GTAO slice. The

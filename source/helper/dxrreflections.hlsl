@@ -845,6 +845,23 @@ float3 ControlledVertex(uint rgba, uint base)
     return UnpackRgba8(rgba).rgb * dimmers[base + (channel >> 2u)][channel & 3u];
 }
 
+float4 EmitterVertexColour(uint3 colours, float3 weights)
+{
+    return UnpackRgba8(colours.x)*weights.x + UnpackRgba8(colours.y)*weights.y + UnpackRgba8(colours.z)*weights.z;
+}
+
+float3 ControlledTriangle(uint3 colours, float3 weights, uint base)
+{
+    return ControlledVertex(colours.x,base)*weights.x + ControlledVertex(colours.y,base)*weights.y +
+        ControlledVertex(colours.z,base)*weights.z;
+}
+
+float EmitterAlpha(bool controlled, uint slots, float coverage, float vertexAlpha)
+{
+    if (controlled) return coverage;
+    return (slots & 0xc000u) == 0xc000u ? 1.0 : coverage*vertexAlpha;
+}
+
 // Distance-only queries retain alpha testing. Neither AO nor emissive occlusion
 // needs material maps, geometric normals or previous transforms after the hit.
 bool TraceDistance(RayDesc ray, out float distanceHit, bool staticOnly = false, uint rayFlags = RAY_FLAG_NONE)
@@ -1008,7 +1025,7 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
             if (strength <= 0.0) { animatedHit = 1u; continue; }
         }
         const uint3 color = offsets.y ? surfaceUvs.Load3(offsets.y * 4u + tri * 12u) : uint3(0xffffffffu, 0xffffffffu, 0xffffffffu);
-        float4 vertex = UnpackRgba8(color.x) * weights.x + UnpackRgba8(color.y) * weights.y + UnpackRgba8(color.z) * weights.z;
+        float4 vertex = EmitterVertexColour(color,weights);
         if (controlledEmitter)
         {
             // Apply channel gain per vertex before interpolation. Vertex
@@ -1019,9 +1036,7 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
             if (singleChannel)
                 vertex.rgb *= dimmers[base + (channel >> 2u)][channel & 3u];
             else
-                vertex.rgb = ControlledVertex(color.x, base) * weights.x +
-                             ControlledVertex(color.y, base) * weights.y +
-                             ControlledVertex(color.z, base) * weights.z;
+                vertex.rgb = ControlledTriangle(color,weights,base);
             // Black additive layers cannot obscure anything. Retain the
             // texture alpha of non-additive layers even when unlit.
             if (additive && !any(vertex.rgb > 0.0)) continue;
@@ -1055,7 +1070,6 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
         }
         // Sample colour and coverage at the same mip before compositing.
         // Leave discrete bands and individually controlled apertures intact.
-        const bool unscaled = (offsets.w & 0xc000u) == 0xc000u;
         float4 texel;
         if (solidBand) texel = float4(bandColour, 1.0);
         else
@@ -1066,7 +1080,7 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
             texel = SampleTextureRGBALod(meta.z,coord,lod);
         }
         // Controlled emitters use texture coverage exclusively.
-        const float alpha = controlledEmitter ? texel.a : unscaled ? 1.0 : texel.a * vertex.a;
+        const float alpha = EmitterAlpha(controlledEmitter,offsets.w,texel.a,vertex.a);
         float3 emitted = texel.rgb * vertex.rgb * (strength * alpha);
         if (alpha <= 1.0 / 255.0 || (additive && RadiancePeak(emitted) <= 0.0)) continue;
         if (inspect) InterlockedOr(workList[report + 3u], channelMask);
@@ -4731,11 +4745,12 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
     const uint local = ClassifyPixel(lane,frame);
     const uint2 p = group.xy * 8u + uint2(local & 7u, local >> 3u);
     const bool inside = all(p < renderSize);
-    uint2 material;
-    uint receiver = ResolveVisibility(p,inside,sharedMask,material);
+    ReceiverHit hit;
+    uint receiver = ResolveVisibility(p,inside,sharedMask,hit);
     if (inside) rasterSurfaces[SurfaceIndex(p)] = receiver;
-    if ((receiver & LightSurface) && (passOptions.w & HasReceiverMaterials))
+    [branch] if ((receiver & LightSurface) && (passOptions.w & HasReceiverMaterials))
     {
+        uint2 material = CaptureReceiverMaterial(hit);
         uint index = ReceiverIndex(p >> 1u);
         receiverMaterials[index] = material.x;
         receiverMaterials[index + ReceiverCells(renderSize.x,renderSize.y)] = material.y;
@@ -8822,7 +8837,7 @@ struct ResolveTap
     float3 relativePos;
     float3 normal;
     float4 delta;
-    float4 material; // fallback base colour and diffuse response
+    float4 material; // fallback base or protected emission, diffuse response
     float4 occlusion; // coloured local visibility loss, ambient visibility loss
     uint identity;
     uint valid;
@@ -8850,9 +8865,14 @@ ResolveTap LoadResolveTap(int2 cell)
         uint index = ReceiverIndex(uint2(cell));
         sampleData.identity = receiverMaterials[index];
         uint finish = receiverMaterials[index + ReceiverCells(renderSize.x,renderSize.y)];
-        float3 base = 0.0;
-        if (!(flags & FlagHasDiffuse)) base = ReceiverBase(finish);
-        sampleData.material = float4(base,ReceiverDiffuse(finish));
+        if (sampleData.identity & 32768u)
+            sampleData.material = float4(UnpackCacheHdr(ReceiverBase(finish >> 16u)),1.0);
+        else
+        {
+            float3 base = 0.0;
+            if (!(flags & FlagHasDiffuse)) base = ReceiverBase(finish);
+            sampleData.material = float4(base,ReceiverDiffuse(finish));
+        }
         sampleData.occlusion = UnpackRgba8(receiverMaterials[VisibilityIndex(uint2(cell),parity)]);
     }
     sampleData.valid = 1u;
@@ -8962,6 +8982,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const float3 n = DecodeGBufferNormal(gbufferNormal[pixel]);
     const bool materials = (passOptions.w & HasReceiverMaterials) != 0u;
     float4 materialSum = 0.0;
+    float3 emissionSum = 0.0;
     float4 occlusionSum = 0.0;
     float baseWeight = 0.0;
     // Only trust the centre's identity on the same plane. It belongs to
@@ -9007,9 +9028,18 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     ((sampleData.identity ^ centreIdentity) & 0xffff8000u) == 0u;
                 if (!sharedTexture) w *= 0.35;
             }
-            materialSum += sampleData.material * w;
+            materialSum.w += sampleData.material.w * w;
+            if (sampleData.identity & 32768u)
+            {
+                if (useIdentity && sampleData.identity == centreIdentity)
+                    emissionSum += min(sampleData.material.rgb,max(source.rgb,0.0)) * w;
+            }
+            else if (!(flags & FlagHasDiffuse) && any(sampleData.material.rgb > 0.0))
+            {
+                materialSum.rgb += sampleData.material.rgb * w;
+                baseWeight += w;
+            }
             occlusionSum += sampleData.occlusion * w;
-            if (any(sampleData.material.rgb > 0.0)) baseWeight += w;
         }
         const float4 sampleDelta = sampleData.delta;
         if (i == 4) centre = sampleDelta;
@@ -9093,8 +9123,9 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float3 ambientLoss = 0.0;
     if (materials)
     {
-        float3 ambient = min(max(source.rgb,0.0),max(0.0,tint * ambientColor * (ambientScale*0.85*diffuse)));
-        shadowable = max(0.0,source.rgb - ambient);
+        float3 reflected = max(0.0,source.rgb - emissionSum*normalization);
+        float3 ambient = min(reflected,max(0.0,tint * ambientColor * (ambientScale*0.85*diffuse)));
+        shadowable = reflected - ambient;
         float ao = occlusion.a;
         if (!(flags & FlagScreenAO) && !(qualityFlags & 268435456u))
             ao = AmbientBounceLoss(ao,saturate(dot(tint,float3(0.2126,0.7152,0.0722))));
