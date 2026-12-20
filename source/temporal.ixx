@@ -300,7 +300,7 @@ public:
 
     static constexpr int32_t BoneTexels = 144;        // 48 bones, 3 rows each
     static constexpr int32_t BoneFloats = BoneTexels * 4;
-    static constexpr int32_t BoneRows = 512;          // skinned draws per frame with previous bones
+    static constexpr int32_t BoneRows = 512;          // distinct previous poses per frame
 
     static inline IDirect3DVertexShader9* VelocityRigidVS = nullptr;
     static inline IDirect3DVertexShader9* VelocitySkinnedVS = nullptr;
@@ -771,6 +771,19 @@ public:
         int32_t Bones = -1;             // current bones, offset in the current bone pool
         int32_t PrevBones = -1;         // previous bones, offset in the previous bone pool
         int32_t BoneRow = -1;
+
+        bool BindGeometry(IDirect3DDevice9* device) const
+        {
+            if (FAILED(device->SetVertexDeclaration(Decl))) return false;
+            for (uint32_t i = 0; i < StreamCount; ++i)
+                if (FAILED(device->SetStreamSource(i, Streams[i], Offsets[i], Strides[i]))) return false;
+            return SUCCEEDED(device->SetIndices(Indices));
+        }
+
+        bool Draw(IDirect3DDevice9* device) const
+        {
+            return SUCCEEDED(device->DrawIndexedPrimitive(Type, BaseVertex, MinIndex, NumVertices, StartIndex, PrimitiveCount));
+        }
 
         void RetainBuffers() const
         {
@@ -1459,71 +1472,74 @@ public:
             DrawFullscreen(device, static_cast<float>(MotionRT->mWidth), static_cast<float>(MotionRT->mHeight));
         motionSurface->Release();
         SAFE_RELEASE(depthSurface);
-        device->SetRenderTarget(1, nullptr);
-
-        device->SetTexture(0, nullptr);
-        return drawn;
+        const HRESULT detach = device->SetRenderTarget(1, nullptr);
+        const HRESULT unbind = device->SetTexture(0, nullptr);
+        return drawn && SUCCEEDED(detach) && SUCCEEDED(unbind);
     }
 
-    // The previous bones go to BoneRT from a system memory copy (UpdateSurface), a row of BoneTexels for each skinned
-    // capture: a point list of BoneTexels vertices a capture, made and sent through DrawPrimitiveUP each frame, was 2.3%
-    // of the render thread looking at a busy street (profile at Firefly Island, 2026-10-28)
+    // A row per distinct previous palette used by moving parts. Submeshes
+    // can still reuse a row after the texture fills up.
     static inline IDirect3DSurface9* BoneUpload = nullptr;
 
-    static void UploadPreviousBones(IDirect3DDevice9* device)
+    static bool UploadPreviousBones(IDirect3DDevice9* device)
     {
-        if (!BoneRT || !BoneRT->mD3DTexture || !bVertexTextureSupported)
-            return;
+        if (!BoneRT || !BoneRT->mD3DTexture || !bVertexTextureSupported || BonesPrevious.empty())
+            return false;
 
-        if (!BoneUpload && FAILED(device->CreateOffscreenPlainSurface(BoneTexels, BoneRows, D3DFMT_A32B32G32R32F, D3DPOOL_SYSTEMMEM, &BoneUpload, nullptr)))
-        {
-            BoneUpload = nullptr;
-            return;
-        }
-
+        static std::vector<int32_t> rowByPose;
+        rowByPose.assign(BonesPrevious.size() / BoneFloats, -1);
         int32_t rows = 0;
         D3DLOCKED_RECT locked{};
         for (auto& capture : Captures)
         {
-            if (!capture.Skinned || capture.PrevBones < 0)
-                continue;
-            if (rows >= BoneRows)
-                break;
-            if (!rows && FAILED(BoneUpload->LockRect(&locked, nullptr, 0)))
-                return;
-
-            capture.BoneRow = rows;
-            std::memcpy(static_cast<uint8_t*>(locked.pBits) + rows * locked.Pitch, &BonesPrevious[capture.PrevBones], BoneFloats * sizeof(float));
-            ++rows;
+            if (capture.PrevBones < 0) continue;
+            auto& row = rowByPose[capture.PrevBones / BoneFloats];
+            if (row < 0)
+            {
+                if (rows >= BoneRows) continue;
+                if (!rows)
+                {
+                    if (!BoneUpload && FAILED(device->CreateOffscreenPlainSurface(BoneTexels, BoneRows,
+                        D3DFMT_A32B32G32R32F, D3DPOOL_SYSTEMMEM, &BoneUpload, nullptr)))
+                        return false;
+                    if (!BoneUpload || FAILED(BoneUpload->LockRect(&locked, nullptr, 0))) return false;
+                }
+                row = rows++;
+                std::memcpy(static_cast<uint8_t*>(locked.pBits) + row * locked.Pitch,
+                    &BonesPrevious[capture.PrevBones], BoneFloats * sizeof(float));
+            }
+            capture.BoneRow = row;
         }
-
-        if (!rows)
-            return;
-        BoneUpload->UnlockRect();
+        if (!rows || FAILED(BoneUpload->UnlockRect()))
+            return false;
 
         IDirect3DSurface9* boneSurface = nullptr;
-        BoneRT->mD3DTexture->GetSurfaceLevel(0, &boneSurface);
-        if (!boneSurface)
-            return;
+        if (FAILED(BoneRT->mD3DTexture->GetSurfaceLevel(0, &boneSurface)) || !boneSurface)
+            return false;
         const RECT rect = { 0, 0, BoneTexels, rows };
         const POINT origin = { 0, 0 };
-        device->UpdateSurface(BoneUpload, &rect, boneSurface, &origin);
+        const HRESULT uploaded = device->UpdateSurface(BoneUpload, &rect, boneSurface, &origin);
         boneSurface->Release();
+        return SUCCEEDED(uploaded) && BindSampler(device, D3DVERTEXTEXTURESAMPLER0, BoneRT->mD3DTexture, D3DTEXF_POINT);
+    }
+
+    // Rigid draws and the head proxy leave c64 and above untouched.
+    static bool BindBonePalette(IDirect3DDevice9* device, const std::vector<float>& pool, int32_t offset, int32_t& bound)
+    {
+        if (offset < 0 || size_t(offset) + BoneFloats > pool.size()) return false;
+        if (bound == offset) return true;
+        bound = -1;
+        if (FAILED(device->SetVertexShaderConstantF(64, &pool[offset], BoneTexels))) return false;
+        bound = offset;
+        return true;
     }
 
     static void RenderObjectMotion(IDirect3DDevice9* device)
     {
         using namespace TemporalAA;
 
-        if (!SceneDepthSurface)
-            return;
-
-        if (bSkinnedMotionVectors)
-            UploadPreviousBones(device);
-
-        IDirect3DSurface9* motionSurface = nullptr;
-        MotionRT->mD3DTexture->GetSurfaceLevel(0, &motionSurface);
-        if (!motionSurface)
+        // RenderCameraMotion left the motion target and viewport bound.
+        if (!SceneDepthSurface || FAILED(device->SetDepthStencilSurface(SceneDepthSurface)))
             return;
 
         auto& camera = CurrentCamera;
@@ -1539,41 +1555,22 @@ public:
             0.0f,
         };
 
-        device->SetRenderTarget(0, motionSurface);
-        device->SetDepthStencilSurface(SceneDepthSurface);
-        device->SetRenderState(D3DRS_ZENABLE, TRUE);
-        device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-        device->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
-        device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-        device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-        device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-        device->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN);
-        device->SetRenderState(D3DRS_DEPTHBIAS, 0);
-        device->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, 0);
+        if (FAILED(device->SetRenderState(D3DRS_ZENABLE, TRUE)) ||
+            FAILED(device->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL)) ||
+            FAILED(device->SetRenderState(D3DRS_DEPTHBIAS, 0)) ||
+            FAILED(device->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, 0)) ||
+            FAILED(device->SetPixelShader(VelocityPS)) ||
+            FAILED(device->SetPixelShaderConstantF(0, depthParams, 1)) ||
+            FAILED(device->SetVertexShaderConstantF(12, viewProjections, 8)))
+            return;
 
-        device->SetPixelShader(VelocityPS);
-        device->SetPixelShaderConstantF(0, depthParams, 1);
-        device->SetVertexShaderConstantF(12, viewProjections, 8);
-
-        if (BoneRT && BoneRT->mD3DTexture)
-        {
-            device->SetTexture(D3DVERTEXTEXTURESAMPLER0, BoneRT->mD3DTexture);
-            device->SetSamplerState(D3DVERTEXTEXTURESAMPLER0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-            device->SetSamplerState(D3DVERTEXTEXTURESAMPLER0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-            device->SetSamplerState(D3DVERTEXTEXTURESAMPLER0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-            device->SetSamplerState(D3DVERTEXTEXTURESAMPLER0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-            device->SetSamplerState(D3DVERTEXTEXTURESAMPLER0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-        }
-
+        const bool previousReady = bSkinnedMotionVectors && UploadPreviousBones(device);
+        int32_t boundPose = -1;
         for (auto& capture : Captures)
         {
-            device->SetVertexDeclaration(capture.Decl);
-            for (uint32_t i = 0; i < capture.StreamCount; ++i)
-                device->SetStreamSource(i, capture.Streams[i], capture.Offsets[i], capture.Strides[i]);
-            device->SetIndices(capture.Indices);
-            device->SetRenderState(D3DRS_CULLMODE, capture.CullMode);
+            if (!capture.BindGeometry(device) || FAILED(device->SetRenderState(D3DRS_CULLMODE, capture.CullMode))) continue;
 
-            float poses[32];
+            float poses[48];
             std::memcpy(poses, capture.World, sizeof(capture.World));
             std::memcpy(poses + 16, capture.PrevWorld, sizeof(capture.PrevWorld));
             for (int axis = 0; axis < 3; ++axis)
@@ -1581,8 +1578,8 @@ public:
                 poses[12 + axis] -= eye[axis];
                 poses[28 + axis] -= eye[axis];
             }
-            device->SetVertexShaderConstantF(0, poses, 8);
-            device->SetVertexShaderConstantF(8, capture.WorldViewProj, 4);
+            std::memcpy(poses + 32, capture.WorldViewProj, sizeof(capture.WorldViewProj));
+            if (FAILED(device->SetVertexShaderConstantF(0, poses, 12))) continue;
 
             if (capture.Skinned)
             {
@@ -1590,23 +1587,19 @@ public:
                 {
                     (static_cast<float>(std::max(capture.BoneRow, 0)) + 0.5f) / static_cast<float>(BoneRows),
                     1.0f / static_cast<float>(BoneTexels),
-                    capture.BoneRow >= 0 ? 1.0f : 0.0f,
+                    previousReady && capture.BoneRow >= 0 ? 1.0f : 0.0f,
                     0.0f,
                 };
-                device->SetVertexShaderConstantF(20, boneParams, 1);
-                device->SetVertexShaderConstantF(64, &BonesCurrent[capture.Bones], BoneTexels);
-                device->SetVertexShader(VelocitySkinnedVS);
+                if (FAILED(device->SetVertexShaderConstantF(20, boneParams, 1)) ||
+                    !BindBonePalette(device, BonesCurrent, capture.Bones, boundPose) ||
+                    FAILED(device->SetVertexShader(VelocitySkinnedVS))) continue;
             }
-            else
-            {
-                device->SetVertexShader(VelocityRigidVS);
-            }
+            else if (FAILED(device->SetVertexShader(VelocityRigidVS))) continue;
 
-            device->DrawIndexedPrimitive(capture.Type, capture.BaseVertex, capture.MinIndex, capture.NumVertices, capture.StartIndex, capture.PrimitiveCount);
+            capture.Draw(device);
         }
 
         device->SetTexture(D3DVERTEXTEXTURESAMPLER0, nullptr);
-        motionSurface->Release();
     }
 
     static bool RenderPlayerShadowAtlas(IDirect3DDevice9* device, TemporalAA::PlayerShadowTileRequest* tiles, uint32_t count,
@@ -1615,7 +1608,8 @@ public:
         if (!device || !tiles || !count || PlayerShadowCaptures.empty() ||
             !PlayerShadowFrame || PlayerShadowFrame != TemporalAA::SceneFrame)
             return false;
-        LoadShaders(device);
+        if (!PlayerShadowRigidVS || !PlayerShadowSkinnedVS || !PlayerShadowPS)
+            LoadShaders(device);
         if (!PlayerShadowRigidVS || !PlayerShadowSkinnedVS || !PlayerShadowPS)
             return false;
         constexpr UINT AtlasW = 1024, AtlasH = 512, TileW = 256, TileH = 256;
@@ -1654,7 +1648,9 @@ public:
             return false;
         bInternalDraw = true;
         device->SetPixelShader(PlayerShadowPS);
+        device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
 
+        int32_t boundPose = -1;
         const uint32_t tileCount = std::min<uint32_t>(count, 8);
         for (uint32_t k = 0; k < tileCount; ++k)
         {
@@ -1736,22 +1732,10 @@ public:
 
             for (const auto& capture : PlayerShadowCaptures)
             {
-                device->SetVertexDeclaration(capture.Decl);
-                for (uint32_t i = 0; i < capture.StreamCount; ++i)
-                    device->SetStreamSource(i, capture.Streams[i], capture.Offsets[i], capture.Strides[i]);
-                device->SetIndices(capture.Indices);
-                device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-                device->SetVertexShaderConstantF(0, capture.World, 4);
-                if (capture.Skinned && capture.Bones >= 0 && static_cast<size_t>(capture.Bones + BoneFloats) <= BonesPrevious.size())
-                {
-                    device->SetVertexShaderConstantF(64, &BonesPrevious[capture.Bones], BoneTexels);
-                    device->SetVertexShader(PlayerShadowSkinnedVS);
-                }
-                else
-                {
-                    device->SetVertexShader(PlayerShadowRigidVS);
-                }
-                device->DrawIndexedPrimitive(capture.Type, capture.BaseVertex, capture.MinIndex, capture.NumVertices, capture.StartIndex, capture.PrimitiveCount);
+                if (!capture.BindGeometry(device) || FAILED(device->SetVertexShaderConstantF(0, capture.World, 4))) continue;
+                if (capture.Skinned && !BindBonePalette(device, BonesPrevious, capture.Bones, boundPose)) continue;
+                if (FAILED(device->SetVertexShader(capture.Skinned ? PlayerShadowSkinnedVS : PlayerShadowRigidVS))) continue;
+                capture.Draw(device);
             }
 
             // In first-person mode the head components are hidden during G-buffer, so draw a small head octahedron proxy.
@@ -1779,7 +1763,6 @@ public:
                 device->SetVertexShader(PlayerShadowRigidVS);
                 device->SetVertexDeclaration(nullptr);
                 device->SetFVF(D3DFVF_XYZ);
-                device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
                 device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 8, tris, sizeof(float) * 3);
             }
         }

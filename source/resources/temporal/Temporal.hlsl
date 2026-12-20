@@ -19,7 +19,7 @@ row_major float4x4 gPrevViewProj  : register(c16); // previous, without jitter
 float4 gBoneParams                : register(c20); // x: bone row v, y: 1 / bone texture width, z: previous bones present
 float4 gBoneMtx[144]              : register(c64);
 
-sampler2D PrevBoneTex : register(s0); // vertex texture: 3 texels per bone, one row per draw
+sampler2D PrevBoneTex : register(s0); // vertex texture: 3 texels per bone, one row per pose
 
 struct VelocityOut
 {
