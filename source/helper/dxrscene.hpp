@@ -1654,9 +1654,9 @@ namespace DxrScene
             }
         };
 
-        void UploadAtlas()
+        bool UploadAtlas()
         {
-            if (atlasTexture) return;
+            if (atlasTexture) return false;
             D3D12_RESOURCE_DESC desc{};
             desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
             desc.Width = desc.Height = SurfaceAtlas::Side;
@@ -1684,6 +1684,7 @@ namespace DxrScene
             atlasBytes = device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
             if (!atlasBytes || atlasBytes == UINT64_MAX) atlasBytes = SurfaceAtlas::Bytes;
             atlasTexture = std::move(atlas);
+            return true;
         }
 
         // Each descriptor page lives until BeginPacket waits on the matching
@@ -3133,7 +3134,9 @@ namespace DxrScene
             const UINT queryBase = packetIndex * 3;
             if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase);
             Barrier(nullptr);
-            UploadAtlas();
+            // A cold packet can have no placed geometry. Its atlas still
+            // needs the copy and transition before a later packet samples it.
+            const bool atlasUpload = UploadAtlas();
             staticTexturesChanged = false;
             UploadTextures();
             QueryPerformanceCounter(&stages.textures);
@@ -4035,7 +4038,8 @@ namespace DxrScene
                 list->ResolveQueryData(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase, 3, buildResults.Get(), queryBase * 8ull);
             }
             Check(list->Close(), "could not close scene build");
-            if (pageUpload || (placed && dirty) || dirtyBytes || newBottoms || !updatedBottoms.empty() || evicted || shared->TextureBytes > 0)
+            if (atlasUpload || pageUpload || (placed && dirty) || dirtyBytes || newBottoms ||
+                !updatedBottoms.empty() || evicted || !textureUploads.empty())
             {
                 ID3D12CommandList* lists[] = { list.Get() };
                 queue->ExecuteCommandLists(1, lists);
