@@ -2336,12 +2336,7 @@ namespace DxrReflections
             rsDesc.NumParameters = 6;
             rsDesc.pParameters = params;
             D3D12_STATIC_SAMPLER_DESC samplers[3]{};
-            samplers[0].Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-            samplers[0].AddressU = samplers[0].AddressV = samplers[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            samplers[0].MaxAnisotropy = 1;
-            samplers[0].ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-            samplers[0].ShaderRegister = 0;
-            samplers[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            samplers[0] = DxrScene::LinearClampSampler();
             samplers[1].Filter = D3D12_FILTER_ANISOTROPIC;
             samplers[1].AddressU = samplers[1].AddressV = samplers[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
             samplers[1].MaxAnisotropy = 16;

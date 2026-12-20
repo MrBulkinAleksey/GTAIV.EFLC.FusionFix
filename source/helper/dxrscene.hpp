@@ -48,6 +48,16 @@
 namespace DxrScene
 {
     namespace Protocol = RenderScene;
+
+    inline D3D12_STATIC_SAMPLER_DESC LinearClampSampler()
+    {
+        D3D12_STATIC_SAMPLER_DESC sampler{};
+        sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.MaxAnisotropy = 1;
+        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        return sampler;
+    }
     using Microsoft::WRL::ComPtr;
     // Additional membership on ordinary world instances, shared by
     // primary ray queries and the indexed visibility pass.
@@ -1756,6 +1766,9 @@ namespace DxrScene
                 D3D12_ROOT_SIGNATURE_DESC layout{};
                 layout.NumParameters = 2;
                 layout.pParameters = params;
+                const auto sampler = LinearClampSampler();
+                layout.NumStaticSamplers = 1;
+                layout.pStaticSamplers = &sampler;
                 ComPtr<ID3DBlob> blob;
                 mipFailed = true;
                 if (FAILED(D3D12SerializeRootSignature(&layout,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr)) ||
@@ -1784,13 +1797,17 @@ namespace DxrScene
         void GenerateMips(ID3D12Resource* tex, const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT viewFormat, UINT& cursor)
         {
             const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            list->SetComputeRootSignature(mipRoot.Get());
-            list->SetPipelineState(mipPipeline.Get());
+            // UploadTextures only records copies and these dispatches between textures.
+            if (!cursor)
+            {
+                list->SetComputeRootSignature(mipRoot.Get());
+                list->SetPipelineState(mipPipeline.Get());
+            }
             list->SetComputeRoot32BitConstant(1,viewFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,0);
             for (UINT level=1;level<desc.MipLevels;++level,cursor+=2)
             {
                 auto* heap = mipPages[packetIndex][cursor/MipPageSize].Get();
-                if (level == 1 || cursor%MipPageSize == 0) list->SetDescriptorHeaps(1,&heap);
+                if (cursor%MipPageSize == 0) list->SetDescriptorHeaps(1,&heap);
                 auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
                 auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
                 cpu.ptr += (cursor%MipPageSize)*stride;
@@ -1808,15 +1825,22 @@ namespace DxrScene
                 dst.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 dst.Texture2D.MipSlice = level;
                 device->CreateUnorderedAccessView(tex,nullptr,&dst,cpu);
-                D3D12_RESOURCE_BARRIER b{};
-                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                b.Transition = {tex,level,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-                list->ResourceBarrier(1,&b);
+                // Only level zero was uploaded. Make the preceding result readable
+                // together with the next write, leaving untouched mips in COPY_DEST.
+                D3D12_RESOURCE_BARRIER pair[2]{};
+                pair[0].Type = pair[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                pair[0].Transition = {tex,level-1,level == 1 ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                pair[1].Transition = {tex,level,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                list->ResourceBarrier(2,pair);
                 list->SetComputeRootDescriptorTable(0,gpu);
                 list->Dispatch((std::max(1u,UINT(desc.Width)>>level)+7)/8,(std::max(1u,desc.Height>>level)+7)/8,1);
-                std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
-                list->ResourceBarrier(1,&b);
             }
+            D3D12_RESOURCE_BARRIER last{};
+            last.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            last.Transition = {tex,UINT(desc.MipLevels)-1,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            list->ResourceBarrier(1,&last);
         }
 
         void UploadTextures()
@@ -1882,8 +1906,8 @@ namespace DxrScene
                         layout.Write(upload.data,pixels);
                         upload.Finish();
                         layout.Copy(list.Get(),tex.Get(),upload.buffer,upload.offset);
-                        Transition(tex.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                         if (desc.MipLevels > copies) GenerateMips(tex.Get(),desc,viewFormat,mipCursor);
+                        else Transition(tex.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     }
                     else tex.Reset();
                 }
