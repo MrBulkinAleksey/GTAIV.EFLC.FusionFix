@@ -11,6 +11,7 @@ module;
 #include <d3d9on12.h>
 #include <dxvk_interop.hpp>
 #include <upscaler_protocol.hpp>
+#include <renderer/dxr_retry.hpp>
 #include <raytracing_scene_protocol.hpp>
 
 #include "FusionLog.hpp"
@@ -1825,8 +1826,8 @@ namespace
     uint32_t configuredPreset = 0;
     uint32_t configuredFlags = 0;
     HWND configuredWindow = nullptr;
-    bool suppressRt = false;
-    // Survives Lost(), which clears configuredBackend and thus resets suppressRt.
+    RenderScene::DxrRetry dxrRetry;
+    // Survives Lost(), independently of temporary transfer failures.
     bool retryWithoutDxr = false;
     bool retriedDxrStartup = false;
     bool compactDxrStartup = false;
@@ -1977,6 +1978,7 @@ namespace
     void ScheduleRetry()
     {
         configureFailed = true;
+        dxrRetry.Interrupted();
         generatedValue = 0;
         preparedFrameId = 0;
         successfulEvaluations = 0;
@@ -2015,6 +2017,9 @@ namespace
         firstEvaluation = firstDxrPending && helper.shared->Progress == Protocol::EvaluateStage::FinishWithoutScene;
         firstDxrPending = false;
         if (!helper.shared->DXRAvailable) dxrAvailable = false;
+        else if (dxrRetry.Evaluated(dxrRetry.Suppressed() ? GetTickCount64() : 0,
+            (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections) != 0))
+            Log("Stable upscaling after a transfer failure, retrying DXR");
         lastPrepared = helper.shared->Prepared != 0;
         // Do not reset the retry count just for a successful Configure: the following Evaluate can still stall.
         if ((configureRetries || restarts) && ++successfulEvaluations >= 60)
@@ -2175,7 +2180,7 @@ namespace
         {
             // OpenGameFence consumed the helper-owned handles before any Configure failure.
             CloseSharedHandles(shared);
-            if (configuredFlags & Protocol::ConfigureFlags::RayTracingReflections) suppressRt = true;
+            if (configuredFlags & Protocol::ConfigureFlags::RayTracingReflections) dxrRetry.Failed(GetTickCount64());
             Log("Configure failed: %s", shared.Message);
             ScheduleRetry();
             return;
@@ -2193,10 +2198,19 @@ namespace
             Log("AMD's frame generation swap chain could not be set up: the helper paces the frames itself");
         if (!bridge->Import(shared, configuredMaxWidth, configuredMaxHeight, outputWidth, outputHeight))
         {
-            if (flags & Protocol::ConfigureFlags::RayTracingReflections) suppressRt = true;
+            if (flags & Protocol::ConfigureFlags::RayTracingReflections) dxrRetry.Failed(GetTickCount64());
             Log("Configure %ux%u -> %ux%u: the shared resources could not be imported", configuredMaxWidth, configuredMaxHeight, outputWidth, outputHeight);
             ScheduleRetry();
             return;
+        }
+        if ((flags & Protocol::ConfigureFlags::RayTracingReflections) && !(shared.Flags & Protocol::ConfigureFlags::RayTracingReflections))
+        {
+            // The helper could only allocate the upscaler. Keep that working
+            // configuration until the retry, without an extra round trip.
+            configuredFlags &= ~(Protocol::ConfigureFlags::RayTracingReflections |
+                Protocol::ConfigureFlags::RayTracingDiffuse | Protocol::ConfigureFlags::RayTracingWater);
+            dxrRetry.Failed(GetTickCount64());
+            Log("DXR targets unavailable, keeping the upscaler until retry");
         }
         if (shared.Flags & Protocol::ConfigureFlags::HelperPresent)
             presentWindow = reinterpret_cast<HWND>(shared.ChildWindow);
@@ -2419,13 +2433,13 @@ export namespace Upscaler
         if (!retryWithoutDxr && publishScene && debugRayTracingScene.load())
             flags |= Protocol::ConfigureFlags::RayTracingSceneDebug;
         if (!wantRtReflections || configuredBackend != backendId || frame.Width > configuredMaxWidth || frame.Height > configuredMaxHeight)
-            suppressRt = false;
-        if (backend == Backend::Native && suppressRt)
+            dxrRetry = {};
+        if (backend == Backend::Native && dxrRetry.Suppressed())
         {
             if (GetTickCount64() < retryConfigureAt) return false;
-            suppressRt = false;
+            dxrRetry = {};
         }
-        if (wantRtReflections && !suppressRt)
+        if (wantRtReflections && !dxrRetry.Suppressed())
             flags |= Protocol::ConfigureFlags::RayTracingReflections | Protocol::ConfigureFlags::RayTracingDiffuse |
                 (frame.EnableWater ? Protocol::ConfigureFlags::RayTracingWater : 0u);
         if (bridge->wine)
@@ -2549,7 +2563,7 @@ export namespace Upscaler
         Timing::Add(TimingPart::InputCopies, inputStart);
         if (!submittedInputs)
         {
-            if (rtActive) suppressRt = true;
+            if (rtActive) dxrRetry.Failed(GetTickCount64());
             static uint32_t reported = 0;
             if (Report(reported))
                 Log("The inputs could not be submitted%s", rtActive ? ", retrying without DXR" : "");
@@ -2709,7 +2723,7 @@ export namespace Upscaler
     // evaluation has finished recording. Never wait here.
     bool RecordingRayTracing()
     {
-        if (state != State::Ready || configureFailed || suppressRt || !helper.pending ||
+        if (state != State::Ready || configureFailed || dxrRetry.Suppressed() || !helper.pending ||
             pendingCommand != Protocol::Command::Evaluate || !helper.shared) return false;
         using Stage = Protocol::EvaluateStage;
         const auto stage = helper.shared->Progress;
