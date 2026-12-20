@@ -98,6 +98,42 @@ TEST(scene_upload_cursor_separates_packet_slots_and_preserves_space_after_overfl
     CHECK(cursor.Reserve<512>(2,bytes) == 2*bytes);
 }
 
+TEST(scene_geometry_records_validate_streams_before_advancing)
+{
+    namespace F = RS::GeometryFlags;
+    auto packet = std::make_unique<RS::Packet>();
+    RS::Geometry mesh{1,3,3,0,0};
+    std::array<float,9> vertices{};
+    std::array<uint32_t,3> indices{0,1,2};
+    size_t written = 0;
+    CHECK(RS::AppendGeometry(*packet,written,mesh,{RS::Raw(vertices),RS::Raw(indices)}));
+    packet->GeometryBytes = uint32_t(written);
+    size_t pos = 0;
+    RS::Geometry record{};
+    const uint8_t* data = nullptr;
+    --packet->GeometryBytes;
+    CHECK(!RS::ReadGeometry(*packet,pos,record,data) && !data && !pos);
+    ++packet->GeometryBytes;
+    CHECK(RS::ReadGeometry(*packet,pos,record,data) && pos == written);
+    CHECK(data == packet->GeometryData + sizeof(mesh));
+    CHECK(RS::ValidTriangle(record,2,0,1));
+    CHECK(!RS::ValidTriangle(record,3,0,1));
+    CHECK(!RS::ValidTriangle(record,0,UINT32_MAX,1));
+    CHECK(!RS::ValidTriangle(record,0,1,3));
+    mesh.Flags = F::UnitUV;
+    CHECK(!RS::ValidGeometry(mesh));
+    mesh.Flags = F::Dynamic | F::VertexUpdate;
+    CHECK(!RS::ValidGeometry(mesh));
+    mesh.Reserved = 192;
+    CHECK(RS::ValidGeometry(mesh));
+    mesh.Flags |= F::Deform;
+    CHECK(!RS::ValidGeometry(mesh));
+    mesh.Reserved = 8;
+    CHECK(RS::ValidGeometry(mesh));
+    mesh.Flags |= F::HasNormals;
+    CHECK(!RS::ValidGeometry(mesh));
+}
+
 TEST(scene_texture_uploads_validate_the_whole_chain_before_advancing)
 {
     namespace T = RS::TextureFlags;

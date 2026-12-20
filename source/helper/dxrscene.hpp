@@ -2200,83 +2200,83 @@ namespace DxrScene
                 const uint32_t i0 = idx[t * 3 + 0];
                 const uint32_t i1 = idx[t * 3 + 1];
                 const uint32_t i2 = idx[t * 3 + 2];
-                if (i0 < mesh.Vertices && i1 < mesh.Vertices && i2 < mesh.Vertices)
+                if (!Protocol::ValidTriangle(mesh,i0,i1,i2))
                 {
-                    const float* p0 = verts + i0 * 3;
-                    const float* p1 = verts + i1 * 3;
-                    const float* p2 = verts + i2 * 3;
-                    const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
-                    const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
-                    normals[t] = Protocol::PackOctNormal(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
-                    if (!dynamic && !cutout && !emissive && !storefront)
+                    // The original index buffer goes to both DXR and the
+                    // skinning pass. Reject this mesh without a budget retry.
+                    requiredBytes = UINT32_MAX;
+                    return false;
+                }
+                const float* p0 = verts + i0 * 3;
+                const float* p1 = verts + i1 * 3;
+                const float* p2 = verts + i2 * 3;
+                const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+                const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+                normals[t] = Protocol::PackOctNormal(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+                if (!dynamic && !cutout && !emissive && !storefront)
+                {
+                    const float x = uy*vz-uz*vy, y = uz*vx-ux*vz, z = ux*vy-uy*vx;
+                    const float area2 = x*x+y*y+z*z;
+                    const unsigned bin = t & 3u;
+                    if (area2 > 0.04f && area2 > areas[bin] && std::isfinite(area2))
                     {
-                        const float x = uy*vz-uz*vy, y = uz*vx-ux*vz, z = ux*vy-uy*vx;
-                        const float area2 = x*x+y*y+z*z;
-                        const unsigned bin = t & 3u;
-                        if (area2 > 0.04f && area2 > areas[bin] && std::isfinite(area2))
-                        {
-                            areas[bin] = area2;
-                            std::memcpy(blockers[bin], p0, 12);
-                            std::memcpy(blockers[bin]+3, p1, 12);
-                            std::memcpy(blockers[bin]+6, p2, 12);
-                            hasBlockers = true;
-                        }
-                    }
-                    if (emissive && !dynamic && !storefront && hasUvs)
-                    {
-                        const EmitterTriangle tri{ {p0[0],p0[1],p0[2]}, {ux,uy,uz}, {vx,vy,vz} };
-                        const float area = tri.Area();
-                        const auto smallest = std::min_element(std::begin(guideAreas), std::end(guideAreas));
-                        if (std::isfinite(area) && area > *smallest)
-                        {
-                            const auto at = size_t(smallest - guideAreas);
-                            if (at == guides.size()) guides.push_back(tri);
-                            else guides[at] = tri;
-                            *smallest = area;
-                        }
-                    }
-                    if (vertUvs)
-                    {
-                        uvs[t * 3 + 0] = vertUvs[i0];
-                        uvs[t * 3 + 1] = vertUvs[i1];
-                        uvs[t * 3 + 2] = vertUvs[i2];
-                    }
-                    if (smooth)
-                    {
-                        const auto offset = smoothBase + t * 3u;
-                        uvs[offset] = smooth[i0];
-                        uvs[offset+1] = smooth[i1];
-                        uvs[offset+2] = smooth[i2];
-                    }
-                    if (vertColors)
-                    {
-                        const auto c = (triCount + t) * 3u;
-                        uvs[c] = vertColors[i0];
-                        uvs[c + 1] = vertColors[i1];
-                        uvs[c + 2] = vertColors[i2];
-                    }
-                    if (vertUvs)
-                    {
-                        const float du = uvChannel(vertUvs[i1]) - uvChannel(vertUvs[i0]);
-                        const float dv = uvChannel(vertUvs[i1] >> 16) - uvChannel(vertUvs[i0] >> 16);
-                        const float eu = uvChannel(vertUvs[i2]) - uvChannel(vertUvs[i0]);
-                        const float ev = uvChannel(vertUvs[i2] >> 16) - uvChannel(vertUvs[i0] >> 16);
-                        const float nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx;
-                        const float area = std::sqrt(nx*nx + ny*ny + nz*nz);
-                        if (area > 1e-10f)
-                        {
-                            const float scale = std::sqrt(std::abs(du*ev-dv*eu)/area);
-                            if (std::isfinite(scale)) std::memcpy(&attributes[triCount-1-t], &scale, sizeof(scale));
-                        }
-                        if (!tangents) continue;
-                        const float sign = du * ev < dv * eu ? -1.0f : 1.0f;
-                        uvs[tangentBase + t * 2] = Protocol::PackOctNormal(sign*(ux*ev-vx*dv), sign*(uy*ev-vy*dv), sign*(uz*ev-vz*dv));
-                        uvs[tangentBase + t * 2 + 1] = Protocol::PackOctNormal(sign*(vx*du-ux*eu), sign*(vy*du-uy*eu), sign*(vz*du-uz*eu));
+                        areas[bin] = area2;
+                        std::memcpy(blockers[bin], p0, 12);
+                        std::memcpy(blockers[bin]+3, p1, 12);
+                        std::memcpy(blockers[bin]+6, p2, 12);
+                        hasBlockers = true;
                     }
                 }
-                else
+                if (emissive && !dynamic && !storefront && hasUvs)
                 {
-                    normals[t] = 0x7fff7fffu;
+                    const EmitterTriangle tri{ {p0[0],p0[1],p0[2]}, {ux,uy,uz}, {vx,vy,vz} };
+                    const float area = tri.Area();
+                    const auto smallest = std::min_element(std::begin(guideAreas), std::end(guideAreas));
+                    if (std::isfinite(area) && area > *smallest)
+                    {
+                        const auto at = size_t(smallest - guideAreas);
+                        if (at == guides.size()) guides.push_back(tri);
+                        else guides[at] = tri;
+                        *smallest = area;
+                    }
+                }
+                if (vertUvs)
+                {
+                    uvs[t * 3 + 0] = vertUvs[i0];
+                    uvs[t * 3 + 1] = vertUvs[i1];
+                    uvs[t * 3 + 2] = vertUvs[i2];
+                }
+                if (smooth)
+                {
+                    const auto offset = smoothBase + t * 3u;
+                    uvs[offset] = smooth[i0];
+                    uvs[offset+1] = smooth[i1];
+                    uvs[offset+2] = smooth[i2];
+                }
+                if (vertColors)
+                {
+                    const auto c = (triCount + t) * 3u;
+                    uvs[c] = vertColors[i0];
+                    uvs[c + 1] = vertColors[i1];
+                    uvs[c + 2] = vertColors[i2];
+                }
+                if (vertUvs)
+                {
+                    const float du = uvChannel(vertUvs[i1]) - uvChannel(vertUvs[i0]);
+                    const float dv = uvChannel(vertUvs[i1] >> 16) - uvChannel(vertUvs[i0] >> 16);
+                    const float eu = uvChannel(vertUvs[i2]) - uvChannel(vertUvs[i0]);
+                    const float ev = uvChannel(vertUvs[i2] >> 16) - uvChannel(vertUvs[i0] >> 16);
+                    const float nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx;
+                    const float area = std::sqrt(nx*nx + ny*ny + nz*nz);
+                    if (area > 1e-10f)
+                    {
+                        const float scale = std::sqrt(std::abs(du*ev-dv*eu)/area);
+                        if (std::isfinite(scale)) std::memcpy(&attributes[triCount-1-t], &scale, sizeof(scale));
+                    }
+                    if (!tangents) continue;
+                    const float sign = du * ev < dv * eu ? -1.0f : 1.0f;
+                    uvs[tangentBase + t * 2] = Protocol::PackOctNormal(sign*(ux*ev-vx*dv), sign*(uy*ev-vy*dv), sign*(uz*ev-vz*dv));
+                    uvs[tangentBase + t * 2 + 1] = Protocol::PackOctNormal(sign*(vx*du-ux*eu), sign*(vy*du-uy*eu), sign*(vz*du-uz*eu));
                 }
             }
 
@@ -3011,19 +3011,10 @@ namespace DxrScene
                 while (scan < shared->GeometryBytes)
                 {
                     Protocol::Geometry mesh;
-                    if (shared->GeometryBytes - scan < sizeof(mesh))
-                        throw std::runtime_error("truncated scene mesh header");
-                    std::memcpy(&mesh, shared->GeometryData + scan, sizeof(mesh));
-                    const bool isVertexUpdate = (mesh.Flags & Protocol::GeometryFlags::VertexUpdate) != 0;
-                    const uint64_t bytes = sizeof(mesh) + Protocol::GeometryPayload(mesh);
-                    const bool dynamic = (mesh.Flags & Protocol::GeometryFlags::Dynamic) != 0;
-                    if ((isVertexUpdate && (mesh.Flags & Protocol::GeometryFlags::HasNormals)) ||
-                        ((mesh.Flags & Protocol::GeometryFlags::Deform) && mesh.Reserved != 8) ||
-                        (dynamic ? (!mesh.Reserved || mesh.Reserved > 192) : (isVertexUpdate || mesh.Reserved)) ||
-                        !mesh.Vertices || (!isVertexUpdate && (!mesh.Indices || mesh.Indices % 3)) || bytes > shared->GeometryBytes - scan)
-                        throw std::runtime_error("invalid scene mesh counts");
-                    const auto* payload = shared->GeometryData + scan + sizeof(mesh);
-                    if (!isVertexUpdate)
+                    const uint8_t* payload;
+                    if (!Protocol::ReadGeometry(*shared,scan,mesh,payload))
+                        throw std::runtime_error("invalid DXR geometry record");
+                    if (!(mesh.Flags & Protocol::GeometryFlags::VertexUpdate))
                         meshUploads.push_back({mesh,payload});
                     else if (auto it = bottoms.find(mesh.Id); it != bottoms.end())
                     {
@@ -3045,7 +3036,6 @@ namespace DxrScene
                             break;
                         }
                     }
-                    scan += bytes;
                 }
             }
             const bool hasNewMeshes = !meshUploads.empty();

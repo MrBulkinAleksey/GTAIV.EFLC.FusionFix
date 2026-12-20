@@ -242,23 +242,17 @@ namespace RenderScene::Archive
         }
         for (size_t offset=0; offset<p.GeometryBytes;)
         {
-            Geometry m;
-            Require(sizeof(m) <= p.GeometryBytes-offset,"incomplete geometry header");
-            std::memcpy(&m,p.GeometryData+offset,sizeof(m));
-            offset += sizeof(m);
-            const auto payload = GeometryPayload(m);
-            Require(payload <= p.GeometryBytes-offset && m.Vertices && m.Indices && m.Indices%3 == 0 &&
-                !((m.Flags & GeometryFlags::HasNormals) && (m.Flags & GeometryFlags::VertexUpdate)) &&
-                (!(m.Flags & GeometryFlags::UnitUV) || ((m.Flags & GeometryFlags::HasUvs) && !(m.Flags & GeometryFlags::VertexUpdate))) &&
-                m.Reserved <= 192,"invalid geometry record");
-            if (!(m.Flags & GeometryFlags::VertexUpdate))
-                for (uint32_t j=0; j<m.Indices; ++j)
-                {
-                    uint32_t vertex;
-                    std::memcpy(&vertex,p.GeometryData+offset+12ull*m.Vertices+4ull*j,4);
-                    Require(vertex < m.Vertices,"invalid triangle index");
-                }
-            offset += size_t(payload);
+            Geometry m{};
+            const uint8_t* data = nullptr;
+            Require(ReadGeometry(p,offset,m,data),"invalid geometry record");
+            if (m.Flags & GeometryFlags::VertexUpdate) continue;
+            const auto* indices = data+12ull*m.Vertices;
+            for (uint32_t j=0; j<m.Indices; j+=3)
+            {
+                uint32_t tri[3];
+                std::memcpy(tri,indices+4ull*j,sizeof(tri));
+                Require(ValidTriangle(m,tri[0],tri[1],tri[2]),"invalid triangle index");
+            }
         }
         for (size_t offset=0; offset<p.TextureBytes;)
         {

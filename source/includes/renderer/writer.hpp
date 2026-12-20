@@ -63,6 +63,39 @@ namespace RenderScene
         Bytes positions{}, indices{}, uv{}, colors{}, skin{}, palette{}, normals{};
     };
 
+    inline bool ValidGeometry(const Geometry& mesh)
+    {
+        namespace F = GeometryFlags;
+        const bool update = (mesh.Flags & F::VertexUpdate) != 0;
+        if (!mesh.Vertices || !mesh.Indices || mesh.Indices%3 ||
+            ((mesh.Flags & F::UnitUV) && (update || !(mesh.Flags & F::HasUvs))) ||
+            (update && (mesh.Flags & F::HasNormals)) ||
+            ((mesh.Flags & F::Deform) && mesh.Reserved != 8)) return false;
+        return (mesh.Flags & F::Dynamic) ? mesh.Reserved && mesh.Reserved <= 192 : !mesh.Reserved && !update;
+    }
+
+    inline bool ValidTriangle(const Geometry& mesh, uint32_t a, uint32_t b, uint32_t c)
+    {
+        return a < mesh.Vertices && b < mesh.Vertices && c < mesh.Vertices;
+    }
+
+    // Validate the record boundary here. The consumer checks indices while
+    // visiting triangles so live BLAS builds need no extra pass over geometry.
+    inline bool ReadGeometry(const Packet& packet, size_t& pos, Geometry& mesh, const uint8_t*& data)
+    {
+        const size_t end = packet.GeometryBytes;
+        if (end > GeometryCapacity || pos > end || end-pos < sizeof(Geometry)) return false;
+        Geometry record;
+        std::memcpy(&record,packet.GeometryData+pos,sizeof(record));
+        const size_t offset = pos+sizeof(record);
+        const uint64_t bytes = GeometryPayload(record);
+        if (!ValidGeometry(record) || bytes > end-offset) return false;
+        mesh = record;
+        data = packet.GeometryData+offset;
+        pos = offset+size_t(bytes);
+        return true;
+    }
+
     // Adapter-independent serializer. Failure leaves the stream unchanged.
     inline bool AppendGeometry(Packet& packet, size_t& cursor, const Geometry& mesh, MeshView src)
     {
@@ -71,16 +104,12 @@ namespace RenderScene
         const bool dynamic = (mesh.Flags & F::Dynamic) != 0;
         const bool deform = (mesh.Flags & F::Deform) != 0;
         const uint64_t size = sizeof(mesh)+GeometryPayload(mesh);
-        if (cursor > GeometryCapacity || size > GeometryCapacity-cursor || !mesh.Vertices ||
-            ((mesh.Flags & F::UnitUV) && (update || !(mesh.Flags & F::HasUvs))) ||
-            !mesh.Indices || mesh.Indices%3 || (deform && mesh.Reserved != 8) ||
-            (dynamic ? (!mesh.Reserved || mesh.Reserved > 192) : (mesh.Reserved || update)) ||
+        if (cursor > GeometryCapacity || size > GeometryCapacity-cursor || !ValidGeometry(mesh) ||
             src.palette.size() != mesh.Reserved*48ull) return false;
         const uint64_t count = update ? 0 : mesh.Vertices;
         if (src.positions.size() != count*12 || src.indices.size() != (update ? 0 : mesh.Indices*4ull) ||
             src.uv.size() != ((mesh.Flags & F::HasUvs) ? count*4 : 0) ||
             src.colors.size() != ((mesh.Flags & F::HasColors) ? count*4 : 0) ||
-            (update && (mesh.Flags & F::HasNormals)) ||
             src.normals.size() != ((mesh.Flags & F::HasNormals) ? count*4 : 0) ||
             src.skin.size() != (dynamic && !deform ? count*8 : 0)) return false;
 
