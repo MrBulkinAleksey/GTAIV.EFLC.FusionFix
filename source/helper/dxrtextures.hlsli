@@ -24,9 +24,18 @@ float2 SurfaceUV(uint base, uint tri, float3 weights)
     return UnpackHalf2(uv.x)*weights.x + UnpackHalf2(uv.y)*weights.y + UnpackHalf2(uv.z)*weights.z;
 }
 
-float4 SampleTextureRGBALod(uint slot, float2 uv, float lod, float4 gradients = float4(0,0,0,0))
+uint4 TextureHeader(uint slot)
 {
-    const uint4 info = texturePool.Load4((slot - 1u) * 16u);
+    return texturePool.Load4((slot-1u)*16u);
+}
+
+float MaterialLod(uint4 info, float footprint)
+{
+    return log2(max(1.0,footprint*sqrt(float(info.y)*float(info.z))));
+}
+
+float4 SampleTextureHeader(uint4 info, float2 uv, float lod, float4 gradients)
+{
     if (info.y == 0u || info.z == 0u)
         return float4(0.24, 0.24, 0.25, 0.0);
     if ((info.w & (1u << 16u)) != 0u)
@@ -63,6 +72,11 @@ float4 SampleTextureRGBALod(uint slot, float2 uv, float lod, float4 gradients = 
         c[k] = float4(rgb, float(packed >> 24) / 255.0);
     }
     return lerp(lerp(c[0], c[1], weight.x), lerp(c[2], c[3], weight.x), weight.y);
+}
+
+float4 SampleTextureRGBALod(uint slot, float2 uv, float lod)
+{
+    return SampleTextureHeader(TextureHeader(slot),uv,lod,0.0);
 }
 
 float4 SampleTextureRGBA(uint slot, float2 uv)
@@ -173,10 +187,31 @@ bool KeepDistantLod(uint instanceId, float3 direction)
 }
 
 float PixelCone();
-float MaterialLod(uint slot, float footprint);
 float3x4 InstanceTransform(uint instanceId);
-float ProjectedTextureLod(uint slot, uint normalBase, uint uvBase, uint tri, float3x4 transform,
-    float3 direction, float distanceToLayer, float uvArea);
+float3 TransformSurfaceNormal(float3x4 transform, float3 local);
+
+// Each layer can have its own UV tiling and animation. The
+// transformed unit normal has the triangle's world/object area ratio as
+// its length. Project that area onto the plane perpendicular to the ray.
+float ProjectedFootprint(uint uvBase, uint tri, float3 areaNormal, float3 direction, float distanceToLayer, float uvArea)
+{
+    if (uvBase <= tri || uvArea <= 0.0) return 0.0;
+    float density = asfloat(surfaceUvs.Load((uvBase-1u-tri)*4u));
+    if (!(density > 0.0) || !isfinite(density)) return 0.0;
+    float projected = max(abs(dot(areaNormal,direction)),0.15*length(areaNormal));
+    float footprint = distanceToLayer*PixelCone()*density*sqrt(uvArea/max(1e-6,projected));
+    return isfinite(footprint) ? footprint : 0.0;
+}
+
+float ProjectedTextureLod(uint4 header, uint normalBase, uint uvBase, uint tri, float3x4 transform,
+    float3 direction, float distanceToLayer, float uvArea)
+{
+    float3 local = UnpackOctUint(surfaceNormals.Load((normalBase+tri)*4u));
+    float footprint = ProjectedFootprint(uvBase,tri,TransformSurfaceNormal(transform,local),
+        direction,distanceToLayer,uvArea);
+    return footprint > 0.0 ? MaterialLod(header,footprint) : 0.0;
+}
+
 bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3 direction, float rayT = 0.0,
     bool lodOnly = false)
 {
@@ -218,11 +253,12 @@ bool AcceptCandidateAlpha(uint instanceId, uint primitiveId, float2 bary, float3
         if (cutoff <= 0.0) cutoff = baseCutoff;
         // Only ambiguous coverage cells pay for the projected footprint.
         // The clipped ray length is a conservative estimate on secondary paths.
+        uint4 header = TextureHeader(diffuseSlot);
         float lod = 0.0;
         if (rayT > 0.0)
-            lod = CutoutLod(ProjectedTextureLod(diffuseSlot,meta.x,UVWords(baseUV),primitiveId,
+            lod = CutoutLod(ProjectedTextureLod(header,meta.x,UVWords(baseUV),primitiveId,
                 InstanceTransform(instanceId),direction,rayT,uvArea));
-        float coverage = SampleTextureRGBALod(diffuseSlot,uv,lod).a;
+        float coverage = SampleTextureHeader(header,uv,lod,0.0).a;
         // A moving strand has no stable history behind it. Keep the filtered
         // coverage test fixed across frames and across adjacent triangles.
         if (family & 16384u)

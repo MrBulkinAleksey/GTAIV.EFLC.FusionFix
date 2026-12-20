@@ -51,29 +51,6 @@ bool EmptySegment(RayDesc ray, uint kind)
 
 float3 BetweenEmitters(RayDesc ray, float nearT, float farT, uint mask);
 
-float3 TransformSurfaceNormal(float3x4 transform, float3 local);
-
-// Each transparent layer can have its own UV tiling and animation. The
-// transformed unit normal has the triangle's world/object area ratio as
-// its length. Project that area onto the plane perpendicular to the ray.
-float ProjectedFootprint(uint uvBase, uint tri, float3 areaNormal, float3 direction, float distanceToLayer, float uvArea)
-{
-    if (uvBase <= tri || uvArea <= 0.0) return 0.0;
-    float density = asfloat(surfaceUvs.Load((uvBase-1u-tri)*4u));
-    if (!(density > 0.0) || !isfinite(density)) return 0.0;
-    float projected = max(abs(dot(areaNormal,direction)),0.15*length(areaNormal));
-    float footprint = distanceToLayer*PixelCone()*density*sqrt(uvArea/max(1e-6,projected));
-    return isfinite(footprint) ? footprint : 0.0;
-}
-
-float ProjectedTextureLod(uint slot, uint normalBase, uint uvBase, uint tri, float3x4 transform,
-    float3 direction, float distanceToLayer, float uvArea)
-{
-    float3 local = UnpackOctUint(surfaceNormals.Load((normalBase+tri)*4u));
-    return MaterialLod(slot,ProjectedFootprint(uvBase,tri,TransformSurfaceNormal(transform,local),
-        direction,distanceToLayer,uvArea));
-}
-
 struct EmissionHits
 {
     float depths[4];
@@ -198,10 +175,11 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
         if (solidBand) texel = float4(bandColour, 1.0);
         else
         {
+            uint4 header = TextureHeader(meta.z);
             float lod = 0.0;
             if (!controlledEmitter && !banded)
-                lod = ProjectedTextureLod(meta.z,meta.x,UVWords(offsets.x),tri,query.CandidateObjectToWorld3x4(),ray.Direction,t,uvArea);
-            texel = SampleTextureRGBALod(meta.z,coord,lod);
+                lod = ProjectedTextureLod(header,meta.x,UVWords(offsets.x),tri,query.CandidateObjectToWorld3x4(),ray.Direction,t,uvArea);
+            texel = SampleTextureHeader(header,coord,lod,0.0);
         }
         // Controlled emitters use texture coverage exclusively.
         const float alpha = EmitterAlpha(controlledEmitter,offsets.w,texel.a,vertex.a);
