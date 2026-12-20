@@ -544,20 +544,15 @@ float PixelJitter(float2 pixel)
 // depth direction (negative towards the camera).
 static float gTraceHitZ = 0.0;
 static float gTraceRayZ = 0.0;
-// The screen path of the last SetupReflectionRay's ray, for ScreenFallback: from gTraceUV0 to
-// gTraceUVEnd, where it leaves the screen; gTracePath is 0 when the ray was not marched.
-static float2 gTraceUV0 = 0.0;
-static float2 gTraceUVEnd = 0.0;
-static float gTracePath = 0.0;
 
 // The reflected ray of the surface at C with normal n, on the screen: where it starts (P0, uv0)
 // and where it would end (uv1) at fMaxDistance, its inverse view depths for perspective
 // correct stepping, the share of it before it leaves the screen (tEnd) and how much rays
-// pointing back at the camera keep (facing). False where it is not traced. Also sets the
-// gTrace globals, so SSR_PS can follow the same path as SSRTrace_PS without tracing again.
+// pointing back at the camera keep (facing). Both the march and the fill
+// project the same ray without sharing mutable screen coordinates.
 struct ReflectionRay
 {
-    float3 P0;
+    float3 P0, direction;
     float2 uv0, uv1;
     float invZ0, invZ1;
     float tEnd;
@@ -568,11 +563,10 @@ struct ReflectionRay
 bool SetupReflectionRay(float3 C, float3 n, out ReflectionRay ray)
 {
     ray = (ReflectionRay) 0;
-    gTracePath = 0.0;
     float z = C.z;
     float3 V = normalize(C);
     float3 R = reflect(V, n);
-    gTraceRayZ = R.z;
+    ray.direction = R;
 
     // Rays reflected back towards the camera see the side of things the screen does not show:
     // a door with a ped crouching between it and the camera should show his front, the screen
@@ -607,9 +601,6 @@ bool SetupReflectionRay(float3 C, float3 n, out ReflectionRay ray)
     float2 dUV = ray.uv1 - ray.uv0;
     float2 tEdge = (step(0.0, dUV) - ray.uv0) / (abs(dUV) < 1e-5 ? 1e-5 : dUV);
     ray.tEnd = clamp(min(tEdge.x, tEdge.y), 0.0, 1.0);
-    gTraceUV0 = ray.uv0;
-    gTraceUVEnd = lerp(ray.uv0, ray.uv1, ray.tEnd);
-    gTracePath = 1.0;
     return true;
 }
 
@@ -629,8 +620,8 @@ float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade, bool prefe
     ReflectionRay ray;
     if (!SetupReflectionRay(C, n, ray))
         return 0.0;
+    gTraceRayZ = ray.direction.z;
     float facing = ray.facing;
-    float3 P0 = ray.P0;
     float2 uv0 = ray.uv0;
     float2 uv1 = ray.uv1;
     float invZ0 = ray.invZ0;
@@ -863,10 +854,14 @@ float SSRSurfaceWeight(float2 uv)
 // along the ray's path. Rays to the road hidden behind him cut a hole of his shape into the car
 // beside him. weight is 0 where it does not apply: above the horizon, where the game's own map
 // shows the sky, and for rays nothing nearer hid, which NeighbourFill takes.
-float3 ScreenFallback(float3 C, float3 R, out float weight)
+float3 ScreenFallback(float3 C, float3 n, out float weight)
 {
-    float3 Rw = R.x * vec4WaterToView[0].xyz + R.y * vec4WaterToView[1].xyz + R.z * vec4WaterToView[2].xyz;
-    weight = fFallback * (1.0 - saturate(Rw.z * 5.0)); // deferred_lighting's own horizon fade
+    weight = 0.0;
+    ReflectionRay ray;
+    if (!SetupReflectionRay(C, n, ray)) return 0.0;
+    float3 R = ray.direction;
+    float worldZ = R.x * vec4WaterToView[0].z + R.y * vec4WaterToView[1].z + R.z * vec4WaterToView[2].z;
+    weight = 1.0 - saturate(worldZ * 5.0); // deferred_lighting's own horizon fade
     if (weight <= 0.0)
         return 0.0;
 
@@ -875,46 +870,42 @@ float3 ScreenFallback(float3 C, float3 R, out float weight)
     // the rays beside his figure hit. The road next to the car lies in its shadow, and taken
     // from there the figure showed darker than the rest of the door.
     bool behind = false;
-    [branch]
-    if (gTracePath > 0.0)
+    float2 endUV = lerp(ray.uv0, ray.uv1, ray.tEnd);
+    int past = 0;
+    [loop] [fastopt]
+    for (int k = 1; k <= 24; ++k)
     {
-        int past = 0;
-        [loop] [fastopt]
-        for (int k = 1; k <= 24; ++k)
+        float2 pathUV = lerp(ray.uv0, endUV, k / 24.0);
+        float pathZ = LinearDepth(pathUV);
+        if (pathZ < C.z * 0.7)
         {
-            float2 pathUV = lerp(gTraceUV0, gTraceUVEnd, k / 24.0);
-            float pathZ = LinearDepth(pathUV);
-            if (pathZ < C.z * 0.7)
-            {
-                behind = true;
-                past = 0;
-                continue;
-            }
-            if (!behind)
-                continue;
-            // Not the first point past his outline: the road there lies in his own shadow,
-            // and a pixel of movement puts him there in last frame's scene.
-            if (++past < 2)
-                continue;
-            float3 pathP = ViewPosFromUVZ(pathUV, pathZ);
-            float4 pathClip = HistoryClip(pathP);
-            float2 pathHist = HistoryUV(pathClip);
-            if (OutsideHistory(pathHist))
-                break;
-            if (!HistoryDepthMatches(pathHist, pathClip.w, true))
-                continue;
-            float2 r = 0.01 * float2(vec2InvViewportSize.x / vec2InvViewportSize.y, 1.0);
-            float3 c = 0.0;
-            c += tex2Dlod(HistoryTex, float4(pathHist, 0, 0)).rgb;
-            c += tex2Dlod(HistoryTex, float4(saturate(pathHist + float2(r.x, 0.0)), 0, 0)).rgb;
-            c += tex2Dlod(HistoryTex, float4(saturate(pathHist - float2(r.x, 0.0)), 0, 0)).rgb;
-            c += tex2Dlod(HistoryTex, float4(saturate(pathHist + float2(0.0, r.y)), 0, 0)).rgb;
-            c += tex2Dlod(HistoryTex, float4(saturate(pathHist - float2(0.0, r.y)), 0, 0)).rgb;
-            // Near enough to what the ray would have hit to take its full weight, as the hits
-            // beside it do; at fFallback's 0.8 the figure stayed a shade darker.
-            weight = 1.0 - saturate(Rw.z * 5.0);
-            return clamp(c * 0.2, 0.0, HISTORY_CLAMP) * SSR_SCALE;
+            behind = true;
+            past = 0;
+            continue;
         }
+        if (!behind)
+            continue;
+        // Not the first point past his outline: the road there lies in his own shadow,
+        // and a pixel of movement puts him there in last frame's scene.
+        if (++past < 2)
+            continue;
+        float3 pathP = ViewPosFromUVZ(pathUV, pathZ);
+        float4 pathClip = HistoryClip(pathP);
+        float2 pathHist = HistoryUV(pathClip);
+        if (OutsideHistory(pathHist))
+            break;
+        if (!HistoryDepthMatches(pathHist, pathClip.w, true))
+            continue;
+        float2 r = 0.01 * float2(vec2InvViewportSize.x / vec2InvViewportSize.y, 1.0);
+        float3 c = 0.0;
+        c += tex2Dlod(HistoryTex, float4(pathHist, 0, 0)).rgb;
+        c += tex2Dlod(HistoryTex, float4(saturate(pathHist + float2(r.x, 0.0)), 0, 0)).rgb;
+        c += tex2Dlod(HistoryTex, float4(saturate(pathHist - float2(r.x, 0.0)), 0, 0)).rgb;
+        c += tex2Dlod(HistoryTex, float4(saturate(pathHist + float2(0.0, r.y)), 0, 0)).rgb;
+        c += tex2Dlod(HistoryTex, float4(saturate(pathHist - float2(0.0, r.y)), 0, 0)).rgb;
+        // Near enough to what the ray would have hit to take its full weight, as the hits
+        // beside it do; at fFallback's 0.8 the figure stayed a shade darker.
+        return clamp(c * 0.2, 0.0, HISTORY_CLAMP) * SSR_SCALE;
     }
     // No point past him: NeighbourFill takes over.
     weight = 0.0;
@@ -959,7 +950,8 @@ float3 NeighbourFill(float2 uv, float2 vPos, float z, out float weight)
     {
         float2 tapUV = uv + mul(turn, taps[i]) * vec2InvViewportSize;
         float4 hit = tex2Dlod(SSRResultTex, float4(tapUV, 0, 0));
-        float w = max(hit.a, 0.0) * saturate(1.0 - abs(LinearDepth(tapUV) - z) / (0.05 * z + 0.05));
+        if (hit.a <= 0.0) continue;
+        float w = hit.a * saturate(1.0 - abs(LinearDepth(tapUV) - z) / (0.05 * z + 0.05));
         // A miss beside the reflection of something standing close to the surface (the player at a car's bonnet) most
         // likely sees what is behind it, not it: filled from such hits the misses around his reflection took its dark
         // colour, a halo of him 9 to 36 pixels wide. Only hits farther along their ray than fFillMinDistance fill.
@@ -977,17 +969,16 @@ float3 NeighbourFill(float2 uv, float2 vPos, float z, out float weight)
     return sumW > 1e-3 ? sum / sumW : 0.0;
 }
 
-// The surface position and normal SSR traces from at this pixel.
-float3 SSRSurface(float2 uv, float2 vPos, out float3 n)
+// Face the receiver normal towards the camera.
+float3 ReceiverNormal(float2 uv, float3 C)
 {
-    float3 C = ReconstructViewPos(vPos, LinearDepth(uv));
+    float3 n;
     [branch]
     if (fUseGBufferNormals > 0.0)
         n = GBufferNormal(uv);
     else
         n = ReconstructNormal(uv, C);
-    n = (dot(n, C) > 0.0) ? -n : n;
-    return C;
+    return (dot(n, C) > 0.0) ? -n : n;
 }
 
 // SSR runs in passes, as one pixel shader it took about a thousand instruction slots where
@@ -1062,10 +1053,12 @@ float PaneDepth(float2 uv)
 float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
     float material = floor(tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r * 255.0 + 0.5);
-    if (fmod(material, 8.0) != 2.0 || SSRSurfaceWeight(uv) <= 0.0) return 0.0;
-    float3 n;
-    float3 C = SSRSurface(uv, vPos, n);
+    if (fmod(material, 8.0) != 2.0) return 0.0;
+    float wetOnly, rawDepth, gloss;
+    if (SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss) <= 0.0) return 0.0;
+    float3 C = ReconstructViewPos(vPos, DecodeDepth(rawDepth));
     if (C.z > 35.0) return 0.0;
+    float3 n = ReceiverNormal(uv, C);
     // Average decoded normals on the same smooth panel. Packed low bits
     // cannot be interpolated before decoding, especially at half resolution.
     [branch] if (fUseGBufferNormals > 0.0)
@@ -1199,14 +1192,15 @@ bool NoSurface(float4 trace)
 TraceOutput SSRTrace_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
 {
     TraceOutput o = (TraceOutput)0;
-    if (SSRSurfaceWeight(uv) <= 0.0)
+    float wetOnly, rawDepth, gloss;
+    if (SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss) <= 0.0)
     {
         o.colour = kNoSurface;
         o.distance = kNoSurface;
         return o;
     }
-    float3 n;
-    float3 C = SSRSurface(uv, vPos, n);
+    float3 C = ReconstructViewPos(vPos, DecodeDepth(rawDepth));
+    float3 n = ReceiverNormal(uv, C);
 
     // While accumulating, vec2NoiseOffset moves every pixel's steps on each frame, so the
     // accumulation averages the steps out and fewer of them do.
@@ -1250,14 +1244,18 @@ float4 SSRFallback_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float4 trace = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
     if (NoSurface(trace) || trace.a >= kFallbackBelow)
         return 0.0;
-    float3 n;
-    float3 C = SSRSurface(uv, vPos, n);
-    ReflectionRay ray;
-    SetupReflectionRay(C, n, ray);
-    float weight;
-    float3 fallback = ScreenFallback(C, reflect(normalize(C), n), weight);
-    if (weight <= 0.0)
-        fallback = NeighbourFill(uv, vPos, C.z, weight);
+    float z = LinearDepth(uv);
+    float weight = 0.0;
+    float3 fallback = 0.0;
+    [branch]
+    if (fFallback > 0.0)
+    {
+        float3 C = ReconstructViewPos(vPos, z);
+        fallback = ScreenFallback(C, ReceiverNormal(uv, C), weight);
+    }
+    [branch]
+    if (weight <= 0.0 && fNeighbourFill > 0.0)
+        fallback = NeighbourFill(uv, vPos, z, weight);
     return float4(fallback, weight);
 }
 
@@ -1268,11 +1266,11 @@ float4 SSRFallback_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 // through where SSR finds nothing over a wide area. Reads the last step from SSRFallbackTex.
 float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
-    float2x2 turn = FillTurn(vPos);
     float4 own = tex2Dlod(SSRFallbackTex, float4(uv, 0, 0));
     float4 trace = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
     if (own.a >= max(fFallback, fNeighbourFill) * 0.99 || NoSurface(trace) || trace.a >= kFallbackBelow)
         return own;
+    float2x2 turn = FillTurn(vPos);
     static const float2 taps[8] =
     {
         float2( 1.0,  0.0), float2(-1.0,  0.0), float2( 0.0,  1.0), float2( 0.0, -1.0),
@@ -1286,6 +1284,7 @@ float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     {
         float2 tapUV = uv + mul(turn, taps[i]) * fSpreadRadius * vec2InvViewportSize;
         float4 tap = tex2Dlod(SSRFallbackTex, float4(tapUV, 0, 0));
+        if (tap.a <= 0.0) continue;
         float w = tap.a * saturate(1.0 - abs(LinearDepth(tapUV) - z) / (0.05 * z + 0.05));
         sum += tap.rgb * w;
         sumW += w;
@@ -1687,7 +1686,7 @@ float4 SSRDebug_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         return float4(saturate(tex2Dlod(SpecularTex, float4(uv, 0, 0)).xyz), 1.0);
     }
 
-    float3 C = ViewPosFromUVZ(uv, LinearDepth(uv));
+    float3 C = ViewPosFromUVZ(uv, DecodeDepth(rawDepth));
 
     // 3 (for now): what each ray hit, which SSR_PS writes in place of the colour, read before
     // smoothing and accumulation. Red: something nearer the camera than the surface reflecting
@@ -1812,13 +1811,7 @@ float4 ContactShadows_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         return float4(0.0, 0.0, 0.0, 1.0);
 
     float3 L = vec4SunView.xyz;
-    float3 n;
-    [branch]
-    if (fUseGBufferNormals > 0.0)
-        n = GBufferNormal(uv);
-    else
-        n = ReconstructNormal(uv, C);
-    n = (dot(n, C) > 0.0) ? -n : n;
+    float3 n = ReceiverNormal(uv, C);
     if (dot(n, L) <= 0.0)
         return float4(0.0, 0.0, 0.0, 1.0); // facing away from the sun, the game already darkens it
 
@@ -2088,13 +2081,7 @@ float4 SSGI_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     if (C.z >= fGIMaxViewDistance)
         return 0.0;
 
-    float3 n;
-    [branch]
-    if (fUseGBufferNormals > 0.0)
-        n = GBufferNormal(uv);
-    else
-        n = ReconstructNormal(uv, C);
-    n = (dot(n, C) > 0.0) ? -n : n;
+    float3 n = ReceiverNormal(uv, C);
     float3 up = (abs(n.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
     float3 T = normalize(cross(up, n));
     float3 B = cross(n, T);
