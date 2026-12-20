@@ -12,6 +12,16 @@ Use the ASI and DX12 helper from the same package. The game supplies colour, dep
 
 The visibility check adds work even on pixels that later reuse history. Scene collection, acceleration structure updates, screen classification and composition also have a cost. Compare GPU time on the same route before drawing conclusions about performance.
 
+## Local lighting and shadows
+
+The host supplies the direct lighting in the primary HDR image. DXR estimates how much of that light the geometry blocks, with an ambient floor to protect indirect illumination. It evaluates local lighting on reconstructed reflection and bounce hits. A reflection can also reuse visible scene colour. The host still owns its existing material and contact passes unless the adapter confirms a handoff.
+
+Each primary lighting sample keeps two dominant lamps. With reservoirs enabled it can also test one candidate selected from the remaining lights. Window emitters, outdoor fills and short flashes have separate paths. The coarse XY masks cover 24 m cells. A spotlight's attenuation vanishes just before 65.1% of its radius. Its mask includes the horizontal offset of both apertures. Empty primary cells can skip camera confirmation when local shadows are the sole consumer. Reflections, indirect lighting and full-resolution flash correction remain eligible independently.
+
+A spotlight with positive half-spacing can represent two apertures. For either dominant rank, the helper estimates their relative contributions at the surface and tests both shadow segments when the weaker contribution reaches 0.002. If both are occluded they remove at most the original lamp's share. Only the strongest visible endpoint can receive a separate pane transmission test. A reservoir sample chooses one aperture by its share and keeps its one-ray limit. The fog pass has its own pressure limit on split visibility.
+
+At night, park near a post and move the beam across it. Compare the shadow on the pavement and the beam in fog with `RayTracingQualityDisable` at 0 and 16384. Check one working lamp, two working lamps, a street light, and a flashing light. With `RayTracingRayCounters` enabled, `DXR paired spots per frame` reports selected pairs, second aperture tests, partially blocked pairs and single tests. A cached triangle can answer a test without a traversal. For timings turn counters off and compare the same view at similar pressure. The second aperture can cost an extra traversal for each of the two dominant lights.
+
 ## Reflected lamps and driver mirrors
 
 GTA IV map lights describe illumination volumes. The adapter keeps the source hint for light selection and shadow casters, then clears the visible aperture flag. Reflections use the emissive mesh or captured sprite. In a tunnel, follow a row of strip lights in a car roof. There should be no extra round emitter suspended below the strip. A fixture with no captured visual representation can still light the road.
@@ -249,7 +259,7 @@ Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in 
 | 2048 | Earlier use of distant parent meshes | Under effect pressure, turn past buildings just outside the original view. Allow the static scene to refresh. |
 | 4096 | Second GI segment and extra neighbour | Use diffuse GI and reservoirs in a coloured alley. Check light leaking through walls as vehicles pass. |
 | 8192 | Glossy and close diffuse transfer | Compare the pavement next to a glossy car in sunlight. |
-| 16384 | Independent headlamp visibility in fog | Move an obstruction across one side of a paired beam in nonlegacy volumetric fog. |
+| 16384 | Paired spotlight visibility on primary surfaces and in fog | Move an obstruction across one side of a paired beam. Check the road and nonlegacy volumetric fog. |
 | 32768 | Two glass displacements and reflected tint | Look through both side windows from the bonnet and rotate the camera. |
 | 65536 | Sun focusing by nearby curved vehicle glass | In bright sunlight check the ground behind a windshield. Flat panes should retain ordinary transmission. |
 | 131072 | Material-specific wet response | Compare masonry, cloth, paint and metal during rain and drying. |
@@ -300,6 +310,10 @@ For timing, turn off `RayTracingRayCounters` and the lens inspection view. Check
 The first successful upscale can occur before any DXR pipeline has finished compiling. In the helper log, compare each `DXR driver begin` with its corresponding `DXR driver end`. The rendering thread reports ready pipelines separately. When the adapter name contains RADV, the primary reflection shader uses DirectTrace with the full material model, ordinary lamp lists and no material sorting. Bit 32 therefore has no effect on that path.
 
 During warmup the game collects the helper response before it queues the dependent output copy. The helper checks GPU completion and postpones optional GPU instance gathering until the requested pipelines are ready. The `DXR startup GPU complete` line marks the return to normal submission. For stalls, retain both Upscaler and UpscalerHelper logs including UpscalerHelperPrevious if present.
+
+Use the ASI and helper together from one package (upscaler protocol 36). With only lighting enabled the helper defers reflection pipelines. Enable reflections during play to test their first use. DirectTrace and CompactTrace use base-level cutout filtering for secondary shadow segments to limit shader size. Primary lighting and reflected surface hits still use the projected texture footprint. Distant shadows select the active geometry LOD during a single traversal.
+
+If the process exits with code 3 while creating DirectTrace, the game can restart it once using CompactTrace for the session. Look for `DXR recovery` followed by `DXR startup GPU complete` and regular `DXR GPU` timings. This fallback reduces secondary lighting detail in reflections. It preserves primary lighting and shadows when startup succeeds. A prior startup retry consumes the same allowance. An unrelated startup crash or another failure can still leave the session running with upscaling alone. A running helper and a nonzero upscaler time are insufficient to establish that DXR is active.
 
 ## Comparing DXR costs on one build
 
