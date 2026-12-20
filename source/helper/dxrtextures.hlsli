@@ -38,10 +38,13 @@ float4 SampleTextureRGBALod(uint slot, float2 uv, float lod)
     return bindlessTextures[NonUniformResourceIndex(TextureIndex(slot))].SampleLevel(linearSampler,uv,lod);
 }
 
-float4 SampleMaterial(uint slot, float2 uv, float lod, float4 gradients)
+// Maps sharing the same UV stream may have different resolutions. With
+// gradients the sampler already knows the texture extent.
+float4 SampleProjectedMap(uint slot, float2 uv, float footprint, float4 gradients, float minLod)
 {
     [branch] if (any(gradients != 0.0))
         return bindlessTextures[NonUniformResourceIndex(TextureIndex(slot))].SampleGrad(anisoSampler,uv,gradients.xy,gradients.zw);
+    float lod = footprint > 0.0 ? max(minLod,MaterialLod(slot,footprint)) : minLod;
     return SampleTextureRGBALod(slot,uv,lod);
 }
 
@@ -59,11 +62,6 @@ float4 SurfaceDetail(uint id, float2 uv, float distanceToEye, float4 gradients)
         return surfaceAtlas.SampleGrad(anisoSampler,coord,gradients.xy*4.0,gradients.zw*4.0) - 0.5;
     float lod = log2(max(1.0,distanceToEye*0.6));
     return surfaceAtlas.SampleLevel(linearSampler,coord,lod) - 0.5;
-}
-
-float3 SampleTexturePool(uint slot, float2 uv)
-{
-    return SampleTextureRGBA(slot, uv).rgb;
 }
 
 float SampleTextureAlpha(uint slot, float2 uv)

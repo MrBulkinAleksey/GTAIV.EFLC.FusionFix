@@ -242,11 +242,15 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     if (diffuseSlot != 0u)
     {
         const uint4 material = instanceMeta.Load4(instanceId * MetaStride + MetaUvOffset);
-        float2 uv = SurfaceUV(material.x,primitiveId,float3(1.0-bary.x-bary.y,bary));
+        const float3 vertexWeights = float3(1.0-bary.x-bary.y,bary);
+        float2 uv = SurfaceUV(material.x,primitiveId,vertexWeights);
         float footprint = ProjectedFootprint(UVWords(material.x),primitiveId,areaNormal,ray.Direction,pathLength,1.0);
         float4 gradients = 0.0;
         const bool emissive = ((meta.y >> 24) & 32u) != 0u;
-        const uint normalSlot = emissive ? 0u : material.w & 65535u;
+        // Code 1 is an explicitly disabled bump map. LOD transitions use
+        // the same bits for coverage, and PBR maps have their own scale.
+        const uint scaleCode = ((surface.x & 1024u) || pbrMaps) ? 0u : surface.x >> 25u;
+        const uint normalSlot = (emissive || scaleCode == 1u) ? 0u : material.w & 65535u;
         const uint specSlot = emissive ? 0u : material.w >> 16;
         if (emissive)
         {
@@ -258,7 +262,8 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             info.emissionChanged = animated || (nightChanged != 0u && ((meta.y >> 24) & 128u) != 0u);
             info.dynamic = info.dynamic || info.emissionChanged;
         }
-        float3 tangent = 0.0, bitangent = 0.0;
+        float3 tangent = 0.0;
+        float handedness = 0.0;
         bool stretch = false;
 #ifndef DXR_COMPACT_TRACE
         stretch = footprint > 0.0 && incidence < 0.95;
@@ -268,11 +273,13 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             const uint2 axes = surfaceUvs.Load2(material.z * 4u + primitiveId * 8u);
             const float3x3 rotation = (float3x3)objectToWorld;
             tangent = mul(rotation, UnpackOctUint(axes.x));
-            bitangent = mul(rotation, UnpackOctUint(axes.y));
+            const float3 bitangent = mul(rotation, UnpackOctUint(axes.y));
+            const float3 basisNormal = cross(tangent,bitangent);
+            handedness = dot(basisNormal,info.worldNormal);
 #ifndef DXR_COMPACT_TRACE
             // Preserve projected UV area while stretching the footprint
             // along the grazing axis. Reuse the normal map's tangent frame.
-            if (stretch && abs(dot(cross(tangent,bitangent),geometricNormal)) > 1e-8)
+            if (stretch && abs(dot(basisNormal,geometricNormal)) > 1e-8)
             {
                 float2 major = float2(dot(ray.Direction,normalize(tangent)),dot(ray.Direction,normalize(bitangent)));
                 float len2 = dot(major,major);
@@ -284,12 +291,13 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             }
 #endif
         }
-        float lod = MaterialLod(diffuseSlot,footprint);
-        if (coarse)
-            lod = footprint > 0.0 ? max(1.0,lod) : clamp(log2(max(info.t,1.0)*0.25),2.0,6.0);
-        else if (footprint <= 0.0 && info.t > 45.0)
-            lod = clamp(log2(info.t*0.022),0.0,1.5);
-        float3 tex = SampleMaterial(diffuseSlot,uv,lod,gradients).rgb;
+        float minLod = coarse ? 1.0 : 0.0;
+        if (footprint <= 0.0)
+        {
+            if (coarse) minLod = clamp(log2(max(info.t,1.0)*0.25),2.0,6.0);
+            else if (info.t > 45.0) minLod = clamp(log2(info.t*0.022),0.0,1.5);
+        }
+        float3 tex = SampleProjectedMap(diffuseSlot,uv,footprint,gradients,minLod).rgb;
         // Dry opaque world hits with no auxiliary maps only need albedo.
         // Match the common family clamps and retain all cache identifiers.
         [branch] if (simpleOpaque)
@@ -307,38 +315,36 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             info.slot = meta.w;
             return true;
         }
-        if (!coarse && normalSlot && material.z)
+        [branch] if (normalSlot && abs(handedness) > 0.01)
         {
             float normalLod = MaterialLod(normalSlot,footprint);
-            float4 bump = SampleMaterial(normalSlot,uv,normalLod,gradients);
-            uint scaleCode = ((surface.x & 1024u) || pbrMaps) ? 0u : surface.x >> 25u;
+            float4 bump = SampleProjectedMap(normalSlot,uv,0.0,gradients,normalLod);
             float normalScale = scaleCode ? float(scaleCode-1u)/32.0 : (pbrMaps ? 1.0 : 0.65);
             float2 xy = ReadNormalChannels(bump,normalLayout);
 #ifndef DXR_COMPACT_TRACE
             if (normalLod > 0.0)
             {
-                // Approximate slope variance lost to minification from two adjacent footprints.
-                float4 detailBump = SampleTextureRGBALod(normalSlot,uv,max(0.0,normalLod-1.0));
+                // Preserve the grazing footprint's aspect and orientation.
+                // Mixing anisotropic and isotropic taps changes the apparent
+                // slope variance even when both sample the same detail.
+                float4 detailBump = SampleProjectedMap(normalSlot,uv,0.0,gradients*0.5,max(0.0,normalLod-1.0));
                 float2 fine = ReadNormalChannels(detailBump,normalLayout);
                 float2 delta = (xy-fine) * (scaleCode ? normalScale : 1.0);
                 normalVariance = min(0.12,0.5*dot(delta,delta));
             }
 #endif
             const float3 n = info.worldNormal;
-            if (abs(dot(cross(tangent, bitangent), n)) > 0.01)
-            {
-                const float3 t = normalize(tangent - n * dot(tangent, n));
-                const float3 b = cross(n, t) * sign(dot(cross(n, t), bitangent));
-                const float nz = sqrt(saturate(1.0 - dot(xy, xy)));
-                info.worldNormal = normalize(n * max(pbrMaps ? 0.0 : 0.35, nz) +
-                    (t * xy.x + b * xy.y) * normalScale);
-            }
+            const float3 t = normalize(tangent - n * dot(tangent,n));
+            const float3 b = cross(n,t) * sign(handedness);
+            const float nz = sqrt(saturate(1.0 - dot(xy,xy)));
+            info.worldNormal = normalize(n * max(pbrMaps ? 0.0 : 0.35,nz) +
+                (t * xy.x + b * xy.y) * normalScale);
         }
         float specVariation = 0.0;
         float4 mapValue = 0.0;
         if (specSlot && (pbrMaps || !coarse))
         {
-            mapValue = SampleMaterial(specSlot,uv,MaterialLod(specSlot,footprint),gradients);
+            mapValue = SampleProjectedMap(specSlot,uv,footprint,gradients,0.0);
         }
         if (pbrMaps && specSlot)
             roughMetal = mapValue.gb;
@@ -398,47 +404,52 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         }
         else if (surface.x & 64u)
             tex *= UnpackRgba8(surface.z).rgb;
-        float2 uv1 = uv;
-        bool vertexTint = (stamp.w & 2u) != 0u;
-        bool secondUV = (surface.x & 4u) != 0u;
-        if (material.y && (vertexTint || (isVehicle && surface.y && secondUV)))
+        const bool vertexTint = (stamp.w & 2u) != 0u;
+        const bool overlayUV = isVehicle && surface.y && (surface.x & 4u) && material.y;
+        const bool blendLayers = !isVehicle && (surface.x & 8u) && surface.y && material.y;
+        const bool damage = !isVehicle && surface.w && material.y && (surface.x & 128u);
+        uint3 aux = 0u;
+        if ((material.y && vertexTint) || overlayUV || blendLayers || damage)
+            aux = surfaceUvs.Load3(material.y * 4u + primitiveId * 12u);
+        if (material.y && vertexTint)
         {
-            const uint3 aux = surfaceUvs.Load3(material.y * 4u + primitiveId * 12u);
-            const float a = 1.0-bary.x-bary.y;
-            if (vertexTint)
-                tex *= VertexTint(aux.x,secondUV)*a + VertexTint(aux.y,secondUV)*bary.x + VertexTint(aux.z,secondUV)*bary.y;
-            if (secondUV)
-                uv1 = OverlayUV(aux.x,vertexTint)*a + OverlayUV(aux.y,vertexTint)*bary.x + OverlayUV(aux.z,vertexTint)*bary.y;
+            const bool secondUV = (surface.x & 4u) != 0u;
+            tex *= VertexTint(aux.x,secondUV)*vertexWeights.x + VertexTint(aux.y,secondUV)*vertexWeights.y +
+                VertexTint(aux.z,secondUV)*vertexWeights.z;
         }
-        if (isVehicle && surface.y)
+        if ((isVehicle && surface.y) || blendLayers)
         {
-            if (surface.y >> 16u)
+            const uint upper = surface.y >> 16u, lower = surface.y & 65535u;
+            float2 uv1 = uv, blend = 1.0;
+            if (overlayUV)
+                uv1 = OverlayUV(aux.x,vertexTint)*vertexWeights.x + OverlayUV(aux.y,vertexTint)*vertexWeights.y +
+                    OverlayUV(aux.z,vertexTint)*vertexWeights.z;
+            if (blendLayers)
+                blend = saturate(UnpackRgba8(aux.x).rg*vertexWeights.x + UnpackRgba8(aux.y).rg*vertexWeights.y +
+                    UnpackRgba8(aux.z).rg*vertexWeights.z);
+            // Only the primary stream has a projected UV density.
+            if (upper && blend.r > 0.0)
             {
-                float4 livery = SampleTextureRGBA(surface.y >> 16u, uv1);
-                tex = lerp(tex,livery.rgb,livery.a);
+                float4 layer = SampleProjectedMap(upper,uv1,overlayUV ? 0.0 : footprint,
+                    overlayUV ? 0.0 : gradients,overlayUV ? 0.0 : minLod);
+                tex = lerp(tex,layer.rgb,isVehicle ? layer.a : blend.r);
             }
-            if (surface.y & 65535u)
-                dirtMask = SampleTexturePool(surface.y & 65535u, (surface.x & 8u) ? uv : uv1).r;
+            if (lower && blend.g > 0.0)
+            {
+                const bool useSecond = overlayUV && !(surface.x & 8u);
+                float3 layer = SampleProjectedMap(lower,useSecond ? uv1 : uv,useSecond ? 0.0 : footprint,
+                    useSecond ? 0.0 : gradients,useSecond ? 0.0 : minLod).rgb;
+                if (isVehicle) dirtMask = layer.r;
+                else tex = lerp(tex,layer,blend.g);
+            }
         }
-        if (!isVehicle && (surface.x & 8u) && surface.y && material.y)
-        {
-            const uint3 cdata = surfaceUvs.Load3(material.y * 4u + primitiveId * 12u);
-            const float4 vc = UnpackRgba8(cdata.x) * (1.0 - bary.x - bary.y) +
-                UnpackRgba8(cdata.y) * bary.x + UnpackRgba8(cdata.z) * bary.y;
-            if (surface.y >> 16u)
-                tex = lerp(tex, SampleTextureRGBALod(surface.y >> 16u, uv, lod).rgb, saturate(vc.r));
-            if (surface.y & 65535u)
-                tex = lerp(tex, SampleTextureRGBALod(surface.y & 65535u, uv, lod).rgb, saturate(vc.g));
-        }
-        if (!isVehicle && surface.w && material.y && (surface.x & 128u))
+        if (damage)
         {
             uint row = (surface.w >> 16u) - 1u;
-            uint3 data = surfaceUvs.Load3(material.y * 4u + primitiveId * 12u);
-            float coverage = dot(float3(1.0-bary.x-bary.y,bary),
-                float3(VertexDamage(row,data.x),VertexDamage(row,data.y),VertexDamage(row,data.z)));
+            float coverage = dot(vertexWeights,float3(VertexDamage(row,aux.x),VertexDamage(row,aux.y),VertexDamage(row,aux.z)));
             if (coverage > 0.001)
             {
-                float4 layer = SampleTextureRGBA(surface.w & 65535u,uv);
+                float4 layer = SampleProjectedMap(surface.w & 65535u,uv,footprint,gradients,minLod);
                 tex = lerp(tex,layer.rgb,layer.a*coverage);
             }
         }
@@ -447,10 +458,11 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         if (surface.x & 256u)
         {
             float3 base = 0;
+            const float bakeLod = max(minLod,MaterialLod(diffuseSlot,footprint));
             [unroll] for (int k = 0; k < 4; ++k)
             {
                 float2 offset = float2((k&1) ? 0.055 : -0.055, (k&2) ? 0.055 : -0.055);
-                base += SampleTextureRGBA(diffuseSlot,uv + offset).rgb * 0.25;
+                base += SampleTextureRGBALod(diffuseSlot,uv + offset,bakeLod).rgb * 0.25;
             }
             tex *= clamp(0.35 / max(0.04,dot(base,float3(0.2126,0.7152,0.0722))),0.5,2.0);
         }
