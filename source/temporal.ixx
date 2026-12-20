@@ -2743,13 +2743,28 @@ private:
         auto width = static_cast<float>(HistoryWidth);
         auto height = static_cast<float>(HistoryHeight);
         auto reactive = IsOpaqueReady();
-        float constants[4 * 4] =
+        float constants[7 * 4] =
         {
             1.0f / width, 1.0f / height, width, height,
-            CurrentCamera.JitterPixels[0], CurrentCamera.JitterPixels[1], historyValid ? 1.0f : 0.0f, fVarianceClipGamma,
+            0.0f, 0.0f, historyValid ? 1.0f : 0.0f, fVarianceClipGamma,
             fCurrentWeightMin, fCurrentWeightMax, fCurrentWeightPerPixel, fLumaWeight,
             fReactiveScale, fReactiveMax, reactive ? 1.0f : 0.0f, 0.0f,
         };
+
+        // All pixels see the same subpixel phase. Pack one row per register (c4-c6).
+        float sum = 0.0f;
+        for (int y = 0; y < 3; ++y)
+            for (int x = 0; x < 3; ++x)
+            {
+                const float dx = float(x - 1) - CurrentCamera.JitterPixels[0];
+                const float dy = float(y - 1) - CurrentCamera.JitterPixels[1];
+                const float weight = std::exp(-2.29f * (dx * dx + dy * dy));
+                constants[16 + y * 4 + x] = weight;
+                sum += weight;
+            }
+        const float normalize = 1.0f / sum;
+        for (int i = 16; i < 28; ++i)
+            constants[i] *= normalize;
 
         bInternalDraw = true;
         {
@@ -2793,7 +2808,7 @@ private:
             device->SetDepthStencilSurface(nullptr);
             SetFullscreenStates(device);
             device->SetPixelShader(ResolvePS);
-            device->SetPixelShaderConstantF(0, constants, 4);
+            device->SetPixelShaderConstantF(0, constants, 7);
             DrawFullscreen(device, width, height);
 
             for (DWORD s = 0; s < Samplers; ++s)

@@ -226,9 +226,10 @@ sampler2D DepthTex    : register(s3); // standard [0, 1] depth, before transpare
 sampler2D OpaqueLumaTex : register(s4); // see the reactive mask
 
 float4 gTexel   : register(c0); // 1 / width, 1 / height, width, height
-float4 gTaa     : register(c1); // xy: jitter in pixels, z: history valid, w: variance clip gamma
+float4 gTaa     : register(c1); // z: history valid, w: variance clip gamma
 float4 gBlend   : register(c2); // x: minimum current weight, y: maximum current weight, z: weight per pixel of motion, w: luma weight
 float4 gResolveReactive : register(c3); // x: scale, y: maximum current weight, z: enabled
+float4 gKernel[3] : register(c4); // normalized 3x3 reconstruction weights for this jitter
 
 // Luminance weighted reversible tonemap: keeps bright samples from dominating the filters
 float3 Compress(float3 c)
@@ -249,12 +250,6 @@ float3 ToYCoCg(float3 c)
 float3 FromYCoCg(float3 c)
 {
     return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
-}
-
-float3 FetchCurrent(float2 uv)
-{
-    float3 c = tex2Dlod(CurrentTex, float4(uv, 0.0, 0.0)).rgb;
-    return ToYCoCg(Compress(clamp(c, 0.0, 65000.0)));
 }
 
 float3 FetchHistory(float2 uv)
@@ -313,7 +308,7 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
     float3 boxMin = 65504.0;
     float3 boxMax = -65504.0;
     float3 filtered = 0.0;
-    float filterWeight = 0.0;
+    float centreLuma = 0.0;
 
     float closestDepth = 1.0;
     float2 closestOffset = 0.0;
@@ -322,29 +317,26 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
     for (int i = 0; i < 9; ++i)
     {
         float2 tap = uv + offsets[i] * gTexel.xy;
-        float3 c = FetchCurrent(tap);
+        float3 sampleColor = tex2Dlod(CurrentTex, float4(tap, 0.0, 0.0)).rgb;
+        if (i == 4) centreLuma = Luma(sampleColor);
+        float3 c = ToYCoCg(Compress(clamp(sampleColor, 0.0, 65000.0)));
 
         m1 += c;
         m2 += c * c;
         boxMin = min(boxMin, c);
         boxMax = max(boxMax, c);
 
-        // Each pixel holds the scene sampled at its center minus the jitter
-        float2 d = offsets[i] - gTaa.xy;
-        float w = exp(-2.29 * dot(d, d));
-        filtered += c * w;
-        filterWeight += w;
-
+        filtered += c * gKernel[i / 3][i % 3];
 
         float depth = tex2Dlod(DepthTex, float4(tap, 0.0, 0.0)).r;
-        if (depth < closestDepth)
+        // Equal depths are common on flat surfaces. Prefer this pixel's
+        // motion over the top-left neighbour across a coplanar edge.
+        if (depth < closestDepth || (i == 4 && depth == closestDepth))
         {
             closestDepth = depth;
             closestOffset = offsets[i];
         }
     }
-
-    filtered /= filterWeight;
 
     float2 motion = tex2Dlod(MotionTex, float4(uv + closestOffset * gTexel.xy, 0.0, 0.0)).xy;
     float2 historyUV = uv + motion;
@@ -366,9 +358,8 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
 
         if (gResolveReactive.z > 0.0)
         {
-            float scene = Luma(tex2Dlod(CurrentTex, float4(uv, 0.0, 0.0)).rgb);
             float opaque = tex2Dlod(OpaqueLumaTex, float4(uv, 0.0, 0.0)).r;
-            currentWeight = max(currentWeight, ReactiveValue(scene, opaque, gResolveReactive));
+            currentWeight = max(currentWeight, ReactiveValue(centreLuma, opaque, gResolveReactive));
         }
 
         result = lerp(history, filtered, currentWeight);
