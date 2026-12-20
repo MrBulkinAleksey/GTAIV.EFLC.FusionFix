@@ -39,6 +39,8 @@ $shaders = @(
     @("cs_6_5", "IntegrateFog",        "-O3 -enable-16bit-types",      "DxrIntegrateFogShader",       "dxr_IntegrateFog.h",        "dxrreflections.hlsl"),
     @("cs_6_5", "ClassifyWater",       "-O3",                          "DxrClassifyWaterShader",      "dxr_ClassifyWater.h",       "dxrreflections.hlsl"),
     @("cs_6_5", "TraceWater",          "-O3",                          "DxrTraceWaterShader",         "dxr_TraceWater.h",          "dxrreflections.hlsl"),
+    @("cs_6_5", "TraceSunShadows",     "-O3 -enable-16bit-types",      "DxrTraceSunShadowsShader",    "dxr_TraceSunShadows.h",     "dxrreflections.hlsl"),
+    @("cs_6_5", "TraceLocalShadows",   "-O3 -enable-16bit-types",      "DxrTraceLocalShadowsShader",  "dxr_TraceLocalShadows.h",   "dxrreflections.hlsl"),
     @("cs_6_5", "ShadeLighting",       "-O3 -enable-16bit-types",      "DxrNoBounceLightingShader",   "dxr_NoBounceLighting.h",    "dxrreflections.hlsl"),
     @("cs_6_5", "TraceDiffuseHits",    "-O3 -enable-16bit-types",      "DxrTraceDiffuseHitsShader",   "dxr_TraceDiffuseHits.h",    "dxrreflections.hlsl"),
     @("cs_6_5", "ShadeLighting",       "-O3 -enable-16bit-types -D DEFERRED_DIFFUSE=1", "DxrShadeLightingShader", "dxr_ShadeLighting.h", "dxrreflections.hlsl"),

@@ -7089,15 +7089,6 @@ float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed, bool 
     return blocked;
 }
 
-struct StorefrontLighting
-{
-    float shadow;
-    float3 nativeFill;
-    float3 absorption;
-    float3 area;
-    uint covered;
-};
-
 // Replace only the diffuse term of a drawn exterior filler with a resident
 // textured rectangle. Other fills retain the visibility-only correction.
 void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 origin, float3 n,
@@ -7945,82 +7936,90 @@ float3 GlossyTransfer(HitInfo hit, float3 at, float3 incoming, float3 baseLight)
     return LimitRadiance(extra*response,0.45) * (1.0-smoothstep(0.18,0.39,hit.roughness));
 }
 
-bool WriteLightingSample(uint3 id)
+// The direct passes share the same receiver and reuse decision with GI.
+// Only the final pass consumes the hit tag and writes temporal history.
+struct LightingReceiver
+{
+    uint2 pixel;
+    float3 relative;
+    float3 n;
+    float3 origin;
+    float distanceToEye;
+    float fade;
+    uint tag;
+};
+
+bool LoadLightingReceiver(uint2 cell, out LightingReceiver r)
+{
+    r = (LightingReceiver)0;
+    r.pixel = LightingPixel(cell);
+    if (giMode)
+    {
+        r.tag = giReservoirs[cell * uint2(4,2) + uint2(3,0)];
+        if (r.tag == InvalidDiffuseTag) return false;
+    }
+    if (giMode && !(qualityFlags & 33554432u))
+    {
+        PreparedReceiver receiver = preparedReceivers[ReceiverIndex(cell)];
+        r.relative = receiver.relative;
+        r.n = receiver.normal;
+    }
+    else
+    {
+        const uint packed = rasterSurfaces[SurfaceIndex(r.pixel)];
+        if (!(packed & LightSurface)) return false;
+        bool valid;
+        r.relative = RelativeWorldAt(int2(r.pixel), valid);
+        if (!valid) return false;
+        r.n = DecodeGBufferNormal(gbufferNormal[r.pixel]);
+        if (dot(r.n, r.relative) > 0.0) r.n = -r.n;
+        r.n = ReceiverNormal(packed,r.n);
+    }
+    r.distanceToEye = length(r.relative);
+    r.fade = 1.0 - smoothstep(65.0 - 30.0 * budgetPressure, 100.0 - 40.0 * budgetPressure, r.distanceToEye);
+    r.origin = EyePosition() + (r.relative + r.n * max(0.035, r.distanceToEye * 0.001));
+    return r.fade > 0.0;
+}
+
+RWStructuredBuffer<DirectLighting> directLighting : register(u39);
+
+uint ShadowSeed(uint2 pixel)
+{
+    return Hash(pixel.x + pixel.y * renderSize.x + frame * 0x85ebca6bu + 1u);
+}
+
+void ResetShadowKeys(uint2 slot)
 {
     if (blockerCount && !reuseBlockers)
     {
-        shadowBlockers[uint2(id.x * 2u, id.y)] = 0u;
-        shadowBlockers[uint2(id.x * 2u + 1u, id.y)] = 0u;
+        shadowBlockers[slot] = 0u;
+        shadowBlockers[slot + uint2(1,0)] = 0u;
     }
-    if (flags & FlagReservoirs) reservoirs[uint2(id.x * 2u, id.y)] = 0u;
-    const uint2 pixel = LightingPixel(id.xy);
-    float3 relativePos, n;
-#ifdef DEFERRED_DIFFUSE
-    const uint2 hitTag = id.xy * uint2(4,2) + uint2(3,0);
-    uint tag = giReservoirs[hitTag];
-    if (tag == InvalidDiffuseTag)
-    {
-        giReservoirs[hitTag] = 0u;
-        return false;
-    }
-    if (!(qualityFlags & 33554432u))
-    {
-        PreparedReceiver receiver = preparedReceivers[ReceiverIndex(id.xy)];
-        relativePos = receiver.relative;
-        n = receiver.normal;
-    }
-    else
-#endif
-    {
-        const uint packed = rasterSurfaces[SurfaceIndex(pixel)];
-        if (!(packed & LightSurface)) return false;
-        bool valid;
-        relativePos = RelativeWorldAt(int2(pixel), valid);
-        if (!valid) return false;
-        n = DecodeGBufferNormal(gbufferNormal[pixel]);
-        if (dot(n, relativePos) > 0.0) n = -n;
-        n = ReceiverNormal(packed,n);
-    }
+}
+
+[numthreads(8, 8, 1)]
+void TraceSunShadows(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy * 2u >= renderSize)) return;
+    const uint2 slot = uint2(id.x * 2u,id.y);
+    ResetShadowKeys(slot);
+    LightingReceiver r;
+    if (!LoadLightingReceiver(id.xy,r)) return;
+    if (r.tag == ReusedDiffuseTag) return;
+    const uint2 pixel = r.pixel;
+    const float3 relativePos = r.relative, n = r.n, origin = r.origin;
     const float3 eye = EyePosition();
-    const float distanceToEye = length(relativePos);
-    const float fade = 1.0 - smoothstep(65.0 - 30.0 * budgetPressure, 100.0 - 40.0 * budgetPressure, distanceToEye);
-    if (fade <= 0.0) return false;
-    const float3 origin = eye + (relativePos + n * max(0.035, distanceToEye * 0.001));
-#ifdef DEFERRED_DIFFUSE
-    const bool recycled = tag == ReusedDiffuseTag;
-#else
-    const bool recycled = CanReuseLighting(id.xy, pixel, relativePos, distanceToEye, n);
-#endif
-    if (recycled)
-    {
-#ifdef DEFERRED_DIFFUSE
-        giReservoirs[hitTag] = 0u;
-#endif
-        lightingDelta[id.xy] = previousLighting[id.xy];
-        fastLighting[id.xy] = oldFastLighting[id.xy];
-        if (passOptions.w & HasReceiverMaterials)
-            receiverMaterials[VisibilityIndex(id.xy,parity)] = receiverMaterials[VisibilityIndex(id.xy,parity ^ 1u)];
-        float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126,0.7152,0.0722));
-        lightingSurface[id.xy] = float4(PackOctNormal(n), dot(worldToClip[3].xyz, relativePos), luma);
-        CountEvent(60);
-        return true;
-    }
+    const float distanceToEye = r.distanceToEye;
     float3 windowAbsorption = 0.0;
     float sunShadow = 0.0;
-    float4 occlusion = 0.0;
     bool building = false;
-    // One lane owns both words. Read once before either light path and
-    // preserve unused keys when only the sun or the local pair changes.
-    const uint2 slot = uint2(id.x * 2u,id.y);
-    const uint2 sunSlot = slot + uint2(1u,0u);
-    uint2 oldKeys = 0u;
-    if (blockerCount && reuseBlockers)
-        oldKeys = uint2(shadowBlockers[slot],shadowBlockers[sunSlot]);
-    uint sunHint = oldKeys.y & ShadowKeyMask;
-    uint2 localHints = uint2(LocalShadowKey(oldKeys.x,oldKeys.y,0u),LocalShadowKey(oldKeys.x,oldKeys.y,1u));
-    uint shadowState = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x85ebca6bu + 1u);
-    if ((flags & FlagSunShadows) && sunIntensity > 0.0 && dot(n, sunDirection) > 0.0)
+    uint shadowState = ShadowSeed(pixel);
+    if (dot(n, sunDirection) > 0.0)
     {
+        const uint2 sunSlot = slot + uint2(1u,0u);
+        uint high = 0u;
+        if (blockerCount && reuseBlockers) high = shadowBlockers[sunSlot];
+        uint sunHint = high & ShadowKeyMask;
         const float direct = RadiancePeak(sunColor) * sunIntensity * saturate(dot(n, sunDirection));
         float3 direction = sunDirection;
         if (flags & FlagLightingHistory)
@@ -8047,16 +8046,94 @@ bool WriteLightingSample(uint3 id)
             windowAbsorption = (1.0 - SunThroughGlass(paneRay)) * sunColor *
                 (0.32 * sunIntensity * saturate(dot(n,direction)));
         }
+        if (blockerCount && sunHint != (high & ShadowKeyMask))
+            shadowBlockers[sunSlot] = UpdateSunKey(high,sunHint);
     }
-    StorefrontLighting shop = (StorefrontLighting)0;
-    if (flags & (FlagLocalShadows | FlagReservoirs))
-        occlusion.rgb = LocalOcclusion(id.xy, pixel, relativePos, n, origin, shadowState, localHints, shop);
+    uint index = ReceiverIndex(id.xy);
+    directLighting[index].windowAbsorption = windowAbsorption;
+    directLighting[index].sunShadow = sunShadow;
+    directLighting[index].building = building ? 1u : 0u;
+    directLighting[index].shadowState = shadowState;
+}
+
+[numthreads(8, 8, 1)]
+void TraceLocalShadows(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy * 2u >= renderSize)) return;
+    const uint2 slot = uint2(id.x * 2u,id.y);
+    const uint2 sunSlot = slot + uint2(1u,0u);
+    if (!(passOptions.w & SunShadowPass)) ResetShadowKeys(slot);
+    if (flags & FlagReservoirs) reservoirs[slot] = 0u;
+    LightingReceiver r;
+    if (!LoadLightingReceiver(id.xy,r)) return;
+    if (r.tag == ReusedDiffuseTag) return;
+
+    // The sun pass has already advanced the disk sampler and updated its
+    // part of the shared high word, including on the first frame of a cut.
+    uint index = ReceiverIndex(id.xy);
+    uint shadowState = ShadowSeed(r.pixel);
+    if (passOptions.w & SunShadowPass) shadowState = directLighting[index].shadowState;
+    uint2 oldKeys = 0u;
+    if (blockerCount && (reuseBlockers || (passOptions.w & SunShadowPass)))
+        oldKeys = uint2(shadowBlockers[slot],shadowBlockers[sunSlot]);
+    uint2 hints = uint2(LocalShadowKey(oldKeys.x,oldKeys.y,0u),LocalShadowKey(oldKeys.x,oldKeys.y,1u));
+    StorefrontLighting shop;
+    float3 occlusion = LocalOcclusion(id.xy, r.pixel, r.relative, r.n, r.origin, shadowState, hints, shop);
     if (blockerCount)
     {
-        uint low = LocalShadowKeys(localHints.x,localHints.y);
-        uint high = SunAndLocalHigh(sunHint,localHints.x,localHints.y);
+        uint low = LocalShadowKeys(hints.x,hints.y);
+        uint high = SunAndLocalHigh(oldKeys.y,hints.x,hints.y);
         if (low != oldKeys.x) shadowBlockers[slot] = low;
         if (high != oldKeys.y) shadowBlockers[sunSlot] = high;
+    }
+    directLighting[index].localOcclusion = occlusion;
+    directLighting[index].shop = shop;
+}
+
+bool WriteLightingSample(uint3 id)
+{
+    LightingReceiver r;
+    bool valid = LoadLightingReceiver(id.xy,r);
+#ifdef DEFERRED_DIFFUSE
+    const uint2 hitTag = id.xy * uint2(4,2) + uint2(3,0);
+    const uint tag = r.tag;
+    if (!valid || tag == ReusedDiffuseTag) giReservoirs[hitTag] = 0u;
+#endif
+    if (!valid) return false;
+    const uint2 pixel = r.pixel;
+    const float3 relativePos = r.relative, n = r.n, origin = r.origin;
+    const float3 eye = EyePosition();
+    const float distanceToEye = r.distanceToEye;
+    const float fade = r.fade;
+#ifdef DEFERRED_DIFFUSE
+    if (tag == ReusedDiffuseTag)
+    {
+        lightingDelta[id.xy] = previousLighting[id.xy];
+        fastLighting[id.xy] = oldFastLighting[id.xy];
+        if (passOptions.w & HasReceiverMaterials)
+            receiverMaterials[VisibilityIndex(id.xy,parity)] = receiverMaterials[VisibilityIndex(id.xy,parity ^ 1u)];
+        float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126,0.7152,0.0722));
+        lightingSurface[id.xy] = float4(PackOctNormal(n), dot(worldToClip[3].xyz, relativePos), luma);
+        CountEvent(60);
+        return true;
+    }
+#endif
+    const uint index = ReceiverIndex(id.xy);
+    float3 windowAbsorption = 0.0;
+    float sunShadow = 0.0;
+    bool building = false;
+    if (passOptions.w & SunShadowPass)
+    {
+        windowAbsorption = directLighting[index].windowAbsorption;
+        sunShadow = directLighting[index].sunShadow;
+        building = directLighting[index].building != 0u;
+    }
+    StorefrontLighting shop = (StorefrontLighting)0;
+    float4 occlusion = 0.0;
+    if (passOptions.w & LocalShadowPass)
+    {
+        occlusion.rgb = directLighting[index].localOcclusion;
+        shop = directLighting[index].shop;
     }
 
     float3 indirect = 0.0;
@@ -8199,8 +8276,7 @@ bool WriteLightingSample(uint3 id)
 void ShadeLighting(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy * 2u >= renderSize)) return;
-    // Each thread owns one cell. Keep reservoir and blocker initialization
-    // independent since their writes can be skipped even for valid samples.
+    // The direct passes initialize their own reservoirs and blocker keys.
     const bool eager = (disabledOptimizations & 67108864u) != 0u;
     if (eager) ClearLightingSample(id.xy);
     const bool written = WriteLightingSample(id);

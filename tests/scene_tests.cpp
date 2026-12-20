@@ -44,6 +44,23 @@ TEST(scene_lighting_drops_only_diffuse_gi_when_unavailable)
     CHECK(SurfaceLightingFlags(gi,false,true) == 0u);
 }
 
+TEST(scene_direct_lighting_only_reads_dispatched_shadow_passes)
+{
+    using namespace DxrReflections;
+    namespace F = RS::ReflectionFlags;
+    constexpr auto both = F::SunShadows | F::LocalShadows;
+    CHECK(SurfaceShadowPasses(F::DiffuseGI | F::AmbientOcclusion,1.f) == 0u);
+    CHECK(SurfaceShadowPasses(F::SunShadows,0.f) == 0u);
+    CHECK(SurfaceShadowPasses(F::SunShadows,1.f) == SunShadowPass);
+    CHECK(SurfaceShadowPasses(F::Reservoirs,0.f) == LocalShadowPass);
+    CHECK(SurfaceShadowPasses(both,0.f) == LocalShadowPass);
+    CHECK(SurfaceShadowPasses(both | F::DiffuseGI,1.f) == (SunShadowPass | LocalShadowPass));
+    CHECK(SurfaceShadowPasses(SurfaceLightingFlags(both | F::DiffuseGI,false,false),1.f) ==
+        (SunShadowPass | LocalShadowPass));
+    CHECK(ReceiverCells(1280,800) * sizeof(DirectLighting) == 20480000u);
+    CHECK(ReceiverCells(1279,799) == ReceiverCells(1280,800));
+}
+
 TEST(scene_receiver_materials_keep_identity_and_finish_separate)
 {
     using namespace DxrReflections;
@@ -167,6 +184,11 @@ TEST(scene_shadow_hints_retain_all_faces_and_independent_sun_key)
                 CHECK((high & ShadowKeyMask) == sun);
                 CHECK(LocalShadowKey(low,high,0u) == first);
                 CHECK(LocalShadowKey(low,high,1u) == second);
+                const auto nextSun = UpdateSunKey(high, sun ^ ShadowKeyMask);
+                CHECK((nextSun & ShadowKeyMask) == (sun ^ ShadowKeyMask));
+                CHECK(LocalShadowKey(low,nextSun,0u) == first);
+                CHECK(LocalShadowKey(low,nextSun,1u) == second);
+                CHECK(SunAndLocalHigh(nextSun,second,first) == SunAndLocalHigh(sun ^ ShadowKeyMask,second,first));
             }
     CHECK(RS::MaxInstances * 4 <= ShadowKeyMask);
 }

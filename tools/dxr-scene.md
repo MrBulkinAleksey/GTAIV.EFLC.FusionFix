@@ -325,7 +325,16 @@ The first successful upscale can occur before any DXR pipeline has finished comp
 
 During warmup the game collects the helper response before it queues the dependent output copy. The helper checks GPU completion and postpones optional GPU instance gathering until the requested pipelines are ready. The `DXR startup GPU complete` line marks the return to normal submission. For stalls, retain both Upscaler and UpscalerHelper logs including UpscalerHelperPrevious if present.
 
-Surface lighting requires `ResolveLighting` and the shader path selected for the frame. With diffuse GI and its history available, look for both `TraceDiffuseHits` and `ShadeLighting`. Surface lighting starts when both pipelines are ready. If diffuse GI is off, its history buffers are unavailable or either GI pipeline fails on a working device, `NoBounceLighting` handles shadows, AO and other surface effects. Reflection timings can appear before any of these surface paths is ready. Check for `DXR receiver materials allocated` when testing surface materials and confirm nonzero lighting times after warmup.
+Surface lighting starts after `ResolveLighting` and the requested surface pipelines are ready. Reflection timings may appear earlier. Check `DXR driver begin` and `DXR driver end` for creation times. `DXR surface GPU avg ms` measures execution in the following order.
+
+1. `TraceDiffuseHits` records diffuse GI intersections and marks skipped receivers.
+2. `TraceSunShadows` runs when sun shadows are on and solar intensity is positive. It records visibility, glass absorption and the random state after disk sampling.
+3. `TraceLocalShadows` handles local lights, storefronts and lamp reservoirs. It preserves the sun hint in the shared blocker word.
+4. `ShadeLighting` evaluates the diffuse bounce, combines direct shadows with ambient occlusion and emission, and updates history. `NoBounceLighting` performs the same composition without diffuse GI when GI is off, its history is unavailable or a GI pipeline fails on a working device.
+
+The direct passes share a full-precision scratch buffer at u39. At allocation capacity it uses `80 × ceil(width/2) × ceil(height/2)` bytes, about 19.5 MiB at 1280×800 or 39.6 MiB at 1920×1080. The helper allocates it on first use and retains it across toggles. If allocation fails, the helper skips direct shadows for that size. The expanded UAV table changes the root signature, so allow for a cold pipeline cache on the first launch.
+
+Check a daylight glass shadow, local lamps at night and moving cars with both passes active. Toggle diffuse GI and verify that shadows and AO continue with `NoBounceLighting`. Check the first frame after a camera cut and inspect the right and bottom edges at odd resolutions. Compare the total surface time at the same camera and resolution. The final shading time includes composition and history. For surface materials check for `DXR receiver materials allocated`.
 
 For a device loss, compare the game's failed copy operation and frame number with the helper's device status and any DRED messages. A pipeline failure logged after the game stopped can reflect an earlier device loss. A confirmed `VK_ERROR_DEVICE_LOST` stops helper retries and G-buffer callbacks for that DXVK session. A configuration retry alone does not establish device loss. To check for stalls when streaming grass, enable `GpuGrassLog` under `[DEBUG]` and compare the wrap count and maximum lock time while driving through areas with grass.
 

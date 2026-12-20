@@ -39,6 +39,8 @@
 #include "dxr_IntegrateFog.h"
 #include "dxr_ClassifyWater.h"
 #include "dxr_TraceWater.h"
+#include "dxr_TraceSunShadows.h"
+#include "dxr_TraceLocalShadows.h"
 #include "dxr_NoBounceLighting.h"
 #include "dxr_TraceDiffuseHits.h"
 #include "dxr_ShadeLighting.h"
@@ -284,6 +286,8 @@ namespace DxrReflections
             psoTemporal.Reset();
             psoFilter.Reset();
             psoGlass.Reset();
+            psoSunShadows.Reset();
+            psoLocalShadows.Reset();
             psoNoBounce.Reset();
             psoDiffuseHits.Reset();
             psoShadeLighting.Reset();
@@ -541,7 +545,12 @@ namespace DxrReflections
                     try
                     {
                         const bool resolveReady = Pipeline(psoResolve, log, "ResolveLighting", DxrResolveLightingShader);
-                        if (wantsSurface) surfacePipeline = PrepareSurfaceLighting(cb.flags, log);
+                        if (wantsSurface)
+                        {
+                            const bool shadowsReady = PrepareShadows(cb.flags, frame->SunIntensity, log);
+                            surfacePipeline = PrepareSurfaceLighting(cb.flags, log);
+                            if (!shadowsReady) surfacePipeline = nullptr;
+                        }
                         lighting = resolveReady && (!wantsSurface || surfacePipeline);
                     }
                     catch (const std::exception& ex)
@@ -1116,11 +1125,12 @@ namespace DxrReflections
                         log("DXR reflection layer history unavailable: %s",e.what());
                     }
                 }
+                const auto shadowPasses = surfaceLighting ? SurfaceShadowPasses(cb.flags, cb.sunIntensity) : 0u;
                 const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u,
                     surfaceLighting && fastLighting ? 1u : 0u, useTree ? 1u : 0u,
                     (spray ? 1u : 0u) | (layers && layerHistory ? 2u : 0u) | (hasMedia ? 4u : 0u) |
                     (hasMirrors ? 8u : 0u) | (scene.HasLodTransitions() ? HasLodTransitions : 0u) |
-                    (useMaterials ? HasReceiverMaterials : 0u) };
+                    (useMaterials ? HasReceiverMaterials : 0u) | shadowPasses };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));
@@ -1146,7 +1156,7 @@ namespace DxrReflections
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + FogOffset, &fog, sizeof(fog));
                 EmissionHistory changes{};
                 MapEmitters(cb, lampCount, changes);
-                const bool sunGrid = surfaceLighting && blockers && (cb.flags & F::SunShadows) && cb.sunIntensity > 0 &&
+                const bool sunGrid = (shadowPasses & SunShadowPass) && blockers &&
                     !(cb.qualityFlags & 4194304u) && !(disabled & Protocol::PerfDisable::Blockers);
                 // Each resolution has ten words per cluster plus a header.
                 // Only the outer level owns the separate four-word sun hints.
@@ -1211,7 +1221,7 @@ namespace DxrReflections
                         log("DXR keeping original light lists: %s", ex.what());
                     }
                 }
-                if (surfaceLighting && blockers && (cb.flags & (F::LocalShadows | F::SunShadows)) && !(disabled & Protocol::PerfDisable::Blockers))
+                if (shadowPasses && blockers && !(disabled & Protocol::PerfDisable::Blockers))
                 {
                     changes.blockerCount = scene.PlacedInstances();
                     changes.reuseBlockers = blockersValid && (cb.flags & F::HistoryValid);
@@ -1423,15 +1433,28 @@ namespace DxrReflections
                     }
                     if (queryHeap)
                         cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 10);
+                    // The local pass consumes the sun sampler state and preserves
+                    // the sun bits in the shared blocker word. The last pass reads
+                    // both results before updating the temporal history.
+                    const auto dispatchSurface = [&](ID3D12PipelineState* pipeline)
+                    {
+                        cmd->SetPipelineState(pipeline);
+                        cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
+                        UavBarrier(cmd, nullptr);
+                    };
+                    if (shadowPasses & SunShadowPass) dispatchSurface(psoSunShadows.Get());
+                    if (queryHeap)
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 11);
+                    if (shadowPasses & LocalShadowPass) dispatchSurface(psoLocalShadows.Get());
+                    if (queryHeap)
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 12);
                     if (surfaceLighting)
                     {
                         blockersValid = changes.blockerCount != 0;
-                        cmd->SetPipelineState(surfacePipeline);
-                        cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
-                        UavBarrier(cmd, nullptr);
+                        dispatchSurface(surfacePipeline);
                     }
                     if (queryHeap)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 11);
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 13);
                     if (traceWater)
                     {
                         cmd->SetPipelineState(psoWater.Get());
@@ -1444,17 +1467,17 @@ namespace DxrReflections
                         UavBarrier(cmd, nullptr);
                     }
                     if (queryHeap)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 12);
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 14);
                     if (overlap) joinAsync();
                     // The direct queue joins async integration before this transition.
                     if (cb.flags & F::Fog) TransitionLighting(cmd, froxels.Get(), true);
                     if (layers && layerHistory) UavBarrier(cmd,layerHistory.Get());
                     if (queryHeap)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 13);
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 15);
                     cmd->SetPipelineState(psoResolve.Get());
                     cmd->Dispatch(gx, gy, 1);
                     if (queryHeap)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 14);
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 16);
                     if (cb.flags & F::Fog) TransitionLighting(cmd, froxels.Get(), false);
                     if (surfaceLighting && previousLighting)
                     {
@@ -1479,7 +1502,7 @@ namespace DxrReflections
                 if (queryHeap)
                 {
                     if (lighting)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 15);
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 17);
                     cmd->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase, lighting ? TimestampsPerFrame : 8,
                         queryReadback.Get(), uint64_t(qBase) * sizeof(uint64_t));
                     targetAtSubmit[slot] = target;
@@ -1555,7 +1578,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
         static constexpr UINT SrvCount = 33;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 39;
+        static constexpr UINT UavCount = 40;
         static constexpr UINT BindlessBase = UavBase + UavCount;
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
@@ -1563,7 +1586,7 @@ namespace DxrReflections
         uint32_t uploadedBindlessVersion[FrameSlots]{};
         uint32_t uploadedBindlessSlots[FrameSlots][Protocol::MaxBindlessTextures]{};
         bool bindlessInitialized[FrameSlots]{};
-        static constexpr UINT TimestampsPerFrame = 16;
+        static constexpr UINT TimestampsPerFrame = 18;
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
         static constexpr UINT64 RippleOffset = NeeOffset + sizeof(NeeCache::Data);
         static constexpr UINT64 OptionsOffset = RippleOffset + sizeof(Ripples::Data);
@@ -1705,6 +1728,7 @@ namespace DxrReflections
         float previousLightingPressure = 1.f;
         bool lastPressure = false, lastFeedback = false;
         ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass, psoResolve;
+        ComPtr<ID3D12PipelineState> psoSunShadows, psoLocalShadows;
         ComPtr<ID3D12PipelineState> psoDiffuseHits, psoShadeLighting, psoNoBounce;
         ComPtr<ID3D12PipelineState> psoSorted;
         bool sortedFailed = false, gridFailed = false;
@@ -1787,7 +1811,7 @@ namespace DxrReflections
         bool blockersValid = false, blockersFailed = false;
         ComPtr<ID3D12Resource> previousLighting, lightingSurface, previousSurface;
         ComPtr<ID3D12Resource> giReservoirs, oldGiReservoirs;
-        ComPtr<ID3D12Resource> receivers;
+        ComPtr<ID3D12Resource> receivers, directLighting;
         bool receiverFailed = false;
         ComPtr<ID3D12Resource> receiverMaterials;
         bool materialsFailed = false, lastReceiverMaterials = false;
@@ -1882,6 +1906,52 @@ namespace DxrReflections
         {
             const bool ready = compiler.Poll(target, device, rootSig.Get(), adapterKey, rootHash, pipelineFlags, log, stage, code, startup);
             if (!ready) pipelinesPending = true;
+            return ready;
+        }
+
+        bool PrepareShadows(uint32_t& flags, float sunIntensity, LogFunction log)
+        {
+            namespace F = Protocol::ReflectionFlags;
+            constexpr auto local = F::LocalShadows | F::Reservoirs;
+            constexpr auto shadows = F::SunShadows | local;
+            flags &= ~(unavailable & shadows);
+            const auto passes = SurfaceShadowPasses(flags, sunIntensity);
+            if (!passes) return true;
+            if (!directLighting)
+            {
+                try
+                {
+                    const uint64_t bytes = uint64_t(ReceiverCells(texWidth,texHeight)) * sizeof(DirectLighting);
+                    if (bytes > UINT32_MAX) throw std::runtime_error("direct lighting buffer too large");
+                    directLighting = MakeBuffer(UINT(bytes));
+                    log("DXR direct lighting buffer %.1f MiB", double(bytes)/1048576.0);
+                }
+                catch (const std::exception& ex)
+                {
+                    if (FAILED(device->GetDeviceRemovedReason())) throw;
+                    unavailable |= shadows;
+                    flags &= ~shadows;
+                    log("DXR direct shadows disabled for this size: %s", ex.what());
+                    return true;
+                }
+            }
+
+            // Queue every requested pass on the first poll. Keep a working
+            // device usable if the driver rejects just one shadow pipeline.
+            bool ready = true;
+            auto queue = [&](uint32_t mask, auto& target, const char* name, const auto& code)
+            {
+                try { ready &= Pipeline(target, log, name, code); }
+                catch (const std::exception& ex)
+                {
+                    if (FAILED(device->GetDeviceRemovedReason())) throw;
+                    unavailable |= mask;
+                    flags &= ~mask;
+                    log("DXR %s disabled: %s", name, ex.what());
+                }
+            };
+            if (passes & SunShadowPass) queue(F::SunShadows, psoSunShadows, "TraceSunShadows", DxrTraceSunShadowsShader);
+            if (passes & LocalShadowPass) queue(local, psoLocalShadows, "TraceLocalShadows", DxrTraceLocalShadowsShader);
             return ready;
         }
 
@@ -2164,20 +2234,22 @@ namespace DxrReflections
                 const double tTemp = timingSumsMs[4] * inv;
                 const double tFilter = timingSumsMs[5] * inv;
                 const double tGlass = timingSumsMs[6] * inv;
-                // Keep the historical aggregate for comparisons. Slot 12
-                // includes the queue join, slot 14 includes output transitions.
-                const double tResolve = (timingSumsMs[12] + timingSumsMs[13] + timingSumsMs[14]) * inv;
-                const double tLighting = (timingSumsMs[7] + timingSumsMs[8] + timingSumsMs[9] +
-                    timingSumsMs[10] + timingSumsMs[11]) * inv + tResolve;
+                // Keep the aggregate surface and resolve times for existing log parsers.
+                const double tSurface = (timingSumsMs[9] + timingSumsMs[10] + timingSumsMs[11] + timingSumsMs[12]) * inv;
+                const double tResolve = (timingSumsMs[14] + timingSumsMs[15] + timingSumsMs[16]) * inv;
+                const double tLighting = (timingSumsMs[7] + timingSumsMs[8] + timingSumsMs[13]) * inv + tSurface + tResolve;
                 log("DXR GPU (%u frames avg): total %.2f ms (trace %.2f, fill %.2f, temporal %.2f, filter %.2f, glass %.2f, lighting %.2f)",
                     timingSamples, tTrace + tFill + tTemp + tFilter + tGlass + tLighting, tTrace, tFill, tTemp, tFilter, tGlass, tLighting);
                 if (tLighting > 0)
                     log("DXR lighting GPU avg ms: probes %.2f, fog %.2f, surface %.2f, water %.2f, resolve %.2f (surface includes diffuse traversal %.2f)",
-                        timingSumsMs[7] * inv, timingSumsMs[8] * inv, (timingSumsMs[9] + timingSumsMs[10]) * inv,
-                        timingSumsMs[11] * inv, tResolve, timingSumsMs[9] * inv);
+                        timingSumsMs[7] * inv, timingSumsMs[8] * inv, tSurface,
+                        timingSumsMs[13] * inv, tResolve, timingSumsMs[9] * inv);
+                if (tSurface > 0)
+                    log("DXR surface GPU avg ms: diffuse hits %.3f, sun %.3f, local %.3f, shading and history %.3f",
+                        timingSumsMs[9]*inv, timingSumsMs[10]*inv, timingSumsMs[11]*inv, timingSumsMs[12]*inv);
                 if (tResolve > 0)
                     log("DXR resolve GPU avg ms: join and setup %.3f, dispatch %.3f, output %.3f",
-                        timingSumsMs[12]*inv, timingSumsMs[13]*inv, timingSumsMs[14]*inv);
+                        timingSumsMs[14]*inv, timingSumsMs[15]*inv, timingSumsMs[16]*inv);
                 std::sort(gpuMs, gpuMs + timingSamples);
                 log("DXR GPU p95 %.2f ms p99 %.2f ms, target %.2f ms, pressure %.3f",
                     gpuMs[284], gpuMs[296], target, pressure);
@@ -2381,6 +2453,7 @@ namespace DxrReflections
             giReservoirs.Reset();
             oldGiReservoirs.Reset();
             receivers.Reset();
+            directLighting.Reset();
             receiverFailed = false;
             giFailed = lastGi = false;
             unavailable = 0;
@@ -2577,6 +2650,7 @@ namespace DxrReflections
             bufferView(36, gbuffer.Get(), sizeof(uint32_t));
             bufferView(37, layerHistory.Get(), MirrorStride);
             bufferView(38, receiverMaterials.Get());
+            bufferView(39, directLighting.Get(), sizeof(DirectLighting));
             bufferView(32, fogCells.Get(), 16);
             bufferView(33, oldFogCells.Get(), 16);
             bufferView(12, dispatchArgs.Get());

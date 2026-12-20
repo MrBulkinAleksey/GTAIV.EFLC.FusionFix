@@ -20,6 +20,41 @@ static DXR_SHARED const DXR_UINT EventCount = 84u;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
 static DXR_SHARED const DXR_UINT HasLodTransitions = 16u; // passOptions.w
 static DXR_SHARED const DXR_UINT HasReceiverMaterials = 32u; // passOptions.w
+static DXR_SHARED const DXR_UINT SunShadowPass = 64u; // passOptions.w
+static DXR_SHARED const DXR_UINT LocalShadowPass = 128u; // passOptions.w
+
+// The structured UAV has the same stride in the helper and all three passes.
+#ifdef __cplusplus
+using LightingRgb = float[3];
+#else
+#define LightingRgb float3
+#endif
+struct StorefrontLighting
+{
+    float shadow;
+    LightingRgb nativeFill;
+    LightingRgb absorption;
+    LightingRgb area;
+    DXR_UINT covered;
+};
+
+// Full precision through composition, including the native storefront fill
+// that is subtracted from the lit frame. One record per half-resolution cell.
+struct DirectLighting
+{
+    LightingRgb windowAbsorption;
+    float sunShadow;
+    DXR_UINT building;
+    DXR_UINT shadowState;
+    LightingRgb localOcclusion;
+    StorefrontLighting shop;
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(DirectLighting) == 80);
+#else
+#undef LightingRgb
+#endif
 
 // Two words per rotating lighting owner. Never compare TLAS indices
 // across frames. The material slot is the resident base texture, if any.
@@ -111,6 +146,11 @@ DXR_SHARED bool KeepLodSample(DXR_UINT surface, DXR_UINT draw)
 // Keep the low halves of both local keys in word zero, the sun and the
 // two high pairs in word one. Zero always means no candidate.
 static DXR_SHARED const DXR_UINT ShadowKeyMask = 0x3ffffu;
+
+DXR_SHARED DXR_UINT UpdateSunKey(DXR_UINT high, DXR_UINT sun)
+{
+    return (high & ~ShadowKeyMask) | (sun & ShadowKeyMask);
+}
 
 DXR_SHARED DXR_UINT LocalShadowKeys(DXR_UINT first, DXR_UINT second)
 {

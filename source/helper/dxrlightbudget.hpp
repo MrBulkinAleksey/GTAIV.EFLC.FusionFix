@@ -16,6 +16,14 @@ namespace DxrReflections
         return haveGiBuffers && !giPipelineFailed ? requested : requested & ~RenderScene::ReflectionFlags::DiffuseGI;
     }
 
+    // Use the same mask for pipeline requests, dispatches and scratch reads.
+    constexpr uint32_t SurfaceShadowPasses(uint32_t flags, float sunIntensity)
+    {
+        namespace F = RenderScene::ReflectionFlags;
+        return ((flags & F::SunShadows) && sunIntensity > 0.f ? SunShadowPass : 0u) |
+            ((flags & (F::LocalShadows | F::Reservoirs)) ? LocalShadowPass : 0u);
+    }
+
     // Surface and fog spots use max(1.5 * (1 - d^2/r^2)^2 - 0.5, 0).
     // The last nonzero distance is just below 0.651r. Paired sources
     // can shift horizontally in either direction, never in height.
