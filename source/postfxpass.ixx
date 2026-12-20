@@ -182,11 +182,9 @@ namespace PostFxPass
         SavedEffectPassStates& operator=(const SavedEffectPassStates&) = delete;
     };
     export constexpr UINT kPSConstCount = 224;
-    export constexpr UINT kVSConstCount = 256;
     export float savedPSConsts[kPSConstCount * 4];
-    export float savedVSConsts[kVSConstCount * 4];
 
-    // SSR.fx, AO.fx and SkyAtmosphere.fx all use the same pass-through
+    // SSR.fx, AO.fx, Clouds.fx and SkyAtmosphere.fx use a pass-through
     // vertex shader with no parameters. Save the pixel registers touched by
     // the effect, leaving the game's vertex constants and bone palette alone.
     export struct SavedFullscreenConstants

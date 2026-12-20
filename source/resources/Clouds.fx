@@ -103,12 +103,11 @@ float fMaxDistance;
 float fEffectPressure;
 float2 vec2DepthTexel;    // one texel of the full size depth target, in texture coordinates
 // Last frame's view projection without translation or jitter, by columns (xyz) of its x, y and w, to
-// find where a direction stood then; vec4History.x is 1 when there is a history to use, .y the share
-// of this frame, .zw one texel of the half size targets.
+// find where a direction stood then. The resolve only runs with valid history.
 float4 vec4PrevX;
 float4 vec4PrevY;
 float4 vec4PrevW;
-float4 vec4History;
+float3 vec3History;       // current weight and one texel of the accumulation
 float fStratus;           // 0 separate heaps of cloud, 1 a sheet: the weather's overcast
 float fEvolution;         // how far the detail has drifted up through itself, so the billows change
 float fTranslucency;      // how much less the thinnest cloud hides of what is behind it
@@ -880,9 +879,6 @@ float4 SampleCatmullRom(sampler2D tex, float2 uv, float2 texel)
 float4 CloudsResolve_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
 {
     float4 current = tex2Dlod(CurrentTex, float4(uv, 0, 0));
-    [branch]
-    if (vec4History.x <= 0.0)
-        return current;
 
     float3 dir = WorldRay(vpos);
     float distance = tex2Dlod(MarchTex1, float4(uv, 0, 0)).y;
@@ -902,16 +898,17 @@ float4 CloudsResolve_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
         [unroll]
         for (int x = -1; x <= 1; ++x)
         {
-            float4 s = tex2Dlod(CurrentTex, float4(uv + float2(x, y) * vec4History.zw, 0, 0));
+            if (x == 0 && y == 0) continue;
+            float4 s = tex2Dlod(CurrentTex, float4(uv + float2(x, y) * vec3History.yz, 0, 0));
             lo = min(lo, s);
             hi = max(hi, s);
         }
     }
-    float4 history = SampleCatmullRom(HistoryTex, prev, vec4History.zw);
+    float4 history = SampleCatmullRom(HistoryTex, prev, vec3History.yz);
     // A NaN in the history would stay there as long as the camera keeps no cut
     float h = dot(history, 1.0);
     history = (h >= -65504.0 && h < 65504.0) ? clamp(history, lo, hi) : current;
-    return lerp(history, current, vec4History.y);
+    return lerp(history, current, vec3History.x);
 }
 
 // Lays the accumulated clouds over the scene at full size. Where the pixel is something nearer than
