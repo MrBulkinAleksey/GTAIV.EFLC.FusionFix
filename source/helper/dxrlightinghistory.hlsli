@@ -14,9 +14,8 @@ float3 SurfaceWaveNormal(float2 xy, float3 pos, out float2 nearWake, out float2 
 // remains the depth reference and a fallback for invalid object vectors.
 float2 PreviousReceiver(uint2 pixel, float4 prev)
 {
-    const float2 velocity = receiverMotion[pixel];
-    if (all(isfinite(velocity)) && all(abs(velocity) <= 1.0))
-        return float2(pixel) + 0.5 - jitter + velocity * float2(renderSize) + previousJitter;
+    float2 delta;
+    if (ReceiverDisplacement(pixel,delta)) return float2(pixel) + 0.5 + delta;
     return (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
 }
 
@@ -48,10 +47,10 @@ bool ReuseBuildingShadow(uint2 pixel, float3 relativePos, float3 n)
     if (!(flags & 0x80000000u) || !(flags & FlagLightingHistory) ||
         !(flags & FlagHistoryValid) || !(frame & 1u)) return false;
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
-    if (prev.w < 15.0) return false;
+    if (!(prev.w >= 15.0)) return false;
     const float2 projected = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
-    if (length(projected - (float2(pixel) + 0.5)) > 2.0) return false;
-    if (length(PreviousReceiver(pixel, prev) - projected) > 0.5 || receiverReactive[pixel] > 0.1) return false;
+    const float2 motion = projected - (float2(pixel) + 0.5);
+    if (!(dot(motion,motion) <= 4.0) || !FollowsCamera(pixel,motion)) return false;
     const int2 tap = PreviousCell(projected);
     if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) return false;
     const float4 guide = previousSurface[tap];
@@ -93,7 +92,7 @@ float LightingStability(float previous, float current)
 float2 MatchLightingSurface(int2 cell, float depth, float3 n)
 {
     float4 guide = previousSurface[cell];
-    if (!(guide.z > 0.0 && abs(guide.z-depth) <= max(0.06,0.012*depth)))
+    if (!all(isfinite(guide)) || !(guide.z > 0.0 && abs(guide.z-depth) <= max(0.06,0.012*depth)))
         return float2(InvalidAlignment,0.0);
     return float2(dot(UnpackOctNormal(guide.xy),n),abs(guide.w));
 }
@@ -101,7 +100,8 @@ float2 MatchLightingSurface(int2 cell, float depth, float3 n)
 LightingProjection ProjectLighting(uint2 pixel, float3 relative, float3 n)
 {
     LightingProjection prior = (LightingProjection)0;
-    if (giMode || (flags & FlagLightingHistory)) prior.reactive = receiverReactive[pixel];
+    if (giMode || (flags & FlagLightingHistory)) prior.reactive = ReceiverReactivity(pixel);
+    if (prior.reactive >= 1.0) return prior;
     if (!(flags & FlagHistoryValid) || (!(flags & FlagLightingHistory) && giMode != RasterGiReuse)) return prior;
     float4 prev = mul(relativeWorldToPreviousClip,float4(relative,1.0));
     if (!(prev.w > 0.01)) return prior;
@@ -125,7 +125,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     if (!reprojection.depth) return sampleValue;
     const int2 tap = reprojection.cell;
     const float velocity = reprojection.speed;
-    const float trust = 1.0 - saturate(reprojection.reactive);
+    const float trust = 1.0 - reprojection.reactive;
     const float2 nearest = reprojection.nearest;
     const float stable = LightingStability(nearest.y,luma);
     const float4 history = previousLighting[tap];
@@ -148,7 +148,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
             if (separate) occlusion = FilterReceiverOcclusion(fresh,lastOcclusion,keep);
         }
     }
-    if (!(flags & (FlagDiffuseGI | FlagEmissive | FlagProbes)) || trust <= 0.0) return result;
+    if (!(flags & (FlagDiffuseGI | FlagEmissive | FlagProbes))) return result;
 
     // Use the same grid coordinate for the nearest and bilinear history.
     const float2 coord = reprojection.grid;

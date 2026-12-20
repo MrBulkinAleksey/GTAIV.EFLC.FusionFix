@@ -70,6 +70,7 @@ static DXR_SHARED const DXR_UINT HasLodTransitions = 16u;
 static DXR_SHARED const DXR_UINT HasReceiverMaterials = 32u;
 static DXR_SHARED const DXR_UINT SunShadowPass = 64u;
 static DXR_SHARED const DXR_UINT LocalShadowPass = 128u;
+static DXR_SHARED const DXR_UINT HasReceiverMotion = 256u;
 
 // The structured UAV has the same stride in the helper and all three passes.
 #ifdef __cplusplus

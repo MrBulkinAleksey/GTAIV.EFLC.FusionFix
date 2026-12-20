@@ -45,17 +45,14 @@ bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough,
     if (!history.depth) return false;
     const float2 motion = history.pixel - (float2(pixel) + 0.5);
     if (dot(motion,motion) > 4.0) return false;
-    if (vehicle)
+    // A stationary camera does not imply stationary paint.
+    [branch] if (vehicle)
     {
-        // A stationary camera does not imply stationary paint. Reject object
-        // motion relative to the camera projection, including disocclusions.
-        const float2 velocity = receiverMotion[pixel];
-        const float2 drift = velocity * float2(renderSize) + previousJitter - jitter - motion;
-        if (!all(isfinite(drift)) || dot(drift, drift) > 0.25 || receiverReactive[pixel] > 0.1) return false;
+        if (!FollowsCamera(pixel,motion)) return false;
     }
     const int2 tap = int2(history.pixel);
     const float4 old = history.geometry;
-    if (old.z <= 0.0 || abs(old.z - history.depth) > max(0.05, 0.01 * history.depth) ||
+    if (!all(isfinite(old)) || old.z <= 0.0 || abs(old.z - history.depth) > max(0.05, 0.01 * history.depth) ||
         dot(UnpackOctNormal(old.xy), normal) < (vehicle ? 0.9995 : 0.995)) return false;
 
     const bool sky = old.w == -1.0;
@@ -558,8 +555,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
             {
                 // This path has no independent hit motion. Leave animated
                 // sources to the regular query and its temporal guides.
-                float2 motion = receiverMotion[samplePixel] * float2(renderSize);
-                if (dot(motion,motion) < 1.0 && receiverReactive[samplePixel] < 0.1)
+                if (StaticScreenSource(samplePixel,0.1))
                 {
                     mapped = (flags & FlagHasGlassSceneColor) ? glassSceneColor[samplePixel].rgb : sceneColor[samplePixel].rgb;
                     mappedHit = all(isfinite(mapped));

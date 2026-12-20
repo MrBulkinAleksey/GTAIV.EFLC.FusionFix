@@ -1137,7 +1137,8 @@ namespace DxrReflections
                     surfaceLighting && fastLighting ? 1u : 0u, useTree ? 1u : 0u,
                     (spray ? HasSpray : 0u) | (layers && layerHistory ? HasLayerHistory : 0u) |
                     (hasMedia ? HasMedia : 0u) | (hasMirrors ? HasMirrors : 0u) |
-                    (scene.HasLodTransitions() ? HasLodTransitions : 0u) | (useMaterials ? HasReceiverMaterials : 0u) | shadowPasses };
+                    (scene.HasLodTransitions() ? HasLodTransitions : 0u) | (useMaterials ? HasReceiverMaterials : 0u) |
+                    (motion ? HasReceiverMotion : 0u) | shadowPasses };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));

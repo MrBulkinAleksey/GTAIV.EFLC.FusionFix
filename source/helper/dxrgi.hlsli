@@ -158,7 +158,7 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
             if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
             float agreement = prior.nearest.x;
             [branch] if (j != 0u) agreement = MatchLightingSurface(tap,prior.depth,n).x;
-            if (agreement < 0.95) continue;
+            if (!(agreement >= 0.95)) continue;
             int2 a = tap * int2(4,2);
             uint tag = oldGiReservoirs[a + int2(3,0)];
             uint count = min(tag >> 24u, j == 0 ? 4u : 1u);
@@ -171,12 +171,12 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
             candidate.tail = extended ? data >> 16u : 0u;
             float3 d = candidate.position - origin;
             float d2 = dot(d,d);
-            if (d2 < 0.0225 || d2 > 256.0) continue;
+            if (!(d2 >= 0.0225 && d2 <= 256.0)) continue;
             candidate.normal = UnpackOctNormal(float2(tag & 1023u, (tag >> 10u) & 1023u) * (2.0/1023.0) - 1.0);
             candidate.geometry = GiGeometry(n, d * rsqrt(d2), candidate.normal, d2);
             float oldGeometry = extended ? f16tof32(data & 65535u) : asfloat(data);
             float jacobian = candidate.geometry / max(oldGeometry, 1e-5);
-            if (jacobian < 0.33 || jacobian > 3.0) continue;
+            if (!(jacobian >= 0.33 && jacobian <= 3.0)) continue;
             // Reject invalid geometry before reconstructing an extended ray.
             uint stamp = oldGiReservoirs[a + int2(3,1)];
             if (GiStamp(candidate) != stamp) continue;
@@ -286,17 +286,17 @@ bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
     int2 tile = int2(floor((EyePosition().xy + relative.xy - gridOrigin.xy) / 24.0));
     if (any(tile < 0) || any(tile >= 16)) return false;
     uint i = tile.y * 16 + tile.x;
-    if (!(cellKeys[i >> 2u][i & 3u] & 0x80000000u) || receiverReactive[pixel] > 0.02 ||
+    if (!(cellKeys[i >> 2u][i & 3u] & 0x80000000u) || ReceiverReactivity(pixel) > 0.02 ||
         (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u) return false;
-    float4 prev = mul(relativeWorldToPreviousClip, float4(relative, 1.0));
-    if (prev.w <= 0.01) return false;
-    float2 projected = PreviousReceiver(pixel, prev);
-    if (!all(isfinite(projected)) || length(projected - (float2(pixel) + 0.5)) > 1.25) return false;
-    if (any(PreviousCell(projected) != int2(cell))) return false;
+    float2 delta;
+    if (!ReceiverDisplacement(pixel,delta) || dot(delta,delta) > 1.25*1.25) return false;
+    if (any(PreviousCell(float2(pixel) + 0.5 + delta) != int2(cell))) return false;
+    float depth = dot(relativeWorldToPreviousClip[3],float4(relative,1.0));
+    if (!(depth > 0.01)) return false;
     float4 guide = previousSurface[cell];
     float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126,0.7152,0.0722));
-    if (abs(guide.z - prev.w) > prev.w * 0.002 || dot(UnpackOctNormal(guide.xy), n) < 0.99 ||
-        abs(abs(guide.w) - luma) > 0.04 * max(luma, 0.1)) return false;
+    if (!(abs(guide.z - depth) <= depth * 0.002 && dot(UnpackOctNormal(guide.xy), n) >= 0.99 &&
+        abs(abs(guide.w) - luma) <= 0.04 * max(luma, 0.1))) return false;
     float4 recent = oldFastLighting[cell], slow = previousLighting[cell];
     if (adaptive)
     {
@@ -336,8 +336,7 @@ bool ScreenDiffuse(RayDesc ray, out uint2 q, out float travel)
     if (dot(start,start) > 18.0*18.0) return false;
     float reach = gi ? clamp(screenGIRayLength,1.8,3.0) : 1.8;
     if (!ScreenContact(start,ray.Direction,min(ray.TMax,reach),q,travel,6u)) return false;
-    float2 motion = receiverMotion[q] * float2(renderSize);
-    if (receiverReactive[q] > 0.05 || dot(motion,motion) > 1.0) return false;
+    if (!StaticScreenSource(q,0.05)) return false;
     CountEvent(70);
     return true;
 }

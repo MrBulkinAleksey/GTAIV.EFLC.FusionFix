@@ -404,6 +404,36 @@ float ContactHorizon(uint2 pixel, float3 relative, float3 n, float distanceToEye
         (1.0-smoothstep(0.5,0.9,budgetPressure));
 }
 
+float ReceiverReactivity(uint2 pixel)
+{
+    float mask = receiverReactive[pixel];
+    return isfinite(mask) ? saturate(mask) : 1.0;
+}
+
+// A null motion SRV reads as zero, which is not evidence of a static
+// object. Only temporal filtering may fall back to camera reprojection.
+bool ReceiverDisplacement(uint2 pixel, out float2 delta)
+{
+    float2 velocity = receiverMotion[pixel];
+    delta = velocity * float2(renderSize) + previousJitter - jitter;
+    return (passOptions.w & HasReceiverMotion) && all(isfinite(velocity)) && all(abs(velocity) <= 1.0);
+}
+
+bool FollowsCamera(uint2 pixel, float2 cameraMotion)
+{
+    float2 delta;
+    if (!ReceiverDisplacement(pixel,delta)) return false;
+    float2 drift = delta - cameraMotion;
+    return dot(drift,drift) <= 0.25 && ReceiverReactivity(pixel) <= 0.1;
+}
+
+bool StaticScreenSource(uint2 pixel, float threshold)
+{
+    float2 motion = receiverMotion[pixel] * float2(renderSize);
+    return (passOptions.w & HasReceiverMotion) && all(isfinite(motion)) &&
+        dot(motion,motion) < 1.0 && ReceiverReactivity(pixel) < threshold;
+}
+
 // A screen hit needs a continuous front-to-back crossing, a small metric
 // residual and a facing surface. Give ambiguous edges and misses to DXR.
 bool ScreenContact(float3 start, float3 dir, float reach, out uint2 samplePixel, out float travel, uint steps = 8u)
