@@ -275,9 +275,9 @@ namespace DxrScene
                         [](const auto& meta) { return (meta.motionAndNormals >> 1) != 0; });
                     log("DXR coverage serial %u: %u/%u placed, %u with vertex normals",
                         shared->Serial,placedInstances,shared->InstanceCount,uint32_t(smoothCount));
-                    log("DXR scene: %u/%u placed instances (%u storefronts, %u emissive, %zu sign guides), %u resident meshes (%u new, %u rejected), %u textures (%.1f/%.1f MiB), %.1f/%u MiB of geometry (%.1f MiB storefronts), %u instances skipped by budget",
+                    log("DXR scene: %u/%u placed instances (%u storefronts, %u emissive, %zu sign guides), %u resident meshes (%u new, %u rejected), %u textures (%.1f MiB payload), %.1f/%u MiB of geometry (%.1f MiB storefronts), %u instances skipped by budget",
                         shared->BuiltInstances, shared->InstanceCount, placedStorefronts, placedEmissive, signs.size(), shared->ResidentMeshes, built, rejectedMeshes,
-                        residentTextures, residentTextureBytes / 1048576.0, texturePoolBytes / 1048576.0,
+                        residentTextures, residentTextureBytes / 1048576.0,
                         residentBytes / 1048576.0, blasBudgetMiB, residentStorefrontBytes / 1048576.0, shared->SkippedByBudget);
                 }
             }
@@ -705,7 +705,7 @@ namespace DxrScene
         bool HasStorefronts() const { return placedStorefronts != 0 && shared && shared->Result == Protocol::Status::Ready; }
         bool HasEmissive() const { return placedEmissive != 0 && shared && shared->Result == Protocol::Status::Ready; }
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
-        uint32_t TexturePoolWords() const { return static_cast<uint32_t>((TextureTableBytes + texturePoolBytes) / 4); }
+        uint32_t TexturePoolWords() const { return static_cast<uint32_t>(TextureTableBytes / 4); }
         uint32_t RasterDisabled() const { return shared->RasterDisabled; }
         void ConfirmScreenEffects(uint32_t gpuUs, uint32_t activeFlags) const
         {
@@ -897,7 +897,6 @@ namespace DxrScene
         std::unordered_map<uint64_t,uint32_t> opacitySlots;
         uint32_t residentTextures = 0;
         uint64_t residentTextureBytes = 0;
-        uint32_t texturePoolBytes = 0;
         bool atlasUploaded = false;
         std::vector<ComPtr<ID3D12Resource>> staging;
         struct RetiredResource
@@ -1134,91 +1133,15 @@ namespace DxrScene
                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&compactInfoReadback));
         }
 
-        struct TextureSlab
-        {
-            struct FreeRange
-            {
-                uint64_t offset = 0;
-                uint64_t size = 0;
-            };
-            struct PendingFree
-            {
-                uint64_t offset = 0;
-                uint64_t size = 0;
-                uint64_t readyFence = 0;
-            };
-            ComPtr<ID3D12Heap> heap;
-            uint64_t size = 0;
-            uint64_t cursor = 0;
-            uint32_t liveCount = 0;
-            uint64_t retiredFence = 0;
-            bool hadAllocations = false;
-            std::vector<FreeRange> freeList;
-            std::vector<PendingFree> pendingFrees;
-
-            void ReclaimPending(uint64_t completedFence)
-            {
-                if (completedFence == UINT64_MAX) return;
-                bool added = false;
-                for (size_t i = 0; i < pendingFrees.size(); )
-                {
-                    if (completedFence >= pendingFrees[i].readyFence)
-                    {
-                        freeList.push_back({ pendingFrees[i].offset, pendingFrees[i].size });
-                        pendingFrees[i] = pendingFrees.back();
-                        pendingFrees.pop_back();
-                        added = true;
-                    }
-                    else
-                        ++i;
-                }
-                if (added && freeList.size() > 1)
-                {
-                    std::sort(freeList.begin(), freeList.end(),
-                        [](const FreeRange& a, const FreeRange& b) { return a.offset < b.offset; });
-                    size_t dst = 0;
-                    for (size_t i = 1; i < freeList.size(); ++i)
-                    {
-                        if (freeList[dst].offset + freeList[dst].size >= freeList[i].offset)
-                            freeList[dst].size = (std::max)(freeList[dst].size,
-                                (freeList[i].offset + freeList[i].size) - freeList[dst].offset);
-                        else
-                            freeList[++dst] = freeList[i];
-                    }
-                    freeList.resize(dst + 1);
-                }
-                if (liveCount == 0 && pendingFrees.empty() && cursor > 0 && completedFence >= retiredFence)
-                {
-                    cursor = 0;
-                    freeList.clear();
-                    hadAllocations = true;
-                }
-            }
-        };
-        std::vector<TextureSlab> textureSlabs;
         ComPtr<ID3D12Resource> bindlessTextures[Protocol::MaxBindlessTextures];
         DXGI_FORMAT bindlessFormats[Protocol::MaxBindlessTextures]{};
         uint32_t bindlessSlotVersions[Protocol::MaxBindlessTextures]{};
-        uint32_t bindlessSlabIndex[Protocol::MaxBindlessTextures]{};
-        uint64_t bindlessSlabOffset[Protocol::MaxBindlessTextures]{};
-        uint64_t bindlessSlabSize[Protocol::MaxBindlessTextures]{};
-        bool bindlessSlabInit = false;
         uint32_t bindlessVersion = 0;
 
-        bool CreateBindlessTexture(const D3D12_RESOURCE_DESC& desc, ComPtr<ID3D12Resource>& out,
-            uint32_t& outSlab, uint64_t& outOffset, uint64_t& outSize, bool& outAliased)
+        // Keep committed resources on RDNA3 to avoid placed-heap aliasing.
+        // Replaced textures retire against the next scene submission fence.
+        bool CreateBindlessTexture(const D3D12_RESOURCE_DESC& desc, ComPtr<ID3D12Resource>& out)
         {
-            if (!bindlessSlabInit)
-            {
-                std::fill(std::begin(bindlessSlabIndex), std::end(bindlessSlabIndex), UINT32_MAX);
-                bindlessSlabInit = true;
-            }
-            outSlab = UINT32_MAX;
-            outOffset = 0;
-            outSize = 0;
-            outAliased = false;
-            // Use committed resources per texture: avoids placed-heap aliasing hazards on AMD RDNA3
-            // while RetireBindlessTexture cleanly frees replaced textures via the 2-frame staging ring.
             D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
             const bool ok = SUCCEEDED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&out)));
@@ -1251,27 +1174,6 @@ namespace DxrScene
             catch (...) {}
         }
 
-        void RetireBindlessTexture(uint32_t bindlessIdx)
-        {
-            if (!bindlessTextures[bindlessIdx]) return;
-            RetireResource(std::move(bindlessTextures[bindlessIdx]));
-            const uint32_t oldSlab = bindlessSlabInit ? bindlessSlabIndex[bindlessIdx] : UINT32_MAX;
-            if (oldSlab < textureSlabs.size() && textureSlabs[oldSlab].liveCount > 0)
-            {
-                auto& slab = textureSlabs[oldSlab];
-                if (bindlessSlabSize[bindlessIdx] > 0)
-                    slab.pendingFrees.push_back({ bindlessSlabOffset[bindlessIdx], bindlessSlabSize[bindlessIdx], fenceValue + 1ull });
-                --slab.liveCount;
-                if (slab.liveCount == 0)
-                    slab.retiredFence = fenceValue + 1ull;
-            }
-            if (bindlessSlabInit)
-            {
-                bindlessSlabIndex[bindlessIdx] = UINT32_MAX;
-                bindlessSlabOffset[bindlessIdx] = 0;
-                bindlessSlabSize[bindlessIdx] = 0;
-            }
-        }
         ComPtr<ID3D12Resource> bottomScratch, dynamicUpload, dynamicScratch, normalPatchUpload;
         uint64_t normalCapacityBytes = 0;
         uint64_t dynamicUploadCapacity = 0;
@@ -1638,7 +1540,6 @@ namespace DxrScene
             blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::MaxBlasBudgetMiB);
             // All 8192 texture slots (both BC1/BC2/BC3 and uncompressed RGBA8) live in bindless Texture2D resources;
             // texturePool only stores headers, 8x8 opacity maps, and the procedural SurfaceAtlas (~1.5 MiB vs ~582 MiB).
-            texturePoolBytes = 0;
 #ifdef FF_DXR_OMM
             hardwareOpacity=SupportsOpacityMaps(device.Get());
 #endif
@@ -1860,10 +1761,7 @@ namespace DxrScene
                     texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 
                     ComPtr<ID3D12Resource> tex;
-                    uint32_t newSlab = UINT32_MAX;
-                    uint64_t newOffset = 0, newSize = 0;
-                    bool texAliased = false;
-                    if (CreateBindlessTexture(texDesc, tex, newSlab, newOffset, newSize, texAliased))
+                    if (CreateBindlessTexture(texDesc, tex))
                     {
                         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[12]{};
                         UINT numRows[12]{};
@@ -1890,14 +1788,6 @@ namespace DxrScene
                                 mh = mh > 1u ? (mh >> 1u) : 1u;
                             }
                             if (fallbackUpload) fallbackUpload->Unmap(0, nullptr);
-                            if (texAliased)
-                            {
-                                D3D12_RESOURCE_BARRIER ab{};
-                                ab.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
-                                ab.Aliasing.pResourceBefore = nullptr;
-                                ab.Aliasing.pResourceAfter = tex.Get();
-                                list->ResourceBarrier(1, &ab);
-                            }
                             for (UINT m = 0; m < mipCount; ++m)
                             {
                                 D3D12_TEXTURE_COPY_LOCATION dstLoc{ tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
@@ -1909,11 +1799,8 @@ namespace DxrScene
                             }
                             Transition(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                             if (fallbackUpload) staging.push_back(std::move(fallbackUpload));
-                            RetireBindlessTexture(bindlessIdx);
+                            RetireResource(std::move(bindlessTextures[bindlessIdx]));
                             bindlessTextures[bindlessIdx] = std::move(tex);
-                            bindlessSlabIndex[bindlessIdx] = newSlab;
-                            bindlessSlabOffset[bindlessIdx] = newOffset;
-                            bindlessSlabSize[bindlessIdx] = newSize;
                             bindlessFormats[bindlessIdx] = dxgiFmt;
                             ++bindlessSlotVersions[bindlessIdx];
                             ++bindlessVersion;
@@ -2035,14 +1922,11 @@ namespace DxrScene
                     texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 
                     ComPtr<ID3D12Resource> tex;
-                    uint32_t newSlab = UINT32_MAX;
-                    uint64_t newOffset = 0, newSize = 0;
-                    bool texAliased = false;
-                    if (!CreateBindlessTexture(texDesc,tex,newSlab,newOffset,newSize,texAliased) && texDesc.MipLevels > 1)
+                    if (!CreateBindlessTexture(texDesc, tex) && texDesc.MipLevels > 1)
                     {
                         texDesc.MipLevels = 1;
                         texDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                        CreateBindlessTexture(texDesc,tex,newSlab,newOffset,newSize,texAliased);
+                        CreateBindlessTexture(texDesc, tex);
                     }
                     if (tex)
                     {
@@ -2063,14 +1947,6 @@ namespace DxrScene
                                 std::memcpy(dstMip + size_t(r) * footprint.Footprint.RowPitch, pixels + size_t(r) * srcPitch, srcPitch);
                             if (fallbackUpload) fallbackUpload->Unmap(0, nullptr);
 
-                            if (texAliased)
-                            {
-                                D3D12_RESOURCE_BARRIER ab{};
-                                ab.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
-                                ab.Aliasing.pResourceBefore = nullptr;
-                                ab.Aliasing.pResourceAfter = tex.Get();
-                                list->ResourceBarrier(1, &ab);
-                            }
                             D3D12_TEXTURE_COPY_LOCATION dstLoc{ tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
                             dstLoc.SubresourceIndex = 0;
                             D3D12_TEXTURE_COPY_LOCATION srcLoc{ texUploadRes, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
@@ -2080,11 +1956,8 @@ namespace DxrScene
                             Transition(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                             if (texDesc.MipLevels > 1) GenerateMips(tex.Get(),texDesc,record.Flags,mipCursor);
                             if (fallbackUpload) staging.push_back(std::move(fallbackUpload));
-                            RetireBindlessTexture(bindlessIdx);
+                            RetireResource(std::move(bindlessTextures[bindlessIdx]));
                             bindlessTextures[bindlessIdx] = std::move(tex);
-                            bindlessSlabIndex[bindlessIdx] = newSlab;
-                            bindlessSlabOffset[bindlessIdx] = newOffset;
-                            bindlessSlabSize[bindlessIdx] = newSize;
                             bindlessFormats[bindlessIdx] = DXGI_FORMAT_R8G8B8A8_UNORM;
                             ++bindlessSlotVersions[bindlessIdx];
                             ++bindlessVersion;
@@ -2993,11 +2866,9 @@ namespace DxrScene
             attributeUploads = repacks = evictions = 0;
         }
 
-        // Only detached ownership crosses threads. Destroy placed resources
-        // and any references still in retirement lists before their heaps.
+        // Only detached ownership crosses threads.
         struct DrainedScene
         {
-            decltype(textureSlabs) heaps;
             decltype(bindlessTextures) textures;
             decltype(retired) resources;
             decltype(staging) uploads;
@@ -3017,7 +2888,6 @@ namespace DxrScene
                 old->meshes.swap(bottoms);
                 old->uploads.swap(staging);
                 old->resources.swap(retired);
-                old->heaps.swap(textureSlabs);
                 for (uint32_t i = 0; i < Protocol::MaxBindlessTextures; ++i)
                     old->textures[i].Swap(bindlessTextures[i]);
                 *releaseJob = std::async(std::launch::async, [old = std::move(old), log, epoch = sceneEpoch]() mutable
@@ -3070,7 +2940,7 @@ namespace DxrScene
             const auto detailStart = GetTickCount64();
             ResetDetail();
             const auto detailDone = GetTickCount64();
-            // Scene, copy and detail queues are drained. Keep descriptor
+            // Scene and detail queues are drained. Keep descriptor
             // invalidation and all epoch bookkeeping on the submission thread.
             const bool deferred = DeferDrainedScene(log,headroom);
             bottoms.clear();
@@ -3082,12 +2952,8 @@ namespace DxrScene
             {
                 bindlessTextures[bi].Reset();
                 bindlessFormats[bi] = DXGI_FORMAT_UNKNOWN;
-                bindlessSlabIndex[bi] = UINT32_MAX;
-                bindlessSlabOffset[bi] = 0;
-                bindlessSlabSize[bi] = 0;
                 ++bindlessSlotVersions[bi];
             }
-            textureSlabs.clear();
             const auto texturesDone = GetTickCount64();
             frameCompactCount = 0;
             ++bindlessVersion;
