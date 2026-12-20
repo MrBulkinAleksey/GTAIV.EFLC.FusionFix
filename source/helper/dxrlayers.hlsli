@@ -50,7 +50,7 @@ float3 ResolveSpecularLayer(uint2 pixel, uint branchId, HitInfo h, float3 endpoi
         guide.depth = z;
         guide.velocity = clamp(oldUV-uv,-1.0,1.0);
     }
-    if (!(passOptions.w & 2u) || !valid) return radiance;
+    if (!(passOptions.w & HasLayerHistory) || !valid) return radiance;
 
     uint surface = Hash(h.historyOwner ^ Hash(h.meshKey) ^ h.diffuseSlot ^ cacheEpoch);
     uint key = LayerAddress(pixel,branchId);

@@ -40,7 +40,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
 
     // Feed a bounded diffuse fraction back into the next generation.
     // The local albedo transfers hue. Metallic and specular energy stay out.
-    if (probeHistory && !(qualityFlags & 1u) && hit.t < 36.0)
+    if (probeHistory && !(qualityFlags & DisableProbeReturn) && hit.t < 36.0)
     {
         float3 bounce;
         if (reflection && hit.t < 10.0 && budgetPressure < 0.5)
@@ -70,7 +70,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         {
             float3 sunLight = sunColor * sunIntensity * TerminatorWeight(hit,sunDirection);
 #ifndef DXR_COMPACT_TRACE
-            if (!(qualityFlags & 2u) && hit.vehicleOwner && !nativePaint && reflection && hit.t < 24.0)
+            if (!(qualityFlags & DisableVehicleTransmission) && hit.vehicleOwner && !nativePaint && reflection && hit.t < 24.0)
                 sunLight *= LightTransmission(sunOrigin,sunDirection,shadowMin,min(8.0,maxRayDistance));
 #endif
             // The game adds the sun after the shadow test, outside the

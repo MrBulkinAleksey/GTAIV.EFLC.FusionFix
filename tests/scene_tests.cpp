@@ -31,6 +31,20 @@
 
 namespace RS = RenderScene;
 
+// Keep the GPU switches aligned with the capture protocol.
+static_assert(DxrReflections::DisableEmptySegments == RS::PerfDisable::EmptySegments);
+static_assert(DxrReflections::DisableSort == RS::PerfDisable::Sort);
+static_assert(DxrReflections::DisableSecondShadow == RS::PerfDisable::SecondShadow);
+static_assert(DxrReflections::DisableSparseLights == RS::PerfDisable::SparseLights);
+static_assert(DxrReflections::DisableFogBlockers == RS::PerfDisable::FogBlockers);
+static_assert(DxrReflections::DisableFogFilter == RS::PerfDisable::FogFilter);
+static_assert(DxrReflections::DisableResolveTile == RS::PerfDisable::ResolveTile);
+static_assert(DxrReflections::DisableFilterTile == RS::PerfDisable::FilterTile);
+static_assert(DxrReflections::DisableTemporalTile == RS::PerfDisable::TemporalTile);
+static_assert(DxrReflections::DisableSignWeights == RS::PerfDisable::SignWeights);
+static_assert(DxrReflections::DisableLightingStores == RS::PerfDisable::LightingStores);
+static_assert(DxrReflections::DisableLightingTaps == RS::PerfDisable::LightingTaps);
+
 TEST(scene_checker_motion_sources_never_write_in_the_same_phase)
 {
     using namespace DxrReflections;

@@ -771,7 +771,7 @@ namespace DxrReflections
                 // Keep a margin for the rotating subpixel and camera motion.
                 extras.reuseDistance = LightingReuseDistance(cb.budgetPressure,previousLightingPressure,travel);
                 extras.interiorFactor = std::clamp(frame->InteriorFactor, 0.0f, 1.0f);
-                if (diffuseGi && !(cb.qualityFlags & 33554432u))
+                if (diffuseGi && !(cb.qualityFlags & DisablePreparedReceivers))
                 {
                     if (!receivers && !receiverFailed)
                     {
@@ -787,7 +787,7 @@ namespace DxrReflections
                             log("DXR receiver fallback: %s", ex.what());
                         }
                     }
-                    if (!receivers) cb.qualityFlags |= 33554432u;
+                    if (!receivers) cb.qualityFlags |= DisablePreparedReceivers;
                 }
                 if (cb.qualityFlags != lastQualityFlags || useMaterials != lastReceiverMaterials)
                     cb.flags &= ~F::HistoryValid;
@@ -1050,7 +1050,7 @@ namespace DxrReflections
                 // b0 fills 64 KiB. Reserve the top bit for one-frame reuse,
                 // comparing the full hashes before packing the shader keys.
                 const bool trackCells = surfaceLighting && fastLighting && reuse && (cb.flags & F::DiffuseGI)
-                    && !(cb.qualityFlags & 1048576u);
+                    && !(cb.qualityFlags & DisableLightingReuse);
                 const bool compareCells = trackCells && haveCellKeys && !resetCache && (cb.flags & F::HistoryValid)
                     && (cb.flags & 0x80000000u) && !std::memcmp(lastGridXY, cb.gridOrigin, sizeof(lastGridXY));
                 for (unsigned i = 0; i < 256; ++i)
@@ -1131,9 +1131,9 @@ namespace DxrReflections
                 const auto shadowPasses = surfaceLighting ? SurfaceShadowPasses(cb.flags, cb.sunIntensity) : 0u;
                 const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u,
                     surfaceLighting && fastLighting ? 1u : 0u, useTree ? 1u : 0u,
-                    (spray ? 1u : 0u) | (layers && layerHistory ? 2u : 0u) | (hasMedia ? 4u : 0u) |
-                    (hasMirrors ? 8u : 0u) | (scene.HasLodTransitions() ? HasLodTransitions : 0u) |
-                    (useMaterials ? HasReceiverMaterials : 0u) | shadowPasses };
+                    (spray ? HasSpray : 0u) | (layers && layerHistory ? HasLayerHistory : 0u) |
+                    (hasMedia ? HasMedia : 0u) | (hasMirrors ? HasMirrors : 0u) |
+                    (scene.HasLodTransitions() ? HasLodTransitions : 0u) | (useMaterials ? HasReceiverMaterials : 0u) | shadowPasses };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));
@@ -1160,7 +1160,7 @@ namespace DxrReflections
                 EmissionHistory changes{};
                 MapEmitters(cb, lampCount, changes);
                 const bool sunGrid = (shadowPasses & SunShadowPass) && blockers &&
-                    !(cb.qualityFlags & 4194304u) && !(disabled & Protocol::PerfDisable::Blockers);
+                    !(cb.qualityFlags & DisableWorldBlockers) && !(disabled & Protocol::PerfDisable::Blockers);
                 // Each resolution has ten words per cluster plus a header.
                 // Only the outer level owns the separate four-word sun hints.
                 const UINT lightGridSlices = (disabled & Protocol::PerfDisable::SparseLights) ? 64u :
@@ -1188,7 +1188,7 @@ namespace DxrReflections
                                 changes.gridState = retain ? 2u : 1u;
                                 curLightGridHash = 14695981039346656037ull ^ cb.lightCount;
                                 auto mixGrid = [&](uint32_t word) { curLightGridHash = (curLightGridHash ^ word) * 1099511628211ull; };
-                                mixGrid(cb.qualityFlags & (67108864u | 4194304u));
+                                mixGrid(cb.qualityFlags & (DisableClusterCulling | DisableWorldBlockers));
                                 mixGrid(disabled & Protocol::PerfDisable::SparseLights);
                                 for (uint32_t li = 0; li < cb.lightCount; ++li)
                                 {
@@ -1427,7 +1427,7 @@ namespace DxrReflections
                         cmd->SetPipelineState(psoDiffuseHits.Get());
                         cmd->Dispatch((width + 31) / 32, (height + 15) / 16, 1);
                         UavBarrier(cmd, giReservoirs.Get());
-                        if (!(cb.qualityFlags & 33554432u)) UavBarrier(cmd, receivers.Get());
+                        if (!(cb.qualityFlags & DisablePreparedReceivers)) UavBarrier(cmd, receivers.Get());
                     }
                     if (queryHeap)
                         cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 10);

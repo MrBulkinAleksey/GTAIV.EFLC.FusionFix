@@ -489,7 +489,7 @@ float3 ReflectionNormal(int2 pixel, float3 centre)
 bool EnvironmentSky(float3 dir, out float3 sky)
 {
     sky = 0.0;
-    if ((qualityFlags & 536870912u) || environmentOrigin.w <= 0.0 || dir.z <= 0.0) return false;
+    if ((qualityFlags & DisablePaintGlassSky) || environmentOrigin.w <= 0.0 || dir.z <= 0.0) return false;
     // Reject the whole footprint at a building edge or on an empty map.
     uint width, height;
     environmentMap.GetDimensions(width,height);
@@ -1422,7 +1422,7 @@ SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, bool 
     stack.transmission = 1.0;
     if ((debugView && debugView != 6u) || (!particleCount && !distantCount)) return stack;
     uint localCount = min(particleCount,64u);
-    bool grouped = particleCount > 8u && particleCount <= 64u && !(disabledOptimizations & 1u);
+    bool grouped = particleCount > 8u && particleCount <= 64u && !(disabledOptimizations & DisableEmptySegments);
     uint2 candidates = 0u;
     [branch] if (grouped)
     {
@@ -1786,7 +1786,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     const bool plainWorld = ((meta.y >> 24u) & 255u) <= 3u && !(stamp.y & 1u) &&
         !(family & ~(524288u | 8388608u)) && (surface.x & 2u) &&
         !(surface.x & (16u | 128u | 256u | 1024u | 16384u));
-    const bool simpleOpaque = !(qualityFlags & 16777216u) && coarse && plainWorld &&
+    const bool simpleOpaque = !(qualityFlags & DisablePlainOpaque) && coarse && plainWorld &&
         (surfaceWetness.x <= 0.0 || (surface.x & 1u));
     info.worldNormal = ShadingNormal(baseNormal,primitiveId,bary,objectToWorld,ray.Direction,
         geometricNormal,normalOffset ? 0.0 : -1.0);
@@ -2126,7 +2126,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             info.dry = true;
             damp = 0.0;
         }
-        else if (!(qualityFlags & 32u) && !cloth && !coarse)
+        else if (!(qualityFlags & DisableWetFilm) && !cloth && !coarse)
         {
             // Keep paint variations attached to the car. Recesses in the
             // road retain a thicker film as the exposed areas dry.
@@ -2148,7 +2148,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         info.flakes = 1u+uint(round(saturate(grain)*2.0));
     }
 #endif
-    if (!(qualityFlags & 131072u) && damp > 0.001 && !info.customPbr && !profile)
+    if (!(qualityFlags & DisableWetResponse) && damp > 0.001 && !info.customPbr && !profile)
     {
         // Absorbing materials darken before they develop a glossy film.
         // On exposed paint or metal the water stays on the surface.
@@ -2245,7 +2245,7 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
     }
     float secondPane = nearestPane;
     float3 shift = 0.0, secondShift = 0.0;
-    bool layered = !(qualityFlags & 32768u) && budgetPressure < 0.35;
+    bool layered = !(qualityFlags & DisableLayeredGlass) && budgetPressure < 0.35;
     bool secondMoving = false;
     bool movingPane = false;
     query.TraceRayInline(scene, rayFlags, solidMask | (panes ? 8u : 0u), ray);
@@ -2542,7 +2542,7 @@ float3 PanePair(RayDesc ray, float reach, float source, float transmission, uint
 // panes have constant lateral displacement and exactly unit gain.
 float3 SunThroughGlass(RayDesc ray)
 {
-    bool focus = !(qualityFlags & 65536u) && budgetPressure < 0.35;
+    bool focus = !(qualityFlags & DisableGlassFocus) && budgetPressure < 0.35;
     VehiclePane center;
     float3 transmission = TracePanes(ray,ray.TMax,8u,focus,center);
     if (center.t <= 0.04 || center.t > 3.0 || center.weight < 0.003) return transmission;
@@ -2868,7 +2868,7 @@ bool ReachesCluster(uint i, float3 center, float3 extent)
     float3 d = max(0.0,abs(lights[i].position-center)-extent);
     float inv = lights[i].inverseRadius;
     const uint kind = lights[i].flags;
-    const bool refine = !(qualityFlags & 67108864u);
+    const bool refine = !(qualityFlags & DisableClusterCulling);
     const bool pointFill = refine && (kind & (LightFlagFill | LightFlagWrappedFill | LightFlagSpot |
         (LightFlagWindow | LightFlagOutdoorFill))) == LightFlagFill;
     float limit = ((kind & LightFlagSpot) || pointFill) ? 0.423 : 1.0001;
@@ -2973,12 +2973,12 @@ uint ClusterLeafMask(float3 center, uint firstLeaf)
 [numthreads(8,8,1)]
 void BuildLightGrid(uint3 id : SV_DispatchThreadID)
 {
-    if (gridState != 2u && id.z < 8u && !(qualityFlags & 4194304u))
+    if (gridState != 2u && id.z < 8u && !(qualityFlags & DisableWorldBlockers))
     {
         uint at = SunHints + 4u*(id.x + 32u*(id.y + 32u*id.z));
         [unroll] for (uint j = 0; j < 4u; ++j) sharedLightGrid[at+j] = 0u;
     }
-    if (disabledOptimizations & 4096u)
+    if (disabledOptimizations & DisableSparseLights)
     {
         uint word = id.z & 7u;
         uint3 cell = uint3(id.xy, id.z >> 3u);
@@ -3105,7 +3105,7 @@ struct LightIterator
 
 bool HasPrimaryLamp(LightIterator iter)
 {
-    if (!iter.inGrid || (disabledOptimizations & 4096u)) return true;
+    if (!iter.inGrid || (disabledOptimizations & DisableSparseLights)) return true;
     const uint cell = iter.cellBase >> 1u;
     return (primaryShadowCells[cell >> 7u][(cell >> 5u) & 3u] & (1u << (cell & 31u))) != 0u;
 }
@@ -3126,7 +3126,7 @@ LightIterator BeginLights(float3 worldPos)
 LightIterator BeginSurfaceLights(float3 pos, bool primary = false)
 {
     LightIterator iter = BeginLights(pos);
-    bool legacy = (disabledOptimizations & 4096u) != 0u;
+    bool legacy = (disabledOptimizations & DisableSparseLights) != 0u;
     if (!iter.inGrid || (legacy && (primary || iter.tree))) return iter;
     uint offset = ClusterOffset(pos);
     if (!offset) return iter;
@@ -3611,7 +3611,7 @@ static const float ProbeBounceWeight = 0.22;
 // The tag rejects wrapped cells and the stored distance rejects walls.
 float3 CachedBounce(float3 pos, float3 n, bool endpoint = false)
 {
-    if (!probeHistory || (qualityFlags & 1u)) return 0.0;
+    if (!probeHistory || (qualityFlags & DisableProbeReturn)) return 0.0;
     uint level = ProbeLevel(pos);
     float spacing = ProbeSpacing(level);
     int3 cell = int3(round((pos + n * min(0.35,0.35*spacing)) / spacing));
@@ -3908,7 +3908,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     bool onScreen = false;
     if (!hit.customPbr)
     {
-        const bool paintHit = !(qualityFlags & 536870912u) && reflection && (hit.family & 2048u) && !storefront;
+        const bool paintHit = !(qualityFlags & DisablePaintGlassSky) && reflection && (hit.family & 2048u) && !storefront;
         onScreen = ScreenLightAt(hitPos, eye, paintHit ? min(spread,0.002) : spread,
             storefront, hit.ticker, screenLight, confidence, paintHit);
     }
@@ -3969,7 +3969,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     // Quantized view and normal bins limit changes in the weak specular term.
     // Both words carry the tag so competing writers cannot refresh a stale key.
 #ifndef DXR_COMPACT_TRACE
-    if (!onScreen && !(qualityFlags & 128u) && hit.staticBuilding && !hit.dynamic && !hit.foliage &&
+    if (!onScreen && !(qualityFlags & DisableTriangleCache) && hit.staticBuilding && !hit.dynamic && !hit.foliage &&
         !hit.ticker && !hit.customPbr && !storefront && hit.t > 2.0 &&
         hit.roughness >= 0.48 && hit.metallic < 0.05 && hit.specular <= 0.08 &&
         !areaCount && !debugView && screenCacheWeight >= 1.0 && cacheBlend < 0.05)
@@ -4051,7 +4051,7 @@ static const uint FlagFog = 1u << 29;
 // intersection can skip traversal, even if the brightest lamp changes.
 bool FogShadow(float3 p, float3 dir, float limit, inout uint hint)
 {
-    if (disabledOptimizations & 16384u) return TraceShadowAny(p,dir,limit);
+    if (disabledOptimizations & DisableFogBlockers) return TraceShadowAny(p,dir,limit);
     CountEvent(42);
     if (OccludesSegment(hint,p,dir,limit))
     {
@@ -4227,10 +4227,10 @@ float FogSunPhase(float cosine)
     if (!fogCache) return 0.18 + 0.7 * pow(saturate(cosine),8.0);
     // Two successive HG scattering events have anisotropy g squared.
     float lobe = FogPhase(cosine,0.56);
-    if (!(qualityFlags & 1073741824u) && fogLightDensity > 0.0)
+    if (!(qualityFlags & DisableVolumeRefinements) && fogLightDensity > 0.0)
         lobe = lerp(lobe,FogPhase(cosine,0.72),0.18);
     float phase = 0.11 + 0.095 * lobe;
-    if (!(qualityFlags & 16u))
+    if (!(qualityFlags & DisableFogScatter))
         phase += min(0.05, 0.95 * max(0.0,eyePosition.w+fogLightDensity)) * FogPhase(cosine,0.56*0.56);
     return phase;
 }
@@ -4241,7 +4241,7 @@ float FogLocalPhase(float3 view, uint packed)
     float2 oct = float2(packed & 255u, packed >> 8u) * (2.0 / 255.0) - 1.0;
     float cosine = dot(view,UnpackOctNormal(oct));
     float lobe = FogPhase(cosine,0.32);
-    if (!(qualityFlags & 1073741824u) && fogLightDensity > 0.0)
+    if (!(qualityFlags & DisableVolumeRefinements) && fogLightDensity > 0.0)
         lobe = lerp(lobe,FogPhase(cosine,0.57),0.25);
     return 0.55 + 0.45 * lobe;
 }
@@ -4288,7 +4288,7 @@ float3 ApertureOffset(LocalLight lamp)
 
 bool SplitHeadlights(LocalLight lamp)
 {
-    return !(qualityFlags & 16384u) && budgetPressure < 0.6 && HasAperturePair(lamp);
+    return !(qualityFlags & DisablePairedSpotlights) && budgetPressure < 0.6 && HasAperturePair(lamp);
 }
 
 float3 FogLampPower(LocalLight lamp, float3 p, out float3 delta)
@@ -4406,7 +4406,7 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
                 MergeFogLight(r,adjacent.zw,p,fresh,seed);
                 // Reuse the spatial reservoir tap for one additional transport
                 // step. The previous incident field includes earlier orders.
-                if (!(qualityFlags & 16u) && !((adjacent.z | history.z) & 0x8000u))
+                if (!(qualityFlags & DisableFogScatter) && !((adjacent.z | history.z) & 0x8000u))
                 {
                     float density = max(0.0,eyePosition.w + fogLightDensity);
                     float gain = min(0.19, density * 5.0);
@@ -4431,7 +4431,7 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
             if (any(a > 0.0) && !FogLampVisible(p,delta,hint)) a = 0.0;
             uint secondHint = hint;
             if (any(b > 0.0) && !FogLampVisible(p,other,secondHint)) b = 0.0;
-            if (!(qualityFlags & 1073741824u))
+            if (!(qualityFlags & DisableVolumeRefinements))
             {
                 // Both the camera and reflected volume must see the direction
                 // of the surviving headlamp when a post hides its partner.
@@ -4755,7 +4755,7 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
 {
     // Keep the frame stamp tile even with zero receivers.
     if (lane == 0) occupied = all(group.xy == 0u) ? 1u : 0u;
-    bool sharedMask = (flags & FlagReflections) && (flags & FlagHasSsrMask) && !(qualityFlags & 256u);
+    bool sharedMask = (flags & FlagReflections) && (flags & FlagHasSsrMask) && !(qualityFlags & DisableSsrCoverage);
     if (sharedMask)
     {
         if (lane < 36u)
@@ -4807,7 +4807,7 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
         {
             float4 old = reflectionGuide[p];
             if (old.w < 0.0) tileFlags |= 2u;
-            if (!(qualityFlags & 512u) &&
+            if (!(qualityFlags & DisableSparseSampling) &&
                 (old.z < 1.5 || frac(abs(old.w)) < 0.26 || gbufferSpecular[p].g > 0.75))
                 tileFlags |= 4u;
         }
@@ -4822,7 +4822,7 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
         const uint age = (old >> 8u) == ((frame - 1u) & 0x00ffffffu) ? old & 127u : 0u;
         uint nextAge = (occupied & 3u) == 1u ? min(127u,age+1u) : 0u;
         uint coarse = occupied == 1u && nextAge >= 6u && (flags & FlagAdaptive) &&
-            !(qualityFlags & 512u) ? 128u : 0u;
+            !(qualityFlags & DisableSparseSampling) ? 128u : 0u;
         workList[address] = (frame << 8u) | nextAge | coarse;
     }
     if (occupied & 1u)
@@ -5039,7 +5039,7 @@ float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
     HitInfo hit;
     bool solid = TraceMaterial(bounce, RAY_FLAG_NONE, true, hit);
     float3 transmission = 1.0;
-    if (!(qualityFlags & 32768u) && budgetPressure < 0.35)
+    if (!(qualityFlags & DisableLayeredGlass) && budgetPressure < 0.35)
         transmission = PaneTransmission(bounce,solid ? hit.t : bounce.TMax);
     if (!solid) return transmission*PaneSky(bounce.Direction);
     float confidence;
@@ -5058,7 +5058,7 @@ bool ProbeInset(uint2 pixel, float3 direction, float reach, out RayDesc ray,
     contact = normal = oldCentre = oldNormal = 0.0;
     owner = 0u;
     tracked = false;
-    if (!(passOptions.w & 8u)) return false;
+    if (!(passOptions.w & HasMirrors)) return false;
     uint2 tile = min(uint2(63,35),pixel*uint2(64,36)/renderSize);
     if (!(reflectorTiles[tile.y>>1u][(tile.y&1u)*2u+(tile.x>>5u)] & (1u<<(tile.x&31u)))) return false;
     RayDesc probe;
@@ -5154,7 +5154,7 @@ bool OpticalPrimary(uint2 pixel, float3 direction, inout float reach, out float3
     bool resolved = false;
     bool mirror = ProbeInset(pixel,direction,reach,ray,contact,normal,oldCentre,oldNormal,owner,tracked);
     float3 through = 1.0, specular = 0.0;
-    [branch] if ((passOptions.w & 4u) && reach > nearClip && all(isfinite(direction)) && dot(direction,direction)>0.5)
+    [branch] if ((passOptions.w & HasMedia) && reach > nearClip && all(isfinite(direction)) && dot(direction,direction)>0.5)
     {
         RayDesc camera;
         camera.Origin = EyePosition();
@@ -5302,7 +5302,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
             const float4 old = history.geometry;
             const bool sameSurface = abs(old.z - history.depth) < max(0.08, history.depth * 0.02) && dot(normal, UnpackOctNormal(old.xy)) > 0.94;
             followEmitter = sameSurface && old.w <= TransientEmission;
-            contact = !(qualityFlags & 4u) && sameSurface && old.w > 0.0 && old.w < 1.2 && rough < 0.42;
+            contact = !(qualityFlags & DisableCloseReflection) && sameSurface && old.w > 0.0 && old.w < 1.2 && rough < 0.42;
             stable = sameSurface && !followEmitter && needsVariance;
             [branch] if (stable)
             {
@@ -5375,7 +5375,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     const bool paint = dist < 35.0 && vehicle;
     const bool mirror = rough <= 0.055 || (paint && rough < 0.2);
     if (mirror && dist < 18.0 && budgetPressure < 0.5) skip = 0;
-    if (!(qualityFlags & 536870912u) && paint && mirror && dist < 4.0) skip = 0;
+    if (!(qualityFlags & DisablePaintGlassSky) && paint && mirror && dist < 4.0) skip = 0;
     if (skip != 0)
     {
         reflectionMotion[id.xy] = float4(0, 0, 0, -float(skip));
@@ -5390,7 +5390,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         // Match the glass replay on smooth paint. A tiny change in the
         // encoded hood normal can move a reflected pane by several pixels.
         float3 sum = normal * 2.0;
-        const int taps = !(qualityFlags & 536870912u) && dist < 12.0 ? 8 : 4;
+        const int taps = !(qualityFlags & DisablePaintGlassSky) && dist < 12.0 ? 8 : 4;
         [loop] for (int k = 0; k < taps; ++k)
         {
             const int2 axis = k < 2 ? int2(1,0) : k < 4 ? int2(0,1) : k < 6 ? int2(1,1) : int2(1,-1);
@@ -5425,7 +5425,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     if (dot(reflDir, shading) > 0.0)
     {
         RayDesc ray;
-        const float bias = (qualityFlags & 4u) || !paint ? 0.06 : lerp(0.022,0.06,smoothstep(2.0,12.0,dist));
+        const float bias = (qualityFlags & DisableCloseReflection) || !paint ? 0.06 : lerp(0.022,0.06,smoothstep(2.0,12.0,dist));
         ray.Origin = eye + (relativePos + (paint && mirror ? shading : normal) * max(bias, 0.003 * dist));
         ray.Direction = reflDir;
         ray.TMin = bias;
@@ -5844,20 +5844,20 @@ groupshared float3 temporalNormal[100];
 float4 CurrentTap(int2 pixel, int index)
 {
     [branch]
-    if (disabledOptimizations & 262144u) return outputReflection[pixel];
+    if (disabledOptimizations & DisableTemporalTile) return outputReflection[pixel];
     return temporalColor[index];
 }
 
 float4 CurrentGuide(int2 pixel, int index)
 {
     [branch]
-    if (disabledOptimizations & 262144u) return reflectionGuide[pixel];
+    if (disabledOptimizations & DisableTemporalTile) return reflectionGuide[pixel];
     return temporalGuide[index];
 }
 
 float3 CurrentNormal(float2 encoded, int index)
 {
-    if (disabledOptimizations & 262144u) return UnpackOctNormal(encoded);
+    if (disabledOptimizations & DisableTemporalTile) return UnpackOctNormal(encoded);
     return temporalNormal[index];
 }
 
@@ -5866,7 +5866,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     const bool dispatched = RemapTile(id);
     const int centreIndex = int(lane / 8u + 1u) * 10 + int(lane % 8u + 1u);
-    const bool tiled = !(disabledOptimizations & 262144u);
+    const bool tiled = !(disabledOptimizations & DisableTemporalTile);
     if (tiled)
     {
         const int2 origin = int2(id.xy & ~7u) - 1;
@@ -6128,7 +6128,7 @@ void LoadFilterTap(uint index, int2 p)
     const float depth = parity == 0u ? reflectionGeometryB[q].z : reflectionGeometryA[q].z;
     float4 guide = reflectionGuide[q];
     float normalZ = 0.0;
-    if (!(disabledOptimizations & 131072u))
+    if (!(disabledOptimizations & DisableFilterTile))
     {
         const float3 normal = UnpackOctNormal(guide.xy);
         guide.xy = normal.xy;
@@ -6140,7 +6140,7 @@ void LoadFilterTap(uint index, int2 p)
 
 float3 FilterNormal(float2 xy, int index)
 {
-    if (disabledOptimizations & 131072u) return UnpackOctNormal(xy);
+    if (disabledOptimizations & DisableFilterTile) return UnpackOctNormal(xy);
     return float3(xy,tileDepthNormalZ[index].y);
 }
 
@@ -6162,7 +6162,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     const bool spatial = dispatched && all(id.xy < renderSize) && tileGuide[centreIndex].w >= 0.25 &&
         tileColor[centreIndex].a > 0.08 && tileDepthNormalZ[centreIndex].x > 0.0;
-    const uint edges = (disabledOptimizations & 131072u) ? 15u : FilterEdges(lane % 8u,lane / 8u,6u);
+    const uint edges = (disabledOptimizations & DisableFilterTile) ? 15u : FilterEdges(lane % 8u,lane / 8u,6u);
     const uint waveEdges = WaveActiveBitOr(spatial ? edges : 0u);
     if (waveEdges && WaveIsFirstLane()) InterlockedOr(needHalo,waveEdges);
     GroupMemoryBarrierWithGroupSync();
@@ -6299,7 +6299,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 const float4 other = tileGuide[k];
                 if (abs(GuideRoughness(other.w) - guide.w) > 0.12 || dot(normal, FilterNormal(other.xy,k)) < 0.9) continue;
                 if (other.w < 0.0 || (other.z > 0.0) != (guide.z > 0.0)) continue;
-                const float minRange = (qualityFlags & 4u) ? 0.35 : 0.09;
+                const float minRange = (qualityFlags & DisableCloseReflection) ? 0.35 : 0.09;
                 const float range = abs(other.z-guide.z) / max(minRange,guide.z * (0.1+guide.w));
                 const float w = gauss[abs(x)] * gauss[abs(y)] * value.a / (1.0+range*range);
                 sum += value.rgb * w;
@@ -6430,7 +6430,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     float shortWeight = 0.0;
     float3 positiveSum = 0.0;
     float weight = 0.0;
-    const bool reuseTaps = !(disabledOptimizations & 134217728u);
+    const bool reuseTaps = !(disabledOptimizations & DisableLightingTaps);
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
@@ -6603,7 +6603,7 @@ bool OccludesSegment(uint key, float3 origin, float3 dir, float limit)
 bool FogSunBlocked(float3 p, float3 view, float limit, uint k, uint slices,
     inout uint hint, inout uint coveredThrough)
 {
-    if (disabledOptimizations & 16384u) return TraceShadowAny(p,sunDirection,limit);
+    if (disabledOptimizations & DisableFogBlockers) return TraceShadowAny(p,sunDirection,limit);
     CountEvent(42);
     if (k <= coveredThrough)
     {
@@ -6674,7 +6674,7 @@ bool SunShadowSegment(inout uint hint, float3 origin, float3 dir, float limit, o
             return true;
         }
     }
-    const bool useWorld = blockerCount && gridState && !(qualityFlags & 4194304u);
+    const bool useWorld = blockerCount && gridState && !(qualityFlags & DisableWorldBlockers);
     const uint worldSlot = SunHintIndex(origin);
     uint cached = 0u;
     if (useWorld)
@@ -6943,7 +6943,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
             // Refine a shaft boundary inside the entering half of this
             // interval. Keep the centre test for detecting the next edge.
             float centreVisibility = visibility;
-            if (!(qualityFlags & 1073741824u) && lastVisibility >= 0.0 && visibility != lastVisibility &&
+            if (!(qualityFlags & DisableVolumeRefinements) && lastVisibility >= 0.0 && visibility != lastVisibility &&
                 endDistance-start > 0.6 && budgetPressure < 0.6 && weights.y > 0.0)
             {
                 float3 early = p - dir*(0.25*(endDistance-start));
@@ -6999,7 +6999,7 @@ float4 FogAt(uint2 pixel, float distanceToEye)
     const uint slices = 32u - 4u * uint(round(4.0 * saturate(budgetPressure)));
     const float z = sqrt(saturate(distanceToEye / 96.0)) * float(slices);
     [branch]
-    if (!(disabledOptimizations & 32768u))
+    if (!(disabledOptimizations & DisableFogFilter))
         return fogVolume.SampleLevel(fogSampler,(float3(xy,z)+0.5)/float3(160,90,33),0.0);
     const uint slice = min(slices - 1u, uint(z));
     const uint2 a = uint2(xy), b = min(a + 1u, uint2(159,89));
@@ -7301,11 +7301,11 @@ float3 SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tail
         if (power < 0.002) continue;
         const uint index = rank == 0u ? best.x : rank == 1u ? best.y : chosen;
         LocalLight lamp = lights[index];
-        const bool cache = rank != 1u || !(disabledOptimizations & 256u);
+        const bool cache = rank != 1u || !(disabledOptimizations & DisableSecondShadow);
         uint key = rank == 0u ? hints.x : rank == 1u && hints.y ? hints.y : pairHint;
         float3 offset = 0.0;
         float weak = 0.0;
-        [branch] if (!(qualityFlags & 16384u) && HasAperturePair(lamp))
+        [branch] if (!(qualityFlags & DisablePairedSpotlights) && HasAperturePair(lamp))
         {
             CountEvent(80);
             offset = ApertureOffset(lamp);
@@ -7329,7 +7329,7 @@ float3 SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tail
         float3 jitterOffset = 0.0;
         const float3 delta = lamp.position-origin;
         const float d = length(delta);
-        if (!rank && !(qualityFlags & 8u) && (flags & FlagLightingHistory) && d > 0.6 && budgetPressure < 0.85)
+        if (!rank && !(qualityFlags & DisableLampRadius) && (flags & FlagLightingHistory) && d > 0.6 && budgetPressure < 0.85)
             jitterOffset = LightDisk(delta/d,seed) * LampRadius(lamp);
         const float3 centre = delta + jitterOffset;
         float3 visible = 0.0;
@@ -7369,7 +7369,7 @@ float3 SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tail
         }
         // Keep one pane query for the strongest visible endpoint. Never
         // absorb light already removed by the opaque visibility test.
-        if (!rank && !(qualityFlags & 2u) && occluded < 1.0 && d > 0.6 && d < 20.0 &&
+        if (!rank && !(qualityFlags & DisableVehicleTransmission) && occluded < 1.0 && d > 0.6 && d < 20.0 &&
             budgetPressure < 0.65 && power > incident * 0.12 && dot(visible,visible) > 0.16)
         {
             RayDesc pane;
@@ -7404,7 +7404,7 @@ float3 LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, flo
     bool2 reserved = false;
     float windowSum = 0.0;
     [loop]
-    while (NextLight(iter,index,0.0,9u,!(disabledOptimizations & 4096u)))
+    while (NextLight(iter,index,0.0,9u,!(disabledOptimizations & DisableSparseLights)))
     {
         if (lights[index].flags & LightFlagEmergency) continue;
         if ((flags & FlagLocalShadows) && (lights[index].flags & (LightFlagWindow | LightFlagOutdoorFill)))
@@ -7550,7 +7550,7 @@ void ExtendGi(inout GiPath path, HitInfo hit, uint seed)
     CountEvent(57);
     float d;
     HitInfo terminal = (HitInfo)0;
-    const bool useProbes = !(qualityFlags & (268435456u | 1u)) && probeHistory && budgetPressure < 0.5;
+    const bool useProbes = !(qualityFlags & (DisableContactGI | DisableProbeReturn)) && probeHistory && budgetPressure < 0.5;
     if (useProbes)
     {
         if (!TraceMaterial(ray,RAY_FLAG_NONE,true,terminal) || !terminal.staticBuilding ||
@@ -7598,7 +7598,7 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
     chosen.geometry = GiGeometry(n, ray.Direction, chosen.normal, hit.t * hit.t);
     chosen.age = 0;
     if (chosen.geometry < 1e-5 || !all(isfinite(fresh))) return fresh;
-    bool extended = !(qualityFlags & 4096u);
+    bool extended = !(qualityFlags & DisableExtendedGI);
     chosen.tail = 0u;
     if (extended && RadiancePeak(fresh) > 0.001) ExtendGi(chosen,hit,Hash(state ^ 0x772ab931u));
     float sum = RadiancePeak(chosen.radiance);
@@ -7613,7 +7613,7 @@ float3 ResampleGi(uint2 cell, uint2 pixel, float3 relativePos, float3 origin, fl
         uint candidates = budgetPressure > 0.5 ? 1u : (extended && budgetPressure < 0.25 ? 3u : 2u);
         // Spend reconnection tests on noisy receivers. Uninitialised history,
         // disocclusions and large movements keep the pressure-based policy.
-        if (!(qualityFlags & 2097152u) && passOptions.y && (flags & FlagAdaptive) &&
+        if (!(qualityFlags & DisableAdaptiveGI) && passOptions.y && (flags & FlagAdaptive) &&
             all(center == int2(cell)) && length(projected - (float2(pixel)+0.5)) < 1.5)
         {
             uint originalCandidates = candidates;
@@ -7743,10 +7743,10 @@ static const uint ReusedDiffuseTag = 1u << 17; // outside instance and face bits
 bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, float3 n)
 {
     const uint required = FlagLightingHistory | FlagHistoryValid | FlagDiffuseGI | 0x80000000u;
-    if (changedCoverage || (flags & required) != required || !passOptions.y || (qualityFlags & 1048576u) ||
+    if (changedCoverage || (flags & required) != required || !passOptions.y || (qualityFlags & DisableLightingReuse) ||
         debugView || areaCount || dist < 12.0 || dist > reuseDistance) return false;
     const uint phase = (frame + (cell.x >> 3u) + 2u * (cell.y >> 3u)) % 5u;
-    const bool adaptive = !(qualityFlags & 2097152u) && (flags & FlagAdaptive);
+    const bool adaptive = !(qualityFlags & DisableAdaptiveGI) && (flags & FlagAdaptive);
     const bool distant = dist > 35.0;
     if (distant && (!adaptive || phase != 0u)) return false;
     if (phase != 0u && !(phase == 2u && (adaptive || budgetPressure >= 0.5))) return false;
@@ -7813,7 +7813,7 @@ bool ScreenDiffuse(RayDesc ray, out uint2 q, out float travel)
 // resampling. Invalid and recycled tags never refer to a real instance.
 bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
 {
-    inactiveTag = (qualityFlags & 33554432u) ? 0u : InvalidDiffuseTag;
+    inactiveTag = (qualityFlags & DisablePreparedReceivers) ? 0u : InvalidDiffuseTag;
     ray = (RayDesc)0;
     if (any(cell * 2u >= renderSize)) return false;
     uint2 pixel = LightingPixel(cell);
@@ -7832,7 +7832,7 @@ bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
         float3 origin = EyePosition() + (relative + n * max(0.035,dist*0.001));
         ray = DiffuseRay(cell,origin,n);
     }
-    if (!(qualityFlags & 33554432u))
+    if (!(qualityFlags & DisablePreparedReceivers))
     {
         PreparedReceiver receiver;
         receiver.relative = relative;
@@ -7866,9 +7866,9 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     // only by the tracing lane, so redistribution needs no device barrier.
     if (!live && all(cell * 2u < renderSize))
         giReservoirs[cell * uint2(4,2) + uint2(3,0)] = inactiveTag;
-    if (!(disabledOptimizations & 32u))
+    if (!(disabledOptimizations & DisableSort))
     {
-        const uint partition = (qualityFlags & 8388608u) ? lane >> 6u : 0u;
+        const uint partition = (qualityFlags & DisablePairedQueues) ? lane >> 6u : 0u;
         const uint baseBin = partition*2u;
         const uint firstLane = partition*64u;
         if (lane < 4u) diffuseBins[lane] = 0u;
@@ -7974,7 +7974,7 @@ void ClearLightingSample(uint2 cell)
 // diffuse receiver. Keep this view-dependent term out of GI reservoirs.
 float3 GlossyTransfer(HitInfo hit, float3 at, float3 incoming, float3 baseLight)
 {
-    if ((qualityFlags & 8192u) || hit.t > 5.0 || hit.roughness > 0.39 ||
+    if ((qualityFlags & DisableGlossyTransfer) || hit.t > 5.0 || hit.roughness > 0.39 ||
         hit.foliage || hit.ticker || budgetPressure >= 0.6) return 0.0;
     float cosine = saturate(-dot(incoming,hit.worldNormal));
     float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
@@ -8026,7 +8026,7 @@ bool LoadLightingReceiver(uint2 cell, out LightingReceiver r)
         r.tag = giReservoirs[cell * uint2(4,2) + uint2(3,0)];
         if (r.tag == InvalidDiffuseTag) return false;
     }
-    if (giMode && !(qualityFlags & 33554432u))
+    if (giMode && !(qualityFlags & DisablePreparedReceivers))
     {
         uint index = ReceiverIndex(cell);
         r.relative = preparedReceivers[index].relative;
@@ -8212,7 +8212,7 @@ bool WriteLightingSample(uint3 id)
     {
         RayDesc ray;
 #ifdef DEFERRED_DIFFUSE
-        [branch] if (giMode && !(qualityFlags & 33554432u))
+        [branch] if (giMode && !(qualityFlags & DisablePreparedReceivers))
             ray = DiffuseSegment(origin,preparedReceivers[index].direction);
         else
 #endif
@@ -8245,7 +8245,7 @@ bool WriteLightingSample(uint3 id)
             // The blue G-buffer channel already includes material and screen-space visibility.
             const float visibility = (flags & FlagScreenAO) ? saturate(gbufferSpecular[pixel].b) : 1.0;
             float obscured = solid ? 0.35 * saturate(1.0 - hit.t / 1.8) : 0.0;
-            if (solid && !(qualityFlags & 268435456u) && hit.t < 0.45 && distanceToEye < 18.0)
+            if (solid && !(qualityFlags & DisableContactGI) && hit.t < 0.45 && distanceToEye < 18.0)
             {
                 // Short rays closing against the receiver have stronger
                 // contact. Keep grazing rays and native AO from doubling it.
@@ -8277,7 +8277,7 @@ bool WriteLightingSample(uint3 id)
             }
             float attenuation = GiBounceGain / (1.0 + 0.08 * hit.t * hit.t);
             // Short diffuse connections preserve local colour at seams.
-            if (!(qualityFlags & 8192u) && hit.t < 1.2 && !hit.foliage)
+            if (!(qualityFlags & DisableGlossyTransfer) && hit.t < 1.2 && !hit.foliage)
             {
                 float contact = (1.0-smoothstep(0.12,1.2,hit.t))*saturate(-dot(hit.worldNormal,ray.Direction));
                 attenuation *= 1.0 + 0.22*contact;
@@ -8292,7 +8292,7 @@ bool WriteLightingSample(uint3 id)
         {
             float t, diffuseWeight;
             const float4 emission = TraceLightingEmission(ray,solid ? hit.t : ray.TMax,t,false);
-            const bool needWeight = (disabledOptimizations & 33554432u) || t >= 0.0;
+            const bool needWeight = (disabledOptimizations & DisableSignWeights) || t >= 0.0;
             float3 guided = SampleSign(pixel, origin, n, ray.Direction, state, diffuseWeight, needWeight);
             if (t >= 0.0)
             {
@@ -8350,7 +8350,7 @@ void ShadeLighting(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy * 2u >= renderSize)) return;
     // The direct passes initialize their own reservoirs and blocker keys.
-    const bool eager = (disabledOptimizations & 67108864u) != 0u;
+    const bool eager = (disabledOptimizations & DisableLightingStores) != 0u;
     if (eager) ClearLightingSample(id.xy);
     const bool written = WriteLightingSample(id);
     if (!written && !eager) ClearLightingSample(id.xy);
@@ -8827,7 +8827,7 @@ uint FlashWordMask(float3 relativePos)
 {
     if (!flashWords || !(flags & FlagLocalShadows)) return 0u;
     const LightIterator grid = BeginLights(EyePosition() + relativePos);
-    if (!grid.inGrid || (disabledOptimizations & 4096u)) return flashWords;
+    if (!grid.inGrid || (disabledOptimizations & DisableSparseLights)) return flashWords;
     // This byte is built alongside the exact light masks.
     uint cell = grid.cellBase >> 1u;
     return (windowMasks[cell >> 2u][cell & 3u] >> 16u) & 255u;
@@ -8889,7 +8889,7 @@ float3 FlashShadow(float3 relativePos, float3 n, float3 tint, float3 source, flo
 // The same ray distance test clips drops against water, hulls and the shoreline.
 float4 WaterSpray(uint2 pixel, float3 relative, bool valid)
 {
-    if (!(passOptions.w & 1u)) return 0.0;
+    if (!(passOptions.w & HasSpray)) return 0.0;
     uint2 tile = pixel*16u/renderSize;
     uint mask = sprayTiles[tile.y*4u+(tile.x>>2u)][tile.x & 3u];
     if (!mask) return 0.0;
@@ -8999,7 +8999,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     const bool surface = (flags & (FlagProbes | FlagSunShadows | FlagLocalShadows |
         FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive)) != 0u;
-    const bool tiled = surface && !(disabledOptimizations & 65536u);
+    const bool tiled = surface && !(disabledOptimizations & DisableResolveTile);
     // Only uniform constants control the barrier. Edge and water lanes
     // must finish their loads before taking any per-pixel exit.
     if (tiled)
@@ -9053,12 +9053,12 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float opticalReach = valid ? length(relativePos) : farClip;
     float3 opticalDir = relativePos/max(0.01,opticalReach);
     bool opticalValid = valid && depth > 0.01;
-    if (!valid && (passOptions.w & 4u))
+    if (!valid && (passOptions.w & HasMedia))
     {
         float3 nearPoint = UnprojectRelative(float2(pixel)+0.5,0.0,opticalValid);
         opticalDir = normalize(nearPoint);
     }
-    [branch] if ((passOptions.w & 12u) && opticalValid)
+    [branch] if ((passOptions.w & (HasMedia | HasMirrors)) && opticalValid)
     {
         if (OpticalPrimary(id.xy,opticalDir,opticalReach,mirrorLight,mirrorGuide))
         {
@@ -9235,7 +9235,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         float3 ambient = min(reflected,max(0.0,tint * ambientColor * (ambientScale*0.85*diffuse)));
         shadowable = reflected - ambient;
         float ao = occlusion.a;
-        if (!(flags & FlagScreenAO) && !(qualityFlags & 268435456u))
+        if (!(flags & FlagScreenAO) && !(qualityFlags & DisableContactGI))
             ao = AmbientBounceLoss(ao,saturate(dot(tint,float3(0.2126,0.7152,0.0722))));
         ambientLoss = ambient * ao;
     }

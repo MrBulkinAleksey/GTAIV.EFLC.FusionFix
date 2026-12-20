@@ -18,10 +18,58 @@ static DXR_SHARED const DXR_UINT LightSurface = 1u << 31;
 static DXR_SHARED const DXR_UINT MirrorSlots = 262144u;
 static DXR_SHARED const DXR_UINT EventCount = 86u;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
-static DXR_SHARED const DXR_UINT HasLodTransitions = 16u; // passOptions.w
-static DXR_SHARED const DXR_UINT HasReceiverMaterials = 32u; // passOptions.w
-static DXR_SHARED const DXR_UINT SunShadowPass = 64u; // passOptions.w
-static DXR_SHARED const DXR_UINT LocalShadowPass = 128u; // passOptions.w
+
+// RayTracingQualityDisable (qualityFlags). Gaps belong to host-only options.
+static DXR_SHARED const DXR_UINT DisableProbeReturn = 1u << 0;
+static DXR_SHARED const DXR_UINT DisableVehicleTransmission = 1u << 1;
+static DXR_SHARED const DXR_UINT DisableCloseReflection = 1u << 2;
+static DXR_SHARED const DXR_UINT DisableLampRadius = 1u << 3;
+static DXR_SHARED const DXR_UINT DisableFogScatter = 1u << 4;
+static DXR_SHARED const DXR_UINT DisableWetFilm = 1u << 5;
+static DXR_SHARED const DXR_UINT DisableTrackFoam = 1u << 6;
+static DXR_SHARED const DXR_UINT DisableTriangleCache = 1u << 7;
+static DXR_SHARED const DXR_UINT DisableSsrCoverage = 1u << 8;
+static DXR_SHARED const DXR_UINT DisableSparseSampling = 1u << 9;
+static DXR_SHARED const DXR_UINT DisableExtendedGI = 1u << 12;
+static DXR_SHARED const DXR_UINT DisableGlossyTransfer = 1u << 13;
+static DXR_SHARED const DXR_UINT DisablePairedSpotlights = 1u << 14;
+static DXR_SHARED const DXR_UINT DisableLayeredGlass = 1u << 15;
+static DXR_SHARED const DXR_UINT DisableGlassFocus = 1u << 16;
+static DXR_SHARED const DXR_UINT DisableWetResponse = 1u << 17;
+static DXR_SHARED const DXR_UINT DisableLightingReuse = 1u << 20;
+static DXR_SHARED const DXR_UINT DisableAdaptiveGI = 1u << 21;
+static DXR_SHARED const DXR_UINT DisableWorldBlockers = 1u << 22;
+static DXR_SHARED const DXR_UINT DisablePairedQueues = 1u << 23;
+static DXR_SHARED const DXR_UINT DisablePlainOpaque = 1u << 24;
+static DXR_SHARED const DXR_UINT DisablePreparedReceivers = 1u << 25;
+static DXR_SHARED const DXR_UINT DisableClusterCulling = 1u << 26;
+static DXR_SHARED const DXR_UINT DisableContactGI = 1u << 28;
+static DXR_SHARED const DXR_UINT DisablePaintGlassSky = 1u << 29;
+static DXR_SHARED const DXR_UINT DisableVolumeRefinements = 1u << 30;
+
+// RayTracingPerfDisable (disabledOptimizations). See RenderScene::PerfDisable.
+static DXR_SHARED const DXR_UINT DisableEmptySegments = 1u << 0;
+static DXR_SHARED const DXR_UINT DisableSort = 1u << 5;
+static DXR_SHARED const DXR_UINT DisableSecondShadow = 1u << 8;
+static DXR_SHARED const DXR_UINT DisableSparseLights = 1u << 12;
+static DXR_SHARED const DXR_UINT DisableFogBlockers = 1u << 14;
+static DXR_SHARED const DXR_UINT DisableFogFilter = 1u << 15;
+static DXR_SHARED const DXR_UINT DisableResolveTile = 1u << 16;
+static DXR_SHARED const DXR_UINT DisableFilterTile = 1u << 17;
+static DXR_SHARED const DXR_UINT DisableTemporalTile = 1u << 18;
+static DXR_SHARED const DXR_UINT DisableSignWeights = 1u << 25;
+static DXR_SHARED const DXR_UINT DisableLightingStores = 1u << 26;
+static DXR_SHARED const DXR_UINT DisableLightingTaps = 1u << 27;
+
+// passOptions.w
+static DXR_SHARED const DXR_UINT HasSpray = 1u << 0;
+static DXR_SHARED const DXR_UINT HasLayerHistory = 1u << 1;
+static DXR_SHARED const DXR_UINT HasMedia = 1u << 2;
+static DXR_SHARED const DXR_UINT HasMirrors = 1u << 3;
+static DXR_SHARED const DXR_UINT HasLodTransitions = 16u;
+static DXR_SHARED const DXR_UINT HasReceiverMaterials = 32u;
+static DXR_SHARED const DXR_UINT SunShadowPass = 64u;
+static DXR_SHARED const DXR_UINT LocalShadowPass = 128u;
 
 // The structured UAV has the same stride in the helper and all three passes.
 #ifdef __cplusplus

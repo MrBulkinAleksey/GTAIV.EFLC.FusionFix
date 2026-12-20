@@ -336,7 +336,7 @@ float HorizonLoss(float horizon, float cosN, float sinN)
 float ContactHorizon(uint2 pixel, float3 relative, float3 n, float distanceToEye)
 {
     if (!(passOptions.w & HasReceiverMaterials) || (flags & FlagScreenAO) ||
-        (qualityFlags & 268435456u) || debugView || distanceToEye >= 18.0 || budgetPressure >= 0.9)
+        (qualityFlags & DisableContactGI) || debugView || distanceToEye >= 18.0 || budgetPressure >= 0.9)
         return 0.0;
     float3 view = -relative / max(distanceToEye,0.001);
     float facing = dot(view,n);
