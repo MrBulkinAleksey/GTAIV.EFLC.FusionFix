@@ -161,10 +161,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         const float x = distSq * light.inverseRadius * light.inverseRadius;
         if (x >= 1.0 || distSq <= 0.04) continue;
 
-        // PointFillAttenuation reaches zero well before the physical
-        // radius. Wrapped fills and spots have a different falloff.
-        if ((light.flags & (LightFlagFill | LightFlagWrappedFill | LightFlagSpot)) == LightFlagFill &&
-            x >= 0.42265)
+        // Both spot and point-fill lobes vanish at 1 - sqrt(1/3).
+        // Wrapped point fills still reach the full radius.
+        if (x >= 0.42265 && ((light.flags & LightFlagSpot) ||
+            (light.flags & (LightFlagFill | LightFlagWrappedFill)) == LightFlagFill))
         {
             continue;
         }

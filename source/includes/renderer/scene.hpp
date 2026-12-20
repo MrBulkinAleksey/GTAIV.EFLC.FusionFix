@@ -933,7 +933,7 @@ namespace RenderScene
         uint32_t ScreenSerial; // last packet with selective screen effects recorded
         uint32_t LocalShadowSerial; // last packet with a recorded local lighting pass
         uint32_t BillboardCount;
-        uint32_t BillboardPad;
+        uint32_t DxrGpuUs; // Last completed DXR interval in microseconds, zero if unavailable
         Billboard Billboards[MaxBillboards];
         uint32_t FarHorizonSerial;
         uint32_t FarVertexCount;

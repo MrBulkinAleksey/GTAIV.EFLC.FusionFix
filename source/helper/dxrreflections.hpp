@@ -399,7 +399,7 @@ namespace DxrReflections
                 }
                 target = requested;
                 ReadCounters(log);
-                ReadTimings(log);
+                const uint32_t gpuUs = ReadTimings(log, frame->SceneEpoch);
 
                 if (glass && !psoGlass && !glassFailed)
                 {
@@ -1087,13 +1087,19 @@ namespace DxrReflections
                         geometryKeys,sizeof(geometryKeys));
                 if (cb.rippleCount)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + RippleOffset, &ripples.data, sizeof(ripples.data));
+                ShadowLightMasks shadowMasks{};
                 const bool useTree = cb.lightCount >= 64;
                 if (useTree)
                 {
                     LightTree tree{};
                     tree.Build(cb);
+                    shadowMasks.Build(cb.lights, cb.lightCount, tree.ids);
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TreeOffset, &tree, sizeof(tree));
                 }
+                else
+                    shadowMasks.Build(cb.lights, cb.lightCount, nullptr);
+                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + ShadowMasksOffset,
+                    &shadowMasks, sizeof(shadowMasks));
                 const bool layers = lighting && hasMirrors;
                 if (layers && !layerHistory && !layerHistoryFailed)
                 {
@@ -1468,6 +1474,7 @@ namespace DxrReflections
                     cmd->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase, lighting ? TimestampsPerFrame : 8,
                         queryReadback.Get(), uint64_t(qBase) * sizeof(uint64_t));
                     targetAtSubmit[slot] = target;
+                    epochAtSubmit[slot] = frame->SceneEpoch;
                     widthAtSubmit[slot] = width;
                     heightAtSubmit[slot] = height;
                     timingWritten[slot] = true;
@@ -1518,7 +1525,7 @@ namespace DxrReflections
                 lastFrame = frame->FrameIndex;
                 sceneEpoch = frame->SceneEpoch;
                 if ((reflections || surfaceLighting) && (!wantsSurface || lighting))
-                    scene.ConfirmScreenEffects();
+                    scene.ConfirmScreenEffects(gpuUs);
                 if (lighting && surfaceLighting && (cb.flags & F::LocalShadows))
                     scene.ConfirmLocalShadows();
                 return glass != nullptr;
@@ -1563,8 +1570,9 @@ namespace DxrReflections
         using ReflectorTiles = std::array<uint32_t,72>; // 64 x 36 bits
         static constexpr UINT64 SecondaryDistantOffset = ReflectorOffset + sizeof(ReflectorTiles);
         static constexpr UINT MirrorStride = 24;
-        static constexpr UINT64 GuideEnd = SecondaryDistantOffset + sizeof(Protocol::FrameData::SecondaryDistant);
-        static_assert(GuideEnd - NeeOffset == 30832);
+        static constexpr UINT64 ShadowMasksOffset = SecondaryDistantOffset + sizeof(Protocol::FrameData::SecondaryDistant);
+        static constexpr UINT64 GuideEnd = ShadowMasksOffset + sizeof(ShadowLightMasks);
+        static_assert(GuideEnd - NeeOffset == 30896);
         static constexpr UINT64 EffectsOffset = (GuideEnd + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 30336);
         static_assert(ReflectorOffset - NeeOffset == 30528);
@@ -1748,6 +1756,7 @@ namespace DxrReflections
         uint64_t timestampFreq = 0;
         UINT slot = 0;
         float targetAtSubmit[FrameSlots]{};
+        uint32_t epochAtSubmit[FrameSlots]{};
         UINT widthAtSubmit[FrameSlots]{}, heightAtSubmit[FrameSlots]{};
         bool timingWritten[FrameSlots]{};
         bool timingGlass[FrameSlots]{}, timingLighting[FrameSlots]{};
@@ -2024,20 +2033,21 @@ namespace DxrReflections
             profiles = 0;
         }
 
-        void ReadTimings(LogFunction log)
+        uint32_t ReadTimings(LogFunction log, uint32_t epoch)
         {
             if (!queryReadback || !timestampFreq || !timingWritten[slot])
-                return;
+                return 0;
             timingWritten[slot] = false;
             const UINT qBase = slot * TimestampsPerFrame;
             const D3D12_RANGE range{ SIZE_T(qBase) * sizeof(uint64_t), SIZE_T(qBase + TimestampsPerFrame) * sizeof(uint64_t) };
             void* mapped = nullptr;
             if (FAILED(queryReadback->Map(0, &range, &mapped)) || !mapped)
-                return;
+                return 0;
             const auto* ticks = static_cast<const uint64_t*>(mapped) + qBase;
             const double toMs = 1000.0 / double(timestampFreq);
             const UINT measured = timingLighting[slot] ? TimestampsPerFrame - 1 : (timingGlass[slot] ? 7 : 6);
             double total = 0;
+            bool valid = true;
             for (UINT i = 0; i < measured; ++i)
             {
                 if (ticks[i + 1] >= ticks[i])
@@ -2046,14 +2056,17 @@ namespace DxrReflections
                     timingSumsMs[i] += ms;
                     total += ms;
                 }
+                else valid = false;
             }
             const D3D12_RANGE noWrite{ 0, 0 };
             queryReadback->Unmap(0, &noWrite);
             // Measure actual DXR submissions, never generated frames or presentation waits.
             // Normalize each sample by its submitted budget so moving targets cannot starve this window.
-            if (target > 0 && targetAtSubmit[slot] > 0 && widthAtSubmit[slot] == activeWidth &&
+            uint32_t gpuUs = 0;
+            if (valid && epochAtSubmit[slot] == epoch && target > 0 && targetAtSubmit[slot] > 0 && widthAtSubmit[slot] == activeWidth &&
                 heightAtSubmit[slot] == activeHeight && total > 0 && total < 150)
             {
+                gpuUs = uint32_t(total * 1000.0 + 0.5);
                 budgetSum += total / targetAtSubmit[slot];
                 if (++budgetSamples >= 30)
                 {
@@ -2094,6 +2107,7 @@ namespace DxrReflections
                     s = 0.0;
                 timingSamples = 0;
             }
+            return gpuUs;
         }
 
         void Init(ID3D12Device5* dev, ID3D12CommandQueue* queue, LogFunction log)

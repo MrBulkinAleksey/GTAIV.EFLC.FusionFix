@@ -134,6 +134,7 @@ cbuffer NeeGuides : register(b1)
     uint4 spriteGroups[4]; // two 64-bit masks per register
     uint4 reflectorTiles[18]; // two rows of 64 tiles per register
     uint4 secondaryDistant;
+    uint4 primaryShadowMasks[4]; // submission order, then tree order
 };
 
 cbuffer Constants : register(b0)
@@ -2798,9 +2799,13 @@ float3 ClusterExtent(uint3 cell)
     return cell.z < 8u ? float3(6.02,6.02,4.02) : float3(0.77,0.77,1.02);
 }
 
-uint ClusterLightMask(uint3 cell, uint word, out uint wordFlags)
+uint ShadowMask(uint word, bool tree)
 {
-    wordFlags = 0u;
+    return primaryShadowMasks[(tree ? 2u : 0u) + (word >> 2u)][word & 3u];
+}
+
+uint ClusterLightMask(uint3 cell, uint word)
+{
     uint mask = 0u;
     if (word*32u < lightCount)
     {
@@ -2816,7 +2821,6 @@ uint ClusterLightMask(uint3 cell, uint word, out uint wordFlags)
             if (i >= lightCount) break;
             if (!ReachesCluster(i,center,ClusterExtent(cell))) continue;
             mask |= 1u << bit;
-            wordFlags |= ClusterWordFlags(word,lights[i].flags);
         }
     }
     return mask;
@@ -2872,8 +2876,7 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
         uint3 cell = uint3(id.xy, id.z >> 3u);
         uint base = ClusterBase(cell);
         if (gridState != 2u && word < 2u) sharedLightGrid[base+8u+word] = 0u;
-        uint unused;
-        sharedLightGrid[base+word] = ClusterLightMask(cell,word,unused);
+        sharedLightGrid[base+word] = ClusterLightMask(cell,word);
         return;
     }
 
@@ -2904,16 +2907,23 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
                     if (!ReachesCluster(i,center,ClusterExtent(id))) continue;
                     if ((j >> 5u) != word)
                     {
-                        if (mask) sharedLightGrid[base+word] = mask;
+                        if (mask)
+                        {
+                            header |= ClusterWordFlags(word,mask,ShadowMask(word,true));
+                            sharedLightGrid[base+word] = mask;
+                        }
                         word = j >> 5u;
                         mask = 0u;
                     }
-                    header |= ClusterWordFlags(word,lights[i].flags);
                     mask |= 1u << (j & 31u);
                 }
             }
         }
-        if (mask) sharedLightGrid[base+word] = mask;
+        if (mask)
+        {
+            header |= ClusterWordFlags(word,mask,ShadowMask(word,true));
+            sharedLightGrid[base+word] = mask;
+        }
         sharedLightGrid[ClusterHeaders+base/10u] = header;
         return;
     }
@@ -2921,10 +2931,9 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
     [loop]
     for (uint w = 0u; w*32u < lightCount; ++w)
     {
-        uint wordFlags;
-        uint mask = ClusterLightMask(id,w,wordFlags);
+        uint mask = ClusterLightMask(id,w);
         if (!mask) continue;
-        words |= wordFlags;
+        words |= ClusterWordFlags(w,mask,ShadowMask(w,false));
         sharedLightGrid[base+w] = mask;
     }
     sharedLightGrid[ClusterHeaders+base/10u] = words;
@@ -3031,7 +3040,7 @@ LightIterator BeginSurfaceLights(float3 pos, bool primary = false)
 // Stackless depth-first walk. Skip a subtree only when even the nearest
 // point, brightest lamp and longest reach cannot meet the requested power.
 // Normal lighting asks for every nonzero light. Fog can tighten the cutoff.
-bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0, uint fogSlice = 9u)
+bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0, uint fogSlice = 9u, bool primary = false)
 {
     index = 0u;
     if (iter.tree && !iter.cluster)
@@ -3090,6 +3099,7 @@ bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0, 
             if (iter.word * 32u >= lightCount) return false;
             iter.remaining = iter.inGrid ? lightMasks[iter.cellBase + (iter.word >> 2)][iter.word & 3u] : 0xffffffffu;
         }
+        if (primary) iter.remaining &= ShadowMask(iter.word,iter.tree);
         ++iter.word;
     }
     index = (iter.word - 1u) * 32u + firstbitlow(iter.remaining);
@@ -6806,7 +6816,7 @@ float LampPower(LocalLight lamp, float3 position, float3 n)
     const float3 delta = lamp.position - position;
     const float d2 = dot(delta,delta);
     const float range = 1.0 - d2 * lamp.inverseRadius * lamp.inverseRadius;
-    if (range <= 0.0 || d2 <= 0.16) return 0.0;
+    if (range <= 0.0 || d2 <= 0.16 || ((lamp.flags & LightFlagSpot) && range <= 0.57735)) return 0.0;
     return max(0.0, RadiancePeak(lamp.color) * DirectAttenuation(lamp,n,delta * rsqrt(d2),RangeAttenuation(lamp, range)));
 }
 
@@ -7022,7 +7032,7 @@ float LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, floa
     bool2 reserved = false;
     float windowSum = 0.0;
     [loop]
-    while (NextLight(iter,index))
+    while (NextLight(iter,index,0.0,9u,!(disabledOptimizations & 4096u)))
     {
         if (lights[index].flags & LightFlagEmergency) continue;
         if ((flags & FlagLocalShadows) && (lights[index].flags & (LightFlagWindow | LightFlagOutdoorFill)))

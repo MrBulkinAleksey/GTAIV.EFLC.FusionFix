@@ -27,11 +27,15 @@ static DXR_SHARED const DXR_UINT LightFlagOutdoorFill = 128u;
 // Low eight bits describe all lights for reflected and diffuse hits.
 // The next eight select words that can affect primary shadow receivers.
 // Window fills have a separate visibility test even when tagged as fills.
-DXR_SHARED DXR_UINT ClusterWordFlags(DXR_UINT word, DXR_UINT lightFlags)
+DXR_SHARED bool PrimaryShadowLight(DXR_UINT lightFlags)
 {
-    bool shadow = !(lightFlags & LightFlagEmergency) && (!(lightFlags & LightFlagFill) ||
+    return !(lightFlags & LightFlagEmergency) && (!(lightFlags & LightFlagFill) ||
         (lightFlags & (LightFlagWindow | LightFlagOutdoorFill)));
-    return (shadow ? 0x101u : 1u) << word;
+}
+
+DXR_SHARED DXR_UINT ClusterWordFlags(DXR_UINT word, DXR_UINT mask, DXR_UINT eligible)
+{
+    return ((mask & eligible) ? 0x101u : 1u) << word;
 }
 
 DXR_SHARED DXR_UINT ClusterWords(DXR_UINT header, bool primary)

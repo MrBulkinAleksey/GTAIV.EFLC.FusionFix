@@ -7948,6 +7948,7 @@ namespace
 
     void Publish(uint32_t helperGeneration, bool sceneActive)
     {
+        Upscaler::RayGpuUs = 0;
         if (!sceneActive)
         {
             renderedScene.snapshot.reset();
@@ -8022,7 +8023,11 @@ namespace
         // replacing its frame data, even when the new snapshot reuses geometry.
         link.completedScreen = {};
         if (!sceneChanged && shared.FrameSerial && shared.ScreenSerial == shared.FrameSerial && !shared.Frame.Fx.Debug)
+        {
             link.completedScreen = {shared.Frame.FrameIndex, shared.FrameSerial, shared.Frame.Flags};
+            Upscaler::RayGpuUs = shared.DxrGpuUs;
+        }
+        shared.DxrGpuUs = 0;
 
         // Always update per-frame camera, sky, sun and light parameters when reflections are active.
         // Keep captured managed textures alive through all uploads and early exits.

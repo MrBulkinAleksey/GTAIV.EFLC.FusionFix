@@ -697,7 +697,11 @@ namespace DxrScene
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
         uint32_t TexturePoolWords() const { return static_cast<uint32_t>((TextureTableBytes + texturePoolBytes) / 4); }
         uint32_t RasterDisabled() const { return shared->RasterDisabled; }
-        void ConfirmScreenEffects() const { shared->ScreenSerial = shared->FrameSerial; }
+        void ConfirmScreenEffects(uint32_t gpuUs) const
+        {
+            shared->DxrGpuUs = gpuUs;
+            shared->ScreenSerial = shared->FrameSerial;
+        }
         void ConfirmLocalShadows() const { shared->LocalShadowSerial = shared->FrameSerial; }
         const Protocol::FrameData* Frame() const
         {

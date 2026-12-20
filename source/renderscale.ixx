@@ -10,6 +10,7 @@ module;
 #include <vector>
 
 #include "FusionLog.hpp"
+#include "renderer/ray_budget.hpp"
 
 export module renderscale;
 
@@ -75,15 +76,16 @@ namespace
     int targetFps = 0;
     bool adaptiveEffects = false;
     bool rayTimingRequested = false;
-    float configuredRayMs = 3.f, adaptiveRayMs = 3.f;
+    float configuredRayMs = 3.f;
+    RenderScene::RayBudget rayBudget;
     float effectPressure = 0.0f;
     uint64_t resizeAfter = 0;
     double averageMs = 0.0;
-    double windowTotal = 0, windowMin = 0, windowMax = 0, rayRatio = 0;
-    unsigned samples = 0;
+    RenderScene::TimingWindow sceneWindow;
     struct Timer
     {
         IDirect3DQuery9 *start{}, *stop{}, *freq{};
+        uint32_t dxrUs{};
         bool pending{};
         void Release()
         {
@@ -507,15 +509,20 @@ namespace
     {
         dynamicLimit = std::clamp(iniReader.ReadFloat("ANTIALIASING", "DynamicResolutionScale", 1.0f), 0.5f, 1.0f);
         dynamicFloor = std::clamp(iniReader.ReadFloat("ANTIALIASING", "DynamicResolutionMinimum", 0.7f), 0.5f, dynamicLimit);
+        const int previousFps = targetFps;
+        const float previousMs = configuredRayMs;
         targetFps = std::clamp(iniReader.ReadInteger("ANTIALIASING", "DynamicResolutionTargetFPS", 60), 0, 240);
         const float ms = iniReader.ReadFloat("REFLECTIONS", "RayTracedTargetMs", 0.f);
         configuredRayMs = ms == 0.f ? 0.f : std::isfinite(ms) ? std::clamp(ms, 0.25f, 30.f) : 3.f;
         fDynamicScale = dynamicLimit;
-        adaptiveRayMs = 3.f;
+        if (previousFps != targetFps || previousMs != configuredRayMs)
+            rayBudget.Reset(targetFps);
+        else
+            rayBudget.ClearWindow();
         rayTimingRequested = false;
-        averageMs = rayRatio = 0;
+        averageMs = 0;
         effectPressure = 0;
-        samples = 0;
+        sceneWindow = {};
         resizeAfter = 0;
     }
 
@@ -538,16 +545,10 @@ namespace
                 const double ms = double(end - begin) * 1000.0 / double(hz);
                 if (ms > 0.1 && ms < 150.0)
                 {
-                    averageMs = samples ? averageMs * 0.9 + ms * 0.1 : ms;
-                    if (!samples)
-                    {
-                        windowTotal = 0;
-                        windowMin = windowMax = ms;
-                    }
-                    windowTotal += ms;
-                    windowMin = (std::min)(windowMin, ms);
-                    windowMax = (std::max)(windowMax, ms);
-                    ++samples;
+                    averageMs = sceneWindow.samples ? averageMs * 0.9 + ms * 0.1 : ms;
+                    if (!sceneWindow.samples) rayBudget.gpu = {};
+                    sceneWindow.Add(ms);
+                    rayBudget.gpu.Add(t.dxrUs * 0.001);
                 }
             }
         }
@@ -568,7 +569,7 @@ namespace
         auto device = RageDirect3DDevice9::GetRuntimeDevice();
         if (!device || !RenderScale::OnDynamicResize || retiredFence) return;
         resizeAfter = GetTickCount64() + 1500;
-        samples = 0;
+        sceneWindow = {};
         struct Replacement
         {
             rage::grcRenderTargetPC* rt{};
@@ -668,11 +669,11 @@ namespace
         ReleaseRetired();
         for (auto& t : timers) t.Release();
         timerUnsupported = timing = bDynamic = false;
-        adaptiveRayMs = 3.f;
+        rayBudget.Reset(targetFps);
         rayTimingRequested = false;
-        averageMs = rayRatio = 0;
+        averageMs = 0;
         effectPressure = 0;
-        samples = 0;
+        sceneWindow = {};
         resizeAfter = 0;
         {
             std::lock_guard lock(FullDepthMutex);
@@ -747,7 +748,7 @@ export namespace RenderScale
     float RayTargetMs(bool enabled)
     {
         rayTimingRequested = enabled && !configuredRayMs && targetFps && !timerUnsupported;
-        return rayTimingRequested ? adaptiveRayMs : configuredRayMs > 0.f ? configuredRayMs : 3.f;
+        return rayTimingRequested ? rayBudget.targetMs : configuredRayMs > 0.f ? configuredRayMs : 3.f;
     }
     uint32_t GetMaxRenderWidth() { return bActive ? MaxRenderWidth : 0; }
     uint32_t GetMaxRenderHeight() { return bActive ? MaxRenderHeight : 0; }
@@ -758,9 +759,11 @@ export namespace RenderScale
     {
         if (bInPost || rage::grcDevice::IsDeviceLost())
             return;
+        const auto dxrUs = Upscaler::RayGpuUs.exchange(0);
         if (timing)
         {
             auto& t = timers[timerSlot];
+            t.dxrUs = dxrUs;
             t.pending = SUCCEEDED(t.stop->Issue(D3DISSUE_END));
             timing = false;
         }
@@ -769,11 +772,8 @@ export namespace RenderScale
         if (!adaptiveEffects) effectPressure = 0;
         const bool adjustRays = rayTimingRequested && !timerUnsupported;
         if (!adjustRays)
-        {
-            adaptiveRayMs = 3.f;
-            rayRatio = 0;
-        }
-        if (!bActive && !adaptiveEffects && !adjustRays) { samples = 0; return; }
+            rayBudget.ClearWindow();
+        if (!bActive && !adaptiveEffects && !adjustRays) { sceneWindow = {}; return; }
         static auto dynamicPref = FusionFixSettings.GetRef("PREF_DYNAMIC_RESOLUTION");
         if (GetTickCount64() < resizeAfter) return;
         if (retiredFence && retiredFence->GetData(nullptr, 0, 0) == S_OK) ReleaseRetired();
@@ -781,28 +781,20 @@ export namespace RenderScale
         bool fsr = antialiasing && antialiasing->get() == FusionFixSettings.AntialiasingText.eFSR &&
             Upscaler::MayBeAvailable(Upscaler::Backend::FSR);
         bDynamic = bActive && fsr && dynamicPref && dynamicPref->get() != 0;
-        if (!bDynamic && !adaptiveEffects && !adjustRays) samples = 0;
-        if (targetFps && samples >= 30)
+        if (!bDynamic && !adaptiveEffects && !adjustRays) sceneWindow = {};
+        if (targetFps && sceneWindow.samples >= 30)
         {
             // Spend effect quality first. Restore resolution before increasing ray counts.
             const double ratio = averageMs * targetFps / 1000.0;
-            // Use the scene GPU interval, including upscale and interop. Leave
-            // headroom for the rest of the frame and restore resolution first.
             if (adjustRays)
             {
-                const float ceiling = (std::max)(3.f, 850.f / targetFps);
-                // Drop both extremes. React to sustained overload sooner than
-                // spare capacity, and require the latest window to agree.
-                const double frameMs = 1000.0 / targetFps;
-                const double load = (windowTotal - windowMin - windowMax) / (samples - 2) / frameMs;
-                rayRatio = rayRatio ? rayRatio + (load - rayRatio) * (load > rayRatio ? 0.6 : 0.35) : load;
-                if (load > 1.30)
-                    adaptiveRayMs -= 1.25f;
-                else if (load > 1.04 && rayRatio > 1.04)
-                    adaptiveRayMs -= float(std::clamp((rayRatio - 1.02) * frameMs * 0.35, 0.15, 0.8));
-                else if (load < 0.89 && rayRatio < 0.89 && !effectPressure && (!bDynamic || fDynamicScale >= dynamicLimit))
-                    adaptiveRayMs += float(std::clamp((0.9 - rayRatio) * frameMs * 0.2, 0.125, 0.5));
-                adaptiveRayMs = std::clamp(adaptiveRayMs, 3.f, ceiling);
+                const double sceneMs = sceneWindow.Trimmed();
+                const auto dxr = rayBudget.gpu;
+                rayBudget.Update(targetFps, sceneMs, !effectPressure && (!bDynamic || fDynamicScale >= dynamicLimit));
+                static unsigned windows = 0;
+                if (++windows % 10 == 1)
+                    Log("DXR auto scene %.2f ms, DXR %.2f ms (%u/%u samples), target %.2f ms at %d FPS",
+                        sceneMs, dxr.Trimmed(), dxr.samples, sceneWindow.samples, rayBudget.targetMs, targetFps);
             }
             const bool over = ratio > 1.08, spare = ratio < 0.82;
             if (adaptiveEffects && over && effectPressure < 1.0f)
@@ -811,7 +803,7 @@ export namespace RenderScale
                 fDynamicScale = std::clamp(fDynamicScale + (over ? -0.05f : 0.05f), dynamicFloor, dynamicLimit);
             else if (adaptiveEffects && spare && effectPressure > 0.0f)
                 effectPressure -= 0.25f;
-            samples = 0;
+            sceneWindow = {};
         }
         if (!bActive) return;
         uint32_t w = MaxRenderWidth, h = MaxRenderHeight;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "renderer/scene.hpp"
+#include "dxrflags.hlsli"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -9,6 +10,25 @@
 
 namespace DxrReflections
 {
+    // Sparse cells index the submission, dense cells index the tree permutation.
+    struct ShadowLightMasks
+    {
+        static_assert(RenderScene::MaxLights == 256);
+        uint32_t sparse[8]{}, dense[8]{};
+
+        void Build(const RenderScene::Light* lights, uint32_t count, const uint32_t* order)
+        {
+            *this = {};
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const uint32_t bit = 1u << (i & 31u);
+                if (PrimaryShadowLight(lights[i].Flags)) sparse[i >> 5] |= bit;
+                if (order && PrimaryShadowLight(lights[order[i]].Flags)) dense[i >> 5] |= bit;
+            }
+        }
+    };
+    static_assert(sizeof(ShadowLightMasks) == 64);
+
     // Eight leaves in the same order as the dense cluster masks. Keep
     // special emitters outside the proposal so they are visited exactly once.
     struct LightProposal

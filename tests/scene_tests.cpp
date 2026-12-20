@@ -5,6 +5,7 @@
 #include "static_pool_scan.hpp"
 #include "interior_visibility.hpp"
 #include "renderer/materials.hpp"
+#include "renderer/ray_budget.hpp"
 #include "renderer/residency.hpp"
 #include "renderer/reflector.hpp"
 #include "renderer/irradiance_grid.hpp"
@@ -1216,23 +1217,91 @@ TEST(scene_screen_handoff_bridges_only_one_unfinished_evaluation)
     CHECK(RS::ScreenHandoff{}.Select(101,1,0,requested,true) == 0);
 }
 
+TEST(scene_ray_budget_tracks_sustained_dxr_cost_and_stops_raising_pressure_when_stable)
+{
+    RS::RayBudget budget;
+    budget.Reset(60);
+    CHECK(budget.targetMs == 10.f);
+    auto step = [&](double sceneMs, bool mayRecover)
+    {
+        budget.gpu.Add(0.1);
+        for (int i = 0; i < 28; ++i) budget.gpu.Add(8);
+        budget.gpu.Add(145);
+        budget.Update(60,sceneMs,mayRecover);
+        CHECK(budget.gpu.samples == 0);
+    };
+    for (int i = 0; i < 15; ++i) step(24,false);
+    CHECK(std::abs(budget.targetMs - 7.2f) < 0.001f);
+    CHECK(8.f / budget.targetMs > 1.08f);
+    step(16.7,false);
+    CHECK(8.f / budget.targetMs < 1.08f && 8.f / budget.targetMs > 0.92f);
+    const float stable = budget.targetMs;
+    budget.ClearWindow();
+    for (int i = 0; i < 10; ++i) step(12,false);
+    CHECK(budget.targetMs == stable);
+    for (int i = 0; i < 12; ++i) step(15.5,true);
+    CHECK(8.f / budget.targetMs < 0.92f);
+    for (int i = 0; i < 32; ++i) step(12,true);
+    CHECK(std::abs(budget.targetMs - 850.f / 60) < 0.001f);
+}
+
+TEST(scene_ray_budget_ignores_invalid_or_sparse_feedback_and_resets_for_fps)
+{
+    RS::RayBudget budget;
+    budget.Reset(120);
+    CHECK(budget.targetMs == 5.f);
+    for (int i = 0; i < 10; ++i)
+    {
+        for (int j = 0; j < 14; ++j) budget.gpu.Add(9);
+        budget.gpu.Add(0);
+        budget.gpu.Add(150);
+        budget.gpu.Add(std::numeric_limits<double>::quiet_NaN());
+        CHECK(budget.gpu.samples == 14);
+        budget.Update(120,14,true);
+    }
+    CHECK(budget.targetMs == 3.f);
+    budget.Reset(30);
+    CHECK(budget.targetMs == 12.f);
+    budget.Reset(240);
+    CHECK(budget.targetMs == 3.f);
+    budget.Update(0,12,true);
+    CHECK(budget.targetMs == 3.f && !budget.smoothedLoad);
+}
+
 TEST(scene_cluster_keeps_fills_for_secondary_hits_and_windows_for_primary_shadows)
 {
     namespace F = RS::LightFlags;
     using DxrReflections::ClusterWordFlags;
     using DxrReflections::ClusterWords;
+    RS::Light lights[RS::MaxLights]{};
+    uint32_t order[RS::MaxLights]{};
+    for (unsigned i = 0; i < RS::MaxLights; ++i)
+    {
+        order[i] = RS::MaxLights - 1 - i;
+        lights[i].Flags = F::Fill;
+    }
+    for (unsigned base = 0; base < RS::MaxLights; base += 32)
+    {
+        lights[base].Flags |= F::Window;
+        lights[base+1].Flags |= F::OutdoorFill;
+        lights[base+2].Flags = F::Emergency | F::Window;
+        lights[base+31].Flags = F::Spot;
+    }
+    DxrReflections::ShadowLightMasks masks{};
+    masks.Build(lights,RS::MaxLights,order);
     for (unsigned word = 0; word < 8; ++word)
     {
+        CHECK(masks.sparse[word] == 0x80000003u);
+        CHECK(masks.dense[word] == 0xc0000001u);
         const auto mask = 1u << word;
-        unsigned header = 0x80000000u | ClusterWordFlags(word,F::Fill) |
-            ClusterWordFlags(word,F::Emergency);
+        unsigned header = 0x80000000u | ClusterWordFlags(word,0xcu,masks.sparse[word]);
         CHECK(ClusterWords(header,false) == mask);
         CHECK(ClusterWords(header,true) == 0u);
-        CHECK(ClusterWords(header | ClusterWordFlags(word,F::Fill | F::Window),true) == mask);
-        CHECK(ClusterWords(header | ClusterWordFlags(word,F::Fill | F::OutdoorFill),true) == mask);
-        header |= ClusterWordFlags(word,F::Spot);
+        header |= ClusterWordFlags(word,0xdu,masks.sparse[word]);
         CHECK(ClusterWords(header,true) == mask && ClusterWords(header,false) == mask);
     }
+    masks.Build(lights,33,nullptr);
+    CHECK(masks.sparse[1] == 1u && !masks.sparse[2] && !masks.dense[0]);
 }
 
 TEST(scene_classification_visits_each_pixel_and_groups_lighting_owners)

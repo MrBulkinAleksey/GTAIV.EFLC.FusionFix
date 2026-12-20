@@ -58,6 +58,7 @@ export namespace Upscaler
 
     // Callbacks bridging PostFx, Temporal, and RayTracingScene without introducing module cycles.
     inline std::atomic<uint32_t> RayReflectionView{0};
+    inline std::atomic<uint32_t> RayGpuUs{0};
     inline constexpr uint32_t EnvironmentSide = UpscalerProtocol::EnvironmentSide;
     struct RayTracingTargets
     {
