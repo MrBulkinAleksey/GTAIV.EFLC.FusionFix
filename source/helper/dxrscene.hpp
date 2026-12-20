@@ -108,11 +108,11 @@ namespace DxrScene
         static_assert(SurfaceAtlas::SliceWords == 87296 && SurfaceAtlas::Count == 4);
         static_assert(Protocol::MaxTextureSlots == 8192); // shader opacity table offset
 
-        explicit Scene(bool allowStableTop = true) : stableTopSupported(allowStableTop) {}
+        explicit Scene(bool allowStableTop = true, std::future<void>* release = nullptr)
+            : stableTopSupported(allowStableTop), releaseJob(release) {}
 
         ~Scene()
         {
-            if (releaseJob.valid()) releaseJob.wait();
             if (copyEvent)
             {
                 if (copyFence && copyFenceValue && copyFence->GetCompletedValue() < copyFenceValue &&
@@ -316,6 +316,16 @@ namespace DxrScene
         bool Unavailable() const
         {
             return shared && (shared->Result == Protocol::Status::Unsupported || shared->Result == Protocol::Status::Failed);
+        }
+
+        // For permanent removal after the host has drained both render
+        // queues. The upload and detail queues belong to this scene.
+        bool RetireAfterDrain(LogFunction log, uint64_t headroom)
+        {
+            if (!fence || fence->GetCompletedValue() != fenceValue) return false;
+            WaitForCopyFence(copyFenceValue);
+            detail.batch.Drain();
+            return DeferDrainedScene(log,headroom);
         }
 
         void WriteBlasStats(std::FILE* out)
@@ -723,6 +733,7 @@ namespace DxrScene
 
     private:
         const bool stableTopSupported;
+        std::future<void>* const releaseJob; // optional slot owned by the renderer
 
         struct QueryBox
         {
@@ -3065,12 +3076,12 @@ namespace DxrScene
             decltype(staging) uploads;
             decltype(bottoms) meshes;
         };
-        std::future<void> releaseJob;
 
         bool DeferDrainedScene(LogFunction log, uint64_t headroom)
         {
-            const bool busy = releaseJob.valid() &&
-                releaseJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+            if (!releaseJob) return false;
+            const bool busy = releaseJob->valid() &&
+                releaseJob->wait_for(std::chrono::seconds(0)) != std::future_status::ready;
             const auto bytes = residentBytes + residentTextureBytes + normalCapacityBytes;
             if (!CanDeferSceneRelease(headroom,bytes,busy)) return false;
             try
@@ -3082,7 +3093,7 @@ namespace DxrScene
                 old->heaps.swap(textureSlabs);
                 for (uint32_t i = 0; i < Protocol::MaxBindlessTextures; ++i)
                     old->textures[i].Swap(bindlessTextures[i]);
-                releaseJob = std::async(std::launch::async, [old = std::move(old), log, epoch = sceneEpoch]() mutable
+                *releaseJob = std::async(std::launch::async, [old = std::move(old), log, epoch = sceneEpoch]() mutable
                 {
                     const auto start = GetTickCount64();
                     old.reset();

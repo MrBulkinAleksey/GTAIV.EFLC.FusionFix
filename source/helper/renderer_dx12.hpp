@@ -1,5 +1,6 @@
 #pragma once
 
+#include <future>
 #include <memory>
 #include <cwchar>
 #include <dxgi.h>
@@ -43,6 +44,9 @@ namespace RenderScene::DX12
     class Renderer
     {
         using Log = DxrReflections::LogFunction;
+        // One release slot per renderer, even across a rapid RT off/on
+        // toggle. Its async future joins at renderer destruction.
+        std::future<void> releaseJob;
         std::unique_ptr<DxrScene::Scene> scene;
         DxrReflections::Pass<Slots> pass;
         Upscaler upscaler;
@@ -68,11 +72,15 @@ namespace RenderScene::DX12
         uint64_t SceneSubmittedFence() const { return scene ? scene->SubmittedFence() : 0; }
 
         // Call after draining in-flight work, before unmapping the packet.
-        void Release()
+        void Release(Log log = nullptr, uint64_t headroom = 0)
         {
             upscaler.Shutdown();
             ReleasePasses();
+            const bool report = scene && log;
+            const auto start = GetTickCount64();
+            const bool deferred = report && scene->RetireAfterDrain(log,headroom);
             scene.reset();
+            if (report) log("DXR scene shutdown %llu ms (deferred %u)", GetTickCount64()-start, unsigned(deferred));
             direct = nullptr;
             adapter = nullptr;
         }
@@ -84,7 +92,7 @@ namespace RenderScene::DX12
             if (packet.Signature != Magic) return true; // producer has not published yet
             if (!scene)
             {
-                scene = std::make_unique<DxrScene::Scene>(allowStableTop);
+                scene = std::make_unique<DxrScene::Scene>(allowStableTop,&releaseJob);
                 if (!allowStableTop) log("DXR scene: using exact TLAS counts and motion-only refits on this adapter");
             }
             adapter = device;

@@ -2221,11 +2221,14 @@ namespace
 
             // The GPU first: the contexts go before the textures, and nothing may still run with them, the frames waiting to
             // be presented included. AMD's swap chain is told first to generate nothing: it keeps the context.
+            const auto stopStart = GetTickCount64();
             fsr.StopSwapChainGeneration();
             display.Drain();
             display.Hide();
             display.Bind(nullptr, nullptr, nullptr, nullptr, nullptr);
+            const auto presentDone = GetTickCount64();
             RequireGpu(device.Flush(), "queue drain");
+            const auto queuesDone = GetTickCount64();
             dlss.Release();
             fsr.Release();
             fsr.ReleaseFrameGeneration();
@@ -2239,11 +2242,12 @@ namespace
             flags = shared.Flags;
             preparedFrame = false;
             OpenGameFence();
+            const auto contextsDone = GetTickCount64();
             const auto releaseUnusedRayTracing = [&]
             {
                 if (!(flags & Protocol::ConfigureFlags::RayTracingScene))
                 {
-                    renderer.Release();
+                    renderer.Release(Log,renderer.SceneFence() ? device.ReportVideoMemory() : 0);
                     gameScene.Reset();
                     rayTracingFailed = false;
                 }
@@ -2251,6 +2255,9 @@ namespace
                     renderer.ReleasePasses();
             };
             releaseUnusedRayTracing();
+            const auto releaseDone = GetTickCount64();
+            Log("Configure teardown %llu ms (presentation %llu, queues %llu, contexts and textures %llu, DXR %llu)",
+                releaseDone-stopStart,presentDone-stopStart,queuesDone-presentDone,contextsDone-queuesDone,releaseDone-contextsDone);
             outputWidth = shared.OutputWidth ? shared.OutputWidth : width;
             outputHeight = shared.OutputHeight ? shared.OutputHeight : height;
             // Dynamic resolution is FSR's: the inputs and the contexts are made for the largest render size and each

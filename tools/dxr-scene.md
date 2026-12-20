@@ -355,6 +355,14 @@ Use the ASI and helper together from one package (upscaler protocol 36). With on
 
 If the process exits with code 3 while creating `TraceSorted`, `Trace` or `DirectTrace`, the game can restart it once using CompactTrace for the session. Look for `DXR recovery` followed by `DXR startup GPU complete` and regular `DXR GPU` timings. This fallback reduces secondary lighting detail in reflections. It preserves primary lighting and shadows when startup succeeds. A prior startup retry consumes the same allowance. An unrelated startup crash or another failure can still leave the session running with upscaling alone. A running helper and a nonzero upscaler time are insufficient to establish that DXR is active.
 
+### Scene reset and RT toggles
+
+Load a second world after driving through a dense area. Compare `DXR scene reset` with the matching `Slow Evaluate` frame. A reset with `deferred 1` transfers old geometry and textures to a background job after the queues drain. `DXR scene background release` reports its separate duration. Geometry and texture times in the reset line then measure only work left on the frame thread.
+
+Toggle RT off and back on while FSR and frame generation stay enabled. Check `Configure teardown` for presentation, GPU queues, contexts and DXR time. `DXR scene shutdown` isolates removal of the scene itself. Expect synchronous release when a previous job is still running, the adapter budget is unknown or the headroom is below the old geometry, texture and attribute sizes plus 256 MiB. Compare peak local memory usage and the first few frames of the next scene as well as the reset duration.
+
+For the shader changes, compare `classify` and `shading and history` on the same camera path with ray counters off. Inspect thin moving objects, reactive paint, camera cuts and partial tiles at odd resolutions. In a separate run with counters enabled, compare the number of confirmed camera hits, planar reuses and accepted GI links.
+
 ## Shader source map
 
 `source/helper/dxrreflections.hlsl` declares the shared bindings and includes the pass implementations in dependency order. `compile_shaders.ps1` selects the entry points and variants. The following modules share the `dxr` prefix and `.hlsli` extension.
