@@ -250,7 +250,7 @@ namespace DxrReflections
             previousGlass = false;
         }
 
-        bool ReflectionWritten() const { return wroteMotion || clearedReflection; }
+        bool ReflectionWritten() const { return wroteReflection; }
         bool MotionReady() const { return wroteMotion; }
         ID3D12Resource* MotionTexture() const { return reflectionMotion.Get(); }
         bool Failed() const { return failed; }
@@ -264,7 +264,7 @@ namespace DxrReflections
             previousNight = 0.f;
             compiler.Cancel();
             pipelineFlags = D3D12_PIPELINE_STATE_FLAG_NONE;
-            coreReady = reflectionFiltersReady = clearedReflection = wroteMotion = false;
+            coreReady = reflectionFiltersReady = wroteReflection = wroteMotion = false;
             resetTiles.Reset();
             classify.Reset();
             tileArgs.Reset();
@@ -336,7 +336,7 @@ namespace DxrReflections
             uint32_t width, uint32_t height, ID3D12Resource* nativeOutput, ID3D12Resource*& litColor, LogFunction log)
         {
             pipelinesPending = false;
-            wroteMotion = clearedReflection = false;
+            wroteMotion = wroteReflection = false;
             if (failed || !scene.HasTop() || !color || !depth || !normal || !specular || !output || !width || !height)
                 return false;
             const auto* frame = scene.Frame();
@@ -373,7 +373,7 @@ namespace DxrReflections
                     if (reflections)
                     {
                         ClearOutput(cmd, output, 0);
-                        clearedReflection = true;
+                        wroteReflection = true;
                     }
                     if (glass) ClearOutput(cmd, glass, 7);
                     return glass != nullptr;
@@ -814,6 +814,9 @@ namespace DxrReflections
                 extras.changedCoverage = (sampling ^ lastSampling) & coverage;
                 if (!hasHistory || lastFrame + 1u != frame->FrameIndex || ((sampling ^ lastSampling) & ~coverage))
                     cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
+                // The motion UAV stores ray metadata until Filter exports UVs.
+                // On cuts and in diagnostic views there is no useful motion to export.
+                if (frame->Fx.Debug || !(cb.flags & F::HistoryValid)) cb.flags &= ~F::EnhancedInputs;
                 if (tiled && surfaceLighting && (cb.flags & F::Adaptive) && (cb.flags & F::Emissive) &&
                     (cb.flags & F::HasEmissive) && !frame->Fx.Debug)
                     extras.guideFeedback = lastFeedback && (cb.flags & F::HistoryValid) &&
@@ -1540,7 +1543,8 @@ namespace DxrReflections
                 if (probeReady) probes.Swap(nextProbes);
                 finishFog();
                 previousGlass = traceGlass;
-                wroteMotion = reflections;
+                wroteReflection = reflections;
+                wroteMotion = reflections && (cb.flags & F::EnhancedInputs);
                 parity ^= 1u;
                 hasHistory = true;
                 lastGi = cb.giMode != 0;
@@ -1700,7 +1704,7 @@ namespace DxrReflections
         uint64_t adapterKey = 0, rootHash = 0;
         bool pipelinesPending = false;
         Protocol::TracePlan tracePlan;
-        bool directTrace = false, coreReady = false, reflectionFiltersReady = false, clearedReflection = false;
+        bool directTrace = false, coreReady = false, reflectionFiltersReady = false, wroteReflection = false;
         D3D12_PIPELINE_STATE_FLAGS pipelineFlags = D3D12_PIPELINE_STATE_FLAG_NONE;
         ID3D12Device5* device = nullptr;
         ComPtr<ID3D12RootSignature> rootSig;
