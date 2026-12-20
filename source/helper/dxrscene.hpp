@@ -13,6 +13,9 @@
 #include <bitset>
 #include <cmath>
 #include <climits>
+#include <chrono>
+#include <future>
+#include <memory>
 #include <cstdio>
 #include <map>
 #include <iterator>
@@ -109,6 +112,7 @@ namespace DxrScene
 
         ~Scene()
         {
+            if (releaseJob.valid()) releaseJob.wait();
             if (copyEvent)
             {
                 if (copyFence && copyFenceValue && copyFence->GetCompletedValue() < copyFenceValue &&
@@ -132,7 +136,7 @@ namespace DxrScene
         // The adapter retains the packet through Execute and completion feedback.
         // GPU staging owns its copies after submission.
         void Update(Protocol::Packet& packet, ID3D12Device* adapter, ID3D12CommandQueue* direct, LogFunction log, bool warmingUp,
-            ID3D12Fence* waitBefore = nullptr, uint64_t waitBeforeValue = 0)
+            ID3D12Fence* waitBefore = nullptr, uint64_t waitBeforeValue = 0, uint64_t resetHeadroom = 0)
         {
             shared = &packet;
             freshBottoms = poseRefits = poseReuse = frameCompactCount = 0;
@@ -165,7 +169,7 @@ namespace DxrScene
                 if (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE && waitBefore && waitBeforeValue)
                     Check(queue->Wait(waitBefore, waitBeforeValue), "could not wait for scene consumers");
                 if (!firstBuild && sceneEpoch != shared->Frame.SceneEpoch)
-                    ResetSceneContents(log);
+                    ResetSceneContents(log,resetHeadroom);
                 sceneEpoch = shared->Frame.SceneEpoch;
                 const auto buildStart = firstBuild ? GetTickCount64() : 0;
                 LARGE_INTEGER begin{}, end{};
@@ -3051,7 +3055,51 @@ namespace DxrScene
             attributeUploads = repacks = evictions = 0;
         }
 
-        void ResetSceneContents(LogFunction log)
+        // Only detached ownership crosses threads. Destroy placed resources
+        // and any references still in retirement lists before their heaps.
+        struct DrainedScene
+        {
+            decltype(textureSlabs) heaps;
+            decltype(bindlessTextures) textures;
+            decltype(retired) resources;
+            decltype(staging) uploads;
+            decltype(bottoms) meshes;
+        };
+        std::future<void> releaseJob;
+
+        bool DeferDrainedScene(LogFunction log, uint64_t headroom)
+        {
+            const bool busy = releaseJob.valid() &&
+                releaseJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+            const auto bytes = residentBytes + residentTextureBytes + normalCapacityBytes;
+            if (!CanDeferSceneRelease(headroom,bytes,busy)) return false;
+            try
+            {
+                auto old = std::make_unique<DrainedScene>();
+                old->meshes.swap(bottoms);
+                old->uploads.swap(staging);
+                old->resources.swap(retired);
+                old->heaps.swap(textureSlabs);
+                for (uint32_t i = 0; i < Protocol::MaxBindlessTextures; ++i)
+                    old->textures[i].Swap(bindlessTextures[i]);
+                releaseJob = std::async(std::launch::async, [old = std::move(old), log, epoch = sceneEpoch]() mutable
+                {
+                    const auto start = GetTickCount64();
+                    old.reset();
+                    log("DXR scene background release epoch %u in %llu ms", epoch, GetTickCount64()-start);
+                });
+                return true;
+            }
+            catch (const std::exception& e)
+            {
+                // Allocation failed before the swap, or launching the task
+                // destroyed its capture inline. The normal clears handle both.
+                log("DXR scene synchronous release fallback: %s", e.what());
+                return false;
+            }
+        }
+
+        void ResetSceneContents(LogFunction log, uint64_t headroom)
         {
             const auto start = GetTickCount64();
             Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal DXR scene reset");
@@ -3086,6 +3134,9 @@ namespace DxrScene
             const auto detailStart = GetTickCount64();
             ResetDetail();
             const auto detailDone = GetTickCount64();
+            // Scene, copy and detail queues are drained. Keep descriptor
+            // invalidation and all epoch bookkeeping on the submission thread.
+            const bool deferred = DeferDrainedScene(log,headroom);
             bottoms.clear();
             opacitySlots.clear();
             staging.clear();
@@ -3133,9 +3184,9 @@ namespace DxrScene
             gridCached = false;
             residentMeta.clear();
             const auto done = GetTickCount64();
-            log("DXR scene reset %llu ms (fences %llu, packets %llu, detail %llu, geometry %llu, textures %llu, other %llu)",
+            log("DXR scene reset %llu ms (fences %llu, packets %llu, detail %llu, geometry %llu, textures %llu, other %llu, deferred %u)",
                 done-start,drained-start,detailStart-drained,detailDone-detailStart,geometryDone-detailDone,
-                texturesDone-geometryDone,done-texturesDone);
+                texturesDone-geometryDone,done-texturesDone,unsigned(deferred));
         }
 
         // A static mesh ID identifies immutable local triangles for the

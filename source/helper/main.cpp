@@ -739,13 +739,17 @@ namespace
             uavs[static_cast<size_t>(index)].Reset();
         }
 
-        void ReportVideoMemory() const
+        uint64_t ReportVideoMemory() const
         {
             ComPtr<IDXGIAdapter3> memory;
             DXGI_QUERY_VIDEO_MEMORY_INFO info{};
             if (adapter && SUCCEEDED(adapter.As(&memory)) &&
                 SUCCEEDED(memory->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))
+            {
                 Log("DX12 local memory MiB usage %.1f budget %.1f",info.CurrentUsage/1048576.,info.Budget/1048576.);
+                if (info.Budget > info.CurrentUsage) return info.Budget - info.CurrentUsage;
+            }
+            return 0;
         }
 
         uint64_t AllocationSize(Protocol::Texture index)
@@ -2526,7 +2530,8 @@ namespace
                     auto* waitFence = device.cpuSync ? nullptr : device.FrameFence();
                     const uint64_t waitVal = device.cpuSync ? 0ull : device.direct.lastSignal;
                     const bool available = renderer.Update(*packet,device.device.Get(),sceneQueue,Log,
-                        dxrStartup == DxrStartup::Compiling,waitFence,waitVal);
+                        dxrStartup == DxrStartup::Compiling,waitFence,waitVal,
+                        newEpoch && renderer.SceneFence() ? device.ReportVideoMemory() : 0);
                     if (newEpoch) shared.Progress = Protocol::EvaluateStage::Scene;
                     capturedEpoch = packet->Frame.SceneEpoch;
                     if (!available) ReleaseFailedRayTracing();

@@ -45,6 +45,17 @@ static_assert(DxrReflections::DisableSignWeights == RS::PerfDisable::SignWeights
 static_assert(DxrReflections::DisableLightingStores == RS::PerfDisable::LightingStores);
 static_assert(DxrReflections::DisableLightingTaps == RS::PerfDisable::LightingTaps);
 
+TEST(scene_release_requires_room_for_one_overlapping_epoch)
+{
+    using DxrScene::CanDeferSceneRelease;
+    constexpr uint64_t mib = 1ull << 20;
+    CHECK(CanDeferSceneRelease(1024*mib,768*mib,false));
+    CHECK(!CanDeferSceneRelease(1024*mib,768*mib+1,false));
+    CHECK(!CanDeferSceneRelease(0,512*mib,false));
+    CHECK(!CanDeferSceneRelease(2048*mib,0,false));
+    CHECK(!CanDeferSceneRelease(2048*mib,512*mib,true));
+}
+
 TEST(scene_checker_motion_sources_never_write_in_the_same_phase)
 {
     using namespace DxrReflections;

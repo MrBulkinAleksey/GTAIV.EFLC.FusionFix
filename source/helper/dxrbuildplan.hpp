@@ -12,6 +12,14 @@
 // CPU decisions shared by the live and offline DXR scene builders.
 namespace DxrScene
 {
+    // During an epoch change the new scene can grow while the driver is
+    // freeing the old one. Leave extra room for scratch and upload bursts.
+    constexpr bool CanDeferSceneRelease(uint64_t headroom, uint64_t sceneBytes, bool busy)
+    {
+        constexpr uint64_t reserve = 256ull << 20;
+        return !busy && sceneBytes && headroom >= reserve && headroom - reserve >= sceneBytes;
+    }
+
     // Both pinned-slot comparability and static reuse need the same byte
     // comparison. Motion packets can bypass it entirely.
     struct StaticTailMatch

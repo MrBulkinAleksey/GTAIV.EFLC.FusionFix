@@ -78,7 +78,7 @@ namespace RenderScene::DX12
         }
 
         bool Update(Packet& packet, ID3D12Device* device, ID3D12CommandQueue* queue, Log log, bool warmingUp = false,
-            ID3D12Fence* waitBefore = nullptr, uint64_t waitBeforeValue = 0)
+            ID3D12Fence* waitBefore = nullptr, uint64_t waitBeforeValue = 0, uint64_t resetHeadroom = 0)
         {
             if (!device || !queue || !log || (direct && (direct!=queue || adapter!=device))) return false;
             if (packet.Signature != Magic) return true; // producer has not published yet
@@ -89,7 +89,7 @@ namespace RenderScene::DX12
             }
             adapter = device;
             direct = queue;
-            scene->Update(packet,device,queue,log,warmingUp,waitBefore,waitBeforeValue);
+            scene->Update(packet,device,queue,log,warmingUp,waitBefore,waitBeforeValue,resetHeadroom);
             return !scene->Unavailable();
         }
 
