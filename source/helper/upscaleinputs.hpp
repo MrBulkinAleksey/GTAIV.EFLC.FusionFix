@@ -4,15 +4,19 @@
 // after the direct queue's corresponding allocator has completed.
 class UpscaleInputs
 {
-    static constexpr UINT SrvCount = 7, Count = SrvCount + 4;
+    static constexpr UINT SrvCount = 8, Count = SrvCount + 5;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> prepare, fallback;
     ComPtr<ID3D12DescriptorHeap> heap;
     ComPtr<ID3D12Resource> motion, reactive, composition;
+    ComPtr<ID3D12Resource> lighting[2];
+    uint64_t lastLitFrame = 0;
+    UINT lastWidth = 0, lastHeight = 0;
+    float lastJitterX = 0.f, lastJitterY = 0.f;
     UINT stride = 0;
 
 public:
-    bool Init(Device& d, UINT w, UINT h, bool enhance)
+    bool Init(Device& d, UINT w, UINT h, bool enhance, bool masks, bool dxr)
     {
         auto dev = d.device.Get();
         stride = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -27,7 +31,7 @@ public:
         };
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants = { 0, 0, 5 };
+        params[0].Constants = { 0, 0, 8 };
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = { 2, ranges };
         D3D12_ROOT_SIGNATURE_DESC rs{};
@@ -41,7 +45,7 @@ public:
         ps.CS = { SpatialFallbackShader, sizeof(SpatialFallbackShader) };
         if (FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&fallback)))) return false;
         if (!enhance) return true;
-        auto create = [&](DXGI_FORMAT format, ComPtr<ID3D12Resource>& target)
+        auto create = [&](DXGI_FORMAT format, ComPtr<ID3D12Resource>& target, bool startReadable = false)
         {
             D3D12_HEAP_PROPERTIES props{};
             props.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -55,16 +59,25 @@ public:
             desc.Format = format;
             desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             return d.CanWrite(format) && SUCCEEDED(dev->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&target)));
+                startReadable ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                nullptr, IID_PPV_ARGS(&target)));
         };
         ps.CS = { PrepareInputsShader, sizeof(PrepareInputsShader) };
-        if (!create(DXGI_FORMAT_R16G16_FLOAT, motion) || !create(DXGI_FORMAT_R16_FLOAT, reactive) ||
-            !create(DXGI_FORMAT_R16_FLOAT, composition) || FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&prepare))))
+        if (!create(DXGI_FORMAT_R16G16_FLOAT, motion) ||
+            (masks && (!create(DXGI_FORMAT_R16_FLOAT, reactive) || !create(DXGI_FORMAT_R16_FLOAT, composition))) ||
+            FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&prepare))))
         {
             motion.Reset();
             reactive.Reset();
             composition.Reset();
             Log("Enhanced motion and masks unavailable, keeping game inputs");
+        }
+        else if (masks && dxr && (!create(DXGI_FORMAT_R16G16_FLOAT, lighting[0], true) ||
+            !create(DXGI_FORMAT_R16G16_FLOAT, lighting[1], true)))
+        {
+            lighting[0].Reset();
+            lighting[1].Reset();
+            Log("Lighting history unavailable, keeping transparency and motion masks");
         }
         return true;
     }
@@ -79,13 +92,21 @@ public:
         cpu.ptr += SIZE_T(base) * stride;
         auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
         gpu.ptr += UINT64(base) * stride;
+        const bool lit = !spatial && frame.litColor && lighting[0];
+        const bool reuse = lit && !frame.reset && lastLitFrame && lastLitFrame + 1 == frame.frameId &&
+            frame.width == lastWidth && frame.height == lastHeight;
+        const UINT slot = UINT(frame.frameId & 1);
+        auto* current = lit ? lighting[slot].Get() : nullptr;
+        auto* previous = reuse ? lighting[slot ^ 1].Get() : nullptr;
         ID3D12Resource* textures[] = { d.Texture(T::Color), d.Texture(T::Depth), d.Texture(T::Motion),
             d.Texture(T::Reactive),
             frame.litColor, reflected, reflected ? d.Texture(T::RtSpecular) : nullptr,
-            motion.Get(), reactive.Get(), composition.Get(), d.Texture(T::Output) };
+            previous, motion.Get(), reactive.Get(), composition.Get(), d.Texture(T::Output), current };
         const DXGI_FORMAT formats[] = { DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
             DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM,
-            DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT };
+            DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT };
+        static_assert(std::size(textures) == Count && std::size(formats) == Count);
         for (UINT i = 0; i < Count; ++i, cpu.ptr += stride)
         {
             if (i < SrvCount)
@@ -109,12 +130,27 @@ public:
         cmd->SetDescriptorHeaps(1, heaps);
         cmd->SetComputeRootSignature(root.Get());
         UINT constants[] = { frame.width, frame.height, frame.outputWidth, frame.outputHeight,
-            (frame.reactive ? 1u : 0u) | (frame.litColor ? 2u : 0u) | (reflected ? 4u : 0u) };
-        cmd->SetComputeRoot32BitConstants(0, 5, constants, 0);
+            (frame.reactive ? 1u : 0u) | (lit ? 2u : 0u) | (reflected ? 4u : 0u) |
+            (reactive ? 8u : 0u) | (reuse ? 16u : 0u), 0u };
+        const float jitterDelta[] = { lastJitterX - frame.jitterX, lastJitterY - frame.jitterY };
+        cmd->SetComputeRoot32BitConstants(0, 6, constants, 0);
+        cmd->SetComputeRoot32BitConstants(0, 2, jitterDelta, 6);
+        using Renderer = RenderScene::DX12::Renderer<Device::Frames>;
+        if (current) Renderer::TransitionLighting(cmd, current, false);
         cmd->SetComputeRootDescriptorTable(1, gpu);
         cmd->SetPipelineState(spatial ? fallback.Get() : prepare.Get());
         cmd->Dispatch(((spatial ? frame.outputWidth : frame.width) + 7) / 8,
             ((spatial ? frame.outputHeight : frame.height) + 7) / 8, 1);
+        // The fallback replaces a discarded recording. Never reuse that frame.
+        lastLitFrame = lit ? frame.frameId : 0;
+        if (current)
+        {
+            Renderer::TransitionLighting(cmd, current, true);
+            lastWidth = frame.width;
+            lastHeight = frame.height;
+            lastJitterX = frame.jitterX;
+            lastJitterY = frame.jitterY;
+        }
         if (!spatial)
         {
             frame.motion = motion.Get();
@@ -127,6 +163,6 @@ public:
     void Transition(ID3D12GraphicsCommandList* cmd, bool read)
     {
         for (auto res : { motion.Get(), reactive.Get(), composition.Get() })
-            RenderScene::DX12::Renderer<Device::Frames>::TransitionLighting(cmd, res, read);
+            if (res) RenderScene::DX12::Renderer<Device::Frames>::TransitionLighting(cmd, res, read);
     }
 };

@@ -1728,9 +1728,11 @@ public:
     {
         using namespace TemporalAA;
 
-        // Once per frame, for the scene the motion vectors were rendered for; read by temporal AA and FSR's reactive
-        // mask, not by DLSS, which goes without one
-        if (!bReactiveMask || !NeedsSceneResolve() || GetMode() == Mode::DLAA || OpaqueFrame == SceneFrame || MotionFrame != SceneFrame)
+        // DXR also tests transparency when validating history, including with DLSS.
+        if (!bReactiveMask || !NeedsSceneResolve() || OpaqueFrame == SceneFrame || MotionFrame != SceneFrame)
+            return;
+        if (GetMode() == Mode::DLAA && !(Upscaler::IsAvailable(Upscaler::Backend::Native) &&
+            Upscaler::RayTracingRequested && Upscaler::RayTracingRequested()))
             return;
         if (!OpaqueRT || !OpaqueRT->mD3DTexture || !OpaqueLumaPS)
             return;
@@ -1789,7 +1791,7 @@ public:
         return bReactiveMask && OpaqueRT && OpaqueRT->mD3DTexture && OpaqueFrame == TemporalAA::SceneFrame;
     }
 
-    // Reactive mask for FSR, on the device of post processing
+    // Reactive mask for FSR and DXR, on the post-processing device
     static IDirect3DTexture9* RenderReactive(IDirect3DDevice9* device, IDirect3DTexture9* scene)
     {
         if (!IsOpaqueReady() || !ReactiveRT || !ReactiveRT->mD3DTexture || !ReactivePS)
@@ -2582,7 +2584,7 @@ public:
 
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Reactive, true);
-        frame.Reactive = backend != Upscaler::Backend::DLSS ?
+        frame.Reactive = (backend != Upscaler::Backend::DLSS || wantRt) ?
             RenderReactive(device, scene) : nullptr;
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Reactive, false);
