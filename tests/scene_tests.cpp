@@ -1805,6 +1805,23 @@ TEST(diffuse_octant_offsets_match_scalar_queues)
             }
 }
 
+TEST(gi_reconnections_keep_the_exact_normal_bits_separate_from_age_and_count)
+{
+    using namespace DxrReflections;
+    for (unsigned normal : {0u,1u,1023u,1024u,0x55555u,0xaaaaau,0xffc00u,0xfffffu})
+        for (unsigned count : {1u,4u,7u,255u})
+        {
+            unsigned tag = GiReservoirTag(normal,0,count);
+            for (unsigned age = 0; age < 16; ++age)
+            {
+                tag = GiReservoirTag(tag & GiNormalMask,age,count);
+                CHECK((tag & GiNormalMask) == normal);
+                CHECK(GiReservoirAge(tag) == age);
+                CHECK(GiReservoirCount(tag) == count);
+            }
+        }
+}
+
 TEST(temporary_diffuse_hits_never_publish_gi_history)
 {
     using namespace DxrReflections;

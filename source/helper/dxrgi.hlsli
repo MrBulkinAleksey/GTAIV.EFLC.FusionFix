@@ -7,7 +7,7 @@ RWTexture2D<uint> oldGiReservoirs : register(u25);
 struct GiPath
 {
     float3 position;
-    float3 normal;
+    uint normalOct; // retain the exact 10+10 bits across reconnections
     float3 radiance;
     float geometry;
     uint age;
@@ -46,14 +46,23 @@ float GiGeometry(float3 n, float3 direction, float3 hitNormal, float d2)
     return saturate(dot(n,direction)) * saturate(dot(hitNormal,-direction)) / max(d2,0.01);
 }
 
+uint PackGiNormal(float3 normal)
+{
+    uint2 oct = uint2(round(saturate(PackOctNormal(normal)*0.5+0.5)*1023.0));
+    return oct.x | (oct.y << 10u);
+}
+
+float3 GiNormal(uint code)
+{
+    return UnpackOctNormal(float2(code & 1023u,code >> 10u)*(2.0/1023.0)-1.0);
+}
+
 // Encode the next vertex with an 8-bit cosine direction index and
-// an 8-bit distance. Use the same quantized normal for both traversals.
-RayDesc GiTailRay(float3 position, float3 normal, uint tail)
+// an 8-bit distance. Both traversals use the stored quantized axis.
+RayDesc GiTailRay(float3 position, float3 axis, uint tail)
 {
     uint seed = tail & 255u;
     float2 uv = float2(frac(float(seed)*0.61803399), (float(seed)+0.5)/256.0);
-    float2 oct = round(saturate(PackOctNormal(normal)*0.5+0.5)*1023.0);
-    float3 axis = UnpackOctNormal(oct*(2.0/1023.0)-1.0);
     RayDesc ray;
     float bias = OriginBias(position,0.0);
     ray.Origin = position + bias*axis;
@@ -63,23 +72,18 @@ RayDesc GiTailRay(float3 position, float3 normal, uint tail)
     return ray;
 }
 
-uint GiStamp(GiPath path)
+// Stamp the quantized endpoint that will be reconstructed next frame.
+uint GiTailStamp(RayDesc ray, uint tail)
 {
-    uint key = LightingStamp(path.position);
-    if (path.tail)
-    {
-        RayDesc ray = GiTailRay(path.position,path.normal,path.tail);
-        key ^= Hash(LightingStamp(ray.Origin + ray.Direction*(float(path.tail >> 8u)/32.0)));
-    }
-    return key;
+    return Hash(LightingStamp(ray.Origin + ray.Direction*(float(tail >> 8u)/32.0)));
 }
 
-void ExtendGi(inout GiPath path, HitInfo hit, uint seed)
+void ExtendGi(inout GiPath path, HitInfo hit, uint seed, inout uint tailStamp)
 {
     if (!hit.staticBuilding || hit.foliage || hit.t > 6.0 || hit.metallic > 0.1 ||
         hit.roughness < 0.45 || budgetPressure >= 0.75 || (seed & 7u)) return;
     uint index = (seed >> 3u) & 255u;
-    RayDesc ray = GiTailRay(path.position,path.normal,index);
+    RayDesc ray = GiTailRay(path.position,GiNormal(path.normalOct),index);
     CountEvent(57);
     float d;
     HitInfo terminal = (HitInfo)0;
@@ -109,12 +113,13 @@ void ExtendGi(inout GiPath path, HitInfo hit, uint seed)
     // Add only local detail above the probe estimate. Clamp it before
     // adding it to the reservoir's proposal energy.
     float3 local = LimitGiRadiance(light,GiIncidentLimit)*saturate(hit.albedo);
-    float3 estimate = CachedBounce(path.position,path.normal)*saturate(hit.albedo);
+    float3 estimate = CachedBounce(path.position,hit.worldNormal)*saturate(hit.albedo);
     float gain = 0.16 * GiBounceGain / ((1.0+0.08*hit.t*hit.t)*(1.0+0.1*d*d));
     float3 detail = max(0.0,local-estimate);
     if (RadiancePeak(detail)*gain < 0.0005) return;
     path.radiance = LimitGiRadiance(max(0.0,path.radiance + gain*detail),GiBounceLimit);
     path.tail = index | (uint(round(d*32.0)) << 8u);
+    tailStamp = GiTailStamp(ray,path.tail);
 }
 
 float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
@@ -126,17 +131,17 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
     if (prior.reactive > 0.2) return fresh;
     GiPath chosen;
     chosen.position = origin + ray.Direction * hit.t;
-    chosen.normal = hit.worldNormal;
     chosen.radiance = fresh;
-    chosen.geometry = GiGeometry(n, ray.Direction, chosen.normal, hit.t * hit.t);
+    chosen.geometry = GiGeometry(n, ray.Direction, hit.worldNormal, hit.t * hit.t);
     chosen.age = 0;
     if (chosen.geometry < 1e-5 || !all(isfinite(fresh))) return fresh;
     bool extended = !(qualityFlags & DisableExtendedGI);
+    chosen.normalOct = PackGiNormal(hit.worldNormal);
     chosen.tail = 0u;
-    if (extended && RadiancePeak(fresh) > 0.001) ExtendGi(chosen,hit,Hash(state ^ 0x772ab931u));
+    uint chosenStamp = 0u;
+    if (extended && RadiancePeak(fresh) > 0.001) ExtendGi(chosen,hit,Hash(state ^ 0x772ab931u),chosenStamp);
     float sum = RadiancePeak(chosen.radiance);
     uint samples = 1;
-    uint chosenStamp = 0u;
     if (giMode == RasterGiReuse && prior.depth > 0.0)
     {
         const int2 center = prior.cell;
@@ -168,7 +173,7 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
             int2 a = tap * int2(4,2);
             uint tag = oldGiReservoirs[a + int2(3,0)];
             uint count = min(GiReservoirCount(tag), j == 0 ? 4u : 1u);
-            uint age = (tag >> 20u) & 15u;
+            uint age = GiReservoirAge(tag);
             if (!count || age >= 4u) continue;
             GiPath candidate = (GiPath)0;
             candidate.position = asfloat(uint3(oldGiReservoirs[a], oldGiReservoirs[a + int2(1,0)],
@@ -176,8 +181,9 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
             float3 d = candidate.position - origin;
             float d2 = dot(d,d);
             if (!(d2 >= 0.0225 && d2 <= ray.TMax * ray.TMax)) continue;
-            candidate.normal = UnpackOctNormal(float2(tag & 1023u, (tag >> 10u) & 1023u) * (2.0/1023.0) - 1.0);
-            candidate.geometry = GiGeometry(n, d * rsqrt(d2), candidate.normal, d2);
+            candidate.normalOct = tag & GiNormalMask;
+            const float3 axis = GiNormal(candidate.normalOct);
+            candidate.geometry = GiGeometry(n, d * rsqrt(d2), axis, d2);
             uint data = oldGiReservoirs[a + int2(2,1)];
             candidate.tail = extended ? data >> 16u : 0u;
             float oldGeometry = extended ? f16tof32(data & 65535u) : asfloat(data);
@@ -185,7 +191,10 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
             if (!(jacobian >= 0.33 && jacobian <= 3.0)) continue;
             // Reject invalid geometry before reconstructing an extended ray.
             uint stamp = oldGiReservoirs[a + int2(3,1)];
-            if (GiStamp(candidate) != stamp) continue;
+            uint key = LightingStamp(candidate.position);
+            [branch] if (candidate.tail)
+                key ^= GiTailStamp(GiTailRay(candidate.position,axis,candidate.tail),candidate.tail);
+            if (key != stamp) continue;
             uint rg = oldGiReservoirs[a + int2(0,1)];
             uint bw = oldGiReservoirs[a + int2(1,1)];
             const float4 bounce = UnpackGiRadiance(rg, bw);
@@ -222,7 +231,7 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
         }
         if (chosen.tail)
         {
-            RayDesc link = GiTailRay(chosen.position,chosen.normal,chosen.tail);
+            RayDesc link = GiTailRay(chosen.position,GiNormal(chosen.normalOct),chosen.tail);
             float lengthNow;
             if (!TraceDistance(link,lengthNow,true) ||
                 abs(lengthNow-float(chosen.tail >> 8u)/32.0) > 0.02) return fresh;
@@ -236,18 +245,18 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
     const float mean = sum / samples;
     const float normalization = GiRadianceGain(chosen.radiance,min(4.0,mean / peak),GiBounceLimit);
     uint2 dest = cell * uint2(4,2);
-    uint2 oct = uint2(round(saturate(PackOctNormal(chosen.normal)*0.5+0.5)*1023.0));
     uint3 rgb = f32tof16(clamp(chosen.radiance,0.0,65504.0));
     giReservoirs[dest] = asuint(chosen.position.x);
     giReservoirs[dest + uint2(1,0)] = asuint(chosen.position.y);
     giReservoirs[dest + uint2(2,0)] = asuint(chosen.position.z);
-    giReservoirs[dest + uint2(3,0)] = oct.x | (oct.y << 10u) | (chosen.age << 20u) | (samples << GiCountShift);
+    giReservoirs[dest + uint2(3,0)] = GiReservoirTag(chosen.normalOct,chosen.age,samples);
     giReservoirs[dest + uint2(0,1)] = rgb.x | (rgb.y << 16u);
     giReservoirs[dest + uint2(1,1)] = rgb.z | (f32tof16(normalization) << 16u);
     giReservoirs[dest + uint2(2,1)] = extended ?
         (f32tof16(chosen.geometry) | (chosen.tail << 16u)) : asuint(chosen.geometry);
-    // A selected historical path already passed the stamp test this frame.
-    [branch] if (!chosen.age) chosenStamp = GiStamp(chosen);
+    // Fresh paths already carry the tail stamp. A selected historical
+    // path has a complete stamp that was validated during selection.
+    [branch] if (!chosen.age) chosenStamp ^= LightingStamp(chosen.position);
     giReservoirs[dest + uint2(3,1)] = chosenStamp;
     reuseFraction = 1.0 - 1.0 / samples;
     return chosen.radiance * normalization;
