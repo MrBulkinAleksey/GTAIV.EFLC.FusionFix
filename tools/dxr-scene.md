@@ -115,6 +115,8 @@ For a night-time regression check, face a shop sign and watch the shadow under t
 
 ## Profiling selective work
 
+With full-resolution SSR, the host reduces each block to the minimum hit confidence in the half-size guide. The last cell includes the unpaired row or column on odd axes. Only alpha is consumed. Half-resolution SSR sends its trace directly. Compare a moving diagonal edge on a reflective floor with DXR enabled at 1280 × 800 and 853 × 533. Three opaque hits and a 0.5 confidence hit must publish 0.5, keeping DXR eligible. Inspect the bottom-right 3×3 block at odd sizes and watch for missing reflections after changing SSR quality.
+
 With counters off, reflection-only pixels covered by the shared SSR mask can skip depth reconstruction. Profiling keeps the original eligibility counts. The light grid header stores separate word masks for secondary hits and primary shadows. Emergency lights and ordinary fills alone cannot trigger a primary shadow query. Window and outdoor fills retain their dedicated visibility path.
 
 Check `DXR light grid` alongside the 300-frame GPU timing report. With a fixed camera and fixed lamp order, change a lit lamp from red to blue. Its shading and lighting history must respond even when the shared grid can reuse its masks. Check a dense cell with at least 64 scene lights and switch the last lit source in a tree leaf off and back on. The dense mask must recover that leaf. Moving a lamp, changing its radius or steering a spotlight must still refresh coverage. Compare with shared masks disabled using performance bit 512.

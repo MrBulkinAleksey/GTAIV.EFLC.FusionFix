@@ -2392,7 +2392,7 @@ export namespace Upscaler
         IDirect3DTexture9* RtReflection = nullptr; // A16B16G16R16F output from helper, optional
         IDirect3DTexture9* RtGlassReflection = nullptr; // half render size output from helper, optional
         IDirect3DTexture9* RtGlassSceneColor = nullptr; // lit opaque HDR scene, optional
-        IDirect3DTexture9* RtSsr = nullptr;        // A16B16G16R16F half-res raw SSR trace, optional
+        IDirect3DTexture9* RtSsr = nullptr;        // A16B16G16R16F half-res SSR coverage guide, optional
         uint32_t Width = 0;           // render size of the inputs
         uint32_t Height = 0;
         uint32_t OutputWidth = 0;     // size of Output, 0 for the render size

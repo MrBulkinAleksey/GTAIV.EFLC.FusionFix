@@ -1076,6 +1076,36 @@ float4 MarchDepth_PS(float2 uv : TEXCOORD0) : COLOR0
     return DecodeDepth(min(min(a, b), min(c, d)));
 }
 
+// The helper skips a full-resolution DXR pixel based on the alpha of
+// its half-size guide cell. Averaging confidence can hide an SSR miss.
+float TraceConfidence(float2 uv)
+{
+    return tex2Dlod(SSRResultTex, float4(uv, 0, 0)).a;
+}
+
+float4 SSRGuide_PS(float2 vPos : VPOS) : COLOR0
+{
+    float2 stepUV = vec2RayReflectionInvSize;
+    float2 uv = (floor(vPos) * 2.0 + 0.5) * stepUV;
+    float2 dx = float2(stepUV.x, 0.0);
+    float2 dy = float2(0.0, stepUV.y);
+    float confidence = min(min(TraceConfidence(uv), TraceConfidence(uv + dx)),
+                           min(TraceConfidence(uv + dy), TraceConfidence(uv + stepUV)));
+
+    // SsrGuideAxis clamps the unpaired last pixel into the last cell.
+    // The third sample belongs here only if the fourth lies off screen.
+    float2 third = uv + 2.0 * stepUV;
+    bool extraX = third.x < 1.0 && third.x + stepUV.x > 1.0;
+    bool extraY = third.y < 1.0 && third.y + stepUV.y > 1.0;
+    [branch] if (extraX)
+        confidence = min(confidence, min(TraceConfidence(uv + 2.0 * dx), TraceConfidence(third - dy)));
+    [branch] if (extraY)
+        confidence = min(confidence, min(TraceConfidence(uv + 2.0 * dy), TraceConfidence(third - dx)));
+    [branch] if (extraX && extraY)
+        confidence = min(confidence, TraceConfidence(third));
+    return float4(0.0, 0.0, 0.0, confidence);
+}
+
 // Depth is stored in alpha. Filter colour only over the same pane so
 // neither the clear background nor a second window bleeds across its edge.
 float4 PaneTap(float2 uv, float depth, float tolerance)
@@ -2746,6 +2776,11 @@ technique SSR
     {
         VertexShader = compile vs_3_0 FullscreenQuadVS();
         PixelShader = compile ps_3_0 VehicleGlass_PS();
+    }
+    pass Coverage
+    {
+        VertexShader = compile vs_3_0 FullscreenQuadVS();
+        PixelShader = compile ps_3_0 SSRGuide_PS();
     }
 }
 

@@ -5863,6 +5863,37 @@ TEST(scene_resolve_activity_matches_all_owner_footprints_including_halo)
         }
 }
 
+TEST(full_size_ssr_guide_covers_every_pixel_the_helper_can_skip)
+{
+    using DxrReflections::SsrGuideAxis;
+    // Match SSRGuide_PS point sample positions against the helper's
+    // integer lookup, including a one-pixel image and a 3x3 last cell.
+    for (unsigned extent : {1u,2u,3u,4u,5u,7u,8u,9u,533u,853u,1280u,1919u,3840u,8191u})
+    {
+        const float step = 1.f / extent;
+        const unsigned cells = (std::max)(1u, extent / 2);
+        unsigned visited = 0;
+        for (unsigned cell = 0; cell < cells; ++cell)
+        {
+            const float uv = (2.f * cell + 0.5f) * step;
+            const float third = uv + 2.f * step;
+            const bool extra = third < 1.f && third + step > 1.f;
+            const unsigned count = extra ? 3u : 2u;
+            for (unsigned i = 0; i < count; ++i)
+            {
+                const auto x = (std::min)(extent - 1, unsigned((uv + i * step) * extent));
+                CHECK(SsrGuideAxis(x,extent) == cell);
+                if (extent > 1 || !i)
+                {
+                    CHECK(x == visited);
+                    ++visited;
+                }
+            }
+        }
+        CHECK(visited == extent);
+    }
+}
+
 TEST(ssr_shared_halo_matches_the_active_guide_at_odd_edges)
 {
     using namespace DxrReflections;

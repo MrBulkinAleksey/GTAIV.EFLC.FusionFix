@@ -336,10 +336,11 @@ export void RenderScreenSpaceReflections()
         const float stamp[] = { float(frame & 2047u), float((frame >> 11) & 2047u), float(frame >> 22) };
         effect->SetFloatArray(h.rayFrameStamp, stamp, 3);
     }
+    bool hasRayGrid = false;
     if (h.vec2RayReflectionInvSize)
     {
         const float invSize[2] = { 1.0f / (std::max)(width, 1.0f), 1.0f / (std::max)(height, 1.0f) };
-        effect->SetFloatArray(h.vec2RayReflectionInvSize, invSize, 2);
+        hasRayGrid = SUCCEEDED(effect->SetFloatArray(h.vec2RayReflectionInvSize, invSize, 2));
     }
 
     UINT passes = 0;
@@ -402,10 +403,6 @@ export void RenderScreenSpaceReflections()
             if (traceOk && canTraceGlass) R.vehicleGlassRequestFrame = FrameHistory::Frame();
             effect->SetTexture(h.vehicleGlassTex, nullptr);
             ProfilerMark(pDevice, kProfSSRTrace, false);
-            if (traceOk && rtOn && (half || (targets[Layout::HalfGuide].surface &&
-                SUCCEEDED(pDevice->StretchRect(targets[Layout::Trace].surface, nullptr, targets[Layout::HalfGuide].surface,
-                    nullptr, D3DTEXF_LINEAR)))))
-                work.guideFrame = FrameHistory::Frame();
             if (gate && !distances)
             {
                 neighbours = false;
@@ -420,7 +417,21 @@ export void RenderScreenSpaceReflections()
             effect->SetTexture(h.MarchDepthTex2D, nullptr);
         }
 
-        effect->SetTexture(h.SSRResultTex2D, trace);
+        const bool boundTrace = SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, trace));
+        if (ssrOn && traceOk && rtOn)
+        {
+            // Half-size SSR already has one confidence per guide cell.
+            // Full-size SSR needs the minimum across all covered pixels.
+            bool ready = half;
+            if (!half && boundTrace && hasRayGrid && targets[Layout::HalfGuide].surface)
+            {
+                const auto guide = work.layout.size[Layout::HalfGuide];
+                screenQuad = ScreenQuad::Full(float(guide.width), float(guide.height));
+                ready = draw(6, targets[Layout::HalfGuide].surface);
+                screenQuad = ScreenQuad::Full(width, height);
+            }
+            if (ready) work.guideFrame = FrameHistory::Frame();
+        }
         IDirect3DTexture9* fill = nullptr;
         if (fillEnabled && traceOk && (R.fSSRFallback > 0.0f || neighbours))
         {
