@@ -386,16 +386,30 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     const float3 forward = dist > 1e-5 ? relativePos / dist : float3(0.0, 1.0, 0.0);
 
     const float3 normal = ReceiverNormal(receiver,FacingGBufferNormal(pixel,relativePos));
-    const float4 material = gbufferSpecular[pixel];
     const uint roughnessByte = ReceiverRoughnessByte(receiver);
     const float rough = float(roughnessByte) / 255.0;
 
     ReflectionHistoryTap history = (ReflectionHistoryTap)0;
     uint tileRate = 0u;
     const bool vehicle = (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u;
+    const bool paint = dist < 35.0 && vehicle;
+    const bool mirror = rough <= 0.055 || (paint && SupportsSharpLayer(rough));
+    const bool scatter = !mirror && (flags & FlagRoughRays) && rough > 0.06;
+    const bool schedule = (flags & FlagHistoryValid) && ((flags & FlagAdaptive) || budgetPressure > 0.0);
+    // Classify already packed the effective roughness. Only the adaptive
+    // budget and the vehicle coat still need the host's raw material.
+    float4 material = 0.0;
+    [branch] if (schedule || (vehicle && scatter)) material = gbufferSpecular[pixel];
+
     bool followEmitter = false;
     int skip = IsCheckerSkipped(id.xy, rough) ? 1 : (IsRoughSkipped(id.xy, rough) ? 2 : 0);
-    if ((flags & FlagAdaptive) != 0u || budgetPressure > 0.0)
+    if (!(flags & FlagHistoryValid))
+    {
+        // Every adaptive ray is urgent on a cut. Pressure alone keeps
+        // the fixed sampling lattice. Neither case needs a wave budget.
+        if (flags & FlagAdaptive) skip = 0;
+    }
+    else if (schedule)
     {
         history = ProjectReflectionReceiver(relativePos);
         const float2 previousPixel = history.pixel;
@@ -479,7 +493,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         // Rotate a fine sample through the sparse lattice while retaining the fixed anchor.
         if (skip == 4 && refresh) skip = 0;
     }
-    else if (skip != 0 && (flags & FlagHistoryValid))
+    else if (skip != 0)
     {
         // Fixed checkerboard has no receiver reprojection. Refresh smoke
         // and mixed glows as well as lenses before filling from bodywork.
@@ -490,8 +504,6 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     }
     // Use one deterministic centre sample on nearby mirror lobes. Retain
     // the adaptive checkerboard when the frame is already over budget.
-    const bool paint = dist < 35.0 && vehicle;
-    const bool mirror = rough <= 0.055 || (paint && SupportsSharpLayer(rough));
     if (mirror && dist < 18.0 && budgetPressure < 0.5) skip = 0;
     if (!(qualityFlags & DisablePaintGlassSky) && paint && mirror && dist < 4.0) skip = 0;
     if (skip != 0)
@@ -525,7 +537,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     }
     else if (!mirror) shading = ReflectionNormal(pixel, normal);
     float3 reflDir = reflect(forward, shading);
-    if (!mirror && (flags & FlagRoughRays) && rough > 0.06)
+    if (scatter)
     {
         uint state = Hash(id.x + id.y * renderSize.x + frame * 0x9e3779b9u);
         const float angle = Random(state) * 6.2831853;
