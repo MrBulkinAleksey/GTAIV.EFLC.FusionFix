@@ -609,6 +609,32 @@ DXR_SHARED DXR_UINT ResolveOwners(DXR_UINT x, DXR_UINT y)
     return (columns * 0x1111u) & rows;
 }
 
+// SSR uses floor(extent/2), unlike the lighting grid. Clamp the
+// centre before adding a neighbour or offsetting into the shared tile.
+DXR_SHARED DXR_UINT SsrGuideAxis(DXR_UINT pixel, DXR_UINT extent)
+{
+    const DXR_UINT size = extent > 1u ? extent >> 1u : 1u;
+    const DXR_UINT coord = pixel >> 1u;
+    return coord < size ? coord : size - 1u;
+}
+
+DXR_SHARED DXR_UINT SsrTileAxis(DXR_UINT pixel, DXR_UINT extent)
+{
+    return SsrGuideAxis(pixel,extent) - SsrGuideAxis(pixel & ~7u,extent);
+}
+
+// On an odd axis the bilinear footprint shifts left by up to half
+// a texel. At the final pixel both taps clamp to the same edge.
+DXR_SHARED int SsrGuideStep(DXR_UINT pixel, DXR_UINT extent)
+{
+    if (extent & 1u)
+    {
+        if (pixel + 1u == extent) return 0;
+        if (pixel >= (extent >> 1u)) return -1;
+    }
+    return (pixel & 1u) ? 1 : -1;
+}
+
 // Return the row-major pixel inside an 8x8 group. Pack all sixteen
 // lighting owners together, starting with the four plane witnesses.
 DXR_SHARED DXR_UINT ClassifyPixel(DXR_UINT lane, DXR_UINT phase)

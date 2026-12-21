@@ -423,7 +423,7 @@ Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in 
 | 32 | Variable water film on reflected surfaces | Stop the rain and compare drying across pavement and moving paint. |
 | 64 | Spreading tracks and additional blast foam | Turn a fast boat, then inspect the old trajectory and a nearby explosion. Compare from the same distance. |
 | 128 | Static triangle lighting cache | Turn away from a matte building on a wet street. Check the reflected wall and shadows from passing traffic. |
-| 256 | Shared SSR coverage and confident boundary skips | Enable tile classification and SSR. Slowly turn past a car window and a puddle edge. |
+| 256 | Shared SSR coverage and confident boundary skips | Enable tile classification and SSR. Slowly turn past a car window and a puddle edge. At 853 × 533 and 857 × 537 check the last column and row against the direct path, including a one-pixel tile at the border. |
 | 512 | Additional 4 × 4 sampling | Use adaptive rays and tiles under budget pressure. Look at distant rough surfaces and silhouettes. |
 | 1024 | Main TLAS compaction | Keep specialised TLAS and GPU gathering enabled. Compare main instance counts, TLAS time and trace time by shop windows and vehicle lights. |
 | 2048 | Earlier use of distant parent meshes | Under effect pressure, turn past buildings just outside the original view. Allow the static scene to refresh. |

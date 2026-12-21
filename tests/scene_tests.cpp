@@ -3755,6 +3755,30 @@ TEST(scene_resolve_activity_matches_all_owner_footprints_including_halo)
         }
 }
 
+TEST(ssr_shared_halo_matches_the_active_guide_at_odd_edges)
+{
+    using namespace DxrReflections;
+    for (unsigned extent : {1u,2u,3u,7u,8u,9u,11u,13u,15u,17u,533u,853u,1280u,1919u})
+    {
+        const int size = (std::max)(1,int(extent/2));
+        const auto clamp = [size](int x) { return std::clamp(x,0,size-1); };
+        for (unsigned x = 0; x < extent; ++x)
+        {
+            const int start = int(SsrGuideAxis(x & ~7u,extent));
+            const int local = int(SsrTileAxis(x,extent));
+            const int centre = clamp(int(x/2));
+            CHECK(local >= 0 && local < 4);
+            for (int step : {-1,0,1})
+                CHECK(clamp(start+local+step) == clamp(centre+step));
+            // Compare against the actual bilinear footprint at the pixel centre.
+            const double projected = (double(x)+0.5)*size/extent - 0.5;
+            const int other = clamp(centre + SsrGuideStep(x,extent));
+            for (int tap : {clamp(int(std::floor(projected))),clamp(int(std::ceil(projected)))})
+                CHECK(tap == centre || tap == other);
+        }
+    }
+}
+
 TEST(scene_classification_visits_each_pixel_and_groups_lighting_owners)
 {
     for (unsigned phase = 0; phase < 4; ++phase)

@@ -74,7 +74,7 @@ groupshared float ssrTile[36];
 bool SharedSsrSkip(uint2 p)
 {
     // One 4x4 half-resolution tile with a one-texel guard band.
-    uint2 q = (p & 7u) >> 1u;
+    uint2 q = uint2(SsrTileAxis(p.x,renderSize.x),SsrTileAxis(p.y,renderSize.y));
     int k = 7 + int(q.x + 6u*q.y);
     float center = ssrTile[k];
     if (center < 0.85) return false;
@@ -85,8 +85,8 @@ bool SharedSsrSkip(uint2 p)
     // zero-DXR threshold in SSR.fx, including the diagonal.
     if (center < 0.97 || rim < 0.65 || !(flags & FlagHistoryValid) || !(passOptions.w & HasMaterialGuide))
         return false;
-    int dx = (p.x & 1u) ? 1 : -1;
-    int dy = (p.y & 1u) ? 6 : -6;
+    int dx = SsrGuideStep(p.x,renderSize.x);
+    int dy = 6 * SsrGuideStep(p.y,renderSize.y);
     if (min(ssrTile[k+dx+dy],min(ssrTile[k+dx],ssrTile[k+dy])) < 0.92) return false;
     if ((uint(materialId[p]*255.0+0.5) & 7u) == 2u || reflectionGuide[p].w < 0.0) return false;
     CountEvent(55);
@@ -115,7 +115,8 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
             uint w,h;
             ssrTrace.GetDimensions(w,h);
             int2 hi = int2(min(uint2(w,h),max(renderSize/2u,1u)))-1;
-            int2 tap = int2(group.xy*4u + uint2(lane%6u,lane/6u))-1;
+            uint2 start = uint2(SsrGuideAxis(group.x*8u,renderSize.x),SsrGuideAxis(group.y*8u,renderSize.y));
+            int2 tap = int2(start + uint2(lane%6u,lane/6u))-1;
             ssrTile[lane] = all(hi >= 0) ? ssrTrace[clamp(tap,0,hi)].a : 0.0;
         }
     }
