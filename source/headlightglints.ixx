@@ -117,7 +117,7 @@ export void RenderHeadlightGlints(IDirect3DDevice9* pDevice)
     const D3DXVECTOR4 projInfo = ProjInfo(proj, width, height);
     effect->SetVector(effect->GetParameterByName(nullptr, "vec4ProjInfo"), &projInfo);
     effect->SetFloat(effect->GetParameterByName(nullptr, "fNearPlane"), vp->mNearClip);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fFarDivNear"), vp->mFarClip / vp->mNearClip);
+    effect->SetFloat(effect->GetParameterByName(nullptr, "fLogDepthRange"), FrameHistory::LogDepthRange(vp->mNearClip, vp->mFarClip));
     {
         D3DXVECTOR4 toView[3];
         WorldToViewRows(vp, toView);

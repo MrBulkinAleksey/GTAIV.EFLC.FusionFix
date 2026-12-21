@@ -6,6 +6,14 @@
 
 namespace RenderScene
 {
+    // Shaders decode raw depth with nearClip * exp2(raw * range).
+    inline float ComputeLogDepthRange(float nearClip, float farClip)
+    {
+        if (!(nearClip > 0.f && farClip > nearClip)) return 0.f;
+        const float ratio = farClip / nearClip;
+        return std::isfinite(ratio) ? std::log2(ratio) : 0.f;
+    }
+
     // One axis of the 3x3 Gaussian reconstruction kernel. Subtract the
     // nearest tap's squared distance before exponentiating. The common
     // jitter squared term cancels, and one weight is always exactly one.

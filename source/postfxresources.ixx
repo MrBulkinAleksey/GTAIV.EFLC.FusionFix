@@ -381,7 +381,7 @@ public:
         D3DXHANDLE fDenoiseRadius, fDenoiseSSROnly, techSSRDenoise, fPassThinObjects, fStepJitter, fTowardCamera, fReflectionBlur, fDistanceFade, fFallback, fNeighbourFill, fFillMinDistance, fSpreadRadius, fVehicleScale;
         D3DXHANDLE vec4SunView, fCSLength, fCSThickness, fCSMaxViewDistance, fCSIntensity, fCSGrassGloss, techContactShadows;
         D3DXHANDLE techContactTemporal, vec2NoiseOffset, techContactUpsample;
-        D3DXHANDLE vec2InvViewportSize, fNearPlane, fFarDivNear, vec4ProjInfo;
+        D3DXHANDLE vec2InvViewportSize, fNearPlane, fLogDepthRange, vec4ProjInfo;
         D3DXHANDLE fMaxDistance, fThickness, fEdgeFade, fIntensity;
         D3DXHANDLE vec4ViewToPrevClip, fGlossBoost, fGlossCutoff, fWetness, fWetGroundBoost;
         D3DXHANDLE vec4WaterPlane, fWaterIntensity, fWaterBlur;
@@ -1382,7 +1382,7 @@ public:
 
         D3DXHANDLE vec2InvViewportSize;
         D3DXHANDLE fNearPlane;
-        D3DXHANDLE fFarDivNear;
+        D3DXHANDLE fLogDepthRange;
         D3DXHANDLE fRadius;
         D3DXHANDLE fBias;
         D3DXHANDLE fIntensity;
@@ -1663,7 +1663,7 @@ public:
                     *handle = AOEffect->GetParameterByName(nullptr, name);
                 AOEffectHandles.vec2InvViewportSize = AOEffect->GetParameterByName(nullptr, "vec2InvViewportSize");
                 AOEffectHandles.fNearPlane = AOEffect->GetParameterByName(nullptr, "fNearPlane");
-                AOEffectHandles.fFarDivNear = AOEffect->GetParameterByName(nullptr, "fFarDivNear");
+                AOEffectHandles.fLogDepthRange = AOEffect->GetParameterByName(nullptr, "fLogDepthRange");
                 AOEffectHandles.fRadius = AOEffect->GetParameterByName(nullptr, "fRadius");
                 AOEffectHandles.fBias = AOEffect->GetParameterByName(nullptr, "fBias");
                 AOEffectHandles.fIntensity = AOEffect->GetParameterByName(nullptr, "fIntensity");
@@ -1708,7 +1708,7 @@ public:
                 h.SurfaceTex2D = SSREffect->GetParameterByName(nullptr, "SurfaceTex2D");
                 h.vec2InvViewportSize = SSREffect->GetParameterByName(nullptr, "vec2InvViewportSize");
                 h.fNearPlane = SSREffect->GetParameterByName(nullptr, "fNearPlane");
-                h.fFarDivNear = SSREffect->GetParameterByName(nullptr, "fFarDivNear");
+                h.fLogDepthRange = SSREffect->GetParameterByName(nullptr, "fLogDepthRange");
                 h.vec4ProjInfo = SSREffect->GetParameterByName(nullptr, "vec4ProjInfo");
                 h.fMaxDistance = SSREffect->GetParameterByName(nullptr, "fMaxDistance");
                 h.fThickness = SSREffect->GetParameterByName(nullptr, "fThickness");

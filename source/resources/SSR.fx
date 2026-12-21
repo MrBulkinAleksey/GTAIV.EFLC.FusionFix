@@ -286,7 +286,7 @@ sampler2D RayReflectionsTex
 
 uniform float2 vec2InvViewportSize;
 uniform float fNearPlane;
-uniform float fFarDivNear;
+uniform float fLogDepthRange;
 uniform float4 vec4ProjInfo;
 
 uniform float4 vec4ViewToPrevClip[4];
@@ -295,7 +295,7 @@ uniform float4 vec4ViewToPrevClip[4];
 uniform float fUseMotion;
 uniform float2 vec2MotionJitter;
 uniform float fUsePrevDepth; // 1 when PrevDepthTex holds the depth HistoryTex was taken with
-uniform float2 vec2PrevDepthRange; // fNearPlane and fFarDivNear of the scene PrevDepthTex was drawn in, see PrevLinearDepth
+uniform float2 vec2PrevDepthRange; // fNearPlane and fLogDepthRange of the scene PrevDepthTex was drawn in, see PrevLinearDepth
 
 uniform float fMaxDistance;     // world units to march before giving up
 uniform float fThickness;       // how deep behind a surface still counts as a hit
@@ -427,7 +427,7 @@ float3 SampleHistoryBlurred(float2 uv, float radiusPixels)
 
 float DecodeDepth(float rawDepth)
 {
-    return pow(fFarDivNear, rawDepth) * fNearPlane;
+    return exp2(fLogDepthRange * rawDepth) * fNearPlane;
 }
 
 float LinearDepth(float2 uv)
@@ -440,7 +440,7 @@ float LinearDepth(float2 uv)
 // frame's, the depth of every surface differed from last frame's, which dropped every history.
 float PrevLinearDepth(float2 uv)
 {
-    return pow(vec2PrevDepthRange.y, tex2Dlod(PrevDepthTex, float4(uv, 0, 0)).r) * vec2PrevDepthRange.x;
+    return exp2(vec2PrevDepthRange.y * tex2Dlod(PrevDepthTex, float4(uv, 0, 0)).r) * vec2PrevDepthRange.x;
 }
 
 float3 ReconstructViewPos(float2 S, float z)
@@ -1017,7 +1017,7 @@ float4 MarchDepth_PS(float2 uv : TEXCOORD0) : COLOR0
     float c = tex2Dlod(DepthTex, float4(uv + float2(r.x, -r.y), 0, 0)).r;
     float d = tex2Dlod(DepthTex, float4(uv + float2(-r.x, r.y), 0, 0)).r;
     // The log depth grows with the view depth, so its smallest is the nearest.
-    return pow(fFarDivNear, min(min(a, b), min(c, d))) * fNearPlane;
+    return DecodeDepth(min(min(a, b), min(c, d)));
 }
 
 // Depth is stored in alpha. Filter colour only over the same pane so

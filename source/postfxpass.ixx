@@ -190,7 +190,7 @@ namespace PostFxPass
     // pause menu, was the wrapper dropping textures it had on record (SetTextureBoth), not this map.
 
     // The same holds for the float constants: with the ones D3DX left, SSGI's accumulation decoded the right depth
-    // (6.1 m) as 15.3 m through fNearPlane and fFarDivNear while vec2PrevDepthRange, in another register, came through.
+    // (6.1 m) as 15.3 m through fNearPlane and fLogDepthRange while vec2PrevDepthRange, in another register, came through.
     // Each float constant of the shader is written from its parameter, a register per vector or array element.
     export struct EffectConstant
     {
@@ -565,12 +565,12 @@ namespace PostFxPass
         effect->SetVector(h.vec4ProjInfo, &projInfo);
     }
 
-    // fNearPlane and fFarDivNear, for linear depth from the depth buffer.
+    // fNearPlane and fLogDepthRange, for linear depth from the depth buffer.
     export template <typename Handles>
     void SetDepthRange(ID3DXEffect* effect, const Handles& h, float nearClip, float farClip)
     {
         effect->SetFloat(h.fNearPlane, nearClip);
-        effect->SetFloat(h.fFarDivNear, farClip / nearClip);
+        effect->SetFloat(h.fLogDepthRange, FrameHistory::LogDepthRange(nearClip, farClip));
     }
 
     // The fog pass replaces this depth partway through the frame. Only
@@ -584,7 +584,7 @@ namespace PostFxPass
         auto* depth = valid && R.PreAlphaDepthCopyRT ? R.PreAlphaDepthCopyRT->mD3DTexture : nullptr;
         effect->SetTexture(h.PrevDepthTex2D, depth);
         effect->SetFloat(h.fUsePrevDepth, depth ? 1.0f : 0.0f);
-        const float range[] = { camera.Near, camera.Near > 0.0f ? camera.Far / camera.Near : 1.0f };
+        const float range[] = { camera.Near, camera.LogDepthRange };
         effect->SetFloatArray(h.vec2PrevDepthRange, range, 2);
     }
 

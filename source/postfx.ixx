@@ -824,7 +824,7 @@ private:
             if (FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fOccluders"), float(occluders)))) return;
         }
         if (FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fNearPlane"), camera.Near)) ||
-            FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fFarDivNear"), camera.Far / camera.Near)) ||
+            FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fLogDepthRange"), camera.LogDepthRange)) ||
             FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fNothing"), 1.0e9f)))
             return;
 

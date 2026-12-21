@@ -142,7 +142,7 @@ export void RenderWetGround(IDirect3DDevice9* pDevice)
     const D3DXVECTOR4 projInfo = ProjInfo(proj, width, height);
     effect->SetVector(effect->GetParameterByName(nullptr, "vec4ProjInfo"), &projInfo);
     effect->SetFloat(effect->GetParameterByName(nullptr, "fNearPlane"), vp->mNearClip);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fFarDivNear"), vp->mFarClip / vp->mNearClip);
+    effect->SetFloat(effect->GetParameterByName(nullptr, "fLogDepthRange"), FrameHistory::LogDepthRange(vp->mNearClip, vp->mFarClip));
     {
         const D3DXMATRIX& viewInv = *(const D3DXMATRIX*)vp->mViewInverseMatrix;
         D3DXVECTOR4 toView[3];

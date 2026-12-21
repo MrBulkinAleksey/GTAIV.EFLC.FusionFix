@@ -26,7 +26,7 @@ float4 vec4TrackGrid;
 float2 vec2WetPixel;
 float4 vec4ProjInfo;
 float fNearPlane;
-float fFarDivNear;
+float fLogDepthRange;
 // View to world rows, the camera's position in w.
 float4 vec4WorldX;
 float4 vec4WorldY;
@@ -74,7 +74,7 @@ float BasinHeight(float2 uv, float2 offset, float3 view, float3 centre)
 {
     float raw = tex2Dlod(DepthTex, float4(uv + offset * vec2WetPixel, 0, 0)).r;
     float3 v = view + float3(offset * vec4ProjInfo.xy, 0.0);
-    float3 delta = v * (pow(abs(fFarDivNear), raw) * fNearPlane) - centre;
+    float3 delta = v * (exp2(fLogDepthRange * raw) * fNearPlane) - centre;
     float rise = dot(delta, vec4WorldZ.xyz);
     return rise * (1.0 - smoothstep(0.06, 0.16, abs(rise))) * (1.0 - smoothstep(0.6, 1.4, length(delta)));
 }
@@ -88,7 +88,7 @@ Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
     o.specular = tex2D(SpecularTex, uv);
 
     float raw = tex2D(DepthTex, uv).r;
-    float z = pow(abs(fFarDivNear), raw) * fNearPlane;
+    float z = exp2(fLogDepthRange * raw) * fNearPlane;
     float3 v = float3((vpos + 0.5) * vec4ProjInfo.xy + vec4ProjInfo.zw, 1.0);
     // Evaluate derivatives before the divergent material and sky exits.
     // Camera-relative coordinates retain precision on distant streets.

@@ -62,7 +62,7 @@ sampler2D SkyViewTex : register(s10);  // the physical sky's view of the sky (pb
 float2 vec2InvViewportSize;
 float4 vec4ProjInfo;
 float fNearPlane;
-float fFarDivNear;
+float fLogDepthRange;
 
 // The view's axes in world space (xyz of each row is a column of the view to world rotation) and the
 // camera position (w).
@@ -152,7 +152,7 @@ float SceneDistance(float2 uv, float rayScale)
     // history kept the gaps). CloudsComposite cuts the cloud off what is nearer at full size.
     float2 o = vec2DepthTexel * 0.5;
     float raw = max(RawToFar(tex2Dlod(DepthTex, float4(uv - o, 0, 0)).r), RawToFar(tex2Dlod(DepthTex, float4(uv + o, 0, 0)).r));
-    return raw < 1.0 ? pow(fFarDivNear, raw) * fNearPlane * rayScale : 1e9;
+    return raw < 1.0 ? exp2(fLogDepthRange * raw) * fNearPlane * rayScale : 1e9;
 }
 
 float3 ViewRay(float2 pixel)
@@ -930,7 +930,7 @@ float4 CloudsComposite_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
         float rayScale = length(dir);
         dir /= rayScale;
         float tEnter = LayerSpan(dir, vec4WorldZ.w, max(1.0 - dir.z * dir.z, 1e-6) / (2.0 * EARTH_RADIUS)).x;
-        if (pow(fFarDivNear, raw) * fNearPlane * rayScale < tEnter)
+        if (exp2(fLogDepthRange * raw) * fNearPlane * rayScale < tEnter)
             return float4(0.0, 0.0, 0.0, 1.0);
     }
     return tex2Dlod(CloudTex, float4(uv, 0, 0));

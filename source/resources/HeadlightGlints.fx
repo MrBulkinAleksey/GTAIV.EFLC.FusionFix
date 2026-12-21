@@ -20,7 +20,7 @@ sampler2D SpecularTex : register(s2); // _DEFERRED_GBUFFER_2_: specular intensit
 
 float4 vec4ProjInfo;
 float fNearPlane;
-float fFarDivNear;
+float fLogDepthRange;
 // View to world rows, the camera's position in w.
 float4 vec4WorldX;
 float4 vec4WorldY;
@@ -79,7 +79,7 @@ float4 Glints_PS(float2 vpos : VPOS) : COLOR0
     f.xy -= f.yz * 0.125;
     float3 N = normalize(g.xyz * 256.0 + f - 127.999992);
 
-    float z = pow(abs(fFarDivNear), raw) * fNearPlane;
+    float z = exp2(fLogDepthRange * raw) * fNearPlane;
     float3 v = float3((vpos + 0.5) * vec4ProjInfo.xy + vec4ProjInfo.zw, 1.0);
     float3 dir = float3(dot(v, vec4WorldX.xyz), dot(v, vec4WorldY.xyz), dot(v, vec4WorldZ.xyz));
     float3 P = float3(vec4WorldX.w, vec4WorldY.w, vec4WorldZ.w) + dir * z;

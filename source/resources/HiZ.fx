@@ -12,7 +12,7 @@ sampler2D MaterialTex : register(s1);  // First: _STENCIL_BUFFER_, the material 
 
 float2 vec2SrcSize;     // the source's size in texels
 float fNearPlane;
-float fFarDivNear;
+float fLogDepthRange;
 float fNothing;         // the depth of a pixel where nothing hides anything
 float fOccluders;       // a bit per material category 0..7 that hides what is behind it
 
@@ -43,7 +43,7 @@ float4 FirstDepth(float2 vpos, bool worldOnly)
             farthest = max(farthest, occludes ? depth : 2.0);
         }
     }
-    return float4(farthest > 1.5 ? fNothing : pow(fFarDivNear, farthest) * fNearPlane, 0.0, 0.0, 0.0);
+    return float4(farthest > 1.5 ? fNothing : exp2(fLogDepthRange * farthest) * fNearPlane, 0.0, 0.0, 0.0);
 }
 
 float4 First_PS(float2 vpos : VPOS) : COLOR0

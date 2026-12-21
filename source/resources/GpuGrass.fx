@@ -40,7 +40,7 @@ float4 vec4Green;       // the grass's colour in its greenest patches (the other
 float4 vec4Tip;         // what the blades turn to towards their tips
 float4 vec4Dry;         // dry blades and dry patches
 float fNearPlane;
-float fFarDivNear;
+float fLogDepthRange;
 // The bodies, three each: (centre xy, forward xy), (half length, half width, 1 / reach, strength), (the ground they
 // stand on, 1 for a helicopter's rotor, 0, 0); none with no strength
 #define kBodies 8
@@ -252,7 +252,7 @@ float3 CardPosition(VSInput input, Card b, float4 wind, float3 pressed)
 // `clip` with the log depth for its z (as z / w): what the pixel shader would write, interpolated per vertex
 float4 LogDepthClip(float4 clip, float bias)
 {
-    clip.z = (log2(max(clip.w / fNearPlane, 1.0)) / log2(fFarDivNear) - bias) * clip.w;
+    clip.z = (log2(max(clip.w / fNearPlane, 1.0)) / fLogDepthRange - bias) * clip.w;
     return clip;
 }
 
@@ -511,7 +511,7 @@ float4 GroundTintPS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
     [branch]
     if (raw <= 0.0 || raw >= 0.99999)
         return 1.0; // sky
-    float z = pow(abs(fFarDivNear), raw) * fNearPlane;
+    float z = exp2(fLogDepthRange * raw) * fNearPlane;
     [branch] if (z >= fTintRange) return 1.0;
     float id = floor(tex2Dlod(TintMaterialTex, float4(uv, 0, 0)).r * 255.0 + 0.4);
     float category = frac(id * 0.125) * 8.0;

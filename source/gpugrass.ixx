@@ -208,7 +208,7 @@ namespace GpuGrass
     IDirect3DTexture9* cardTexture = nullptr;
     struct Handles
     {
-        D3DXHANDLE technique, coverage, viewProj, wind, windDir, blade, eye, nearPlane, farDivNear, bodies, bend, sun;
+        D3DXHANDLE technique, coverage, viewProj, wind, windDir, blade, eye, nearPlane, logDepthRange, bodies, bend, sun;
         D3DXHANDLE motion, viewProjNoJitter, prevViewProj, windPrev, depthBias, edgeGrid, ditherFrame;
         D3DXHANDLE green, tip, dry;
         D3DXHANDLE groundTint, projInfo, worldX, worldY, worldZ, groundTintColour, tintAllow0, tintAllow1, tintRange;
@@ -997,7 +997,7 @@ namespace GpuGrass
                 h.bend = effect->GetParameterByName(nullptr, "vec4Bend");
                 h.sun = effect->GetParameterByName(nullptr, "vec4Sun");
                 h.nearPlane = effect->GetParameterByName(nullptr, "fNearPlane");
-                h.farDivNear = effect->GetParameterByName(nullptr, "fFarDivNear");
+                h.logDepthRange = effect->GetParameterByName(nullptr, "fLogDepthRange");
                 h.motion = effect->GetTechniqueByName("Motion");
                 h.viewProjNoJitter = effect->GetParameterByName(nullptr, "matViewProjNoJitter");
                 h.prevViewProj = effect->GetParameterByName(nullptr, "matPrevViewProj");
@@ -1191,7 +1191,7 @@ namespace GpuGrass
             effect->SetVector(h.worldZ, &worldZ);
         }
         effect->SetFloat(h.nearPlane, vp->mNearClip);
-        effect->SetFloat(h.farDivNear, vp->mFarClip / vp->mNearClip);
+        effect->SetFloat(h.logDepthRange, FrameHistory::LogDepthRange(vp->mNearClip, vp->mFarClip));
         const D3DXVECTOR4 edgeGrid(edgeOrigin[0], edgeOrigin[1], 1.0f / (kEdgeCell * kEdgeSide), 1.0f);
         effect->SetVector(h.edgeGrid, &edgeGrid);
         const D3DXVECTOR4 tint(kGroundTintColour[0], kGroundTintColour[1], kGroundTintColour[2], fGroundTint);
@@ -1609,7 +1609,7 @@ export namespace GpuGrass
         effect->SetVectorArray(h.bodies, bodyValues, kBodies * 3);
         effect->SetVector(h.bend, &bend);
         effect->SetFloat(h.nearPlane, camera.Near);
-        effect->SetFloat(h.farDivNear, camera.Far / camera.Near);
+        effect->SetFloat(h.logDepthRange, camera.LogDepthRange);
 
         auto* groundCopy = groundCopied ? R.wetCopies[0].texture : nullptr;
         bool drawn = ready && DrawBlades(pDevice, capture ? h.coverage : h.technique, groundCopy, count);

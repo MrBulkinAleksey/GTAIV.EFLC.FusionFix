@@ -755,8 +755,7 @@ public:
         camera.Height = static_cast<int32_t>(RenderScale::ToRenderHeight(static_cast<uint32_t>(viewport->mHeight)));
         camera.Near = viewport->mNearClip;
         camera.Far = viewport->mFarClip;
-        if (camera.Near > 0.0f && camera.Far > camera.Near && std::isfinite(camera.Far))
-            camera.LogDepthRange = std::log2(camera.Far / camera.Near);
+        camera.LogDepthRange = RenderScene::ComputeLogDepthRange(camera.Near, camera.Far);
         camera.FovY = viewport->mFov * 0.017453292f;
         const double verticalScale = std::abs(camera.Projection.m[1][1]);
         if (!(camera.FovY > 0.0f && camera.FovY < 3.14159265f) && verticalScale > 1e-8)

@@ -102,7 +102,7 @@ sampler2D AlbedoTex
 
 uniform float2 vec2InvViewportSize;
 uniform float fNearPlane;
-uniform float fFarDivNear;
+uniform float fLogDepthRange;
 uniform float fRadius;
 uniform float fBias;
 uniform float fIntensity;
@@ -120,7 +120,7 @@ uniform float4 vec4ViewToPrevClip[4];
 uniform float fUseMotion;
 uniform float2 vec2MotionJitter;
 uniform float fUsePrevDepth;
-uniform float2 vec2PrevDepthRange; // fNearPlane and fFarDivNear of the scene PrevDepthTex was drawn in
+uniform float2 vec2PrevDepthRange; // fNearPlane and fLogDepthRange of the scene PrevDepthTex was drawn in
 uniform float fTemporalBlend;      // share of last frame's GTAO kept
 // AmbientOcclusionHalfResolution: AOTexture is half the size of the screen OutputAO draws to, read back by
 // depth (see UpsampleAO); vec2AOTexelSize is its texel size.
@@ -152,7 +152,7 @@ static const float PI = 3.14159265;
 
 float LogDepthToViewZ(float logDepth)
 {
-    return pow(fFarDivNear, logDepth) * fNearPlane;
+    return exp2(fLogDepthRange * logDepth) * fNearPlane;
 }
 
 // Reconstruct view-space position from depth
@@ -474,7 +474,7 @@ float4 TemporalAO_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     [branch]
     if (fUsePrevDepth > 0.0 && checkDepth)
     {
-        float prevZ = pow(vec2PrevDepthRange.y, tex2Dlod(PrevDepthTex, float4(prevUV, 0, 0)).r) * vec2PrevDepthRange.x;
+        float prevZ = exp2(vec2PrevDepthRange.y * tex2Dlod(PrevDepthTex, float4(prevUV, 0, 0)).r) * vec2PrevDepthRange.x;
         if (abs(prevZ - clip.w) > 0.05 * clip.w + 0.1)
             return float4(current, 0, 0, 1);
     }

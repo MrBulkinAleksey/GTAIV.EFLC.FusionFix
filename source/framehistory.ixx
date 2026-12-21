@@ -2,6 +2,7 @@ module;
 
 #include <common.hxx>
 #include <d3dx9tex.h>
+#include "renderer/temporal_filter.hpp"
 
 export module framehistory;
 
@@ -30,6 +31,7 @@ export namespace FrameHistory
         float JitterPixels[2]{};            // how far the rendered content moved, in pixels (y down)
         float Near = 0.0f;
         float Far = 0.0f;
+        float LogDepthRange = 0.0f;
         int32_t Width = 0;
         int32_t Height = 0;
         uint32_t Frame = 0;
@@ -50,6 +52,7 @@ namespace FrameHistoryDetail
         to.JitterPixels[1] = from.JitterPixels[1];
         to.Near = from.Near;
         to.Far = from.Far;
+        to.LogDepthRange = from.LogDepthRange;
         to.Width = from.Width;
         to.Height = from.Height;
         to.Frame = from.Frame;
@@ -82,6 +85,15 @@ export namespace FrameHistory
     {
         FrameHistoryDetail::Update();
         return FrameHistoryDetail::current;
+    }
+
+    // Some effects use a saved viewport with different clip planes.
+    float LogDepthRange(float nearClip, float farClip)
+    {
+        const auto& camera = TemporalAA::CurrentCamera;
+        if (camera.Valid && camera.Near == nearClip && camera.Far == farClip)
+            return camera.LogDepthRange;
+        return RenderScene::ComputeLogDepthRange(nearClip, farClip);
     }
 
     // The camera of the scene before this one, Valid only if there was one

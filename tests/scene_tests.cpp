@@ -2315,6 +2315,26 @@ TEST(scene_screen_handoff_bridges_only_one_unfinished_evaluation)
     CHECK(RS::ScreenHandoff{}.Select(101,1,0,requested,true) == 0);
 }
 
+TEST(log_depth_matches_the_original_decode_across_camera_ranges)
+{
+    for (float nearClip : {0.01f, 0.15f, 1.f})
+    {
+        const float farClip = 4000.f;
+        const float range = RS::ComputeLogDepthRange(nearClip, farClip);
+        for (float raw : {0.f, 0.125f, 0.5f, 0.9f, 1.f})
+        {
+            const double reference = nearClip * std::pow(double(farClip) / nearClip, double(raw));
+            const float decoded = nearClip * std::exp2(raw * range);
+            CHECK(std::abs(decoded - reference) <= 0.000003 * reference);
+        }
+    }
+    CHECK(RS::ComputeLogDepthRange(0.f, 100.f) == 0.f);
+    CHECK(RS::ComputeLogDepthRange(1.f, 1.f) == 0.f);
+    CHECK(RS::ComputeLogDepthRange(1.f, 0.5f) == 0.f);
+    CHECK(RS::ComputeLogDepthRange(1.f, std::numeric_limits<float>::infinity()) == 0.f);
+    CHECK(RS::ComputeLogDepthRange(std::numeric_limits<float>::quiet_NaN(), 10.f) == 0.f);
+}
+
 TEST(temporal_kernel_matches_normalized_gaussian_across_pixel_phases)
 {
     for (float j : {-1.25f, -0.5f, -0.125f, 0.f, 0.375f, 0.5f, 0.75f})
