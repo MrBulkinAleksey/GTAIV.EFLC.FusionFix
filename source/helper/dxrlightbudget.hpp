@@ -77,18 +77,18 @@ namespace DxrReflections
         return false;
     }
 
-    // Surface and fog spots use max(1.5 * (1 - d^2/r^2)^2 - 0.5, 0).
+    // Spots and ordinary point fills use max(1.5 * (1 - d^2/r^2)^2 - 0.5, 0).
     // The last nonzero distance is just below 0.651r. Paired sources
     // can shift horizontally in either direction, never in height.
     struct LightBounds
     {
         float reach, offset;
 
-        explicit LightBounds(const RenderScene::Light& lamp)
+        explicit LightBounds(const RenderScene::Light& lamp, bool refine = true)
         {
             const bool spot = (lamp.Flags & RenderScene::LightFlags::Spot) != 0;
             const float radius = lamp.InverseRadius > 0.f ? 1.f / lamp.InverseRadius : 1e20f;
-            reach = spot ? 0.651f * radius : radius;
+            reach = ShortLightBounds(lamp.Flags,refine) ? 0.651f * radius : radius;
             offset = spot ? (std::max)(0.f,lamp.HalfSpacing) : 0.f;
         }
 

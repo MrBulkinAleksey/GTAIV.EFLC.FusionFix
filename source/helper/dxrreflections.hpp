@@ -961,7 +961,7 @@ namespace DxrReflections
                 for (uint32_t i = 0; i < cb.lightCount; ++i)
                 {
                     const auto& l = frame->Lights[i];
-                    const LightBounds bounds(l);
+                    const LightBounds bounds(l, !(cb.qualityFlags & DisableClusterCulling));
                     uint32_t fogSlabs = 0;
                     if (fog.enabled && !(l.Flags & Protocol::LightFlags::Fill))
                     {

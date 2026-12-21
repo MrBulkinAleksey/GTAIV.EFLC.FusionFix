@@ -46,7 +46,7 @@ float3 FogAperturePower(LocalLight lamp, float3 delta)
     float d2 = dot(delta,delta);
     float distanceSq = d2 * lamp.inverseRadius * lamp.inverseRadius;
     float range = 1.0 - distanceSq;
-    if (d2 < 0.01 || range <= 0.0) return 0.0;
+    if (d2 < 0.01 || !InApertureRange(lamp.flags,range)) return 0.0;
     float3 l = delta * rsqrt(d2);
     float power = DirectAttenuation(lamp,l,l,RangeAttenuation(lamp,range));
     if (lamp.flags >> 22u)

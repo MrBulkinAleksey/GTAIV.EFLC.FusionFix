@@ -228,7 +228,6 @@ static const uint LightFlagVehicle = 4u;
 static const float TransientEmission = -2.0;
 static const uint LightFlagFixedSource = 512u;
 static const uint LightFlagOccludeFill = 1024u;
-static const uint LightFlagWrappedFill = 2048u;
 static const uint LightFlagAsymmetricBeam = 4096u;
 static const uint LightFlagDxrContact = 256u;
 #include "dxrinstance.hlsli"

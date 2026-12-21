@@ -394,6 +394,21 @@ static DXR_SHARED const DXR_UINT LightFlagFill = 2u;
 static DXR_SHARED const DXR_UINT LightFlagEmergency = 16u;
 static DXR_SHARED const DXR_UINT LightFlagWindow = 32u;
 static DXR_SHARED const DXR_UINT LightFlagOutdoorFill = 128u;
+static DXR_SHARED const DXR_UINT LightFlagWrappedFill = 2048u;
+
+// The clipped quadratic lobe vanishes at d^2/r^2 = 1 - sqrt(1/3).
+// Window and outdoor fills also feed separate visibility paths.
+DXR_SHARED bool ShortLightBounds(DXR_UINT kind, bool refine)
+{
+    const DXR_UINT fills = LightFlagFill | LightFlagWrappedFill | LightFlagWindow | LightFlagOutdoorFill;
+    return (kind & LightFlagSpot) || (refine && (kind & fills) == LightFlagFill);
+}
+
+// The range term is 1 - d^2/r^2. Round the threshold down for partial coverage.
+DXR_SHARED bool InApertureRange(DXR_UINT kind, float range)
+{
+    return range > ((kind & LightFlagSpot) ? 0.57735f : 0.0f);
+}
 
 DXR_SHARED bool PairedSpot(DXR_UINT kind, float halfSpacing, float horizontalSquared)
 {

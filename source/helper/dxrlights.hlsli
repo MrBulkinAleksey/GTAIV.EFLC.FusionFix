@@ -124,9 +124,7 @@ bool ReachesCluster(uint i, float3 center, float3 extent)
     float inv = lights[i].inverseRadius;
     const uint kind = lights[i].flags;
     const bool refine = !(qualityFlags & DisableClusterCulling);
-    const bool pointFill = refine && (kind & (LightFlagFill | LightFlagWrappedFill | LightFlagSpot |
-        (LightFlagWindow | LightFlagOutdoorFill))) == LightFlagFill;
-    float limit = ((kind & LightFlagSpot) || pointFill) ? 0.423 : 1.0001;
+    const float limit = ShortLightBounds(kind,refine) ? 0.423 : 1.0001;
     const float nearestSq = dot(d,d);
     if (nearestSq*inv*inv > limit) return false;
     // The largest axial projection and shortest distance bound the

@@ -3141,6 +3141,29 @@ TEST(scene_light_mask_bounds_preserve_spot_pairs_and_reject_unlit_corners)
     CHECK(!LightBounds(lamp).TouchesCell(-12.f-cutoff-0.7f,0.f));
 }
 
+TEST(scene_light_bounds_keep_wrapped_fills_and_separate_window_visibility)
+{
+    using namespace DxrReflections;
+    namespace L = RS::LightFlags;
+    RS::Light lamp{};
+    lamp.InverseRadius = 1.f / 40.f;
+    lamp.Flags = L::Fill;
+    const float cutoff = 40.f * std::sqrt(1.f - std::sqrt(1.f / 3.f));
+    const LightBounds ordinary(lamp);
+    CHECK(ordinary.reach > cutoff && ordinary.reach < cutoff + 0.1f);
+    CHECK(!ordinary.TouchesCell(12.f + 30.f, 0.f));
+    CHECK(LightBounds(lamp, false).TouchesCell(12.f + 30.f, 0.f));
+    for (auto bit : {L::WrappedFill, L::Window, L::OutdoorFill})
+    {
+        lamp.Flags = L::Fill | bit;
+        CHECK(LightBounds(lamp).TouchesCell(12.f + 40.f, 0.f));
+    }
+    CHECK(!InApertureRange(L::Spot, 0.57f));
+    CHECK(InApertureRange(L::Spot, std::sqrt(1.f / 3.f)));
+    CHECK(InApertureRange(0u, 0.01f));
+    CHECK(!InApertureRange(0u, 0.f));
+}
+
 TEST(scene_primary_cells_follow_submission_order_and_drop_stale_coverage)
 {
     namespace F = RS::LightFlags;
