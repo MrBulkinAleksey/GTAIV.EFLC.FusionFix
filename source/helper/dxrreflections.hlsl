@@ -886,11 +886,18 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, uint2 size, out 
     HitInfo hit;
     CountEvent(10);
     const bool solid = TraceMaterial(reflected, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, false, hit, true);
+    const float reach = solid ? hit.t : reflected.TMax;
+    float emissionDistance;
+    uint dynamicEmission;
+    const float4 emission = ReflectionEmission(reflected,reach,emissionDistance,dynamicEmission,EmitterCoverOwner(hit),ThinPaneMask);
+    if (debugView == 7u) return float4(emission.rgb, depthGlass);
+
     float3 light = 0.0;
     float confidence = 0.0;
-    if (solid)
+    // An opaque source hides the background. Diagnostic views still
+    // show the material or its lighting independently of the source.
+    [branch] if (solid && (emission.a > 0.0 || debugView))
     {
-        // Material views replace all lighting. View 7 only reads emission.
         if (!debugView || debugView == 6u)
         {
             const float3 hitPos = reflected.Origin + reflected.Direction * hit.t + hit.paneOffset;
@@ -898,10 +905,6 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, uint2 size, out 
         }
         else light = InspectHit(hit, light);
     }
-    float emissionDistance;
-    uint dynamicEmission;
-    const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission, EmitterCoverOwner(hit),ThinPaneMask);
-    if (debugView == 7u) return float4(emission.rgb, depthGlass);
     // Keep pane depth on a sky miss so the host can replace its environment
     // completely. The sky already includes air along the open segment.
     [branch] if (!solid && !debugView && emission.a > 0.0)
@@ -913,7 +916,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, uint2 size, out 
     [branch] if (solid || emissionDistance >= 0.0)
     {
         if (!debugView)
-            light = CompositeThroughPanes(reflected,solid ? hit.t : reflected.TMax,ThinPaneMask,
+            light = CompositeThroughPanes(reflected,reach,ThinPaneMask,
                 light,emission,emissionDistance,dynamicEmission,confidence);
         const float4 air = ReflectedAir(reflected, emissionDistance > 0.0 ? emissionDistance : hit.t);
         light = light * air.a + air.rgb;
