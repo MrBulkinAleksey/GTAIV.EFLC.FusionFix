@@ -350,6 +350,8 @@ Both paths limit pane intersections to five metres from the reflecting paint on 
 
 ## Reflection and water regression route
 
+Near wakes advance in 33 ms steps and swell in 100 ms steps. The CPU packs slopes when the field advances or shifts. Foam updates independently on new impulses. An inactive 96×96 grid uploads its 16-byte header. Two inactive grids therefore copy 32 bytes of wave data instead of 36,896. With a paused game clock, move the camera through whole grid cells on both axes. Wakes should stay aligned to the world and new rows should be clear.
+
 Use normal gameplay rendering and compare the same camera, weather, time and resolution. Capture both a still and a moving sequence. The experimental scene view has a separate composition path. Use the complete package, including the updated WetGround shader and helper.
 
 1. **Wet streets and vehicle glass.** Look along a flat, textured road in rain. Check the same puddle with SSR alone, DXR alone and both enabled. Look for holes on rough asphalt and reflections climbing walls. Repeat from the hood camera as another car crosses and turns. Follow its windows, brake lights and a scrolling sign in the paint. The geometric slope controls pooling. The material normal still affects reflections. Existing INIs override the new default of `WetPuddleRoughness = 0.04`.

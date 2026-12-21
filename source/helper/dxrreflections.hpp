@@ -1122,7 +1122,7 @@ namespace DxrReflections
 
                 const bool spray = simulateWaves && ripples.PrepareDetails(cb.eyePosition, cb.worldToClip);
                 if (simulateWaves)
-                    std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + DetailsOffset, &ripples.details, sizeof(ripples.details));
+                    ripples.UploadDetails(frameBytes + DetailsOffset,spray);
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + SceneExtrasOffset, &extras, sizeof(extras));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + MaterialsOffset,
                     &frame->Materials, sizeof(frame->Materials));
@@ -1201,8 +1201,7 @@ namespace DxrReflections
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));
                 if (simulateWaves)
-                    std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset + sizeof(frame->Fx),
-                        &ripples.surface, sizeof(ripples.surface));
+                    ripples.UploadSurface(effects + sizeof(frame->Fx));
                 DxrScene::Scene::VisibilityGrid visibility;
                 if (disabled & Protocol::PerfDisable::EmptySegments)
                 {

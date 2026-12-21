@@ -849,6 +849,58 @@ TEST(water_wakes_keep_a_fixed_cadence_after_the_last_hull_leaves)
     CHECK(!wrapped.reset && wrapped.sample);
 }
 
+TEST(wake_grid_retains_world_positions_across_shifts_and_substeps)
+{
+    using Field = RS::WaterWakeField;
+    auto layer = std::make_unique<Field>(false,0u);
+    const auto& grid = layer->grid;
+    layer->Centre(0.f,0.f);
+    layer->Advance(0u);
+    CHECK(grid.UploadBytes() == 16u);
+    layer->Push(0.f,0.f,0.06f,1.f);
+    layer->Advance(16u);
+    CHECK(grid.UploadBytes() == sizeof(Field::Grid));
+    CHECK(grid.slope[48*96+47] == 0x8080u);
+    uint32_t foam[288]{};
+    layer->UpdateFoam(foam);
+    CHECK((foam[24*6+3] & 15u) == 4u);
+    layer->Advance(33u);
+    const auto left = grid.slope[48*96+47];
+    CHECK((left & 255u) < 128u);
+    layer->Advance(49u);
+    CHECK(grid.slope[48*96+47] == left);
+    for (int dx : {2,-3,0})
+        for (int dy : {-2,0,3})
+        {
+            layer->Centre(dx*Field::Cell,dy*Field::Cell);
+            layer->Advance(50u);
+            CHECK(grid.origin[0] == (dx-48)*Field::Cell);
+            CHECK(grid.origin[1] == (dy-48)*Field::Cell);
+            CHECK(grid.slope[(48-dy)*96+47-dx] == left);
+        }
+    layer->Centre(192.f,0.f);
+    layer->Advance(51u);
+    CHECK(grid.slope[48*96+47] == 0x8080u);
+    layer->UpdateFoam(foam);
+    for (auto word : foam) CHECK(word == 0u);
+    layer->Advance(4500u);
+    CHECK(grid.UploadBytes() == 16u);
+    layer->Push(192.f,0.f,0.05f);
+    layer->Advance(4500u);
+    CHECK(grid.active && grid.slope[48*96+47] == 0x8080u);
+}
+
+TEST(wake_lifetime_can_end_exactly_at_clock_wrap)
+{
+    auto layer = std::make_unique<RS::WaterWakeField>(true,0u-22000u);
+    layer->Centre(0.f,0.f);
+    layer->Push(0.f,0.f,0.04f);
+    layer->Advance(0u-21900u);
+    CHECK(layer->grid.active == 1.f);
+    layer->Advance(0u);
+    CHECK(layer->grid.active == 0.f);
+}
+
 TEST(reflected_water_light_needs_a_nearby_sunlit_plane)
 {
     using DxrReflections::WaterBounceRange;
