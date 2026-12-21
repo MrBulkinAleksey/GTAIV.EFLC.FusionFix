@@ -1312,17 +1312,18 @@ public:
 
         static constexpr PostFxPass::RenderStateValue historyWrites[] = { { D3DRS_COLORWRITEENABLE1, 0x0F } };
         std::optional<PostFxPass::AppliedRenderStates<1>> history;
-        if (pass.history && (!history.emplace(device, historyWrites) || FAILED(device->SetRenderTarget(1, pass.history))))
+        if (pass.history && (!history.emplace(device, historyWrites, PostFxPass::StateScope::DirectDraw) ||
+            FAILED(device->SetRenderTarget(1, pass.history))))
             return false;
         for (const auto& input : inputs)
-            if (!PostFxPass::BindDataSampler(device, input.sampler, input.texture, input.filter)) return false;
+            if (!samplers.BindForDraw(input.sampler, input.texture, input.filter)) return false;
         if (FAILED(device->SetPixelShader(pass.shader)) ||
             (pass.registers && FAILED(device->SetPixelShaderConstantF(First, pass.constants, pass.registers))))
             return false;
 
         const auto draw = [&](const auto& states)
         {
-            PostFxPass::AppliedRenderStates applied(device, states);
+            PostFxPass::AppliedRenderStates applied(device, states, PostFxPass::StateScope::DirectDraw);
             if (!applied) return false;
             const bool previous = bInternalDraw;
             bInternalDraw = true;
@@ -1457,7 +1458,7 @@ public:
             desc.Format == D3DFMT_R32F && desc.MultiSampleType == D3DMULTISAMPLE_NONE)
         {
             static constexpr PostFxPass::RenderStateValue writeDepth[] = { { D3DRS_COLORWRITEENABLE2, 0x0F } };
-            PostFxPass::AppliedRenderStates writes(device, writeDepth);
+            PostFxPass::AppliedRenderStates writes(device, writeDepth, PostFxPass::StateScope::DirectDraw);
             if (writes && SUCCEEDED(device->SetRenderTarget(2, sceneDepth)))
             {
                 combined = draw(CameraMotionDepthPS);

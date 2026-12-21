@@ -71,7 +71,7 @@ export bool SharpenShownFrame(IDirect3DDevice9* device, IDirect3DTexture9* frame
     if (!unmasked) slots |= 1u << 4;
     if (!unmasked && !rendered) slots |= 1u << 3;
     SavedSamplerRange<2, 3> samplers(device, slots);
-    AppliedRenderStates renderStates(device, states);
+    AppliedRenderStates renderStates(device, states, StateScope::DirectDraw);
     SavedFrameTargets targets(device);
     const D3DVIEWPORT9 viewport{ 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
     if (!input || !samplers.saved || !shaders.saved || !constants.saved || !renderStates || !targets.DetachSecondary() ||
@@ -82,7 +82,7 @@ export bool SharpenShownFrame(IDirect3DDevice9* device, IDirect3DTexture9* frame
     {
         const DWORD slot = 2 + i;
         if (!(slots & (1u << slot))) continue;
-        if (!BindDataSampler(device, slot, textures[i], D3DTEXF_POINT)) return false;
+        if (!samplers.BindForDraw(slot, textures[i], D3DTEXF_POINT)) return false;
     }
 
     // scRGB uses 80 nits per unit. Set both CAS registers in one call.

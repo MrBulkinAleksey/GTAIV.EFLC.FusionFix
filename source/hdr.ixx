@@ -341,7 +341,7 @@ public:
         SavedShaders shaders(device);
         SavedPixelConstants<0, 1> savedConstants(device);
         SavedSamplerRange<0, 1> sampler(device);
-        AppliedRenderStates states(device, kSSRRenderStates);
+        AppliedRenderStates states(device, kSSRRenderStates, StateScope::DirectDraw);
         if (!input || !shaders.saved || !savedConstants.saved || !sampler.saved || !states) return false;
 
         float constants[4] = { float(desc.Width), float(desc.Height), 0.f, float(settings.gamma) };
@@ -354,7 +354,7 @@ public:
 
         D3DVIEWPORT9 viewport = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
         const bool drawn = SUCCEEDED(device->SetViewport(&viewport)) &&
-            BindDataSampler(device, 0, composite.texture, D3DTEXF_POINT) &&
+            sampler.BindForDraw(0, composite.texture, D3DTEXF_POINT) &&
             SUCCEEDED(device->SetPixelShader(shader)) && RageDirect3DDevice9::SetPixelConstantsBoth(device, 0, constants, 1) &&
             SUCCEEDED(device->SetVertexShader(nullptr)) && SUCCEEDED(device->SetFVF(kScreenVertexFVF)) &&
             SUCCEEDED(ScreenQuad::Full(float(desc.Width), float(desc.Height)).Draw(device));

@@ -202,6 +202,8 @@ namespace PostFxPass
         const DWORD slots;
         const DWORD volumeSlots;
         DWORD addressW[Count]{};
+        DWORD boundSlots = 0;
+        DWORD unchanged[Count]{};
 
         explicit SavedSamplerRange(IDirect3DDevice9* pDevice, DWORD mask = ~0u, DWORD volumes = 0)
             : device(pDevice), slots(mask), volumeSlots(volumes)
@@ -218,6 +220,35 @@ namespace PostFxPass
             }
         }
 
+        // For direct draws that own these slots until Restore. Always bind textures:
+        // a render target switch can unbind one after the snapshot. Only the first
+        // bind per slot can compare sampler states against the original snapshot.
+        bool BindForDraw(DWORD slot, IDirect3DBaseTexture9* texture, D3DTEXTUREFILTERTYPE filter)
+        {
+            if (!saved || slot - First >= Count) return false;
+            const DWORD i = slot - First;
+            const DWORD bit = 1u << (firstSlot + i);
+            if (!(slots & bit)) return false;
+            const bool firstBind = !(boundSlots & bit);
+            boundSlots |= bit;
+            if (!firstBind || device != RageDirect3DDevice9::GetRuntimeDevice())
+            {
+                unchanged[i] = 0;
+                return BindDataSampler(device, slot, texture, filter);
+            }
+            if (FAILED(device->SetTexture(slot, texture))) return false;
+            for (size_t j = 0; j < std::size(kSSRSamplerStates); ++j)
+            {
+                const auto [state, value] = kSSRSamplerStates[j];
+                const DWORD desired = (state == D3DSAMP_MINFILTER || state == D3DSAMP_MAGFILTER) ? DWORD(filter) : value;
+                if (states[i][j] == desired)
+                    unchanged[i] |= 1u << j;
+                else if (FAILED(device->SetSamplerState(slot, state, desired)))
+                    return false;
+            }
+            return true;
+        }
+
         // Some hooks resume a game draw before the saved texture references can be released.
         bool Restore()
         {
@@ -230,7 +261,8 @@ namespace PostFxPass
                 if (!(slots & bit)) continue;
                 if (volumeSlots & bit) ok &= SetSamplerStateBoth(device, First + i, D3DSAMP_ADDRESSW, addressW[i]);
                 for (size_t j = 0; j < std::size(kSSRSamplerStates); ++j)
-                    ok &= SetSamplerStateBoth(device, First + i, kSSRSamplerStates[j].state, states[i][j]);
+                    if (!(unchanged[i] & (1u << j)))
+                        ok &= SetSamplerStateBoth(device, First + i, kSSRSamplerStates[j].state, states[i][j]);
                 ok &= SetTextureBoth(device, First + i, textures[i]);
             }
             return ok;
@@ -363,17 +395,28 @@ namespace PostFxPass
 
     export using SavedFullscreenConstants = SavedPixelConstants<0, kPSConstCount>;
 
+    // Effects can overwrite even a matching state between setup and restore.
+    export enum class StateScope { Effect, DirectDraw };
+
     // Sets the render states of a table (kSSRRenderStates and the like) and puts back what they were on destruction.
     export template <size_t N>
     class AppliedRenderStates
     {
     public:
-        AppliedRenderStates(IDirect3DDevice9* device, const RenderStateValue (&states)[N]) : device(device), states(states)
+        AppliedRenderStates(IDirect3DDevice9* device, const RenderStateValue (&states)[N], StateScope scope = StateScope::Effect)
+            : device(device), states(states)
         {
+            const bool direct = scope == StateScope::DirectDraw && device == RageDirect3DDevice9::GetRuntimeDevice();
             for (size_t i = 0; i < N; ++i)
             {
-                valid[i] = SUCCEEDED(device->GetRenderState(states[i].state, &saved[i]));
-                if (!valid[i] || FAILED(device->SetRenderState(states[i].state, states[i].value))) ready = false;
+                if (FAILED(device->GetRenderState(states[i].state, &saved[i])))
+                {
+                    ready = false;
+                    continue;
+                }
+                if (direct && saved[i] == states[i].value) continue;
+                valid[i] = true;
+                if (FAILED(device->SetRenderState(states[i].state, states[i].value))) ready = false;
             }
         }
 
