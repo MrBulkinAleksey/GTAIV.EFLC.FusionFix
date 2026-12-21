@@ -377,9 +377,14 @@ public:
         auto desc = rage::OwnRenderTargetDesc(rage::GRCFMT_G16R16F);
         MotionRT = rage::CreateEmptyRenderTarget("TemporalMotion", width, height, 32, desc);
 
-        desc.mFormat = rage::GRCFMT_A16B16G16R16F;
-        HistoryRT[0] = rage::CreateEmptyRenderTarget("TemporalHistory0", width, height, 64, desc);
-        HistoryRT[1] = rage::CreateEmptyRenderTarget("TemporalHistory1", width, height, 64, desc);
+        // Local TAA cannot resolve into a scaled output. The helper owns
+        // its own history, and leaving render scale recreates these targets.
+        if (!RenderScale::IsActive())
+        {
+            desc.mFormat = rage::GRCFMT_A16B16G16R16F;
+            HistoryRT[0] = rage::CreateEmptyRenderTarget("TemporalHistory0", width, height, 64, desc);
+            HistoryRT[1] = rage::CreateEmptyRenderTarget("TemporalHistory1", width, height, 64, desc);
+        }
 
         if (!BoneRT && bVertexTextureSupported && bSkinnedMotionVectors)
         {
