@@ -256,6 +256,56 @@ export namespace TemporalAA
     void OnPostFXDrawn();
 }
 
+// Render-thread histories are private to the local passes. Only publish
+// a pair once both surfaces exist, and advance only after a successful draw.
+class TemporalHistory
+{
+public:
+    bool Ensure(IDirect3DDevice9* device, UINT width, UINT height, D3DFORMAT format)
+    {
+        if (!device || !width || !height || rage::grcDevice::IsDeviceLost() || Upscaler::IsDxvkDeviceLost()) return false;
+        if (!targets[0].Matches(width, height, format))
+        {
+            if (PostFxPass::PassTargetCoolingDown(failedAt)) return false;
+            Release();
+            if (!targets[0].Create(device, width, height, format) || !targets[1].Create(device, width, height, format))
+            {
+                targets[0].Release();
+                failedAt = PostFxPass::PassTargetFailureTime();
+                return false;
+            }
+        }
+        lastUsed = TemporalAA::SceneFrame;
+        return true;
+    }
+
+    void Release()
+    {
+        for (auto& target : targets) target.Release();
+        index = written = lastUsed = failedAt = 0;
+    }
+
+    void RetireIfIdle()
+    {
+        if (targets[0] && TemporalAA::SceneFrame - lastUsed >= 60) Release();
+    }
+
+    IDirect3DTexture9* Previous() const { return targets[index].texture; }
+    IDirect3DSurface9* Next() const { return targets[index ^ 1u].surface; }
+    void Commit()
+    {
+        index ^= 1u;
+        written = TemporalAA::SceneFrame;
+    }
+
+    uint32_t written = 0;
+
+private:
+    PostFxPass::ColorTarget targets[2];
+    uint32_t index = 0, lastUsed = 0;
+    DWORD failedAt = 0;
+};
+
 class Temporal
 {
 public:
@@ -284,15 +334,12 @@ public:
     // Resources, owned by PostFX device callbacks
 
     static inline rage::grcRenderTargetPC* MotionRT = nullptr;
-    static inline rage::grcRenderTargetPC* HistoryRT[2] = {};
+    static inline TemporalHistory ColorHistory, DepthHistory;
     static inline rage::grcRenderTargetPC* BoneRT = nullptr;
     static inline rage::grcRenderTargetPC* DepthRT = nullptr;       // standard [0, 1] depth before transparent geometry
     static inline rage::grcRenderTargetPC* OpaqueRT = nullptr;      // scene luminance before transparent geometry
     static inline rage::grcRenderTargetPC* ReactiveRT = nullptr;    // reactive mask for FSR
-    static inline rage::grcRenderTargetPC* SteadyDepthRT[2] = {};   // logarithmic depth averaged over the jitter
     static inline uint32_t OpaqueFrame = 0;                          // SceneFrame OpaqueRT was written in
-    static inline uint32_t HistoryIndex = 0;
-    static inline uint32_t HistoryFrame = 0;          // SceneFrame the history was written in
     static inline int32_t HistoryWidth = 0;
     static inline int32_t HistoryHeight = 0;
     static inline bool bVertexTextureSupported = false;
@@ -377,15 +424,6 @@ public:
         auto desc = rage::OwnRenderTargetDesc(rage::GRCFMT_G16R16F);
         MotionRT = rage::CreateEmptyRenderTarget("TemporalMotion", width, height, 32, desc);
 
-        // Local TAA cannot resolve into a scaled output. The helper owns
-        // its own history, and leaving render scale recreates these targets.
-        if (!RenderScale::IsActive())
-        {
-            desc.mFormat = rage::GRCFMT_A16B16G16R16F;
-            HistoryRT[0] = rage::CreateEmptyRenderTarget("TemporalHistory0", width, height, 64, desc);
-            HistoryRT[1] = rage::CreateEmptyRenderTarget("TemporalHistory1", width, height, 64, desc);
-        }
-
         if (!BoneRT && bVertexTextureSupported && bSkinnedMotionVectors)
         {
             desc.mFormat = rage::GRCFMT_A32B32G32R32F;
@@ -394,12 +432,6 @@ public:
 
         desc.mFormat = rage::GRCFMT_R32F;
         DepthRT = rage::CreateEmptyRenderTarget("TemporalDepth", width, height, 32, desc);
-
-        if (bSteadyDepth)
-        {
-            SteadyDepthRT[0] = rage::CreateEmptyRenderTarget("TemporalSteadyDepth0", width, height, 32, desc);
-            SteadyDepthRT[1] = rage::CreateEmptyRenderTarget("TemporalSteadyDepth1", width, height, 32, desc);
-        }
 
         if (bReactiveMask)
         {
@@ -410,7 +442,7 @@ public:
 
         HistoryWidth = width;
         HistoryHeight = height;
-        HistoryFrame = 0;
+        ColorHistory.written = 0;
     }
 
     static void ReleaseResources(bool resizing = false)
@@ -424,19 +456,16 @@ public:
             }
         };
         destroy(MotionRT);
-        destroy(HistoryRT[0]);
-        destroy(HistoryRT[1]);
+        ColorHistory.Release();
         destroy(DepthRT);
         destroy(OpaqueRT);
         destroy(ReactiveRT);
-        destroy(SteadyDepthRT[0]);
-        destroy(SteadyDepthRT[1]);
+        DepthHistory.Release();
         ClearPlayerShadowCaptures();
         ReleaseSceneTargets(resizing);
         MotionFrame = 0;
         OpaqueFrame = 0;
-        SteadyFrame = 0;
-        HistoryFrame = 0;
+        HistoryWidth = HistoryHeight = 0;
         ResolveFrame = 0;
         // A dynamic resize preserves the helper context, jitter sequence,
         // bone texture and player shadow atlas. None uses the render grid.
@@ -457,11 +486,6 @@ public:
     static bool MotionReady()
     {
         return MotionRT && MotionRT->mD3DTexture && DepthRT && DepthRT->mD3DTexture && CameraMotionPS;
-    }
-
-    static bool LocalResolveReady()
-    {
-        return HistoryRT[0] && HistoryRT[0]->mD3DTexture && HistoryRT[1] && HistoryRT[1]->mD3DTexture && ResolvePS;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -731,6 +755,8 @@ public:
 
         Upscaler::Update();
         RetireSceneTargets();
+        ColorHistory.RetireIfIdle();
+        DepthHistory.RetireIfIdle();
         const auto mode = GetMode();
         const bool local = mode == Mode::Off || mode == Mode::TAA;
         NativeRayTracing = camera.Valid && local && !RenderScale::IsActive() && Upscaler::IsAvailable(Upscaler::Backend::Native) &&
@@ -1980,30 +2006,20 @@ public:
     // field and sun shafts read it after the resolve.
 
     static inline SafetyHookInline shRenderCoronas{};
-    static inline uint32_t SteadyIndex = 0;
-    static inline uint32_t SteadyFrame = 0;     // SceneFrame of SteadyDepthRT[SteadyIndex]
 
     static void StabilizeDepth()
     {
         using namespace TemporalAA;
 
-        if (!bSteadyDepth || !SteadyDepthPS || !IsJitterActive() || SteadyFrame == SceneFrame || MotionFrame != SceneFrame || !CurrentCamera.Valid)
+        if (!bSteadyDepth || !SteadyDepthPS || !IsJitterActive() || DepthHistory.written == SceneFrame || MotionFrame != SceneFrame || !CurrentCamera.Valid)
             return;
-        if (!SteadyDepthRT[0] || !SteadyDepthRT[0]->mD3DTexture || !SteadyDepthRT[1] || !SteadyDepthRT[1]->mD3DTexture || !MotionRT || !MotionRT->mD3DTexture)
-            return;
+        if (!MotionRT || !MotionRT->mD3DTexture) return;
         auto device = RealDevice();
         auto depthRT = rage::grcTextureFactoryPC::GetRTByName("_DEFERRED_GBUFFER_3_");
-        if (!device || !depthRT || !depthRT->mD3DTexture)
+        if (!depthRT || !depthRT->mD3DTexture || !DepthHistory.Ensure(device, HistoryWidth, HistoryHeight, D3DFMT_R32F))
             return;
 
-        auto previousIndex = SteadyIndex;
-        auto currentIndex = SteadyIndex ^ 1u;
-        IDirect3DSurface9* surface = nullptr;
-        SteadyDepthRT[currentIndex]->mD3DTexture->GetSurfaceLevel(0, &surface);
-        if (!surface)
-            return;
-
-        bool historyValid = CanReproject(SteadyFrame);
+        bool historyValid = CanReproject(DepthHistory.written);
         auto width = static_cast<float>(HistoryWidth);
         auto height = static_cast<float>(HistoryHeight);
         // A neighbourhood more than 2% of the distance deep is an edge
@@ -2015,19 +2031,14 @@ public:
             edge, 0.0f, 0.0f, 0.0f,
         };
 
-        const bool drawn = RunFullscreen(device, { surface, SteadyDepthPS, width, height, constants, 3 },
-            { { 0, depthRT->mD3DTexture }, { 1, SteadyDepthRT[previousIndex]->mD3DTexture }, { 2, MotionRT->mD3DTexture } });
-        surface->Release();
-        if (!drawn) return;
-
-        SteadyIndex = currentIndex;
-        SteadyFrame = SceneFrame;
+        const bool drawn = RunFullscreen(device, { DepthHistory.Next(), SteadyDepthPS, width, height, constants, 3 },
+            { { 0, depthRT->mD3DTexture }, { 1, DepthHistory.Previous() }, { 2, MotionRT->mD3DTexture } });
+        if (drawn) DepthHistory.Commit();
     }
 
     static IDirect3DTexture9* GetSteadyDepth()
     {
-        auto rt = SteadyDepthRT[SteadyIndex];
-        return SteadyFrame != 0 && SteadyFrame == TemporalAA::SceneFrame && rt ? rt->mD3DTexture : nullptr;
+        return DepthHistory.written && DepthHistory.written == TemporalAA::SceneFrame ? DepthHistory.Previous() : nullptr;
     }
 
     // CCoronas::Render, a draw list callback after the fog pass: its effect reads _DEFERRED_GBUFFER_3_, which holds the
@@ -2060,7 +2071,7 @@ public:
         if (Upscaler::NotifyRayTracingEvaluated)
             Upscaler::NotifyRayTracingEvaluated(false, TemporalAA::SceneFrame);
         PublishedRT = false;
-        HistoryFrame = 0;
+        ColorHistory.written = 0;
         UpscalerFrame = 0;
     }
 
@@ -2425,7 +2436,7 @@ public:
         if (!evaluated)
             return false;
 
-        if (native && frame.Reset) HistoryFrame = 0;
+        if (native && frame.Reset) ColorHistory.written = 0;
         RecentJitter[RecentJitterCount % 32][0] = frame.JitterX;
         RecentJitter[RecentJitterCount % 32][1] = frame.JitterY;
         ++RecentJitterCount;
@@ -2505,7 +2516,7 @@ private:
             if (outputTexture && EvaluateHelper(device, backend, scene, outputTexture))
             {
                 // The TAA history did not follow these frames
-                HistoryFrame = 0;
+                ColorHistory.written = 0;
                 ResolveFrame = SceneFrame;
                 ResolvePresent = PresentFrame.load();
                 return true;
@@ -2522,12 +2533,12 @@ private:
             const bool ready = destination && EvaluateHelper(device, Upscaler::Backend::Native, scene, destination);
             if (!ready)
             {
-                if (previouslyLit) HistoryFrame = 0;
+                if (previouslyLit) ColorHistory.written = 0;
                 UpscalerFrame = 0;
             }
             if (mode == Mode::Off)
             {
-                HistoryFrame = 0;
+                ColorHistory.written = 0;
                 if (ready) ResolveFrame = SceneFrame;
                 return ready;
             }
@@ -2538,19 +2549,11 @@ private:
 
         // TAA resolves at the render size only, the post processing stretches the scene instead; nor into the scene
         // it reads, which the helper can write after copying its inputs
-        if (!LocalResolveReady() || RenderScale::IsActive() || outputTexture == scene)
+        if (!ResolvePS || RenderScale::IsActive() || outputTexture == scene ||
+            !ColorHistory.Ensure(device, HistoryWidth, HistoryHeight, D3DFMT_A16B16G16R16F))
             return false;
 
-        auto previousIndex = HistoryIndex;
-        auto currentIndex = HistoryIndex ^ 1u;
-
-        IDirect3DSurface9* historySurface = nullptr;
-        HistoryRT[currentIndex]->mD3DTexture->GetSurfaceLevel(0, &historySurface);
-        if (!historySurface)
-            return false;
-
-        // A resolution change recreates the targets, which resets HistoryFrame
-        bool historyValid = CanReproject(HistoryFrame);
+        bool historyValid = CanReproject(ColorHistory.written);
 
         auto width = static_cast<float>(HistoryWidth);
         auto height = static_cast<float>(HistoryHeight);
@@ -2570,19 +2573,17 @@ private:
             for (int x = 0; x < 3; ++x)
                 constants[16 + y * 4 + x] = horizontal[x] * vertical[y];
 
-        const bool drawn = RunFullscreen(device, { output, ResolvePS, width, height, constants, 7, historySurface },
+        const bool drawn = RunFullscreen(device, { output, ResolvePS, width, height, constants, 7, ColorHistory.Next() },
             {
                 { 0, scene },
-                { 1, HistoryRT[previousIndex]->mD3DTexture, D3DTEXF_LINEAR },
+                { 1, ColorHistory.Previous(), D3DTEXF_LINEAR },
                 { 2, MotionRT->mD3DTexture },
                 { 3, DepthRT->mD3DTexture },
                 { 4, reactive ? OpaqueRT->mD3DTexture : nullptr },
             });
-        historySurface->Release();
         if (!drawn) return false;
 
-        HistoryIndex = currentIndex;
-        HistoryFrame = SceneFrame;
+        ColorHistory.Commit();
         ResolveFrame = SceneFrame;
         ResolvePresent = PresentFrame.load();
         return true;
@@ -2975,7 +2976,7 @@ export namespace TemporalAA
 
     bool HistoryValid()
     {
-        return Temporal::HistoryFrame != 0;
+        return Temporal::ColorHistory.written != 0;
     }
 
     void LoadShaders(IDirect3DDevice9* device)
