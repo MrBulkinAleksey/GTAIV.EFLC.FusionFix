@@ -19,6 +19,21 @@ float LampPower(LocalLight lamp, float3 position, float3 n)
     return AperturePower(lamp,lamp.position-position,n);
 }
 
+// A single pane uses a 2x2 grid. Two overlapping panes each get one
+// sample per column over the full height. Keep the same random sequence
+// for emission and visibility, with a tighter inset for textured edges.
+float2 PaneSample(uint index, bool split, float spread, inout uint seed)
+{
+    float2 uv = float2(index & 1u,index >> 1u) - 0.5;
+    if (split) uv.y = 0.0;
+    if (flags & FlagLightingHistory)
+    {
+        uv.x += (Random(seed) - 0.5) * spread;
+        uv.y += (Random(seed) - 0.5) * (split ? 2.0 * spread : spread);
+    }
+    return uv;
+}
+
 // One stratified rectangle sample determines the incident direction, projected
 // solid angle, texture colour and visibility. Two overlapping lamps share four rays.
 float4 SamplePane(WindowEmitter pane, float3 origin, float3 n, uint seed, bool split)
@@ -36,13 +51,7 @@ float4 SamplePane(WindowEmitter pane, float3 origin, float3 n, uint seed, bool s
     [loop]
     for (uint k = 0; k < (split ? 2u : 4u); ++k)
     {
-        float2 q = float2(k & 1u,k >> 1u) - 0.5;
-        if (split) q.y = 0.0;
-        if (flags & FlagLightingHistory)
-        {
-            q.x += (Random(seed) - 0.5) * 0.8;
-            q.y += (Random(seed) - 0.5) * (split ? 1.6 : 0.8);
-        }
+        const float2 q = PaneSample(k,split,0.8,seed);
         const float3 delta = pane.center - origin + float3(pane.axis*q.x,pane.halfHeight*q.y);
         const float dist = length(delta);
         if (dist <= 0.15 || dist >= 8.0) continue;
@@ -131,14 +140,7 @@ float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed, bool 
     [loop]
     for (uint i = 0; i < (split ? 2u : 4u); ++i)
     {
-        // For two sources, stratify horizontally and sample the full height.
-        float2 uv = float2(i & 1u, i >> 1u) - 0.5;
-        if (split) uv.y = 0.0;
-        if (flags & FlagLightingHistory)
-        {
-            uv.x += Random(seed) - 0.5;
-            uv.y += (Random(seed) - 0.5) * (split ? 2.0 : 1.0);
-        }
+        const float2 uv = PaneSample(i,split,1.0,seed);
         const float3 target = lamp.direction + float3(halfAxis * uv.x, halfHeight * uv.y);
         const float3 delta = target - origin;
         const float dist = length(delta);
@@ -310,7 +312,9 @@ float3 SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tail
         if (!rank && !(qualityFlags & DisableLampRadius) && (flags & FlagLightingHistory) && d > 0.6 && budgetPressure < 0.85)
             jitterOffset = LightDisk(delta/d,seed) * LampRadius(lamp);
         const float3 centre = delta + jitterOffset;
-        float3 visible = 0.0;
+        // Preserve the actual sampled segment, including disk jitter and
+        // aperture offset, for transmission through the first visible side.
+        float4 visible = 0.0;
         float occluded = 0.0;
         uint retained = 0u;
         [loop]
@@ -318,15 +322,15 @@ float3 SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tail
         {
             const float3 sampleDelta = centre + (side ? -offset : offset);
             const float dist = length(sampleDelta);
-            bool hit = false;
-            if (dist > 0.4)
-                hit = LocalShadowSegment(key,origin,sampleDelta/dist,dist-0.35,cache);
-            if (hit)
+            if (!(dist > 0.4)) continue;
+            const float3 dir = sampleDelta / dist;
+            const float limit = dist - 0.35;
+            if (LocalShadowSegment(key,origin,dir,limit,cache))
             {
                 occluded += side ? weak : 1.0-weak;
                 if (!retained) retained = key;
             }
-            else if (!side || occluded > 0.0) visible = sampleDelta;
+            else if (!side || occluded > 0.0) visible = float4(dir,limit);
         }
         if (weak > 0.0 && occluded > 0.0 && occluded < 1.0) CountEvent(82);
         // Power already includes the peak intensity, falloff and cone.
@@ -348,13 +352,13 @@ float3 SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tail
         // Keep one pane query for the strongest visible endpoint. Never
         // absorb light already removed by the opaque visibility test.
         if (!rank && !(qualityFlags & DisableVehicleTransmission) && occluded < 1.0 && d > 0.6 && d < 20.0 &&
-            budgetPressure < 0.65 && power > incident * 0.12 && dot(visible,visible) > 0.16)
+            budgetPressure < 0.65 && power > incident * 0.12 && visible.w > 0.0)
         {
             RayDesc pane;
             pane.Origin = origin;
-            pane.Direction = normalize(visible);
+            pane.Direction = visible.xyz;
             pane.TMin = 0.04;
-            pane.TMax = length(visible)-0.35;
+            pane.TMax = visible.w;
             float3 loss = 1.0 - PaneTransmission(pane,pane.TMax);
             absorption = loss * lamp.color * (0.32 * (1.0-occluded) * power / max(0.001,RadiancePeak(lamp.color)));
         }
