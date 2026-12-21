@@ -454,10 +454,15 @@ float2 ViewToUV(float3 P)
     return S * vec2InvViewportSize;
 }
 
+float4 HistoryDirection(float3 direction)
+{
+    return direction.x * vec4ViewToPrevClip[0] + direction.y * vec4ViewToPrevClip[1]
+         + direction.z * vec4ViewToPrevClip[2];
+}
+
 float4 HistoryClip(float3 P)
 {
-    return P.x * vec4ViewToPrevClip[0] + P.y * vec4ViewToPrevClip[1]
-         + P.z * vec4ViewToPrevClip[2] + vec4ViewToPrevClip[3];
+    return HistoryDirection(P) + vec4ViewToPrevClip[3];
 }
 
 float2 HistoryUV(float4 clip)
@@ -477,7 +482,7 @@ float2 TemporalHistoryUV(float2 uv, float4 clip, out bool checkDepth)
     float2 prevUV = HistoryUV(clip);
     checkDepth = true;
     [branch]
-    if (fUseMotion > 0.0)
+    if (fUseMotion > 0.0 && clip.w > 0.0)
     {
         float2 moved = uv + tex2Dlod(MotionTex, float4(uv, 0, 0)).xy + vec2MotionJitter;
         // More than a pixel and a half from where the camera alone takes it
@@ -490,7 +495,7 @@ float2 TemporalHistoryUV(float2 uv, float4 clip, out bool checkDepth)
 
 bool OutsideHistory(float2 uv)
 {
-    return any(uv <= 0.0) || any(uv >= 1.0);
+    return !(all(uv >= 0.0) && all(uv < 1.0));
 }
 
 bool HistoryDepthMatches(float2 uv, float expectedZ, bool checkDepth)
@@ -1079,6 +1084,11 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float3 C = ReconstructViewPos(vPos, DecodeDepth(rawDepth));
     float dist = length(C);
     if (dist >= 35.0) return 0.0;
+    bool cameraOnly;
+    float4 receiver = HistoryClip(C);
+    float2 previousReceiver = TemporalHistoryUV(uv, receiver, cameraOnly);
+    if (OutsideHistory(previousReceiver)) return 0.0;
+    float2 motion = previousReceiver - HistoryUV(receiver);
     float3 n = ReceiverNormal(uv, C);
     // Average decoded normals on the same smooth panel. Packed low bits
     // cannot be interpolated before decoding, especially at half resolution.
@@ -1103,12 +1113,8 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     // offset places the windscreen edge at different pixels as we move.
     float bias = lerp(0.022, 0.06, smoothstep(2.0, 12.0, dist));
     float3 start = C + n * max(bias, 0.003 * dist);
-    bool cameraOnly;
-    float4 receiver = HistoryClip(C);
-    float2 motion = TemporalHistoryUV(uv, receiver, cameraOnly) - HistoryUV(receiver);
     float4 origin = HistoryClip(start);
-    float4 stepClip = dir.x * vec4ViewToPrevClip[0] + dir.y * vec4ViewToPrevClip[1]
-                    + dir.z * vec4ViewToPrevClip[2];
+    float4 stepClip = HistoryDirection(dir);
     float last = 0.0, lastGap = 0.0, bestT = 0.0, bestGap = 1e5;
     float2 bracket = 0.0, gaps = 0.0;
     bool lastValid = false;
@@ -2040,19 +2046,22 @@ float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     if (fTemporalAnySurface <= 0.0)
         rawDepth = tex2Dlod(DepthTex, float4(uv, 0, 0)).r;
     float3 C = ReconstructViewPos(vPos, DecodeDepth(rawDepth));
-    float4 clip = HistoryClip(C);
+    float4 alongView = HistoryDirection(C);
+    float4 clip = alongView + vec4ViewToPrevClip[3];
     bool checkDepth;
     float2 prevUV = TemporalHistoryUV(uv, clip, checkDepth);
-    [branch]
-    if (fTemporalAnySurface <= 0.0 && checkDepth)
-    {
-        float hitDist = hitFraction * fMaxDistance;
-        // Last frame's depth there is the reflecting surface's again, which the test below
-        // compares with this one's: off the surface, as past a car's outline, the history goes.
-        if (hitDist > 0.0)
-            prevUV = HistoryUV(HistoryClip(C + normalize(C) * hitDist));
-    }
+    // Never pull a newly exposed receiver back into history just because
+    // the virtual image behind it still projects inside the old frame.
     bool offScreen = OutsideHistory(prevUV);
+    [branch]
+    if (!offScreen && checkDepth && hitFraction > 0.0)
+    {
+        // GI leaves hitFraction at zero. For SSR, extend the view ray in
+        // clip space without projecting the receiver a second time.
+        float scale = hitFraction * fMaxDistance * rsqrt(dot(C,C));
+        prevUV = HistoryUV(clip + alongView * scale);
+        offScreen = OutsideHistory(prevUV);
+    }
     float keep = offScreen || !HistoryDepthMatches(prevUV, clip.w, checkDepth) ? 0.0 : fTemporalBlend;
 
     [branch]
