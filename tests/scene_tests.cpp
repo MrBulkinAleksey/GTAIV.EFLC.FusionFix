@@ -2973,6 +2973,27 @@ TEST(scene_stable_lighting_extension_respects_both_frames_and_camera_travel)
     CHECK(LightingReuseDistance(0.f,0.f,1024.f) == 35.f);
 }
 
+TEST(scene_emitter_outliers_need_independent_neighbours_on_thin_receivers)
+{
+    using DxrReflections::ResolveHasSupport;
+    using DxrReflections::ResolveNoiseFloor;
+    CHECK(!ResolveHasSupport(0.f, 1.f, false, true));
+    CHECK(!ResolveHasSupport(0.05f, 1.f, false, true));
+    CHECK(ResolveHasSupport(0.2f, 1.f, false, true));
+    CHECK(!ResolveHasSupport(0.2f, 1.5f, true, true));
+    CHECK(ResolveHasSupport(0.4f, 1.5f, true, true));
+    CHECK(ResolveNoiseFloor(true) > 0.f);
+    CHECK(ResolveNoiseFloor(true) < ResolveNoiseFloor(false));
+
+    // The diffuse-only path still needs both minimum weight and a majority.
+    CHECK(!ResolveHasSupport(0.5f, 0.1f, false, false));
+    CHECK(!ResolveHasSupport(0.8f, 1.f, false, false));
+    CHECK(ResolveHasSupport(1.2f, 1.f, false, false));
+    CHECK(!ResolveHasSupport(1.f, 0.8f, true, false));
+    CHECK(!ResolveHasSupport(1.25f, 1.5f, true, false));
+    CHECK(ResolveHasSupport(1.6f, 1.5f, true, false));
+}
+
 TEST(scene_resolve_activity_matches_all_owner_footprints_including_halo)
 {
     for (unsigned y = 0; y < 6; ++y)

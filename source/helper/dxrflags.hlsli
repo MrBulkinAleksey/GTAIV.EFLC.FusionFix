@@ -381,6 +381,22 @@ DXR_SHARED DXR_UINT ClusterWords(DXR_UINT header, bool primary)
     return (header >> (primary ? 8u : 0u)) & 255u;
 }
 
+// A single emitter hit can outweigh every other tap on a narrow receiver.
+// Require independent evidence even there, especially before excluding two
+// peaks. Diffuse-only lighting keeps its original majority requirement.
+DXR_SHARED bool ResolveHasSupport(float remaining, float excluded, bool pair, bool emitters)
+{
+    if (emitters) return remaining > (pair ? 0.25f : 0.05f);
+    return remaining > (pair ? 1.0f : 0.6f) && remaining > excluded;
+}
+
+// The activity mask and both resolve paths must agree on the lowest
+// possible limit for positive light on a dark receiver.
+DXR_SHARED float ResolveNoiseFloor(bool emitters)
+{
+    return emitters ? 0.01f : 0.03f;
+}
+
 // A 6x6 tile includes a one-cell halo. Each tap contributes only to
 // owners whose 3x3 neighbourhood contains it. Owners use row-major bits.
 DXR_SHARED DXR_UINT ResolveOwners(DXR_UINT x, DXR_UINT y)

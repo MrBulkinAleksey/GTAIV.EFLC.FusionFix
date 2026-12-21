@@ -172,6 +172,8 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     const bool surface = (flags & (FlagProbes | FlagSunShadows | FlagLocalShadows |
         FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive)) != 0u;
+    const bool emitters = EmissiveReceiver((flags & FlagEmissive) != 0u, (flags & FlagHasEmissive) != 0u, areaCount);
+    const float noiseFloor = ResolveNoiseFloor(emitters);
     const bool tiled = surface && !(disabledOptimizations & DisableResolveTile);
     // Only uniform constants control the barrier. Edge and water lanes
     // must finish their loads before taking any per-pixel exit.
@@ -188,9 +190,8 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             {
                 const uint owners = ResolveOwners(lane % 6u,lane / 6u);
                 activity = owners;
-                // The outlier limit below is at least 0.03. Include the
-                // entire border and leave a margin for float rounding.
-                if (RadiancePeak(tap.delta.rgb) >= 0.029) activity |= owners << 16u;
+                // Allow for rounding at the minimum limit, including in the halo.
+                if (RadiancePeak(tap.delta.rgb) >= noiseFloor - 0.001) activity |= owners << 16u;
             }
         }
         uint combined = WaveActiveBitOr(activity);
@@ -360,12 +361,13 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // same footprint can inflate each other's variance. Exclude both only
     // when the remaining taps still describe the receiving surface.
     float others = positiveWeight - brightWeight;
-    if (checkOutliers && others > max(0.6, brightWeight))
+    if (checkOutliers && brightWeight > 0.0 && ResolveHasSupport(others, brightWeight, false, emitters))
     {
         const float peak = RadiancePeak(brightest);
         energy -= brightWeight * peak;
         energy2 -= brightWeight * peak * peak;
-        const bool pair = secondWeight > 0.0 && others - secondWeight > max(1.0, brightWeight + secondWeight);
+        const bool pair = secondWeight > 0.0 &&
+            ResolveHasSupport(others - secondWeight, brightWeight + secondWeight, true, emitters);
         if (pair)
         {
             const float nextPeak = RadiancePeak(second);
@@ -375,11 +377,11 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         }
         const float mean = max(0.0, energy / others);
         const float sigma = sqrt(max(0.0, energy2 / others - mean * mean));
-        // Dark, well-supported neighbourhoods need a lower noise floor
-        // even on the first frame after a disocclusion. Keep the larger
-        // allowance at silhouettes and on genuinely bright surfaces.
-        const float support = smoothstep(0.6, 1.5, others);
-        const float floorLight = lerp(0.12, 0.03, support * (1.0 - smoothstep(0.0, 0.12, mean)));
+        // Keep room for edges of real pools of light. A dark wall with
+        // sparse emitter hits needs protection even when only partly visible.
+        const float support = emitters ? smoothstep(0.05, 0.6, others) : smoothstep(0.6, 1.5, others);
+        const float edgeFloor = emitters ? 0.03 : 0.12;
+        const float floorLight = lerp(lerp(edgeFloor, noiseFloor, support), 0.12, smoothstep(0.0, 0.12, mean));
         const float limit = floorLight + 2.0 * mean + 3.0 * sigma;
         sum.rgb -= (brightest - LimitRadiance(brightest, limit)) * brightWeight;
         if (pair) sum.rgb -= (second - LimitRadiance(second, limit)) * secondWeight;
@@ -389,6 +391,18 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         if (historyOwner && centrePeak > limit && centrePeak >= (pair ? RadiancePeak(second) : peak))
         {
             centre.rgb = min(centre.rgb, 0.0) + LimitRadiance(max(centre.rgb, 0.0), limit);
+            // ShadeLighting has finished. Only this owner touches the
+            // current short history, which becomes oldFastLighting next
+            // frame. A rejected spike must not trigger its change detector.
+            [branch] if (passOptions.y)
+            {
+                float4 recent = fastLighting[home];
+                if (recent.w >= 0.0 && RadiancePeak(recent.rgb) > limit)
+                {
+                    recent.rgb = min(recent.rgb, 0.0) + LimitRadiance(max(recent.rgb, 0.0), limit);
+                    fastLighting[home] = recent;
+                }
+            }
             RejectGiOutlier(home, limit);
         }
     }
