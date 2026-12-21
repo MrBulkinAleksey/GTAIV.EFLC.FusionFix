@@ -286,7 +286,10 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 const int2 base = int2(floor(pixel));
                 const float2 f = frac(pixel);
                 float4 history = 0.0;
-                float total = 0.0, hitTotal = 0.0, hitWeight = 0.0;
+                // All accepted taps match the centre's hit class. Emission
+                // tags are negative and must never become averaged distances.
+                const bool distanceHistory = !transientHit && guide.z > 0.0;
+                float total = 0.0, hitTotal = 0.0;
                 [unroll]
                 for (int i = 0; i < 4; ++i)
                 {
@@ -299,9 +302,8 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     const float4 old = previousReflectionGeometry[tap];
                     if ((transientHit ? old.w != expectedTag : old.w <= TransientEmission) || old.z <= 0.0 || (!virtualImage && abs(old.z - previous.w) > max(0.08, previous.w * 0.02)) ||
                         dot(receiverNormal, UnpackOctNormal(old.xy)) < 0.94) continue;
-                    const bool currentHit = guide.z > 0.0, oldHit = old.w > 0.0;
-                    if (!transientHit && currentHit != oldHit) continue;
-                    if (!transientHit && currentHit && (movingHit || smoothReceiver) &&
+                    if ((old.w > 0.0) != distanceHistory) continue;
+                    if (distanceHistory && (movingHit || smoothReceiver) &&
                         abs(guide.z - old.w) > max(0.2, min(guide.z, old.w) * 0.08)) continue;
                     const float4 oldColor = previousReflectionColor[tap];
                     // A car can move across the receiver with unchanged lights.
@@ -309,11 +311,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                         RadiancePeak(abs(oldColor.rgb - current.rgb)) > 0.02 + 0.2 * RadiancePeak(current.rgb))) continue;
                     history += oldColor * weight;
                     total += weight;
-                    if (oldHit)
-                    {
-                        hitTotal += old.w * weight;
-                        hitWeight += weight;
-                    }
+                    hitTotal += old.w * weight;
                 }
                 if (total > 0.2)
                 {
@@ -327,11 +325,8 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     history /= total;
                     previousColor = history.rgb;
                     color.a = lerp(history.a, color.a, blend);
-                    if (hitWeight > 0.0 && color.a > 0.08)
-                    {
-                        const float oldHit = hitTotal / hitWeight;
-                        geometry.w = guide.z > 0.0 ? lerp(oldHit, guide.z, blend) : oldHit;
-                    }
+                    if (distanceHistory && color.a > 0.08)
+                        geometry.w = lerp(hitTotal / total, guide.z, blend);
                 }
             }
         }
