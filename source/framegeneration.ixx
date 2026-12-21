@@ -686,7 +686,7 @@ namespace
         Upscaler::TimingAdd(Upscaler::TimingPart::FrameGenerationPresent, start);
     }
 
-    enum class PresentOutcome { Shown, RetryAtEnd, Failed };
+    enum class PresentOutcome { Shown, Expired, RetryAtEnd, Failed };
 
     void ReportWaitingFailure(bool generated, bool late, bool filled, HRESULT endScene, HRESULT present, HRESULT beginScene,
                               bool restored, bool rebound)
@@ -728,6 +728,14 @@ namespace
         {
             Mark(device, backBuffer, generated);
             presentedAt = Now();
+        }
+        else LogOnce(5, "A waiting frame could not be put into the back buffer");
+
+        // Saving the current scene or filling the back buffer can stall.
+        // On expiry restore the game targets without rotating the chain.
+        const bool expired = filled && RenderScene::FrameExpired(pendingSince, presentedAt.QuadPart, Win32FrameClock::Frequency());
+        if (filled && !expired)
+        {
             if (bGpuRecording && GpuFrames[GpuSlot].diagnostics && !late && !generated && GeneratedAt.QuadPart)
             {
                 auto& f = GpuFrames[GpuSlot];
@@ -744,7 +752,6 @@ namespace
             if (hr != D3D_OK && bGpuRecording && !late && !generated)
                 GpuFrames[GpuSlot].hadPresent = false;
         }
-        else LogOnce(5, "A waiting frame could not be put into the back buffer");
 
         // A failed fill or refused Present leaves the original surface in
         // place. After a successful flip restore into the new back buffer.
@@ -763,6 +770,7 @@ namespace
             ReportWaitingFailure(generated, late, filled, endScene, hr, beginScene, restored, rebound);
             return PresentOutcome::Failed;
         }
+        if (expired) return PresentOutcome::Expired;
         if (!filled) return PresentOutcome::RetryAtEnd;
         if (!late && hr == D3DERR_INVALIDCALL)
         {
@@ -833,7 +841,8 @@ namespace
             // while the manual presentation path is failing.
             ResetPacing();
             FusionFix::bFrameGenerationPresenting = false;
-            retryTargetsAfter = GetTickCount64() + 2000;
+            if (outcome != PresentOutcome::Expired)
+                retryTargetsAfter = GetTickCount64() + 2000;
         }
     }
 
@@ -1361,19 +1370,23 @@ namespace
             const auto result = take ? Upscaler::TakeGenerated(GeneratedRT.texture, true, mode == Mode::ShowGenerated)
                                      : Upscaler::GeneratedResult::Skipped;
             const bool taken = result == Upscaler::GeneratedResult::Copied;
-            const bool fresh = !paced || !ExpirePair(Cadence.last);
+            bool fresh = !paced || !ExpirePair(Cadence.last);
             const bool waiting = deferred && paced && fresh;
             if (!waiting && !take) Upscaler::DropGenerated();
             Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, false);
 
             if (!posted || result == Upscaler::GeneratedResult::Failed)
                 LogOnce(2, "Generate failed, see GTAIV.EFLC.FusionFix.Upscaler.log and GTAIV.EFLC.FusionFix.UpscalerHelper.log");
-            if (fresh && posted && compare && result != Upscaler::GeneratedResult::Failed &&
-                !CompareGenerated(device, measurePair && taken && !Upscaler::WasGenerateReset()))
+            if (fresh && posted && compare && result != Upscaler::GeneratedResult::Failed)
             {
-                comparison.Reset();
-                comparisonFailedAt = PostFxPass::PassTargetFailureTime();
-                LogOnce(17, "Frame comparison readback failed, retrying in two seconds");
+                if (!CompareGenerated(device, measurePair && taken && !Upscaler::WasGenerateReset()))
+                {
+                    comparison.Reset();
+                    comparisonFailedAt = PostFxPass::PassTargetFailureTime();
+                    LogOnce(17, "Frame comparison readback failed, retrying in two seconds");
+                }
+                // A blocking readback can age the pair even on failure.
+                if (paced) fresh = !ExpirePair(Cadence.last);
             }
 
             Profile(device, Upscaler::ProfilePart::FrameGenerationShow, true);
