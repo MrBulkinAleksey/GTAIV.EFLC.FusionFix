@@ -1792,7 +1792,11 @@ namespace DxrReflections
 
         ComPtr<ID3D12Resource> reflectionGuide, reflectionMotion, lightingDelta, litComposite;
         ComPtr<ID3D12Resource> mirrorLayer;
-        ComPtr<ID3D12Resource> historyA, historyB, geometryA, geometryB;
+        struct ReflectionHistory
+        {
+            ComPtr<ID3D12Resource> color, geometry;
+        };
+        ReflectionHistory reflectionHistory[2];
         ComPtr<ID3D12Resource> radianceCache;
 
         UINT descriptorSize = 0;
@@ -2527,10 +2531,7 @@ namespace DxrReflections
             glassHitDistance.Reset();
             previousGlass = wroteReflection = wroteMotion = false;
             mirrorLayer.Reset();
-            historyA.Reset();
-            historyB.Reset();
-            geometryA.Reset();
-            geometryB.Reset();
+            for (auto& target : reflectionHistory) target = {};
         }
 
         ComPtr<ID3D12Resource> MakeBuffer(UINT bytes, bool readback = false)
@@ -2568,10 +2569,11 @@ namespace DxrReflections
         {
             reflectionMotion = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
             reflectionGuide = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
-            historyA = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
-            historyB = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
-            geometryA = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
-            geometryB = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            for (auto& target : reflectionHistory)
+            {
+                target.color = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                target.geometry = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            }
             hasHistory = false;
         }
 
@@ -2687,10 +2689,14 @@ namespace DxrReflections
             };
             makeTexUav(UavBase + 0, output == nativeOutput ? nullptr : output, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 1, reflectionGuide.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(UavBase + 2, historyA.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(UavBase + 3, historyB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(UavBase + 4, geometryA.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(UavBase + 5, geometryB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            // Resolve parity once for this descriptor page. Classify and
+            // Temporal write the destination that Filter reads in this frame.
+            const auto& prior = reflectionHistory[parity];
+            const auto& destination = reflectionHistory[parity ^ 1u];
+            makeTexUav(UavBase + 2, prior.color.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 3, destination.color.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 4, prior.geometry.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 5, destination.geometry.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 30, blockers.Get(), DXGI_FORMAT_R32_UINT);
             makeTexUav(UavBase + 28, fastLighting.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 29, oldFastLighting.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);

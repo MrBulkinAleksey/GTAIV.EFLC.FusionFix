@@ -174,16 +174,8 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
         if (!(flags & FlagHistoryValid) || (flags & FlagEnhancedInputs))
             reflectionMotion[p] = 0.0;
         reflectionGuide[p] = 0.0;
-        if (parity == 0u)
-        {
-            reflectionHistoryB[p] = 0.0;
-            reflectionGeometryB[p] = 0.0;
-        }
-        else
-        {
-            reflectionHistoryA[p] = 0.0;
-            reflectionGeometryA[p] = 0.0;
-        }
+        currentReflectionColor[p] = 0.0;
+        currentReflectionGeometry[p] = 0.0;
     }
 }
 

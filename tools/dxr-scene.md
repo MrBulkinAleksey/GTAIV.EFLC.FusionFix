@@ -459,6 +459,8 @@ Compare `DXR TLAS decisions` with `DXR TLAS packing` on a streaming route. The p
 
 Half-resolution lighting, shadow and water history use the previous frame's rotated sample positions. Reprojection rejects pixels outside the active image before mapping to the nearest valid grid edge. With odd dimensions the final pair of centres can be just one pixel apart. The nearest and bilinear lighting reads share that coordinate.
 
+In a capture, compare two consecutive frames with tiled DXR reflections enabled. The helper binds previous colour and geometry at u2 and u4 and the current pair at u3 and u5. The resources exchange roles each frame. Inactive tiles clear only the current pair. Check for alternating brightness as a reflective object enters an empty tile and after a camera cut.
+
 Pan slowly across a bright window at each screen edge. Reflection, glass, layer and lighting history require both the unjittered projection and the previous raster lookup to stay inside the active image. A sample just beyond the edge cannot become valid again through jitter.
 
 A motion vector saturated to one viewport signals disocclusion. Reject it before jitter can move the lookup onto the opposite edge. A missing or malformed motion vector allows camera reprojection for temporal filtering. It cannot authorize skipping a lighting or building shadow trace, using a stationary screen hit or borrowing a vehicle reflection from the environment map.

@@ -296,14 +296,14 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     const float2 weights = lerp(1.0 - f, f, float2(corner));
                     const float weight = weights.x * weights.y;
                     if (weight <= 0.0) continue;
-                    const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
+                    const float4 old = previousReflectionGeometry[tap];
                     if ((transientHit ? old.w != expectedTag : old.w <= TransientEmission) || old.z <= 0.0 || (!virtualImage && abs(old.z - previous.w) > max(0.08, previous.w * 0.02)) ||
                         dot(receiverNormal, UnpackOctNormal(old.xy)) < 0.94) continue;
                     const bool currentHit = guide.z > 0.0, oldHit = old.w > 0.0;
                     if (!transientHit && currentHit != oldHit) continue;
                     if (!transientHit && currentHit && (movingHit || smoothReceiver) &&
                         abs(guide.z - old.w) > max(0.2, min(guide.z, old.w) * 0.08)) continue;
-                    const float4 oldColor = parity == 0u ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
+                    const float4 oldColor = previousReflectionColor[tap];
                     // A car can move across the receiver with unchanged lights.
                     if (transientHit && (oldColor.a < 0.9 ||
                         RadiancePeak(abs(oldColor.rgb - current.rgb)) > 0.02 + 0.2 * RadiancePeak(current.rgb))) continue;
@@ -410,16 +410,8 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         color.rgb = guide.z > 0.0 || fresh ? lerp(previousColor, bounded, blend) : previousColor;
     }
 
-    if (parity == 0u)
-    {
-        reflectionHistoryB[coord] = color;
-        reflectionGeometryB[coord] = geometry;
-    }
-    else
-    {
-        reflectionHistoryA[coord] = color;
-        reflectionGeometryA[coord] = geometry;
-    }
+    currentReflectionColor[coord] = color;
+    currentReflectionGeometry[coord] = geometry;
 }
 
 // One 8x8 output tile with a two-texel halo. All lanes participate, including
@@ -440,8 +432,8 @@ void LoadFilterTap(uint index, int2 q)
         tileGuide[index] = 0.0;
         return;
     }
-    tileColor[index] = parity == 0u ? reflectionHistoryB[q] : reflectionHistoryA[q];
-    const float depth = parity == 0u ? reflectionGeometryB[q].z : reflectionGeometryA[q].z;
+    tileColor[index] = currentReflectionColor[q];
+    const float depth = currentReflectionGeometry[q].z;
     float4 guide = reflectionGuide[q];
     float normalZ = 0.0;
     if (!(disabledOptimizations & DisableFilterTile))
@@ -573,8 +565,8 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         bool smallKernel = false;
         if ((flags & FlagFilter) && (flags & FlagHistoryValid) && centre.a > 0.96)
         {
-            const float4 old = parity == 0u ? reflectionHistoryA[coord] : reflectionHistoryB[coord];
-            const float4 oldGeo = parity == 0u ? reflectionGeometryA[coord] : reflectionGeometryB[coord];
+            const float4 old = previousReflectionColor[coord];
+            const float4 oldGeo = previousReflectionGeometry[coord];
             const float delta = RadiancePeak(abs(centre.rgb - old.rgb)) / (0.05 + RadiancePeak(centre.rgb));
             if (old.a > 0.96 && abs(oldGeo.z - depthC) < tolerance && dot(normal, UnpackOctNormal(oldGeo.xy)) > 0.98)
             {

@@ -17,7 +17,7 @@ ReflectionHistoryTap ProjectReflectionReceiver(float3 relativePos)
     {
         tap.depth = prev.w;
         int2 p = int2(tap.pixel);
-        tap.geometry = parity == 0u ? reflectionGeometryA[p] : reflectionGeometryB[p];
+        tap.geometry = previousReflectionGeometry[p];
     }
     return tap;
 }
@@ -81,7 +81,7 @@ bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough,
         remote = dot(hit, ray.Direction);
         const float3 error = hit - ray.Direction * remote;
         if (remote >= ray.TMax || abs(remote - old.w) > old.w * 0.035 || dot(error,error) > (vehicle ? 0.04 : 0.16)) return false;
-        const float4 last = parity == 0u ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
+        const float4 last = previousReflectionColor[tap];
         const float peak = RadiancePeak(last.rgb);
         // Keep the native HDR colour only where it agrees with the traced
         // lighting. Never bake a second fog or specular response into it.
@@ -412,8 +412,8 @@ void GatherReflection(uint3 id, out ReflectionJob job)
                 const uint2 side = renderSize.x > 1u
                     ? uint2(ContrastNeighbour(tap.x,renderSize.x),tap.y)
                     : uint2(tap.x,ContrastNeighbour(tap.y,renderSize.y));
-                const float4 a = parity == 0u ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
-                const float4 b = parity == 0u ? reflectionHistoryA[side] : reflectionHistoryB[side];
+                const float4 a = previousReflectionColor[tap];
+                const float4 b = previousReflectionColor[side];
                 variance = RadiancePeak(abs(a.rgb - b.rgb)) / (0.05 + RadiancePeak(a.rgb));
                 if (a.a > 0.08 && a.a < 0.9) stable = false;
             }
@@ -470,7 +470,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     {
         // Fixed checkerboard has no receiver reprojection. Give a known
         // lens a fresh sample instead of filling it from adjacent bodywork.
-        const float4 old = parity == 0u ? reflectionGeometryA[id.xy] : reflectionGeometryB[id.xy];
+        const float4 old = previousReflectionGeometry[id.xy];
         followEmitter = old.w < TransientEmission && abs(old.z - viewDepth) < max(0.08, viewDepth * 0.02) &&
             dot(normal, UnpackOctNormal(old.xy)) > 0.94;
         if (followEmitter) skip = 0;

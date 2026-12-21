@@ -269,10 +269,10 @@ Texture2D<float> materialId : register(t15); // null SRV reads as category zero
 // Trace and Fill use the output as scratch, then Filter overwrites it after Temporal.
 RWTexture2D<float4> outputReflection : register(u0);
 RWTexture2D<float4> reflectionGuide : register(u1);
-RWTexture2D<float4> reflectionHistoryA : register(u2);
-RWTexture2D<float4> reflectionHistoryB : register(u3);
-RWTexture2D<float4> reflectionGeometryA : register(u4);
-RWTexture2D<float4> reflectionGeometryB : register(u5);
+RWTexture2D<float4> previousReflectionColor : register(u2);
+RWTexture2D<float4> currentReflectionColor : register(u3);
+RWTexture2D<float4> previousReflectionGeometry : register(u4);
+RWTexture2D<float4> currentReflectionGeometry : register(u5);
 RWTexture2D<uint> radianceCache : register(u6);
 RWTexture2D<float4> outputGlassReflection : register(u7);
 RWTexture2D<uint> mirrorLayer : register(u27);
