@@ -266,7 +266,7 @@ namespace PostFxPass
         return samplers;
     }
 
-    void BindEffectConstants(IDirect3DDevice9* pDevice, ID3DXEffect* effect, const EffectBinding& binding)
+    bool BindEffectConstants(IDirect3DDevice9* pDevice, ID3DXEffect* effect, const EffectBinding& binding)
     {
         // D3DX has just committed the effect. Compare the real device's
         // float registers in one read and repair only the mismatches.
@@ -275,6 +275,7 @@ namespace PostFxPass
         const UINT first = binding.firstFloat;
         const bool snapshot = binding.endFloat > first &&
             SUCCEEDED(real->GetPixelShaderConstantF(first, registers.data() + 4 * first, binding.endFloat - first));
+        bool ok = true;
         std::string traced;
         for (const auto& c : binding.constants)
         {
@@ -292,27 +293,25 @@ namespace PostFxPass
                     if (c.type == D3DXPT_FLOAT)
                     {
                         float f[4] = {};
-                        effect->GetFloatArray(h, f, columns);
+                        ok &= SUCCEEDED(effect->GetFloatArray(h, f, columns));
                         for (UINT k = 0; k < columns; ++k)
                             values[e * 4 + k] = int(f[k]);
                     }
                     else
-                        effect->GetIntArray(h, &values[e * 4], columns);
+                        ok &= SUCCEEDED(effect->GetIntArray(h, &values[e * 4], columns));
                 }
                 if (c.set == D3DXRS_INT4)
                 {
-                    pDevice->SetPixelShaderConstantI(c.reg, values, c.count);
-                    if (real != pDevice)
-                        real->SetPixelShaderConstantI(c.reg, values, c.count);
+                    const HRESULT hr = pDevice->SetPixelShaderConstantI(c.reg, values, c.count);
+                    ok &= SUCCEEDED(real == pDevice ? hr : real->SetPixelShaderConstantI(c.reg, values, c.count));
                 }
                 else
                 {
                     BOOL b[16] = {};
                     for (UINT e = 0; e < (std::min)(c.count, 16u); ++e)
                         b[e] = values[e * 4] != 0;
-                    pDevice->SetPixelShaderConstantB(c.reg, b, c.count);
-                    if (real != pDevice)
-                        real->SetPixelShaderConstantB(c.reg, b, c.count);
+                    const HRESULT hr = pDevice->SetPixelShaderConstantB(c.reg, b, c.count);
+                    ok &= SUCCEEDED(real == pDevice ? hr : real->SetPixelShaderConstantB(c.reg, b, c.count));
                 }
                 continue;
             }
@@ -320,18 +319,21 @@ namespace PostFxPass
                 continue;
             auto* have = registers.data() + 4 * c.reg;
             if (!snapshot && FAILED(real->GetPixelShaderConstantF(c.reg, have, c.count)))
+            {
+                ok = false;
                 continue;
+            }
             float want[16 * 4];
             std::memcpy(want, have, c.count * 4 * sizeof(float));
             for (UINT e = 0; e < elements; ++e)
             {
                 D3DXHANDLE h = c.elements[e];
                 if (c.type == D3DXPT_FLOAT)
-                    effect->GetFloatArray(h, &want[e * 4], columns);
+                    ok &= SUCCEEDED(effect->GetFloatArray(h, &want[e * 4], columns));
                 else
                 {
                     int v[4] = {};
-                    effect->GetIntArray(h, v, columns);
+                    ok &= SUCCEEDED(effect->GetIntArray(h, v, columns));
                     for (UINT k = 0; k < columns; ++k)
                         want[e * 4 + k] = float(v[k]);
                 }
@@ -342,9 +344,8 @@ namespace PostFxPass
                     differs |= want[e * 4 + k] != have[e * 4 + k];
             if (differs)
             {
-                pDevice->SetPixelShaderConstantF(c.reg, want, c.count);
-                if (real != pDevice)
-                    real->SetPixelShaderConstantF(c.reg, want, c.count);
+                const HRESULT hr = pDevice->SetPixelShaderConstantF(c.reg, want, c.count);
+                ok &= SUCCEEDED(real == pDevice ? hr : real->SetPixelShaderConstantF(c.reg, want, c.count));
                 if (SSRTrace::Active())
                 {
                     char item[160];
@@ -356,6 +357,7 @@ namespace PostFxPass
         }
         if (SSRTrace::Active() && !traced.empty())
             SSRTrace::Line("  constants set:%s", traced.c_str());
+        return ok;
     }
 
     // The registers of a shader of an effect and the parameters they take, read once
@@ -414,14 +416,53 @@ namespace PostFxPass
     }
 
     // These passes bind their textures directly on fixed sampler slots.
-    export void BindEffectConstantsOnly(IDirect3DDevice9* pDevice, ID3DXEffect* effect)
+    export bool BindEffectConstantsOnly(IDirect3DDevice9* pDevice, ID3DXEffect* effect)
     {
         IDirect3DPixelShader9* ps = nullptr;
         if (FAILED(RealDevice(pDevice)->GetPixelShader(&ps)) || !ps)
-            return;
+            return false;
         const auto& binding = GetEffectBinding(effect, ps);
         ps->Release();
-        BindEffectConstants(pDevice, effect, binding);
+        return BindEffectConstants(pDevice, effect, binding);
+    }
+
+    export struct FixedSampler
+    {
+        IDirect3DBaseTexture9* texture;
+        D3DTEXTUREFILTERTYPE filter = D3DTEXF_POINT;
+        D3DTEXTUREADDRESS address = D3DTADDRESS_CLAMP;
+        D3DTEXTUREFILTERTYPE mip = D3DTEXF_NONE;
+    };
+
+    // For pixel-only effects with explicit s0..sN registers. The caller saves
+    // device state once per chain and binds the render targets and viewport.
+    export template<size_t N>
+    bool DrawFixedSamplerPass(IDirect3DDevice9* device, ID3DXEffect* effect, D3DXHANDLE technique,
+                              const FixedSampler (&inputs)[N], const ScreenQuad& quad)
+    {
+        static_assert(N <= 16);
+        UINT passes = 0;
+        if (!technique || FAILED(effect->SetTechnique(technique)) ||
+            FAILED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE))) return false;
+        bool ok = passes && SUCCEEDED(effect->BeginPass(0));
+        if (ok)
+        {
+            ok = SUCCEEDED(effect->CommitChanges());
+            for (DWORD i = 0; i < N && ok; ++i)
+            {
+                const auto& input = inputs[i];
+                ok = SetTextureBoth(device, i, input.texture) &&
+                    SetSamplerStateBoth(device, i, D3DSAMP_ADDRESSU, input.address) &&
+                    SetSamplerStateBoth(device, i, D3DSAMP_ADDRESSV, input.address) &&
+                    SetSamplerStateBoth(device, i, D3DSAMP_MAGFILTER, input.filter) &&
+                    SetSamplerStateBoth(device, i, D3DSAMP_MINFILTER, input.filter) &&
+                    SetSamplerStateBoth(device, i, D3DSAMP_MIPFILTER, input.mip) &&
+                    SetSamplerStateBoth(device, i, D3DSAMP_SRGBTEXTURE, FALSE);
+            }
+            ok = ok && BindEffectConstantsOnly(device, effect) && SUCCEEDED(quad.Draw(device));
+            if (FAILED(effect->EndPass())) ok = false;
+        }
+        return SUCCEEDED(effect->End()) && ok;
     }
 
     export bool BindEffectSamplers(IDirect3DDevice9* pDevice, ID3DXEffect* effect)

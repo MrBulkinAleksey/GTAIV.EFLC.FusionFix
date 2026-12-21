@@ -833,16 +833,18 @@ private:
             D3DLOCKED_RECT locked = {};
             if (hr == S_OK && SUCCEEDED(oldest->memory->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
             {
-                Occlusion::Publish((const uint8_t*)locked.pBits, UINT(locked.Pitch), int(oldest->width), int(oldest->height),
-                                   oldest->scaleU, oldest->scaleV, oldest->viewProjection, oldest->position, oldest->nearPlane,
-                                   oldest->farPlane, oldest->frame);
+                if (locked.Pitch >= int(oldest->width * sizeof(float)))
+                    Occlusion::Publish((const uint8_t*)locked.pBits, UINT(locked.Pitch), int(oldest->width), int(oldest->height),
+                                       oldest->scaleU, oldest->scaleV, oldest->viewProjection, oldest->position, oldest->nearPlane,
+                                       oldest->farPlane, oldest->frame);
                 oldest->memory->UnlockRect();
             }
         }
 
-        static bool failed = false;
-        if (failed || !Occlusion::Enabled() || !R.HiZEffect || !R.SceneDepthTex || !R.SceneDepthTex->mD3DTexture || !R.SceneDepthSurf ||
-            R.nSceneDepthFrame != FrameHistory::Frame() || !R.mMaterialIdRT || !R.mMaterialIdRT->mD3DTexture)
+        if (!Occlusion::Enabled() || !R.HiZEffect || PassTargetCoolingDown(R.hiZFailedAt) ||
+            !R.SceneDepthTex || !R.SceneDepthTex->mD3DTexture || !R.SceneDepthSurf ||
+            !R.nSceneDepthFrame || R.nSceneDepthFrame != FrameHistory::Frame() ||
+            !R.mMaterialIdRT || !R.mMaterialIdRT->mD3DTexture)
             return;
         const auto& camera = FrameHistory::Current();
         if (!camera.Valid || camera.Near <= 0.0f || camera.Far <= camera.Near)
@@ -863,8 +865,7 @@ private:
             {
                 w = (w + 3) / 4;
                 h = (h + 3) / 4;
-                ok = SUCCEEDED(real->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &R.HiZTex[n], nullptr)) &&
-                     SUCCEEDED(R.HiZTex[n]->GetSurfaceLevel(0, &R.HiZSurf[n]));
+                ok = CreatePassTarget(pDevice, w, h, R.HiZTex[n], R.HiZSurf[n], D3DFMT_R32F);
                 R.HiZWidth[n] = w;
                 R.HiZHeight[n] = h;
                 ++n;
@@ -879,7 +880,7 @@ private:
             if (!ok)
             {
                 R.ReleaseHiZ();
-                failed = true;
+                R.hiZFailedAt = PassTargetFailureTime();
                 return;
             }
             R.nHiZLevels = n;
@@ -898,88 +899,42 @@ private:
 
         ProfilerScope timed(pDevice, kProfHiZ);
         ID3DXEffect* effect = R.HiZEffect;
-        // Saved besides what StateBackup keeps around OnGBufferEnd (the targets, the viewport, the render states)
-        static constexpr DWORD kSlots = 2;
-        static constexpr D3DSAMPLERSTATETYPE kSamplerStates[] = { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MAGFILTER,
-                                                                   D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER, D3DSAMP_SRGBTEXTURE };
-        IDirect3DBaseTexture9* oldTextures[kSlots] = {};
-        DWORD savedSamplerStates[kSlots][std::size(kSamplerStates)] = {};
-        for (DWORD s = 0; s < kSlots; ++s)
-        {
-            pDevice->GetTexture(s, &oldTextures[s]);
-            for (size_t i = 0; i < std::size(kSamplerStates); ++i)
-                pDevice->GetSamplerState(s, kSamplerStates[i], &savedSamplerStates[s][i]);
-        }
-        pDevice->GetPixelShaderConstantF(0, savedPSConsts, kPSConstCount);
-        IDirect3DVertexShader9* oldVS = nullptr;
-        IDirect3DVertexDeclaration9* oldDecl = nullptr;
-        IDirect3DVertexBuffer9* oldVB = nullptr;
-        UINT oldOffset = 0, oldStride = 0;
-        DWORD oldFVF = 0;
-        pDevice->GetVertexShader(&oldVS);
-        pDevice->GetVertexDeclaration(&oldDecl);
-        pDevice->GetStreamSource(0, &oldVB, &oldOffset, &oldStride);
-        pDevice->GetFVF(&oldFVF);
-
-        static constexpr struct { D3DRENDERSTATETYPE state; DWORD value; } kStates[] =
-        {
-            { D3DRS_ZENABLE, FALSE }, { D3DRS_ZWRITEENABLE, FALSE }, { D3DRS_ALPHABLENDENABLE, FALSE }, { D3DRS_ALPHATESTENABLE, FALSE },
-            { D3DRS_STENCILENABLE, FALSE }, { D3DRS_CULLMODE, D3DCULL_NONE }, { D3DRS_COLORWRITEENABLE, 0x0F },
-            { D3DRS_SCISSORTESTENABLE, FALSE }, { D3DRS_SRGBWRITEENABLE, FALSE }, { D3DRS_FILLMODE, D3DFILL_SOLID },
-            { D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_FOGENABLE, FALSE },
-        };
-        for (auto [state, value] : kStates)
-            pDevice->SetRenderState(state, value);
+        // OnGBufferEnd already saves the outputs, geometry, shaders, render states and sampler zero.
+        SavedSamplerRange<1, 1> material(pDevice);
+        SavedFullscreenConstants constants(pDevice);
+        if (!material.saved || !constants.saved) return;
+        for (auto [state, value] : kSSRRenderStates)
+            if (FAILED(pDevice->SetRenderState(state, value))) return;
         for (DWORD i = 1; i < 4; ++i)
-            pDevice->SetRenderTarget(i, nullptr);
-        pDevice->SetDepthStencilSurface(nullptr);
-        pDevice->SetVertexShader(nullptr);
-        pDevice->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
-        effect->SetFloat(effect->GetParameterByName(nullptr, "fNearPlane"), camera.Near);
-        effect->SetFloat(effect->GetParameterByName(nullptr, "fFarDivNear"), camera.Far / camera.Near);
-        effect->SetFloat(effect->GetParameterByName(nullptr, "fNothing"), 1.0e9f);
-        effect->SetFloat(effect->GetParameterByName(nullptr, "fOccluders"), float(Occlusion::nOccluderCategories));
+            if (FAILED(pDevice->SetRenderTarget(i, nullptr))) return;
+        if (FAILED(pDevice->SetDepthStencilSurface(nullptr)) || FAILED(pDevice->SetVertexShader(nullptr)) ||
+            FAILED(pDevice->SetFVF(kScreenVertexFVF))) return;
+        if (FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fNearPlane"), camera.Near)) ||
+            FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fFarDivNear"), camera.Far / camera.Near)) ||
+            FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fNothing"), 1.0e9f)) ||
+            FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fOccluders"), float(Occlusion::nOccluderCategories))))
+            return;
 
+        auto srcSize = effect->GetParameterByName(nullptr, "vec2SrcSize");
         for (int level = 0; level < R.nHiZLevels; ++level)
         {
             const bool first = level == 0;
-            const float srcWidth = first ? float(source.Width) : float(R.HiZWidth[level - 1]);
-            const float srcHeight = first ? float(source.Height) : float(R.HiZHeight[level - 1]);
-            const float width = float(R.HiZWidth[level]), height = float(R.HiZHeight[level]);
-            pDevice->SetRenderTarget(0, R.HiZSurf[level]);
+            const float size[] = { float(first ? source.Width : R.HiZWidth[level - 1]),
+                                   float(first ? source.Height : R.HiZHeight[level - 1]) };
             D3DVIEWPORT9 viewport = { 0, 0, R.HiZWidth[level], R.HiZHeight[level], 0.0f, 1.0f };
-            pDevice->SetViewport(&viewport);
-            const D3DXVECTOR4 srcSize(srcWidth, srcHeight, 0.0f, 0.0f);
-            effect->SetVector(effect->GetParameterByName(nullptr, "vec2SrcSize"), &srcSize);
-            UINT passes = 0;
-            effect->SetTechnique(effect->GetTechniqueByName(first ? "First" : "Reduce"));
-            effect->Begin(&passes, D3DXFX_DONOTSAVESTATE);
-            effect->BeginPass(0);
-            effect->CommitChanges();
-            IDirect3DBaseTexture9* textures[kSlots] = { first ? (IDirect3DBaseTexture9*)R.SceneDepthTex->mD3DTexture : R.HiZTex[level - 1],
-                                                        first ? (IDirect3DBaseTexture9*)R.mMaterialIdRT->mD3DTexture : nullptr };
-            for (DWORD s = 0; s < kSlots; ++s)
+            if (FAILED(pDevice->SetRenderTarget(0, R.HiZSurf[level])) || FAILED(pDevice->SetViewport(&viewport)) ||
+                FAILED(effect->SetFloatArray(srcSize, size, 2))) return;
+            const ScreenQuad quad = ScreenQuad::Full(float(viewport.Width), float(viewport.Height));
+            if (first)
             {
-                SetTextureBoth(pDevice, s, textures[s]);
-                SetSamplerStateBoth(pDevice, s, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-                SetSamplerStateBoth(pDevice, s, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-                SetSamplerStateBoth(pDevice, s, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-                SetSamplerStateBoth(pDevice, s, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-                SetSamplerStateBoth(pDevice, s, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-                SetSamplerStateBoth(pDevice, s, D3DSAMP_SRGBTEXTURE, FALSE);
+                const FixedSampler inputs[] = { { R.SceneDepthTex->mD3DTexture }, { R.mMaterialIdRT->mD3DTexture } };
+                if (!DrawFixedSamplerPass(pDevice, effect, effect->GetTechniqueByName("First"), inputs, quad)) return;
             }
-            BindEffectConstantsOnly(pDevice, effect);
-            struct ScreenVertex { float x, y, z, rhw; float u, v; };
-            const ScreenVertex quad[4] =
+            else
             {
-                { -0.5f,         -0.5f,          0.0f, 1.0f, 0.0f, 0.0f },
-                { -0.5f,         height - 0.5f,  0.0f, 1.0f, 0.0f, 1.0f },
-                { width - 0.5f,  -0.5f,          0.0f, 1.0f, 1.0f, 0.0f },
-                { width - 0.5f,  height - 0.5f,  0.0f, 1.0f, 1.0f, 1.0f },
-            };
-            pDevice->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(ScreenVertex));
-            effect->EndPass();
-            effect->End();
+                const FixedSampler inputs[] = { { R.HiZTex[level - 1] } };
+                if (!DrawFixedSamplerPass(pDevice, effect, effect->GetTechniqueByName("Reduce"), inputs, quad)) return;
+            }
         }
 
         const int last = R.nHiZLevels - 1;
@@ -994,34 +949,10 @@ private:
             slot->scaleU = float(source.Width) / pixels;
             slot->scaleV = float(source.Height) / pixels;
             memcpy(slot->viewProjection, &camera.ViewProjectionNoJitter._11, sizeof(slot->viewProjection));
-            D3DXMATRIX viewInverse;
-            if (D3DXMatrixInverse(&viewInverse, nullptr, &camera.View))
-            {
-                slot->position[0] = viewInverse._41;
-                slot->position[1] = viewInverse._42;
-                slot->position[2] = viewInverse._43;
-            }
-            else
-                slot->pending = false;
+            memcpy(slot->position, &camera.InverseView._41, sizeof(slot->position));
             slot->nearPlane = camera.Near;
             slot->farPlane = camera.Far;
         }
-
-        for (DWORD s = 0; s < kSlots; ++s)
-        {
-            SetTextureBoth(pDevice, s, oldTextures[s]);
-            SAFE_RELEASE(oldTextures[s]);
-            for (size_t i = 0; i < std::size(kSamplerStates); ++i)
-                SetSamplerStateBoth(pDevice, s, kSamplerStates[i], savedSamplerStates[s][i]);
-        }
-        pDevice->SetPixelShaderConstantF(0, savedPSConsts, kPSConstCount);
-        pDevice->SetVertexShader(oldVS);
-        pDevice->SetFVF(oldFVF);
-        pDevice->SetVertexDeclaration(oldDecl);
-        pDevice->SetStreamSource(0, oldVB, oldOffset, oldStride);
-        SAFE_RELEASE(oldVS);
-        SAFE_RELEASE(oldDecl);
-        SAFE_RELEASE(oldVB);
     }
 
     // For the SSR trace, at the start of the lighting phase, before any FusionFix pass: what the game has on each

@@ -797,6 +797,7 @@ public:
     IDirect3DTexture9* HiZTex[kHiZLevels] = {};
     IDirect3DSurface9* HiZSurf[kHiZLevels] = {};
     UINT HiZWidth[kHiZLevels] = {}, HiZHeight[kHiZLevels] = {};
+    DWORD hiZFailedAt = 0;
     int nHiZLevels = 0;
     UINT nHiZSourceWidth = 0, nHiZSourceHeight = 0;
     struct HiZReadback
@@ -824,6 +825,7 @@ public:
             SAFE_RELEASE(r.query);
             r.pending = false;
         }
+        hiZFailedAt = 0;
         nHiZLevels = 0;
         nHiZSourceWidth = nHiZSourceHeight = 0;
     }
