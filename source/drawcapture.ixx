@@ -219,7 +219,8 @@ namespace DrawCapture
         const std::string& rawFileName)
     {
         D3DSURFACE_DESC desc{};
-        surface->GetDesc(&desc);
+        if (!real || !surface || FAILED(surface->GetDesc(&desc)) || !desc.Width || !desc.Height)
+            return "surface unavailable";
         std::string where = std::format("{}x{} format {} samples {}", desc.Width, desc.Height, int(desc.Format), int(desc.MultiSampleType));
         const uint8_t zeros[16]{};
         float probe[4];
@@ -259,7 +260,8 @@ namespace DrawCapture
                 result = where;
                 if (!fileName.empty())
                 {
-                    const UINT w = desc.Width / 2, h = desc.Height / 2, row = (w * 3 + 3) & ~3u;
+                    // Keep the last even sample of an odd extent, including 1x1 exposure targets.
+                    const UINT w = (desc.Width + 1) / 2, h = (desc.Height + 1) / 2, row = (w * 3 + 3) & ~3u;
                     std::vector<uint8_t> pixels(size_t(row) * h);
                     auto toByte = [&](float v)
                     {
@@ -287,7 +289,7 @@ namespace DrawCapture
                             if (value > 1.0f)
                                 ++overOne;
                             sum += value;
-                            if ((x & 1) == 0 && (y & 1) == 0 && x / 2 < w && y / 2 < h)
+                            if (((x | y) & 1) == 0)
                             {
                                 uint8_t* out = pixels.data() + size_t(row) * (h - 1 - y / 2) + size_t(x / 2) * 3;
                                 const float r = v[0], g = channels == 1 ? v[0] : v[1], b = channels == 1 ? v[0] : channels == 2 ? 0.0f : v[2];
@@ -308,11 +310,13 @@ namespace DrawCapture
                         header[26] = 1;
                         header[28] = 24;
                         put32(34, imageSize);
-                        fwrite(header, 1, sizeof(header), file);
-                        fwrite(pixels.data(), 1, pixels.size(), file);
-                        fclose(file);
-                        result += std::format(", brightest {:.4g} at {},{}, {} pixels over 1, mean {:.4g}: {}", brightest, brightestX, brightestY, overOne,
-                            sum / (double(desc.Width) * desc.Height), fileName);
+                        const bool complete = fwrite(header, 1, sizeof(header), file) == sizeof(header) &&
+                            fwrite(pixels.data(), 1, pixels.size(), file) == pixels.size();
+                        if (fclose(file) == 0 && complete)
+                            result += std::format(", brightest {:.4g} at {},{}, {} pixels over 1, mean {:.4g}: {}", brightest, brightestX, brightestY, overOne,
+                                sum / (double(desc.Width) * desc.Height), fileName);
+                        else
+                            result += ", picture write failed";
                     }
                     else
                         result += ", picture not written";
@@ -331,12 +335,14 @@ namespace DrawCapture
                     if (FILE* file = _wfopen(path.c_str(), L"wb"))
                     {
                         const uint32_t header[4] = { desc.Width, desc.Height, uint32_t(desc.Format), bytesPerPixel };
-                        fwrite("FFRAW1", 1, 6, file);
-                        fwrite(header, 4, 4, file);
-                        for (UINT y = 0; y < desc.Height; ++y)
-                            fwrite(static_cast<const uint8_t*>(locked.pBits) + size_t(locked.Pitch) * y, 1, size_t(desc.Width) * bytesPerPixel, file);
-                        fclose(file);
-                        result += ", raw: " + rawFileName;
+                        const size_t row = size_t(desc.Width) * bytesPerPixel;
+                        bool complete = fwrite("FFRAW1", 1, 6, file) == 6 && fwrite(header, 4, 4, file) == 4;
+                        for (UINT y = 0; complete && y < desc.Height; ++y)
+                            complete = fwrite(static_cast<const uint8_t*>(locked.pBits) + size_t(locked.Pitch) * y, 1, row, file) == row;
+                        if (fclose(file) == 0 && complete)
+                            result += ", raw: " + rawFileName;
+                        else
+                            result += ", raw write failed";
                     }
                     else
                         result += ", raw not written";
