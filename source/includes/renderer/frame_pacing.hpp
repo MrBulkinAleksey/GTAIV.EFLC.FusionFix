@@ -65,6 +65,38 @@ namespace RenderScene
         }
     };
 
+    // Measure rendered Present calls independently of the interpolation
+    // clock. A cut resets pacing but does not stop rendered frames arriving.
+    struct PresentationIntervals
+    {
+        int64_t last = 0;
+        uint32_t visibility = 0;
+        uint32_t samples = 0, gaps = 0;
+        double totalMs = 0.0, peakMs = 0.0;
+
+        void Record(int64_t now, int64_t frequency, uint32_t window)
+        {
+            if (last)
+            {
+                const double elapsed = window == visibility ? FrameIntervalMs(last,now,frequency) : 0.0;
+                if (elapsed > 0.0)
+                {
+                    ++samples;
+                    totalMs += elapsed;
+                    if (elapsed > peakMs) peakMs = elapsed;
+                }
+                else ++gaps;
+            }
+            last = now;
+            visibility = window;
+        }
+
+        double MeanMs() const { return samples ? totalMs / samples : 0.0; }
+
+        // Preserve the interval crossing the report boundary.
+        PresentationIntervals NextReport() const { return {last,visibility}; }
+    };
+
     enum class PresentOutcome { Shown, Expired, RetryAtEnd, Failed };
 
     // A draw presents at most one image. At the end of the frame both

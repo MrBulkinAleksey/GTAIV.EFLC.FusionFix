@@ -174,6 +174,34 @@ TEST(scene_publication_distinguishes_temporal_cuts_from_retiring_the_world)
     CHECK(world.resetHistory && world.retirePrevious);
 }
 
+TEST(rendered_present_intervals_survive_interpolation_resets_and_report_boundaries)
+{
+    RS::PresentationCadence cadence;
+    RS::PresentationIntervals intervals;
+    constexpr int64_t start = int64_t(1) << 55;
+    constexpr int64_t frequency = 10000000;
+    for (int i = 0; i < 300; ++i)
+    {
+        const auto now = start + i * 160000;
+        cadence.Advance(now,frequency,true);
+        intervals.Record(now,frequency,3u);
+    }
+    CHECK(cadence.milliseconds == 0.0);
+    CHECK(intervals.samples == 299 && intervals.gaps == 0);
+    CHECK(intervals.MeanMs() == 16.0 && intervals.peakMs == 16.0);
+    intervals = intervals.NextReport();
+    CHECK(intervals.samples == 0 && intervals.MeanMs() == 0.0 && intervals.peakMs == 0.0);
+    const auto last = start + 299 * 160000;
+    intervals.Record(last + 200000,frequency,3u);
+    intervals.Record(last + 320000,frequency,3u);
+    CHECK(intervals.samples == 2 && intervals.MeanMs() == 16.0 && intervals.peakMs == 20.0);
+    intervals.Record(last + 2820000,frequency,3u); // 250 ms pause
+    intervals.Record(last + 2980000,frequency,4u); // window hidden and shown again
+    CHECK(intervals.gaps == 2 && intervals.samples == 2);
+    intervals.Record(last + 3140000,frequency,4u);
+    CHECK(intervals.samples == 3 && intervals.MeanMs() == 16.0);
+}
+
 TEST(helper_pacing_includes_the_second_latency_wait_and_limits_old_pairs)
 {
     const int64_t start = int64_t(1) << 55;

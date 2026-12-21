@@ -166,11 +166,6 @@ namespace
         return Win32FrameClock::Now().QuadPart;
     }
 
-    double ClockMs()
-    {
-        return Win32FrameClock::Milliseconds(FrameQpc());
-    }
-
     bool PairExpired(int64_t start)
     {
         return RenderScene::FrameExpired(start,FrameQpc(),Win32FrameClock::Frequency());
@@ -1529,8 +1524,13 @@ namespace
         // Logged every 300 frames
         struct Stats
         {
+            RenderScene::PresentationIntervals intervals;
             uint32_t frames = 0, generated = 0, expired = 0, cut = 0, amdRequested = 0;
+            uint32_t calls = 0;
             double presentMs = 0.0, presentMax = 0.0, latencyMs = 0.0, gapMs = 0.0, aimMs = 0.0;
+            double AveragePresentMs() const { return calls ? presentMs / calls : 0.0; }
+
+            void NextReport() { *this = Stats{intervals.NextReport()}; }
         } stats;
 
         static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
@@ -1603,8 +1603,6 @@ namespace
             return true;
         }
 
-        double Now() { return ClockMs(); }
-
         void WaitLocal(uint64_t value, DWORD timeout)
         {
             if (!value) return;
@@ -1630,9 +1628,9 @@ namespace
             // latency wait for the next Present on this swap chain.
             if (latency && !latencyReady)
             {
-                auto start = Now();
+                const auto start = FrameQpc();
                 latencyReady = WaitForSingleObjectEx(latency, 100, TRUE) == WAIT_OBJECT_0;
-                stats.latencyMs += Now() - start;
+                stats.latencyMs += Win32FrameClock::Milliseconds(FrameQpc() - start);
             }
             allocatorIndex = (allocatorIndex + 1) % Lists;
             WaitLocal(allocatorValues[allocatorIndex], 1000);
@@ -1679,12 +1677,16 @@ namespace
             allocatorValues[allocatorIndex] = fenceValue;
             auto copied = fenceValue;
 
-            auto start = Now();
+            const auto start = FrameQpc();
             latencyReady = false;
             auto hr = swapChain->Present(job.syncInterval, job.syncInterval == 0 && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+            const auto elapsed = FrameQpc() - start;
             if (signalFence && amd)
                 RequireGpu(SUCCEEDED(q->Signal(signalFence, signalValue)), "queue submission");
-            auto ms = Now() - start;
+            const double ms = Win32FrameClock::Milliseconds(elapsed);
+            ++stats.calls;
+            if (SUCCEEDED(hr) && source == presentTexture)
+                stats.intervals.Record(start,Win32FrameClock::Frequency(),job.visibility);
             stats.presentMs += ms;
             stats.presentMax = std::max(stats.presentMax, ms);
             if (FAILED(hr) && !failed.exchange(true))
@@ -1790,12 +1792,14 @@ namespace
             if (++stats.frames >= 300)
             {
                 auto& s = stats;
-                Log("Present over %u frames (%.2f ms each, sync interval %u): %u generated frames shown (%u expired), CPU gap to rendered frame %.2f ms "
+                Log("Present over %u frames (rendered interval %.2f ms mean, %.2f ms peak, %u samples, %u gaps, sync interval %u): "
+                    "%u generated frames shown (%u expired), CPU gap to rendered frame %.2f ms "
                     "(aimed at %.2f, %u cut short by the next frame); Present %.3f ms of the CPU on average (%.3f at most), "
-                    "the latency wait %.3f ms", s.frames, frameMs, job.syncInterval, s.generated, s.expired, s.generated ? s.gapMs / s.generated : 0.0,
-                    s.generated ? s.aimMs / s.generated : 0.0, s.cut, s.presentMs / (s.frames + s.generated), s.presentMax,
-                    s.latencyMs / (s.frames + s.generated));
-                s = {};
+                    "the latency wait %.3f ms", s.frames, s.intervals.MeanMs(), s.intervals.peakMs, s.intervals.samples,
+                    s.intervals.gaps, job.syncInterval, s.generated, s.expired, s.generated ? s.gapMs / s.generated : 0.0,
+                    s.generated ? s.aimMs / s.generated : 0.0, s.cut, s.AveragePresentMs(), s.presentMax,
+                    s.calls ? s.latencyMs / s.calls : 0.0);
+                s.NextReport();
             }
         }
 
@@ -1828,10 +1832,12 @@ namespace
             {
                 auto& s = stats;
                 const auto calls = amd->TakeCallbackCounts();
-                Log("Present over %u frames through AMD's swap chain (sync interval %u): %u generation requests accepted, "
-                    "SDK dispatches %u successful, %u reset, %u failed; Present %.3f ms of the CPU on average (%.3f at most)",
-                    s.frames, job.syncInterval, s.amdRequested, calls.ok, calls.reset, calls.failed, s.presentMs / s.frames, s.presentMax);
-                s = {};
+                Log("Present over %u frames through AMD's swap chain (rendered interval %.2f ms mean, %.2f ms peak, "
+                    "%u samples, %u gaps, sync interval %u): %u generation requests accepted, SDK dispatches %u successful, "
+                    "%u reset, %u failed, Present %.3f ms of the CPU on average (%.3f at most)",
+                    s.frames, s.intervals.MeanMs(), s.intervals.peakMs, s.intervals.samples, s.intervals.gaps,
+                    job.syncInterval, s.amdRequested, calls.ok, calls.reset, calls.failed, s.AveragePresentMs(), s.presentMax);
+                s.NextReport();
             }
         }
 
