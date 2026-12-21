@@ -543,15 +543,25 @@ float3 GBufferNormalWorld(float2 uv)
     return normalize(g.xyz * 256.0 + f - 127.999992);
 }
 
+// vec4WaterToView rotates world into reconstruction space; its transpose rotates back.
+float3 ViewToWorld(float3 v)
+{
+    return v.x * vec4WaterToView[0].xyz + v.y * vec4WaterToView[1].xyz + v.z * vec4WaterToView[2].xyz;
+}
+
+float3 WorldToView(float3 v)
+{
+    return float3(dot(vec4WaterToView[0].xyz, v),
+                  dot(vec4WaterToView[1].xyz, v),
+                  dot(vec4WaterToView[2].xyz, v));
+}
+
 // The same normal in reconstruction space. Rebuilding normals from depth does not work here:
 // depth precision makes neighbouring pixels of a car panel read the same depth, so the normal
 // faces the camera and the reflected ray heads straight back, and roads turn into noise.
 float3 GBufferNormal(float2 uv)
 {
-    float3 n = GBufferNormalWorld(uv);
-    return normalize(float3(dot(vec4WaterToView[0].xyz, n),
-                            dot(vec4WaterToView[1].xyz, n),
-                            dot(vec4WaterToView[2].xyz, n)));
+    return normalize(WorldToView(GBufferNormalWorld(uv)));
 }
 
 // Interleaved gradient noise in (0, 1], fixed per pixel so it does not flicker between frames.
@@ -996,7 +1006,12 @@ float3 NeighbourFill(float2 uv, float2 vPos, float z, out float weight)
     return sumW > 1e-3 ? sum / sumW : 0.0;
 }
 
-// Face the receiver normal towards the camera.
+// Face the receiver normal towards the camera in either coordinate system.
+float3 FaceReceiver(float3 normal, float3 incident)
+{
+    return dot(normal, incident) > 0.0 ? -normal : normal;
+}
+
 float3 ReceiverNormal(float2 uv, float3 C)
 {
     float3 n;
@@ -1005,7 +1020,7 @@ float3 ReceiverNormal(float2 uv, float3 C)
         n = GBufferNormal(uv);
     else
         n = ReconstructNormal(uv, C);
-    return (dot(n, C) > 0.0) ? -n : n;
+    return FaceReceiver(n, C);
 }
 
 // SSR runs in passes, as one pixel shader it took about a thousand instruction slots where
@@ -1091,25 +1106,32 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float2 previousReceiver = TemporalHistoryUV(uv, receiver, cameraOnly);
     if (OutsideHistory(previousReceiver)) return 0.0;
     float2 motion = previousReceiver - HistoryUV(receiver);
-    float3 n = ReceiverNormal(uv, C);
-    // Average decoded normals on the same smooth panel. Packed low bits
-    // cannot be interpolated before decoding, especially at half resolution.
+    float3 n;
+    // Match the DXR paint filter in world space. Keep the centre facing
+    // the eye for the origin bias and rotate only the filtered normal.
     [branch] if (fUseGBufferNormals > 0.0)
     {
-        float3 sum = n * 2.0;
+        float3 centre = FaceReceiver(GBufferNormalWorld(uv), ViewToWorld(C));
+        float3 sum = centre * 2.0;
         int taps = fFineReflections > 0.0 && dist < 12.0 ? 8 : 4;
         [loop] for (int k = 0; k < taps; ++k)
         {
             float2 axis = k < 2 ? float2(1,0) : k < 4 ? float2(0,1) : k < 6 ? float2(1,1) : float2(1,-1);
             float2 at = uv + axis * vec2RayReflectionInvSize * (k % 2 == 0 ? 1.0 : -1.0);
-            float3 tap = GBufferNormal(at);
-            float d = dot(tap,n);
-            float category = floor(tex2Dlod(SkinIDTex,float4(at,0,0)).r * 255.0 + 0.5);
-            float w = taps == 8 && fmod(category,8.0) != 2.0 ? 0.0 : k < 4 ? 1.0 : 0.5;
+            [branch] if (taps == 8)
+            {
+                float category = floor(tex2Dlod(SkinIDTex,float4(at,0,0)).r * 255.0 + 0.5);
+                if (fmod(category,8.0) != 2.0) continue;
+            }
+            float3 tap = GBufferNormalWorld(at);
+            float d = dot(tap,centre);
+            float w = k < 4 ? 1.0 : 0.5;
             sum += tap * (w * sign(d) * smoothstep(0.9996,0.99995,abs(d)));
         }
-        n = normalize(sum);
+        n = normalize(WorldToView(sum));
     }
+    else
+        n = FaceReceiver(ReconstructNormal(uv, C), C);
     float3 dir = reflect(normalize(C), n);
     // Match the default smooth paint ray in dxrtrace.hlsli. A fixed
     // offset places the windscreen edge at different pixels as we move.
@@ -1337,12 +1359,6 @@ float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         return own;
     // own keeps its share, the spread fills up the rest.
     return float4((own.rgb * own.a + sum / sumW * (a - own.a)) / a, a);
-}
-
-// vec4WaterToView rotates world into reconstruction space; its transpose rotates back.
-float3 ViewToWorld(float3 v)
-{
-    return v.x * vec4WaterToView[0].xyz + v.y * vec4WaterToView[1].xyz + v.z * vec4WaterToView[2].xyz;
 }
 
 // Reprojects last frame's DXR reflection result (RayReflectionsTex: HDR rgb, linear view depth in .a)
@@ -1608,9 +1624,7 @@ float3 WaterNormal(float2 worldXY, float distSq, out float2 normalXY)
     float3 nWorld = normalize(float3(slope, 1.0));
     normalXY = nWorld.xy;
 
-    return float3(dot(vec4WaterToView[0].xyz, nWorld),
-                  dot(vec4WaterToView[1].xyz, nWorld),
-                  dot(vec4WaterToView[2].xyz, nWorld));
+    return WorldToView(nWorld);
 }
 
 float4 WaterSample(float2 uv, float2 vPos, bool traceSSR, out float4 guide)
