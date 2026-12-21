@@ -117,6 +117,7 @@ namespace
     }
 
     using PostFxPass::ColorTarget;
+    using PostFxPass::CopySurface;
     ColorTarget PresentRT, GeneratedRT, HudLessRT;
     IDirect3DSurface9* SavedRT = nullptr; // exact back buffer format, never sampled
     D3DFORMAT savedFormat = D3DFMT_UNKNOWN;
@@ -633,11 +634,6 @@ namespace
         retryTargetsAfter = 0;
         LogTargets();
         return true;
-    }
-
-    bool CopySurface(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DSurface9* destination)
-    {
-        return source && destination && SUCCEEDED(device->StretchRect(source, nullptr, destination, nullptr, D3DTEXF_POINT));
     }
 
     // DebugView::Marker: which of the frames reach the screen
@@ -1280,12 +1276,12 @@ namespace
         }
 
         D3DSURFACE_DESC desc{};
-        if (FAILED(backBuffer->GetDesc(&desc)) || !CreateTargets(device, desc, Targets::ManualGeneration) ||
-            HudLessFrame != FrameNumber)
+        const bool described = SUCCEEDED(backBuffer->GetDesc(&desc));
+        if (!described || !CreateTargets(device, desc, Targets::ManualGeneration) || HudLessFrame != FrameNumber)
         {
             Upscaler::ResetGenerationHistory();
             LogOnce(1, "Frame generation targets unavailable or resized after HUD capture");
-            if (sharpen && CreateTargets(device, desc, Targets::Present) && CopySurface(device, backBuffer, PresentRT.surface))
+            if (described && sharpen && CreateTargets(device, desc, Targets::Present) && CopySurface(device, backBuffer, PresentRT.surface))
                 SharpenRendered(device, backBuffer, hudLess);
             backBuffer->Release();
             return;
@@ -1367,9 +1363,10 @@ namespace
         else
         {
             Upscaler::ResetGenerationHistory();
-            LogOnce(3, "Frame generation surfaces or back buffer copy unavailable");
-            if (sharpen && CopySurface(device, backBuffer, PresentRT.surface))
-                SharpenRendered(device, backBuffer, hudLess);
+            // Sharpening needs the same failed copy. Leave the rendered
+            // image intact and stop preparing pairs during the retry delay.
+            retryTargetsAfter = GetTickCount64() + 2000;
+            LogOnce(3, "Frame generation back buffer copy unavailable, retrying in two seconds");
         }
         Profile(device, Upscaler::ProfilePart::FrameGeneration, false);
 

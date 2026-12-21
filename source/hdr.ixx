@@ -328,7 +328,7 @@ public:
         if (!targets || !source || FAILED(source->GetDesc(&desc)) ||
             desc.Width != outputDesc.Width || desc.Height != outputDesc.Height ||
             (settings.hdr && desc.Format != D3DFMT_A16B16G16R16F) ||
-            FAILED(device->StretchRect(source, nullptr, composite.surface, nullptr, D3DTEXF_POINT)))
+            !PostFxPass::CopySurface(device, source, composite.surface))
         {
             targets.Discard();
             return false;
@@ -529,7 +529,7 @@ export namespace HDROutput
     {
         if (!device || !source || !destination || !CaptureReady()) return false;
         if (!HDR::captureSettings.NeedsShader())
-            return SUCCEEDED(device->StretchRect(source, nullptr, destination.surface, nullptr, D3DTEXF_POINT));
+            return PostFxPass::CopySurface(device, source, destination.surface);
         // The caller has sized the capture to the source. HDR also needs
         // float storage to preserve highlights above paper white.
         if (HDR::captureSettings.hdr &&

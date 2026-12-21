@@ -54,6 +54,16 @@ namespace PostFxPass
         return now ? now : MAXDWORD;
     }
 
+    // Full-size staging and presentation copies may also resolve an MSAA
+    // back buffer. Retry only a rejected filter, never a lost device.
+    export bool CopySurface(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DSurface9* destination)
+    {
+        if (!device || !source || !destination) return false;
+        const HRESULT hr = device->StretchRect(source, nullptr, destination, nullptr, D3DTEXF_NONE);
+        return SUCCEEDED(hr) || (hr == D3DERR_INVALIDCALL &&
+            SUCCEEDED(device->StretchRect(source, nullptr, destination, nullptr, D3DTEXF_POINT)));
+    }
+
     // Owned by the render thread. Release explicitly before a D3D9
     // reset and only after retiring any outstanding bridge copies.
     export struct ColorTarget
@@ -106,7 +116,7 @@ namespace PostFxPass
         bool CopyFrom(IDirect3DDevice9* device, IDirect3DSurface9* source, const D3DSURFACE_DESC& desc)
         {
             return source && Ensure(device, desc.Width, desc.Height, desc.Format) &&
-                SUCCEEDED(device->StretchRect(source, nullptr, surface, nullptr, D3DTEXF_NONE));
+                CopySurface(device, source, surface);
         }
 
         bool Release()
