@@ -86,12 +86,24 @@ namespace RenderScene
                 slots[slot] = old.slots[prior];
         }
 
-        bool Matches(size_t slot, uint64_t mesh, const Palette& palette) const
+        // Clothing and articulated parts often share the whole rig. Remember
+        // one equal immutable pair per packet. Hold both owners while slots
+        // are replaced so a recycled vector address can never produce a hit.
+        struct Comparison
+        {
+            Palette uploaded, current;
+        };
+
+        bool Matches(size_t slot, uint64_t mesh, const Palette& palette, Comparison* equal = nullptr) const
         {
             if (slot >= slots.size() || slots[slot].mesh != mesh || !palette || palette->empty()) return false;
             const auto& last = slots[slot].palette;
-            return last == palette || (last && last->size() == palette->size() &&
-                !std::memcmp(last->data(),palette->data(),palette->size() * sizeof(Matrix)));
+            if (last == palette) return true;
+            if (equal && equal->uploaded == last && equal->current == palette) return true;
+            if (!last || last->size() != palette->size() ||
+                std::memcmp(last->data(),palette->data(),palette->size() * sizeof(Matrix))) return false;
+            if (equal) *equal = {last,palette};
+            return true;
         }
     };
 

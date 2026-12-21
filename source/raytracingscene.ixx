@@ -7929,6 +7929,7 @@ namespace
             ++link.remapSuccesses;
         }
         size_t written = 0;
+        RenderScene::PublishedPoses<SkinMatrix>::Comparison equalPose;
         for (size_t i = 0; i < next.instances.size(); ++i)
         {
             const auto slot = link.dynamicSlots[i];
@@ -7948,7 +7949,7 @@ namespace
             // Compare against the last upload, even across cadence gaps and reordering.
             ++link.motionPoses;
             if (!(shared.Frame.Flags & Protocol::ReflectionFlags::ResetCache) &&
-                link.publishedPoses.Matches(slot,inst.dynamicMeshId,inst.palette))
+                link.publishedPoses.Matches(slot,inst.dynamicMeshId,inst.palette,&equalPose))
             {
                 ++link.skippedPoses;
                 link.savedPoseBytes += sizeof(Protocol::Geometry) + inst.palette->size() * sizeof(SkinMatrix);
@@ -8224,6 +8225,7 @@ namespace
         link.dynamicSlots.assign(snapshot ? snapshot->instances.size() : 0, UINT32_MAX);
         std::swap(link.previousPoses, link.publishedPoses);
         link.publishedPoses.Reset(link.dynamicSlots.size());
+        RenderScene::PublishedPoses<SkinMatrix>::Comparison equalPose;
         const auto serial = shared.Serial + 1;
         link.nextTextureRetry = 0;
         TextureDecodeBudget decodeBudget;
@@ -8451,7 +8453,7 @@ namespace
                 {
                     ++link.motionPoses;
                     if (!(shared.Frame.Flags & Protocol::ReflectionFlags::ResetCache) &&
-                        link.previousPoses.Matches(cost.poseSlot,meshId,instance.palette))
+                        link.previousPoses.Matches(cost.poseSlot,meshId,instance.palette,&equalPose))
                     {
                         ++link.skippedPoses;
                         link.savedPoseBytes += sizeof(Protocol::Geometry) + boneCount * sizeof(SkinMatrix);

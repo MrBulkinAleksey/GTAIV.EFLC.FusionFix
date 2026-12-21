@@ -4069,6 +4069,31 @@ TEST(scene_motion_reuses_only_uploaded_palettes_in_shared_slot_order)
     CHECK(!poses.Matches(0,43,a));
 }
 
+TEST(scene_pose_comparison_reuses_only_an_identical_pair_of_rigs)
+{
+    using Poses = RS::PublishedPoses<uint32_t>;
+    using Palette = std::vector<uint32_t>;
+    const auto original = std::make_shared<const Palette>(Palette{1,2,3});
+    const auto same = std::make_shared<const Palette>(*original);
+    const auto moved = std::make_shared<const Palette>(Palette{1,2,4});
+    Poses poses;
+    Poses::Comparison equal;
+    poses.Reset(3);
+    poses.Record(0,40,original);
+    poses.Record(1,41,original);
+    poses.Record(2,42,moved);
+    CHECK(poses.Matches(0,40,same,&equal));
+    CHECK(equal.uploaded == original && equal.current == same);
+    CHECK(poses.Matches(1,41,same,&equal));
+    CHECK(!poses.Matches(1,40,same,&equal));
+    CHECK(!poses.Matches(1,41,moved,&equal));
+    CHECK(!poses.Matches(2,42,same,&equal));
+    poses.Record(1,41,moved);
+    CHECK(!poses.Matches(1,41,same,&equal));
+    poses.Reset(3);
+    CHECK(!poses.Matches(0,40,same,&equal));
+}
+
 TEST(scene_filtered_snapshot_checks_order_additions_and_removals)
 {
     using View = RS::FilteredInstances<int>;
