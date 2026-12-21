@@ -3404,13 +3404,15 @@ namespace
             paint.colors[i] = PackVehicleColor(palette[i].rgb);
     }
 
-    std::vector<std::shared_ptr<const Mesh>> ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats,
-        bool allowSkinned, DrawableMeshes selection = DrawableMeshes::World, bool includeOpaqueFragment = false,
+    using MeshList = std::vector<std::shared_ptr<const Mesh>>;
+
+    // Send decoded meshes straight to the owning list. A pedestrian can
+    // have eleven component drawables with separate texture overrides.
+    void VisitMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats,
+        bool allowSkinned, DrawableMeshes selection, const auto& append, bool includeOpaqueFragment = false,
         const std::array<float, 12>* fragmentTransform = nullptr, bool animatedBuilding = false, bool distantVehicle = false, bool object = false)
     {
-        std::vector<std::shared_ptr<const Mesh>> meshes;
-        if (!drawable)
-            return meshes;
+        if (!drawable) return;
         for (const auto& dg : ReadDrawableGeometries(drawable, model, stats.meshes[size_t(MeshStatus::Shader)],
             selection, includeOpaqueFragment, animatedBuilding, distantVehicle))
         {
@@ -3515,7 +3517,7 @@ namespace
                     entry->second.lastUsed = now;
                     if (!entry->second.mesh)
                         continue;
-                    meshes.push_back(entry->second.mesh);
+                    append(entry->second.mesh);
                 }
                 else if (bytes > CopyBudget || !stats.copied.Fits(bytes, actor, CopyBudget, PedCopyReserve) ||
                     !cacheUsage.Fits(bytes, actor, CacheBudget, PedCacheReserve))
@@ -3531,7 +3533,7 @@ namespace
                     {
                         cache.emplace(source, CachedMesh{ mesh, now, actor });
                         cacheUsage.Add(bytes, actor);
-                        meshes.push_back(std::move(mesh));
+                        append(std::move(mesh));
                     }
                     else if (groundFilteredOut)
                     {
@@ -3545,13 +3547,23 @@ namespace
             if (status == MeshStatus::Budget && model < ModelCount) stats.incompleteModels.set(model);
             ++stats.meshes[size_t(status)];
         }
+    }
+
+    MeshList ReadMeshes(uintptr_t drawable, uint16_t model, uint64_t now, Stats& stats,
+        bool allowSkinned, DrawableMeshes selection = DrawableMeshes::World, bool includeOpaqueFragment = false,
+        const std::array<float, 12>* fragmentTransform = nullptr, bool animatedBuilding = false, bool distantVehicle = false, bool object = false)
+    {
+        MeshList meshes;
+        VisitMeshes(drawable, model, now, stats, allowSkinned, selection,
+            [&](std::shared_ptr<const Mesh> mesh) { meshes.push_back(std::move(mesh)); },
+            includeOpaqueFragment, fragmentTransform, animatedBuilding, distantVehicle, object);
         return meshes;
     }
 
     struct WheelParts
     {
         WheelBone bone;
-        std::vector<std::shared_ptr<const Mesh>> meshes;
+        MeshList meshes;
     };
     using WheelModels = std::unordered_map<uint16_t, std::vector<WheelParts>>;
 
@@ -3835,10 +3847,15 @@ namespace
         bool playerHead = false;
     };
 
-    std::vector<PedMesh> ReadPedMeshes(uintptr_t ped, bool isPlayer, uint16_t model, uintptr_t modelInfo,
+    void AppendPedMeshes(std::vector<PedMesh>& meshes, uintptr_t ped, bool isPlayer, uint16_t model, uintptr_t modelInfo,
         uint64_t now, Stats& stats)
     {
-        std::vector<PedMesh> meshes;
+        const size_t first = meshes.size();
+        const auto append = [&](uintptr_t drawable, uintptr_t texture, bool head)
+        {
+            VisitMeshes(drawable, model, now, stats, true, DrawableMeshes::Ped,
+                [&](std::shared_ptr<const Mesh> mesh) { meshes.push_back({std::move(mesh),texture,head}); });
+        };
         // CPlayerPed +0xE98 -> CPedStreamRenderGfx*, whose +0x00..+0x28 holds rmcDrawable*[11] (RenderPlayer CE 0xab7ea0)
         // and +0x58 holds CCustomShaderEffectPed* (+0x318 = grcTexture*[11] per-component diffuse textures, CE 0xac61c4).
         if (isPlayer)
@@ -3856,17 +3873,14 @@ namespace
                         continue;
                     const auto compTex = cse > 0x10000
                         ? ResolveGrcTexture(Read<uintptr_t>(cse + 0x318 + c * sizeof(uintptr_t))) : 0;
-                    auto part = ReadMeshes(compDrawable, model, now, stats, true, DrawableMeshes::Ped);
-                    const bool head = FirstPersonHeadComponent(c);
-                    for (auto& m : part)
-                        meshes.push_back({ std::move(m), compTex, head });
+                    append(compDrawable, compTex, FirstPersonHeadComponent(c));
                 }
             }
         }
         // Regular CPed: CPedModelInfo +0x78 -> dwdIndex (GetDwdIndex CE 0x9dc7f0) -> g_DwdStore -> pgDictionary<rmcDrawable>;
         // CPed +0x21C -> CPedDrawData*, whose +0x04..+0x2F holds uint32_t component drawable hashes[11] (RenderPed CE 0xab7be0).
         // Per-ped variation diffuse textures live in drawHandler (+0x34) -> CCustomShaderEffectPed (+0x04) -> +0x318[comp].
-        if (meshes.empty() && modelInfo)
+        if (meshes.size() == first && modelInfo)
         {
             const auto dwdIndex = Read<int32_t>(modelInfo + 0x78);
             const auto dict = LookupDwd(dwdIndex);
@@ -3885,23 +3899,17 @@ namespace
                         continue;
                     const auto compTex = cse > 0x10000
                         ? ResolveGrcTexture(Read<uintptr_t>(cse + 0x318 + c * sizeof(uintptr_t))) : 0;
-                    auto part = ReadMeshes(compDrawable, model, now, stats, true, DrawableMeshes::Ped);
-                    const bool head = isPlayer && FirstPersonHeadComponent(c);
-                    for (auto& m : part)
-                        meshes.push_back({ std::move(m), compTex, head });
+                    append(compDrawable, compTex, isPlayer && FirstPersonHeadComponent(c));
                 }
             }
         }
-        if (meshes.empty())
+        if (meshes.size() == first)
         {
             const auto drawable = ReadDrawable(model);
             if (!drawable)
                 ++stats.unloaded;
-            auto fallback = ReadMeshes(drawable, model, now, stats, true, DrawableMeshes::Ped);
-            for (auto& m : fallback)
-                meshes.push_back({ std::move(m), 0 });
+            append(drawable, 0, false);
         }
-        return meshes;
     }
 
     uintptr_t SceneCEBase();
@@ -5181,7 +5189,7 @@ namespace
     // CE component slots 50..57. Place each live lamp in the same chassis
     // transform as the geometry, even when skeleton updates lag the entity.
     void CollectVehicleLamps(const Candidate& car, uintptr_t model,
-        const std::vector<std::shared_ptr<const Mesh>>& meshes, Snapshot& scene)
+        const MeshList& meshes, Snapshot& scene)
     {
         if (!model || !SceneCEBase()) return;
         auto components = Read<uintptr_t>(model+0xCC);
@@ -5476,7 +5484,7 @@ namespace
 
     // Match the fitted planes against the loaded drawable once per model.
     // Replacements without a matching glass patch keep their own material.
-    void AddMirrors(const Candidate& car, uintptr_t modelInfo, const std::vector<std::shared_ptr<const Mesh>>& meshes,
+    void AddMirrors(const Candidate& car, uintptr_t modelInfo, const MeshList& meshes,
         const std::vector<SkinMatrix>* bones, bool driver, Snapshot& scene, Stats& stats)
     {
         if (!modelInfo || meshes.empty() || car.distanceSquared > CloseTextureRadiusSquared) return;
@@ -5998,7 +6006,6 @@ namespace
 
         bool buildings = true;
         bool dummyObjects = true;
-        using MeshList = std::vector<std::shared_ptr<const Mesh>>;
         // Reuse only immutable decoded meshes. Re-read native identity, LOD
         // lists and skeleton every frame. Stagger deeper inspections to
         // catch in-place changes, including fragment children and materials.
@@ -6039,7 +6046,7 @@ namespace
         {
             return std::ranges::any_of(meshes, [](const auto& mesh) { return !mesh->storefront && !mesh->emissiveOnly; });
         };
-        auto resolveModelMeshes = [&](const Candidate& candidate) -> const std::vector<std::shared_ptr<const Mesh>>&
+        auto resolveModelMeshes = [&](const Candidate& candidate) -> const MeshList&
         {
             const auto modelIndex = candidate.model;
             const bool allowSkinned = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0;
@@ -6463,26 +6470,33 @@ namespace
         snapshot->instances.reserve((std::min)(candidates.size() * 4 + staticCache.storefronts.size(),
             size_t(Protocol::MaxInstances)));
         std::vector<Instance> storefronts;
-        std::unordered_map<uintptr_t, std::vector<PedMesh>> byPed;
+        std::vector<PedMesh> pedParts;
         std::unordered_set<uintptr_t> lodParents;
         static const CpuScopes::Id modelsId("DXR.Collect.Models");
         std::optional<CpuScopes::Scope> modelsScope(std::in_place,modelsId);
-        // byModel owns the lists through both passes. Rehash preserves references.
-        static std::vector<const MeshList*> resolved;
-        resolved.assign(candidates.size(),nullptr);
+        // The sorted candidate order is fixed across these passes. Rehash
+        // preserves model references. Pedestrian offsets survive vector growth.
+        struct ResolvedCandidate
+        {
+            const MeshList* model = nullptr;
+            size_t first = 0, count = 0;
+        };
+        static std::vector<ResolvedCandidate> resolved;
+        resolved.assign(candidates.size(),ResolvedCandidate{});
         for (size_t i = 0; i < candidates.size(); ++i)
         {
             const auto& candidate = candidates[i];
             if (candidate.flags & Protocol::InstanceFlags::Ped)
             {
-                auto& parts = byPed[candidate.entity];
+                resolved[i].first = pedParts.size();
                 if (candidate.distanceSquared <= nonBuildingRadiusSquared)
-                    parts = ReadPedMeshes(candidate.entity,candidate.entity == playerPed,
+                    AppendPedMeshes(pedParts,candidate.entity,candidate.entity == playerPed,
                         candidate.model,models[candidate.model].info,now,stats);
+                resolved[i].count = pedParts.size() - resolved[i].first;
                 continue;
             }
             const auto& meshes = resolveModelMeshes(candidate);
-            resolved[i] = &meshes;
+            resolved[i].model = &meshes;
             if (candidate.parent && hasWorldGeometry(meshes))
                 lodParents.insert(candidate.parent);
         }
@@ -6567,17 +6581,14 @@ namespace
                 ReadVehicleShader(candidate.entity, candidate.model, *snapshot, readDimmers, vehiclePaint);
             if (isPed)
             {
-                const auto& pedMeshes = byPed.at(candidate.entity);
-                const float pedPos[3] = {
-                    candidate.placement.rows[0][3],
-                    candidate.placement.rows[1][3],
-                    candidate.placement.rows[2][3]
-                };
+                const auto& range = resolved[candidateIndex];
+                const auto pedMeshes = std::span<const PedMesh>(pedParts).subspan(range.first,range.count);
                 PedPose pedPose{};
                 bool skinThisPed = false;
-                if (std::ranges::any_of(pedMeshes, [](const PedMesh& part) { return !part.mesh->skin.empty(); }))
+                const bool hasSkin = std::ranges::any_of(pedMeshes, [](const PedMesh& part) { return !part.mesh->skin.empty(); });
+                if (hasSkin)
                 {
-                    if (ReadSkinMatrices(candidate.entity, pedPos, skinMats, nullptr, &pedPose))
+                    if (ReadSkinMatrices(candidate.entity, xyz, skinMats, nullptr, &pedPose))
                     {
                         // Admit a whole actor at its actual palette size. The
                         // distance schedule throttles uploads for distant actors.
@@ -6595,7 +6606,7 @@ namespace
                     }
                     else ++stats.invalidPoses;
                 }
-                Placement posed{{{1.f, 0.f, 0.f, pedPos[0]}, {0.f, 1.f, 0.f, pedPos[1]}, {0.f, 0.f, 1.f, pedPos[2]}}};
+                Placement posed{{{1.f, 0.f, 0.f, xyz[0]}, {0.f, 1.f, 0.f, xyz[1]}, {0.f, 0.f, 1.f, xyz[2]}}};
                 const auto car = skinThisPed ? SeatedVehicle(candidate.entity) : 0;
                 if (car)
                 {
@@ -6639,10 +6650,10 @@ namespace
                 }
                 if (skinThisPed)
                     AddPedProps(candidate, models[candidate.model].info, pedPose, posed, *snapshot, stats, now, contact, waterZ);
-                markGroup(!skinThisPed && std::ranges::any_of(pedMeshes, [](const auto& pm) { return !pm.mesh->skin.empty(); }));
+                markGroup(!skinThisPed && hasSkin);
                 continue;
             }
-            const auto& modelMeshes = *resolved[candidateIndex];
+            const auto& modelMeshes = *resolved[candidateIndex].model;
             BoneMask movingParts;
             std::shared_ptr<const std::vector<SkinMatrix>> carBones;
             if (isCar && candidate.distanceSquared < 35*35 && movingCars < 8 &&
