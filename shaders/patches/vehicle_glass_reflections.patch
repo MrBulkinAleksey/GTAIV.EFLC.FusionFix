@@ -32,21 +32,29 @@ index 366992fd..5de051e3 100644
      dcl_2d s15
      texld r0, v0, s0
      add r1.xyz, c1.x, v1
-@@ -201,7 +217,217 @@
+@@ -201,7 +217,214 @@
      add r4.xy, -r4, c1.w
      mov r4.zw, c2.w
      texldl r4, r4, s4
 +    // --- FusionFix glass reflections: march the reflected ray through the opaque scene and
 +    // --- use what it hits instead of the environment map. Without FusionFix's parameter
 +    // --- texture (magic value missing) the environment map is kept as is.
-+    mov r28, c155
-+    texldl r27, r28, s9 // projection _11, _22, _31, _32
 +    mov r28, c156
 +    texldl r28, r28, s9 // projection _34, thickness, ray length, magic
 +    add r29.x, r28.w, -c157.x
 +    mul r29.x, r29.x, r29.x
++    // Inside the car the opaque screen shows the street beyond the
++    // glass. Marching that image from the near pane reflects the same
++    // street back onto it. Use the existing seat tint radius for both
++    // faces. Keep the opaque copy bound for rain refraction.
++    add r15.xyz, v4, -c15
++    dp3 r13.y, r15, r15
++    add r13.y, r13.y, -c204.y
++    cmp r29.x, r13.y, r29.x, c157.y
 +    mov r17, c155.z // no hit unless the march below finds one
 +    if_lt r29.x, c157.y
++      mov r27, c155
++      texldl r27, r27, s9 // projection _11, _22, _31, _32
 +      // Steps grow with the square of the distance, dense next to the glass where a ped
 +      // standing by it is. A hit is a crossing from in front of the scene to behind it by less
 +      // than the thickness plus the depth the step itself covered. A ray that lands further
@@ -60,11 +68,10 @@ index 366992fd..5de051e3 100644
 +      mov r13.w, r14.w // debug flag
 +      mov r16, c161
 +      texldl r16, r16, s9 // camera up axis
-+      mul r15.xyz, r5, r28.z
-+      dp3 r30.x, r15, r14
-+      dp3 r30.y, r15, r16
-+      dp3 r30.z, r15, c14
-+      add r15.xyz, v4, -c15
++      mul r18.xyz, r5, r28.z
++      dp3 r30.x, r18, r14
++      dp3 r30.y, r18, r16
++      dp3 r30.z, r18, c14
 +      dp3 r31.x, r15, r14
 +      dp3 r31.y, r15, r16
 +      dp3 r31.z, r15, c14
@@ -79,15 +86,6 @@ index 366992fd..5de051e3 100644
 +      mad r14.y, r31.z, r27.w, r14.y
 +      rcp r14.w, r31.w
 +      mul r14.xy, r14, r14.w // start, in clip space
-+      // The seat view looks through a near pane across most of the screen.
-+      // Fade its screen-space contribution over the outer 5% of the view.
-+      // Keep tint and the environment map, including on a complete miss.
-+      max r13.x, r14_abs.x, r14_abs.y
-+      add r13.x, c157.y, -r13.x
-+      mul_sat r13.x, r13.x, c157.w
-+      dp3 r13.y, r15, r15
-+      add r13.y, r13.y, -c204.y
-+      cmp r13.x, r13.y, c157.y, r13.x
 +      add r18.xyz, r31, r30
 +      mul r18.w, r18.z, r28.x
 +      max r18.w, r18.w, c164.z // an end behind the camera just counts as long
@@ -126,7 +124,6 @@ index 366992fd..5de051e3 100644
 +      mov r16, c162
 +      texldl r16, r16, s9 // near, log2(far / near), step jitter flag, toward camera
 +      lrp r13.z, r16.w, r29.w, r29.z
-+      mul r13.z, r13.z, r13.x
 +      mov r15.w, r16.x
 +      mov r28.z, r16.y
 +      dp2add r29.x, vPos, c159, c159.w // -1 only shifts the integer part, frc drops it
@@ -229,7 +226,7 @@ index 366992fd..5de051e3 100644
 +        mov r31.w, r16.w
 +      endrep
 +      // Debug view (texel 2 w > 0): bright green where the march hit, red where it missed,
-+      // with the combined angular and pane edge weight in blue.
++      // with the angular weight in blue.
 +      if_lt c155.z, r13.w
 +        add r15.x, c157.y, -r17.w
 +        mov r15.y, r17.w
@@ -284,21 +281,29 @@ index 2847833c..317652ff 100644
      dcl_2d s15
      texld r0, v0, s0
      add r1.xyz, c1.x, v1
-@@ -151,7 +167,217 @@
+@@ -151,7 +167,214 @@
      add r4.xy, -r4, c1.z
      mov r4.zw, c2.w
      texldl r4, r4, s4
 +    // --- FusionFix glass reflections: march the reflected ray through the opaque scene and
 +    // --- use what it hits instead of the environment map. Without FusionFix's parameter
 +    // --- texture (magic value missing) the environment map is kept as is.
-+    mov r28, c155
-+    texldl r27, r28, s9 // projection _11, _22, _31, _32
 +    mov r28, c156
 +    texldl r28, r28, s9 // projection _34, thickness, ray length, magic
 +    add r29.x, r28.w, -c157.x
 +    mul r29.x, r29.x, r29.x
++    // Inside the car the opaque screen shows the street beyond the
++    // glass. Marching that image from the near pane reflects the same
++    // street back onto it. Use the existing seat tint radius for both
++    // faces. Keep the opaque copy bound for rain refraction.
++    add r15.xyz, v4, -c15
++    dp3 r13.y, r15, r15
++    add r13.y, r13.y, -c204.y
++    cmp r29.x, r13.y, r29.x, c157.y
 +    mov r17, c155.z // no hit unless the march below finds one
 +    if_lt r29.x, c157.y
++      mov r27, c155
++      texldl r27, r27, s9 // projection _11, _22, _31, _32
 +      // Steps grow with the square of the distance, dense next to the glass where a ped
 +      // standing by it is. A hit is a crossing from in front of the scene to behind it by less
 +      // than the thickness plus the depth the step itself covered. A ray that lands further
@@ -312,11 +317,10 @@ index 2847833c..317652ff 100644
 +      mov r13.w, r14.w // debug flag
 +      mov r16, c161
 +      texldl r16, r16, s9 // camera up axis
-+      mul r15.xyz, r5, r28.z
-+      dp3 r30.x, r15, r14
-+      dp3 r30.y, r15, r16
-+      dp3 r30.z, r15, c14
-+      add r15.xyz, v4, -c15
++      mul r18.xyz, r5, r28.z
++      dp3 r30.x, r18, r14
++      dp3 r30.y, r18, r16
++      dp3 r30.z, r18, c14
 +      dp3 r31.x, r15, r14
 +      dp3 r31.y, r15, r16
 +      dp3 r31.z, r15, c14
@@ -331,15 +335,6 @@ index 2847833c..317652ff 100644
 +      mad r14.y, r31.z, r27.w, r14.y
 +      rcp r14.w, r31.w
 +      mul r14.xy, r14, r14.w // start, in clip space
-+      // The seat view looks through a near pane across most of the screen.
-+      // Fade its screen-space contribution over the outer 5% of the view.
-+      // Keep tint and the environment map, including on a complete miss.
-+      max r13.x, r14_abs.x, r14_abs.y
-+      add r13.x, c157.y, -r13.x
-+      mul_sat r13.x, r13.x, c157.w
-+      dp3 r13.y, r15, r15
-+      add r13.y, r13.y, -c204.y
-+      cmp r13.x, r13.y, c157.y, r13.x
 +      add r18.xyz, r31, r30
 +      mul r18.w, r18.z, r28.x
 +      max r18.w, r18.w, c164.z // an end behind the camera just counts as long
@@ -378,7 +373,6 @@ index 2847833c..317652ff 100644
 +      mov r16, c162
 +      texldl r16, r16, s9 // near, log2(far / near), step jitter flag, toward camera
 +      lrp r13.z, r16.w, r29.w, r29.z
-+      mul r13.z, r13.z, r13.x
 +      mov r15.w, r16.x
 +      mov r28.z, r16.y
 +      dp2add r29.x, vPos, c159, c159.w // -1 only shifts the integer part, frc drops it
@@ -481,7 +475,7 @@ index 2847833c..317652ff 100644
 +        mov r31.w, r16.w
 +      endrep
 +      // Debug view (texel 2 w > 0): bright green where the march hit, red where it missed,
-+      // with the combined angular and pane edge weight in blue.
++      // with the angular weight in blue.
 +      if_lt c155.z, r13.w
 +        add r15.x, c157.y, -r17.w
 +        mov r15.y, r17.w
@@ -536,21 +530,29 @@ index 1d5cecf5..5aac5d8b 100644
      dcl_2d s15
      texld r0, v0, s0
      add r1.xyz, c0.x, v1
-@@ -177,7 +193,217 @@
+@@ -177,7 +193,214 @@
      add r4.xy, -r4, c0.w
      mov r4.zw, c2.w
      texldl r4, r4, s4
 +    // --- FusionFix glass reflections: march the reflected ray through the opaque scene and
 +    // --- use what it hits instead of the environment map. Without FusionFix's parameter
 +    // --- texture (magic value missing) the environment map is kept as is.
-+    mov r28, c155
-+    texldl r27, r28, s9 // projection _11, _22, _31, _32
 +    mov r28, c156
 +    texldl r28, r28, s9 // projection _34, thickness, ray length, magic
 +    add r29.x, r28.w, -c157.x
 +    mul r29.x, r29.x, r29.x
++    // Inside the car the opaque screen shows the street beyond the
++    // glass. Marching that image from the near pane reflects the same
++    // street back onto it. Use the existing seat tint radius for both
++    // faces. Keep the opaque copy bound for rain refraction.
++    add r15.xyz, v4, -c15
++    dp3 r13.y, r15, r15
++    add r13.y, r13.y, -c204.y
++    cmp r29.x, r13.y, r29.x, c157.y
 +    mov r17, c155.z // no hit unless the march below finds one
 +    if_lt r29.x, c157.y
++      mov r27, c155
++      texldl r27, r27, s9 // projection _11, _22, _31, _32
 +      // Steps grow with the square of the distance, dense next to the glass where a ped
 +      // standing by it is. A hit is a crossing from in front of the scene to behind it by less
 +      // than the thickness plus the depth the step itself covered. A ray that lands further
@@ -564,11 +566,10 @@ index 1d5cecf5..5aac5d8b 100644
 +      mov r13.w, r14.w // debug flag
 +      mov r16, c161
 +      texldl r16, r16, s9 // camera up axis
-+      mul r15.xyz, r5, r28.z
-+      dp3 r30.x, r15, r14
-+      dp3 r30.y, r15, r16
-+      dp3 r30.z, r15, c14
-+      add r15.xyz, v4, -c15
++      mul r18.xyz, r5, r28.z
++      dp3 r30.x, r18, r14
++      dp3 r30.y, r18, r16
++      dp3 r30.z, r18, c14
 +      dp3 r31.x, r15, r14
 +      dp3 r31.y, r15, r16
 +      dp3 r31.z, r15, c14
@@ -583,15 +584,6 @@ index 1d5cecf5..5aac5d8b 100644
 +      mad r14.y, r31.z, r27.w, r14.y
 +      rcp r14.w, r31.w
 +      mul r14.xy, r14, r14.w // start, in clip space
-+      // The seat view looks through a near pane across most of the screen.
-+      // Fade its screen-space contribution over the outer 5% of the view.
-+      // Keep tint and the environment map, including on a complete miss.
-+      max r13.x, r14_abs.x, r14_abs.y
-+      add r13.x, c157.y, -r13.x
-+      mul_sat r13.x, r13.x, c157.w
-+      dp3 r13.y, r15, r15
-+      add r13.y, r13.y, -c204.y
-+      cmp r13.x, r13.y, c157.y, r13.x
 +      add r18.xyz, r31, r30
 +      mul r18.w, r18.z, r28.x
 +      max r18.w, r18.w, c164.z // an end behind the camera just counts as long
@@ -630,7 +622,6 @@ index 1d5cecf5..5aac5d8b 100644
 +      mov r16, c162
 +      texldl r16, r16, s9 // near, log2(far / near), step jitter flag, toward camera
 +      lrp r13.z, r16.w, r29.w, r29.z
-+      mul r13.z, r13.z, r13.x
 +      mov r15.w, r16.x
 +      mov r28.z, r16.y
 +      dp2add r29.x, vPos, c159, c159.w // -1 only shifts the integer part, frc drops it
@@ -733,7 +724,7 @@ index 1d5cecf5..5aac5d8b 100644
 +        mov r31.w, r16.w
 +      endrep
 +      // Debug view (texel 2 w > 0): bright green where the march hit, red where it missed,
-+      // with the combined angular and pane edge weight in blue.
++      // with the angular weight in blue.
 +      if_lt c155.z, r13.w
 +        add r15.x, c157.y, -r17.w
 +        mov r15.y, r17.w
