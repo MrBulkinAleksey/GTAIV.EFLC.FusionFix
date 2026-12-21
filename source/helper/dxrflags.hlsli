@@ -275,6 +275,16 @@ DXR_SHARED DXR_RGB ReplacedWaterColor(DXR_RGB base, DXR_RGB backgroundTint, bool
     return solid ? base : base * (1.f - backgroundTint);
 }
 
+// Polished receivers can resolve both sides of a shadow within a single
+// irradiance cell. Keep a direct hit, but fade out borrowed light nearby.
+DXR_SHARED float ReflectedWorldCacheWeight(float travel, float facing)
+{
+    if (facing <= 0.f || travel <= 4.f) return 0.f;
+    if (travel >= 8.f) return 1.f;
+    const float t = (travel - 4.f) * 0.25f;
+    return t*t*(3.f - 2.f*t);
+}
+
 // A zeroed frame has no vertex visibility adjustment, including when
 // replaying older captures. The two channels share a per-frame bias.
 DXR_SHARED float MaterialAmbientLoss(float r, float g, float weightR, float weightG, float bias)

@@ -8,6 +8,14 @@ float3 ScreenRadiance(float3 sampleColor)
 static const uint ScreenFilterDefault = 0u;
 static const uint ScreenFilterPaint = 1u;
 static const uint ScreenFilterDiffuse = 2u;
+static const uint ScreenFilterWorld = 3u;
+
+float3 ScreenTap(float3 colour, uint filterMode)
+{
+    // Match SSR.fx SampleHistory and the world reflection output. GI
+    // retains its peak limiter to preserve the hue of saturated bounces.
+    return filterMode == ScreenFilterWorld ? clamp(colour,0.0,ScreenRadianceLimit) : ScreenRadiance(colour);
+}
 
 bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker,
     out float3 light, out float confidence, uint filterMode = ScreenFilterDefault, float minimumConfidence = 0.0)
@@ -39,7 +47,10 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
     if (mismatch > tolerance) return false;
 
     const float edge = 1.0 - max(abs(ndc.x), abs(ndc.y));
-    confidence = (1.0 - smoothstep(tolerance * 0.5, tolerance, mismatch)) * smoothstep(0.0, storefront ? 0.06 : 0.04, edge);
+    // A reflected pavement hit can cover many screen pixels per step
+    // along the pane. Give shallow hits more room to leave the image.
+    const float edgeWidth = filterMode == ScreenFilterWorld ? clamp(0.6/clip.w,0.04,0.20) : (storefront ? 0.06 : 0.04);
+    confidence = (1.0 - smoothstep(tolerance * 0.5, tolerance, mismatch)) * smoothstep(0.0, edgeWidth, edge);
     // A diffuse extension without a probe fallback discards unreliable
     // hits. Reject them before loading and filtering the HDR neighbourhood.
     [branch] if (minimumConfidence > 0.0 && confidence < minimumConfidence) return false;
@@ -56,7 +67,7 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
         light = max(secondaryColor[pixel].rgb, 0.0);
         return true;
     }
-    light = ScreenRadiance(secondaryColor[pixel].rgb);
+    light = ScreenTap(secondaryColor[pixel].rgb,filterMode);
     // Resolve subpixel hits on polished paint and the windscreen bounce
     // around texel centres. Reject neighbours on a different depth layer.
     [branch] if (!storefront && spread <= 0.002)
@@ -79,7 +90,7 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
             bool tapValid;
             const float3 other = RelativeWorldAt(tap, tapValid);
             if (!tapValid || abs(length(other) - seenDistance) > layerTolerance) continue;
-            sum += ScreenRadiance(secondaryColor[tap].rgb) * tapWeight;
+            sum += ScreenTap(secondaryColor[tap].rgb,filterMode) * tapWeight;
             weight += tapWeight;
         }
         light = sum / weight;
@@ -108,7 +119,7 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
             if (w <= 0.0) continue;
             // A thin coloured source and its backing can share the same
             // depth. Use the existing HDR taps to keep their bounces distinct.
-            const float3 colour = ScreenRadiance(secondaryColor[tap].rgb);
+            const float3 colour = ScreenTap(secondaryColor[tap].rgb,filterMode);
             if (filterMode == ScreenFilterDiffuse)
                 w *= GiChromaWeight(centreSq,dot(colour,colour),dot(light,colour));
             sum += colour * w;
@@ -215,21 +226,31 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
 #endif
     const bool road = (hit.family & 8388608u) != 0u;
     const float3 gridPos = hitPos * (road ? 4.0 : 2.0);
-    const uint surfaceSlot = hit.slot ^ (road ? 0x68bc21ebu : 0u);
     float3 screenLight = 0.0;
     confidence = 0.0;
     bool onScreen = false;
-    if (!hit.customPbr)
+    const bool world = reflection && !hit.dynamic && !hit.customPbr && (hit.family & 128u);
+    // Separate the two HDR limiting rules in the shared screen cache.
+    const uint surfaceSlot = hit.slot ^ (road ? 0x68bc21ebu : 0u) ^ (world ? 0x5719a2c3u : 0u);
+    // Opposite faces of a pillar can pass the same depth tolerance near
+    // a corner. Only the side facing the camera can use its screen light.
+    float facing = 1.0;
+    if (world)
+    {
+        facing = dot(RayFace(hit),eye-hitPos);
+        screenCacheWeight = min(screenCacheWeight,ReflectedWorldCacheWeight(hit.t,facing));
+    }
+    if (!hit.customPbr && facing > 0.0)
     {
         const bool paintHit = !(qualityFlags & DisablePaintGlassSky) && reflection && (hit.family & 2048u) && !storefront;
         onScreen = ScreenLightAt(hitPos, eye, paintHit ? min(spread,0.002) : spread,
             storefront, hit.ticker, screenLight, confidence,
-            paintHit ? ScreenFilterPaint : (reflection ? ScreenFilterDefault : ScreenFilterDiffuse));
+            paintHit ? ScreenFilterPaint : world ? ScreenFilterWorld : (reflection ? ScreenFilterDefault : ScreenFilterDiffuse));
     }
     if (onScreen && confidence >= 1.0)
     {
         // Cache approximate irradiance on static surfaces. Restore local texture detail at lookup.
-        if (!storefront && !hit.dynamic)
+        if (!storefront && !hit.dynamic && screenCacheWeight > 0.0)
         {
             const int3 cell = int3(round(gridPos));
             StoreRadiance(RadianceKey(cell, surfaceSlot ^ LightingStamp(hitPos), hit.worldNormal, hit.frontFace), screenLight / max(hit.albedo, 0.12));
@@ -321,6 +342,9 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         writeKey = key;
     }
     float3 rebuilt = RebuiltLight(hit, hitPos, viewDir, SurfaceLightOptions(reflection, storefront));
+    // Limit both endpoints before blending. Clipping after interpolation
+    // makes the brighter estimate take over near the projection boundary.
+    if (world) rebuilt = min(rebuilt,ScreenRadianceLimit);
     // Keep partial screen coverage on cache hits and misses alike. Only
     // publish the independent local estimate to avoid feeding it back.
     const float3 result = lerp(rebuilt,cachedLight,cacheBlend);

@@ -2465,6 +2465,16 @@ TEST(reflected_smoke_resolves_the_original_resident_billboard_after_sorting)
     CHECK(resolve(2.f).rotation == 0);
 }
 
+TEST(reflected_world_rejects_borrowed_shadows_on_hidden_and_nearby_faces)
+{
+    using DxrReflections::ReflectedWorldCacheWeight;
+    CHECK(ReflectedWorldCacheWeight(40.f,-1.f) == 0.f);
+    CHECK(ReflectedWorldCacheWeight(20.f,0.f) == 0.f);
+    CHECK(ReflectedWorldCacheWeight(4.f,1.f) == 0.f);
+    CHECK(ReflectedWorldCacheWeight(6.f,1.f) == 0.5f);
+    CHECK(ReflectedWorldCacheWeight(8.f,1.f) == 1.f);
+}
+
 TEST(ambient_visibility_retains_corner_weights_and_does_not_shift_ordinary_streams)
 {
     namespace G = RS::GeometryFlags;
