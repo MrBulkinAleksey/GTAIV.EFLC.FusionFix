@@ -1457,20 +1457,19 @@ export namespace FrameGeneration
     }
 
     // Render thread, right after the post processing: the back buffer holds the scene without the HUD
-    void CaptureHudLess(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer)
+    void CaptureHudLess(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer, const D3DSURFACE_DESC& desc)
     {
         if (!UsesHudLess() || !Upscaler::IsFrameGenerationReady() || !device || !backBuffer || rage::grcDevice::IsDeviceLost())
             return;
 
-        D3DSURFACE_DESC desc{};
-        if (FAILED(backBuffer->GetDesc(&desc)) || !CreateTargets(device, desc, Targets::Capture))
+        if (!CreateTargets(device, desc, Targets::Capture))
             return;
         // The output pass samples a copy in back-buffer format. Write the
         // result straight into the pre-HUD target, without a second copy.
         // The output draw itself may trigger presentation of a waiting pair.
         // Its sharpening must not sample a mask being overwritten.
         HudLessFrame = 0;
-        bHudLessCaptured = HDROutput::CaptureBeforeHud(device, backBuffer, HudLessRT.surface);
+        bHudLessCaptured = HDROutput::CaptureBeforeHud(device, backBuffer, HudLessRT);
         if (bHudLessCaptured) HudLessFrame = FrameNumber + 1;
         else LogOnce(4, "The frame before the HUD could not be captured");
     }

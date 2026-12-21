@@ -523,16 +523,18 @@ export namespace HDROutput
         return !HDR::colorSpaceDirty;
     }
 
-    bool CaptureBeforeHud(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DSurface9* destination)
+    bool CaptureBeforeHud(IDirect3DDevice9* device, IDirect3DSurface9* source, const PostFxPass::ColorTarget& destination)
     {
         if (!device || !source || !destination || !CaptureReady()) return false;
         HDR::captureSettings = HDR::CurrentSettings();
         if (!HDR::captureSettings.NeedsShader())
-            return SUCCEEDED(device->StretchRect(source, nullptr, destination, nullptr, D3DTEXF_POINT));
-        D3DSURFACE_DESC desc{};
-        if (FAILED(destination->GetDesc(&desc)) || desc.Width != HDR::outputDesc.Width || desc.Height != HDR::outputDesc.Height ||
-            (HDR::captureSettings.hdr && desc.Format != D3DFMT_A16B16G16R16F)) return false;
-        return HDR::RenderOutput(device, HDR::captureSettings, source, destination);
+            return SUCCEEDED(device->StretchRect(source, nullptr, destination.surface, nullptr, D3DTEXF_POINT));
+        // The caller has sized the capture to the source. HDR also needs
+        // float storage to preserve highlights above paper white.
+        if (HDR::captureSettings.hdr &&
+            !destination.Matches(HDR::outputDesc.Width, HDR::outputDesc.Height, D3DFMT_A16B16G16R16F))
+            return false;
+        return HDR::RenderOutput(device, HDR::captureSettings, source, destination.surface);
     }
 
     // A settings change between the two draws would make the entire

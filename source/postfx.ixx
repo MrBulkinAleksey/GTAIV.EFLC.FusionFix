@@ -1297,7 +1297,7 @@ private:
         // unfiltered frame for both display and frame generation.
         if (!onBackBuffer && FAILED(device->StretchRect(color.surface, nullptr, backBuffer, nullptr, D3DTEXF_NONE)))
             return;
-        FrameGeneration::CaptureHudLess(device, backBuffer);
+        FrameGeneration::CaptureHudLess(device, backBuffer, display);
     }
 
     static inline int nLightingStage = 0;
