@@ -2393,7 +2393,6 @@ export namespace Upscaler
         bool HighDynamicRange = false;    // the frame given to Generate is scRGB
         bool HudLess = false;             // Generate of this frame comes with the frame before the HUD
         bool AsyncGeneration = false;     // Generate on the helper's compute queue
-        bool HelperPresent = false;       // the helper presents the frames (PostPresent), not with FrameGeneration
         HWND PresentWindow = nullptr;     // the game's window, for HelperPresent
         bool AmdPacing = false;           // with HelperPresent and FrameGeneration: AMD's swap chain generates and paces the frames
         float CameraPosition[3]{};        // world space
@@ -2401,6 +2400,13 @@ export namespace Upscaler
         float CameraRight[3]{};
         float CameraForward[3]{};
     };
+
+    // Check this before querying the swap chain. The Wine bridge shares
+    // two semaphores and has no separate presentation fence or child window.
+    bool SupportsHelperPresentation()
+    {
+        return bridge && !bridge->wine;
+    }
 
     bool IsAvailable(Backend backend)
     {
@@ -2580,8 +2586,7 @@ export namespace Upscaler
             flags |= Protocol::ConfigureFlags::FrameGeneration |
                 (frame.HighDynamicRange ? Protocol::ConfigureFlags::HighDynamicRange : Protocol::ConfigureFlags::EightBitFrames) |
                 (frame.AsyncGeneration ? Protocol::ConfigureFlags::AsyncGeneration : 0u);
-        // Not under Wine: the game's own semaphores would be three, and Wine's child windows of another process are unknown
-        if (frame.HelperPresent && frame.PresentWindow && !bridge->wine)
+        if (frame.PresentWindow && SupportsHelperPresentation())
             flags |= Protocol::ConfigureFlags::HelperPresent | (frame.HighDynamicRange ? Protocol::ConfigureFlags::HighDynamicRange : 0u) |
                 (frame.AmdPacing && (flags & Protocol::ConfigureFlags::FrameGeneration) ? Protocol::ConfigureFlags::AmdPacing : 0u);
         auto outputWidth = frame.OutputWidth ? frame.OutputWidth : frame.Width;

@@ -1082,19 +1082,20 @@ namespace
         backBuffer->Release();
     }
 
-    // HelperPresent: the presentation is set up
+    bool WantsHelperPresentation()
+    {
+        return !bLocalPresentation && bHelperPresent && !bHelperPresentBroken && Upscaler::SupportsHelperPresentation();
+    }
+
     bool IsHelperPresenting()
     {
-        return !bLocalPresentation && bHelperPresent && !bHelperPresentBroken && bGameWindowed && Upscaler::IsPresentReady();
+        return WantsHelperPresentation() && bGameWindowed && Upscaler::IsPresentReady();
     }
 
     // HelperPresent: the finished frame copied for the helper, which presents it, with generate the generated frame before
     // it too, from the frame before the HUD (hudLess: captured this frame); the game's Present is left out
-    bool PresentThroughHelper(IDirect3DDevice9* device, bool generate)
+    bool PresentThroughHelper(IDirect3DDevice9* device, bool generate, bool entering)
     {
-        if (!bHelperPresent || bHelperPresentBroken)
-            return false;
-
         // The window and the mode the helper presents for, also before the presentation is set up: Evaluate asks for it
         IDirect3DSwapChain9* swapChain = nullptr;
         D3DPRESENT_PARAMETERS pp{};
@@ -1111,6 +1112,9 @@ namespace
             pp.PresentationInterval == D3DPRESENT_INTERVAL_FOUR ? 4 : 1;
         if (!bGameWindowed || !Upscaler::IsPresentReady())
             return false;
+        // Decide from the current swap chain, including the first frame
+        // back from exclusive fullscreen. A pending manual pair is stale.
+        if (entering) ResetPacing();
 
         // The game's Present after the last frame should have been left out: it went another way, and both were shown
         if (bSkipPresent)
@@ -1205,19 +1209,12 @@ namespace
             LogOnce(14, "Could not match pre-HUD color processing, skipping frame generation");
         }
         static bool wasHelper = false;
-        if (!wasHelper && IsHelperPresenting()) ResetPacing();
-        // The helper presents the frames, and generates them: the game neither keeps nor presents any
-        if (!bLocalPresentation && bHelperPresent && !bHelperPresentBroken)
+        // Keep probing the window on supported bridges until presentation
+        // is ready. The first handover drops any pending manual pair.
+        if (WantsHelperPresentation())
         {
-            // Frames of the game's own presentation still waiting are stale once the helper presents; while it does not
-            // (Wine, exclusive fullscreen, before it is set up) they go below, as without HelperPresent
-            if (IsHelperPresenting() && (bPending || bPendingGenerated))
-            {
-                bPending = bPendingGenerated = false;
-                Upscaler::DropGenerated();
-            }
             bool generate = mode != Mode::Off && hudLess && Upscaler::IsFrameGenerationReady() && !IsMenuActive();
-            bPresentedByHelper = PresentThroughHelper(device, generate);
+            bPresentedByHelper = PresentThroughHelper(device, generate, !wasHelper);
             if (bPresentedByHelper)
             {
                 wasHelper = true;
@@ -1457,7 +1454,7 @@ export namespace FrameGeneration
     // HelperPresent: the window the helper presents over, null while it does not
     HWND HelperPresentWindow()
     {
-        return bHelperPresent && !bHelperPresentBroken && bGameWindowed ? GameWindow : nullptr;
+        return WantsHelperPresentation() && bGameWindowed ? GameWindow : nullptr;
     }
 
     // HelperPresent 1: AMD's swap chain paces the frames the helper generates

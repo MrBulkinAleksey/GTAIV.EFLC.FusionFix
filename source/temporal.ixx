@@ -2121,7 +2121,6 @@ public:
         frame.ResetGeneration = frame.HudLess && HDROutput::BeginCaptureNeedsReset();
         frame.AsyncGeneration = FrameGeneration::UsesAsyncCompute();
         frame.PresentWindow = native ? nullptr : FrameGeneration::HelperPresentWindow();
-        frame.HelperPresent = frame.PresentWindow != nullptr;
         frame.AmdPacing = FrameGeneration::UsesAmdPacing();
         const auto& world = CurrentCamera.InverseView;
         auto normalized = [&](int row, float sign, float (&out)[3])
