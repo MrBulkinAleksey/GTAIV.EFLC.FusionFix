@@ -183,6 +183,12 @@ For a placement check, use an intact `BM_NYtraflite6d` (model 1951). Child 4 bel
 
 Compare native geometry and reflections at the standalone `cj_telgrphpole_4` (model 1158) near `(-1472.25, 414.63, 18.77)`. Its detailed drawable has six meshes. Check that the post and hardware occlude wires behind them, the leaves retain cutouts and the lamp lights up at dusk without illuminating the whole post. Repeat on a breakable streetlight while crossing the 25 m close-object boundary.
 
+## Reflected building shadows
+
+At the LOMBANK entrance near (-400, 1194, 15), look at the square pillar and pavement through the reflection in the right pane. Compare the shaded return of the pillar with the sunlit outer face. Check a slow pan until reflected paving crosses the bottom edge of the source image. Inspect the world reflection capture first. This pane may be drawn as opaque polished geometry even when the separate storefront buffer is empty.
+
+The GTA adapter reads the two exposure channels of opaque gta_default, gta_spec, gta_normal and gta_normal_spec surfaces. It combines VS constants c39.z, c40.z and c45.xy into frame weights. The optional visibility stream uses the standard RGBA upload and one packed GPU word per triangle. Only the ambient hemisphere receives this attenuation. Check that the direct sun and lamp shadows remain independent and that a zero-weight frame keeps full ambient visibility.
+
 ## Vehicle lights
 
 Run `python3 tools/dxr_editor.py view lenses` to isolate native vehicle lens emission in traced DXR samples before filtering and glass attenuation. SSR appears blue. Black DXR pixels include reconstructed samples and rays with no lens contribution. Use `inspect X Y` on the vehicle itself to read the gain and the channels referenced by its source vertices. Use `view off` to restore the normal view.

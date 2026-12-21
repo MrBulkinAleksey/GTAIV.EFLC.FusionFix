@@ -216,11 +216,13 @@ static bool DetailSource(const Bottom& b,const Protocol::Instance& item,Protocol
     unsigned base=positionWords+b.indices;
     auto unpack=[&](uint32_t flag,uint32_t offset){
         if (!(out.mesh.Flags&flag)) return true;
-        if (size_t(offset)+b.indices>b.uvs.size()) return false;
+        const bool visibility=flag==G::HasColors && (out.mesh.Flags&G::AmbientVisibility);
+        if (size_t(offset)+(visibility?b.indices/3:b.indices)>b.uvs.size()) return false;
         for (uint32_t j=0;j<b.indices;++j)
         {
             if (indices[j]>=b.vertices) return false;
-            dst[base+indices[j]]=b.uvs[offset+j];
+            dst[base+indices[j]]=visibility ?
+                Protocol::UnpackAmbientCorner(b.uvs[offset+j/3] >> (10u*(j%3))) : b.uvs[offset+j];
         }
         base+=b.vertices;
         return true;

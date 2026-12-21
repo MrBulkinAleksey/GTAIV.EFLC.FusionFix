@@ -2250,7 +2250,8 @@ namespace DxrScene
             float blockers[4][9]{}, areas[4]{};
             bool hasBlockers = false;
             const bool tangents = hasUvs && !dynamic && (mesh.Flags & Protocol::GeometryFlags::Tangents);
-            const uint32_t tangentBase = triCount * (hasColors ? 6u : 3u);
+            const auto colourWords = Protocol::ColourWordsPerTriangle(mesh.Flags);
+            const uint32_t tangentBase = triCount * (3u + colourWords);
             const uint32_t smoothBase = tangentBase + (tangents ? triCount * 2u : 0u);
             const auto* smooth = !dynamic && (mesh.Flags & Protocol::GeometryFlags::HasNormals) ?
                 reinterpret_cast<const uint32_t*>(data + vertexBytes + indexBytes +
@@ -2284,7 +2285,11 @@ namespace DxrScene
                     uvs[offset+1] = smooth[i1];
                     uvs[offset+2] = smooth[i2];
                 }
-                if (vertColors)
+                if (colourWords == 1u)
+                    uvs[triCount*3u+t] = Protocol::PackAmbientCorner(vertColors[i0]) |
+                        (Protocol::PackAmbientCorner(vertColors[i1]) << 10u) |
+                        (Protocol::PackAmbientCorner(vertColors[i2]) << 20u);
+                else if (vertColors)
                 {
                     const auto c = (triCount + t) * 3u;
                     uvs[c] = vertColors[i0];
@@ -3774,8 +3779,13 @@ namespace DxrScene
                 }
                 meta.triangleOffset = bottom.triangleOffset;
                 meta.uvOffset = meta.triangleOffset + bottom.NormalWords() + tris;
-                meta.colorOffset = bottom.colors ? meta.uvOffset + tris * 3 : 0;
-                meta.tangentOffset = bottom.tangents ? meta.uvOffset + tris * (bottom.colors ? 6 : 3) : 0;
+                const auto colourWords = Protocol::ColourWordsPerTriangle(bottom.sourceFlags);
+                const bool visibility = colourWords == 1u && !emissive && !storefront && !instance.VertexTint() &&
+                    !(instance.Flags & (Protocol::InstanceFlags::Layer | Protocol::InstanceFlags::ThinGlass)) &&
+                    !(instance.Surface & (Protocol::SurfaceFlags::SecondUV | Protocol::SurfaceFlags::Livery |
+                        Protocol::SurfaceFlags::DamageWeights | Protocol::SurfaceFlags::PbrMaps));
+                meta.colorOffset = visibility || colourWords == 3u ? meta.uvOffset + tris * 3 : 0;
+                meta.tangentOffset = bottom.tangents ? meta.uvOffset + tris * (3u + colourWords) : 0;
                 if (bottom.poseFlags & Bottom::TangentPairs)
                     meta.tangentOffset = meta.triangleOffset + tris + ((bottom.poseFlags & Bottom::Corners) ? tris*3u : 0u);
                 if (bottom.poseFlags & Bottom::Corners)
@@ -3821,6 +3831,7 @@ namespace DxrScene
                 if (instance.VertexTint() && (bottom.colors || (instance.Flags & Protocol::InstanceFlags::Layer)))
                     meta.extraFlags |= 2u;
                 if (instance.CameraAlbedo()) meta.extraFlags |= 4u;
+                if (visibility) meta.extraFlags |= 128u;
                 if (desc.InstanceMask & TopPlan::MediumMask) meta.extraFlags |= 8u;
                 meta.blockerInfo = i >= dynamic && !bottom.dynamic &&
                     (instance.Flags & Protocol::InstanceFlags::StaticArchitecture) && !bottom.cutout;

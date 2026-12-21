@@ -235,7 +235,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     const uint baseNormal = CornerNormalOffset(address,normalOffset,pbrMaps);
     const uint family = stamp.w & 0x00ffffffu;
     const bool plainWorld = ((meta.y >> 24u) & 255u) <= 3u && !stamp.x &&
-        !(family & ~(524288u | 8388608u)) && (surface.x & 2u) &&
+        !(family & ~(128u | 524288u | 8388608u)) && (surface.x & 2u) &&
         !(surface.x & (16u | 128u | 256u | 1024u | 16384u));
     const bool simpleOpaque = !(qualityFlags & DisablePlainOpaque) && coarse && plainWorld &&
         (surfaceWetness.x <= 0.0 || (surface.x & 1u));
@@ -260,6 +260,16 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     {
         const uint4 material = instanceMeta.Load4(instanceId * MetaStride + MetaUvOffset);
         const float3 vertexWeights = float3(1.0-bary.x-bary.y,bary);
+        if (stamp.w & 128u)
+        {
+            // One packed word instead of the usual colour triple.
+            const uint visibility = surfaceUvs.Load((material.y + primitiveId)*4u);
+            const uint3 corners = uint3(visibility,visibility >> 10u,visibility >> 20u);
+            const float r = dot(float3(corners & 31u),vertexWeights)*(1.0/31.0);
+            const float g = dot(float3((corners >> 5u) & 31u),vertexWeights)*(1.0/31.0);
+            const float3 weights = areaLights[0].pad;
+            info.ambientLoss = MaterialAmbientLoss(r,g,weights.x,weights.y,weights.z);
+        }
         float2 uv = SurfaceUV(material.x,primitiveId,vertexWeights);
         float footprint = ProjectedFootprint(UVWords(material.x),primitiveId,areaNormal,ray.Direction,pathLength,1.0);
         float4 gradients = 0.0;

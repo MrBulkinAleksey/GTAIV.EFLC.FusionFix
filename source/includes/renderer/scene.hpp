@@ -61,6 +61,7 @@ namespace RenderScene
         constexpr uint32_t VertexUpdate = 1u << 3; // palette only, refit existing Dynamic BLAS
         constexpr uint32_t Storefront = 1u << 4; // uses the storefront BLAS budget
         constexpr uint32_t HasColors = 1u << 5; // followed by Vertices * uint32_t packed RGBA8 or auxiliary UV after UVs
+        constexpr uint32_t AmbientVisibility = 1u << 11; // HasColors RG supplies two ambient visibility channels
         constexpr uint32_t HasNormals = 1u << 9; // bind or object-space oct32 after UVs and colors
         constexpr uint32_t Tangents = 1u << 7;
         constexpr uint32_t Emissive = 1u << 6; // non-opaque candidates must not be reported twice
@@ -69,6 +70,25 @@ namespace RenderScene
     static_assert(!(GeometryFlags::Deform & (GeometryFlags::HasUvs | GeometryFlags::Cutout |
         GeometryFlags::Dynamic | GeometryFlags::VertexUpdate | GeometryFlags::Storefront |
         GeometryFlags::HasColors | GeometryFlags::HasNormals | GeometryFlags::UnitUV | GeometryFlags::Tangents | GeometryFlags::Emissive)));
+
+    // Only the two visibility channels survive the upload. One DWORD
+    // per triangle keeps normals and tangents at their original precision.
+    constexpr uint32_t PackAmbientCorner(uint32_t rgba)
+    {
+        const auto channel = [](uint32_t x) { return ((x & 255u)*31u+127u)/255u; };
+        return channel(rgba) | (channel(rgba >> 8u) << 5u);
+    }
+
+    constexpr uint32_t UnpackAmbientCorner(uint32_t corner)
+    {
+        const auto channel = [](uint32_t x) { return ((x & 31u)*255u+15u)/31u; };
+        return channel(corner) | (channel(corner >> 5u) << 8u);
+    }
+
+    constexpr uint32_t ColourWordsPerTriangle(uint32_t flags)
+    {
+        return !(flags & GeometryFlags::HasColors) ? 0u : (flags & GeometryFlags::AmbientVisibility) ? 1u : 3u;
+    }
 
     // Model-space float3 positions, uint32 indices, optional packed UVs,
     // auxiliary colors and oct32 normals. Each attribute stream is per vertex.
@@ -775,6 +795,11 @@ namespace RenderScene
         float Blasts[8][4]; // water contact XYZ and monotonically increasing event number
         uint8_t Damage[64][64]; // local palette, first 56 bytes used per draw
         PaintLighting Paint;
+
+        // Reuse three reserved scalars without changing the packet layout.
+        // Visibility = 1 + dot(RG, weights.xy) - weights.z. Zero is neutral.
+        constexpr float (&AmbientWeights())[3] { return Area[0].Pad; }
+        constexpr const float (&AmbientWeights() const)[3] { return Area[0].Pad; }
     };
     static_assert(sizeof(Effects) == 17136);
 

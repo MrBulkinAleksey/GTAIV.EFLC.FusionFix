@@ -561,6 +561,7 @@ private:
                     for (int i = 0; i < 3; ++i)
                     {
                         out.SunDirection[i] = R.GameDirLightDirection[i];
+                        out.AmbientWeights[i] = R.GameAmbientWeights[i];
                         out.SunColor[i] = R.GameDirLightColor[i];
                         // Blend slight downward hemisphere delta (c38) into base ambient (c37)
                         out.AmbientColor[i] = (std::max)(0.02f, R.GameAmbient0[i] + R.GameAmbient1[i] * 0.15f);
@@ -2555,6 +2556,23 @@ public:
             R.GameAmbient1[i] = std::clamp(ambient[1][i], -32.f, 32.f);
         }
         R.GameDirSpecular = light[3] >= 0.f && light[3] < 64.f ? light[3] : -1.f;
+        // The world vertex shaders write 1 + c40.z * (c39.z *
+        // dot(COLOR0.rg, c45.xy) - 1) to the ambient channel. Read
+        // the frame globals together, never once per draw.
+        float globals[7][4]{};
+        R.GameAmbientWeights[0] = R.GameAmbientWeights[1] = R.GameAmbientWeights[2] = 0.f;
+        if (SUCCEEDED(device->GetVertexShaderConstantF(39, globals[0], 7)))
+        {
+            const float scale = globals[0][2], blend = globals[1][2];
+            const float red = globals[6][0], green = globals[6][1];
+            if (scale >= 0.f && scale <= 4.f && blend >= 0.f && blend <= 1.f &&
+                red >= 0.f && green >= 0.f && red+green > 0.f && red+green <= 2.f)
+            {
+                R.GameAmbientWeights[0] = scale*blend*red;
+                R.GameAmbientWeights[1] = scale*blend*green;
+                R.GameAmbientWeights[2] = blend;
+            }
+        }
         R.GameDirLightIntensity = direct[1][3];
         R.nGameLightsFrame = frame;
     }

@@ -45,7 +45,7 @@ struct AreaEmitter
     float3 center; float shape;
     float3 axis; float width;
     float3 color; float height;
-    float reach; float3 pad;
+    float reach; float3 pad; // element zero carries Effects::AmbientWeights
 };
 struct SceneSprite
 {
@@ -650,6 +650,7 @@ struct HitInfo
     bool ticker;
     bool emissionChanged;
     bool staticBuilding;
+    float ambientLoss;
     bool dry;
     bool foliage;
     bool textured;

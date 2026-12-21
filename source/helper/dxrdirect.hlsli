@@ -29,6 +29,11 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     // Ambient hemisphere from the environment inputs
     const float hemiDown = saturate(-normal.z * 0.5 + 0.5);
     float3 diffuse = albedo * ambientColor * lerp(1.0, 0.85, hemiDown) * ambientScale;
+    // Visibility modulates the ambient hemisphere only. Directional
+    // shadows, lamp visibility and indirect returns are traced separately.
+    const bool nativeWorld = reflection && (hit.family & 128u) && paintCurve.z > 0.0;
+    if (nativeWorld) diffuse = albedo * max(0.0,paintAmbient + hemiDown * paintHemisphere);
+    diffuse *= 1.0 - hit.ambientLoss;
     float3 highlight = 0.0;
     const bool nativePaint = reflection && (hit.family & 2048u) && !hit.customPbr && paintCurve.z > 0.0;
     float3 separateLight = 0.0;
@@ -85,7 +90,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
             }
             else
             {
-                float3 sDiff = albedo * sunLight * (max(nl,0.0)*baseEnergy);
+                float cosine = nativeWorld ? saturate(nl*paintCurve.x+paintCurve.y) : max(nl,0.0);
+                float3 sDiff = albedo * sunLight * (cosine*baseEnergy);
                 if (hit.family & 1u)
                     sDiff += SkinSubsurface(normal, viewDir, sunDirection, sunLight, albedo);
                 float3 sSpec = sunLight * (baseEnergy*(GgxHighlight(normal,viewDir,sunDirection,f0,hitRoughness) + glint) + coat);

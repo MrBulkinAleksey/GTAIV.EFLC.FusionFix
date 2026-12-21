@@ -93,6 +93,7 @@ export namespace Upscaler
         float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
         float SunIntensity = 0.0f;
         RayTracingSceneProtocol::PaintLighting Paint{};
+        float AmbientWeights[3]{};
         void (*BuildFogCloud)(RayTracingSceneProtocol::FrameData&) = nullptr;
         float SunColor[3]{ 1.0f, 0.96f, 0.9f };
         float SkyZenithColor[3]{ 0.12f, 0.24f, 0.48f };

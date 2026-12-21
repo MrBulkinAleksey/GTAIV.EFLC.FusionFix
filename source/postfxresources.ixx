@@ -918,6 +918,7 @@ public:
     float GameDirSpecular = -1.0f;
     float GameAmbient0[3] = {};
     float GameAmbient1[3] = {};
+    float GameAmbientWeights[3] = {};
     uint32_t nGameLightsFrame = 0;
     float CloudLastSkySun[3] = {}, CloudLastUsedSun[3] = {};
     // Which horizontal axes of the sky's directions run opposite to the world's, learnt by day from

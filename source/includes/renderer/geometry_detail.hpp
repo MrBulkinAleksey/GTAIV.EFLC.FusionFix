@@ -42,7 +42,7 @@ namespace RenderScene::Detail
         float deviation=0; // Peak distance from a source triangle plane, in object space.
         bool Valid() const
         {
-            constexpr auto attributes=GeometryFlags::HasNormals|GeometryFlags::HasUvs|GeometryFlags::Tangents|GeometryFlags::HasColors|GeometryFlags::UnitUV;
+            constexpr auto attributes=GeometryFlags::HasNormals|GeometryFlags::HasUvs|GeometryFlags::Tangents|GeometryFlags::HasColors|GeometryFlags::AmbientVisibility|GeometryFlags::UnitUV;
             if (!(deviation>=0.f && deviation<1.e6f) || mesh.Reserved || (mesh.Flags&~attributes) || !(mesh.Flags&GeometryFlags::HasNormals) ||
                 !mesh.Vertices || !mesh.Indices || mesh.Indices%3 || words.size()>PageBytes/4 ||
                 GeometryPayload(mesh)!=words.size()*4ull) return false;
@@ -127,7 +127,7 @@ namespace RenderScene::Detail
         std::vector<Group> groups;
         std::vector<uint32_t> weld;
         std::vector<V> weighted;
-        bool textured=false,tangents=false,colored=false,unitUV=false;
+        bool textured=false,tangents=false,colored=false,unitUV=false,ambientVisibility=false;
         bool preserveSheet=false;
         float radius=0;
         Auxiliary auxiliary=Auxiliary::Color;
@@ -142,7 +142,7 @@ namespace RenderScene::Detail
             const auto& g=src.mesh;
             if (!g.Vertices || g.Vertices>65536 || !g.Indices || g.Indices%3 ||
                 g.Indices>3*MaxPages*FacesPerPage || g.Reserved ||
-                (g.Flags&~(GeometryFlags::HasUvs|GeometryFlags::HasNormals|GeometryFlags::Tangents|GeometryFlags::HasColors|GeometryFlags::UnitUV)) ||
+                (g.Flags&~(GeometryFlags::HasUvs|GeometryFlags::HasNormals|GeometryFlags::Tangents|GeometryFlags::HasColors|GeometryFlags::AmbientVisibility|GeometryFlags::UnitUV)) ||
                 src.words.size()*4ull!=GeometryPayload(g)) return false;
             const auto* pos=src.words.data();
             const auto* idx=pos+g.Vertices*3;
@@ -152,6 +152,8 @@ namespace RenderScene::Detail
             if (unitUV && !textured) return false;
             tangents=textured && (g.Flags&GeometryFlags::Tangents);
             colored=(g.Flags&GeometryFlags::HasColors)!=0;
+            ambientVisibility=(g.Flags&GeometryFlags::AmbientVisibility)!=0;
+            if (ambientVisibility && (!colored || src.auxiliary!=Auxiliary::Color)) return false;
             const auto* colors=uv+(textured?g.Vertices:0);
             const auto* normals=colors+(colored?g.Vertices:0);
             auxiliary=src.auxiliary;
@@ -470,6 +472,7 @@ namespace RenderScene::Detail
             Page out;
             out.deviation=peak;
             out.mesh={0,uint32_t(points.size()),uint32_t(indices.size()),GeometryFlags::HasNormals |
+                (ambientVisibility?GeometryFlags::AmbientVisibility:0u) |
                 (unitUV?GeometryFlags::UnitUV:0u) | (colored?GeometryFlags::HasColors:0u) | (textured?GeometryFlags::HasUvs:0u) | (tangents?GeometryFlags::Tangents:0u),0};
             auto& dst=out.words;
             dst.reserve(size_t(GeometryPayload(out.mesh)/4));

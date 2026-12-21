@@ -2312,6 +2312,7 @@ public:
                 rtInput.SkyZenithColor[i] = rtTargets.SkyZenithColor[i];
                 rtInput.SkyHorizonColor[i] = rtTargets.SkyHorizonColor[i];
                 rtInput.AmbientColor[i] = rtTargets.AmbientColor[i];
+                rtInput.Fx.AmbientWeights()[i] = rtTargets.AmbientWeights[i];
             }
             rtInput.SunIntensity = rtTargets.SunIntensity;
             rtInput.Fx.Paint = rtTargets.Paint;

@@ -155,6 +155,7 @@ namespace DxrReflections
             mix(QuantizeLighting(frame.SunDirection[i]));
             mix(QuantizeLighting(frame.SunColor[i]));
             mix(QuantizeLighting(frame.AmbientColor[i]));
+            mix(QuantizeLighting(frame.Fx.AmbientWeights()[i]));
             mix(QuantizeLighting(frame.SkyHorizonColor[i]));
             mix(QuantizeLighting(frame.SkyZenithColor[i]));
         }

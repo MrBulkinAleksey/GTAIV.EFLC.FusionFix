@@ -275,6 +275,14 @@ DXR_SHARED DXR_RGB ReplacedWaterColor(DXR_RGB base, DXR_RGB backgroundTint, bool
     return solid ? base : base * (1.f - backgroundTint);
 }
 
+// A zeroed frame has no vertex visibility adjustment, including when
+// replaying older captures. The two channels share a per-frame bias.
+DXR_SHARED float MaterialAmbientLoss(float r, float g, float weightR, float weightG, float bias)
+{
+    const float loss = bias - (r*weightR + g*weightG);
+    return loss > 0.f ? (loss < 1.f ? loss : 1.f) : 0.f;
+}
+
 // Vertex alpha encodes one of 15 controls. A mixed or invalid
 // triangle needs per-vertex gains and cannot share a history tag.
 DXR_SHARED DXR_UINT EmitterChannel(DXR_UINT a, DXR_UINT b, DXR_UINT c)

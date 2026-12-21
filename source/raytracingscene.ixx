@@ -150,6 +150,7 @@ namespace
         bool reflector = false;
         bool printedSheet = false;
         bool vertexTint = false;
+        bool ambientVisibility = false;
         bool storefront = false;
         bool emissive = false;
         bool emissiveNight = false;
@@ -1742,7 +1743,7 @@ namespace
         {
             const size_t vertexBytes = 3 * sizeof(float) + (uvType ? sizeof(uint32_t) : 0) +
                 (captureNormals ? sizeof(uint32_t) : 0) +
-                (hasSkinning ? sizeof(SkinVertex) : 0) + (damageWeights || uv1Type || ((emissive || decal) && hasColor) ? sizeof(uint32_t) : 0);
+                (hasSkinning ? sizeof(SkinVertex) : 0) + (damageWeights || uv1Type || hasColor ? sizeof(uint32_t) : 0);
             return size_t(vertexCount) * vertexBytes + size_t(indexCount) * sizeof(uint32_t);
         }
     };
@@ -2333,10 +2334,15 @@ namespace
              names.Matches("gta_vehicle_paint3",true) || texturedTrim);
         mesh->vertexTint = source.hasColor && !source.emissive && !source.decal &&
             (texturedTrim || names.Matches("gta_vehicle_badges",true));
+        // These four opaque presets write a linear combination of COLOR0.rg
+        // to the ambient visibility channel of the deferred G-buffer.
+        mesh->ambientVisibility = source.hasColor && source.uvType && !source.hasSkinning && !source.damageWeights &&
+            !source.cutout && !source.decal && !source.emissive && !source.storefront && !secondUV &&
+            !mesh->vertexTint && source.shader && AtlasShader(source.shader);
         if (secondUV) mesh->surface |= Protocol::SurfaceFlags::SecondUV;
         if (source.damageWeights) mesh->surface |= Protocol::SurfaceFlags::DamageWeights;
         // The glass VS passes vertex RGB but replaces the channel index in A with one.
-        if (secondUV || mesh->vertexTint || source.damageWeights || (source.hasColor &&
+        if (secondUV || mesh->vertexTint || mesh->ambientVisibility || source.damageWeights || (source.hasColor &&
             (source.emissive || source.decal || names.Matches("gta_vehicle_vehglass",true))))
             mesh->colors.resize(source.vertexCount);
         if (source.hasSkinning) mesh->skin.resize(source.vertexCount);
@@ -7671,6 +7677,8 @@ namespace
             for (const auto& light : editedLights)
                 if (light.Shape) out.Fx.Area[out.Fx.Areas++] = light;
         }
+        // Copy after the editor has populated its area lights.
+        for (int i = 0; i < 3; ++i) out.Fx.AmbientWeights()[i] = currentFrame.Fx.AmbientWeights()[i];
         const auto time = out.WaterTimeMs;
         static uint32_t lastTime = 0;
         static float retained[3]{};
@@ -8337,6 +8345,7 @@ namespace
                     const uint32_t geomFlags = (hasUvs ? Protocol::GeometryFlags::HasUvs : 0u) |
                         (hasUvs && mesh.unitUV ? Protocol::GeometryFlags::UnitUV : 0u) |
                         (hasColors ? Protocol::GeometryFlags::HasColors : 0u) |
+                        (hasColors && mesh.ambientVisibility ? Protocol::GeometryFlags::AmbientVisibility : 0u) |
                         (hasNormals ? Protocol::GeometryFlags::HasNormals : 0u) |
                         (tangents ? Protocol::GeometryFlags::Tangents : 0u) |
                         (mesh.emissive ? Protocol::GeometryFlags::Emissive : 0u) |

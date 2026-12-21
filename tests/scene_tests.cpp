@@ -2465,6 +2465,28 @@ TEST(reflected_smoke_resolves_the_original_resident_billboard_after_sorting)
     CHECK(resolve(2.f).rotation == 0);
 }
 
+TEST(ambient_visibility_retains_corner_weights_and_does_not_shift_ordinary_streams)
+{
+    namespace G = RS::GeometryFlags;
+    CHECK(RS::ColourWordsPerTriangle(G::HasUvs) == 0u);
+    CHECK(RS::ColourWordsPerTriangle(G::HasColors | G::Tangents) == 3u);
+    CHECK(RS::ColourWordsPerTriangle(G::HasColors | G::AmbientVisibility | G::Tangents) == 1u);
+    for (unsigned i = 0; i < 1024u; ++i)
+        CHECK(RS::PackAmbientCorner(RS::UnpackAmbientCorner(i)) == i);
+    const auto word = RS::PackAmbientCorner(0xff0000ffu) | (RS::PackAmbientCorner(0xff00ff00u) << 10u) |
+        (RS::PackAmbientCorner(0xffffffffu) << 20u);
+    CHECK(RS::UnpackAmbientCorner(word) == 255u);
+    CHECK(RS::UnpackAmbientCorner(word >> 10u) == 0xff00u);
+    CHECK(RS::UnpackAmbientCorner(word >> 20u) == 0xffffu);
+    using DxrReflections::MaterialAmbientLoss;
+    RS::Effects fx{};
+    const auto& w = fx.AmbientWeights();
+    CHECK(MaterialAmbientLoss(0.f,0.f,w[0],w[1],w[2]) == 0.f);
+    CHECK(MaterialAmbientLoss(1.f,0.f,0.75f,0.25f,1.f) == 0.25f);
+    CHECK(MaterialAmbientLoss(0.f,1.f,0.75f,0.25f,1.f) == 0.75f);
+    CHECK(MaterialAmbientLoss(1.f,1.f,1.f,1.f,1.f) == 0.f);
+}
+
 TEST(emitter_channel_requires_three_matching_valid_controls)
 {
     using namespace DxrReflections;
@@ -5411,6 +5433,9 @@ TEST(scene_lighting_epoch_tracks_sky_interior_and_effective_inputs)
     namespace F = RS::ReflectionFlags;
     auto frame = std::make_unique<RS::FrameData>();
     const auto initial = LightingEpoch(*frame,F::DiffuseGI,0u);
+    frame->Fx.AmbientWeights()[1] = 0.5f;
+    CHECK(LightingEpoch(*frame,F::DiffuseGI,0u) != initial);
+    frame->Fx.AmbientWeights()[1] = 0.f;
     frame->FrameIndex++;
     frame->EyePosition[0] = 4.f;
     frame->SkyHorizonColor[0] = 0.01f;
