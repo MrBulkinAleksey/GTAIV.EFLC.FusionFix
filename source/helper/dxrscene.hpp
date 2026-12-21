@@ -3451,6 +3451,7 @@ namespace DxrScene
                 D3D12_RAYTRACING_INSTANCE_DESC desc{};
                 std::memcpy(desc.Transform, instance.Transform, sizeof(desc.Transform));
                 desc.InstanceID = placed;
+                desc.InstanceContributionToHitGroupIndex = TopPlan::HitAttributes(i < dynamic, instance.Flags, instance.Surface);
                 const bool storefront = (instance.Flags & Protocol::InstanceFlags::ThinTransmissive) != 0;
                 const bool emissive = (instance.Flags & Protocol::InstanceFlags::Emissive) != 0;
                 const bool emissiveOnly = (instance.Flags & Protocol::InstanceFlags::EmissiveOnly) != 0;

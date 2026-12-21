@@ -198,11 +198,12 @@ DXR_SHARED DiffuseQueueRange DiffuseOctantRange(DXR_UINT low, DXR_UINT high, DXR
 static DXR_SHARED const DXR_UINT ReusedDiffuseTag = 1u << 17;
 static DXR_SHARED const DXR_UINT InvalidDiffuseTag = 1u << 18;
 static DXR_SHARED const DXR_UINT ScreenDiffuseTag = 1u << 19;
+static DXR_SHARED const DXR_UINT DiffuseLocalPosition = 1u << 20;
 static DXR_SHARED const DXR_UINT GiCountShift = 24u;
 
-DXR_SHARED DXR_UINT DiffuseHitTag(DXR_UINT instanceId, bool frontFace)
+DXR_SHARED DXR_UINT DiffuseHitTag(DXR_UINT instanceId, bool frontFace, bool localPosition)
 {
-    return (instanceId + 1u) | (frontFace ? 65536u : 0u);
+    return (instanceId + 1u) | (frontFace ? 65536u : 0u) | (localPosition ? DiffuseLocalPosition : 0u);
 }
 
 DXR_SHARED DXR_UINT GiReservoirCount(DXR_UINT tag)

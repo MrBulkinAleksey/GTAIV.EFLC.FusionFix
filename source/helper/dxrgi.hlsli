@@ -481,15 +481,19 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     }
     float t = q.CommittedRayT();
     float2 bary = q.CommittedTriangleBarycentrics();
-    float3 local = mul(q.CommittedWorldToObject3x4(),float4(ray.Origin+ray.Direction*t,1));
+    const bool needLocal = (q.CommittedInstanceContributionToHitGroupIndex() & LocalHitPosition) != 0u;
     giReservoirs[at] = asuint(t);
     giReservoirs[at+uint2(1,0)] = asuint(bary.x);
     giReservoirs[at+uint2(2,0)] = asuint(bary.y);
-    giReservoirs[at+uint2(3,0)] = DiffuseHitTag(q.CommittedInstanceID(),q.CommittedTriangleFrontFace());
+    giReservoirs[at+uint2(3,0)] = DiffuseHitTag(q.CommittedInstanceID(),q.CommittedTriangleFrontFace(),needLocal);
     giReservoirs[at+uint2(0,1)] = q.CommittedPrimitiveIndex();
-    giReservoirs[at+uint2(1,1)] = asuint(local.x);
-    giReservoirs[at+uint2(2,1)] = asuint(local.y);
-    giReservoirs[at+uint2(3,1)] = asuint(local.z);
+    [branch] if (needLocal)
+    {
+        float3 local = mul(q.CommittedWorldToObject3x4(),float4(ray.Origin+ray.Direction*t,1));
+        giReservoirs[at+uint2(1,1)] = asuint(local.x);
+        giReservoirs[at+uint2(2,1)] = asuint(local.y);
+        giReservoirs[at+uint2(3,1)] = asuint(local.z);
+    }
 }
 
 bool ShadeDiffuseHit(uint2 cell, uint tag, RayDesc ray, bool coarse, inout HitInfo hit)
@@ -501,7 +505,10 @@ bool ShadeDiffuseHit(uint2 cell, uint tag, RayDesc ray, bool coarse, inout HitIn
     hit.t = asfloat(giReservoirs[at]);
     float2 bary = asfloat(uint2(giReservoirs[at+uint2(1,0)],giReservoirs[at+uint2(2,0)]));
     uint primitiveId = giReservoirs[at+uint2(0,1)];
-    float3 local = asfloat(uint3(giReservoirs[at+uint2(1,1)],giReservoirs[at+uint2(2,1)],giReservoirs[at+uint2(3,1)]));
+    // The unused words may still contain the previous reservoir.
+    float3 local = 0.0;
+    [branch] if (tag & DiffuseLocalPosition)
+        local = asfloat(uint3(giReservoirs[at+uint2(1,1)],giReservoirs[at+uint2(2,1)],giReservoirs[at+uint2(3,1)]));
     return ResolveMaterial(ray,coarse,hit,instanceId,primitiveId,bary,InstanceTransform(instanceId),local);
 }
 

@@ -18,6 +18,10 @@ DXR_META ThinPaneMask = 0x08u;
 DXR_META PaneMask = StorefrontMask | ThinPaneMask;
 DXR_META MainInstanceMask = 1u | ThinPaneMask | 16u | 32u | 64u | 128u;
 
+// Inline queries have no shader table. Use bit zero of the instance
+// contribution to request object coordinates for deferred diffuse hits.
+DXR_META LocalHitPosition = 1u;
+
 DXR_META MetaStride = 168u;
 DXR_META MetaTriangleOffset = 0u;
 DXR_META MetaAlbedoAndFlags = 4u;

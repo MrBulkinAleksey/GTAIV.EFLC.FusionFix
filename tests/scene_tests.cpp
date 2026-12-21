@@ -1285,16 +1285,34 @@ TEST(temporary_diffuse_hits_never_publish_gi_history)
         CHECK(GiReservoirCount(tag) == 0u);
     for (unsigned id : {0u, unsigned(RS::MaxInstances - 1u)})
         for (bool front : {false,true})
-        {
-            const unsigned tag = DiffuseHitTag(id,front);
-            CHECK(GiReservoirCount(tag) == 0u);
-            CHECK(tag < ReusedDiffuseTag && (tag & 65535u) == id + 1u);
-            CHECK(bool(tag & 65536u) == front);
-        }
+            for (bool local : {false,true})
+            {
+                const unsigned tag = DiffuseHitTag(id,front,local);
+                CHECK(GiReservoirCount(tag) == 0u);
+                CHECK((tag & (ReusedDiffuseTag | ScreenDiffuseTag | InvalidDiffuseTag)) == 0u);
+                CHECK((tag & 65535u) == id + 1u);
+                CHECK(bool(tag & 65536u) == front);
+                CHECK(bool(tag & DiffuseLocalPosition) == local);
+            }
     // Octahedral normal and age can occupy all of the low 24 bits.
     CHECK(GiReservoirCount(0x00ffffffu) == 0u);
     CHECK(GiReservoirCount(0x01ffffffu) == 1u);
     CHECK(GiReservoirCount(0x07000000u) == 7u);
+}
+
+TEST(deferred_diffuse_preserves_local_material_and_motion_inputs)
+{
+    using namespace DxrScene;
+    namespace S = RS::SurfaceFlags;
+    namespace I = RS::InstanceFlags;
+    CHECK(TopPlan::HitAttributes(false,I::StaticArchitecture,S::Opaque) == 0u);
+    CHECK(TopPlan::HitAttributes(false,I::StaticProp,S::Opaque | S::FlakeFinish) == LocalHitPosition);
+    // Transition coverage reuses the finish bit.
+    constexpr auto fade = S::LodTransition | S::FlakeFinish;
+    CHECK(TopPlan::HitAttributes(false,I::StaticProp,fade) == 0u);
+    CHECK(TopPlan::HitAttributes(false,I::DynamicRigid,fade) == LocalHitPosition);
+    CHECK(TopPlan::HitAttributes(true,I::DynamicSkinned,S::Skin) == LocalHitPosition);
+    CHECK(TopPlan::HitAttributes(true,0,0) == LocalHitPosition);
 }
 
 TEST(gi_keeps_deferred_hits_when_only_one_texture_fits)

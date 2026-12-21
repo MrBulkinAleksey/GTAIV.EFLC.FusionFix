@@ -211,6 +211,15 @@ namespace DxrScene
         static constexpr uint32_t MediumMask = 0x80;
         static constexpr uint32_t WorldMask = MainInstanceMask;
 
+        static constexpr uint32_t HitAttributes(bool dynamic, uint32_t flags, uint32_t surface)
+        {
+            namespace S = RenderScene::SurfaceFlags;
+            // Keep the flag stable across the first frame and motion updates.
+            // Static rigid materials can still use object-space dirt or wetness.
+            const bool flakes = (surface & (S::FlakeFinish | S::LodTransition)) == S::FlakeFinish;
+            return dynamic || (flags & RenderScene::InstanceFlags::DynamicRigid) || flakes ? LocalHitPosition : 0u;
+        }
+
         static constexpr uint32_t SurfaceMask(uint32_t flags)
         {
             namespace I = RenderScene::InstanceFlags;
