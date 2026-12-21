@@ -501,12 +501,14 @@ bool OutsideHistory(float2 uv)
     return !(all(uv >= 0.0) && all(uv < 1.0));
 }
 
-bool HistoryDepthMatches(float2 uv, float expectedZ, bool checkDepth)
+// Include the bounds test in the branch guarding the texture read. A
+// logical operator at the call site can still evaluate both operands.
+bool HistoryMatches(float2 uv, float expectedZ, bool checkDepth, bool offScreen)
 {
     [branch]
-    if (fUsePrevDepth > 0.0 && checkDepth)
+    if (!offScreen && fUsePrevDepth > 0.0 && checkDepth)
         return abs(PrevLinearDepth(uv) - expectedZ) <= 0.05 * expectedZ + 0.1;
-    return true;
+    return !offScreen;
 }
 
 float3 ViewPosFromUVZ(float2 uv, float z)
@@ -953,9 +955,10 @@ float3 ScreenFallback(float3 C, float3 n, out float weight)
         float3 pathP = ViewPosFromUVZ(pathUV, pathZ);
         float4 pathClip = HistoryClip(pathP);
         float2 pathHist = HistoryUV(pathClip);
-        if (OutsideHistory(pathHist))
+        bool outside = OutsideHistory(pathHist);
+        if (outside)
             break;
-        if (!HistoryDepthMatches(pathHist, pathClip.w, true))
+        if (!HistoryMatches(pathHist, pathClip.w, true, outside))
             continue;
         float2 r = 0.01 * float2(vec2InvViewportSize.x / vec2InvViewportSize.y, 1.0);
         float3 c = 0.0;
@@ -1985,7 +1988,7 @@ float4 ContactTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     bool checkDepth;
     float2 prevUV = TemporalHistoryUV(uv, clip, checkDepth);
     [branch]
-    if (OutsideHistory(prevUV) || !HistoryDepthMatches(prevUV, clip.w, checkDepth))
+    if (!HistoryMatches(prevUV, clip.w, checkDepth, OutsideHistory(prevUV)))
         return float4(current, 0.0, 0.0, 1.0);
 
     float history = clamp(tex2Dlod(SSRAccumTex, float4(prevUV, 0, 0)).r, lo, hi);
@@ -2100,26 +2103,25 @@ float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         prevUV = HistoryUV(clip + alongView * scale);
         offScreen = OutsideHistory(prevUV);
     }
-    float keep = offScreen || !HistoryDepthMatches(prevUV, clip.w, checkDepth) ? 0.0 : fTemporalBlend;
-
+    // The numeric trace needs the raw depth even for off-screen samples.
+    // Report view depth, previous depth, expected depth and status bits.
+    bool debugHistory = GIHistoryDebug();
     [branch]
-    if (GIHistoryDebug())
+    if (debugHistory && fDebugMode > 10.5)
+        return float4(C.z, PrevLinearDepth(prevUV), clip.w,
+                      (checkDepth ? 1.0 : 0.0) + (offScreen ? 2.0 : 0.0) + (fUseMotion > 0.0 ? 4.0 : 0.0));
+
+    float keep = HistoryMatches(prevUV, clip.w, checkDepth, offScreen) ? fTemporalBlend : 0.0;
+    [branch]
+    if (debugHistory)
     {
-        // While the SSR trace runs (fDebugMode 10.75) the numbers instead, for it to read back: this
-        // frame's view depth, last frame's where the history is taken, what last frame's should be
-        // through last frame's camera, and in alpha 1 for a depth test, 2 off screen, 4 with motion.
         [branch]
-        if (fDebugMode > 10.5)
-        {
-            return float4(C.z, PrevLinearDepth(prevUV), clip.w,
-                          (checkDepth ? 1.0 : 0.0) + (offScreen ? 2.0 : 0.0) + (fUseMotion > 0.0 ? 4.0 : 0.0));
-        }
+        if (offScreen)
+            return float4(1.0, 1.0, 1.0, 1.0);
         static const float3 kLum = float3(0.2126, 0.7152, 0.0722);
         float noise = saturate(dot(spread.rgb, kLum) / max(dot(m1.rgb, kLum), 1e-3));
         float3 h = tex2Dlod(SSRAccumTex, float4(prevUV, 0, 0)).rgb;
         float clamped = saturate(dot(abs(h - clamp(h, lo.rgb, hi.rgb)), kLum) / max(dot(h, kLum), 1e-3));
-        if (offScreen)
-            return float4(1.0, 1.0, 1.0, 1.0);
         return float4(keep > 0.0 ? 0.0 : 1.0, keep > 0.0 ? 1.0 - clamped : 0.0, noise, 1.0);
     }
 
@@ -2241,7 +2243,8 @@ float4 SSGI_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
                     float4 hitClip = HistoryClip(P * (surfaceZ / P.z));
                     bool checkDepth;
                     float2 histUV = TemporalHistoryUV(sampleUV, hitClip, checkDepth);
-                    if (hitClip.w > 0.0 && !OutsideHistory(histUV) && HistoryDepthMatches(histUV, hitClip.w, checkDepth))
+                    bool offScreen = !(hitClip.w > 0.0) || OutsideHistory(histUV);
+                    if (HistoryMatches(histUV, hitClip.w, checkDepth, offScreen))
                     {
                         // Last frame's lighting added the surface's colour times the indirect
                         // light it got. All of that but an intensity 1 share comes back out:
@@ -2442,7 +2445,7 @@ GIContactOutput GIContactTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
     bool checkDepth;
     float2 prevUV = TemporalHistoryUV(uv, clip, checkDepth);
     [branch]
-    if (OutsideHistory(prevUV) || !HistoryDepthMatches(prevUV, clip.w, checkDepth))
+    if (!HistoryMatches(prevUV, clip.w, checkDepth, OutsideHistory(prevUV)))
         return o;
 
     if (!giNow)
