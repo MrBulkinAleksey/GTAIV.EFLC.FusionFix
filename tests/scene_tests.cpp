@@ -972,6 +972,27 @@ TEST(reflection_history_rejects_partial_footprints_outside_the_active_image)
     CHECK(!InsideRaster(852.75f + 0.375f, 0.5f, 853u, 533u));
 }
 
+TEST(dxr_motion_ignores_jitter_when_selecting_rays_and_weighting_history)
+{
+    using RasterHistory::MotionFromRaster;
+    // Both the native pixel centre convention and the D3D9 adapter.
+    for (float origin : {0.f, 0.5f})
+        for (float current : {-0.4375f, 0.f, 0.4375f})
+            for (float previous : {-0.4375f, 0.f, 0.4375f})
+                for (float motion : {-8.f, -3.f, -1.25f, 0.f, 1.25f, 3.f, 8.f})
+                {
+                    const float now = 320.5f;
+                    const float lookup = now - (origin + current) + motion + (origin + previous);
+                    CHECK(MotionFromRaster(lookup - now, origin + current, origin + previous) == motion);
+                }
+    // A diagonal lattice shift can cross the one-pixel temporal threshold
+    // on a stationary image, or mask a genuine two-pixel pan on one axis.
+    const float shift = 0.875f;
+    CHECK(2.f * shift * shift > 1.f);
+    CHECK(MotionFromRaster(shift, 0.0625f, 0.9375f) == 0.f);
+    CHECK(MotionFromRaster(2.f - shift, 0.9375f, 0.0625f) == 2.f);
+}
+
 TEST(previous_raster_requires_both_the_projection_and_the_jittered_lookup)
 {
     using RasterHistory::InsideHistoryAxis;

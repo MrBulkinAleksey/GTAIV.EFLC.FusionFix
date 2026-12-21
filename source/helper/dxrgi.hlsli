@@ -288,9 +288,11 @@ bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
     uint i = tile.y * 16 + tile.x;
     if (!(cellKeys[i >> 2u][i & 3u] & 0x80000000u) || ReceiverReactivity(pixel) > 0.02 ||
         (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u) return false;
-    float2 delta;
-    if (!ReceiverDisplacement(pixel,delta) || dot(delta,delta) > 1.25*1.25) return false;
-    if (any(PreviousCell(float2(pixel) + 0.5 + delta) != int2(cell))) return false;
+    float2 velocity;
+    if (!ReadReceiverVelocity(pixel,velocity)) return false;
+    float2 motion = velocity * float2(renderSize);
+    if (dot(motion,motion) > 1.25*1.25) return false;
+    if (any(PreviousCell(ReceiverRaster(pixel,velocity)) != int2(cell))) return false;
     float depth = dot(relativeWorldToPreviousClip[3],float4(relative,1.0));
     if (!(depth > 0.01)) return false;
     float4 guide = previousSurface[cell];

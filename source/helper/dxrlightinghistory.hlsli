@@ -14,8 +14,8 @@ float3 SurfaceWaveNormal(float2 xy, float3 pos, out float2 nearWake, out float2 
 // remains the depth reference and a fallback for invalid object vectors.
 float2 PreviousReceiver(uint2 pixel, float4 prev)
 {
-    float2 delta;
-    if (ReceiverDisplacement(pixel,delta)) return float2(pixel) + 0.5 + delta;
+    float2 velocity;
+    if (ReadReceiverVelocity(pixel,velocity)) return ReceiverRaster(pixel,velocity);
     return PreviousRaster(prev);
 }
 
@@ -43,7 +43,7 @@ bool ReuseBuildingShadow(uint2 pixel, float3 relativePos, float3 n)
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
     if (!(prev.w >= 15.0)) return false;
     const float2 projected = PreviousRaster(prev);
-    const float2 motion = projected - (float2(pixel) + 0.5);
+    const float2 motion = HistoryMotion(projected,pixel);
     if (!(dot(motion,motion) <= 4.0) || !FollowsCamera(pixel,motion)) return false;
     const int2 tap = PreviousCell(projected);
     if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) return false;
@@ -109,7 +109,7 @@ LightingProjection ProjectLighting(uint2 pixel, float3 relative, float3 n)
     float2 projected = PreviousReceiver(pixel,prev);
     if (!InsidePreviousRaster(projected)) return prior;
     prior.depth = prev.w;
-    prior.speed = length(projected - (float2(pixel)+0.5));
+    prior.speed = length(HistoryMotion(projected,pixel));
     prior.grid = LightingGrid(projected,frame - 1u);
     prior.cell = int2(prior.grid + 0.5);
     prior.nearest = MatchLightingSurface(prior.cell,prior.depth,n);

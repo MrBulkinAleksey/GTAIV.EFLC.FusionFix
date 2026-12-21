@@ -317,7 +317,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 }
                 if (total > 0.2)
                 {
-                    const float motionPx = length(pixel - float2(coord));
+                    const float motionPx = length(HistoryMotion(projected,coord));
                     motionFactor = saturate((motionPx - 1.0) / 8.0);
                     blend = lerp(0.65, 0.40, saturate(guide.w * 2.0));
                     blend = lerp(blend, 0.92, motionFactor);

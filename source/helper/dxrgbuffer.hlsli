@@ -428,21 +428,25 @@ float ReceiverReactivity(uint2 pixel)
 
 // A null motion SRV reads as zero, which is not evidence of a static
 // object. Only temporal filtering may fall back to camera reprojection.
-bool ReceiverDisplacement(uint2 pixel, out float2 delta)
+bool ReadReceiverVelocity(uint2 pixel, out float2 velocity)
 {
-    float2 velocity = receiverMotion[pixel];
-    // A saturated vector explicitly rejects history. Preserve its full
-    // displacement so PreviousReceiver cannot fall back to camera motion.
-    float2 shift = MotionWithinViewport(velocity.x, velocity.y) ? previousJitter - jitter : 0.0;
-    delta = velocity * float2(renderSize) + shift;
+    velocity = receiverMotion[pixel];
     return (passOptions.w & HasReceiverMotion) && all(isfinite(velocity)) && all(abs(velocity) <= 1.0);
+}
+
+// A saturated vector rejects history even when jitter would move its
+// lookup back on screen. Only a missing or invalid vector uses the camera.
+float2 ReceiverRaster(uint2 pixel, float2 velocity)
+{
+    if (!MotionWithinViewport(velocity.x,velocity.y)) return -1.0;
+    return float2(pixel) + 0.5 + velocity * float2(renderSize) + (previousJitter - jitter);
 }
 
 bool FollowsCamera(uint2 pixel, float2 cameraMotion)
 {
-    float2 delta;
-    if (!ReceiverDisplacement(pixel,delta)) return false;
-    float2 drift = delta - cameraMotion;
+    float2 velocity;
+    if (!ReadReceiverVelocity(pixel,velocity) || !MotionWithinViewport(velocity.x,velocity.y)) return false;
+    float2 drift = velocity * float2(renderSize) - cameraMotion;
     return dot(drift,drift) <= 0.25 && ReceiverReactivity(pixel) <= 0.1;
 }
 

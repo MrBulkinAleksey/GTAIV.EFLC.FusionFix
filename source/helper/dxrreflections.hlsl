@@ -445,6 +445,11 @@ bool InsidePreviousRaster(float2 p)
         InsideHistoryAxis(p.y, renderSize.y, previousJitter.y);
 }
 
+float2 HistoryMotion(float2 previous, uint2 pixel)
+{
+    return MotionFromRaster(previous - (float2(pixel) + 0.5), jitter, previousJitter);
+}
+
 float2 UnjitteredUV(float2 samplePosition)
 {
     return (samplePosition - jitter) / float2(renderSize);

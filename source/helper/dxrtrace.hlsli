@@ -43,7 +43,7 @@ bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough,
     if (dot(travel, travel) > 1.0) return false;
     if (!adaptive) history = ProjectReflectionReceiver(relativePos);
     if (!history.depth) return false;
-    const float2 motion = history.pixel - (float2(pixel) + 0.5);
+    const float2 motion = HistoryMotion(history.pixel,pixel);
     if (dot(motion,motion) > 4.0) return false;
     // A stationary camera does not imply stationary paint.
     [branch] if (vehicle)
@@ -390,10 +390,11 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         bool stable = false;
         float variance = 1.0;
         bool contact = false;
-        const float speed = length(previousPixel - float2(pixel) - 0.5);
+        const float2 motion = HistoryMotion(previousPixel,id.xy);
+        const float speedSquared = dot(motion,motion);
         // Keep geometry for moving emitters, but skip colour history when
         // motion, gloss or a newly active tile already requires a fresh ray.
-        bool needsVariance = rough >= 0.10 && speed <= 8.0;
+        bool needsVariance = rough >= 0.10 && speedSquared <= 8.0 * 8.0;
         if (flags & FlagTiles)
         {
             tileRate = workList[AgeAddress(id.xy >> 3u)] & 255u;
@@ -426,7 +427,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
             if (followEmitter || (flags & FlagAdaptive)) skip = 0;
         }
         else if (rough >= max(0.46 - 0.16 * strength, fullRoughness) && viewDepth > 70.0 - 45.0 * strength &&
-                 contribution < 0.55 && speed < 3.0 && variance < 0.2)
+                 contribution < 0.55 && speedSquared < 3.0 * 3.0 && variance < 0.2)
             skip = any(id.xy & 3u) ? 4 : 0;
         else if (viewDepth > 25.0 && contribution < strength * 0.45 && rough > 0.18 && !IsAnchor(id.xy))
             skip = 2;
@@ -441,8 +442,8 @@ void GatherReflection(uint3 id, out ReflectionJob job)
             // An empty or full budget leaves the original mask unchanged.
             if (budget && budget < candidates)
             {
-                const float need = max(variance * 2.0, max(speed * 0.1, contribution));
-                const bool important = eligible && (contact || need > 0.3);
+                const bool important = eligible && (contact || variance > 0.15 ||
+                    speedSquared > 3.0 * 3.0 || contribution > 0.3);
                 const uint high = WaveActiveCountBits(important);
                 const uint low = candidates - high;
                 const uint highRank = WavePrefixCountBits(important);
@@ -456,7 +457,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         // Leave the 4x4 lattice and a rotating refresh intact. Reject
         // changes per pixel even on tiles classified as calm last frame.
         bool refresh = ((id.x & 3u) | ((id.y & 3u) << 2u)) == (frame & 15u);
-        if ((tileRate & 128u) && stable && !contact && variance < 0.075 && speed < 1.25 &&
+        if ((tileRate & 128u) && stable && !contact && variance < 0.075 && speedSquared < 1.25 * 1.25 &&
             viewDepth > 18.0 && rough > 0.34 && contribution < 0.28 && budgetPressure > 0.0 &&
             !refresh && any(id.xy & 3u) && skip != 4 && !vehicle)
         {

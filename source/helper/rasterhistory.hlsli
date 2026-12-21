@@ -28,6 +28,17 @@ bool InsideHistoryAxis(float pixel, float extent, float rasterOffset)
     return pixel >= first && pixel < end;
 }
 
+// For equal-sized histories subtract the sampling lattice shift before
+// evaluating speed. Keep the original projected position for texture reads.
+#ifdef __cplusplus
+inline constexpr float MotionFromRaster(float delta, float currentOffset, float previousOffset)
+#else
+float2 MotionFromRaster(float2 delta, float2 currentOffset, float2 previousOffset)
+#endif
+{
+    return delta - (previousOffset - currentOffset);
+}
+
 // MotionUV clamps to one viewport and writes (1,1) behind the eye.
 // Test before jitter, which can pull a saturated vector back on screen.
 #ifdef __cplusplus
