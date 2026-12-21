@@ -173,13 +173,13 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
             GiPath candidate = (GiPath)0;
             candidate.position = asfloat(uint3(oldGiReservoirs[a], oldGiReservoirs[a + int2(1,0)],
                 oldGiReservoirs[a + int2(2,0)]));
-            uint data = oldGiReservoirs[a + int2(2,1)];
-            candidate.tail = extended ? data >> 16u : 0u;
             float3 d = candidate.position - origin;
             float d2 = dot(d,d);
-            if (!(d2 >= 0.0225 && d2 <= 256.0)) continue;
+            if (!(d2 >= 0.0225 && d2 <= ray.TMax * ray.TMax)) continue;
             candidate.normal = UnpackOctNormal(float2(tag & 1023u, (tag >> 10u) & 1023u) * (2.0/1023.0) - 1.0);
             candidate.geometry = GiGeometry(n, d * rsqrt(d2), candidate.normal, d2);
+            uint data = oldGiReservoirs[a + int2(2,1)];
+            candidate.tail = extended ? data >> 16u : 0u;
             float oldGeometry = extended ? f16tof32(data & 65535u) : asfloat(data);
             float jacobian = candidate.geometry / max(oldGeometry, 1e-5);
             if (!(jacobian >= 0.33 && jacobian <= 3.0)) continue;
@@ -547,7 +547,11 @@ float3 GlossyTransfer(HitInfo hit, float3 at, float3 incoming, float cosine, flo
     else if (link.Direction.z > 0.15 && link.TMax >= 20.0)
         source = SkyRadiance(link.Direction)*smoothstep(0.15,0.65,link.Direction.z);
     else return 0.0;
+    // Transmission can only attenuate individual channels. Skip the pane
+    // query if even a clear path adds nothing over the existing lighting.
+    const float3 baseline = max(baseLight,ambientColor*ambientScale);
+    [branch] if (!any(source > baseline)) return 0.0;
     source *= PaneTransmission(link,link.TMax);
-    float3 extra = max(0.0,source - max(baseLight,ambientColor*ambientScale));
+    float3 extra = max(0.0,source - baseline);
     return LimitRadiance(extra*response,0.45) * (1.0-smoothstep(0.18,0.39,hit.roughness));
 }
