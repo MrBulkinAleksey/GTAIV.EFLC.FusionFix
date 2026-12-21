@@ -836,6 +836,11 @@ float4 HitColour(float4 hit, float blurPixels)
     return float4(colour, hit.z);
 }
 
+float DryReflectionWeight(float gloss)
+{
+    return smoothstep(fGlossCutoff, fGlossCutoff + 0.2, gloss) * (1.0 + fGlossBoost * gloss);
+}
+
 // How strongly SSR may show at this pixel, 0 where the ray is not worth tracing: the sky,
 // matte surfaces, and surfaces deferred_lighting would not show a reflection on anyway. It
 // scales its reflection by 2 * x * z of _DEFERRED_GBUFFER_2_, so only a pixel where x or z is
@@ -864,40 +869,37 @@ float SSRSurfaceWeight(float2 uv, out float wetOnly, out float rawDepth, out flo
     // The trace, replay and diagnostic passes consume only the sign. Any
     // finish or film can only raise it. Only the composite needs the ramps.
     if (testOnly && gloss > fGlossCutoff) return 1.0;
-    // Match FinishGlossBound and VerticalFinishApplies in dxrflags.hlsli.
-    // The mask fades around frames. Tagged materials retain their own lobe.
-    [branch]
-    if (allowFinish && spec.x > verticalFinish.y && gloss >= verticalFinish.x && gloss < verticalFinish.w)
+    float weight = testOnly ? 0.0 : DryReflectionWeight(gloss);
+
+    // Reject partial mask coverage below the cutoff before sampling either
+    // normal or ID. Match FinishGlossBound in dxrflags.hlsli.
+    float mask = saturate((spec.x - verticalFinish.y) * verticalFinish.z);
+    float bound = lerp(gloss, verticalFinish.w, mask);
+    bool finish = allowFinish && gloss >= verticalFinish.x && bound > max(gloss, fGlossCutoff);
+    float maxWet = 0.0;
+    [branch] if (fWetness > 0.0)
     {
-        float mask = saturate((spec.x - verticalFinish.y) * verticalFinish.z);
-        if (abs(GBufferNormalWorld(uv).z) < 0.15 && tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r < 0.5 / 255.0)
-            gloss = lerp(gloss, verticalFinish.w, mask);
+        // The film is weaker than a puddle. A sign test needs only the
+        // lower edge of the ramp and the minimum upward normal component.
+        maxWet = testOnly ? (gloss > 0.2 ? 1.0 : 0.0) :
+            fWetness * (0.35 * smoothstep(0.2, 0.46, gloss));
     }
-    if (testOnly)
+    [branch] if (finish || maxWet > weight)
     {
-        if (gloss > fGlossCutoff) return 1.0;
-        [branch] if (fWetness > 0.0 && gloss > 0.2)
-            return GBufferNormalWorld(uv).z > 0.75 ? 1.0 : 0.0;
-        return 0.0;
-    }
-    float weight = smoothstep(fGlossCutoff, fGlossCutoff + 0.2, gloss) * (1.0 + fGlossBoost * gloss);
-    [branch]
-    if (fWetness > 0.0)
-    {
-        // The wet ground pass's film (gloss 0.46, a fifth of its sheen on grass) reflects a third as much as
-        // its puddles, which go by their own gloss of 0.9 above: at full weight over all the ground, tree trunks
-        // showed in the roads and lawns, and the puddles did not stand out of the film around them.
-        float film = 0.35 * smoothstep(0.2, 0.46, gloss);
-        // The normal can only reduce the film contribution. Glossy paint and
-        // dry materials already above this bound need no normal fetch here.
-        float maxWet = fWetness * film;
-        [branch]
-        if (maxWet > weight)
+        float z = GBufferNormalWorld(uv).z;
+        // A vertical coating and upward film cannot occupy the same pixel.
+        [branch] if (finish && abs(z) < 0.15)
         {
-            float wet = maxWet * smoothstep(0.75, 0.9, GBufferNormalWorld(uv).z);
-            wetOnly = saturate(wet - weight);
-            weight = max(weight, wet);
+            if (tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r < 0.5 / 255.0)
+            {
+                gloss = bound;
+                return testOnly ? 1.0 : DryReflectionWeight(gloss);
+            }
         }
+        if (testOnly) return maxWet > 0.0 && z > 0.75 ? 1.0 : 0.0;
+        float wet = maxWet * smoothstep(0.75, 0.9, z);
+        wetOnly = saturate(wet - weight);
+        weight = max(weight, wet);
     }
     return weight;
 }
