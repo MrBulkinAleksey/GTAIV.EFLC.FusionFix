@@ -489,9 +489,10 @@ float3 RelativePosition(float4 relative, out bool valid)
     return valid ? relative.xyz / relative.w : 0.0;
 }
 
+// Callers supply an active pixel. Reject off-screen neighbours before
+// sampling or use LightingPixel for the clamped last half-resolution cell.
 float3 RelativeWorldAt(int2 pixel, out bool valid)
 {
-    pixel = clamp(pixel, int2(0, 0), int2(renderSize) - 1);
     const float z = depthTex[pixel];
     valid = ValidSceneDepth(z);
     if (!valid) return 0.0;
