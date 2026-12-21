@@ -814,10 +814,9 @@ public:
             SAFE_RELEASE(WetCopyTex[i]);
         }
     }
-    // The clouds at half the render size: [0] this frame's march, [1] and [2] the accumulation,
-    // which swap every frame; nCloudAccumIndex picks last frame's ([1 + index]).
-    rage::grcRenderTargetPC* CloudTex[3] = {};
-    IDirect3DSurface9* CloudSurf[3] = {};
+    // Previous accumulation, two march outputs and lit clouds. The resolve
+    // overwrites the first march output after lighting consumes it.
+    PassTargets<4> screenClouds;
     // The sky's brightness this frame, 1 x 1, which the clouds are matched to (CloudsSkyRef).
     rage::grcRenderTargetPC* CloudSkyRefTex = nullptr;
     IDirect3DSurface9* CloudSkyRefSurf = nullptr;
@@ -833,11 +832,6 @@ public:
     IDirect3DSurface9* RayCloudSurf = nullptr;
     uint32_t nRayCloudFrame = 0;
     uint32_t rayCloudFullUpdates = 0, rayCloudTileUpdates = 0;
-    // The march's sums at half size, which CloudsLight lights: (transmittance, sun, shade, silver)
-    // and (glow, first hit).
-    rage::grcRenderTargetPC* CloudMarchTex[2] = {};
-    IDirect3DSurface9* CloudMarchSurf[2] = {};
-    int nCloudAccumIndex = 0;
     float cloudHistoryEye[3]{}, cloudHistoryWind[2]{};
     uint32_t nCloudAccumFrame = 0; // FrameHistory::Frame() of the accumulation, 0 if none
     IDirect3DVolumeTexture9* CloudDetailTexture = nullptr;

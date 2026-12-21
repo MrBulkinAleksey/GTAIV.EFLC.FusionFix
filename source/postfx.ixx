@@ -277,13 +277,11 @@ private:
             ReleaseTarget(R.AOAccumTex[i], R.AOAccumSurf[i]);
             ReleaseTarget(R.ContactAccumTex[i], R.ContactAccumSurf[i]);
             ReleaseTarget(R.GIAccumTex[i], R.GIAccumSurf[i]);
-            ReleaseTarget(R.CloudMarchTex[i], R.CloudMarchSurf[i]);
         }
         R.skinLight.Release();
         R.sceneWidth = R.sceneHeight = 0;
         R.SkinCamera[2] = 0.0f;
-        for (size_t i = 0; i < std::size(R.CloudTex); ++i)
-            ReleaseTarget(R.CloudTex[i], R.CloudSurf[i]);
+        R.screenClouds.Release();
         R.nCloudAccumFrame = 0;
     }
 
@@ -490,19 +488,6 @@ private:
             PostFxResources.nRTReflectionFrame = 0;
             PostFxResources.RTGlassReflectionTex = rage::CreateEmptyRenderTarget("RTGlassReflectionTex",
                 (std::max)(width / 2, 1), (std::max)(height / 2, 1), 64, aoDesc);
-
-            {
-                // At half size, or at full size with CloudsHalfResolution off: the clouds' passes take their size from
-                // these targets.
-                const int cloudDiv = PostFxResources.bVolumetricCloudsHalfRes ? 2 : 1;
-                static const char* cloudNames[3] = { "CloudTex", "CloudAccumTex0", "CloudAccumTex1" };
-                for (int i = 0; i < 3; ++i)
-                    PostFxResources.CloudTex[i] = rage::CreateEmptyRenderTarget(cloudNames[i], width / cloudDiv, height / cloudDiv, 64, aoDesc, PostFxResources.CloudSurf[i]);
-                PostFxResources.nCloudAccumFrame = 0;
-                static const char* marchNames[2] = { "CloudMarchTex0", "CloudMarchTex1" };
-                for (int i = 0; i < 2; ++i)
-                    PostFxResources.CloudMarchTex[i] = rage::CreateEmptyRenderTarget(marchNames[i], width / cloudDiv, height / cloudDiv, 64, aoDesc, PostFxResources.CloudMarchSurf[i]);
-            }
 
             PostFxResources.ContactRawTex = rage::CreateEmptyRenderTarget("ContactShadowRawTex", width, height, 64, aoDesc, PostFxResources.ContactRawSurf);
             if (PostFxResources.bContactShadowsHalfRes)
@@ -1953,6 +1938,8 @@ private:
                 const auto grid = work.layout.size[PostFxResource::ReflectionLayout::Trace];
                 log.Printf("SSR intermediates %ux%u, %.2f MiB allocated, retry %d, history frame %u, DXR guide frame %u\n",
                     grid.width, grid.height, double(work.Bytes()) / (1024 * 1024), int(work.failedAt != 0), work.historyFrame, work.guideFrame);
+                log.Printf("Screen clouds %ux%u, %.2f MiB allocated, retry %d, history frame %u\n", R.screenClouds.width, R.screenClouds.height,
+                    double(R.screenClouds.Bytes()) / (1024 * 1024), int(R.screenClouds.failedAt != 0), R.nCloudAccumFrame);
                 log.Printf("Skin scattering %ux%u, %.2f MiB allocated, retry %d\n", R.skinLight.width, R.skinLight.height,
                     double(R.skinLight.Bytes()) / (1024 * 1024), int(R.skinLight.failedAt != 0));
                 log.Printf("headlight glints: %s; effect %s (hr 0x%08lX); %u headlights drawn; their intensity %.3f to %.3f, outer cone %.3f to %.3f\n",

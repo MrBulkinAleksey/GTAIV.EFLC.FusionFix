@@ -176,6 +176,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     ProfilerScope timed(pDevice, reflection ? reflectionSection : kProfClouds);
     auto& R = PostFxResources;
     auto status = [&](const char* why) { (reflection ? R.szCloudsReflectionStatus : R.szCloudsStatus) = why; };
+    auto& clouds = R.screenClouds;
     const bool enabled = R.VolumetricCloudsEnabled();
     const bool reflectClouds = enabled && R.CloudsEffect && R.bVolumetricCloudsReflections &&
         R.fVolumetricCloudsReflectionBrightness > 0.0f;
@@ -184,6 +185,11 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     // them. Keep them across short gaps, nightfall and dynamic resizes.
     if (!reflection)
     {
+        if ((!enabled || !R.CloudsEffect) && (clouds.width || clouds.failedAt))
+        {
+            clouds.Release();
+            R.nCloudAccumFrame = 0;
+        }
         if (!rayClouds && R.rayCloudRequest)
             ReleaseRayCloudMap();
         if (!reflectClouds || (!R.bVolumetricCloudsReflectionsHalfRes && !R.bCarCloudReflectionsHalfRes))
@@ -382,7 +388,15 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     }
     // Matched to the sky in the scene behind them, while the march has targets of its own to draw
     // into and can read the scene; the reflections keep the game's cloud colour.
-    const bool multiPass = !reflection && R.CloudSurf[0] && R.CloudSurf[1] && R.CloudSurf[2] && R.CloudMarchSurf[0] && R.CloudMarchSurf[1];
+    bool multiPass = false;
+    if (!reflection)
+    {
+        const UINT divisor = R.bVolumetricCloudsHalfRes ? 2u : 1u;
+        const UINT w = (std::max)(1u, desc.Width / divisor);
+        const UINT h = (std::max)(1u, desc.Height / divisor);
+        if (clouds.width != w || clouds.height != h) R.nCloudAccumFrame = 0;
+        multiPass = EnsurePassTargets(pDevice, clouds, w, h);
+    }
     const bool canReadScene = multiPass && R.CloudSkyRefSurf;
     // The shaded side is lit by the sky above it rather than the sun: it takes the sky's hue at its
     // own brightness, by VolumetricCloudsSkyLight, and the sunlit side some of it too. The hue of
@@ -603,12 +617,8 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         return fail("cloud state setup failed");
     const float quadZ = reflection ? 1.0f : 0.0f;
 
-    const int prevAccum = 1 + R.nCloudAccumIndex;
-    const int nextAccum = 1 + (R.nCloudAccumIndex ^ 1);
-    D3DSURFACE_DESC halfDesc = {};
-    if (multiPass && (FAILED(R.CloudSurf[0]->GetDesc(&halfDesc)) || !halfDesc.Width || !halfDesc.Height))
-        return fail("invalid cloud surface");
-    const float halfWidth = multiPass ? float(halfDesc.Width) : width, halfHeight = multiPass ? float(halfDesc.Height) : height;
+    const float halfWidth = multiPass ? float(clouds.width) : width;
+    const float halfHeight = multiPass ? float(clouds.height) : height;
     const float depthTexel[2] = { 1.0f / width, 1.0f / height };
     effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec2DepthTexel"), depthTexel, 2);
 
@@ -648,8 +658,11 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     }
 
     IDirect3DTexture9* reflectionHalf = nullptr;    // while CloudsUpscale lays it over the reflection
-    auto* lightTarget = R.CloudSurf[history ? 0 : nextAccum];
-    auto bindTextures = [&](IDirect3DSurface9* target)
+    // After lighting, only the second march texture is still needed for
+    // reprojection. Resolve into the first, keeping the previous frame intact.
+    auto& [previousClouds, sums, geometry, lit] = clouds.targets;
+    auto& output = history ? sums : lit;
+    auto bindTextures = [&](IDirect3DSurface9* target, bool marching)
     {
         // Bind just the inputs read by this entry point in Clouds.fx. Each
         // intermediate is written before its first read in this sequence.
@@ -668,21 +681,19 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             return depth() && SetTextureBoth(pDevice, 6, sceneBase) && sky();
         if (target == R.RayCloudSurf)
             return noise() && brightness();
-        if (target == R.CloudMarchSurf[0])
+        if (marching)
             return depth() && noise();
-        if (target == lightTarget)
+        if (target == lit.surface)
             return SetTextureBoth(pDevice, 2, detail) && SetTextureBoth(pDevice, 6, sceneBase) && brightness() &&
-                SetTextureBoth(pDevice, 8, R.CloudMarchTex[0]->mD3DTexture) &&
-                SetTextureBoth(pDevice, 9, R.CloudMarchTex[1]->mD3DTexture) && sky();
-        if (history && target == R.CloudSurf[nextAccum])
-            return SetTextureBoth(pDevice, 3, R.CloudTex[0]->mD3DTexture) &&
-                SetTextureBoth(pDevice, 4, R.CloudTex[prevAccum]->mD3DTexture) &&
-                SetTextureBoth(pDevice, 9, R.CloudMarchTex[1]->mD3DTexture);
-        return target == sceneSurface && depth() && SetTextureBoth(pDevice, 5, R.CloudTex[nextAccum]->mD3DTexture);
+                SetTextureBoth(pDevice, 8, sums.texture) && SetTextureBoth(pDevice, 9, geometry.texture) && sky();
+        if (history && target == sums.surface)
+            return SetTextureBoth(pDevice, 3, lit.texture) && SetTextureBoth(pDevice, 4, previousClouds.texture) &&
+                SetTextureBoth(pDevice, 9, geometry.texture);
+        return target == sceneSurface && depth() && SetTextureBoth(pDevice, 5, output.texture);
     };
     // The passes are timed apart only in the scene's clouds, not in the reflection map's.
     auto drawPass = [&](const char* techniqueName, IDirect3DSurface9* target, float w, float h, bool blend, int profile,
-                        bool projectHemisphere = false)
+                        bool projectHemisphere = false, IDirect3DSurface9* second = nullptr)
     {
         // A camera cut, a new allocation or a gap needs a complete hemisphere.
         // Screen-space accumulation has its own independent history.
@@ -697,7 +708,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         if (target == sceneSurface && multiPass && !SetTextureBoth(pDevice, 6, nullptr))
             return false;
         if (FAILED(real->SetRenderTarget(0, target)) ||
-            (multiPass && target == R.CloudMarchSurf[0] && FAILED(real->SetRenderTarget(1, R.CloudMarchSurf[1]))))
+            (second && FAILED(real->SetRenderTarget(1, second))))
             return false;
         D3DVIEWPORT9 viewport = { DWORD(x0), DWORD(y0), DWORD(w), DWORD(h), 0.0f, 1.0f };
         if (FAILED(real->SetViewport(&viewport)))
@@ -737,7 +748,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         bool drawn = false;
         if (passes && SUCCEEDED(effect->BeginPass(0)))
         {
-            if (SUCCEEDED(effect->CommitChanges()) && bindTextures(target))
+            if (SUCCEEDED(effect->CommitChanges()) && bindTextures(target, second != nullptr))
             {
                 BindEffectConstantsOnly(pDevice, effect);
                 ProfilerScope timedPass(pDevice, reflection ? -1 : profile);
@@ -778,16 +789,17 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
                 ? FrameHistory::Frame() : 0;
         }
         // The march into its two targets, then its light into the half size clouds.
-        const bool marched = drawPass("CloudsMarch", R.CloudMarchSurf[0], halfWidth, halfHeight, false, kProfCloudsMarch);
+        const bool marched = drawPass("CloudsMarch", sums.surface, halfWidth, halfHeight, false, kProfCloudsMarch, false, geometry.surface);
         const bool detached = SUCCEEDED(real->SetRenderTarget(1, nullptr));
         // Without history the resolve would just copy the light pass.
         if (marched && detached &&
-            drawPass("CloudsLight", lightTarget, halfWidth, halfHeight, false, kProfCloudsLight) &&
-            (!history || drawPass("CloudsResolve", R.CloudSurf[nextAccum], halfWidth, halfHeight, false, kProfCloudsResolve)) &&
+            drawPass("CloudsLight", lit.surface, halfWidth, halfHeight, false, kProfCloudsLight) &&
+            (!history || (SetTextureBoth(pDevice, 8, nullptr) &&
+                drawPass("CloudsResolve", sums.surface, halfWidth, halfHeight, false, kProfCloudsResolve))) &&
             drawPass("CloudsComposite", sceneSurface, width, height, true, kProfCloudsComposite))
         {
             status("drawn");
-            R.nCloudAccumIndex ^= 1;
+            std::swap(previousClouds, output);
             R.cloudHistoryEye[0] = worldX.w;
             R.cloudHistoryEye[1] = worldY.w;
             R.cloudHistoryEye[2] = worldZ.w;
