@@ -227,15 +227,15 @@ Card MakeCard(VSInput input, float3 root, float edge, float distance, float keep
 }
 
 // The vertex at the wind's phases `wind.zw` (gust, flutter), pressed as `pressed` (Bending)
-float3 CardPosition(VSInput input, Card b, float4 wind, float3 pressed)
+float3 CardPosition(VSInput input, Card b, float4 wind, float4 windDir, float3 pressed)
 {
     float height = b.height;
     // The wind as the props have it: a gust travelling downwind and a flutter across it, both by position
     float gust = frac(dot(b.root.xy, wind.xy) + wind.z) * 6.2831853 - 3.1415927;
     float flutter = frac((b.root.x + b.root.y) * 1.3 + wind.w + b.random) * 6.2831853 - 3.1415927;
-    float bend = (sin(gust) * 0.55 + 0.6) * vec4WindDir.z * height;
-    float side = sin(flutter) * vec4WindDir.w * height;
-    float2 offset = vec4WindDir.xy * bend + float2(-vec4WindDir.y, vec4WindDir.x) * side;
+    float bend = (sin(gust) * 0.55 + 0.6) * windDir.z * height;
+    float side = sin(flutter) * windDir.w * height;
+    float2 offset = windDir.xy * bend + float2(-windDir.y, windDir.x) * side;
     // Each card's own lean, so the grass doesn't stand straight
     offset += b.facing.xy * (height * (b.random * 0.8 + 0.2) * b.lean);
     // Pressed: the wind dies under the push, the card lies down
@@ -283,7 +283,7 @@ VSOutput GrassVS(VSInput input)
     }
     Card b = MakeCard(input, root, edge, distance, keep);
     float3 pressed = vec4Bend.x > 0.0 ? Bending(root, b.height) : 0.0;
-    float3 position = CardPosition(input, b, vec4Wind, pressed);
+    float3 position = CardPosition(input, b, vec4Wind, vec4WindDir, pressed);
 
     output.position = LogDepthClip(mul(float4(position, 1.0), matViewProj), 0.0);
     // Lit mostly from above, as grass seen as a lawn; each blade rounded across (CardTex's b in the pixel shader);
@@ -317,11 +317,12 @@ VSOutput GrassVS(VSInput input)
 }
 
 // Motion vectors (temporal AA, DLAA, FSR): the cards drawn again into the motion target over the camera's motion,
-// which only knows the depth: where they are now and where they were at the wind's phases of the previous frame, both
+// which only knows the depth: where they are now and where they were under the previous frame's wind, both
 // without jitter. Bending is taken as it is now.
 float4x4 matViewProjNoJitter;
 float4x4 matPrevViewProj;
-float4 vec4WindPrev;    // vec4Wind of the previous frame
+float4 vec4WindPrev;    // previous gust and flutter phases
+float4 vec4WindDirPrev; // previous direction and amplitudes
 float fDepthBias;
 
 struct MotionOutput
@@ -347,8 +348,8 @@ MotionOutput MotionVS(VSInput input)
     }
     Card b = MakeCard(input, root, edge, distance, keep);
     float3 pressed = vec4Bend.x > 0.0 ? Bending(root, b.height) : 0.0;
-    float3 position = CardPosition(input, b, vec4Wind, pressed);
-    float3 before = CardPosition(input, b, vec4WindPrev, pressed);
+    float3 position = CardPosition(input, b, vec4Wind, vec4WindDir, pressed);
+    float3 before = CardPosition(input, b, vec4WindPrev, vec4WindDirPrev, pressed);
     // A hair nearer than the grass wrote itself, so the depth test keeps it where the grass is what is seen
     output.position = LogDepthClip(mul(float4(position, 1.0), matViewProj), fDepthBias);
     output.current = float4(mul(float4(position, 1.0), matViewProjNoJitter).xyw, b.fade);

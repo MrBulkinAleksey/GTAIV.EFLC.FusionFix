@@ -209,17 +209,26 @@ namespace GpuGrass
     struct Handles
     {
         D3DXHANDLE technique, coverage, viewProj, wind, windDir, blade, eye, nearPlane, logDepthRange, bodies, bend, sun;
-        D3DXHANDLE motion, viewProjNoJitter, prevViewProj, windPrev, depthBias, edgeGrid, ditherFrame;
+        D3DXHANDLE motion, viewProjNoJitter, prevViewProj, windPrev, windDirPrev, depthBias, edgeGrid, ditherFrame;
         D3DXHANDLE green, tip, dry;
         D3DXHANDLE groundTint, projInfo, worldX, worldY, worldZ, groundTintColour, tintAllow0, tintAllow1, tintRange;
     } h{};
-    // What RenderMotion draws again: this frame's instances, if Render drew them, the depth test it drew with, and
-    // the wind's vector of this frame and the one before
+    struct WindPose
+    {
+        D3DXVECTOR4 phase, direction;
+
+        bool Changes(const WindPose& last) const
+        {
+            // Phases keep advancing even with both wind amplitudes at zero.
+            if (direction.z == 0.f && direction.w == 0.f && last.direction.z == 0.f && last.direction.w == 0.f)
+                return false;
+            return phase != last.phase || direction != last.direction;
+        }
+    };
+    WindPose lastWind;
     uint32_t drawnFrame = 0;
-    int drawnCount = 0;
+    int motionCount = 0;
     DWORD drawnZFunc = D3DCMP_LESSEQUAL;
-    D3DXVECTOR4 windNow(0.0f, 0.0f, 0.0f, 0.0f), windBefore(0.0f, 0.0f, 0.0f, 0.0f);
-    bool windKnown = false;
     const char* status = "not drawn yet";
     bool depthLogged = false;
 
@@ -1002,6 +1011,7 @@ namespace GpuGrass
                 h.viewProjNoJitter = effect->GetParameterByName(nullptr, "matViewProjNoJitter");
                 h.prevViewProj = effect->GetParameterByName(nullptr, "matPrevViewProj");
                 h.windPrev = effect->GetParameterByName(nullptr, "vec4WindPrev");
+                h.windDirPrev = effect->GetParameterByName(nullptr, "vec4WindDirPrev");
                 h.depthBias = effect->GetParameterByName(nullptr, "fDepthBias");
                 h.edgeGrid = effect->GetParameterByName(nullptr, "vec4EdgeGrid");
                 h.ditherFrame = effect->GetParameterByName(nullptr, "fDitherFrame");
@@ -1250,7 +1260,8 @@ export namespace GpuGrass
         SAFE_RELEASE(coverageTexture);
         coverageFrame = 0;
         SAFE_RELEASE(instanceVB);
-        drawnCount = 0;
+        drawnFrame = 0;
+        motionCount = 0;
         instanceCursor = instanceOffset = 0;
         if (effect)
             effect->OnLostDevice();
@@ -1340,7 +1351,7 @@ export namespace GpuGrass
     void Render(IDirect3DDevice9* pDevice, bool captureCoverage)
     {
         coverageFrame = 0;
-        drawnCount = 0;
+        motionCount = 0;
         static const CpuScopes::Id kCpuScope("GpuGrass.Render");
         CpuScopes::Scope cpuScope(kCpuScope);
         static auto pref = FusionFixSettings.GetRef("PREF_GPU_GRASS");
@@ -1365,7 +1376,7 @@ export namespace GpuGrass
         if (!pDevice || !pref || pref->get() == 0)
         {
             drawing = false;
-            windKnown = false;
+            drawnFrame = 0;
             ProceduralGround::GatherAhead = 0.0f;
             return void(status = "off");
         }
@@ -1540,8 +1551,6 @@ export namespace GpuGrass
         ready = ready && SUCCEEDED(pDevice->SetRenderState(D3DRS_ZFUNC, zfunc));
 
         effect->SetMatrix(h.viewProj, &jitteredClip);
-        effect->SetMatrix(h.viewProjNoJitter, &currentClip);
-        effect->SetMatrix(h.prevViewProj, &previousClip);
         const float wl = GrassShared::GustWavelength;
         const D3DXVECTOR4 wind(GrassShared::Direction[0] / wl, GrassShared::Direction[1] / wl, -GrassShared::GustPhase, GrassShared::FlutterPhase);
         const D3DXVECTOR4 windDir(GrassShared::Direction[0], GrassShared::Direction[1], GrassShared::BendPerHeight, GrassShared::FlutterPerHeight);
@@ -1549,9 +1558,6 @@ export namespace GpuGrass
         const D3DXVECTOR4 blade(1.0f, 1.0f, groundCopied ? 0.12f : 0.0f, debug ? 1.0f : 0.0f);
         const D3DXVECTOR4 eyeVector(eye[0], eye[1], eye[2], 0.0f);
         effect->SetVector(h.wind, &wind);
-        windBefore = windKnown ? windNow : wind;
-        windNow = wind;
-        windKnown = true;
         effect->SetVector(h.windDir, &windDir);
         effect->SetVector(h.blade, &blade);
         effect->SetVector(h.eye, &eyeVector);
@@ -1620,9 +1626,23 @@ export namespace GpuGrass
             if (drawn && detached) coverageFrame = FrameHistory::Frame();
             else if (!drawn && ready && detached) drawn = DrawBlades(pDevice, h.technique, groundCopy, count);
         }
-        drawnFrame = FrameHistory::Frame();
-        drawnCount = drawn ? count : 0;
-        drawnZFunc = zfunc;
+        // The camera pass already covers stationary blades. Only replay
+        // wind displacement between consecutive successful grass draws.
+        if (drawn)
+        {
+            const WindPose pose{wind, windDir};
+            if (FrameHistory::CanReproject(drawnFrame) && pose.Changes(lastWind) && h.motion && h.windDirPrev &&
+                SUCCEEDED(effect->SetMatrix(h.viewProjNoJitter, &currentClip)) &&
+                SUCCEEDED(effect->SetMatrix(h.prevViewProj, &previousClip)) &&
+                SUCCEEDED(effect->SetVector(h.windPrev, &lastWind.phase)) &&
+                SUCCEEDED(effect->SetVector(h.windDirPrev, &lastWind.direction)))
+            {
+                motionCount = count;
+                drawnZFunc = zfunc;
+            }
+            lastWind = pose;
+            drawnFrame = FrameHistory::Frame();
+        }
         pDevice->SetRenderState(D3DRS_COLORWRITEENABLE2, colourWrite2);
         for (auto& t : targets)
             SAFE_RELEASE(t);
@@ -1636,8 +1656,7 @@ export namespace GpuGrass
     // with their wind's motion over the camera's, where the depth test finds them what is seen
     void RenderMotion(IDirect3DDevice9* pDevice, IDirect3DSurface9* motion, SavedFrameTargets& targets)
     {
-        if (!pDevice || !motion || !effect || !h.motion || drawnFrame != FrameHistory::Frame() ||
-            drawnCount <= 0 || !FrameHistory::Current().Valid || FrameHistory::IsCameraCut())
+        if (!pDevice || !motion || !effect || motionCount <= 0 || drawnFrame != FrameHistory::Frame())
             return;
         auto* depth = targets.Depth();
         D3DSURFACE_DESC motionDesc{}, depthDesc{};
@@ -1664,9 +1683,8 @@ export namespace GpuGrass
 
         // The rest of the effect's values are Render's of this frame
         if (SUCCEEDED(pDevice->SetRenderState(D3DRS_ZFUNC, drawnZFunc)) &&
-            SUCCEEDED(effect->SetVector(h.windPrev, &windBefore)) &&
             SUCCEEDED(effect->SetFloat(h.depthBias, TemporalAA::ObjectDepthBias())))
-            DrawBlades(pDevice, h.motion, nullptr, drawnCount);
+            DrawBlades(pDevice, h.motion, nullptr, motionCount);
     }
 
     const char* Status()
