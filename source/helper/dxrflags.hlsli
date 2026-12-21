@@ -383,6 +383,17 @@ DXR_SHARED bool ProjectsMirrorImage(float travel, float roughness, bool emission
     return !emission && travel > 0.0f && SupportsSharpLayer(roughness);
 }
 
+// The guide stores receiver view depth and distance along the reflected
+// ray. For a virtual image, project that distance onto the old view axis.
+// Surface reprojection uses a zero scale, including for emission tags.
+DXR_SHARED bool MatchesReflectionDepth(float receiver, float travel, float projected, float depthPerMetre)
+{
+    const float prior = receiver + travel * depthPerMetre;
+    const float error = prior - projected;
+    const float tolerance = projected > 4.f ? projected * 0.02f : 0.08f;
+    return receiver > 0.f && error >= -tolerance && error <= tolerance;
+}
+
 // Only traced, rigid donors that contributed to the reconstructed colour
 // have a positive distance. Select the nearest match, never average across
 // two independently moving objects. Keep the first tap on an exact tie.

@@ -130,7 +130,7 @@ bool PreviousFogCoord(float3 p, out float3 coord)
     float4 clip = mul(relativeWorldToPreviousClip, float4(p - EyePosition(), 1.0));
     if (clip.w <= 0.01) return false;
     float2 uv = clip.xy / clip.w * float2(0.5,-0.5) + 0.5;
-    float d = length(p - fogPreviousEye);
+    float d = length(p - historyEye);
     if (any(uv < 0.0) || any(uv >= 1.0) || d >= 96.0) return false;
     // Midpoint of boundaries k^2 and (k+1)^2 is (k+0.5)^2 + 0.25.
     float z = sqrt(max(0.0,d * fogPreviousSlices * fogPreviousSlices / 96.0 - 0.25));

@@ -638,9 +638,9 @@ namespace DxrReflections
                 float travel = 0, alignment = 0;
                 for (int k = 0; k < 3; ++k)
                 {
-                    const float d = cb.eyePosition[k] - waterEye[k];
+                    const float d = cb.eyePosition[k] - previousEye[k];
                     travel += d*d;
-                    alignment += cb.worldToClip[3][k] * waterForward[k];
+                    alignment += cb.worldToClip[3][k] * previousForward[k];
                 }
                 const bool tiledWater = cb.waterFlags && waterTiles;
                 if (tiledWater) cb.waterHistory |= 2u;
@@ -986,16 +986,14 @@ namespace DxrReflections
                         fog.cloud.InvStep[0] = -1.f;
                     }
                 }
-                if (fog.cache && ((cb.flags & F::HistoryValid)) && lastFogSlices > 0.f)
-                {
-                    std::memcpy(fog.previousEye, waterEye, sizeof(fog.previousEye));
+                // Mirror reprojection needs the previous eye even without fog.
+                std::memcpy(fog.previousEye, previousEye, sizeof(fog.previousEye));
+                if (fog.cache && (cb.flags & F::HistoryValid) && lastFogSlices > 0.f)
                     fog.previousSlices = lastFogSlices;
-                }
                 const auto finishFog = [&]
                 {
                     if (fog.cache) fogCells.Swap(oldFogCells);
                     lastFogSlices = fog.cache ? 32.f - 4.f * std::nearbyint(4.f * std::clamp(cb.budgetPressure, 0.f, 1.f)) : 0.f;
-                    std::memcpy(waterEye, cb.eyePosition, sizeof(waterEye));
                 };
                 uint32_t lampCount = 0;
                 for (uint32_t i = 0; i < cb.lightCount; ++i)
@@ -1614,7 +1612,8 @@ namespace DxrReflections
                 lastLocalReservoirs = useReservoirs;
                 lastWater = cb.waterFlags;
                 lastWaterIntensity = cb.waterIntensity;
-                std::memcpy(waterForward, cb.worldToClip[3], sizeof(waterForward));
+                std::memcpy(previousEye, cb.eyePosition, sizeof(previousEye));
+                std::memcpy(previousForward, cb.worldToClip[3], sizeof(previousForward));
                 lastSampling = sampling;
                 lastScreenGi = screenGi;
                 previousLightingPressure = cb.budgetPressure;
@@ -1866,7 +1865,7 @@ namespace DxrReflections
         bool waterFailed = false;
         uint32_t lastWater = 0;
         float lastWaterIntensity = 0.f;
-        float waterEye[3]{}, waterForward[3]{};
+        float previousEye[3]{}, previousForward[3]{};
         uint32_t unavailable = 0;
         ComPtr<ID3D12Resource> glassHitDistance;
         bool wroteMotion = false, previousGlass = false;

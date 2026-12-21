@@ -1575,6 +1575,24 @@ TEST(temporal_motion_reuses_rigid_mirror_projections_but_not_emitter_tags)
     }
 }
 
+TEST(mirror_history_compares_virtual_depth_in_the_previous_view)
+{
+    using DxrReflections::MatchesReflectionDepth;
+    // The old eye ray has length 10 and view Z 8. Four metres to the
+    // receiver and six metres of reflected travel give the same image.
+    const float cosine = 8.f / 10.f;
+    CHECK(MatchesReflectionDepth(3.2f,6.f,8.f,cosine));
+    CHECK(!MatchesReflectionDepth(3.2f,6.f,8.f,1.f));
+    CHECK(!MatchesReflectionDepth(4.2f,6.f,8.f,cosine)); // parallel receiver
+    CHECK(!MatchesReflectionDepth(0.f,10.f,8.f,cosine)); // no receiver
+    CHECK(MatchesReflectionDepth(3.2f,6.1f,8.f,cosine));
+    CHECK(!MatchesReflectionDepth(3.2f,6.3f,8.f,cosine));
+    // Surface history ignores signed tags and keeps its absolute tolerance.
+    CHECK(MatchesReflectionDepth(1.07f,-2048.f,1.f,0.f));
+    CHECK(!MatchesReflectionDepth(1.09f,-2048.f,1.f,0.f));
+    CHECK(!MatchesReflectionDepth(1.f,3.f,4.f,std::numeric_limits<float>::quiet_NaN()));
+}
+
 TEST(reflection_fill_follows_the_closest_contributing_rigid_hit)
 {
     using DxrReflections::FillMotionDonor;

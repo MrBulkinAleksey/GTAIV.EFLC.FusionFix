@@ -318,6 +318,14 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 // All accepted taps match the centre's hit class. Emission
                 // tags are negative and must never become averaged distances.
                 const bool distanceHistory = !transientHit && guide.z > 0.0;
+                // Parallel receivers can have identical normals and ray lengths
+                // at different depths. Compare the old virtual image in view Z.
+                float depthPerMetre = 0.0;
+                if (virtualImage)
+                {
+                    const float3 oldRay = followed + (EyePosition() - historyEye);
+                    depthPerMetre = previous.w * rsqrt(dot(oldRay,oldRay));
+                }
                 float total = 0.0, hitTotal = 0.0;
                 [unroll]
                 for (int i = 0; i < 4; ++i)
@@ -329,10 +337,10 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     const float weight = weights.x * weights.y;
                     if (weight <= 0.0) continue;
                     const float4 old = previousReflectionGeometry[tap];
-                    if ((transientHit ? old.w != expectedTag : EmissionHistory(old.w)) || old.z <= 0.0 ||
-                        (!virtualImage && abs(old.z - expectedDepth) > max(0.08,expectedDepth * 0.02)) ||
+                    if ((transientHit ? old.w != expectedTag : EmissionHistory(old.w)) ||
+                        (old.w > 0.0) != distanceHistory ||
+                        !MatchesReflectionDepth(old.z,old.w,expectedDepth,depthPerMetre) ||
                         dot(receiverNormal, UnpackOctNormal(old.xy)) < 0.94) continue;
-                    if ((old.w > 0.0) != distanceHistory) continue;
                     if (distanceHistory && (movingHit || smoothReceiver) &&
                         abs(guide.z - old.w) > max(0.2, min(guide.z, old.w) * 0.08)) continue;
                     const float4 oldColor = previousReflectionColor[tap];
