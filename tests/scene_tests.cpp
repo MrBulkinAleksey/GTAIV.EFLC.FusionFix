@@ -2244,6 +2244,25 @@ TEST(storefront_reflection_matches_clear_sheet_transmission)
     CHECK(std::abs(previous - 1.f) < 1e-6f);
 }
 
+TEST(windshield_focus_fades_to_ordinary_transmission_at_probe_limits)
+{
+    using namespace DxrReflections;
+    CHECK(GlassFocusRange(2.5f) == 1.f);
+    CHECK(GlassFocusRange(2.75f) == 0.5f);
+    CHECK(GlassFocusRange(3.f) == 0.f);
+    CHECK(GlassFocusAgreement(0.08f,0.95f) == 1.f);
+    CHECK(GlassFocusAgreement(GlassFocusTolerance,1.f) == 0.f);
+    CHECK(GlassFocusAgreement(0.f,0.85f) == 0.f);
+    float previous = 1.f;
+    for (unsigned i = 0; i <= 100; ++i)
+    {
+        const float t = float(i)/100.f;
+        const float weight = GlassFocusAgreement(0.08f + 0.04f*t,0.95f - 0.1f*t);
+        CHECK(weight >= 0.f && weight <= previous);
+        previous = weight;
+    }
+}
+
 TEST(storefront_scratch_requires_a_matching_resident_pane_and_drawn_fill)
 {
     using DxrReflections::NeedsStorefrontEmission;

@@ -27,6 +27,28 @@ DXR_SHARED float PaneSheetReflection(float fresnel)
     return 2.0f * fresnel / (1.0f + fresnel);
 }
 
+// A side sample must agree with the central sheet. Ease out near
+// the existing limits to avoid a brightness step as the glass moves.
+DXR_SHARED float FadeAtLimit(float value, float start, float limit)
+{
+    if (value <= start) return 1.0f;
+    if (value >= limit) return 0.0f;
+    float t = (value-start)/(limit-start);
+    return 1.0f - t*t*(3.0f-2.0f*t);
+}
+
+DXR_SHARED float GlassFocusRange(float distanceHit)
+{
+    return FadeAtLimit(distanceHit,2.5f,3.0f);
+}
+
+static DXR_SHARED const float GlassFocusTolerance = 0.12f;
+
+DXR_SHARED float GlassFocusAgreement(float separation, float normalDot)
+{
+    return FadeAtLimit(separation,0.08f,GlassFocusTolerance) * FadeAtLimit(-normalDot,-0.95f,-0.85f);
+}
+
 // Air to water, shared by the viewing ray and the bounced sunlight.
 DXR_SHARED float WaterFresnel(float cosine)
 {

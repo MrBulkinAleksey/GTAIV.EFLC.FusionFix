@@ -736,7 +736,7 @@ void FinishReflection(ReflectionJob job)
             bool separate = emissionDistance > 0.0 && emissionDistance < reach;
             const float motionThreshold = dynamicEmission ? 1.0 : (hitDist < 0.0 ? PaneBounceMin : PaneMotionMin);
             float3 through = TracePaneLayers(ray,reach,
-                ThinPaneMask,paint,pane,false,separate ? emissionDistance : 0.0,sourceTint,true,motionThreshold);
+                ThinPaneMask,paint,pane,separate ? emissionDistance : 0.0,sourceTint,true,motionThreshold);
             foregroundEmission *= separate ? sourceTint : through;
             foregroundEmission += PaneDiffuseLight(pane.diffuse,pane.t,emissionDistance,emission.a);
             sharp = sharp*through + max(0.0,foregroundEmission);

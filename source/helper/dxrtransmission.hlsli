@@ -6,6 +6,7 @@ struct VehiclePane
     float t;
     float3 normal;
     float weight;
+    float2 optics; // thickness and IOR of the nearest sheet
     float3 diffuse; // premultiplied surface reflectance
     float4 motion;
 };
@@ -35,10 +36,34 @@ float3 PaneDiffuseLight(float3 diffuse, float paneT, float sourceT, float source
     return diffuse*ambientColor*ambientScale*visibility;
 }
 
+static const float PaneMinCoverage = 0.005;
+
+bool RigidPane(uint address)
+{
+    return (instanceMeta.Load(address + MetaAlbedoAndFlags) & 0x04000000u) != 0u;
+}
+
+float4 PaneTexel(uint address, uint primitiveId, float2 bary)
+{
+    uint slot = instanceMeta.Load(address + MetaDiffuseTexSlot);
+    if (!slot) return float4(0.7,0.83,0.88,0.22);
+    uint uvBase = instanceMeta.Load(address + MetaUvOffset);
+    return SampleTextureRGBA(slot,SurfaceUV(uvBase,primitiveId,float3(1.0-bary.x-bary.y,bary)));
+}
+
+float3 PaneNormal(uint address, uint primitiveId, float2 bary, float3x4 transform, float3 direction, bool smoothPane)
+{
+    float3 face = TriangleNormal(instanceMeta.Load(address)+primitiveId,transform,direction);
+    if (!smoothPane) return face;
+    float3 n = ShadingNormal(CornerNormalOffset(address),primitiveId,bary,transform,direction,face,0.5);
+    // Keep the reflection above the actual sheet near silhouettes.
+    return dot(reflect(direction,n),face) > 0.0 ? n : face;
+}
+
 // Gather transmission to the endpoint and an optional nearer emitter in
 // one traversal. A far pane can arrive before any of the near candidates.
 float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle, out VehiclePane pane,
-    bool captureAll, float sourceLimit, out float3 sourceTint, bool captureDiffuse = false,
+    float sourceLimit, out float3 sourceTint, bool captureDiffuse = false,
     float motionThreshold = 1.0)
 {
     pane = (VehiclePane)0;
@@ -49,7 +74,7 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(paneScene, RAY_FLAG_NONE, mask, ray);
     float3 through = 1.0;
-    bool capture = captureAll || captureVehicle || captureDiffuse;
+    bool capture = captureVehicle || captureDiffuse;
     bool complete = false, sourceComplete = sourceLimit <= 0.0;
     while (q.Proceed())
     {
@@ -59,29 +84,15 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
         // still encounter a nearer reflective sheet.
         if (complete && !beforeSource && (!capture || (pane.t > 0.0 && q.CandidateTriangleRayT() >= pane.t))) continue;
         uint address = q.CandidateInstanceID() * MetaStride;
-        uint slot = instanceMeta.Load(address + MetaDiffuseTexSlot);
-        float4 texel = float4(0.7,0.83,0.88,0.22);
-        if (slot)
-        {
-            uint uvBase = instanceMeta.Load(address + MetaUvOffset);
-            float2 b = q.CandidateTriangleBarycentrics();
-            texel = SampleTextureRGBA(slot, SurfaceUV(uvBase,q.CandidatePrimitiveIndex(),float3(1.0-b.x-b.y,b)));
-        }
+        float4 texel = PaneTexel(address,q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics());
         // Each candidate is a thin sheet. Incidence increases both the
         // optical thickness of the tint and reflection at the interface.
         float coverage = saturate(texel.a);
-        if (coverage <= 0.005) continue;
-        uint tri = instanceMeta.Load(address) + q.CandidatePrimitiveIndex();
-        float3 normal = TriangleNormal(tri,q.CandidateObjectToWorld3x4(),ray.Direction);
-        const bool rigid = (instanceMeta.Load(address + MetaAlbedoAndFlags) & 0x04000000u) != 0u;
-        bool eligiblePane = captureAll || (captureVehicle && rigid);
-        if (eligiblePane)
-        {
-            float3 smoothN = ShadingNormal(CornerNormalOffset(address),q.CandidatePrimitiveIndex(),
-                q.CandidateTriangleBarycentrics(),q.CandidateObjectToWorld3x4(),ray.Direction,normal,0.5);
-            // Keep the reflection above the actual sheet near silhouettes.
-            if (dot(reflect(ray.Direction,smoothN),normal) > 0.0) normal = smoothN;
-        }
+        if (coverage <= PaneMinCoverage) continue;
+        const bool rigid = RigidPane(address);
+        bool eligiblePane = captureVehicle && rigid;
+        float3 normal = PaneNormal(address,q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),
+            q.CandidateObjectToWorld3x4(),ray.Direction,eligiblePane);
         float cosine = saturate(-dot(ray.Direction,normal));
         float4 optics = PaneOptics(address,rigid);
         float cosInside = sqrt(max(0.01,1.0 - (1.0-cosine*cosine)/(optics.y*optics.y)));
@@ -106,6 +117,7 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
             pane.instanceId = q.CandidateInstanceID();
             pane.t = q.CandidateTriangleRayT();
             pane.normal = normal;
+            pane.optics = optics.xy;
             pane.weight = eligiblePane ? (pigmented ? lerp(sheetReflection,fresnel,coverage) : coverage*sheetReflection) : 0.0;
             pane.motion = 0;
             // Opacity and the distance fade can only reduce the final weight.
@@ -144,10 +156,10 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
     return through;
 }
 
-float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out VehiclePane pane, bool captureAll = false)
+float3 TracePanes(RayDesc ray, float limit, uint mask, bool captureVehicle, out VehiclePane pane)
 {
     float3 unused;
-    return TracePaneLayers(ray,limit,mask,captureVehicle,pane,captureAll,0.0,unused);
+    return TracePaneLayers(ray,limit,mask,captureVehicle,pane,0.0,unused);
 }
 
 float3 PaneTransmission(RayDesc ray, float limit, uint mask)
@@ -179,10 +191,35 @@ float3 PanePair(RayDesc ray, float reach, float source, float transmission, uint
     if (transmission == 0.0 && source > 0.0) reach = min(reach,source);
     VehiclePane pane;
     bool separate = source > 0.0 && source < reach;
-    float3 through = TracePaneLayers(ray,reach,mask,false,pane,false,separate ? source : 0.0,sourceTint,true);
+    float3 through = TracePaneLayers(ray,reach,mask,false,pane,separate ? source : 0.0,sourceTint,true);
     surfaceLight = PaneDiffuseLight(pane.diffuse,pane.t,source,transmission);
     if (!separate) sourceTint = through;
     return through;
+}
+
+// Side rays only need the nearest covered rigid sheet. Commit all eligible
+// instances so a closer windshield on another vehicle still rejects the probe.
+float FocusSideNormal(RayDesc ray, VehiclePane center, out float3 normal)
+{
+    normal = 0.0;
+    if (EmptySegment(ray,0u)) return 0.0;
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(paneScene,RAY_FLAG_NONE,ThinPaneMask,ray);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        uint address = q.CandidateInstanceID()*MetaStride;
+        if (!RigidPane(address)) continue;
+        float alpha = PaneTexel(address,q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics()).a;
+        if (saturate(alpha) <= PaneMinCoverage) continue;
+        q.CommitNonOpaqueTriangleHit();
+    }
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return 0.0;
+    float separation = abs(q.CommittedRayT()-center.t);
+    if (q.CommittedInstanceID() != center.instanceId || separation >= GlassFocusTolerance) return 0.0;
+    normal = PaneNormal(center.instanceId*MetaStride,q.CommittedPrimitiveIndex(),q.CommittedTriangleBarycentrics(),
+        q.CommittedObjectToWorld3x4(),ray.Direction,true);
+    return GlassFocusAgreement(separation,dot(center.normal,normal));
 }
 
 // Estimate the change in beam area across a curved windshield. Flat
@@ -192,11 +229,13 @@ float3 SunThroughGlass(RayDesc ray)
     bool focus = !(qualityFlags & DisableGlassFocus) && budgetPressure < 0.35;
     VehiclePane center;
     float3 transmission = TracePanes(ray,ray.TMax,ThinPaneMask,focus,center);
-    if (center.t <= 0.04 || center.t > 3.0 || center.weight < 0.003) return transmission;
+    float rangeWeight = GlassFocusRange(center.t);
+    if (center.t <= ray.TMin || rangeWeight <= 0.0 || center.weight < 0.003) return transmission;
+    float agreement = 1.0;
     float3 d = ray.Direction;
     float3 u = normalize(cross(abs(d.z)<0.95 ? float3(0,0,1) : float3(0,1,0),d));
     float3 v = cross(d,u);
-    float2 optics = PaneOptics(center.instanceId*MetaStride,true).xy;
+    float2 optics = center.optics;
     float3 shift = GlassExitOffset(d,center.normal,optics);
     float3 basis[2] = {u,v};
     float3 dx = u, dy = v;
@@ -204,15 +243,15 @@ float3 SunThroughGlass(RayDesc ray)
     {
         RayDesc side = ray;
         side.Origin += 0.045*basis[j];
-        side.TMax = min(ray.TMax,center.t+0.12);
-        VehiclePane other;
-        TracePanes(side,side.TMax,ThinPaneMask,true,other);
-        if (!other.t || other.instanceId != center.instanceId || abs(other.t-center.t)>0.12 ||
-            dot(center.normal,other.normal)<0.85) return transmission;
-        float3 change = (GlassExitOffset(d,other.normal,optics)-shift)/0.045;
+        side.TMax = min(ray.TMax,center.t+GlassFocusTolerance);
+        float3 normal;
+        agreement = min(agreement,FocusSideNormal(side,center,normal));
+        if (agreement <= 0.0) return transmission;
+        float3 change = (GlassExitOffset(d,normal,optics)-shift)/0.045;
         if (j == 0u) dx += change;
         else dy += change;
     }
     float area = dot(cross(dx,dy),d);
-    return transmission * lerp(1.0,rcp(clamp(area,0.87,1.15)),saturate(center.weight*12.0));
+    float weight = saturate(center.weight*12.0) * rangeWeight * agreement;
+    return transmission * lerp(1.0,rcp(clamp(area,0.87,1.15)),weight);
 }

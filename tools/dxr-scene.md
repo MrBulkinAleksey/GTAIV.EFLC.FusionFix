@@ -453,7 +453,7 @@ Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in 
 | 8192 | Glossy and close diffuse transfer | Compare the pavement next to a glossy car in sunlight. |
 | 16384 | Paired spotlight visibility on primary surfaces and in fog | Move an obstruction across one side of a paired beam. Check the road and nonlegacy volumetric fog. |
 | 32768 | Two glass displacements and reflected tint | Look through both side windows from the bonnet and rotate the camera. |
-| 65536 | Sun focusing by nearby curved vehicle glass | In bright sunlight check the ground behind a windshield. Flat panes should retain ordinary transmission. |
+| 65536 | Sun focusing by nearby curved vehicle glass | Check the ground behind a windshield in sunlight. Move the glass from 2.5 to 3 m along the beam and check that focusing fades into ordinary transmission. Flat panes and a side probe hitting a different vehicle should retain ordinary transmission. |
 | 131072 | Material-specific wet response | Compare masonry, cloth, paint and metal during rain and drying. |
 | 262144 | Stable dynamic and static slots, including gap filling | Compare `DXR scene slots`, `DXR TLAS packing`, metadata uploads and scene CPU time while driving. |
 | 524288 | Full-packet TLAS updates, capacity retention and the relative compaction threshold | Compare `DXR TLAS decisions`, rebuilds, updates, build and trace time with traffic at the instance cap. |
