@@ -240,7 +240,7 @@ Face a parked car from just above the bonnet in first person. Keep a bright buil
 - With SSR off and RT Reflections on, the nearest vehicle pane can reflect one additional ray. Check the visible cabin through tinted glass, including when the background is sky.
 - With both enabled, the captured pane takes priority over a more distant opaque hit. Check the edges in motion and after cutting the camera. The SSR lookup estimates pane motion from the paint, which can differ between moving vehicles.
 
-Both paths limit pane intersections to five metres from the reflecting paint on nearby vehicles. The SSR capture uses one full-size RGBA16F target allocated on demand.
+Both paths limit pane intersections to five metres from the reflecting paint on nearby vehicles. Check `Vehicle glass replay` with **Ctrl+Shift+F10**. Local SSR requests a replay after a successful trace. The first marked window draw then allocates one render-size RGBA16F target. A cut, resize or switch from helper tracing can leave one frame without a matching replay. Watch for old window silhouettes during that transition. The helper can retain an earlier allocation for fallback. Switching off SSR or `SSRCarWindows` frees it.
 
 ## Reflection and water regression route
 
@@ -261,6 +261,7 @@ Use a **render size** of 1280 × 800. Press **Ctrl+Shift+F10** after a few gamep
 | SSR intermediates | Half-size SSR with DXR | 14.65 |
 | SSR intermediates | Full-size SSR with DXR | 49.80 |
 | SSR intermediates | Full-size SSR alone | 47.85 |
+| Vehicle glass replay | Disabled / local SSR with a captured window | 0 / 7.81 |
 | Contact shadows | Off / half / full, R16F | 0 / 3.91 / 7.81 |
 | Contact shadows | Half / full, RGBA16F fallback | 15.625 / 31.25 |
 | Indirect light | Off / half without history / half with history | 0 / 11.72 / 15.625 |
@@ -277,6 +278,20 @@ For D3D9 lighting and AO, set `RayTracedScreenEffects = 0` and use the default s
 - Compare AO off, SAO and GTAO. Check for five depth levels in SAO and four in half-size GTAO. With two R16F buffers in place of L8, add 0.49 MiB to either half-size figure. Switch `AmbientOcclusionHalfResolution` and `AmbientOcclusionBlurPasses` live. Check the horizon, railings against the sky and a moving vehicle after a camera cut. GTAO should seed history directly on its first frame.
 
 Toggle skin scattering in debug view 9. The red mask should remain visible with the effect off. Approach a pedestrian under a headlight, then move away and check for abrupt changes on the face and hands. Change `CloudsHalfResolution` with **Ctrl+Shift+F10**, wait for the next fog pass and log again. Check the first clear frame and the following accumulated frames for stale clouds after a cut. With the car facing daylight, reseed with **Ctrl+Shift+F9** and verify one full DXR sky refresh before tiled updates resume. After a device reset check `cloud noise coverage` for managed or staged uploads and no pending retries.
+
+### Final output at 1280 × 800
+
+Use a **display size** of 1280 × 800 and check `Post buffers` with **Ctrl+Shift+F10**. Keep the display size fixed while changing the internal resolution. These buffers follow the output grid.
+
+| Buffer | When allocated | Expected MiB |
+| --- | --- | ---: |
+| Color | FXAA, SMAA or local sharpening, RGBA8 / RGBA16F | 3.91 / 7.81 |
+| SMAA edges and weights | SMAA only | 7.81 |
+| Half-size blur pair | First depth of field or sun shaft pass | 3.91 |
+
+Switch from SMAA to FXAA and then to FSR with sharpening disabled. Expect the SMAA pair to disappear first, then color. Repeat with sharpening enabled and toggle frame generation. The color buffer may stay allocated while sharpening is deferred. Check a moving car, fine railings and bright highlights with HDR on and off. Verify the HUD stays sharp and the scene remains visible after a resolution change.
+
+Turn off both depth of field and sun shafts and close the map before checking that the blur pair is released. With either effect enabled the pair can stay allocated between cutscenes or overnight. Compare a sunset with and without shafts and check the first cutscene frame after an upscale mode change.
 
 ### D3D9 effect startup
 
@@ -345,7 +360,7 @@ With `CarCloudReflectionsHalfResolution = 0` in `[PERFORMANCE]` the exterior veh
 
 Check cloud edges on a stationary hood and during a slow turn with DXR both on and off. Check tile boundaries during fast weather changes and a full refresh after cuts. Use **Ctrl+Shift+F10** after each change, then again after a few seconds in daylight. In `CloudReflections`, compare `exterior vehicle cloud march` for the same car and camera. It reports the last successful vehicle pass before upscaling, even if water drew last. The separate DXR size can fall back to 1024, 768 or 512. With FSR dynamic resolution active, compare the full and tiled update counts against render size changes during an uninterrupted shot. Only the screen-space accumulation should restart on a resize. Quality mask 536870912 still selects 512. The SSR composite filters premultiplied colour and transmittance together using surface gloss and the allocated texel size.
 
-Turn off RT reflections, then re-enable them. The next main fog pass with reflections off releases the DXR cloud map. The first update when enabled should cover the full map. Compare GPU time for steady tiles and full refreshes separately. The larger map adds 13.5 MiB and covers four times as many pixels per update.
+Turn off RT reflections, then re-enable them. Repeat with `SSRIntensity` set to zero and restored. The next main fog pass with either input disabled releases the DXR cloud map. A temporary zero game reflection scale skips updates while keeping the allocation. The first update when enabled should cover the full map. Compare GPU time for steady tiles and full refreshes separately. The larger map adds 13.5 MiB and covers four times as many pixels per update.
 
 With Physical Sky active, check the horizon, sunset tint, cloud highlights and fog before and after a camera cut. In `PbrSky`, `side table used` means a 1 × 108 FP32 pass supplies the reference radiance for each row of the 192 × 108 view. That path evaluates 20,844 sky integrals per refresh, including the extra pass. The inline fallback evaluates 41,472. Measure GPU time separately. Repeat after changing haze to exercise the multiple-scattering table.
 
