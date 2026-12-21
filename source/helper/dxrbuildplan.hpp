@@ -1,6 +1,7 @@
 #pragma once
 
 #include "renderer/scene.hpp"
+#include "dxr_instance_index.hpp"
 #include "dxrinstance.hlsli"
 #include <algorithm>
 #include <array>
@@ -316,6 +317,39 @@ namespace DxrScene
         }
 
         const Mesh* Moving(size_t input) const { return prefix[input]; }
+    };
+
+    // Repeated static placements share a BLAS. Cache only the base pool,
+    // after eviction and upload, so page IDs cannot alias ordinary meshes.
+    // A collision falls back to the full 64-bit lookup. Prefix-only packets
+    // do not touch the table.
+    template<class Mesh>
+    class StaticMeshCache
+    {
+        struct Entry { uint64_t id; Mesh* mesh; };
+        std::vector<Entry> entries;
+
+    public:
+        uint64_t hits = 0, requests = 0;
+
+        void BeginPacket(uint32_t count)
+        {
+            entries.assign(std::bit_ceil((std::min)(count,4096u)),Entry{});
+        }
+
+        template<class Resolve>
+        Mesh* Find(uint64_t id, Resolve resolve)
+        {
+            ++requests;
+            auto& entry = entries[InstanceIndex::Hash(id,0) & (entries.size()-1)];
+            if (entry.id == id && entry.mesh)
+            {
+                ++hits;
+                return entry.mesh;
+            }
+            entry = {id,resolve()};
+            return entry.mesh;
+        }
     };
 
     // A pin or a missing BLAS consumes an input but emits no descriptor.

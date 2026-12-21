@@ -40,7 +40,6 @@
 #include "dxrlightbudget.hpp"
 #include "dxrinstance.hlsli"
 #include "dxremissionhistory.hpp"
-#include "dxr_instance_index.hpp"
 #include "surface_atlas.hpp"
 
 // The ray scene is built in the helper's direct queue, before Evaluate. Like the FEAR renderer, new meshes get a
@@ -896,6 +895,7 @@ namespace DxrScene
         std::unordered_map<uint64_t, Bottom> bottoms;
         PosePlan<Bottom> poses;
         DescriptorMeshes<Bottom> descriptorMeshes;
+        StaticMeshCache<Bottom> staticMeshes;
         EmissionControls emissionControls;
         struct MeshUpload
         {
@@ -2774,6 +2774,10 @@ namespace DxrScene
             reusedIndices = reusedStructures = skippedWorld = skippedGathers = shadowUpdates = 0;
             log("DXR scene slots: %llu/%llu retained, %u full packets reused static tail",
                 matchedSlots, examinedSlots, staticReuses);
+            if (staticMeshes.requests)
+                log("DXR static mesh lookups: %llu/%llu served from the packet cache",
+                    staticMeshes.hits,staticMeshes.requests);
+            staticMeshes.hits = staticMeshes.requests = 0;
             if (shiftedTails) log("DXR scene reused %u static permutations after prefix resize",shiftedTails);
             matchedSlots = examinedSlots = staticReuses = shiftedTails = 0;
             log("DXR TLAS decisions: %u full packet updates, %u size rebuilds, %u high churn rebuilds",
@@ -3260,9 +3264,15 @@ namespace DxrScene
                 const auto& inst = sceneInput[i];
                 if (inst.ResidencyOnly()) return nullptr;
                 const auto role = detail.active ? detail.roles[i] : 0;
-                auto& pool = (role == 1 || role == 2) ? detail.pages : bottoms;
-                const auto found = pool.find(inst.Id);
-                return found == pool.end() ? nullptr : &found->second;
+                const bool page = role == 1 || role == 2;
+                auto& pool = page ? detail.pages : bottoms;
+                auto lookup = [&] {
+                    const auto found = pool.find(inst.Id);
+                    return found == pool.end() ? nullptr : &found->second;
+                };
+                if (indexMeshes && i >= dynamic && !page)
+                    return staticMeshes.Find(inst.Id,lookup);
+                return lookup();
             };
             // Feedback can change topology even on a producer motion packet.
             const bool canonical = !(RasterDisabled() & Protocol::RasterDisable::DetailKeys);
@@ -3415,6 +3425,8 @@ namespace DxrScene
             glassBounds[1].clear();
             emissionControls.Begin(reuseStatic);
             const auto writeCount = reuseStatic ? dynamic : total;
+            if (indexMeshes && writeCount > dynamic)
+                staticMeshes.BeginPacket(writeCount-dynamic);
             // Reuse of the static suffix requires a fully resident dynamic
             // prefix. Otherwise process both ranges together, keeping the
             // input index for history and the dense ID for shader metadata.
@@ -3565,9 +3577,9 @@ namespace DxrScene
                 // contain padding in an older rotating buffer.
                 const bool exposed = placed >= placedInstances;
                 const bool different = exposed || replaced || std::memcmp(&previousDescs[placed],&desc,sizeof(desc));
-                previousMeshes[placed] = instance.Id;
                 if (different)
                 {
+                    previousMeshes[placed] = instance.Id;
                     blockRevision[placed / DescsPerBlock] = revision;
                     if (exposed || std::memcmp(reinterpret_cast<const uint8_t*>(&previousDescs[placed])+48,
                         reinterpret_cast<const uint8_t*>(&desc)+48,16))

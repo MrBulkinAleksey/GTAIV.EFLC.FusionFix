@@ -109,6 +109,29 @@ TEST(scene_descriptor_lookups_follow_input_indices_and_expire_between_packets)
     CHECK(meshes.Get(1,resolve) == data + 1 && calls == 8);
 }
 
+TEST(scene_static_mesh_cache_checks_the_full_id_and_expires_before_replacement)
+{
+    DxrScene::StaticMeshCache<int> cache;
+    int a{}, b{};
+    unsigned calls = 0;
+    auto first = [&] { ++calls; return &a; };
+    auto second = [&] { ++calls; return &b; };
+
+    // Force both IDs into the same slot, including a zero ID.
+    cache.BeginPacket(1);
+    CHECK(cache.Find(0,first) == &a);
+    CHECK(cache.Find(0,first) == &a && calls == 1);
+    CHECK(cache.Find(1ull << 32,second) == &b && calls == 2);
+    CHECK(cache.Find(0,first) == &a && calls == 3);
+    CHECK(cache.hits == 1 && cache.requests == 4);
+
+    cache.BeginPacket(1);
+    CHECK(cache.Find(0,second) == &b && calls == 4);
+    cache.BeginPacket(32768);
+    CHECK(!cache.Find(0,[]() -> int* { return nullptr; }));
+    CHECK(cache.Find(0,first) == &a && calls == 5);
+}
+
 TEST(scene_moving_bounds_follow_the_selected_page_without_a_density_probe)
 {
     DxrScene::DescriptorMeshes<int> meshes;
