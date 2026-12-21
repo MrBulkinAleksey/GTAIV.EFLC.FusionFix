@@ -45,8 +45,7 @@ bool ProjectLightingReceiver(uint2 pixel, float3 relative, out float2 grid, out 
 // traces the whole scene so newly arrived dynamic casters remain visible.
 bool ReuseBuildingShadow(uint2 pixel, float3 relativePos, float3 n)
 {
-    if (!(flags & 0x80000000u) || !(flags & FlagLightingHistory) ||
-        !(flags & FlagHistoryValid) || !(frame & 1u)) return false;
+    if (!(flags & 0x80000000u) || !(passOptions.w & HasSurfaceHistory) || !(frame & 1u)) return false;
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
     if (!(prev.w >= 15.0)) return false;
     const float2 projected = PreviousRaster(prev);
@@ -108,13 +107,13 @@ float2 MatchLightingSurface(int2 cell, float depth, float3 n)
 LightingProjection ProjectLighting(uint2 pixel, float3 relative, float3 n, bool resample)
 {
     LightingProjection prior = (LightingProjection)0;
-    const bool accumulate = (flags & FlagLightingHistory) && (flags & FlagHistoryValid);
+    const bool accumulate = (passOptions.w & HasSurfaceHistory) != 0u;
     // Seeding a GI reservoir still needs the mask on a cut. Screen hits,
     // misses and direct-only samples have no other consumer for it.
     [branch] if (!accumulate && !resample) return prior;
     prior.reactive = ReceiverReactivity(pixel);
     if (prior.reactive >= 1.0) return prior;
-    if (!accumulate && (giMode != RasterGiReuse || !(flags & FlagHistoryValid))) return prior;
+    if (!accumulate) return prior;
     if (!ProjectLightingReceiver(pixel,relative,prior.grid,prior.depth,prior.speed)) return prior;
     prior.cell = int2(prior.grid + 0.5);
     prior.nearest = MatchLightingSurface(prior.cell,prior.depth,n);

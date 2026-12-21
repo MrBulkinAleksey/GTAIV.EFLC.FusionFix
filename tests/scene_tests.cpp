@@ -3421,6 +3421,31 @@ TEST(scene_resolve_skips_empty_lighting_footprints)
         CHECK(HasLightingReceivers(flag,0,0.f,0));
 }
 
+TEST(surface_history_stops_at_idle_frames_without_disabling_flash_shadows)
+{
+    using namespace DxrReflections;
+    namespace F = RS::ReflectionFlags;
+    static_assert(FlagProbes == F::Probes && FlagEmissive == F::Emissive && FlagDiffuseGI == F::DiffuseGI);
+    constexpr auto mask = F::SunShadows | F::LocalShadows | F::Emissive | F::Reflections;
+    bool previous = false;
+    auto frame = [&](float sun, unsigned passes, unsigned flashes, unsigned areas)
+    {
+        const auto options = SurfaceFrameOptions(mask,areas,sun,passes,flashes,previous);
+        previous = (options & HasSurfaceDispatch) != 0u;
+        return options;
+    };
+    CHECK(frame(1.f,SunShadowPass,0,0) == HasSurfaceDispatch);
+    CHECK(frame(1.f,SunShadowPass,0,0) == (HasSurfaceDispatch | HasSurfaceHistory));
+    CHECK(frame(0.f,0,0,0) == 0u);
+    CHECK(frame(0.f,0,0,0) == 0u);
+    CHECK(frame(0.f,LocalShadowPass,0,0) == HasSurfaceDispatch);
+    CHECK(frame(0.f,0,0,0) == 0u);
+    CHECK(frame(0.f,0,128,0) == HasSurfaceDispatch);
+    CHECK(frame(0.f,0,0,1) == (HasSurfaceDispatch | HasSurfaceHistory));
+    CHECK(SurfaceFrameOptions(F::SunShadows,0,0.f,0,128,true) == 0u);
+    CHECK(SurfaceFrameOptions(F::DiffuseGI,0,0.f,0,0,false) == HasSurfaceDispatch);
+}
+
 TEST(scene_direct_lighting_only_reads_dispatched_shadow_passes)
 {
     using namespace DxrReflections;

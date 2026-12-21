@@ -294,8 +294,9 @@ RayDesc DiffuseRay(uint2 cell, float3 origin, float3 n)
 // phases force a fresh trace after every reused sample, even as pressure changes.
 bool TryReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, float3 n)
 {
-    const uint required = FlagLightingHistory | FlagHistoryValid | FlagDiffuseGI | 0x80000000u;
-    if (changedCoverage || (flags & required) != required || !passOptions.y || (qualityFlags & DisableLightingReuse) ||
+    const uint required = FlagDiffuseGI | 0x80000000u;
+    if (changedCoverage || (flags & required) != required || !(passOptions.w & HasSurfaceHistory) ||
+        !passOptions.y || (qualityFlags & DisableLightingReuse) ||
         !CanReuseReceiverLighting(passOptions.w) || debugView || areaCount ||
         dist < 12.0 || dist > reuseDistance) return false;
     const uint phase = (frame + (cell.x >> 3u) + 2u * (cell.y >> 3u)) % 5u;

@@ -636,6 +636,8 @@ A normal reflection startup requests only `TraceSorted`. With bit 32 of `RayTrac
 
 During warmup the game collects the helper response before it queues the dependent output copy. The helper checks GPU completion and postpones optional GPU instance gathering until the requested pipelines are ready. The `DXR startup GPU complete` line marks the return to normal submission. For stalls, retain both Upscaler and UpscalerHelper logs including UpscalerHelperPrevious if present.
 
+With only sun shadows enabled at zero sun intensity, the helper skips half-resolution shading and its history swaps. Classification still runs for reflections. Check that the first sunlit frame after an idle interval starts fresh, without resetting reflection history. Repeat with local shadows alone, first with no lights and then a passing emergency vehicle. Flash shadows should still reach the full-resolution image. Fog, water and mirrors keep their own resolve even when there are no surface lights.
+
 Surface lighting starts after `ResolveLighting` and the requested surface pipelines are ready. Reflection timings may appear earlier. Check `DXR driver begin` and `DXR driver end` for creation times. `DXR surface GPU avg ms` measures execution in the following order.
 
 1. `TraceDiffuseHits` records diffuse GI intersections and marks skipped receivers.

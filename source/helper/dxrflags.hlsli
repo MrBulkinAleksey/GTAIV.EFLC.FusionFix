@@ -622,6 +622,7 @@ static DXR_SHARED const DXR_UINT StoreGlassDistance = 32768u; // optional in-pla
 static DXR_SHARED const DXR_UINT PartialReceiverMotion = 65536u;
 static DXR_SHARED const DXR_UINT HasCurrentSceneMotion = 131072u;
 static DXR_SHARED const DXR_UINT AdditiveSkyOutput = 262144u;
+static DXR_SHARED const DXR_UINT HasSurfaceHistory = 524288u;
 
 // Guide Z is a positive hit distance, -1 for clear sky, or -2 for
 // transient glow over native sky. The latter never borrows lamp history.
@@ -904,6 +905,16 @@ DXR_SHARED bool HasLightingReceivers(DXR_UINT mask, DXR_UINT areas, float intens
 {
     return ((mask & FlagSunShadows) && intensity > 0.0f) ||
         ((mask & FlagLocalShadows) && (passes & LocalShadowPass)) || HasIndirectReceivers(mask,areas);
+}
+
+// Only a dispatched frame can publish receiver history. An idle frame
+// leaves all lighting UAVs untouched while other temporal effects continue.
+DXR_SHARED DXR_UINT SurfaceFrameOptions(DXR_UINT mask, DXR_UINT areas, float intensity,
+    DXR_UINT passes, DXR_UINT flashes, bool previous)
+{
+    if (!HasLightingReceivers(mask,areas,intensity,passes) && !(flashes && (mask & FlagLocalShadows)))
+        return 0u;
+    return HasSurfaceDispatch | (previous ? HasSurfaceHistory : 0u);
 }
 
 DXR_SHARED bool KeepLodSample(DXR_UINT surface, DXR_UINT draw)

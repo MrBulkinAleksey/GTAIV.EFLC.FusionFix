@@ -1090,7 +1090,11 @@ namespace DxrReflections
                 haveCellKeys = false;
                 if (cb.lightCount)
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
-                const auto shadowPasses = surfaceLighting ? SurfaceShadowPasses(cb.flags, cb.sunIntensity, localWork.dispatch) : 0u;
+                const auto plannedShadows = SurfaceShadowPasses(cb.flags, cb.sunIntensity, localWork.dispatch);
+                const auto surfaceOptions = surfaceLighting ? SurfaceFrameOptions(cb.flags, frame->Fx.Areas,
+                    cb.sunIntensity, plannedShadows, cb.flashWords, lastSurface && (cb.flags & F::HistoryValid)) : 0u;
+                const bool shadeSurface = (surfaceOptions & HasSurfaceDispatch) != 0u;
+                const auto shadowPasses = shadeSurface ? plannedShadows : 0u;
                 if (shadowPasses && !(disabled & Protocol::PerfDisable::Blockers) && !blockers && !blockersFailed)
                 {
                     try { blockers = CreateUavTexture(((texWidth+1)/2)*2, (texHeight+1)/2, DXGI_FORMAT_R32_UINT); }
@@ -1208,7 +1212,7 @@ namespace DxrReflections
                     (scene.HasLodTransitions() ? HasLodTransitions : 0u) | (useMaterials ? HasReceiverMaterials : 0u) |
                     (scene.HasCurrentMotion(cb.frame) ? HasCurrentSceneMotion : 0u) |
                     receiverGuides | (storefrontEmission ? HasStorefrontEmission : 0u) |
-                    (reuseReservoirs ? HasLocalShadowHistory : 0u) | (surfaceLighting ? HasSurfaceDispatch : 0u) |
+                    (reuseReservoirs ? HasLocalShadowHistory : 0u) | surfaceOptions |
                     (reuseEnvironment ? HasEnvironmentHistory : 0u) | (storeGlass ? StoreGlassDistance : 0u) |
                     (targets.additiveSky && !frame->Fx.Debug && !(cb.qualityFlags & DisablePaintGlassSky) ? AdditiveSkyOutput : 0u) |
                     (captureLenses ? CaptureLensReport : 0u) | shadowPasses };
@@ -1412,7 +1416,7 @@ namespace DxrReflections
                     cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
                 }
                 mark(0);
-                if (reflections || surfaceLighting)
+                if (reflections || shadeSurface)
                 {
                     UavBarrier(cmd, nullptr);
                     cmd->SetPipelineState(classify.Get());
@@ -1497,12 +1501,9 @@ namespace DxrReflections
                     mark(10, (shadowPasses & SunShadowPass) != 0);
                     if (shadowPasses & LocalShadowPass) dispatchSurface(psoLocalShadows.Get());
                     mark(11, (shadowPasses & LocalShadowPass) != 0);
-                    if (surfaceLighting)
-                    {
-                        blockersValid = changes.blockerCount != 0;
-                        dispatchSurface(surfacePipeline);
-                    }
-                    mark(12, surfaceLighting);
+                    blockersValid = changes.blockerCount != 0;
+                    if (shadeSurface) dispatchSurface(surfacePipeline);
+                    mark(12, shadeSurface);
                     if (traceWater)
                     {
                         cmd->SetPipelineState(psoWater.Get());
@@ -1524,7 +1525,7 @@ namespace DxrReflections
                     cmd->Dispatch(gx, gy, 1);
                     mark(15);
                     if (cb.flags & F::Fog) RenderScene::DX12::TransitionCompute(cmd, false, froxels.Get());
-                    if (surfaceLighting && previousLighting)
+                    if (shadeSurface && previousLighting)
                     {
                         if (useShortHistory) fastLighting.Swap(oldFastLighting);
                         // GI resolve writes the cleaned centre directly to u13
@@ -1594,6 +1595,7 @@ namespace DxrReflections
                 parity ^= 1u;
                 hasHistory = true;
                 lastGi = StoresGiReservoirs(cb.giMode);
+                lastSurface = shadeSurface && previousLighting;
                 lastLocalReservoirs = useReservoirs;
                 lastWater = cb.waterFlags;
                 lastWaterIntensity = cb.waterIntensity;
@@ -1836,7 +1838,7 @@ namespace DxrReflections
         bool materialsFailed = false, lastReceiverMaterials = false;
         bool giFailed = false, lastGi = false;
         ScreenGiCoverage lastScreenGi{};
-        bool lastLocalReservoirs = false;
+        bool lastSurface = false, lastLocalReservoirs = false;
         ComPtr<ID3D12Resource> probes, nextProbes, froxels, reservoirs, previousReservoirs;
         bool probeReady = false;
         ComPtr<ID3D12Resource> fogCells, oldFogCells;
@@ -2591,7 +2593,7 @@ namespace DxrReflections
             storefrontEmissionFailed = false;
             receiverFailed = false;
             giFailed = lastGi = false;
-            lastLocalReservoirs = false;
+            lastSurface = lastLocalReservoirs = false;
             unavailable = 0;
             texWidth = texHeight = 0;
             hasHistory = false;

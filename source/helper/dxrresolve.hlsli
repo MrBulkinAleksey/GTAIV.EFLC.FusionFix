@@ -177,7 +177,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     // A configured effect can have no work this frame. Keep flash-only
     // pixels on the full-resolution path even without a local shadow pass.
-    const bool surface = HasLightingReceivers(flags,areaCount,sunIntensity,passOptions.w) || HasFlashShadows();
+    const bool surface = (passOptions.w & HasSurfaceDispatch) != 0u;
     const bool emitters = EmissiveReceiver((flags & FlagEmissive) != 0u, (flags & FlagHasEmissive) != 0u, areaCount);
     const float noiseFloor = ResolveNoiseFloor(emitters);
     const bool tiled = surface && !(disabledOptimizations & DisableResolveTile);
@@ -230,7 +230,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     }
     const bool gi = (flags & (FlagDiffuseGI | FlagEmissive)) != 0u;
     const uint2 home = id.xy / 2u;
-    const bool historyOwner = gi && (flags & FlagLightingHistory) && all(id.xy == LightingPixel(home));
+    const bool historyOwner = surface && gi && (flags & FlagLightingHistory) && all(id.xy == LightingPixel(home));
     const uint activity = tiled ? ResolveOwnerActivity(resolveActivity,home.x,home.y) : (surface ? 0xffffffffu : 0u);
     const bool mirrorTile = MirrorTile(id.xy);
     const bool optics = mirrorTile || (passOptions.w & HasMedia);
