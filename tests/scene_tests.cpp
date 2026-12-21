@@ -932,6 +932,22 @@ TEST(reflection_history_rejects_partial_footprints_outside_the_active_image)
     CHECK(!InsideRaster(852.75f + 0.375f, 0.5f, 853u, 533u));
 }
 
+TEST(previous_raster_requires_both_the_projection_and_the_jittered_lookup)
+{
+    using RasterHistory::InsideHistoryAxis;
+    for (float extent : {1.f, 533.f, 853.f})
+        for (float offset : {-0.375f, 0.f, 0.25f, 0.875f})
+            for (float edge : {0.f, extent})
+                for (float distance : {-1.f, -0.5f, -0.125f, 0.f, 0.125f, 0.5f, 1.f})
+                {
+                    const float projection = edge + distance;
+                    const float lookup = projection + offset;
+                    const bool visible = projection >= 0.f && projection < extent;
+                    const bool readable = lookup >= 0.f && lookup < extent;
+                    CHECK(InsideHistoryAxis(lookup, extent, offset) == (visible && readable));
+                }
+}
+
 TEST(saturated_motion_rejects_history_before_jitter_can_cross_the_opposite_edge)
 {
     using RasterHistory::MotionWithinViewport;

@@ -57,8 +57,8 @@ float3 ResolveSpecularLayer(uint2 pixel, uint branchId, HitInfo h, float3 endpoi
     const uint slots = MirrorSlots;
     uint base = (frame&1u)*slots;
     bool consecutive = (flags & FlagHistoryValid) != 0u;
-    float2 previous = oldUV*float2(renderSize)+previousJitter;
-    [branch] if (consecutive && prev.w > nearClip && InsideRenderRect(previous))
+    float2 previous = PreviousRasterFromUV(oldUV);
+    [branch] if (consecutive && prev.w > nearClip && InsidePreviousRaster(previous))
     {
         uint oldKey = LayerAddress(uint2(previous),branchId);
         LayerRecord old = layerHistory[(base^slots)+(oldKey&(slots-1u))];

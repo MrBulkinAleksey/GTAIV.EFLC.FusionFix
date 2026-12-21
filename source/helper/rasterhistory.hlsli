@@ -15,6 +15,19 @@ bool InsideRaster(float x, float y, float width, float height)
     return x >= 0.0f && x < float(width) && y >= 0.0f && y < float(height);
 }
 
+// A previous sample must be visible both before and after the raster
+// offset. Intersect the two intervals in jittered pixel coordinates.
+// Both bounds are uniform across the dispatch.
+#ifdef __cplusplus
+inline constexpr
+#endif
+bool InsideHistoryAxis(float pixel, float extent, float rasterOffset)
+{
+    float first = rasterOffset > 0.0f ? rasterOffset : 0.0f;
+    float end = extent + (rasterOffset < 0.0f ? rasterOffset : 0.0f);
+    return pixel >= first && pixel < end;
+}
+
 // MotionUV clamps to one viewport and writes (1,1) behind the eye.
 // Test before jitter, which can pull a saturated vector back on screen.
 #ifdef __cplusplus

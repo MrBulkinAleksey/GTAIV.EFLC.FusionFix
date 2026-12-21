@@ -439,9 +439,10 @@ float2 PreviousRaster(float4 clip)
     return PreviousRasterFromUV(PreviousUV(clip));
 }
 
-bool InsideRenderRect(float2 p)
+bool InsidePreviousRaster(float2 p)
 {
-    return all(isfinite(p)) && InsideRaster(p.x, p.y, renderSize.x, renderSize.y);
+    return all(isfinite(p)) && InsideHistoryAxis(p.x, renderSize.x, previousJitter.x) &&
+        InsideHistoryAxis(p.y, renderSize.y, previousJitter.y);
 }
 
 float2 UnjitteredUV(float2 samplePosition)
@@ -830,18 +831,21 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     {
         // The reflection target tracks the virtual hit beyond the plane.
         // Validate both its screen motion and the depth of the pane itself.
-        const float remote=glassHitDistance[texel];
-        const float4 prev=mul(relativeWorldToPreviousClip,float4(relativePos+viewRay.Direction*remote,1.0));
-        const float4 pane=mul(relativeWorldToPreviousClip,float4(relativePos,1.0));
-        if (remote>0.0 && prev.w>0.01 && pane.w>0.01)
+        const float remote = glassHitDistance[texel];
+        [branch] if (remote > 0.0)
         {
+            const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos + viewRay.Direction * remote, 1.0));
             const float2 oldPixel = PreviousUV(prev) * float2(renderSize);
             const float2 motion = oldPixel - (samplePosition - jitter);
-            const float4 last = outputGlassReflection[texel];
-            if (dot(motion, motion) < 0.25 && abs(last.w - pane.w) < 0.08 && last.w > 0.0)
+            [branch] if (prev.w > 0.01 && dot(motion, motion) < 0.25 && InsidePreviousRaster(oldPixel + previousJitter))
             {
-                remoteDepth=remote;
-                return float4(last.rgb, depthGlass);
+                const float paneDepth = dot(relativeWorldToPreviousClip[3], float4(relativePos, 1.0));
+                const float4 last = outputGlassReflection[texel];
+                if (paneDepth > 0.01 && abs(last.w - paneDepth) < 0.08 && last.w > 0.0)
+                {
+                    remoteDepth = remote;
+                    return float4(last.rgb, depthGlass);
+                }
             }
         }
     }

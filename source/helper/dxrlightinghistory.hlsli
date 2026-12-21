@@ -30,7 +30,7 @@ float2 LightingGrid(float2 projected, uint phase)
 int2 PreviousCell(float2 projected)
 {
     // Local shadows also try the cells one step either side of the centre.
-    if (!InsideRenderRect(projected)) return int2(-2,-2);
+    if (!InsidePreviousRaster(projected)) return int2(-2,-2);
     return int2(LightingGrid(projected,frame - 1u) + 0.5);
 }
 
@@ -107,7 +107,7 @@ LightingProjection ProjectLighting(uint2 pixel, float3 relative, float3 n)
     float4 prev = mul(relativeWorldToPreviousClip,float4(relative,1.0));
     if (!(prev.w > 0.01)) return prior;
     float2 projected = PreviousReceiver(pixel,prev);
-    if (!InsideRenderRect(projected)) return prior;
+    if (!InsidePreviousRaster(projected)) return prior;
     prior.depth = prev.w;
     prior.speed = length(projected - (float2(pixel)+0.5));
     prior.grid = LightingGrid(projected,frame - 1u);

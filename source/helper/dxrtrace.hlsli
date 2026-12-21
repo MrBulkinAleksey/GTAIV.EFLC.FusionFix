@@ -13,7 +13,7 @@ ReflectionHistoryTap ProjectReflectionReceiver(float3 relativePos)
     float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
     if (!(prev.w > 0.01)) return tap;
     tap.pixel = PreviousRaster(prev);
-    if ((flags & FlagHistoryValid) && InsideRenderRect(tap.pixel))
+    if ((flags & FlagHistoryValid) && InsidePreviousRaster(tap.pixel))
     {
         tap.depth = prev.w;
         int2 p = int2(tap.pixel);

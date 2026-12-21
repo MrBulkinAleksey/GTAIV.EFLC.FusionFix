@@ -280,7 +280,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             const float2 projected = PreviousRasterFromUV(oldUv);
             // A partial bilinear footprint can still reach the last column
             // after the reflected point has already left the image.
-            if (valid && previous.w > 0.01 && InsideRenderRect(projected))
+            if (valid && previous.w > 0.01 && InsidePreviousRaster(projected))
             {
                 const float2 pixel = projected - 0.5;
                 const int2 base = int2(floor(pixel));
