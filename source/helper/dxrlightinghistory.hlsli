@@ -25,25 +25,19 @@ int2 PreviousCell(float2 projected)
     return int2(LightingGrid(projected,frame - 1u) + 0.5);
 }
 
-// Use the same receiver for the lookup and depth validation in both
-// lighting passes. A tracked object can cross a shadow at zero screen speed.
+// Both lighting passes use the previous frame's rotating half-resolution grid.
 bool ProjectLightingReceiver(uint2 pixel, float3 relative, out float2 grid, out float depth, out float speed)
 {
     grid = 0.0;
     depth = speed = 0.0;
     const float4 prev = mul(relativeWorldToPreviousClip,float4(relative,1.0));
     if (!(prev.w > 0.01)) return false;
-    const float2 camera = PreviousRaster(prev);
-    float2 projected = camera;
-    float2 velocity;
-    if (ReadReceiverVelocity(pixel,velocity)) projected = ReceiverRaster(pixel,velocity);
-    if (!InsidePreviousRaster(projected)) return false;
-
-    const float2 drift = projected - camera;
-    const float2 motion = HistoryMotion(projected,pixel);
-    depth = ReceiverHistoryDepth(prev.w,dot(worldToClip[3].xyz,relative),drift.x,drift.y);
-    speed = sqrt(max(dot(motion,motion),dot(drift,drift)));
-    grid = LightingGrid(projected,frame - 1u);
+    const ReceiverHistory history = ProjectReceiverHistory(pixel,PreviousRaster(prev),prev.w,
+        dot(worldToClip[3].xyz,relative));
+    if (!InsidePreviousRaster(history.pixel)) return false;
+    depth = history.depth;
+    speed = ReceiverHistorySpeed(pixel,history.pixel,history.driftSquared);
+    grid = LightingGrid(history.pixel,frame - 1u);
     return true;
 }
 

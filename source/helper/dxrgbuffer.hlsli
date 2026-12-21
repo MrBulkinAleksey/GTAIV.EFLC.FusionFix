@@ -461,6 +461,34 @@ float2 ReceiverRaster(uint2 pixel, float2 velocity)
     return float2(pixel) + 0.5 + velocity * float2(renderSize) + (previousJitter - jitter);
 }
 
+// Surface history follows the receiver. A tracked object can cross a
+// shadow or a reflection boundary at zero screen speed. Account for
+// motion relative to the world as well as motion across the screen.
+struct ReceiverHistory
+{
+    float2 pixel;
+    float depth;
+    float driftSquared;
+};
+
+ReceiverHistory ProjectReceiverHistory(uint2 pixel, float2 camera, float cameraDepth, float currentDepth)
+{
+    ReceiverHistory history;
+    history.pixel = camera;
+    float2 velocity;
+    if (ReadReceiverVelocity(pixel,velocity)) history.pixel = ReceiverRaster(pixel,velocity);
+    const float2 drift = history.pixel - camera;
+    history.depth = ReceiverHistoryDepth(cameraDepth,currentDepth,drift.x,drift.y);
+    history.driftSquared = dot(drift,drift);
+    return history;
+}
+
+float ReceiverHistorySpeed(uint2 pixel, float2 projected, float driftSquared)
+{
+    const float2 motion = HistoryMotion(projected,pixel);
+    return sqrt(max(dot(motion,motion),driftSquared));
+}
+
 bool FollowsCamera(uint2 pixel, float2 cameraMotion)
 {
     float2 velocity;

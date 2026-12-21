@@ -295,7 +295,18 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 reflectionMotion[coord] = valid && previous.w > 0.01 && (!movingHit || objectMotion.w > 0.0) ?
                     ProjectedReflectionMotion(nowUv,oldUv,guide.w) : 0.0;
             }
-            const float2 projected = PreviousRasterFromUV(oldUv);
+            // Only a surface lookup follows receiver motion. A mirror
+            // already follows the virtual hit and its rigid displacement.
+            float2 projected = PreviousRasterFromUV(oldUv);
+            float expectedDepth = previous.w;
+            float driftSquared = 0.0;
+            [branch] if (!virtualImage)
+            {
+                const ReceiverHistory surface = ProjectReceiverHistory(coord,projected,previous.w,current.a);
+                projected = surface.pixel;
+                expectedDepth = surface.depth;
+                driftSquared = surface.driftSquared;
+            }
             // A partial bilinear footprint can still reach the last column
             // after the reflected point has already left the image.
             if (valid && previous.w > 0.01 && InsidePreviousRaster(projected))
@@ -318,7 +329,8 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     const float weight = weights.x * weights.y;
                     if (weight <= 0.0) continue;
                     const float4 old = previousReflectionGeometry[tap];
-                    if ((transientHit ? old.w != expectedTag : old.w <= TransientEmission) || old.z <= 0.0 || (!virtualImage && abs(old.z - previous.w) > max(0.08, previous.w * 0.02)) ||
+                    if ((transientHit ? old.w != expectedTag : old.w <= TransientEmission) || old.z <= 0.0 ||
+                        (!virtualImage && abs(old.z - expectedDepth) > max(0.08,expectedDepth * 0.02)) ||
                         dot(receiverNormal, UnpackOctNormal(old.xy)) < 0.94) continue;
                     if ((old.w > 0.0) != distanceHistory) continue;
                     if (distanceHistory && (movingHit || smoothReceiver) &&
@@ -333,7 +345,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 }
                 if (total > 0.2)
                 {
-                    const float motionPx = length(HistoryMotion(projected,coord));
+                    const float motionPx = ReceiverHistorySpeed(coord,projected,driftSquared);
                     motionFactor = saturate((motionPx - 1.0) / 8.0);
                     blend = lerp(0.65, 0.40, saturate(guide.w * 2.0));
                     blend = lerp(blend, 0.92, motionFactor);
