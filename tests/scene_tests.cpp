@@ -21,6 +21,7 @@
 #include "renderer/screen_targets.hpp"
 #include "renderer/effect_cache.hpp"
 #include "renderer/irradiance_grid.hpp"
+#include "renderer/water_wake.hpp"
 #include "helper/effectstudy.hpp"
 #include "helper/lightingstudy.hpp"
 #include "helper/dxrflags.hlsli"
@@ -820,6 +821,33 @@ static_assert(DxrReflections::DisableTemporalTile == RS::PerfDisable::TemporalTi
 static_assert(DxrReflections::DisableSignWeights == RS::PerfDisable::SignWeights);
 static_assert(DxrReflections::DisableLightingStores == RS::PerfDisable::LightingStores);
 static_assert(DxrReflections::DisableLightingTaps == RS::PerfDisable::LightingTaps);
+
+TEST(water_wakes_keep_a_fixed_cadence_after_the_last_hull_leaves)
+{
+    RS::WaterWakeClock clock;
+    auto first = clock.Advance(0u,true);
+    CHECK(first.reset && first.sample);
+    CHECK(!clock.Advance(0u,true).sample);
+    unsigned samples = 0;
+    for (unsigned time = 16; time <= 1008; time += 16)
+    {
+        const auto step = clock.Advance(time,true);
+        CHECK(!step.reset);
+        samples += step.sample;
+    }
+    CHECK(samples == 10u);
+    CHECK(!clock.Advance(1099u,true).sample);
+    // Continuity is measured from the last frame, not the last impulse.
+    auto slow = clock.Advance(1599u,true);
+    CHECK(!slow.reset && slow.sample);
+    CHECK(!clock.Advance(1599u,true).sample);
+    CHECK(clock.Advance(2100u,true).reset);
+    CHECK(clock.Advance(100u,true).reset);
+    CHECK(clock.Advance(100u,false).reset);
+    CHECK(clock.Advance(0xfffffff0u,false).reset);
+    auto wrapped = clock.Advance(84u,true);
+    CHECK(!wrapped.reset && wrapped.sample);
+}
 
 TEST(reflected_water_light_needs_a_nearby_sunlit_plane)
 {

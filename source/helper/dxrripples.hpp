@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include "dxrscene.hpp"
+#include "renderer/water_wake.hpp"
 
 namespace DxrReflections
 {
@@ -38,7 +39,7 @@ namespace DxrReflections
         };
         Trail trails[256]{};
         unsigned nextTrail = 0;
-        uint32_t last = 0, consumed[8]{};
+        uint32_t consumed[8]{};
 
         // Double-buffered, 0.75 m water-height grid. Shift by whole cells
         // when the eye moves, retaining world-aligned wakes in the overlap.
@@ -175,9 +176,10 @@ namespace DxrReflections
             return visible;
         }
 
-        uint32_t Prepare(const DxrScene::Scene& scene, const float* eye, const float* grid, uint32_t time, bool reset, const RenderScene::Effects& effects)
+        uint32_t Prepare(const DxrScene::Scene& scene, const float* eye, const float* grid, uint32_t time,
+            RenderScene::WaterWakeClock::Step update, const RenderScene::Effects& effects)
         {
-            if (!field || reset || time-last > 500u)
+            if (!field || update.reset)
             {
                 field = std::make_unique<Field>(false);
                 swell = std::make_unique<Field>(true);
@@ -197,7 +199,7 @@ namespace DxrReflections
                 const auto serial=uint32_t(b[3]);
                 if (!serial || consumed[i]==serial) continue;
                 consumed[i]=serial;
-                if (reset || !last) continue;
+                if (update.reset) continue;
                 Source contact{b[0],b[1],b[2],time,0.f,8u};
                 waves.push_back({contact,0.16f});
                 for (auto layer:{field.get(),swell.get()})
@@ -219,9 +221,8 @@ namespace DxrReflections
                     }
                 }
             }
-            if (time - last >= 100u || previous.empty())
+            if (update.sample)
             {
-                last = time;
                 if (extended)
                 {
                     for (auto& sample : trails)

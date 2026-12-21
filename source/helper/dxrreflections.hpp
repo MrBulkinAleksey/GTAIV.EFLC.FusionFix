@@ -632,7 +632,6 @@ namespace DxrReflections
                     travel += d*d;
                     alignment += cb.worldToClip[3][k] * waterForward[k];
                 }
-                cb.waterHistory = cb.waterFlags && lastWater == cb.waterFlags && travel < 64.f && alignment > 0.8f;
                 const bool tiledWater = cb.waterFlags && waterTiles;
                 if (tiledWater) cb.waterHistory |= 2u;
                 cb.waterIntensity = frame->WaterIntensity;
@@ -856,8 +855,14 @@ namespace DxrReflections
                     cb.gridOrigin[axis] = std::floor(cb.eyePosition[axis] / 24.0f) * 24.0f - 192.0f;
                 const bool simulateWaves = cb.waterFlags != 0;
                 if (simulateWaves)
+                {
+                    const bool continuous = lastWater == cb.waterFlags && travel < 64.f && alignment > 0.8f &&
+                        (cb.flags & F::HistoryValid);
+                    const auto update = wakeClock.Advance(frame->WaterTimeMs,continuous);
+                    if (!update.reset) cb.waterHistory |= 1u;
                     cb.rippleCount = ripples.Prepare(scene, cb.eyePosition, cb.gridOrigin, frame->WaterTimeMs,
-                        !(cb.waterHistory & 1u) || !(cb.flags & F::HistoryValid), frame->Fx);
+                        update, frame->Fx);
+                }
                 const bool hashLighting = reuse || reflections || cb.giMode || (cb.flags & F::Probes);
                 if (lighting && (cb.flags & F::Emissive))
                 {
@@ -1730,6 +1735,7 @@ namespace DxrReflections
         NeeCache nee;
         std::vector<std::pair<float, size_t>> rankedSigns;
         uint64_t uploadedNeeVersion[FrameSlots]{};
+        RenderScene::WaterWakeClock wakeClock;
         Ripples ripples;
         static_assert(WaterTileCountIndex < EventCount);
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
