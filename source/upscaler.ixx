@@ -2595,13 +2595,17 @@ export namespace Upscaler
         auto maxWidth = (flags & Protocol::ConfigureFlags::DynamicResolution) && frame.MaxWidth >= frame.Width ? frame.MaxWidth : frame.Width;
         auto maxHeight = (flags & Protocol::ConfigureFlags::DynamicResolution) && frame.MaxHeight >= frame.Height ? frame.MaxHeight : frame.Height;
         const bool retry = retryConfigureAt && GetTickCount64() >= retryConfigureAt;
-        const bool reconfigure = retry || configuredBackend != backendId || configuredMaxWidth != maxWidth || configuredMaxHeight != maxHeight ||
-            configuredOutputWidth != outputWidth || configuredOutputHeight != outputHeight ||
-            (backend == Backend::DLSS && configuredPreset != frame.DLSSPreset) || configuredFlags != flags ||
-            ((flags & Protocol::ConfigureFlags::HelperPresent) && configuredWindow != frame.PresentWindow);
-        if (reconfigure)
+        const bool resize = configuredMaxWidth != maxWidth || configuredMaxHeight != maxHeight ||
+            configuredOutputWidth != outputWidth || configuredOutputHeight != outputHeight;
+        const bool preset = backend == Backend::DLSS && configuredPreset != frame.DLSSPreset;
+        const bool window = (flags & Protocol::ConfigureFlags::HelperPresent) && configuredWindow != frame.PresentWindow;
+        const uint32_t changed = configuredFlags ^ flags;
+        if (retry || configuredBackend != backendId || resize || preset || changed || window)
         {
             if (!PrepareConfiguration()) return false;
+            // Log only when posting, never on a poll waiting for copies to retire.
+            Log("Configure after frame %llu: backend %u -> %u, flags 0x%X (changed 0x%X), resize %d, preset change %d, window change %d, retry %d",
+                frameId, configuredBackend, backendId, flags, changed, int(resize), int(preset), int(window), int(retry));
             retryConfigureAt = 0;
             auto& shared = *helper.shared;
             shared.ConfigureBackend = static_cast<Protocol::Backend>(backendId);
