@@ -676,6 +676,21 @@ namespace
 
     enum class PresentOutcome { Shown, RetryAtEnd, Failed };
 
+    void ReportWaitingFailure(bool generated, bool late, bool filled, HRESULT endScene, HRESULT present, HRESULT beginScene,
+                              bool restored, bool rebound)
+    {
+        static uint64_t reportAfter = 0;
+        const auto now = GetTickCount64();
+        if (now < reportAfter) return;
+        reportAfter = now + 10000;
+        const char* stage = !filled ? "fill" : FAILED(endScene) ? "EndScene" : present != D3D_OK ? "Present" :
+            FAILED(beginScene) ? "BeginScene" : !restored ? "back buffer restore" : "target restore";
+        Log("Waiting %s frame %u failed at %s (%s), EndScene 0x%08lX, Present 0x%08lX, BeginScene 0x%08lX, restored %d, rebound %d",
+            generated ? "generated" : "rendered", PendingFrame, stage, late ? "frame end" : "draw",
+            static_cast<unsigned long>(endScene), static_cast<unsigned long>(present), static_cast<unsigned long>(beginScene),
+            int(restored), int(rebound));
+    }
+
     PresentOutcome ShowWaiting(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer, bool late, bool generated)
     {
         SavedFrameTargets targets(device);
@@ -693,8 +708,9 @@ namespace
         const auto& mask = bMaskInGenerated ? GeneratedRT : (HudLessFrame == PendingFrame ? HudLessRT : PresentRT);
         const bool filled = (bPendingSharpen && SharpenFrame(device, frame, backBuffer, mask, PendingPaperWhite)) ||
             CopySurface(device, frame.surface, backBuffer);
-        HRESULT hr = E_FAIL;
-        bool sceneReady = true;
+        // S_FALSE denotes a skipped call in the diagnostic. Only a
+        // successful Present can rotate the game's back buffer.
+        HRESULT endScene = S_FALSE, hr = S_FALSE, beginScene = S_FALSE;
         LARGE_INTEGER presentedAt{};
         if (filled)
         {
@@ -707,12 +723,13 @@ namespace
             }
             // EndScene can release streams that the game still needs. Only
             // bracket a late Present, after the last draw of the frame.
-            if (!late || SUCCEEDED(device->EndScene()))
+            if (late) endScene = device->EndScene();
+            if (SUCCEEDED(endScene))
             {
                 hr = device->Present(nullptr, nullptr, nullptr, nullptr);
-                if (late) sceneReady = SUCCEEDED(device->BeginScene());
+                if (late) beginScene = device->BeginScene();
             }
-            if (FAILED(hr) && bGpuRecording && !late && !generated)
+            if (hr != D3D_OK && bGpuRecording && !late && !generated)
                 GpuFrames[GpuSlot].hadPresent = false;
         }
         else LogOnce(5, "A waiting frame could not be put into the back buffer");
@@ -723,15 +740,15 @@ namespace
         bool restored = true;
         if (keep)
         {
-            if (SUCCEEDED(hr))
+            if (hr == D3D_OK)
                 restored = SUCCEEDED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &current)) && current;
             if (restored) restored = CopySurface(device, SavedRT, current ? current : backBuffer);
         }
         const bool rebound = targets.Restore(bound ? current : nullptr);
         SAFE_RELEASE(current);
-        if (!restored || !rebound || !sceneReady)
+        if (!restored || !rebound || FAILED(beginScene))
         {
-            LogOnce(16, "Could not restore the game's back buffer, targets or scene after a waiting frame");
+            ReportWaitingFailure(generated, late, filled, endScene, hr, beginScene, restored, rebound);
             return PresentOutcome::Failed;
         }
         if (!filled) return PresentOutcome::RetryAtEnd;
@@ -741,9 +758,9 @@ namespace
             bEndOfFrameOnly = true;
             return PresentOutcome::RetryAtEnd;
         }
-        if (FAILED(hr))
+        if (hr != D3D_OK)
         {
-            LogOnce(6, "Present of a waiting frame failed");
+            ReportWaitingFailure(generated, late, filled, endScene, hr, beginScene, restored, rebound);
             return PresentOutcome::Failed;
         }
 
@@ -789,6 +806,7 @@ namespace
             // Never replace another rendered frame with an interpolation
             // while the manual presentation path is failing.
             ResetPacing();
+            FusionFix::bFrameGenerationPresenting = false;
             retryTargetsAfter = GetTickCount64() + 2000;
         }
     }
@@ -1217,7 +1235,7 @@ namespace
 
         if (DrawsThisFrame > 100)
             DrawsEma = DrawsEma > 0.0 ? DrawsEma + (DrawsThisFrame - DrawsEma) * 0.1 : DrawsThisFrame;
-        if (IsMenuActive()) ReleaseGpuTiming();
+        if (IsMenuActive() || WaitingForTargets()) ReleaseGpuTiming();
         else NextGpuFrame(device);
         DrawsThisFrame = 0;
 
