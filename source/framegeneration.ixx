@@ -540,6 +540,57 @@ namespace
 
     std::atomic<bool> resetAfterDeviceLoss{ false };
 
+    bool DestroyTarget(rage::grcRenderTargetPC*& target)
+    {
+        if (!target) return false;
+        target->Destroy();
+        target = nullptr;
+        return true;
+    }
+
+    bool TargetIdle(rage::grcRenderTargetPC* target)
+    {
+        return !target || Upscaler::FrameCopiesComplete(target->mD3DTexture);
+    }
+
+    void ReleaseComparison()
+    {
+        SAFE_RELEASE(SmallRT);
+        SAFE_RELEASE(SmallMemory);
+        PreviousSmall.clear();
+        OlderSmall.clear();
+        GeneratedSmall.clear();
+        Similar = {};
+    }
+
+    void LogTargets()
+    {
+        Log("Targets %ux%u %s, present %d, pre-HUD %d, generated %d, saved %d", TargetWidth, TargetHeight,
+            bTargetsEightBit ? "A8R8G8B8" : "A16B16G16R16F", !!PresentRT, !!HudLessRT, !!GeneratedRT, !!SavedRT);
+    }
+
+    // Only after handing off to the helper or disabling generation.
+    // SavedRT never leaves D3D9. Other targets can still be in a bridge
+    // copy, so defer just those releases until a later frame.
+    void ReleaseManualTargets(bool keepPresent)
+    {
+        const bool releasePresent = !keepPresent && PresentRT;
+        const bool releaseHud = mode == Mode::Off && HudLessRT;
+        if (!releasePresent && !releaseHud && !GeneratedRT && !SavedRT && !SmallRT && !SmallMemory) return;
+        if (bPending || bPendingGenerated || rage::grcDevice::IsDeviceLost()) return;
+
+        bool changed = DestroyTarget(SavedRT);
+        if (TargetIdle(GeneratedRT)) changed |= DestroyTarget(GeneratedRT);
+        if (releasePresent && TargetIdle(PresentRT)) changed |= DestroyTarget(PresentRT);
+        if (releaseHud && TargetIdle(HudLessRT))
+        {
+            changed |= DestroyTarget(HudLessRT);
+            HudLessFrame = 0;
+        }
+        if (SmallRT || SmallMemory) ReleaseComparison();
+        if (changed) LogTargets();
+    }
+
     void ReleaseTargets(bool deviceReset = false)
     {
         // Device reset can run on the main thread. The render thread owns interpolation history.
@@ -547,19 +598,9 @@ namespace
         if (deviceReset) resetAfterDeviceLoss = true;
         else ResetPacing();
         ReleaseGpuTiming(deviceReset);
-        SAFE_RELEASE(SmallRT);
-        SAFE_RELEASE(SmallMemory);
-        PreviousSmall.clear();
-        OlderSmall.clear();
-        GeneratedSmall.clear();
+        ReleaseComparison();
         for (auto rt : { &PresentRT, &GeneratedRT, &HudLessRT, &SavedRT })
-        {
-            if (*rt)
-            {
-                (*rt)->Destroy();
-                *rt = nullptr;
-            }
-        }
+            DestroyTarget(*rt);
         TargetWidth = TargetHeight = 0;
         retryTargetsAfter = 0;
         bHudLessCaptured = false;
@@ -590,6 +631,7 @@ namespace
             return true;
         if (!same)
         {
+            if (!TargetIdle(PresentRT) || !TargetIdle(HudLessRT) || !TargetIdle(GeneratedRT)) return false;
             ReleaseTargets();
             TargetWidth = width;
             TargetHeight = height;
@@ -605,8 +647,7 @@ namespace
             if (!rt)
                 rt = rage::CreateEmptyRenderTarget(name, width, height, bits, desc);
             if (rt && rt->mD3DTexture) return true;
-            if (rt) rt->Destroy();
-            rt = nullptr;
+            DestroyTarget(rt);
             return false;
         };
         bool made = (!present || make(PresentRT, "FrameGenerationPresent")) &&
@@ -619,8 +660,7 @@ namespace
             return false;
         }
         retryTargetsAfter = 0;
-        Log("Targets %ux%u %s, present %d, pre-HUD %d, generated %d, saved %d", width, height,
-            eightBit ? "A8R8G8B8" : "A16B16G16R16F", !!PresentRT, !!HudLessRT, !!GeneratedRT, !!SavedRT);
+        LogTargets();
         return true;
     }
 
@@ -1134,6 +1174,7 @@ namespace
             LogOnce(10, "A frame could not be handed to the helper to present: the game presents it");
             return false;
         }
+        ReleaseManualTargets(!direct);
         static int previousPath = -1;
         if (previousPath != int(direct))
         {
@@ -1215,6 +1256,7 @@ namespace
             ReleaseGpuTiming();
             if (sharpen)
                 SharpenBackBuffer(device, hudLess);
+            ReleaseManualTargets(false);
             return;
         }
 

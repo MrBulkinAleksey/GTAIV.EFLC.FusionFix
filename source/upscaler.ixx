@@ -270,6 +270,30 @@ namespace
     using Inputs = std::array<IDirect3DResource9*, TextureCount>;
     using Textures = std::array<IDirect3DTexture9*, TextureCount>;
 
+    // A copy slot uses either the two presentation inputs or the generated
+    // output. Compare identities only. Keeping COM references here would
+    // prevent D3D9 from resetting its default pool.
+    struct FrameCopies
+    {
+        IDirect3DResource9* frame = nullptr;
+        IDirect3DResource9* hudLess = nullptr;
+
+        static FrameCopies From(const Inputs& inputs)
+        {
+            return { inputs[size_t(Protocol::Texture::Present)], inputs[size_t(Protocol::Texture::HudLess)] };
+        }
+
+        static FrameCopies From(const Textures& outputs)
+        {
+            return { outputs[size_t(Protocol::Texture::Generated)] };
+        }
+
+        bool Uses(IDirect3DResource9* texture) const
+        {
+            return frame == texture || hudLess == texture;
+        }
+    };
+
     // Determine the required result before the bridge drops invalid optional destinations.
     size_t RequiredOutput(const Textures& outputs)
     {
@@ -355,7 +379,9 @@ namespace
         // Opens the shared textures and the fence of a configuration, and closes their handles
         virtual bool Import(Protocol::Shared& shared, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh) = 0;
         bool WaitOnCpu() const { return wine && !gameFence; }
-        virtual bool CopiesComplete() = 0;
+        // Null checks all work before releasing imports. A specific frame
+        // target can retire while unrelated scene copies are still running.
+        virtual bool CopiesComplete(IDirect3DResource9* frameTarget = nullptr) = 0;
         virtual void ReleaseImports() = 0;
         // Game textures -> shared textures, then the input fence reaches signalValue. Null inputs are skipped, a texture
         // given twice is copied from once into both. waitValue: of the present fence, the helper done with the textures
@@ -585,6 +611,7 @@ namespace
             uint32_t textures = 0;
             bool timed = false;
             bool submitted = false;
+            FrameCopies frameCopies;
         };
         std::array<Slot, 8> slots{};   // one for each submission, its fence tracks it
         uint32_t slot = 0;
@@ -724,12 +751,12 @@ namespace
             return true;
         }
 
-        bool CopiesComplete() override
+        bool CopiesComplete(IDirect3DResource9* frameTarget) override
         {
             if (deviceLost) return false;
             for (auto& s : slots)
             {
-                if (!s.submitted) continue;
+                if (!s.submitted || (frameTarget && !s.frameCopies.Uses(frameTarget))) continue;
                 const auto result = vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, 0);
                 if (result == VK_TIMEOUT || !CopyOk(result, "vkWaitForFences (retire)")) return false;
             }
@@ -1165,6 +1192,7 @@ namespace
             if (s.timed) vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, copyQueries, s.query + 1);
             if (!CopyOk(vk.vkEndCommandBuffer(cmd), "vkEndCommandBuffer (inputs)")) return false;
 
+            s.frameCopies = FrameCopies::From(inputs);
             if (!WaitOnCpu())
             {
                 if (!Submit(cmd, waitValue ? presentSemaphore : VK_NULL_HANDLE, waitValue, inputSemaphore, signalValue, s.fence))
@@ -1247,6 +1275,7 @@ namespace
             if (!CopyOk(vk.vkEndCommandBuffer(cmd), "vkEndCommandBuffer (outputs)") ||
                 !Submit(cmd, WaitOnCpu() ? VK_NULL_HANDLE : outputSemaphore, WaitOnCpu() ? 0 : waitValue, VK_NULL_HANDLE, 0, s.fence))
                 return false;
+            s.frameCopies = FrameCopies::From(outputs);
             s.submitted = true;
             return true;
         }
@@ -1322,6 +1351,7 @@ namespace
             ID3D12GraphicsCommandList* list = nullptr;
             IDirect3DQuery9* flush = nullptr;
             uint64_t value = 0;               // fence value the GPU is done with the slot at
+            FrameCopies frameCopies;
         };
         std::array<Slot, 8> slots{};
         uint32_t slot = 0;
@@ -1428,10 +1458,14 @@ namespace
                     shared->Signal(value);
         }
 
-        bool CopiesComplete() override
+        bool CopiesComplete(IDirect3DResource9* frameTarget) override
         {
-            auto done = fence->GetCompletedValue();
-            return done != UINT64_MAX && done >= fenceValue;
+            const auto done = fence->GetCompletedValue();
+            if (done == UINT64_MAX) return false;
+            if (!frameTarget) return done >= fenceValue;
+            for (const auto& s : slots)
+                if (done < s.value && s.frameCopies.Uses(frameTarget)) return false;
+            return true;
         }
 
         void ReleaseImports() override
@@ -1583,6 +1617,7 @@ namespace
                 s.value = SignalCopies();
             }
 
+            s.frameCopies = FrameCopies::From(inputs);
             // Return every successful unwrap even if submission or another return failed.
             for (size_t i = 0; i < TextureCount; ++i)
                 if (unwrapped[i] && !Return(inputs[i], sources[i], i)) ok = false;
@@ -1633,6 +1668,7 @@ namespace
                 queue->ExecuteCommandLists(1, lists);
             }
             s.value = SignalCopies();
+            s.frameCopies = FrameCopies::From(outputs);
             for (size_t i = 0; i < TextureCount; ++i)
             {
                 if (destinations[i] && !Return(outputs[i], destinations[i], i)) ok = false;
@@ -2905,6 +2941,12 @@ export namespace Upscaler
     bool IsPresentEightBit()
     {
         return bridge && bridge->eightBitFrames;
+    }
+
+    // Render thread only, for the game's Present, HudLess and Generated textures.
+    bool FrameCopiesComplete(IDirect3DTexture9* target)
+    {
+        return !bridge || !target || bridge->CopiesComplete(target);
     }
 
     enum class PresentResult { Posted, NeedsCopy, Failed };
