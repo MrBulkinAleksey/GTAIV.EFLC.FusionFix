@@ -171,7 +171,7 @@ namespace
         return Win32FrameClock::Milliseconds(FrameQpc());
     }
 
-    bool PreparationExpired(int64_t start)
+    bool PairExpired(int64_t start)
     {
         return RenderScene::FrameExpired(start,FrameQpc(),Win32FrameClock::Frequency());
     }
@@ -1019,7 +1019,7 @@ namespace
         IDXGISwapChain4* amdSwapChain = nullptr;    // the reference is the Display's
         ID3D12Resource* swapChainHudLess = nullptr; // configured for the frame it generates, moved into the read state there
         bool swapChainReset = false;
-        int64_t swapChainPreparedAt = 0;
+        int64_t swapChainPairStart = 0;
         bool generationHdr = false;
         float swapChainPeakNits = 0.0f;
         bool swapChainEnabled = false;              // generating, as configured last
@@ -1257,7 +1257,7 @@ namespace
             RenderScene::DX12::SetFrameGenColor(*params, f.generationHdr, f.swapChainPeakNits);
             // The swap chain can block on latency or an allocator after the
             // game submits. Make the final decision when recording the SDK work.
-            params->reset = params->reset || f.swapChainReset || PreparationExpired(f.swapChainPreparedAt);
+            params->reset = params->reset || f.swapChainReset || PairExpired(f.swapChainPairStart);
             f.swapChainReset = false;
             auto cmd = static_cast<ID3D12GraphicsCommandList*>(params->commandList);
             D3D12_RESOURCE_BARRIER barrier{};
@@ -1334,10 +1334,10 @@ namespace
             return swapChain;
         }
 
-        void SetSwapChainFrame(bool reset, float peakNits, int64_t prepared)
+        void SetSwapChainFrame(bool reset, float peakNits, int64_t pairStart)
         {
             swapChainReset = reset;
-            swapChainPreparedAt = prepared;
+            swapChainPairStart = pairStart;
             swapChainPeakNits = peakNits;
         }
 
@@ -1368,7 +1368,7 @@ namespace
             }
             swapChainHudLess = nullptr;
             swapChainEnabled = swapChainReset = false;
-            swapChainPreparedAt = 0;
+            swapChainPairStart = 0;
             swapChainPeakNits = 0.0f;
             callbackRejected = false;
             return detached;
@@ -1383,7 +1383,7 @@ namespace
             amdSwapChain = nullptr;
             swapChainHudLess = nullptr;
             swapChainEnabled = swapChainReset = false;
-            swapChainPreparedAt = 0;
+            swapChainPairStart = 0;
             swapChainPeakNits = 0.0f;
             callbackRejected = false;
             TakeCallbackCounts();
@@ -1487,7 +1487,8 @@ namespace
             uint64_t presentValue = 0;      // on the present fence once both are free
             uint64_t generatedValue = 0;    // Generate of the frame on generatedFence, 0 without
             uint32_t visibility = 0;        // Hide invalidates all jobs posted before it
-            int64_t preparedAt = 0;
+            int64_t pairStart = 0;         // Evaluate arrival, for expiry and pacing
+            int64_t preparedAt = 0;        // SDK Prepare completion, for diagnostics
             bool reset = false;
             bool showGenerated = false;     // the generated frame is shown first
             uint32_t syncInterval = 1;
@@ -1721,7 +1722,7 @@ namespace
             AcquireSlot();
             if (RetireIfStale(job, readyFence, readyValue)) return;
             const bool interpolate = job.showGenerated && generatedTexture && frameMs > 0.0;
-            const bool expired = interpolate && PreparationExpired(job.preparedAt);
+            const bool expired = interpolate && PairExpired(job.pairStart);
             if (expired)
             {
                 ++stats.expired;
@@ -1746,7 +1747,7 @@ namespace
                 if (RetireIfStale(job)) return;
                 const auto acquired = FrameQpc();
                 const auto frequency = Win32FrameClock::Frequency();
-                const double delay = RenderScene::RemainingPresentationDelay(aim,job.preparedAt,shownAt,acquired,frequency);
+                const double delay = RenderScene::RemainingPresentationDelay(aim,job.pairStart,shownAt,acquired,frequency);
                 const auto elapsed = [&] { return Win32FrameClock::Milliseconds(FrameQpc() - acquired); };
                 if (!cut && delay > 1.5)
                 {
@@ -1764,7 +1765,7 @@ namespace
                 }
                 if (RetireIfStale(job)) return;
                 const auto submit = FrameQpc();
-                if (RenderScene::FrameExpired(job.preparedAt,submit,frequency)) cadence = {};
+                if (RenderScene::FrameExpired(job.pairStart,submit,frequency)) cadence = {};
                 ++stats.generated;
                 stats.cut += cut;
                 stats.gapMs += Win32FrameClock::Milliseconds(submit - shownAt);
@@ -2518,6 +2519,9 @@ namespace
             if (backend == Protocol::Backend::None || (!device.cpuSync && (!device.inputFence || !device.outputFence)))
                 return false;
 
+            // A wait for scene uploads or the Evaluate allocator is already
+            // ageing this pair. Keep the later Prepare time for diagnostics.
+            pairStart = shared.HudLess ? FrameQpc() : 0;
             shared.Progress = Protocol::EvaluateStage::Scene;
             const auto evaluateStart = GetTickCount64();
             if (!rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingScene))
@@ -2669,7 +2673,7 @@ namespace
             {
                 generationStats.prepareGaps += preparation.frameId != 0 &&
                     !RenderScene::ConsecutiveFrames(preparation.frameId, frame.frameId);
-                preparation.Begin(frame.frameId, frame.reset || shared.GenerateReset != 0);
+                preparation.Begin(frame.frameId, frame.reset || shared.GenerateReset != 0 || PairExpired(pairStart));
                 preparation.ready = fsr.PrepareFrame(cmd, device, frame.ForGeneration(device, shared, preparation.reset));
                 device.Stamp(cmd);
                 ++generationStats.prepares;
@@ -2784,7 +2788,7 @@ namespace
         }
 
         CpuInterval untilGenerate, untilPresent;
-        int64_t preparedAt = 0;
+        int64_t pairStart = 0, preparedAt = 0;
         RenderScene::FramePreparation preparation;
 
         // What the frame generation was asked, logged every 300 Generate requests
@@ -2828,7 +2832,7 @@ namespace
             // BeginFrame can block on this allocator after the host has
             // submitted a fresh request. Seed the SDK instead of blending
             // across that wait, including on the manual presentation path.
-            if (preparation.ExpireBeforeDispatch(preparedAt,FrameQpc(),Win32FrameClock::Frequency()))
+            if (preparation.ExpireBeforeDispatch(pairStart,FrameQpc(),Win32FrameClock::Frequency()))
                 device.current->trace[device.current->frame].reset = true;
             // Publish the exact reset used to decide whether the shared
             // generated texture will be written.
@@ -2900,6 +2904,7 @@ namespace
             const bool prepared = ConsumePreparation();
             if (shared.PresentGenerate && prepared)
             {
+                job.pairStart = pairStart;
                 job.preparedAt = preparedAt;
                 untilPresent.Record("Prepare to Present request", preparedAt);
             }
@@ -2938,7 +2943,7 @@ namespace
         {
             auto& shared = *connection.shared;
             bool generate = shared.PresentGenerate && prepared;
-            fsr.SetSwapChainFrame(job.reset, generate ? shared.MaxLuminance : 0.0f, job.preparedAt);
+            fsr.SetSwapChainFrame(job.reset, generate ? shared.MaxLuminance : 0.0f, job.pairStart);
             using T = Protocol::Texture;
             auto* hud = generate ? device.Texture(T::HudLess) : nullptr;
             bool configured = fsr.ConfigureGeneration(generate, shared.FrameId, hud);

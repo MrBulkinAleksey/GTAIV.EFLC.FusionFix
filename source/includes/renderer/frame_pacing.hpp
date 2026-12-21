@@ -22,15 +22,15 @@ namespace RenderScene
 
     // The latency slot for the rendered frame can take most of the gap
     // after the generated copy. Only wait out the balance, and never extend
-    // the pair past the preparation's continuity window on purpose.
-    inline double RemainingPresentationDelay(double targetMs, int64_t prepared, int64_t copied,
+    // the pair past its continuity window on purpose.
+    inline double RemainingPresentationDelay(double targetMs, int64_t pairStart, int64_t copied,
         int64_t acquired, int64_t frequency)
     {
-        if (!(targetMs > 0.0) || copied < prepared || acquired < copied ||
-            FrameExpired(prepared, acquired, frequency)) return 0.0;
+        if (!(targetMs > 0.0) || copied < pairStart || acquired < copied ||
+            FrameExpired(pairStart, acquired, frequency)) return 0.0;
         const double left = targetMs - FrameIntervalMs(copied, acquired, frequency);
         if (left <= 0.0) return 0.0;
-        const double budget = 250.0 - FrameIntervalMs(prepared, acquired, frequency);
+        const double budget = 250.0 - FrameIntervalMs(pairStart, acquired, frequency);
         return left < budget ? left : budget;
     }
 
@@ -98,9 +98,9 @@ namespace RenderScene
 
         // A matched request can still stall on the command allocator.
         // Report a new cut once, preserving any earlier reset.
-        bool ExpireBeforeDispatch(int64_t prepared, int64_t now, int64_t frequency)
+        bool ExpireBeforeDispatch(int64_t pairStart, int64_t now, int64_t frequency)
         {
-            if (reset || !FrameExpired(prepared, now, frequency)) return false;
+            if (reset || !FrameExpired(pairStart, now, frequency)) return false;
             reset = true;
             return true;
         }
