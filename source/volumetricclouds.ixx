@@ -9,6 +9,7 @@ module;
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <regex>
 #include <array>
@@ -182,8 +183,8 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     const bool enabled = R.VolumetricCloudsEnabled();
     const bool reflectClouds = enabled && R.CloudsEffect && R.bVolumetricCloudsReflections &&
         R.fVolumetricCloudsReflectionBrightness > 0.0f;
-    // Only the opaque SSR composite consumes the DXR sky. Its intensity
-    // also gates DXR-only resolves when the screen trace is switched off.
+    // Build the hemisphere for opaque DXR resolves. The exterior reflection
+    // map can also reuse it while the camera remains nearby.
     const bool wantRayClouds = !reflection && reflectClouds && R.RTReflectionsEnabled() &&
         R.SSREffect && R.fSSRIntensity > 0.0f && Upscaler::IsAvailable(Upscaler::Backend::Native);
     bool rayClouds = wantRayClouds && R.fGameReflectionScale > 0.0f;
@@ -308,15 +309,16 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         R.RayCloudTex && R.nRayCloudFrame && R.nRayCloudFrame == R.nCloudAccumFrame &&
         (R.nRayCloudFrame == FrameHistory::Frame() || FrameHistory::CanReproject(R.nRayCloudFrame)) &&
         hemisphere.NearEye(R.cloudHistoryEye);
-    const DWORD slots = reflection ? cloudInputs | (paraboloid ? 0u : 1u) | (halfReflection || reuse ? 1u << 4 : 0u) : ~0u;
     SavedVertexInput savedVertexInput(pDevice);
     SavedShaders shaders(pDevice);
     SavedFullscreenConstants constants(pDevice);
-    SavedSamplerRange<0, 11> samplers(pDevice, slots, 1u << 2);
+    // Capture the march inputs only if we actually march. Restore them
+    // after the render targets, which may alias the scratch textures.
+    std::optional<SavedSamplerRange<0, 11>> samplers;
     SavedFrameTargets targets(real);
     AppliedRenderStates states(real, kCloudRenderStates);
     // Keep the reflection depth test so the quad only draws over sky.
-    if (!savedVertexInput || !samplers.saved || !shaders.saved || !constants.saved || !states || !targets.DetachSecondary(reflection) ||
+    if (!savedVertexInput || !shaders.saved || !constants.saved || !states || !targets.DetachSecondary(reflection) ||
         (reflection && FAILED(real->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE))) ||
         FAILED(pDevice->SetFVF(kScreenVertexFVF)))
         return fail("cloud state setup failed");
@@ -329,7 +331,8 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         for (auto& vertex : quad.vertices)
             hemisphere.WorldUV(vertex.u, vertex.v);
         const FixedSampler inputs[] = { {R.RayCloudTex, D3DTEXF_LINEAR} };
-        if (SUCCEEDED(effect->SetFloat(handles.fRayCloudBrightness,
+        SavedSamplerRange<4, 1> projection(pDevice);
+        if (projection.saved && SUCCEEDED(effect->SetFloat(handles.fRayCloudBrightness,
                 R.fVolumetricCloudsReflectionBrightness)) &&
             DrawFixedSamplerPass<4>(pDevice, effect, handles.techRayCloudComposite, inputs, quad))
         {
@@ -444,6 +447,10 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         if (clouds.width != w || clouds.height != h) R.nCloudAccumFrame = 0;
         multiPass = EnsurePassTargets(pDevice, clouds, w, h);
     }
+    const DWORD slots = multiPass ? ~0u : cloudInputs | (paraboloid ? 0u : 1u) |
+        (reflection && halfReflection ? 1u << 4 : 0u);
+    if (!samplers.emplace(pDevice, slots, 1u << 2).saved)
+        return fail("cloud sampler capture failed");
     const bool canReadScene = multiPass && R.CloudSkyRefSurf;
     // The shaded side is lit by the sky above it rather than the sun: it takes the sky's hue at its
     // own brightness, by VolumetricCloudsSkyLight, and the sunlit side some of it too. The hue of
