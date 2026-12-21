@@ -2198,6 +2198,48 @@ TEST(scene_bgra_upload_preserves_alpha_pitch_and_nearest_reduction)
     CHECK(!RS::DecodeBgra(bgra,16,3,2,4,1,out,false));
 }
 
+TEST(scene_bc1_decode_respects_transparency_partial_blocks_and_padded_rows)
+{
+    uint8_t src[36]{};
+    src[2] = src[3] = 255;
+    src[4] = 7; // transparent, white, black, black
+    src[29] = 0xf8; // red in the last block, one valid pixel
+    uint8_t out[5*5*4]{};
+    CHECK(RS::DecodeBc(src,20,5,5,RS::TextureFlags::Bc1,5,5,out,false));
+    CHECK(!out[0] && !out[1] && !out[2] && !out[3]);
+    CHECK(out[4] == 255 && out[5] == 255 && out[6] == 255 && out[7] == 255);
+    CHECK(out[96] == 255 && !out[97] && !out[98] && out[99] == 255);
+    CHECK(!RS::DecodeBc(src,15,5,5,RS::TextureFlags::Bc1,5,5,out,false));
+    CHECK(!RS::DecodeBc(src,20,5,5,0,5,5,out,false));
+}
+
+TEST(scene_bc2_lens_reduction_ignores_rgb_of_transparent_texels)
+{
+    // One opaque red texel surrounded by transparent blue.
+    const uint8_t src[16]{15,0,0,0,0,0,0,0, 0,248,31,0, 84,85,85,85};
+    uint8_t out[16]{};
+    CHECK(RS::DecodeBc(src,16,4,4,RS::TextureFlags::Bc2,2,2,out,true));
+    CHECK(out[0] == 255 && !out[1] && !out[2] && out[3] == 64);
+    CHECK(!out[4] && !out[5] && !out[6] && !out[7]);
+    CHECK(RS::DecodeBc(src,16,4,4,RS::TextureFlags::Bc2,1,1,out,true));
+    CHECK(out[0] == 255 && !out[1] && !out[2] && out[3] == 16);
+    CHECK(RS::DecodeBc(src,16,4,4,RS::TextureFlags::Bc2,1,1,out,false));
+    CHECK(out[3] == 255);
+}
+
+TEST(scene_bc3_decodes_both_alpha_palettes_including_high_index_bits)
+{
+    uint8_t src[16]{255,0,2,0,0,0,0,224};
+    uint8_t out[64]{};
+    CHECK(RS::DecodeBc(src,16,4,4,RS::TextureFlags::Bc3,4,4,out,false));
+    CHECK(out[3] == 219 && out[7] == 255 && out[63] == 36);
+    src[0] = 10;
+    src[1] = 110;
+    src[2] = 2 | (6 << 3);
+    CHECK(RS::DecodeBc(src,16,4,4,RS::TextureFlags::Bc3,4,4,out,false));
+    CHECK(out[3] == 30 && out[7] == 0 && out[63] == 255);
+}
+
 TEST(scene_script_display_requires_distinct_body_draws_to_detect_damage)
 {
     GtaIV::ScriptDisplay::Visibility screen;

@@ -777,10 +777,16 @@ namespace
     constexpr uint32_t FmtA8R8G8B8 = 21u;
     constexpr uint32_t FmtX8R8G8B8 = 22u;
 
+    constexpr uint32_t BcFormat(uint32_t format)
+    {
+        return format == FmtDxt1 ? Protocol::TextureFlags::Bc1 :
+            format == FmtDxt3 ? Protocol::TextureFlags::Bc2 :
+            format == FmtDxt5 ? Protocol::TextureFlags::Bc3 : 0u;
+    }
+
     bool IsSupportedTexFormat(uint32_t format)
     {
-        return format == FmtDxt1 || format == FmtDxt3 || format == FmtDxt5 ||
-            format == FmtA8R8G8B8 || format == FmtX8R8G8B8;
+        return BcFormat(format) || format == FmtA8R8G8B8 || format == FmtX8R8G8B8;
     }
 
     struct TextureHeader
@@ -835,150 +841,17 @@ namespace
         return {target.d3d,target.width,target.height,FmtA8R8G8B8};
     }
 
-    void DecodeRgb565(uint16_t c, uint8_t out[3])
-    {
-        const uint32_t r = (c >> 11) & 31u;
-        const uint32_t g = (c >> 5) & 63u;
-        const uint32_t b = c & 31u;
-        out[0] = static_cast<uint8_t>((r << 3) | (r >> 2));
-        out[1] = static_cast<uint8_t>((g << 2) | (g >> 4));
-        out[2] = static_cast<uint8_t>((b << 3) | (b >> 2));
-    }
-
-    void DecodeDxtColorBlock(const uint8_t* block, uint8_t rgba[16][4], bool allowTransparent)
-    {
-        const uint16_t c0 = uint16_t(block[0]) | (uint16_t(block[1]) << 8);
-        const uint16_t c1 = uint16_t(block[2]) | (uint16_t(block[3]) << 8);
-        uint8_t pal[4][4]{};
-        DecodeRgb565(c0, pal[0]); pal[0][3] = 255;
-        DecodeRgb565(c1, pal[1]); pal[1][3] = 255;
-        if (!allowTransparent || c0 > c1)
-        {
-            for (int c = 0; c < 3; ++c)
-            {
-                pal[2][c] = static_cast<uint8_t>((2 * int(pal[0][c]) + int(pal[1][c]) + 1) / 3);
-                pal[3][c] = static_cast<uint8_t>((int(pal[0][c]) + 2 * int(pal[1][c]) + 1) / 3);
-            }
-            pal[2][3] = 255;
-            pal[3][3] = 255;
-        }
-        else
-        {
-            for (int c = 0; c < 3; ++c)
-                pal[2][c] = static_cast<uint8_t>((int(pal[0][c]) + int(pal[1][c])) / 2);
-            pal[2][3] = 255;
-            pal[3][3] = 0;
-        }
-        const uint32_t bits = uint32_t(block[4]) | (uint32_t(block[5]) << 8) |
-            (uint32_t(block[6]) << 16) | (uint32_t(block[7]) << 24);
-        for (int i = 0; i < 16; ++i)
-        {
-            const uint32_t idx = (bits >> (i * 2)) & 3u;
-            std::memcpy(rgba[i], pal[idx], 4);
-        }
-    }
-
-    uint8_t DecodeDxt3Alpha(const uint8_t* alphaBlock, uint32_t pixelIndex)
-    {
-        const uint8_t a4 = (alphaBlock[pixelIndex >> 1] >> ((pixelIndex & 1u) * 4u)) & 0xFu;
-        return static_cast<uint8_t>((a4 << 4) | a4);
-    }
-
-    uint8_t DecodeDxt5Alpha(const uint8_t* alphaBlock, uint32_t pixelIndex)
-    {
-        const uint32_t a0 = alphaBlock[0];
-        const uint32_t a1 = alphaBlock[1];
-        uint8_t pal[8];
-        pal[0] = static_cast<uint8_t>(a0);
-        pal[1] = static_cast<uint8_t>(a1);
-        if (a0 > a1)
-        {
-            for (uint32_t i = 1; i <= 6; ++i)
-                pal[1 + i] = static_cast<uint8_t>(((7u - i) * a0 + i * a1 + 3u) / 7u);
-        }
-        else
-        {
-            for (uint32_t i = 1; i <= 4; ++i)
-                pal[1 + i] = static_cast<uint8_t>(((5u - i) * a0 + i * a1 + 2u) / 5u);
-            pal[6] = 0;
-            pal[7] = 255;
-        }
-        uint64_t bits = 0;
-        for (int i = 0; i < 6; ++i)
-            bits |= uint64_t(alphaBlock[2 + i]) << (i * 8);
-        const uint32_t code = static_cast<uint32_t>((bits >> (pixelIndex * 3u)) & 7u);
-        return pal[code];
-    }
-
     bool DecodeRawPixels(const uint8_t* src, uint32_t pitch, uint32_t width, uint32_t height, uint32_t format,
         uint32_t outW, uint32_t outH, uint8_t* dstRgba, bool lens)
     {
-        const bool isDxt1 = format == FmtDxt1;
-        const bool isDxt35 = format == FmtDxt3 || format == FmtDxt5;
-        if (isDxt1 || isDxt35)
-        {
-            const uint32_t blockBytes = isDxt1 ? 8u : 16u;
-            if (pitch < ((width+3u)/4u)*blockBytes) return false;
-            const uint32_t colorOffset = isDxt1 ? 0u : 8u;
-            // Native lens atlases typically shrink from 256 to 128 or 64.
-            // These integral footprints never cross a compressed block.
-            const uint32_t side = lens && width == outW * 2 && height == outH * 2 ? 2u :
-                lens && width == outW * 4 && height == outH * 4 ? 4u : 1u;
-            // Group destination samples by source block, including non-integral reductions.
-            for (uint32_t y = 0; y < outH;)
-            {
-                const uint32_t by = (y * height / outH) / 4;
-                const uint32_t endY = (std::min)(outH, ((by + 1) * 4 * outH + height - 1) / height);
-                for (uint32_t x = 0; x < outW;)
-                {
-                    const uint32_t bx = (x * width / outW) / 4;
-                    const uint32_t endX = (std::min)(outW, ((bx + 1) * 4 * outW + width - 1) / width);
-                    const uintptr_t address = reinterpret_cast<uintptr_t>(src) + size_t(by) * pitch + size_t(bx) * blockBytes;
-                    uint8_t block[16], texels[16][4];
-                    if (!Copy(block, address, blockBytes))
-                        return false;
-                    DecodeDxtColorBlock(block + colorOffset, texels, isDxt1);
-                    for (auto v = y; v < endY; ++v)
-                        for (auto u = x; u < endX; ++u)
-                        {
-                            const auto i = ((v * height / outH) & 3u) * 4u + ((u * width / outW) & 3u);
-                            if (side > 1)
-                            {
-                                // Filter covered colour so a thin signal survives
-                                // reduction without pulling RGB from transparent texels.
-                                uint32_t sum[4]{};
-                                for (uint32_t dy = 0; dy < side; ++dy)
-                                    for (uint32_t dx = 0; dx < side; ++dx)
-                                    {
-                                        const auto j = i + dy * 4 + dx;
-                                        const uint32_t alpha = isDxt1 ? texels[j][3] : format == FmtDxt3 ?
-                                            DecodeDxt3Alpha(block, j) : DecodeDxt5Alpha(block, j);
-                                        for (int c = 0; c < 3; ++c) sum[c] += alpha * texels[j][c];
-                                        sum[3] += alpha;
-                                    }
-                                auto* dst = dstRgba + (size_t(v) * outW + u) * 4;
-                                for (int c = 0; c < 3; ++c)
-                                    dst[c] = uint8_t(sum[3] ? (sum[c] + sum[3] / 2) / sum[3] : 0);
-                                dst[3] = uint8_t((sum[3] + side * side / 2) / (side * side));
-                                continue;
-                            }
-                            if (isDxt35)
-                                texels[i][3] = format == FmtDxt3 ? DecodeDxt3Alpha(block, i) : DecodeDxt5Alpha(block, i);
-                            std::memcpy(dstRgba + (size_t(v) * outW + u) * 4, texels[i], 4);
-                        }
-                    x = endX;
-                }
-                y = endY;
-            }
-            return true;
-        }
-        if ((format != FmtA8R8G8B8 && format != FmtX8R8G8B8) || reinterpret_cast<uintptr_t>(src) < 0x10000)
-            return false;
+        if (reinterpret_cast<uintptr_t>(src) < 0x10000) return false;
         // Streaming can retire the backing memory during a read. Guard the
         // entire conversion so a failed decode can retry the device copy.
         __try
         {
-            return RenderScene::DecodeBgra(src,pitch,width,height,outW,outH,dstRgba,format == FmtX8R8G8B8);
+            if (format == FmtA8R8G8B8 || format == FmtX8R8G8B8)
+                return RenderScene::DecodeBgra(src,pitch,width,height,outW,outH,dstRgba,format == FmtX8R8G8B8);
+            return RenderScene::DecodeBc(src,pitch,width,height,BcFormat(format),outW,outH,dstRgba,lens);
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
@@ -1140,7 +1013,7 @@ namespace
         // The key already includes the device pointer. A recycled address
         // can still describe a new size or format, even without CPU pixels.
         if (!key.pixels) return hash;
-        const uint32_t words = (format == FmtDxt1 || format == FmtDxt3 || format == FmtDxt5)
+        const uint32_t words = BcFormat(format)
             ? ((w+3)/4)*((h+3)/4)*(format == FmtDxt1 ? 2 : 4) : w*h;
         for (uint32_t i = 0; i < 7; ++i)
             hash = RenderScene::MixSceneWord(hash,Read<uint32_t>(key.pixels + ((words-1)*i/6)*4));
@@ -1301,8 +1174,8 @@ namespace
 
         // Native compressed BC1/BC2/BC3 bindless fast-path for all 4 tiers (up to 2048px Close/Detailed, 1024px Standard/Fallback).
         const uint32_t maxBcDim = RenderScene::CompressedTextureSide(level);
-        const bool canBindlessBc = !key.lens && key.d3d &&
-            (format == FmtDxt1 || format == FmtDxt3 || format == FmtDxt5) &&
+        const uint32_t bcFlag = BcFormat(format);
+        const bool canBindlessBc = !key.lens && key.d3d && bcFlag &&
             width >= 32u && height >= 32u && width <= maxBcDim && height <= maxBcDim &&
             (width & 3u) == 0u && (height & 3u) == 0u;
         if (canBindlessBc && sizeof(Protocol::TextureRecord) < Protocol::TextureCapacity - bytes)
@@ -1313,8 +1186,6 @@ namespace
                 if (!refreshOnly) link.moreToSend = true;
                 return previousSlot;
             }
-            const uint32_t bcFlag = format == FmtDxt1 ? Protocol::TextureFlags::Bc1 :
-                format == FmtDxt3 ? Protocol::TextureFlags::Bc2 : Protocol::TextureFlags::Bc3;
             auto* dst = link.shared->TextureData + bytes;
             auto* payload = dst + sizeof(Protocol::TextureRecord);
             const size_t avail = Protocol::TextureCapacity - bytes - sizeof(Protocol::TextureRecord);
@@ -1361,7 +1232,7 @@ namespace
         if (!deviceOnly && key.pixels)
         {
             const bool dxt1 = format == FmtDxt1;
-            const uint32_t pitch = dxt1 || format == FmtDxt3 || format == FmtDxt5
+            const uint32_t pitch = bcFlag
                 ? ((width + 3u) / 4u) * (dxt1 ? 8u : 16u) : uint32_t(width) * 4u;
             decoded = DecodeRawPixels(reinterpret_cast<const uint8_t*>(key.pixels), pitch, width, height, format, outW, outH, rgba, key.lens);
         }
