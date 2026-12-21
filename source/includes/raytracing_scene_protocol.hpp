@@ -9,6 +9,18 @@ namespace RayTracingSceneProtocol
     using namespace RenderScene;
     using Shared = RenderScene::Packet;
 
+    // D3D9 samples at integer window coordinates. The helper uses i + 0.5
+    // and subtracts the raster offset before unprojection. Include the
+    // origin change in both frames so it cancels in motion vectors.
+    inline void SetRasterOffsets(FrameData& frame, const float (&current)[2], const float (&previous)[2])
+    {
+        for (int axis = 0; axis < 2; ++axis)
+        {
+            frame.Jitter[axis] = current[axis] + 0.5f;
+            frame.PreviousJitter[axis] = previous[axis] + 0.5f;
+        }
+    }
+
     // Translate the game's shader families at the producer boundary.
     namespace InstanceFlags
     {

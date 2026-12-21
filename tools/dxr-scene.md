@@ -12,6 +12,12 @@ Use the ASI and DX12 helper from the same package. The game supplies colour, dep
 
 The visibility check adds work even on pixels that later reuse history. Scene collection, acceleration structure updates, screen classification and composition also have a cost. Compare GPU time on the same route before drawing conclusions about performance.
 
+## Camera rays at grazing angles
+
+The GTA IV adapter adds half a render pixel to the current and previous DXR raster offsets on both axes. The helper samples at pixel centres and D3D9 placed the depth samples at integer coordinates. The two offsets cancel in the motion delta. Upscaler jitter remains the original projection jitter.
+
+From near (-954.4, 903.2, 13.7), look down the road towards the bridge with the camera pitched down about 15 degrees. Toggle RT sun shadows and compare the road and pavement in front of the cars. A narrow brightness step used to cross the road near row 384 at 1920×1080 with the horizon at row 221. Tilt the camera and check grazing angles with temporal jitter on and off. Also check a vertical wall at a shallow angle and the alignment of reflected window edges.
+
 ## Surface materials
 
 **Graphics → Ray Tracing → Surface Materials** maps to `RayTracedReceiverMaterials` in `[REFLECTIONS]`. It defaults to 1. This option refines existing lighting effects. Each effect still has its own switch. Disabling the option restores the previous scalar shadow and AO correction. Changing it invalidates history. The helper also uses that fallback if the optional buffer allocation fails.

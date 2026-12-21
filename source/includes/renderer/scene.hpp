@@ -847,6 +847,8 @@ namespace RenderScene
         float ScreenGIRange;
         float WorldToClip[4][4];
         float RelativeWorldToPreviousClip[4][4]; // relative to the current eye, projected into the previous frame
+        // Offsets from the unjittered projection to raster coordinates in render
+        // pixels (+Y down, first sample at 0.5, 0.5), including the host raster origin.
         float Jitter[2];
         float PreviousJitter[2];
         float SunDirection[3];    // unit vector pointing TOWARDS the sun (world Z-up)

@@ -2205,10 +2205,7 @@ public:
                     rtInput.RelativeWorldToPreviousClip[row][col] = static_cast<float>(relativeToPrevious.m[col][row]);
                 }
             }
-            rtInput.Jitter[0] = CurrentCamera.JitterPixels[0];
-            rtInput.Jitter[1] = CurrentCamera.JitterPixels[1];
-            rtInput.PreviousJitter[0] = previous.JitterPixels[0];
-            rtInput.PreviousJitter[1] = previous.JitterPixels[1];
+            RayTracingSceneProtocol::SetRasterOffsets(rtInput, CurrentCamera.JitterPixels, previous.JitterPixels);
             for (int i = 0; i < 3; ++i)
             {
                 rtInput.SunDirection[i] = rtTargets.SunDirection[i];

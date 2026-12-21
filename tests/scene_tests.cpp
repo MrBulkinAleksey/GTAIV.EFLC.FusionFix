@@ -1,4 +1,5 @@
 #include "check.hpp"
+#include "raytracing_scene_protocol.hpp"
 #include "vehicle_plates.hpp"
 #include "script_display.hpp"
 #include "building_swaps.hpp"
@@ -2391,6 +2392,31 @@ TEST(scene_height_lists_and_receiver_bounds)
     CHECK(volume.Reaches(outside,8.f));
     volume.Add(high,low);
     CHECK(volume.Reaches(eye,1.f));
+}
+
+TEST(d3d9_receivers_follow_the_depth_sample_at_grazing_angles)
+{
+    auto frame = std::make_unique<RS::FrameData>();
+    const float current[2]{-0.25f, 0.125f};
+    const float previous[2]{0.375f, -0.25f};
+    RayTracingSceneProtocol::SetRasterOffsets(*frame, current, previous);
+    for (int axis = 0; axis < 2; ++axis)
+    {
+        const float projection = 384.5f - frame->Jitter[axis];
+        CHECK(projection == 384.f - current[axis]);
+        CHECK(projection + frame->PreviousJitter[axis] == 384.5f + previous[axis] - current[axis]);
+    }
+
+    // On a level road the ray parameter is inversely proportional to
+    // the vertical distance from the horizon. Half a pixel at this angle
+    // puts a 16 m receiver outside its confirmation interval.
+    const float still[2]{};
+    RayTracingSceneProtocol::SetRasterOffsets(*frame, still, still);
+    constexpr float horizon = 221.f, row = 383.f, depth = 16.f;
+    const auto hit = [](float y) { return depth * (row - horizon) / (y - horizon); };
+    const float tolerance = DxrReflections::ReceiverTolerance(depth);
+    CHECK(std::abs(hit(row + 0.5f) - depth) > tolerance);
+    CHECK(std::abs(hit(row + 0.5f - frame->Jitter[1]) - depth) < tolerance);
 }
 
 TEST(scene_selective_receivers_share_queries_and_respect_budget)
