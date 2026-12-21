@@ -98,16 +98,6 @@ import postfxstate;
 #define SAFE_RELEASE(p) { if (p) { (p)->Release(); (p)=NULL; } }
 #endif
 
-export std::optional<std::reference_wrapper<int32_t>> UsePostFxAA;
-
-export bool IsPostFxAA()
-{
-    if (!UsePostFxAA)
-        return false;
-    auto aa = UsePostFxAA->get();
-    return aa == FusionFixSettings.AntialiasingText.eFXAA || aa == FusionFixSettings.AntialiasingText.eSMAA;
-}
-
 // Binding through both the game's device wrapper and the real device: see RageDirect3DDevice9::SetTextureBoth. SSGI's
 // accumulation read the G-buffer normals as its depth while the right depth was "bound" through the wrapper alone.
 using RageDirect3DDevice9::RealDevice;
@@ -152,8 +142,6 @@ static void ReadSamplerStates(HMODULE hm, int resource, std::unordered_map<std::
     }
 }
 
-
-export constexpr int PostfxTextureCount = 15;
 
 export class PostFxResource
 {
@@ -227,10 +215,6 @@ public:
     IDirect3DTexture9* SMAA_areaTex = nullptr; // loaded from file
     IDirect3DTexture9* SMAA_searchTex = nullptr; // loaded from file
 
-    // --------- game textures --------- 
-    IDirect3DTexture9* FullScreenTex = nullptr; // game hdr texture
-    IDirect3DTexture9* HalfScreenTex = nullptr; // game half res screen texture
-
     //------- full screen ---------
     // postfx textures created
     rage::grcRenderTargetPC* FullScreenTex_temp1 = nullptr; // main temp texture
@@ -242,12 +226,6 @@ public:
     // smaa textures
     rage::grcRenderTargetPC* edgesTex = nullptr; // smaa gen
     rage::grcRenderTargetPC* blendTex = nullptr; // smaa gen
-
-    // temp set and used in postfx
-    IDirect3DTexture9* renderTargetTex = nullptr;
-    IDirect3DTexture9* textureRead = nullptr;
-    IDirect3DSurface9* renderTargetSurf = nullptr;
-    IDirect3DSurface9* surfaceRead = nullptr;
 
     ScreenTargets<OcclusionLayout> aoWork;
     bool wideOcclusion = false;
@@ -281,19 +259,6 @@ public:
     // rage::grcRenderTargetPC* mQuarterScreenRT = nullptr;
     // rage::grcRenderTargetPC* mBloomRT = nullptr;
     // rage::grcRenderTargetPC* mCurrentLum = nullptr;
-
-
-    // surfaces
-    IDirect3DSurface9* FullScreenSurface = nullptr;
-    IDirect3DSurface9* FullScreenSurface_temp1 = nullptr;
-    IDirect3DSurface9* FullScreenSurface_temp2 = nullptr;
-    IDirect3DSurface9* FullScreenDownsampleSurf = nullptr;
-    IDirect3DSurface9* FullScreenDownsampleSurf2 = nullptr;
-    IDirect3DSurface9* backBuffer = nullptr;
-    IDirect3DSurface9* edgesSurf = nullptr;
-    IDirect3DSurface9* blendSurf = nullptr;
-    //IDirect3DSurface9* pShadowBlurSurf1 = nullptr;
-    //IDirect3DSurface9* pShadowBlurSurf2 = nullptr;
 
 
     // shaders
@@ -1898,26 +1863,12 @@ public:
         TemporalAA::LoadShaders(pDevice);
     }
 
-    IDirect3DBaseTexture9* prePostFx[PostfxTextureCount] = { 0 };
-    DWORD Samplers[PostfxTextureCount] = { D3DTEXF_LINEAR };
-
-    bool resourcesFinishedLoading()
+    bool SMAAReady() const
     {
         return SMAA_EdgeDetection && SMAA_BlendingWeightsCalculation && SMAA_NeighborhoodBlending &&
             SMAA_EdgeDetectionVS && SMAA_BlendingWeightsCalculationVS && SMAA_NeighborhoodBlendingVS &&
             SMAA_areaTex && SMAA_searchTex && edgesTex && blendTex;
     }
-
-    void swapbuffers()
-    {
-        auto temptex = renderTargetTex;
-        renderTargetTex = textureRead;
-        textureRead = temptex;
-
-        auto tempsurf = renderTargetSurf;
-        renderTargetSurf = surfaceRead;
-        surfaceRead = tempsurf;
-    };
 
     void ReleaseTextures()
     {
@@ -1926,10 +1877,6 @@ public:
         cloudNoiseDefaultPool = cloudDetailDefaultPool = false;
         cloudNoiseRetryAt = cloudDetailRetryAt = 0;
         SAFE_RELEASE(TransparentTexture);
-        FullScreenTex = nullptr;
-        HalfScreenTex = nullptr;
-        // pQuarterHDRTex = nullptr;
-
         if (FullScreenTex_temp1)
         {
             FullScreenTex_temp1->Destroy();

@@ -78,30 +78,7 @@ using namespace PostFxPass;
 class PostFX
 {
 private:
-    static inline IDirect3DBaseTexture9* prePostFx[PostfxTextureCount] = { 0 };
-    static inline DWORD Samplers[PostfxTextureCount] = { D3DTEXF_LINEAR };
     static inline HMODULE hm = NULL;
-
-    static void saveRenderState()
-    {
-        IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
-        for (int i = 0; i < PostfxTextureCount; i++)
-        {
-            pDevice->GetTexture(i, &prePostFx[i]);
-            pDevice->GetSamplerState(i, D3DSAMP_MAGFILTER, &Samplers[i]);
-        }
-    }
-
-    static void restoreRenderState()
-    {
-        IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
-        for (int i = 0; i < PostfxTextureCount; i++)
-        {
-            SetTextureBoth(pDevice, i, prePostFx[i]);
-            pDevice->SetSamplerState(i, D3DSAMP_MAGFILTER, Samplers[i]);
-            SAFE_RELEASE(prePostFx[i]);
-        }
-    }
 
     static void ReleaseTarget(rage::grcRenderTargetPC*& texture)
     {
@@ -436,8 +413,6 @@ private:
         if (initialized)
             return;
 
-        // none, fxaa, smaa, blend, edge
-        UsePostFxAA = FusionFixSettings.GetRef("PREF_ANTIALIASING");
         IniReload::Add(OnIniReload);
 
         auto onLostCB = rage::grcDevice::Functor0(NULL, OnDeviceLost, NULL, 0);
@@ -1068,495 +1043,238 @@ private:
         if (changed) SetTextureBoth(pDevice, 1, samplers.textures[1]);
     }
 
+    // Borrow the texture and retain its surface only for this draw,
+    // so a reset or render-scale change cannot leave a previous frame's pointers.
+    struct PostSurface
+    {
+        IDirect3DTexture9* texture;
+        IDirect3DSurface9* surface = nullptr;
+
+        explicit PostSurface(rage::grcRenderTargetPC* target) : texture(target ? target->mD3DTexture : nullptr)
+        {
+            if (texture && FAILED(texture->GetSurfaceLevel(0, &surface))) surface = nullptr;
+        }
+
+        ~PostSurface() { SAFE_RELEASE(surface); }
+        explicit operator bool() const { return surface != nullptr; }
+        PostSurface(const PostSurface&) = delete;
+        PostSurface& operator=(const PostSurface&) = delete;
+    };
+
+    static bool DrawPostPass(IDirect3DDevice9* device, IDirect3DPixelShader9* shader, IDirect3DSurface9* target,
+        DWORD slot, IDirect3DTexture9* source)
+    {
+        return SUCCEEDED(device->SetRenderTarget(0, target)) && SetTextureBoth(device, slot, source) &&
+            SUCCEEDED(device->SetPixelShader(shader)) && SUCCEEDED(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2));
+    }
+
+    static bool DrawSunShafts(IDirect3DDevice9* device, const PostSurface& scene, const PostSurface& output,
+        const PostSurface& crop, const PostSurface& blur)
+    {
+        ProfilerScope timed(device, kProfPostSunShafts);
+        auto& R = PostFxResources;
+        SavedPixelConstants<207, 1> constants(device);
+        if (!constants.saved || !SetDataSamplerStates(device, 11, D3DTEXF_LINEAR) ||
+            !BindDataSampler(device, 13, R.mDiffuseRT->mD3DTexture, D3DTEXF_LINEAR) ||
+            !DrawPostPass(device, R.SSPrepass_PS, crop.surface, 2, scene.texture) ||
+            !DrawPostPass(device, R.SSDraw_PS, blur.surface, 11, crop.texture) ||
+            !DrawPostPass(device, R.SSDraw_PS, crop.surface, 11, blur.texture))
+            return false;
+
+        // Position the flare without temporal jitter. Zero lets the shader
+        // use the game's projection when a camera snapshot is unavailable.
+        float flare[4] = {};
+        if (TemporalAA::CurrentCamera.Valid)
+        {
+            auto& m = TemporalAA::CurrentCamera.ViewProjectionNoJitter.m;
+            float clip[4];
+            for (int j = 0; j < 4; ++j)
+                clip[j] = static_cast<float>(SunDirectionWorld[0] * m[0][j] + SunDirectionWorld[1] * m[1][j] + SunDirectionWorld[2] * m[2][j]);
+            if (clip[3] > 1e-6f)
+            {
+                flare[0] = clip[0] / clip[3] * 0.5f + 0.5f;
+                flare[1] = -clip[1] / clip[3] * 0.5f + 0.5f;
+                flare[2] = 1.0f;
+            }
+            else
+                flare[2] = -1.0f;
+        }
+        // SSAdd still reads the scene on s2 from SSPrepass.
+        return SetPixelConstantsBoth(device, 207, flare, 1) &&
+            DrawPostPass(device, R.SSAdd_PS, output.surface, 11, crop.texture);
+    }
+
+    static IDirect3DTexture9* ProcessPostScene(IDirect3DDevice9* device, PostSurface* scene, PostSurface* output)
+    {
+        auto& R = PostFxResources;
+        // Normally ResolveScene did this before the game computed bloom and exposure.
+        if (TemporalAA::NeedsSceneResolve() && !TemporalAA::IsSceneResolved() && !RenderScale::IsActive())
+        {
+            ProfilerScope timed(device, kProfPostTAA);
+            auto* source = FilterStippleBeforeResolve(scene->texture);
+            if (TemporalAA::Resolve(device, source, output->texture, output->surface))
+                std::swap(scene, output);
+            else if (source != scene->texture)
+                TemporalAA::KeepStipple(scene->texture);
+        }
+
+        if (R.useStippleFilter && R.stipple_filter_ps && !TemporalAA::IsStippleFiltered())
+        {
+            ProfilerScope timed(device, kProfPostStipple);
+            if (DrawPostPass(device, R.stipple_filter_ps, output->surface, 2, scene->texture))
+                std::swap(scene, output);
+        }
+
+        // The late resolve above may have just published steady depth.
+        if (auto* depth = R.bEnablePreAlphaDepth ? PostDepth() : nullptr)
+            SetTextureBoth(device, 1, depth);
+
+        static auto dof = FusionFixSettings.GetRef("PREF_TCYC_DOF");
+        const auto cutscenes = FusionFixSettings.DofText.eCutscenesOnly;
+        const bool blur = R.mHalfScreenRT && R.mHalfScreenRT->mD3DTexture && R.dof_blur_ps &&
+            R.depth_of_field_tent_ps && R.dof_coc_ps &&
+            ((dof && (dof->get() > cutscenes || (dof->get() == cutscenes && CCutsceneManager::IsRunning()))) ||
+             shouldModifyMapMenuBackground());
+        static auto sunShafts = FusionFixSettings.GetRef("PREF_SUNSHAFTS");
+        static auto sunFlare = FusionFixSettings.GetRef("PREF_SUN_FLARE");
+        const bool flareSeen = sunFlare && sunFlare->get() && !(RenderSkip::SunElevation() < 0.0f);
+        const bool shafts = sunShafts && sunShafts->get() && (CTimeCycleExt::GetSSIntensity() > 0.0f || flareSeen) &&
+            R.SSPrepass_PS && R.SSDraw_PS && R.SSAdd_PS && R.mDiffuseRT && R.mDiffuseRT->mD3DTexture;
+        if (!blur && !shafts) return scene->texture;
+
+        PostSurface first(R.FullScreenDownsampleTex), second(R.FullScreenDownsampleTex2);
+        if (!first || !second) return scene->texture;
+        // The game resumes with its own auxiliary inputs. Only the depth and
+        // processed HDR scene on s1 and s2 carry over to the game draw.
+        SavedSamplerRange<8, 6> aux(device, (blur ? 1u << 8 : 0u) | (shafts ? (1u << 11) | (1u << 13) : 0u));
+        if (!aux.saved) return scene->texture;
+        if (blur)
+        {
+            ProfilerScope timed(device, kProfPostDOF);
+            if (SetDataSamplerStates(device, 8, D3DTEXF_LINEAR) &&
+                DrawPostPass(device, R.dof_blur_ps, first.surface, 8, R.mHalfScreenRT->mD3DTexture) &&
+                DrawPostPass(device, R.depth_of_field_tent_ps, second.surface, 8, first.texture) &&
+                SetTextureBoth(device, 2, scene->texture) &&
+                DrawPostPass(device, R.dof_coc_ps, output->surface, 8, second.texture))
+                std::swap(scene, output);
+        }
+        if (shafts && DrawSunShafts(device, *scene, *output, first, second))
+            std::swap(scene, output);
+        return scene->texture;
+    }
+
+    static bool DrawSMAA(IDirect3DDevice9* device, const PostSurface& color, const PostSurface& edges,
+        const PostSurface& blend, IDirect3DSurface9* backBuffer)
+    {
+        auto& R = PostFxResources;
+        static constexpr RenderStateValue states[] = { { D3DRS_SRGBWRITEENABLE, FALSE } };
+        AppliedRenderStates linear(device, states);
+        if (!linear || !SetDataSamplerStates(device, 0, D3DTEXF_LINEAR) ||
+            FAILED(device->SetVertexShader(R.SMAA_EdgeDetectionVS)) ||
+            FAILED(device->SetRenderTarget(0, edges.surface)) ||
+            FAILED(device->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 0, 0)) ||
+            FAILED(device->SetPixelShader(R.SMAA_EdgeDetection)) ||
+            !SetTextureBoth(device, 0, color.texture) ||
+            FAILED(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2)))
+            return false;
+
+        if (FAILED(device->SetVertexShader(R.SMAA_BlendingWeightsCalculationVS)) ||
+            FAILED(device->SetRenderTarget(0, blend.surface)) ||
+            FAILED(device->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 0, 0)) ||
+            FAILED(device->SetPixelShader(R.SMAA_BlendingWeightsCalculation)) ||
+            !BindDataSampler(device, 1, edges.texture, D3DTEXF_LINEAR) ||
+            !BindDataSampler(device, 2, R.SMAA_areaTex, D3DTEXF_LINEAR) ||
+            !BindDataSampler(device, 3, R.SMAA_searchTex, D3DTEXF_POINT) ||
+            FAILED(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2)))
+            return false;
+
+        // Blend SDR in linear light. Float HDR targets already carry linear light.
+        const DWORD srgb = HDROutput::IsBackBufferFloat() ? FALSE : TRUE;
+        return SUCCEEDED(device->SetVertexShader(R.SMAA_NeighborhoodBlendingVS)) &&
+            SetSamplerStateBoth(device, 0, D3DSAMP_SRGBTEXTURE, srgb) &&
+            SUCCEEDED(device->SetRenderState(D3DRS_SRGBWRITEENABLE, srgb)) &&
+            SetDataSamplerStates(device, 4, D3DTEXF_LINEAR) &&
+            DrawPostPass(device, R.SMAA_NeighborhoodBlending, backBuffer, 4, blend.texture);
+    }
+
     static void NewPostFX()
     {
-        ProfilerNextFrame(rage::grcDevice::GetD3DDevice());
-
-        // The game's own post processing without the scene, e.g. while the render targets are recreated
-        if (!PostFxResources.mFullScreenRT || !PostFxResources.mFullScreenRT->mD3DTexture)
+        auto* device = rage::grcDevice::GetD3DDevice();
+        ProfilerNextFrame(device);
+        auto& R = PostFxResources;
+        PostSurface scene(R.mFullScreenRT), scratch(R.FullScreenTex_temp1);
+        if (!scene || !scratch)
         {
             hbDrawPrimitivePostFX.fun();
             return;
         }
 
-        IDirect3DPixelShader9* oldps = 0;
-        IDirect3DVertexShader9* oldvs = 0;
-        IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
+        static auto antialiasing = FusionFixSettings.GetRef("PREF_ANTIALIASING");
+        const auto mode = antialiasing ? antialiasing->get() : -1;
+        const bool fxaa = mode == FusionFixSettings.AntialiasingText.eFXAA && R.FxaaPS;
+        const bool smaa = mode == FusionFixSettings.AntialiasingText.eSMAA && R.SMAAReady();
+        const bool sharpen = IsSharpeningActive() && !(R.CASMasked_PS && FrameGeneration::DefersSharpening());
+        PostSurface color(fxaa || smaa || sharpen ? R.FullScreenTex_temp2 : nullptr);
+        PostSurface edges(color && smaa ? R.edgesTex : nullptr), blend(color && smaa ? R.blendTex : nullptr);
+        const bool useSMAA = smaa && edges && blend;
+        const bool aa = color && (fxaa || useSMAA);
+        const bool intermediate = color && (aa || sharpen);
 
-        PostFxResources.FullScreenTex = PostFxResources.mFullScreenRT->mD3DTexture;
-        PostFxResources.HalfScreenTex = PostFxResources.mHalfScreenRT ? PostFxResources.mHalfScreenRT->mD3DTexture : nullptr;
-
-        // get surfaces
-        PostFxResources.FullScreenTex->GetSurfaceLevel(0, &PostFxResources.FullScreenSurface);
-
-        PostFxResources.FullScreenTex_temp1->mD3DTexture->GetSurfaceLevel(0, &PostFxResources.FullScreenSurface_temp1);
-        PostFxResources.FullScreenTex_temp2->mD3DTexture->GetSurfaceLevel(0, &PostFxResources.FullScreenSurface_temp2);
-        PostFxResources.edgesTex->mD3DTexture->GetSurfaceLevel(0, &PostFxResources.edgesSurf);
-        PostFxResources.blendTex->mD3DTexture->GetSurfaceLevel(0, &PostFxResources.blendSurf);
-
-        PostFxResources.FullScreenDownsampleTex->mD3DTexture->GetSurfaceLevel(0, &PostFxResources.FullScreenDownsampleSurf);
-        PostFxResources.FullScreenDownsampleTex2->mD3DTexture->GetSurfaceLevel(0, &PostFxResources.FullScreenDownsampleSurf2);
-
-        // if (PostFxResources.CascadeAtlasTex)
-        //     PostFxResources.CascadeAtlasTex->GetSurfaceLevel(0, &PostFxResources.CascadeAtlasSurf);
-        //PostFxResources.pShadowBlurTex1->mD3DTexture->GetSurfaceLevel(0, &PostFxResources.pShadowBlurSurf1);
-        //PostFxResources.pShadowBlurTex2->mD3DTexture->GetSurfaceLevel(0, &PostFxResources.pShadowBlurSurf2);
-
-        pDevice->GetRenderTarget(0, &PostFxResources.backBuffer);
+        SavedFrameTargets targets(device);
+        SavedShaders shaders(device);
+        SavedSamplerRange<0, 5> samplers(device, useSMAA ? 0x1fu : (1u << 1) | (1u << 2));
+        if (!targets || !shaders.saved || !samplers.saved)
+        {
+            targets.Discard();
+            hbDrawPrimitivePostFX.fun();
+            return;
+        }
+        if (!targets.DetachSecondary())
+        {
+            if (targets.Restore()) hbDrawPrimitivePostFX.fun();
+            return;
+        }
+        auto* backBuffer = targets.Primary();
         FrameGeneration::OnPostProcessing();
-        pDevice->GetPixelShader(&oldps);
-        pDevice->GetVertexShader(&oldvs);
-
-        saveRenderState();
-
-        pDevice->SetSamplerState(2, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-
-        // new 
+        ProfilerScope timed(device, kProfPost);
+        SetSamplerStateBoth(device, 2, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+        auto* processed = ProcessPostScene(device, &scene, &scratch);
         {
-            ProfilerScope timed(pDevice, kProfPost);
-            PostFx3(pDevice, oldps, oldvs);
-        }
-
-        restoreRenderState();
-
-        // restore
-        pDevice->SetPixelShader(oldps);
-        pDevice->SetVertexShader(oldvs);
-        pDevice->SetRenderTarget(0, PostFxResources.backBuffer);
-
-        // release
-        SAFE_RELEASE(oldps);
-        SAFE_RELEASE(oldvs);
-
-        SAFE_RELEASE(PostFxResources.backBuffer);
-        SAFE_RELEASE(PostFxResources.FullScreenSurface_temp1);
-        SAFE_RELEASE(PostFxResources.FullScreenSurface_temp2);
-        SAFE_RELEASE(PostFxResources.FullScreenDownsampleSurf);
-        SAFE_RELEASE(PostFxResources.FullScreenDownsampleSurf2);
-        SAFE_RELEASE(PostFxResources.edgesSurf);
-        SAFE_RELEASE(PostFxResources.blendSurf);
-        // SAFE_RELEASE(PostFxResources.CascadeAtlasSurf);
-
-        SAFE_RELEASE(PostFxResources.FullScreenSurface);
-
-        //SAFE_RELEASE(PostFxResources.pShadowBlurSurf1);
-        //SAFE_RELEASE(PostFxResources.pShadowBlurSurf2);
-
-        PostFxResources.renderTargetTex = nullptr;
-        PostFxResources.textureRead = nullptr;
-        PostFxResources.renderTargetSurf = nullptr;
-        PostFxResources.surfaceRead = nullptr;
-    }
-
-    static HRESULT PostFx3(LPDIRECT3DDEVICE9 pDevice, IDirect3DPixelShader9* pShader, IDirect3DVertexShader9* vShader)
-    {
-        auto currGrcViewport = rage::GetCurrentViewport();
-
-        HRESULT hr = S_FALSE;
-
-        DWORD OldSampler = 0;
-
-        // save render state between post processing steps, 
-        // in general each step expects the environment as the game 
-        // leaves it at the time post processing is used, 
-        // each step works individually from each other
-        for (int i = 0; i < PostfxTextureCount; i++)
-        {
-            pDevice->GetTexture(i, &PostFxResources.prePostFx[i]);
-            pDevice->GetSamplerState(i, D3DSAMP_MAGFILTER, &PostFxResources.Samplers[i]);
-        }
-
-        // main postfx passes
-        {
-            if (PostFxResources.FullScreenTex_temp1 && PostFxResources.FullScreenTex /*&& PostFxResources.aoTex*/)
+            ProfilerScope game(device, kProfPostGame);
+            if (FAILED(device->SetRenderTarget(0, intermediate ? color.surface : backBuffer)) ||
+                !SetTextureBoth(device, 2, processed) || FAILED(device->SetPixelShader(shaders.ps)) ||
+                FAILED(device->SetVertexShader(shaders.vs)))
             {
-                PostFxResources.renderTargetTex = PostFxResources.FullScreenTex_temp1->mD3DTexture;
-
-                PostFxResources.textureRead = PostFxResources.FullScreenTex;
-                PostFxResources.surfaceRead = PostFxResources.FullScreenSurface;
-
-                PostFxResources.renderTargetTex = PostFxResources.FullScreenTex_temp1->mD3DTexture;
-                PostFxResources.renderTargetSurf = PostFxResources.FullScreenSurface_temp1;
-
-                // ready for new post processing?
-                if (PostFxResources.backBuffer && PostFxResources.renderTargetSurf && PostFxResources.surfaceRead)
-                {
-                    //if(PostFxResources.UseSSAO && PostFxResources.SSAO_gen_ps && PostFxResources.SSAO_blend_ps && PostFxResources.pShadowBlurSurf1 && PostFxResources.pShadowBlurSurf2) {
-                    //
-                    //    pDevice->SetPixelShader(PostFxResources.SSAO_gen_ps);
-                    //    vec4[1] = PostFxResources.AoDistance;
-                    //
-                    //    //SetTextureBoth(pDevice, 2, 0);
-                    //    pDevice->SetRenderTarget(0, PostFxResources.pShadowBlurSurf1);
-                    //    //SetTextureBoth(pDevice, 2, PostFxResources.textureRead);
-                    //    pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-                    //    SetTextureBoth(pDevice, 3, 0);
-                    //
-                    //    pDevice->SetPixelShader(PostFxResources.DeferredShadowBlurCircle_ps);
-                    //    pDevice->SetRenderTarget(0, PostFxResources.pShadowBlurSurf2);
-                    //    SetTextureBoth(pDevice, 11, PostFxResources.pShadowBlurTex1->mD3DTexture);
-                    //    pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-                    //
-                    //    SetTextureBoth(pDevice, 11, 0);
-                    //
-                    //    pDevice->SetPixelShader(PostFxResources.SSAO_blend_ps);
-                    //    pDevice->SetRenderTarget(0, PostFxResources.renderTargetSurf);
-                    //    SetTextureBoth(pDevice, 2, PostFxResources.textureRead);
-                    //    SetTextureBoth(pDevice, 3, PostFxResources.pShadowBlurTex2->mD3DTexture);
-                    //    pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-                    //    PostFxResources.swapbuffers();
-                    //    SetTextureBoth(pDevice, 2, PostFxResources.textureRead);
-                    //    SetTextureBoth(pDevice, 3, PostFxResources.prePostFx[3]);
-                    //    pDevice->SetPixelShader(pShader);
-                    //}
-
-                    // Temporal anti-aliasing resolves the HDR scene before everything else. Normally ResolveScene did
-                    // it before the game computed bloom and exposure.
-                    if (TemporalAA::NeedsSceneResolve() && !TemporalAA::IsSceneResolved() && !RenderScale::IsActive())
-                    {
-                        ProfilerScope timed(pDevice, kProfPostTAA);
-                        auto source = FilterStippleBeforeResolve(PostFxResources.textureRead);
-                        if (TemporalAA::Resolve(pDevice, source, PostFxResources.renderTargetTex, PostFxResources.renderTargetSurf))
-                        {
-                            PostFxResources.swapbuffers();
-                            pDevice->SetPixelShader(pShader);
-                        }
-                        else if (source != PostFxResources.textureRead)
-                            TemporalAA::KeepStipple(PostFxResources.textureRead);
-                    }
-
-                    if (PostFxResources.useStippleFilter && PostFxResources.stipple_filter_ps && !TemporalAA::IsStippleFiltered())
-                    {
-                        ProfilerScope timed(pDevice, kProfPostStipple);
-                        pDevice->SetPixelShader(PostFxResources.stipple_filter_ps);
-                        pDevice->SetRenderTarget(0, PostFxResources.renderTargetSurf);
-                        SetTextureBoth(pDevice, 2, PostFxResources.textureRead);
-                        pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-                        PostFxResources.swapbuffers();
-                        pDevice->SetPixelShader(pShader);
-                    }
-
-                    static auto dof = FusionFixSettings.GetRef("PREF_TCYC_DOF");
-                    if (dof->get() > FusionFixSettings.DofText.eCutscenesOnly || (dof->get() == FusionFixSettings.DofText.eCutscenesOnly && CCutsceneManager::IsRunning()) || shouldModifyMapMenuBackground())
-                    {
-                        if (PostFxResources.HalfScreenTex && PostFxResources.dof_blur_ps && PostFxResources.depth_of_field_tent_ps && PostFxResources.dof_coc_ps)
-                        {
-                            if (PostFxResources.FullScreenDownsampleSurf && PostFxResources.FullScreenDownsampleSurf2)
-                            {
-                                ProfilerScope timed(pDevice, kProfPostDOF);
-                                pDevice->SetSamplerState(8, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-                                pDevice->SetSamplerState(8, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-                                pDevice->SetSamplerState(8, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-                                pDevice->SetSamplerState(2, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-
-                                pDevice->SetPixelShader(PostFxResources.dof_blur_ps);
-                                pDevice->SetRenderTarget(0, PostFxResources.FullScreenDownsampleSurf);
-                                SetTextureBoth(pDevice, 8, PostFxResources.HalfScreenTex);
-                                pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-
-                                pDevice->SetPixelShader(PostFxResources.depth_of_field_tent_ps);
-                                pDevice->SetRenderTarget(0, PostFxResources.FullScreenDownsampleSurf2);
-                                SetTextureBoth(pDevice, 8, PostFxResources.FullScreenDownsampleTex->mD3DTexture);
-                                pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-
-                                pDevice->SetPixelShader(PostFxResources.dof_coc_ps);
-                                pDevice->SetRenderTarget(0, PostFxResources.renderTargetSurf);
-                                if (PostFxResources.bEnablePreAlphaDepth)
-                                    SetTextureBoth(pDevice, 1, PostDepth());
-                                SetTextureBoth(pDevice, 2, PostFxResources.textureRead);
-                                SetTextureBoth(pDevice, 8, PostFxResources.FullScreenDownsampleTex2->mD3DTexture);
-                                pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-                                PostFxResources.swapbuffers();
-
-                                pDevice->SetPixelShader(pShader);
-                            }
-                        }
-                    }
-
-                    static auto refSunShafts = FusionFixSettings.GetRef("PREF_SUNSHAFTS");
-                    // Nothing to add with the timecycle's shafts at 0 and no flare of a sun above the horizon (as at
-                    // night): the four half and full size passes, 0.6 ms on an iGPU, drew nothing into the frame.
-                    static auto refSunFlare = FusionFixSettings.GetRef("PREF_SUN_FLARE");
-                    const bool flareSeen = refSunFlare && refSunFlare->get() && !(RenderSkip::SunElevation() < 0.0f);
-                    if (refSunShafts->get() && (CTimeCycleExt::GetSSIntensity() > 0.0f || flareSeen))
-                    {
-                        // 2 passes at half res
-                        if (PostFxResources.SSPrepass_PS && PostFxResources.SSDraw_PS && PostFxResources.SSAdd_PS &&
-                            PostFxResources.mDiffuseRT && PostFxResources.mDiffuseRT->mD3DTexture)
-                        {
-                            if (PostFxResources.FullScreenDownsampleSurf && PostFxResources.FullScreenDownsampleSurf2)
-                            {
-                                ProfilerScope timed(pDevice, kProfPostSunShafts);
-                                pDevice->SetSamplerState(2, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-                                pDevice->SetSamplerState(8, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-                                pDevice->SetSamplerState(8, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-                                pDevice->SetSamplerState(8, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-                                pDevice->SetSamplerState(11, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-                                pDevice->SetSamplerState(11, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-                                pDevice->SetSamplerState(11, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-                                pDevice->SetSamplerState(13, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-                                pDevice->SetSamplerState(13, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-                                pDevice->SetSamplerState(13, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-
-                                // crop around sun position
-                                pDevice->SetPixelShader(PostFxResources.SSPrepass_PS);
-                                pDevice->SetRenderTarget(0, PostFxResources.FullScreenDownsampleSurf);
-                                if (PostFxResources.bEnablePreAlphaDepth)
-                                    SetTextureBoth(pDevice, 1, PostDepth());
-                                SetTextureBoth(pDevice, 2, PostFxResources.textureRead);
-                                SetTextureBoth(pDevice, 13, PostFxResources.mDiffuseRT->mD3DTexture);
-                                pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-
-                                // sample sunshafts from a cropped texture
-                                pDevice->SetPixelShader(PostFxResources.SSDraw_PS);
-                                pDevice->SetRenderTarget(0, PostFxResources.FullScreenDownsampleSurf2);
-                                SetTextureBoth(pDevice, 11, PostFxResources.FullScreenDownsampleTex->mD3DTexture);
-                                pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-
-                                // second sunshafts pass
-                                pDevice->SetPixelShader(PostFxResources.SSDraw_PS);
-                                pDevice->SetRenderTarget(0, PostFxResources.FullScreenDownsampleSurf);
-                                SetTextureBoth(pDevice, 11, PostFxResources.FullScreenDownsampleTex2->mD3DTexture);
-                                pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-
-                                // add sunshafts to screen, with the sun flare placed by the view projection without jitter
-                                {
-                                    // c207: the sun's place on the screen (xy) and 1 (z) when the camera is known, else the
-                                    // shader projects the sun with the game's matrix, jitter and all
-                                    float flare[4] = {};
-                                    if (TemporalAA::CurrentCamera.Valid)
-                                    {
-                                        auto& m = TemporalAA::CurrentCamera.ViewProjectionNoJitter.m;
-                                        float clip[4];
-                                        for (int j = 0; j < 4; ++j)
-                                            clip[j] = static_cast<float>(SunDirectionWorld[0] * m[0][j] + SunDirectionWorld[1] * m[1][j] + SunDirectionWorld[2] * m[2][j]);
-                                        if (clip[3] > 1e-6f)
-                                        {
-                                            flare[0] = clip[0] / clip[3] * 0.5f + 0.5f;
-                                            flare[1] = -clip[1] / clip[3] * 0.5f + 0.5f;
-                                            flare[2] = 1.0f;
-                                        }
-                                        else
-                                            flare[2] = -1.0f; // behind the camera
-                                    }
-                                    pDevice->SetPixelShaderConstantF(207, flare, 1);
-                                }
-                                pDevice->SetPixelShader(PostFxResources.SSAdd_PS);
-                                pDevice->SetRenderTarget(0, PostFxResources.renderTargetSurf);
-                                SetTextureBoth(pDevice, 2, PostFxResources.textureRead);
-                                SetTextureBoth(pDevice, 11, PostFxResources.FullScreenDownsampleTex->mD3DTexture);
-
-                                pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-                                PostFxResources.swapbuffers();
-
-                                pDevice->SetPixelShader(pShader);
-                            }
-                        }
-                    }
-
-                    // The sharpening reads the frame from FullScreenTex_temp2: without anti-aliasing of
-                    // its own the game's post processing draws it there
-                    // With frame generation the frames are sharpened as they are shown instead (SharpenShownFrame)
-                    const bool sharpenNow = IsSharpeningActive() && !(PostFxResources.CASMasked_PS && FrameGeneration::DefersSharpening());
-                    const bool sharpenFromTemp2 = !IsPostFxAA() && sharpenNow;
-
-                    // game postfx
-                    {
-                        ProfilerScope timed(pDevice, kProfPostGame);
-                        for (int i = 0; i < 4; i++)
-                        {
-                            SetTextureBoth(pDevice, i, PostFxResources.prePostFx[i]);
-                            pDevice->SetSamplerState(i, D3DSAMP_MAGFILTER, PostFxResources.Samplers[i]);
-                        }
-
-                        if (IsPostFxAA() || sharpenFromTemp2)
-                            pDevice->SetRenderTarget(0, PostFxResources.FullScreenSurface_temp2);
-                        else
-                            pDevice->SetRenderTarget(0, PostFxResources.backBuffer);
-
-                        if (PostFxResources.bEnablePreAlphaDepth)
-                            SetTextureBoth(pDevice, 1, PostDepth());
-                        SetTextureBoth(pDevice, 2, PostFxResources.textureRead);
-                        pDevice->Clear(0, 0, D3DCLEAR_TARGET, 0, 0, 0);
-
-                        pDevice->SetPixelShader(pShader);
-                        pDevice->SetVertexShader(vShader);
-                        //hr = pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-                        hbDrawPrimitivePostFX.fun();
-                        // if(UsePostFxAA->get() > FusionFixSettings.AntialiasingText.eMO_OFF)
-                        //     PostFxResources.swapbuffers();
-                    }
-
-                    // Anti aliasing
-                    if (IsPostFxAA())
-                    {
-                        ProfilerScope timed(pDevice, kProfPostAA);
-                        // FXAA
-                        if ((UsePostFxAA->get() == FusionFixSettings.AntialiasingText.eFXAA) && PostFxResources.FxaaPS)
-                        {
-                            pDevice->SetPixelShader(PostFxResources.FxaaPS);
-
-                            // pDevice->SetRenderTarget(0, PostFxResources.renderTargetSurf);
-                            pDevice->SetRenderTarget(0, PostFxResources.backBuffer);
-
-                            SetTextureBoth(pDevice, 2, PostFxResources.FullScreenTex_temp2->mD3DTexture);
-                            // SetTextureBoth(pDevice, 2, PostFxResources.textureRead);
-
-                            hr = pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-                            pDevice->SetPixelShader(pShader);
-                        }
-
-                        // SMAA
-                        if (UsePostFxAA->get() == FusionFixSettings.AntialiasingText.eSMAA &&
-                           PostFxResources.SMAA_EdgeDetection && PostFxResources.SMAA_BlendingWeightsCalculation && PostFxResources.SMAA_NeighborhoodBlending &&
-                           PostFxResources.SMAA_EdgeDetectionVS && PostFxResources.SMAA_BlendingWeightsCalculationVS && PostFxResources.SMAA_NeighborhoodBlendingVS &&
-                           PostFxResources.SMAA_areaTex && PostFxResources.SMAA_searchTex && PostFxResources.edgesTex && PostFxResources.blendTex
-                           )
-                        {
-                            // The sampler states of the game's five samplers, each one restored to its own value afterwards
-                            // (one shared value left them all alike before; D3D9on12 rejects such sampler addressing)
-                            static constexpr D3DSAMPLERSTATETYPE smaaSamplerStates[] = {
-                                D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER,
-                                D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_ADDRESSW
-                            };
-                            DWORD oldSamplers[5][std::size(smaaSamplerStates)]{};
-                            bool gotSamplers[5][std::size(smaaSamplerStates)]{};
-                            for (DWORD sampler = 0; sampler < 5; ++sampler)
-                                for (size_t state = 0; state < std::size(smaaSamplerStates); ++state)
-                                    gotSamplers[sampler][state] = SUCCEEDED(pDevice->GetSamplerState(sampler, smaaSamplerStates[state], &oldSamplers[sampler][state]));
-                            DWORD oldSrgbTexture = 0;
-                            DWORD oldSrgbWrite = 0;
-                            auto gotSrgbTexture = SUCCEEDED(pDevice->GetSamplerState(0, D3DSAMP_SRGBTEXTURE, &oldSrgbTexture));
-                            auto gotSrgbWrite = SUCCEEDED(pDevice->GetRenderState(D3DRS_SRGBWRITEENABLE, &oldSrgbWrite));
-
-                            // colorTex / colorGammaTex
-                            pDevice->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-                            pDevice->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-                            pDevice->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_POINT);
-                            pDevice->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-                            pDevice->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-                            pDevice->SetSamplerState(0, D3DSAMP_ADDRESSW, D3DTADDRESS_WRAP);
-
-                            // edgesTex
-                            pDevice->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-                            pDevice->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-                            pDevice->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
-                            pDevice->SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-                            pDevice->SetSamplerState(1, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-                            pDevice->SetSamplerState(1, D3DSAMP_ADDRESSW, D3DTADDRESS_WRAP);
-
-                            // blendTex
-                            pDevice->SetSamplerState(4, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-                            pDevice->SetSamplerState(4, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-                            pDevice->SetSamplerState(4, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
-                            pDevice->SetSamplerState(4, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-                            pDevice->SetSamplerState(4, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-                            pDevice->SetSamplerState(4, D3DSAMP_ADDRESSW, D3DTADDRESS_WRAP);
-
-                            // areaTex
-                            pDevice->SetSamplerState(2, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-                            pDevice->SetSamplerState(2, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-                            pDevice->SetSamplerState(2, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
-                            pDevice->SetSamplerState(2, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-                            pDevice->SetSamplerState(2, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-                            pDevice->SetSamplerState(2, D3DSAMP_ADDRESSW, D3DTADDRESS_CLAMP);
-
-                            // searchTex
-                            pDevice->SetSamplerState(3, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-                            pDevice->SetSamplerState(3, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-                            pDevice->SetSamplerState(3, D3DSAMP_MIPFILTER, D3DTEXF_POINT);
-                            pDevice->SetSamplerState(3, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-                            pDevice->SetSamplerState(3, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-                            pDevice->SetSamplerState(3, D3DSAMP_ADDRESSW, D3DTADDRESS_CLAMP);
-
-                            // SMAA_EdgeDetection
-                            pDevice->SetPixelShader(PostFxResources.SMAA_EdgeDetection);
-                            pDevice->SetVertexShader(PostFxResources.SMAA_EdgeDetectionVS);
-                            pDevice->SetRenderTarget(0, PostFxResources.edgesSurf);
-                            SetTextureBoth(pDevice, 0, PostFxResources.FullScreenTex_temp2->mD3DTexture);
-                            pDevice->Clear(0, 0, D3DCLEAR_TARGET, 0, 0, 0);
-                            pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-
-                            // SMAA_BlendingWeightsCalculation
-                            pDevice->SetPixelShader(PostFxResources.SMAA_BlendingWeightsCalculation);
-                            pDevice->SetVertexShader(PostFxResources.SMAA_BlendingWeightsCalculationVS);
-                            pDevice->SetRenderTarget(0, PostFxResources.blendSurf);
-                            SetTextureBoth(pDevice, 1, PostFxResources.edgesTex->mD3DTexture);
-                            SetTextureBoth(pDevice, 2, PostFxResources.SMAA_areaTex);
-                            SetTextureBoth(pDevice, 3, PostFxResources.SMAA_searchTex);
-                            pDevice->Clear(0, 0, D3DCLEAR_TARGET, 0, 0, 0);
-                            pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-
-                            // SMAA_NeighborhoodBlending
-                            pDevice->SetPixelShader(PostFxResources.SMAA_NeighborhoodBlending);
-                            pDevice->SetVertexShader(PostFxResources.SMAA_NeighborhoodBlendingVS);
-
-                            // pDevice->SetRenderTarget(0, PostFxResources.renderTargetSurf);
-                            pDevice->SetRenderTarget(0, PostFxResources.backBuffer);
-
-                            SetTextureBoth(pDevice, 0, PostFxResources.FullScreenTex_temp2->mD3DTexture);
-                            SetTextureBoth(pDevice, 4, PostFxResources.blendTex->mD3DTexture);
-
-                            pDevice->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, 1);
-                            pDevice->SetRenderState(D3DRS_SRGBWRITEENABLE, 1);
-
-                            pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-
-                            if (gotSrgbTexture)
-                                pDevice->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, oldSrgbTexture);
-                            if (gotSrgbWrite)
-                                pDevice->SetRenderState(D3DRS_SRGBWRITEENABLE, oldSrgbWrite);
-
-                            for (DWORD sampler = 0; sampler < 5; ++sampler)
-                                for (size_t state = 0; state < std::size(smaaSamplerStates); ++state)
-                                    if (gotSamplers[sampler][state])
-                                        pDevice->SetSamplerState(sampler, smaaSamplerStates[state], oldSamplers[sampler][state]);
-
-                            SetTextureBoth(pDevice, 0, PostFxResources.prePostFx[0]);
-                            SetTextureBoth(pDevice, 1, PostFxResources.prePostFx[1]);
-                            SetTextureBoth(pDevice, 2, PostFxResources.FullScreenTex_temp2->mD3DTexture);
-                            SetTextureBoth(pDevice, 3, PostFxResources.prePostFx[3]);
-                            SetTextureBoth(pDevice, 4, PostFxResources.prePostFx[4]);
-                            pDevice->SetPixelShader(pShader);
-                            pDevice->SetVertexShader(vShader);
-                        }
-                    }
-
-                    if (sharpenNow)
-                        ApplySharpening(pDevice, pShader, vShader, sharpenFromTemp2);
-                    FrameGeneration::CaptureHudLess(pDevice, PostFxResources.backBuffer);
-
-                    for (int i = 0; i < PostfxTextureCount; i++)
-                    {
-                        SetTextureBoth(pDevice, i, PostFxResources.prePostFx[i]);
-                        pDevice->SetSamplerState(i, D3DSAMP_MAGFILTER, PostFxResources.Samplers[i]);
-                        SAFE_RELEASE(PostFxResources.prePostFx[i]);
-                    }
-                    return S_OK;
-                }
-
-                for (int i = 0; i < PostfxTextureCount; i++)
-                {
-                    SetTextureBoth(pDevice, i, PostFxResources.prePostFx[i]);
-                    pDevice->SetSamplerState(i, D3DSAMP_MAGFILTER, PostFxResources.Samplers[i]);
-                    SAFE_RELEASE(PostFxResources.prePostFx[i]);
-                }
-                return S_FALSE;
+                bool restored = targets.Restore();
+                restored &= shaders.Restore();
+                restored &= samplers.Restore();
+                if (restored) hbDrawPrimitivePostFX.fun();
+                return;
             }
+            device->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 0, 0);
+            hbDrawPrimitivePostFX.fun();
         }
 
-        for (int i = 0; i < PostfxTextureCount; i++)
+        bool onBackBuffer = !intermediate;
+        if (aa)
         {
-            SetTextureBoth(pDevice, i, PostFxResources.prePostFx[i]);
-            pDevice->SetSamplerState(i, D3DSAMP_MAGFILTER, PostFxResources.Samplers[i]);
-            SAFE_RELEASE(PostFxResources.prePostFx[i]);
+            ProfilerScope antiAliasing(device, kProfPostAA);
+            onBackBuffer = useSMAA ? DrawSMAA(device, color, edges, blend, backBuffer) :
+                DrawPostPass(device, R.FxaaPS, backBuffer, 2, color.texture);
         }
-        return S_FALSE;
+        // AA sampled the surface that will receive the copy for sharpening.
+        if (color && sharpen && (!aa || (onBackBuffer && SetTextureBoth(device, useSMAA ? 0 : 2, nullptr))))
+        {
+            const bool sharpened = ApplySharpening(device, shaders.vs, color.texture, color.surface, backBuffer, !aa);
+            onBackBuffer |= sharpened;
+        }
+        // If a final pass fails after the game drew offscreen, preserve the
+        // unfiltered frame for both display and frame generation.
+        if (!onBackBuffer && FAILED(device->StretchRect(color.surface, nullptr, backBuffer, nullptr, D3DTEXF_NONE)))
+            return;
+        FrameGeneration::CaptureHudLess(device, backBuffer);
     }
 
-    // Which part of the game's lighting is being drawn, for the profiler: 0 none, 1 the sun and
-    // ambient, 2 the lamps, 3 the light shafts. It only moves on, so a part the game skips leaves
-    // the one before running, and 0 closes whatever is open.
     static inline int nLightingStage = 0;
     static void SetLightingStage(IDirect3DDevice9* pDevice, int stage)
     {
@@ -1905,7 +1623,7 @@ private:
     }
 
     // Temporal anti-aliasing resolves the scene before the game computes bloom from it, which would otherwise
-    // follow the jitter. The result goes back into the scene copy that the game and PostFx3 read.
+    // follow the jitter. The result goes back into the scene copy read by the post-processing passes.
     static void ResolveScene()
     {
         // With the render scale UpscaleScene did it, on the scene at the render size

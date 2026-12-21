@@ -1,52 +1,20 @@
 module;
 
 #include <common.hxx>
-#include <d3dx9tex.h>
 #include <algorithm>
-#include <bit>
-#include <cmath>
-#include <cstdarg>
-#include <cstdio>
-#include <cstring>
-#include <mutex>
-#include <random>
-#include <regex>
-#include <array>
-#include <atomic>
-#include <chrono>
-#include <filesystem>
-#include <vector>
-#include <unordered_map>
-#include "FusionLog.hpp"
+#include <iterator>
 
 export module sharpening;
 
 import common;
 import comvars;
-import d3dx9_43;
-import framegeneration;
-import framehistory;
 import hdr;
-import natives;
 import settings;
-import shaders;
-import renderscale;
-import renderskip;
-import temporal;
-import upscaler;
 import postfxprofiler;
 import postfxresources;
 import screenquad;
-import ssrtrace;
-import postfxpass;
+import postfxstate;
 
-#ifndef SAFE_RELEASE
-#define SAFE_RELEASE(p) { if (p) { (p)->Release(); (p)=NULL; } }
-#endif
-
-using RageDirect3DDevice9::RealDevice;
-using RageDirect3DDevice9::SetTextureBoth;
-using RageDirect3DDevice9::SetSamplerStateBoth;
 using namespace PostFxProfiler;
 using namespace PostFxPass;
 
@@ -55,8 +23,7 @@ using namespace PostFxPass;
 export bool IsSharpeningActive()
 {
     static auto sharpening = FusionFixSettings.GetRef("PREF_SHARPENING");
-    auto& R = PostFxResources;
-    return sharpening && sharpening->get() > 0 && R.CAS_PS && R.backBuffer && R.FullScreenTex_temp2 && R.FullScreenSurface_temp2;
+    return sharpening && sharpening->get() > 0 && PostFxResources.CAS_PS;
 }
 
 // Low, medium and high; the peak CAS weighs the neighbours with is -1 / lerp(8, 5, sharpness).
@@ -123,45 +90,23 @@ export bool SharpenShownFrame(IDirect3DDevice9* device, IDirect3DTexture9* frame
         SUCCEEDED(ScreenQuad::Full(w, h).Draw(device));
 }
 
-// Sharpening (CAS.hlsl) of the finished frame, after anti-aliasing and before the HUD, from
-// FullScreenTex_temp2 into the back buffer. Without anti-aliasing of its own the game's post
-// processing drew the frame there already (inTemp2); after FXAA or SMAA, which read it from
-// there, the frame is copied into it.
-export void ApplySharpening(IDirect3DDevice9* pDevice, IDirect3DPixelShader9* pShader, IDirect3DVertexShader9* vShader, bool inTemp2)
+// NewPostFX owns the shaders, targets and sampler snapshot for this chain.
+// Without AA the game's draw already put the unsharpened frame in the scratch texture.
+export bool ApplySharpening(IDirect3DDevice9* device, IDirect3DVertexShader9* vs, IDirect3DTexture9* scratch,
+    IDirect3DSurface9* scratchSurface, IDirect3DSurface9* backBuffer, bool inScratch)
 {
-    auto& R = PostFxResources;
-    ProfilerScope timed(pDevice, kProfPostSharpen);
-    if (!inTemp2 && FAILED(pDevice->StretchRect(R.backBuffer, nullptr, R.FullScreenSurface_temp2, nullptr, D3DTEXF_NONE)))
-        return;
+    ProfilerScope timed(device, kProfPostSharpen);
+    if (!inScratch && FAILED(device->StretchRect(backBuffer, nullptr, scratchSurface, nullptr, D3DTEXF_NONE)))
+        return false;
 
+    // c200 is shared with GGX lighting.
+    SavedPixelConstants<200, 1> constants(device);
+    static constexpr RenderStateValue states[] = { { D3DRS_SRGBWRITEENABLE, FALSE } };
+    AppliedRenderStates linear(device, states);
     const float params[4] = { SharpeningPeak(), 0.0f, 0.0f, 0.0f };
-
-    static constexpr D3DSAMPLERSTATETYPE kStates[] = { D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_SRGBTEXTURE };
-    static constexpr DWORD kValues[] = { D3DTEXF_POINT, D3DTEXF_POINT, D3DTEXF_NONE, D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, FALSE };
-    DWORD saved[std::size(kStates)] = {};
-    for (size_t i = 0; i < std::size(kStates); ++i)
-    {
-        pDevice->GetSamplerState(2, kStates[i], &saved[i]);
-        pDevice->SetSamplerState(2, kStates[i], kValues[i]);
-    }
-    DWORD srgbWrite = FALSE;
-    pDevice->GetRenderState(D3DRS_SRGBWRITEENABLE, &srgbWrite);
-    pDevice->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
-
-    // c200 is also the GGX lights' (BindLightingInputs): lights drawn before it is set again would read the peak
-    float savedParams[4] = {};
-    pDevice->GetPixelShaderConstantF(200, savedParams, 1);
-
-    pDevice->SetRenderTarget(0, R.backBuffer);
-    SetTextureBoth(pDevice, 2, R.FullScreenTex_temp2->mD3DTexture);
-    pDevice->SetPixelShaderConstantF(200, params, 1);
-    pDevice->SetPixelShader(R.CAS_PS);
-    pDevice->SetVertexShader(vShader);
-    pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-
-    pDevice->SetPixelShaderConstantF(200, savedParams, 1);
-    pDevice->SetRenderState(D3DRS_SRGBWRITEENABLE, srgbWrite);
-    for (size_t i = 0; i < std::size(kStates); ++i)
-        pDevice->SetSamplerState(2, kStates[i], saved[i]);
-    pDevice->SetPixelShader(pShader);
+    return constants.saved && linear && SUCCEEDED(device->SetRenderTarget(0, backBuffer)) &&
+        BindDataSampler(device, 2, scratch, D3DTEXF_POINT) &&
+        RageDirect3DDevice9::SetPixelConstantsBoth(device, 200, params, 1) &&
+        SUCCEEDED(device->SetPixelShader(PostFxResources.CAS_PS)) && SUCCEEDED(device->SetVertexShader(vs)) &&
+        SUCCEEDED(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2));
 }
