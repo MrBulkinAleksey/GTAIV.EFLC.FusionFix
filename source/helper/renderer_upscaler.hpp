@@ -57,6 +57,7 @@ namespace RenderScene::DX12
     };
 
     using RenderScene::RenderDimensions;
+    using RenderScene::JitterPhaseCount;
     using RenderScene::JitterSample;
     using RenderScene::HaltonSequence;
 
@@ -85,14 +86,6 @@ namespace RenderScene::DX12
             (std::min)(displayWidth, roundEven(float(displayWidth) / factor)),
             (std::min)(displayHeight, roundEven(float(displayHeight) / factor))
         };
-    }
-
-    inline uint32_t JitterPhaseCount(uint32_t renderWidth, uint32_t displayWidth)
-    {
-        if (!renderWidth || !displayWidth) return 8u;
-        const float ratio = float(displayWidth) / float(renderWidth);
-        const float phases = std::ceil(8.0f * ratio * ratio);
-        return phases >= float(UINT32_MAX) ? UINT32_MAX : (std::max)(8u, static_cast<uint32_t>(phases));
     }
 
     inline JitterSample HaltonJitter(uint32_t frameIndex, uint32_t renderWidth, uint32_t displayWidth)

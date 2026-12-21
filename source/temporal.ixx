@@ -535,7 +535,6 @@ public:
     static inline std::atomic<uint32_t> ResolveFrame = 0;   // SceneFrame of the last resolve
     static inline std::atomic<uint32_t> PresentFrame = 1;   // every frame, a scene drawn or not; 0 is "never"
     static inline std::atomic<uint32_t> ResolvePresent = 0; // PresentFrame of the last resolve
-    static inline uint32_t JitterCounter = 0;
 
     static bool IsJitterActive()
     {
@@ -618,18 +617,17 @@ public:
             phases = std::max(phases, 32u);
         else if (mode == TemporalAA::Mode::FSR)
             phases = std::max(phases, 16u);
-        // NVIDIA's rule for a lower render size: 8 phases per output pixel area of a rendered pixel
         if (RenderScale::IsActive())
         {
-            auto scale = RenderScale::GetScale();
-            if (!(scale > 0.0f) || !std::isfinite(scale))
+            const auto render = RenderScale::GetRenderWidth();
+            const auto display = RenderScale::GetDisplayWidth();
+            if (!render || !display)
                 return hbSetCameraPerspective.fun(_this, edx, viewport, fov, aspect, nearClip, farClip);
-            phases = std::max(phases, static_cast<uint32_t>(std::ceil(8.0f / (scale * scale))));
+            phases = std::max(phases, RenderScene::JitterPhaseCount(render, display));
         }
-        // One step of the sequence per game frame. A counter of the calls advanced twice per frame (both camera
-        // viewports): every frame got an odd index, and Halton(odd, 2) >= 0.5, so all samples were in the same half
-        // of the pixel horizontally.
-        auto frame = CTimer::m_frameCount ? *CTimer::m_frameCount : JitterCounter++;
+        // Both camera viewports must see the same phase. Advancing on
+        // each Perspective call can skip half the horizontal Halton samples.
+        const auto frame = CTimer::m_frameCount ? *CTimer::m_frameCount : PresentFrame.load();
         const auto [jitterX, jitterY] = RenderScene::TemporalJitter(frame, phases);
 
         // Perspective() copies these projection offsets into P[2][0] and P[2][1]. With P[2][3] = -1 the

@@ -4421,6 +4421,21 @@ TEST(light_volume_depth_handles_cones_crossing_the_camera)
     CHECK(!RS::LightDepthExtent(std::numeric_limits<float>::quiet_NaN(), 1.f).CanInterpolate(nearClip, farClip));
 }
 
+TEST(temporal_jitter_phases_follow_the_active_width_and_round_up_once)
+{
+    using RS::JitterPhaseCount;
+    CHECK(JitterPhaseCount(0,1280) == 8u);
+    CHECK(JitterPhaseCount(1280,0) == 8u);
+    CHECK(JitterPhaseCount(1280,1280) == 8u);
+    CHECK(JitterPhaseCount(1920,1280) == 8u);
+    CHECK(JitterPhaseCount(1280,1920) == 18u);
+    CHECK(JitterPhaseCount(853,1280) == 19u);
+    CHECK(JitterPhaseCount(854,1280) == 18u);
+    CHECK(JitterPhaseCount(640,1280) == 32u);
+    CHECK(JitterPhaseCount(640,1920) == 72u);
+    CHECK(JitterPhaseCount(1,UINT32_MAX) == UINT32_MAX);
+}
+
 TEST(temporal_jitter_cycles_from_one_and_preserves_long_sequences)
 {
     CHECK(RS::HaltonSequence(1,0) == 0.f);

@@ -58,6 +58,16 @@ namespace RenderScene
         }
     };
 
+    // Eight phases per output pixel area covered by a render pixel.
+    // Square the integer extents before dividing so exact phase boundaries
+    // agree between the game camera and standalone upscaler hosts.
+    inline uint32_t JitterPhaseCount(uint32_t renderWidth, uint32_t displayWidth)
+    {
+        if (!renderWidth || displayWidth <= renderWidth) return 8u;
+        const double phases = std::ceil((8.0 * displayWidth * displayWidth) / (double(renderWidth) * renderWidth));
+        return phases >= double(UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(phases);
+    }
+
     struct JitterSample
     {
         float x = 0.f;
