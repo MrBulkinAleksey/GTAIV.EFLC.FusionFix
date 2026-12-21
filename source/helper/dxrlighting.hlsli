@@ -42,7 +42,8 @@ bool LoadLightingReceiver(uint2 cell, bool directOnly, out LightingReceiver r)
     return r.fade > 0.0;
 }
 
-RWStructuredBuffer<DirectLighting> directLighting : register(u39);
+RWStructuredBuffer<SunLighting> sunLighting : register(u39);
+RWStructuredBuffer<LocalLighting> localLighting : register(u40);
 
 uint ShadowSeed(uint2 pixel)
 {
@@ -111,10 +112,10 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
             shadowBlockers[sunSlot] = UpdateSunKey(high,sunHint);
     }
     uint index = ReceiverIndex(id.xy);
-    directLighting[index].windowAbsorption = windowAbsorption;
-    directLighting[index].sunShadow = sunShadow;
-    directLighting[index].building = building ? 1u : 0u;
-    directLighting[index].shadowState = shadowState;
+    sunLighting[index].windowAbsorption = windowAbsorption;
+    sunLighting[index].sunShadow = sunShadow;
+    sunLighting[index].building = building ? 1u : 0u;
+    if (passOptions.w & LocalShadowPass) sunLighting[index].shadowState = shadowState;
 }
 
 [numthreads(8, 8, 1)]
@@ -132,7 +133,7 @@ void TraceLocalShadows(uint3 id : SV_DispatchThreadID)
     // part of the shared high word, including on the first frame of a cut.
     uint index = ReceiverIndex(id.xy);
     uint shadowState;
-    if (passOptions.w & SunShadowPass) shadowState = directLighting[index].shadowState;
+    if (passOptions.w & SunShadowPass) shadowState = sunLighting[index].shadowState;
     else shadowState = ShadowSeed(r.pixel);
     uint2 oldKeys = 0u;
     if (blockerCount && (reuseBlockers || (passOptions.w & SunShadowPass)))
@@ -147,8 +148,8 @@ void TraceLocalShadows(uint3 id : SV_DispatchThreadID)
         if (low != oldKeys.x) shadowBlockers[slot] = low;
         if (high != oldKeys.y) shadowBlockers[sunSlot] = high;
     }
-    directLighting[index].localOcclusion = occlusion;
-    directLighting[index].shop = shop;
+    localLighting[index].localOcclusion = occlusion;
+    localLighting[index].shop = shop;
 }
 
 bool WriteLightingSample(uint3 id)
@@ -185,16 +186,16 @@ bool WriteLightingSample(uint3 id)
     bool building = false;
     if (passOptions.w & SunShadowPass)
     {
-        windowAbsorption = directLighting[index].windowAbsorption;
-        sunShadow = directLighting[index].sunShadow;
-        building = directLighting[index].building != 0u;
+        windowAbsorption = sunLighting[index].windowAbsorption;
+        sunShadow = sunLighting[index].sunShadow;
+        building = sunLighting[index].building != 0u;
     }
     StorefrontLighting shop = (StorefrontLighting)0;
     float4 occlusion = 0.0;
     if (passOptions.w & LocalShadowPass)
     {
-        occlusion.rgb = directLighting[index].localOcclusion;
-        shop = directLighting[index].shop;
+        occlusion.rgb = localLighting[index].localOcclusion;
+        shop = localLighting[index].shop;
     }
 
     float3 indirect = 0.0;

@@ -1584,7 +1584,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
         static constexpr UINT SrvCount = 33;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 40;
+        static constexpr UINT UavCount = 41;
         static constexpr UINT BindlessBase = UavBase + UavCount;
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
@@ -1763,7 +1763,7 @@ namespace DxrReflections
         bool blockersValid = false, blockersFailed = false;
         ComPtr<ID3D12Resource> previousLighting, lightingSurface, previousSurface;
         ComPtr<ID3D12Resource> giReservoirs, oldGiReservoirs;
-        ComPtr<ID3D12Resource> receivers, directLighting;
+        ComPtr<ID3D12Resource> receivers, sunLighting, localLighting;
         bool receiverFailed = false;
         ComPtr<ID3D12Resource> receiverMaterials;
         bool materialsFailed = false, lastReceiverMaterials = false;
@@ -1869,31 +1869,27 @@ namespace DxrReflections
             flags &= ~(unavailable & shadows);
             const auto passes = SurfaceShadowPasses(flags, sunIntensity);
             if (!passes) return true;
-            if (!directLighting)
+            // Request both pipelines on the first poll. Each pass owns
+            // its scratch, so one failed allocation leaves the other usable.
+            bool ready = true;
+            auto queue = [&](uint32_t mask, auto& target, const char* name, const auto& code,
+                             ComPtr<ID3D12Resource>& scratch, UINT stride)
             {
                 try
                 {
-                    const uint64_t bytes = uint64_t(ReceiverCells(texWidth,texHeight)) * sizeof(DirectLighting);
-                    if (bytes > UINT32_MAX) throw std::runtime_error("direct lighting buffer too large");
-                    directLighting = MakeBuffer(UINT(bytes));
-                    log("DXR direct lighting buffer %.1f MiB", double(bytes)/1048576.0);
+                    if (!Pipeline(target, log, name, code))
+                    {
+                        ready = false;
+                        return;
+                    }
+                    if (!scratch)
+                    {
+                        const uint64_t bytes = uint64_t(ReceiverCells(texWidth,texHeight)) * stride;
+                        if (bytes > UINT32_MAX) throw std::runtime_error("direct lighting buffer too large");
+                        scratch = MakeBuffer(UINT(bytes));
+                        log("DXR %s buffer %.1f MiB", name, double(bytes)/1048576.0);
+                    }
                 }
-                catch (const std::exception& ex)
-                {
-                    if (FAILED(device->GetDeviceRemovedReason())) throw;
-                    unavailable |= shadows;
-                    flags &= ~shadows;
-                    log("DXR direct shadows disabled for this size: %s", ex.what());
-                    return true;
-                }
-            }
-
-            // Queue every requested pass on the first poll. Keep a working
-            // device usable if the driver rejects just one shadow pipeline.
-            bool ready = true;
-            auto queue = [&](uint32_t mask, auto& target, const char* name, const auto& code)
-            {
-                try { ready &= Pipeline(target, log, name, code); }
                 catch (const std::exception& ex)
                 {
                     if (FAILED(device->GetDeviceRemovedReason())) throw;
@@ -1902,8 +1898,10 @@ namespace DxrReflections
                     log("DXR %s disabled: %s", name, ex.what());
                 }
             };
-            if (passes & SunShadowPass) queue(F::SunShadows, psoSunShadows, "TraceSunShadows", DxrTraceSunShadowsShader);
-            if (passes & LocalShadowPass) queue(local, psoLocalShadows, "TraceLocalShadows", DxrTraceLocalShadowsShader);
+            if (passes & SunShadowPass)
+                queue(F::SunShadows, psoSunShadows, "TraceSunShadows", DxrTraceSunShadowsShader, sunLighting, sizeof(SunLighting));
+            if (passes & LocalShadowPass)
+                queue(local, psoLocalShadows, "TraceLocalShadows", DxrTraceLocalShadowsShader, localLighting, sizeof(LocalLighting));
             return ready;
         }
 
@@ -2449,7 +2447,8 @@ namespace DxrReflections
             giReservoirs.Reset();
             oldGiReservoirs.Reset();
             receivers.Reset();
-            directLighting.Reset();
+            sunLighting.Reset();
+            localLighting.Reset();
             receiverFailed = false;
             giFailed = lastGi = false;
             unavailable = 0;
@@ -2651,7 +2650,8 @@ namespace DxrReflections
             bufferView(36, gbuffer.Get(), sizeof(uint32_t));
             bufferView(37, layerHistory.Get(), MirrorStride);
             bufferView(38, receiverMaterials.Get());
-            bufferView(39, directLighting.Get(), sizeof(DirectLighting));
+            bufferView(39, sunLighting.Get(), sizeof(SunLighting));
+            bufferView(40, localLighting.Get(), sizeof(LocalLighting));
             bufferView(32, fogCells.Get(), 16);
             bufferView(33, oldFogCells.Get(), 16);
             bufferView(12, dispatchArgs.Get());

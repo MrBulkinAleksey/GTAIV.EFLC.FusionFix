@@ -1276,7 +1276,9 @@ TEST(scene_direct_lighting_only_reads_dispatched_shadow_passes)
     CHECK(SurfaceShadowPasses(SurfaceLightingFlags(both | F::DiffuseGI,false,false),1.f) ==
         (SunShadowPass | LocalShadowPass));
     CHECK(ReceiverCells(1280,800) * sizeof(PreparedReceiver) == 9216000u);
-    CHECK(ReceiverCells(1280,800) * sizeof(DirectLighting) == 20480000u);
+    CHECK(ReceiverCells(1280,800) * sizeof(SunLighting) == 6144000u);
+    CHECK(ReceiverCells(1280,800) * sizeof(LocalLighting) == 14336000u);
+    CHECK(ReceiverCells(1279,801) == 640u * 401u);
     CHECK(ReceiverCells(1279,799) == ReceiverCells(1280,800));
 }
 
