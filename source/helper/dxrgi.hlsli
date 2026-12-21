@@ -377,12 +377,12 @@ bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
     bool valid;
     float3 relative = RelativeWorldAt(int2(pixel),valid);
     float dist = length(relative);
-    if (!valid || dist >= 100.0 - 40.0 * budgetPressure) return false;
+    if (!valid || dist >= LightingRange(budgetPressure)) return false;
     const float3 n = ReceiverNormal(packed,FacingGBufferNormal(int2(pixel),relative));
     const bool reuse = CanReuseLighting(cell, pixel, relative, dist, n);
     if (!reuse)
     {
-        float3 origin = EyePosition() + (relative + n * max(0.035,dist*0.001));
+        float3 origin = LightingOrigin(relative,n,dist);
         ray = DiffuseRay(cell,origin,n);
     }
     if (!(qualityFlags & DisablePreparedReceivers))

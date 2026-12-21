@@ -1,8 +1,11 @@
-uint FlashWordMask(float3 relativePos)
+uint FlashWordMask(float3 relativePos, float distanceToEye, out uint cellBase)
 {
-    if (!flashWords || !(flags & FlagLocalShadows)) return 0u;
+    cellBase = ~0u;
+    if (!flashWords || !(flags & FlagLocalShadows) || distanceToEye >= LightingRange(budgetPressure)) return 0u;
     const LightIterator grid = BeginLights(EyePosition() + relativePos);
-    if (!grid.inGrid || (disabledOptimizations & DisableSparseLights)) return flashWords;
+    if (!grid.inGrid) return flashWords;
+    cellBase = grid.cellBase;
+    if (disabledOptimizations & DisableSparseLights) return flashWords;
     // This byte is built alongside the exact light masks.
     uint cell = grid.cellBase >> 1u;
     return (windowMasks[cell >> 2u][cell & 3u] >> 16u) & 255u;
@@ -10,14 +13,13 @@ uint FlashWordMask(float3 relativePos)
 
 // The native HDR buffer already contains the flashes. Estimate their share per
 // channel and remove only the blocked fraction, outside the temporal filter.
-float3 FlashShadow(float3 relativePos, float3 n, float3 tint, float3 source, float3 headroom, uint words)
+float3 FlashShadow(float3 relativePos, float distanceToEye, float3 n, float3 tint, float3 source,
+    float3 headroom, uint words, uint cellBase)
 {
     const float3 position = EyePosition() + relativePos;
-    const LightIterator grid = BeginLights(position);
-    const float distanceToEye = length(relativePos);
-    const float fade = 1.0 - smoothstep(65.0 - 30.0 * budgetPressure, 100.0 - 40.0 * budgetPressure, distanceToEye);
+    const float fade = LightingFade(distanceToEye);
     if (fade <= 0.0) return 0.0;
-    const float3 origin = EyePosition() + (relativePos + n * max(0.035, distanceToEye * 0.001));
+    const float3 origin = LightingOrigin(relativePos,n,distanceToEye);
     float3 incident = 0.0, blocked = 0.0;
     [loop]
     while (words != 0u)
@@ -25,7 +27,7 @@ float3 FlashShadow(float3 relativePos, float3 n, float3 tint, float3 source, flo
         const uint word = firstbitlow(words);
         words &= words - 1u;
         uint mask = flashMasks[word >> 2][word & 3u];
-        if (grid.inGrid) mask &= lightMasks[grid.cellBase + (word >> 2)][word & 3u];
+        if (cellBase != ~0u) mask &= lightMasks[cellBase + (word >> 2)][word & 3u];
         [loop]
         while (mask != 0u)
         {
@@ -274,7 +276,8 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     }
     const uint ownerBit = 1u << ((home.x & 3u) + 4u * (home.y & 3u));
     const uint activity = tiled ? resolveActivity & (ownerBit | (ownerBit << 16u)) : 0xffffffffu;
-    const uint flashes = FlashWordMask(relativePos);
+    uint flashCell;
+    const uint flashes = FlashWordMask(relativePos,reach,flashCell);
     // Flashes use full-resolution receivers even on empty half-res tiles.
     const bool shade = surface && (activity || flashes);
     if (!shade && historyOwner) previousLighting[home] = 0.0;
@@ -456,7 +459,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         shadowable = max(0.0, source.rgb - tint * ambientColor * ambientScale * 0.85);
     float3 flashShadow = 0.0;
     if (flashes)
-        flashShadow = FlashShadow(relativePos, n, tint, source.rgb, max(0.0, shadowable), flashes);
+        flashShadow = FlashShadow(relativePos, reach, n, tint, source.rgb, max(0.0, shadowable), flashes, flashCell);
     // Signed storefront corrections share the bilateral lighting resolve. Never
     // remove ambient light or energy already taken by flash and generic shadows.
     const float3 shadow = saturate(correction.w + occlusion.rgb);

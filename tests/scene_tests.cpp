@@ -3713,10 +3713,21 @@ TEST(scene_stable_lighting_extension_respects_both_frames_and_camera_travel)
 {
     using DxrReflections::LightingReuseDistance;
     CHECK(LightingReuseDistance(0.f,0.f,0.f) == 50.f);
-    CHECK(LightingReuseDistance(1.f,0.f,0.f) == 35.f);
-    CHECK(LightingReuseDistance(0.f,1.f,0.f) == 35.f);
+    CHECK(LightingReuseDistance(1.f,0.f,0.f) == 34.f);
+    CHECK(LightingReuseDistance(0.f,1.f,0.f) == 34.f);
+    CHECK(LightingReuseDistance(1.f,1.f,9.f) == 31.f);
+    CHECK(LightingReuseDistance(0.f,1.f,1600.f) == 0.f);
     CHECK(LightingReuseDistance(0.f,0.5f,9.f) == 46.f);
-    CHECK(LightingReuseDistance(0.f,0.f,1024.f) == 35.f);
+    CHECK(LightingReuseDistance(0.f,0.f,1024.f) == 32.f);
+    for (float current : {0.f,0.5f,1.f})
+        for (float prior : {0.f,0.5f,1.f})
+            for (float travel : {0.f,0.25f,1.f,5.f,20.f,40.f})
+            {
+                const float end = LightingReuseDistance(current,prior,travel*travel);
+                CHECK(end >= 0.f && end <= 50.f);
+                CHECK(end + 1.f <= DxrReflections::LightingFadeStart(current));
+                CHECK(!end || end + travel + 1.f <= DxrReflections::LightingFadeStart(prior));
+            }
 }
 
 TEST(scene_emitter_outliers_need_independent_neighbours_on_thin_receivers)

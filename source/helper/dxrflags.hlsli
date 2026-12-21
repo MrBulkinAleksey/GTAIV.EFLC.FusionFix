@@ -700,11 +700,16 @@ DXR_SHARED float ReceiverTolerance(float distanceToEye)
     return radius < 0.025f ? 0.025f : radius > 0.15f ? 0.15f : radius;
 }
 
+// Both the classifier and the history budget must follow the same
+// distance ramp as fresh lighting, including full-resolution flashes.
+DXR_SHARED float LightingFadeStart(float pressure) { return 65.0f - 30.0f * pressure; }
+DXR_SHARED float LightingRange(float pressure) { return 100.0f - 40.0f * pressure; }
+
 DXR_SHARED DXR_UINT ReceiverMask(float distanceToEye, float pressure, bool reflection, bool lighting)
 {
     if (!(distanceToEye > 0.01f)) return 0u;
     return (reflection && distanceToEye < 45.0f ? ReflectSurface : 0u) |
-           (lighting && distanceToEye < 100.0f - 40.0f * pressure ? LightSurface : 0u);
+           (lighting && distanceToEye < LightingRange(pressure) ? LightSurface : 0u);
 }
 
 // Bound the reflection gloss before reading depth, normals or material ID.

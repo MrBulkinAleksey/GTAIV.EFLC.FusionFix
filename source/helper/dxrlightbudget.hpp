@@ -127,12 +127,12 @@ namespace DxrReflections
         }
     };
 
-    // One metre of slack for the rotating receiver and depth tolerance.
-    // Preserve the original 35 m limit at maximum pressure.
+    // Copy only unfaded samples. Leave a metre for receiver rotation
+    // and depth tolerance, even when the previous camera was farther away.
     inline float LightingReuseDistance(float pressure, float previousPressure, float travelSquared)
     {
-        const float previous = 65.f - 30.f * previousPressure - std::sqrt(travelSquared);
-        return std::clamp((std::min)(previous,65.f - 30.f * pressure) - 1.f,35.f,50.f);
+        const float previous = LightingFadeStart(previousPressure) - std::sqrt(travelSquared);
+        return std::clamp((std::min)(previous,LightingFadeStart(pressure)) - 1.f,0.f,50.f);
     }
 
     // Sparse cells index the submission, dense cells index the tree permutation.

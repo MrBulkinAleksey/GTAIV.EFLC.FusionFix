@@ -37,8 +37,8 @@ bool LoadLightingReceiver(uint2 cell, bool directOnly, out LightingReceiver r)
         r.n = ReceiverNormal(packed,FacingGBufferNormal(int2(r.pixel),r.relative));
     }
     r.distanceToEye = length(r.relative);
-    r.fade = 1.0 - smoothstep(65.0 - 30.0 * budgetPressure, 100.0 - 40.0 * budgetPressure, r.distanceToEye);
-    r.origin = EyePosition() + (r.relative + r.n * max(0.035, r.distanceToEye * 0.001));
+    r.fade = LightingFade(r.distanceToEye);
+    r.origin = LightingOrigin(r.relative,r.n,r.distanceToEye);
     return r.fade > 0.0;
 }
 
