@@ -31,6 +31,27 @@ namespace GtaIV
         constexpr bool operator==(const MotionStream&) const = default;
     };
 
+    // Append-only pose pools keep offsets stable across reallocations.
+    // Discard the result at the end of each capture, before the pools swap.
+    class MotionPoseComparison
+    {
+        int32_t current = -1, previous = -1;
+        bool changed = false;
+
+    public:
+        template<class Compare>
+        bool Changed(int32_t now, int32_t prior, Compare compare)
+        {
+            if (current != now || previous != prior)
+            {
+                changed = compare();
+                current = now;
+                previous = prior;
+            }
+            return changed;
+        }
+    };
+
     struct WheelPose
     {
         // Four transform rows, two optional tyre deformation parameters,

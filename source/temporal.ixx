@@ -912,6 +912,7 @@ public:
     static inline std::unordered_map<void*, EntityRecord> EntitiesPrevious;
     static inline std::vector<float> BonesCurrent;
     static inline std::vector<float> BonesPrevious;
+    static inline GtaIV::MotionPoseComparison PoseComparison;
     static inline std::vector<GtaIV::WheelPose> WheelsCurrent, WheelsPrevious;
 
     // Track the state touched by replay while recording each draw. Motion
@@ -999,6 +1000,7 @@ public:
     static void EndCaptureCleanup()
     {
         Captures.Clear();
+        PoseComparison = {};
         EntityStack.clear();
         SAFE_RELEASE(SceneDepthSurface);
     }
@@ -1210,7 +1212,10 @@ public:
         const bool worldMoved = previous && std::memcmp(previous->World, draw.World, sizeof(draw.World)) != 0;
         const float* prior = previous && declInfo.Skinned && bSkinnedMotionVectors && bVertexTextureSupported
             ? PreviousBones(*previous) : nullptr;
-        const bool poseMoved = prior && std::memcmp(prior, &BonesCurrent[draw.Bones], BoneFloats * sizeof(float)) != 0;
+        const bool poseMoved = prior && PoseComparison.Changed(draw.Bones, previous->Bones, [&]
+        {
+            return std::memcmp(prior, &BonesCurrent[draw.Bones], BoneFloats * sizeof(float)) != 0;
+        });
         const bool wheelMoved = previous && draw.Wheel >= 0 && WheelsCurrent[draw.Wheel].Changed(WheelsPrevious[previous->Wheel]);
         const bool moved = worldMoved || poseMoved || wheelMoved;
         if (!moved && !shadow)

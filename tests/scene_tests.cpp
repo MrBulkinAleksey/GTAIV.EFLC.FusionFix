@@ -140,6 +140,24 @@ TEST(cascade_reuse_checks_the_far_edge_even_when_the_centre_matches)
     CHECK(!drawn.Fits(current, camera, 256, 2048, texels, depth));
 }
 
+TEST(object_motion_reuses_only_the_same_palette_pair_within_one_capture)
+{
+    GtaIV::MotionPoseComparison poses;
+    int calls = 0;
+    bool moved = true;
+    auto compare = [&] { ++calls; return moved; };
+    CHECK(poses.Changed(0, 0, compare));
+    CHECK(poses.Changed(0, 0, compare) && calls == 1);
+    moved = false;
+    CHECK(!poses.Changed(0, 576, compare));
+    CHECK(!poses.Changed(0, 576, compare) && calls == 2);
+    moved = true;
+    CHECK(poses.Changed(576, 576, compare) && calls == 3);
+    poses = {};
+    moved = false;
+    CHECK(!poses.Changed(576, 576, compare) && calls == 4);
+}
+
 TEST(object_motion_matches_the_addressed_positions_and_topology)
 {
     using Stream = GtaIV::MotionStream;
