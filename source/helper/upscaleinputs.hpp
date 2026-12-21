@@ -183,8 +183,8 @@ class UpscaleInputs
 
     void RetireLighting()
     {
-        // Each Dispatch follows its own direct BeginFrame, including a
-        // spatial retry. A full ring has waited on every older allocator.
+        // Count at most once per direct BeginFrame, including a spatial
+        // retry. A full ring has waited on every older allocator.
         // Generate never samples these textures. Mark unused pages stale
         // even if the next allocation reuses the same address and parity.
         constexpr UINT idleLimit = 60;
@@ -393,6 +393,15 @@ public:
         }
     }
 
+    void SkipShadowMotion()
+    {
+        // Enhanced inputs still use the history for upscaling during a
+        // generation gap. Only the dedicated path is idle in that case.
+        if (prepare || !shadowMotion) return;
+        DiscardHistory();
+        RetireLighting();
+    }
+
     void RefineShadowMotion(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame,
         const RenderScene::FrameData* view, bool reset)
     {
@@ -401,8 +410,7 @@ public:
         {
             if (!frame.litColor || !view || !RenderScene::CanTrackSunShadow(*view,frame.partialMotion))
             {
-                DiscardHistory();
-                RetireLighting();
+                SkipShadowMotion();
                 return;
             }
             if (reset) DiscardHistory();

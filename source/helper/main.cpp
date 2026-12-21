@@ -2767,7 +2767,11 @@ namespace
                 generationStats.prepareFailed += !preparation.ready;
                 generationStats.prepareResets += preparation.reset;
             }
-            else preparation.Finish(false);
+            else
+            {
+                inputs.SkipShadowMotion();
+                preparation.Finish(false);
+            }
             preparedAt = preparation.ready ? FrameQpc() : 0;
             RenderScene::DX12::TransitionCompute(cmd, false, frame.motion, frame.mask, frame.composition,
                 native ? nullptr : frame.litColor);
