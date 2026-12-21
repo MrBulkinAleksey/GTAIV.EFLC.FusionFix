@@ -219,13 +219,10 @@ namespace
             return game != nullptr;
         }
 
-        // serial: of the request answered. The game may already have written the next one while this was worked on.
+        // The game can reuse this packet as soon as the serial is visible.
         void Respond(Protocol::Status status, uint32_t serial)
         {
-            shared->ResponseStatus = status;
-            MemoryBarrier();
-            shared->ResponseSerial = serial;
-            MemoryBarrier();
+            shared->PublishResponse(status, serial);
             SetEvent(response);
         }
 
@@ -3038,7 +3035,7 @@ namespace
             if (!device.Create(luid))
             {
                 connection.Message("D3D12 device could not be created on the game's adapter");
-                connection.Respond(Protocol::Status::Failed, shared.RequestSerial);
+                connection.Respond(Protocol::Status::Failed, 0);
                 return 2;
             }
 
@@ -3070,7 +3067,7 @@ namespace
             shared.FSRAvailable = fsr.available;
             shared.FrameGenerationAvailable = fsr.available && fsr.frameGenerationAvailable;
             connection.Message("%s; %s", dlssMessage.c_str(), fsrMessage.c_str());
-            connection.Respond(Protocol::Status::Ok, shared.RequestSerial);
+            connection.Respond(Protocol::Status::Ok, 0);
 
             HANDLE handles[] = { connection.request, connection.game };
             uint32_t handled = 0;
@@ -3087,11 +3084,9 @@ namespace
                 if (wait == WAIT_TIMEOUT && device.device)
                     RequireGpu(SUCCEEDED(device.device->GetDeviceRemovedReason()), "idle device check");
 
-                MemoryBarrier();
-                const auto serial = shared.RequestSerial;
+                const auto serial = shared.ReadRequest();
                 if (serial == handled) continue;
                 handled = serial;
-                MemoryBarrier();
                 if (wait == WAIT_TIMEOUT)
                     Log("Request %u observed without notification", serial);
                 auto command = shared.RequestCommand;

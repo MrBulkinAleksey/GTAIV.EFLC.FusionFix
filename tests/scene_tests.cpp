@@ -264,6 +264,31 @@ TEST(shared_texture_dimensions_distinguish_dynamic_inputs_and_display_outputs)
         CHECK(TextureDimension(texture,799,1080) == 1080);
 }
 
+TEST(upscaler_packet_only_accepts_the_matching_response)
+{
+    namespace P = UpscalerProtocol;
+    P::Shared packet{};
+    packet.ResponseSerial = UINT32_MAX;
+    CHECK(packet.ResponseFor(0) == P::Status::Pending);
+    packet.PublishResponse(P::Status::Ok, 0);
+    CHECK(packet.ResponseFor(0) == P::Status::Ok);
+
+    const auto configure = P::NextRequest(0);
+    packet.PublishRequest(P::Command::Configure, configure);
+    CHECK(packet.ReadRequest() == configure && packet.RequestCommand == P::Command::Configure);
+    CHECK(packet.ResponseFor(configure) == P::Status::Pending);
+    packet.PublishResponse(P::Status::Failed, configure);
+    CHECK(packet.ResponseFor(configure) == P::Status::Failed);
+
+    const auto evaluate = P::NextRequest(configure);
+    packet.PublishRequest(P::Command::Evaluate, evaluate);
+    CHECK(packet.ResponseFor(evaluate) == P::Status::Pending);
+    packet.PublishResponse(P::Status::Ok, evaluate);
+    CHECK(packet.ResponseFor(evaluate) == P::Status::Ok);
+    CHECK(packet.ResponseFor(configure) == P::Status::Pending);
+    CHECK(P::NextRequest(UINT32_MAX) == 1);
+}
+
 TEST(frame_generation_resets_preparation_after_gaps_and_late_cuts)
 {
     using UpscalerProtocol::NeedsGenerationReset;

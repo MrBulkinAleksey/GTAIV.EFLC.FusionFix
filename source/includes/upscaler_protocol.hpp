@@ -35,6 +35,7 @@
 // the depth and motion vectors of the frame. Generate then takes the finished frame (Present, the size of the
 // output) and writes the frame between it and the previous one into Generated, synchronized like Evaluate.
 
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include "renderer/trace_startup.hpp"
@@ -42,6 +43,10 @@
 namespace UpscalerProtocol
 {
     constexpr uint32_t Version = 39;
+
+    // Serial zero belongs to the implicit startup request. Events only
+    // wake the reader, the serial publishes all fields in the packet.
+    constexpr uint32_t NextRequest(uint32_t serial) { return serial == UINT32_MAX ? 1u : serial + 1u; }
 
     constexpr bool NeedsGenerationReset(uint64_t previous, uint64_t current, bool cut)
     {
@@ -267,9 +272,40 @@ namespace UpscalerProtocol
         float Environment[8]; // capture centre + age in frames plus one (zero absent), projected XY basis
         uint64_t TimingFrameId; // Evaluate only. Zero skips the diagnostic queue marker.
         RenderScene::TraceStartup Trace;
+
+        void PublishRequest(Command command, uint32_t serial)
+        {
+            Progress = EvaluateStage::Pending;
+            RequestCommand = command;
+            std::atomic_ref(RequestSerial).store(serial, std::memory_order_release);
+        }
+
+        uint32_t ReadRequest()
+        {
+            return std::atomic_ref(RequestSerial).load(std::memory_order_acquire);
+        }
+
+        void PublishResponse(Status status, uint32_t serial)
+        {
+            ResponseStatus = status;
+            std::atomic_ref(ResponseSerial).store(serial, std::memory_order_release);
+        }
+
+        uint32_t ReadResponse()
+        {
+            return std::atomic_ref(ResponseSerial).load(std::memory_order_acquire);
+        }
+
+        Status ResponseFor(uint32_t serial)
+        {
+            return ReadResponse() == serial ? ResponseStatus : Status::Pending;
+        }
     };
 #pragma pack(pop)
 
+    static_assert(std::atomic_ref<uint32_t>::is_always_lock_free);
+    static_assert(offsetof(Shared, RequestSerial) % std::atomic_ref<uint32_t>::required_alignment == 0);
+    static_assert(offsetof(Shared, ResponseSerial) % std::atomic_ref<uint32_t>::required_alignment == 0);
     static_assert(sizeof(wchar_t) == 2);
     static_assert(offsetof(Shared, WaitValue) % 8 == 0);
     static_assert(offsetof(Shared, TextureHandles) % 8 == 0);

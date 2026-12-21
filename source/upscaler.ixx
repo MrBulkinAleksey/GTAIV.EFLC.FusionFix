@@ -1715,6 +1715,8 @@ namespace
                 return false;
 
             std::memset(shared, 0, sizeof(Protocol::Shared));
+            serial = 0;
+            shared->ResponseSerial = UINT32_MAX;
             shared->Version = Protocol::Version;
             shared->Trace.compact = compact ? 1u : 0u;
             shared->GameProcessId = GetCurrentProcessId();
@@ -1751,17 +1753,11 @@ namespace
         // Returns true once the helper answered its start
         bool PollStarted(bool& ok)
         {
-            if (WaitForSingleObject(response, 0) != WAIT_OBJECT_0)
-            {
-                if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
-                {
-                    ok = false;
-                    return true;
-                }
-                return false;
-            }
-            MemoryBarrier();
-            ok = shared->ResponseStatus == Protocol::Status::Ok;
+            ok = false;
+            if (WaitForSingleObject(process, 0) != WAIT_TIMEOUT) return true;
+            const auto answer = shared->ResponseFor(0);
+            if (answer == Protocol::Status::Pending) return false;
+            ok = answer == Protocol::Status::Ok;
             return true;
         }
 
@@ -1770,13 +1766,8 @@ namespace
 
         void Post(Protocol::Command command)
         {
-            shared->Progress = Protocol::EvaluateStage::Pending;
-            shared->RequestCommand = command;
-            // Publish the command and its arguments before the serial. The
-            // helper can also observe a new serial on a missed wakeup.
-            MemoryBarrier();
-            shared->RequestSerial = ++serial;
-            MemoryBarrier();
+            serial = Protocol::NextRequest(serial);
+            shared->PublishRequest(command, serial);
             SetEvent(request);
             pending = true;
         }
@@ -1786,31 +1777,26 @@ namespace
         // The answer to the last request, None when the helper didn't give it in time or exited
         Answer Collect(DWORD timeout)
         {
-            pending = false;
-            auto start = GetTickCount64();
-            while (true)
+            // A timeout leaves the request outstanding, including a zero-time
+            // configuration poll. Never overwrite a packet still in use.
+            if (!pending) return Answer::None;
+            const auto start = GetTickCount64();
+            HANDLE handles[] = { process, response };
+            for (;;)
             {
-                auto elapsed = static_cast<DWORD>(GetTickCount64() - start);
-                if (timeout && elapsed >= timeout)
-                    return Answer::None;
-
-                HANDLE handles[] = { response, process };
-                const DWORD slice = timeout ? (std::min)(timeout - elapsed, 50ul) : 0;
-                const auto wait = WaitForMultipleObjects(2, handles, FALSE, slice);
-                if (wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT)
-                    return Answer::None;
-
-                // An event is only a wakeup. Accept a published answer even if
-                // its event is late, and drain stale events without reusing it.
-                MemoryBarrier();
-                if (shared->ResponseSerial == serial)
+                const auto answer = shared->ResponseFor(serial);
+                if (answer != Protocol::Status::Pending)
                 {
-                    MemoryBarrier();
-                    if (wait == WAIT_TIMEOUT && slice == 50)
-                        Log("Helper response %u observed without notification", serial);
-                    return shared->ResponseStatus == Protocol::Status::Ok ? Answer::Ok : Answer::Failed;
+                    if (WaitForSingleObject(process, 0) != WAIT_TIMEOUT) return Answer::None;
+                    pending = false;
+                    return answer == Protocol::Status::Ok ? Answer::Ok : Answer::Failed;
                 }
-                if (!timeout) return Answer::None;
+
+                const auto elapsed = GetTickCount64() - start;
+                if (elapsed >= timeout) return Answer::None;
+                const DWORD slice = (std::min)(timeout - static_cast<DWORD>(elapsed), 50ul);
+                const auto wait = WaitForMultipleObjects(2, handles, FALSE, slice);
+                if (wait != WAIT_OBJECT_0 + 1 && wait != WAIT_TIMEOUT) return Answer::None;
             }
         }
 
@@ -2147,7 +2133,7 @@ namespace
             Log("%s %s%s", CommandName(pendingCommand), answer == HelperProcess::Answer::None ? "got no answer" : "failed", exited ? ", the helper exited" : "");
         if (pendingCommand == Protocol::Command::Evaluate && answer == HelperProcess::Answer::None)
         {
-            const auto& s = *helper.shared;
+            auto& s = *helper.shared;
             const char* stage = "pending";
             using Stage = Protocol::EvaluateStage;
             switch (s.Progress)
@@ -2163,7 +2149,7 @@ namespace
             default: break;
             }
             Log("Evaluate frame %llu stalled at %s, request %u response %u, input %llu output %llu",
-                s.FrameId, stage, s.RequestSerial, s.ResponseSerial, s.WaitValue, s.SignalValue);
+                s.FrameId, stage, s.ReadRequest(), s.ReadResponse(), s.WaitValue, s.SignalValue);
         }
         // A slow producer can still write the output. Only Lost() may release its waits after exit.
         if (exited)
@@ -2458,6 +2444,13 @@ export namespace Upscaler
         {
             if (WaitForSingleObject(helper.process, 0) == WAIT_OBJECT_0)
                 Lost();
+            return;
+        }
+        // An idle helper can exit between requests, leaving nobody to
+        // signal a newly submitted GPU wait.
+        if (state == State::Ready && !helper.pending && WaitForSingleObject(helper.process, 0) == WAIT_OBJECT_0)
+        {
+            Lost();
             return;
         }
         if (state == State::Ready && (configuring || draining))
