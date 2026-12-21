@@ -111,6 +111,15 @@ namespace RenderScene
         std::array<ScreenGrid, Count> size{};
         constexpr bool operator==(const ReflectionTargets&) const = default;
         constexpr bool Half() const { return size[HalfResolve].width != 0; }
+        constexpr Slot GuideSlot() const { return Half() ? Trace : HalfGuide; }
+
+        // Test the allocation currently in use. Changing to a different
+        // slot of identical dimensions can still release the old texture.
+        constexpr bool ReplacesGuide(const ReflectionTargets& next) const
+        {
+            const auto slot = GuideSlot();
+            return size[slot].width && size[slot] != next.size[slot];
+        }
 
         static constexpr ReflectionTargets Plan(uint32_t width, uint32_t height, Options use)
         {

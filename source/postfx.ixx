@@ -675,8 +675,17 @@ private:
         };
         // Dynamic resolution: the scene's targets were resized between frames; the temporal resources follow them, and
         // the G-buffer pointers are looked up again (the screen-space effects size themselves from the viewport)
-        RenderScale::OnDynamicResize = [](uint32_t width, uint32_t height)
+        RenderScale::OnDynamicResize = [](uint32_t width, uint32_t height, RenderScale::ResizeInputs& retained)
         {
+            auto& R = PostFxResources;
+            retained = { R.SSRHistoryTex ? R.SSRHistoryTex->mD3DTexture : nullptr,
+                R.reflectionWork.GuideTexture(), R.WaterGuide };
+            for (auto*& input : retained)
+            {
+                if (Upscaler::TargetCopiesComplete(input)) input = nullptr;
+                else input->AddRef();
+            }
+            R.ReleaseWaterMask();
             CreateScreenSpaceTargets(width, height);
             TemporalAA::ResizeResources(width, height);
             RefreshGBufferTargets();

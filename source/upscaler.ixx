@@ -278,14 +278,11 @@ namespace
     // COM references here would prevent D3D9 from resetting its default pool.
     struct TrackedCopies
     {
-        IDirect3DResource9* targets[6]{};
+        // Preserve every submitted input, including optional screen guides
+        // and G-buffer aliases that a dynamic resize can retire.
+        Inputs targets{};
 
-        static TrackedCopies From(const Inputs& inputs)
-        {
-            using T = Protocol::Texture;
-            return { { inputs[size_t(T::Present)], inputs[size_t(T::HudLess)], inputs[size_t(T::Color)],
-                       inputs[size_t(T::Depth)], inputs[size_t(T::Motion)], inputs[size_t(T::Reactive)] } };
-        }
+        static TrackedCopies From(const Inputs& inputs) { return { inputs }; }
 
         static TrackedCopies From(const Textures& outputs)
         {
@@ -781,7 +778,7 @@ namespace
             if (deviceLost) return false;
             for (auto& s : slots)
             {
-                if (targetTexture && !s.trackedCopies.Uses(targetTexture)) continue;
+                if (!s.submitted || (targetTexture && !s.trackedCopies.Uses(targetTexture))) continue;
                 if (!Acquire(s, false)) return false;
             }
             return true;
@@ -3042,8 +3039,8 @@ export namespace Upscaler
         return bridge && bridge->eightBitFrames;
     }
 
-    // Render thread only, for targets listed in TrackedCopies.
-    bool TargetCopiesComplete(IDirect3DTexture9* target)
+    // Render thread only. Poll only the submissions that reference this resource.
+    bool TargetCopiesComplete(IDirect3DResource9* target)
     {
         return !bridge || !target || bridge->CopiesComplete(target);
     }

@@ -81,6 +81,17 @@ namespace PostFxPass
     {
         if (work.layout != plan)
         {
+            // A settings change can replace the guide outside a scene
+            // resize. Retry next frame without releasing an active copy.
+            if constexpr (std::is_same_v<Layout, PostFxResource::ReflectionLayout>)
+            {
+                if (work.layout.ReplacesGuide(plan) &&
+                    !Upscaler::TargetCopiesComplete(work.targets[work.layout.GuideSlot()].texture))
+                {
+                    work.historyFrame = 0;
+                    return false;
+                }
+            }
             auto& R = PostFxResources;
             if constexpr (std::is_same_v<Layout, PostFxResource::OcclusionLayout>)
             {

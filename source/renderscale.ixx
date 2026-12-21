@@ -2,6 +2,7 @@ module;
 
 #include <common.hxx>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -51,7 +52,10 @@ export namespace RenderScale
 
     // Dynamic resolution: called on the render thread after the scene's targets were resized, to recreate the temporal
     // resources at the new size (set by the post processing, which owns them)
-    inline void (*OnDynamicResize)(uint32_t width, uint32_t height) = nullptr;
+    // The pre-fog scene, reflection trace and water guide can still be
+    // pending on the bridge when PostFX replaces its screen-sized targets.
+    using ResizeInputs = std::array<IDirect3DTexture9*, 3>;
+    inline void (*OnDynamicResize)(uint32_t width, uint32_t height, ResizeInputs& retained) = nullptr;
 }
 
 namespace
@@ -109,12 +113,27 @@ namespace
     // A resize retires one owning resource per unique target. A texture's
     // level-zero surface is a borrowed alias, never a second owner.
     IDirect3DResource9* retiredTargets[std::size(ScaledTargets)]{};
+    RenderScale::ResizeInputs retiredInputs{};
     size_t retiredCount = 0;
     IDirect3DQuery9* retiredFence = nullptr;
     bool retirementFailed = false;
 
+    bool RetiredCopiesComplete()
+    {
+        for (size_t i = 0; i < retiredCount; ++i)
+            if (!Upscaler::TargetCopiesComplete(retiredTargets[i])) return false;
+        for (auto* input : retiredInputs)
+            if (!Upscaler::TargetCopiesComplete(input)) return false;
+        return true;
+    }
+
     void ReleaseRetired()
     {
+        for (auto& input : retiredInputs)
+        {
+            if (input) input->Release();
+            input = nullptr;
+        }
         while (retiredCount)
         {
             auto& target = retiredTargets[--retiredCount];
@@ -756,7 +775,7 @@ namespace
         SceneDepth = resizedDepth;
         BoundDepth = {};
         ApplyGlobalScreenSize(bInScene);
-        RenderScale::OnDynamicResize(w, h);
+        RenderScale::OnDynamicResize(w, h, retiredInputs);
         if (FAILED(retiredFence->Issue(D3DISSUE_END)))
             HoldRetiredUntilReset();
         Log("dynamic: render size %ux%u (max %ux%u)", w, h, MaxRenderWidth, MaxRenderHeight);
@@ -890,7 +909,7 @@ export namespace RenderScale
     // (DLSS is created for one size); without it, or turned off, the targets go back to the max.
     void UpdateDynamic(bool scaleChanging)
     {
-        if (bInPost || rage::grcDevice::IsDeviceLost())
+        if (bInPost || rage::grcDevice::IsDeviceLost() || Upscaler::IsDxvkDeviceLost())
             return;
         const auto dxrUs = Upscaler::RayGpuUs.exchange(0);
         if (timing)
@@ -906,7 +925,9 @@ export namespace RenderScale
         if (retiredCount && !retirementFailed)
         {
             const HRESULT result = retiredFence->GetData(nullptr, 0, 0);
-            if (result == S_OK)
+            // The game event alone cannot establish completion on a
+            // separate bridge queue. Poll without delaying this frame.
+            if (result == S_OK && RetiredCopiesComplete())
                 ReleaseRetired();
             else if (FAILED(result))
                 HoldRetiredUntilReset();

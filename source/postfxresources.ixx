@@ -1224,10 +1224,10 @@ public:
             ScreenTargets<ReflectionLayout>::Release();
             guideFrame = 0;
         }
+        IDirect3DTexture9* GuideTexture() const { return targets[layout.GuideSlot()].texture; }
         IDirect3DTexture9* Guide(uint32_t frame) const
         {
-            if (!guideFrame || frame != guideFrame) return nullptr;
-            return targets[layout.Half() ? ReflectionLayout::Trace : ReflectionLayout::HalfGuide].texture;
+            return guideFrame && frame == guideFrame ? GuideTexture() : nullptr;
         }
     } reflectionWork;
     std::optional<bool> scalarDistance;

@@ -181,7 +181,14 @@ export IDirect3DSurface9* BeginWaterMask(IDirect3DDevice9* device)
     }
 
     if (desc.Width != R.WaterMaskDesc.Width || desc.Height != R.WaterMaskDesc.Height || desc.Format != R.WaterMaskDesc.Format)
+    {
+        if (!Upscaler::TargetCopiesComplete(R.WaterGuide))
+        {
+            source->Release();
+            return nullptr;
+        }
         R.ReleaseWaterMask();
+    }
     for (auto& texture : R.WaterMaskTex)
     {
         if (!texture && FAILED(RealDevice(device)->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,

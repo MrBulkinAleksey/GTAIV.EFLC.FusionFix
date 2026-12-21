@@ -670,6 +670,29 @@ TEST(screen_reflection_targets_follow_the_pass_grid_and_share_the_half_trace)
     CHECK(T::Plan(0, 1, use) == T{});
 }
 
+TEST(screen_reflection_guide_retirement_follows_the_previous_allocation)
+{
+    using T = RS::ReflectionTargets;
+    T::Options use{};
+    use.guide = true;
+    const auto full = T::Plan(1279, 799, use);
+    use.half = true;
+    const auto half = T::Plan(1279, 799, use);
+    CHECK(full.GuideSlot() == T::HalfGuide);
+    CHECK(half.GuideSlot() == T::Trace);
+    CHECK(full.ReplacesGuide(half));
+    CHECK(half.ReplacesGuide(full));
+    CHECK(!T{}.ReplacesGuide(half));
+    CHECK(full.ReplacesGuide({}));
+    CHECK(half.ReplacesGuide({}));
+    use.smoothing = true;
+    CHECK(!half.ReplacesGuide(T::Plan(1279, 799, use)));
+    CHECK(half.ReplacesGuide(T::Plan(1280, 800, use)));
+    use.half = false;
+    use.guide = false;
+    CHECK(full.ReplacesGuide(T::Plan(1279, 799, use)));
+}
+
 static uint64_t ScreenBytes(const auto& plan)
 {
     uint64_t total = 0;
