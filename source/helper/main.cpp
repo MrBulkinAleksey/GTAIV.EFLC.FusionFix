@@ -1729,7 +1729,8 @@ namespace
         }
 
         // source into the next back buffer once waitFence reaches waitValue, then presented; signalFence reaches
-        // signalValue after the copy. Returns the value of the own fence the copy is done at.
+        // signalValue after the copy. A null waitFence means the preceding
+        // copy on this queue already waited for the same frame.
         uint64_t Show(ID3D12Resource* source, ID3D12Fence* waitFence, uint64_t waitValue, ID3D12Fence* signalFence, uint64_t signalValue, uint32_t syncInterval)
         {
             if (latency)
@@ -1764,7 +1765,8 @@ namespace
             RequireGpu(SUCCEEDED(list->Close()), "queue submission");
 
             auto q = amd ? gameQueue : queue.Get();
-            RequireGpu(SUCCEEDED(q->Wait(waitFence, waitValue)), "queue submission");
+            if (waitFence)
+                RequireGpu(SUCCEEDED(q->Wait(waitFence, waitValue)), "queue submission");
             ID3D12CommandList* lists[] = { list.Get() };
             q->ExecuteCommandLists(1, lists);
             // AMD's swap chain still reads the frame before the HUD in its Present
@@ -1775,10 +1777,7 @@ namespace
             auto copied = fenceValue;
 
             auto start = Now();
-            // The generated Present may already have failed. Still retire the
-            // rendered copy and its fence so the game can reuse the textures.
-            auto hr = failed.load() ? E_FAIL :
-                swapChain->Present(syncInterval, syncInterval == 0 && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+            auto hr = swapChain->Present(syncInterval, syncInterval == 0 && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
             if (signalFence && amd)
                 RequireGpu(SUCCEEDED(q->Signal(signalFence, signalValue)), "queue submission");
             auto ms = Now() - start;
@@ -1804,12 +1803,13 @@ namespace
 
         void Process(const Job& job)
         {
-            // Without a swap chain the textures are let go all the same, or the game waits for them
+            // SubmitGenerated waits for this job's input even when the SDK
+            // rejects generation. Its signal covers both dependencies.
+            auto* readyFence = job.generatedValue ? generatedFence : inputFence;
+            const auto readyValue = job.generatedValue ? job.generatedValue : job.inputValue;
             if (failed.load() || !swapChain || !presentTexture)
             {
-                RequireGpu(SUCCEEDED(queue->Wait(inputFence, job.inputValue)), "queue submission");
-                if (job.generatedValue)
-                    RequireGpu(SUCCEEDED(queue->Wait(generatedFence, job.generatedValue)), "queue submission");
+                RequireGpu(SUCCEEDED(queue->Wait(readyFence, readyValue)), "queue submission");
                 RequireGpu(SUCCEEDED(queue->Signal(presentFence, job.presentValue)), "queue submission");
                 return;
             }
@@ -1828,12 +1828,22 @@ namespace
             untilShow.Record("Prepare to display processing", job.preparedAt);
             if (job.showGenerated && generatedTexture && frameMs > 0.0)
             {
-                auto copied = Show(generatedTexture, generatedFence, job.generatedValue, nullptr, 0, job.syncInterval);
-                // From when the generated frame reached the swap chain, cut short by the next frame
-                WaitLocal(copied, 2000);
-                auto shownAt = Now();
-                auto aim = std::clamp(frameMs * job.delay, 0.0, 50.0);
-                bool cut = failed.load() || interruptPacing.load(std::memory_order_relaxed);
+                const auto copied = Show(generatedTexture, readyFence, readyValue, nullptr, 0, job.syncInterval);
+                // Even on failure the copy has been submitted after Generate.
+                // Release the inputs in order without touching a failed chain.
+                if (failed.load())
+                {
+                    RequireGpu(SUCCEEDED(queue->Signal(presentFence, job.presentValue)), "queue submission");
+                    return;
+                }
+                const auto aim = std::clamp(frameMs * job.delay, 0.0, 50.0);
+                bool cut = aim > 0.0 && interruptPacing.load(std::memory_order_relaxed);
+                if (!cut && aim > 0.0)
+                {
+                    WaitLocal(copied, 2000);
+                    cut = interruptPacing.load(std::memory_order_relaxed);
+                }
+                const auto shownAt = Now();
                 if (!cut && aim > 1.5)
                 {
                     std::unique_lock lock(mutex);
@@ -1852,16 +1862,12 @@ namespace
                 stats.cut += cut;
                 stats.gapMs += Now() - shownAt;
                 stats.aimMs += aim;
-                // The rendered frame after the generated one's copy, which waited for Generate
-                Show(presentTexture, fence.Get(), copied, presentFence, job.presentValue, job.syncInterval);
+                // The generated copy already waited on readyFence. Queue
+                // order covers the rendered copy even when pacing was cut.
+                Show(presentTexture, nullptr, 0, presentFence, job.presentValue, job.syncInterval);
             }
             else
-            {
-                // The generation, when it ran, still read Present and HudLess
-                if (job.generatedValue)
-                    RequireGpu(SUCCEEDED(queue->Wait(generatedFence, job.generatedValue)), "queue submission");
-                Show(presentTexture, inputFence, job.inputValue, presentFence, job.presentValue, job.syncInterval);
-            }
+                Show(presentTexture, readyFence, readyValue, presentFence, job.presentValue, job.syncInterval);
 
             if (++stats.frames >= 300)
             {
@@ -2069,8 +2075,9 @@ namespace
                 }
             }
             factory->MakeWindowAssociation(window, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
-            if (hdr && FAILED(swapChain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)))
-                Log("Present: scRGB could not be set on the swap chain");
+            const HRESULT colorSpace = hdr ? swapChain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) : S_OK;
+            if (FAILED(colorSpace))
+                Log("Present: SetColorSpace1 failed (0x%08X), keeping the FP16 swap chain default", static_cast<uint32_t>(colorSpace));
             if (!amd)
             {
                 // Two frames queued: the generated and the rendered one
@@ -2079,7 +2086,7 @@ namespace
             }
             for (uint32_t i = 0; i < BufferCount; ++i)
             {
-                if (FAILED(swapChain->GetBuffer(i, IID_PPV_ARGS(&buffers[i]))))
+                if (FAILED(swapChain->GetBuffer(i, IID_PPV_ARGS(&buffers[i]))) || !buffers[i])
                 {
                     ReleaseSwapChain();
                     return false;
@@ -2088,7 +2095,7 @@ namespace
             width = w;
             height = h;
             format = f;
-            Log("Present: %sswap chain %ux%u, format %d%s%s", amd ? "AMD's frame generation " : "", w, h, int(f), hdr ? ", scRGB" : "",
+            Log("Present: %sswap chain %ux%u, format %d%s%s", amd ? "AMD's frame generation " : "", w, h, int(f), hdr && SUCCEEDED(colorSpace) ? ", scRGB" : "",
                 tearing ? ", tearing allowed" : "");
             return true;
         }
@@ -2933,7 +2940,16 @@ namespace
         {
             auto& shared = *connection.shared;
             if (!display.Ready())
+            {
+                // Stop drains the display before unbinding its fences. A
+                // late request must still unblock the game's next copy.
+                if (device.inputFence && device.presentFence)
+                {
+                    RequireGpu(SUCCEEDED(device.queue->Wait(device.inputFence.Get(), shared.WaitValue)), "late present input");
+                    RequireGpu(SUCCEEDED(device.queue->Signal(device.presentFence.Get(), shared.SignalValue)), "late present release");
+                }
                 return false;
+            }
 
             Display::Job job;
             const bool prepared = ConsumePreparation();
