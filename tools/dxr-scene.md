@@ -16,6 +16,8 @@ Select SDR or scRGB HDR in `CreateFrameGen`. Eight-bit output requires SDR. Recr
 
 Pass the elapsed time between rendered frames in milliseconds. Nonpositive or nonfinite values and gaps of at least 250 ms restart temporal history with a nominal 60 Hz interval. Keep the explicit reset for cuts during shorter intervals.
 
+Standalone `Upscale` starts fresh on the first frame of a context and after any rejected input or failed SDK recording. Call `InvalidateUpscaleHistory()` if the host discards a recorded list or skips upscaling for a frame. Check recovery by submitting two valid frames at different render sizes, an oversized frame, then a valid one. Only the second frame should reuse history.
+
 The first successful generation seeds history. A repeated or skipped frame ID, missed generation, failed dispatch or camera cut also requires a fresh seed. A standalone host can start at ID zero. Check `FrameInterpolated()` after `GenerateFrame` succeeds to decide whether to show the extra frame. Submit the reset dispatch even when showing only the real frame. Call `InvalidateFrameGenHistory()` when discarding a recorded list. The IPC helper returns the effective reset with the Evaluate response so the game can make the same presentation decision.
 
 Keep each active render rectangle within the maximum specified for its context. The standalone interface rejects empty or oversized inputs before recording SDK work. Both display dimensions may be zero to use the configured size. FSR also accepts a smaller output rectangle. DLSS writes the full configured output. Recreate the affected contexts when increasing the allocation.

@@ -537,6 +537,7 @@ namespace RenderScene::DX12
         bool fsrAvailable = false;
         bool fgAvailable = false;
         bool generationHdr = false;
+        bool upscaleHistoryValid = false;
         FramePreparation preparation;
         RenderDimensions maxUpscaleInput;
         RenderDimensions maxUpscaleOutput;
@@ -565,6 +566,7 @@ namespace RenderScene::DX12
         bool FrameGenReady() const { return fgContext != nullptr; }
         // A successful reset dispatch seeds history without producing a new view.
         bool FrameInterpolated() const { return preparation.Interpolated(); }
+        void InvalidateUpscaleHistory() { upscaleHistoryValid = false; }
         void InvalidateFrameGenHistory() { preparation = {}; }
         UpscalerBackend ActiveBackend() const { return activeBackend; }
 
@@ -629,14 +631,21 @@ namespace RenderScene::DX12
             return false;
         }
 
-        bool Upscale(ID3D12GraphicsCommandList* cmd, const UpscaleInputs& in, UpscalerLog log = nullptr)
+        bool Upscale(ID3D12GraphicsCommandList* cmd, UpscaleInputs in, UpscalerLog log = nullptr)
         {
+            // A rejected frame breaks the previous-to-current motion chain.
+            // Only a successful SDK recording can seed the next frame.
+            in.reset = in.reset || !upscaleHistoryValid;
+            InvalidateUpscaleHistory();
             if (!maxUpscaleInput.Contains(in.renderWidth, in.renderHeight) ||
                 !maxUpscaleOutput.AcceptsOutput(in.displayWidth, in.displayHeight, activeBackend == UpscalerBackend::FSR))
                 return false;
 
             if (activeBackend == UpscalerBackend::DLSS)
-                return dlss.Evaluate(cmd, in, log);
+            {
+                upscaleHistoryValid = dlss.Evaluate(cmd, in, log);
+                return upscaleHistoryValid;
+            }
 
             if (!cmd || !in.color || !in.depth || !in.motion || !in.output) return false;
             if (activeBackend == UpscalerBackend::FSR && fsrContext)
@@ -649,6 +658,7 @@ namespace RenderScene::DX12
                     if (log) log("RenderScene::DX12::Upscaler FSR dispatch failed: %u", result);
                     return false;
                 }
+                upscaleHistoryValid = true;
                 return true;
             }
 
@@ -734,6 +744,7 @@ namespace RenderScene::DX12
             if (fsrContext) runtime.api.DestroyContext(&fsrContext, nullptr);
             fsrContext = nullptr;
             dlss.Release();
+            InvalidateUpscaleHistory();
             maxUpscaleInput = {};
             maxUpscaleOutput = {};
             activeBackend = UpscalerBackend::None;
