@@ -62,7 +62,6 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     int2 source = p;
     float alpha = 0.0;
     if (gatherAlpha) alpha = tileTransparency[centre];
-    else if (reflected && (features & InputTransparency)) alpha = InputAlpha(p);
     float coverage = alpha;
     const float tolerance = InputDepthTolerance(z);
     int nearCount = 0;
@@ -119,25 +118,29 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 reactive = max(reactive, (thin ? 0.18 : 0.45) * smoothstep(0.5, 5.0, sqrt(distanceSq)));
         }
     }
+    // Mask generation already has the centre alpha. Motion alone only
+    // needs transparency for eligible pixels with a usable reflected hit.
+    float4 hit = 0.0;
+    [branch] if (reflected && (masks || ReflectionMotionCandidate(nearCount,thin,receiverInside)))
+        hit = reflection[p];
+    const bool validHit = hit.w > 0.0 && all(isfinite(hit));
+    [branch] if (validHit && !masks && (features & InputTransparency))
+        alpha = InputAlpha(p);
     const bool mixReflection = AllowReflectionMotion(nearCount,thin,alpha,receiverInside);
-    [branch] if (reflected && (masks || mixReflection))
+    [branch] if (validHit && (masks || mixReflection))
     {
-        const float4 hit = reflection[p];
-        [branch] if (hit.w > 0.0 && all(isfinite(hit)))
+        const float4 spec = material[p];
+        const float gloss = saturate(min(spec.r, spec.b) * spec.g * 2.0);
+        const float weight = saturate(hit.w) * gloss;
+        if (masks)
         {
-            const float4 spec = material[p];
-            const float gloss = saturate(min(spec.r, spec.b) * spec.g * 2.0);
-            const float weight = saturate(hit.w) * gloss;
-            if (masks)
-            {
-                const float disagreement = saturate(length((hit.xy - mv) * float2(renderSize)) / 6.0);
-                reactive = max(reactive, weight * disagreement);
-                coverage = max(coverage, weight * 0.5);
-            }
-            // Keep the receiver's vector dominant on mixed materials.
-            if (mixReflection)
-                mv = lerp(mv, hit.xy, 0.35 * weight);
+            const float disagreement = saturate(length((hit.xy - mv) * float2(renderSize)) / 6.0);
+            reactive = max(reactive, weight * disagreement);
+            coverage = max(coverage, weight * 0.5);
         }
+        // Keep the receiver's vector dominant on mixed materials.
+        if (mixReflection)
+            mv = lerp(mv, hit.xy, 0.35 * weight);
     }
     const bool lit = (features & InputLighting) != 0;
     const float highlight = InputHighlightWeight(gatherAlpha, coverage, reactive);

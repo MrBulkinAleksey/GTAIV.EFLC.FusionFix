@@ -562,6 +562,12 @@ TEST(upscale_reflection_motion_ignores_depth_slope_but_preserves_silhouettes)
     CHECK(AllowReflectionMotion(InputForeground(0.949f,depth,tolerance),false,0.f,true));
     CHECK(!AllowReflectionMotion(InputForeground(0.94f,depth,tolerance),false,0.f,true));
     CHECK(!AllowReflectionMotion(0,true,0.f,true));
+    // The motion-only path decides whether to fetch the hit before reading alpha.
+    CHECK(ReflectionMotionCandidate(0,false,true));
+    CHECK(!ReflectionMotionCandidate(1,false,true));
+    CHECK(!ReflectionMotionCandidate(0,true,true));
+    CHECK(!ReflectionMotionCandidate(0,false,false));
+    CHECK(AllowReflectionMotion(0,false,0.099f,true));
     CHECK(!AllowReflectionMotion(0,false,0.1f,true));
     CHECK(!AllowReflectionMotion(0,false,0.f,false));
 }

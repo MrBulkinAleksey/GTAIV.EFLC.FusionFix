@@ -52,9 +52,14 @@ INPUT_SHARED bool InputBorrowInside(float x, float y, int dx, int dy, INPUT_UINT
 
 // A slight depth slope across the receiver is not a silhouette. Protect
 // actual foreground edges, thin objects and transparent receivers.
+INPUT_SHARED bool ReflectionMotionCandidate(int nearCount, bool thin, bool receiverInside)
+{
+    return !nearCount && !thin && receiverInside;
+}
+
 INPUT_SHARED bool AllowReflectionMotion(int nearCount, bool thin, float alpha, bool receiverInside)
 {
-    return !nearCount && !thin && alpha < 0.1f && receiverInside;
+    return ReflectionMotionCandidate(nearCount, thin, receiverInside) && alpha < 0.1f;
 }
 
 #undef INPUT_SHARED
