@@ -149,8 +149,7 @@ export void RenderScreenSpaceReflections()
             R.SSRResult = R.SSRTex->mD3DTexture;
     };
 
-    const bool rtOn = R.RTReflectionsEnabled() && R.bRTReflectionValid && R.RTReflectionTex &&
-                      R.RTReflectionTex->mD3DTexture && FrameHistory::CanReproject(R.nRTReflectionFrame);
+    const bool rtOn = R.RTReflectionsEnabled() && R.bRTReflectionValid && R.RayWorldTexture() && FrameHistory::CanReproject(R.nRTReflectionFrame);
     bool ssrOn = enabled && !(rtOn && R.HelperScreenEffect(R.ScreenReflection)) && FrameHistory::CanReproject(R.nSSRHistoryFrame);
     if (!ssrOn && !rtOn)
     {
@@ -319,7 +318,7 @@ export void RenderScreenSpaceReflections()
     }
     effect->SetFloat(h.fRayCloudBrightness, rayClouds ? R.fVolumetricCloudsReflectionBrightness : 0.0f);
     if (h.RayReflectionsTex2D)
-        effect->SetTexture(h.RayReflectionsTex2D, rtOn ? R.RTReflectionTex->mD3DTexture : nullptr);
+        effect->SetTexture(h.RayReflectionsTex2D, rtOn ? R.RayWorldTexture() : nullptr);
     if (h.fUseRayReflections)
         effect->SetFloat(h.fUseRayReflections, rtOn ? 1.0f : 0.0f);
     if (rtOn)

@@ -270,27 +270,29 @@ namespace
     using Inputs = std::array<IDirect3DResource9*, TextureCount>;
     using Textures = std::array<IDirect3DTexture9*, TextureCount>;
 
-    // A copy slot uses either the two presentation inputs or the generated
-    // output. Compare identities only. Keeping COM references here would
-    // prevent D3D9 from resetting its default pool.
-    struct FrameCopies
+    // Identify game targets that can be retired independently. Keeping
+    // COM references here would prevent D3D9 from resetting its default pool.
+    struct TrackedCopies
     {
-        IDirect3DResource9* frame = nullptr;
-        IDirect3DResource9* hudLess = nullptr;
+        IDirect3DResource9* targets[3]{};
 
-        static FrameCopies From(const Inputs& inputs)
+        static TrackedCopies From(const Inputs& inputs)
         {
-            return { inputs[size_t(Protocol::Texture::Present)], inputs[size_t(Protocol::Texture::HudLess)] };
+            using T = Protocol::Texture;
+            return { { inputs[size_t(T::Present)], inputs[size_t(T::HudLess)] } };
         }
 
-        static FrameCopies From(const Textures& outputs)
+        static TrackedCopies From(const Textures& outputs)
         {
-            return { outputs[size_t(Protocol::Texture::Generated)] };
+            using T = Protocol::Texture;
+            return { { outputs[size_t(T::Generated)], outputs[size_t(T::RtReflection)], outputs[size_t(T::RtGlassReflection)] } };
         }
 
         bool Uses(IDirect3DResource9* texture) const
         {
-            return frame == texture || hudLess == texture;
+            for (auto* target : targets)
+                if (target == texture) return true;
+            return false;
         }
     };
 
@@ -381,7 +383,7 @@ namespace
         bool WaitOnCpu() const { return wine && !gameFence; }
         // Null checks all work before releasing imports. A specific frame
         // target can retire while unrelated scene copies are still running.
-        virtual bool CopiesComplete(IDirect3DResource9* frameTarget = nullptr) = 0;
+        virtual bool CopiesComplete(IDirect3DResource9* targetTexture = nullptr) = 0;
         virtual void ReleaseImports() = 0;
         // Game textures -> shared textures, then the input fence reaches signalValue. Null inputs are skipped, a texture
         // given twice is copied from once into both. waitValue: of the present fence, the helper done with the textures
@@ -611,7 +613,7 @@ namespace
             uint32_t textures = 0;
             bool timed = false;
             bool submitted = false;
-            FrameCopies frameCopies;
+            TrackedCopies trackedCopies;
         };
         std::array<Slot, 8> slots{};   // one for each submission, its fence tracks it
         uint32_t slot = 0;
@@ -751,12 +753,12 @@ namespace
             return true;
         }
 
-        bool CopiesComplete(IDirect3DResource9* frameTarget) override
+        bool CopiesComplete(IDirect3DResource9* targetTexture) override
         {
             if (deviceLost) return false;
             for (auto& s : slots)
             {
-                if (!s.submitted || (frameTarget && !s.frameCopies.Uses(frameTarget))) continue;
+                if (!s.submitted || (targetTexture && !s.trackedCopies.Uses(targetTexture))) continue;
                 const auto result = vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, 0);
                 if (result == VK_TIMEOUT || !CopyOk(result, "vkWaitForFences (retire)")) return false;
             }
@@ -1192,7 +1194,7 @@ namespace
             if (s.timed) vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, copyQueries, s.query + 1);
             if (!CopyOk(vk.vkEndCommandBuffer(cmd), "vkEndCommandBuffer (inputs)")) return false;
 
-            s.frameCopies = FrameCopies::From(inputs);
+            s.trackedCopies = TrackedCopies::From(inputs);
             if (!WaitOnCpu())
             {
                 if (!Submit(cmd, waitValue ? presentSemaphore : VK_NULL_HANDLE, waitValue, inputSemaphore, signalValue, s.fence))
@@ -1275,7 +1277,7 @@ namespace
             if (!CopyOk(vk.vkEndCommandBuffer(cmd), "vkEndCommandBuffer (outputs)") ||
                 !Submit(cmd, WaitOnCpu() ? VK_NULL_HANDLE : outputSemaphore, WaitOnCpu() ? 0 : waitValue, VK_NULL_HANDLE, 0, s.fence))
                 return false;
-            s.frameCopies = FrameCopies::From(outputs);
+            s.trackedCopies = TrackedCopies::From(outputs);
             s.submitted = true;
             return true;
         }
@@ -1351,7 +1353,7 @@ namespace
             ID3D12GraphicsCommandList* list = nullptr;
             IDirect3DQuery9* flush = nullptr;
             uint64_t value = 0;               // fence value the GPU is done with the slot at
-            FrameCopies frameCopies;
+            TrackedCopies trackedCopies;
         };
         std::array<Slot, 8> slots{};
         uint32_t slot = 0;
@@ -1458,13 +1460,13 @@ namespace
                     shared->Signal(value);
         }
 
-        bool CopiesComplete(IDirect3DResource9* frameTarget) override
+        bool CopiesComplete(IDirect3DResource9* targetTexture) override
         {
             const auto done = fence->GetCompletedValue();
             if (done == UINT64_MAX) return false;
-            if (!frameTarget) return done >= fenceValue;
+            if (!targetTexture) return done >= fenceValue;
             for (const auto& s : slots)
-                if (done < s.value && s.frameCopies.Uses(frameTarget)) return false;
+                if (done < s.value && s.trackedCopies.Uses(targetTexture)) return false;
             return true;
         }
 
@@ -1617,7 +1619,7 @@ namespace
                 s.value = SignalCopies();
             }
 
-            s.frameCopies = FrameCopies::From(inputs);
+            s.trackedCopies = TrackedCopies::From(inputs);
             // Return every successful unwrap even if submission or another return failed.
             for (size_t i = 0; i < TextureCount; ++i)
                 if (unwrapped[i] && !Return(inputs[i], sources[i], i)) ok = false;
@@ -1668,7 +1670,7 @@ namespace
                 queue->ExecuteCommandLists(1, lists);
             }
             s.value = SignalCopies();
-            s.frameCopies = FrameCopies::From(outputs);
+            s.trackedCopies = TrackedCopies::From(outputs);
             for (size_t i = 0; i < TextureCount; ++i)
             {
                 if (destinations[i] && !Return(outputs[i], destinations[i], i)) ok = false;
@@ -2551,18 +2553,21 @@ export namespace Upscaler
         if (frame.DynamicResolution && backend == Backend::FSR)
             flags |= Protocol::ConfigureFlags::DynamicResolution;
         const auto publishScene = publishRayTracingScene.load();
-        const bool wantRtReflections = dxrAvailable.load() && publishScene && frame.RtNormal && frame.RtSpecular && frame.RtReflection;
-        if (backend == Backend::Native && !wantRtReflections) return false;
+        // Lighting and water write the scene directly. Only the reflection
+        // pass needs a separate game-side destination.
+        const bool wantRt = dxrAvailable.load() && publishScene && frame.RtNormal && frame.RtSpecular &&
+            (!frame.CopyReflections || frame.RtReflection);
+        if (backend == Backend::Native && !wantRt) return false;
         if (!retryWithoutDxr && publishScene && debugRayTracingScene.load())
             flags |= Protocol::ConfigureFlags::RayTracingSceneDebug;
-        if (!wantRtReflections || configuredBackend != backendId || frame.Width > configuredMaxWidth || frame.Height > configuredMaxHeight)
+        if (!wantRt || configuredBackend != backendId || frame.Width > configuredMaxWidth || frame.Height > configuredMaxHeight)
             dxrRetry = {};
         if (backend == Backend::Native && dxrRetry.Suppressed())
         {
             if (GetTickCount64() < retryConfigureAt) return false;
             dxrRetry = {};
         }
-        if (wantRtReflections && !dxrRetry.Suppressed())
+        if (wantRt && !dxrRetry.Suppressed())
             flags |= Protocol::ConfigureFlags::RayTracingReflections | Protocol::ConfigureFlags::RayTracingDiffuse |
                 (frame.EnableWater ? Protocol::ConfigureFlags::RayTracingWater : 0u);
         if (bridge->wine)
@@ -2626,7 +2631,7 @@ export namespace Upscaler
         inputs[static_cast<size_t>(Protocol::Texture::Depth)] = frame.Depth;
         inputs[static_cast<size_t>(Protocol::Texture::Motion)] = frame.Motion;
         inputs[static_cast<size_t>(Protocol::Texture::Reactive)] = frame.Reactive;
-        const bool rtActive = wantRtReflections && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections);
+        const bool rtActive = wantRt && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections);
         if (rtActive && helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtEnvironment)])
             inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)] = frame.RtEnvironment;
         if (rtActive)
@@ -2974,8 +2979,8 @@ export namespace Upscaler
         return bridge && bridge->eightBitFrames;
     }
 
-    // Render thread only, for the game's Present, HudLess and Generated textures.
-    bool FrameCopiesComplete(IDirect3DTexture9* target)
+    // Render thread only, for targets listed in TrackedCopies.
+    bool TargetCopiesComplete(IDirect3DTexture9* target)
     {
         return !bridge || !target || bridge->CopiesComplete(target);
     }

@@ -202,6 +202,40 @@ private:
             R.debugTargetRetryStart = PassTargetFailureTime();
     }
 
+    // Helper reflection outputs arrive after deferred lighting. Only the
+    // next frame reads them, so lighting-only DXR needs neither target.
+    static bool EnsureRayTarget(IDirect3DDevice9* device, PostFxResource::PassTargets<1>& group, UINT width, UINT height)
+    {
+        if (!device || !width || !height || bDeviceLost || rage::grcDevice::IsDeviceLost()) return false;
+        if (group.width == width && group.height == height) return true;
+        if (!Upscaler::TargetCopiesComplete(group.targets[0].texture)) return false;
+        if (!EnsurePassTargets(device, group, width, height)) return false;
+        // A debug capture may precede the first copy from the helper.
+        device->ColorFill(group.targets[0].surface, nullptr, 0);
+        return true;
+    }
+
+    static void TrimRayTargets()
+    {
+        auto& R = PostFxResources;
+        if ((!R.RayWorldTexture() && !R.RayStorefrontTexture()) || bDeviceLost || rage::grcDevice::IsDeviceLost()) return;
+        const bool reflections = R.RTReflectionsEnabled() && Upscaler::IsAvailable(Upscaler::Backend::Native);
+        if (!reflections && R.RayWorldTexture() && Upscaler::TargetCopiesComplete(R.RayWorldTexture()))
+        {
+            if (R.SSREffect && R.SSREffectHandles.RayReflectionsTex2D)
+                R.SSREffect->SetTexture(R.SSREffectHandles.RayReflectionsTex2D, nullptr);
+            R.rayWorld.Release();
+            R.bRTReflectionValid = false;
+            R.nRTReflectionFrame = 0;
+        }
+        if ((!reflections || R.fRTGlassBlend <= 0.0f) && !R.bRTGlassBound && R.RayStorefrontTexture() &&
+            Upscaler::TargetCopiesComplete(R.RayStorefrontTexture()))
+        {
+            R.rayStorefront.Release();
+            R.nRTGlassReflectionFrame = 0;
+        }
+    }
+
     // D3DX holds references to its texture parameters after End. Both
     // effects sample scene targets that are replaced on an FSR resize.
     static void ReleaseScreenSpaceTargets()
@@ -236,9 +270,11 @@ private:
         SAFE_RELEASE(R.vehicleGlassSurf);
         SAFE_RELEASE(R.vehicleGlassTex);
         R.vehicleGlassFrame = 0;
-        ReleaseTarget(R.RTReflectionTex, R.RTReflectionSurf);
-        ReleaseTarget(R.RTGlassReflectionTex);
-        R.nRTReflectionFrame = R.nRTGlassReflectionFrame = 0;
+        // Reset must release the default pool. During a render-scale
+        // change, keep a busy output until EnsureRayTarget can replace it.
+        if (bDeviceLost || Upscaler::TargetCopiesComplete(R.RayWorldTexture())) R.rayWorld.Release();
+        if (bDeviceLost || Upscaler::TargetCopiesComplete(R.RayStorefrontTexture())) R.rayStorefront.Release();
+        R.nRTReflectionFrame = R.nRTGlassReflectionFrame = R.nRTEvaluationFrame = 0;
         R.bRTReflectionValid = R.bGlassFrameValid = false;
 
         ReleaseTarget(R.SSRTex, R.SSRSurf);
@@ -441,14 +477,6 @@ private:
 
             PostFxResources.SSRHistoryTex = rage::CreateEmptyRenderTarget("SSRHistoryTex", width, height, 64, sceneDesc, PostFxResources.SSRHistorySurf);
 
-            PostFxResources.RTReflectionTex = rage::CreateEmptyRenderTarget("RTReflectionTex", width, height, 64, sceneDesc, PostFxResources.RTReflectionSurf);
-            if (PostFxResources.RTReflectionSurf && pDevice)
-                pDevice->ColorFill(PostFxResources.RTReflectionSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
-            PostFxResources.bRTReflectionValid = false;
-            PostFxResources.nRTReflectionFrame = 0;
-            PostFxResources.RTGlassReflectionTex = rage::CreateEmptyRenderTarget("RTGlassReflectionTex",
-                (std::max)(width / 2, 1), (std::max)(height / 2, 1), 64, sceneDesc);
-
             // Clear only the new surfaces. A device Clear would also hit
             // any other bound colour targets and reset the game viewport.
             if (pDevice)
@@ -534,10 +562,27 @@ private:
         Upscaler::QueryRayTracingTargets = [](Upscaler::RayTracingTargets& out) -> bool
             {
                 auto& R = PostFxResources;
-                const bool reflections = R.RTReflectionsEnabled();
+                namespace F = RayTracingSceneProtocol::ReflectionFlags;
                 out.FeatureFlags = R.RTFeatureFlags();
-                out.BuildFogCloud = [](auto& frame) { PostFxResources.BuildFogCloud(frame); };
                 out.WaterFlags = R.RTWaterFlags();
+                if (bDeviceLost || !R.mNormalRT || !R.mNormalRT->mD3DTexture ||
+                    !R.mSpecularRT || !R.mSpecularRT->mD3DTexture) return false;
+
+                if (out.FeatureFlags & F::Reflections)
+                {
+                    auto* device = rage::grcDevice::GetD3DDevice();
+                    if (EnsureRayTarget(device, R.rayWorld, R.sceneWidth, R.sceneHeight))
+                    {
+                        out.Reflection = R.RayWorldTexture();
+                        if (R.fRTGlassBlend > 0.0f && EnsureRayTarget(device, R.rayStorefront,
+                            (std::max)(R.sceneWidth / 2, 1u), (std::max)(R.sceneHeight / 2, 1u)))
+                            out.GlassReflection = R.RayStorefrontTexture();
+                    }
+                    else out.FeatureFlags &= ~F::Reflections;
+                }
+                const bool reflections = out.Reflection != nullptr;
+                if (!reflections && !out.WaterFlags && !R.RTLightingEnabled(out.FeatureFlags)) return false;
+                out.BuildFogCloud = [](auto& frame) { PostFxResources.BuildFogCloud(frame); };
                 out.WaterIntensity = R.fRTWaterIntensity;
                 out.WaterWind = std::clamp(R.Cloud.wind, 0.0f, 2.0f);
                 if (out.WaterFlags && R.waterGuideFrame && R.waterGuideFrame == FrameHistory::Frame() &&
@@ -554,14 +599,10 @@ private:
                 out.FogLightDensity = density * R.fRTVolumeLightBoost;
                 out.CloudCover = std::clamp(R.Cloud.coverage, 0.0f, 1.0f);
                 out.ScreenGIRayLength = R.fGIRayLength;
-                if ((!reflections && !out.WaterFlags && !R.RTLightingEnabled(out.FeatureFlags)) || !R.mNormalRT || !R.mNormalRT->mD3DTexture ||
-                    !R.mSpecularRT || !R.mSpecularRT->mD3DTexture || !R.RTReflectionTex || !R.RTReflectionTex->mD3DTexture)
-                    return false;
                 out.Enabled = true;
                 out.Normal = R.mNormalRT->mD3DTexture;
                 out.Specular = R.mSpecularRT->mD3DTexture;
                 out.MaterialId = reflections && R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr;
-                out.Reflection = R.RTReflectionTex->mD3DTexture;
                 const uint32_t age = FrameHistory::Frame() - R.environmentFrame;
                 if (R.bRTEnvironment && !R.bInteriorScene && R.environmentFrame && age <= 2 &&
                     R.RTEnvironmentTex && (reflections && R.fGameReflectionScale > 0.f))
@@ -570,10 +611,10 @@ private:
                     std::memcpy(out.EnvironmentView, R.environmentView, sizeof(out.EnvironmentView));
                     out.EnvironmentView[3] = float(age + 1);
                 }
-                out.GlassReflection = reflections && R.fRTGlassBlend > 0.0f && R.RTGlassReflectionTex ? R.RTGlassReflectionTex->mD3DTexture : nullptr;
-                // SSR traces against this lit, pre-fog scene. Share it with all DXR reflection hits so a hit
-                // visible on screen has the same source colour on either side of the SSR/DXR transition.
-                if (R.SSRHistoryTex && R.nSSRHistoryFrame == FrameHistory::Frame())
+                // Only secondary hits sample the pre-fog scene. Shadows,
+                // AO and fog alone do not need an FP16 scene transfer.
+                if ((reflections || out.Water || (out.FeatureFlags & F::DiffuseGI)) &&
+                    R.SSRHistoryTex && R.nSSRHistoryFrame == FrameHistory::Frame())
                     out.GlassSceneColor = R.SSRHistoryTex->mD3DTexture;
                 out.Ssr = reflections && R.SSREnabled() ? R.reflectionWork.Guide(FrameHistory::Frame()) : nullptr;
                 out.Diffuse = R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
@@ -694,7 +735,8 @@ private:
                 PostFxResources.bRTReflectionValid = valid;
                 if (valid)
                     PostFxResources.nRTReflectionFrame = frame;
-                PostFxResources.nRTGlassReflectionFrame = evaluated ? frame : 0;
+                PostFxResources.nRTGlassReflectionFrame = evaluated && Upscaler::HasGlassReflectionCopy() ? frame : 0;
+                PostFxResources.nRTEvaluationFrame = evaluated ? frame : 0;
             };
         TemporalAA::OnGBufferBeforeMotion = [](IDirect3DDevice9* device)
         {
@@ -1883,6 +1925,9 @@ private:
                     int(R.aoWork.failedAt != 0), R.aoWork.historyFrame);
                 log.Printf("Screen clouds %ux%u, %.2f MiB allocated, retry %d, history frame %u\n", R.screenClouds.width, R.screenClouds.height,
                     double(R.screenClouds.Bytes()) / (1024 * 1024), int(R.screenClouds.failedAt != 0), R.nCloudAccumFrame);
+                log.Printf("DXR reflection targets %.2f MiB world, %.2f MiB storefronts, retry %d/%d\n",
+                    double(R.rayWorld.Bytes()) / (1024 * 1024), double(R.rayStorefront.Bytes()) / (1024 * 1024),
+                    int(R.rayWorld.failedAt != 0), int(R.rayStorefront.failedAt != 0));
                 log.Printf("Skin scattering %ux%u, %.2f MiB allocated, retry %d\n", R.skinLight.width, R.skinLight.height,
                     double(R.skinLight.Bytes()) / (1024 * 1024), int(R.skinLight.failedAt != 0));
                 log.Printf("headlight glints: %s; effect %s (hr 0x%08lX); %u headlights drawn; their intensity %.3f to %.3f, outer cone %.3f to %.3f\n",
@@ -3217,7 +3262,7 @@ public:
         auto& R = PostFxResources;
         UnbindStorefrontReflections(device);
         const auto& previous = FrameHistory::Previous();
-        if (!R.RTReflectionsEnabled() || R.fRTGlassBlend <= 0.0f || !R.RTGlassReflectionTex || !R.RTGlassReflectionTex->mD3DTexture ||
+        if (!R.RTReflectionsEnabled() || R.fRTGlassBlend <= 0.0f || !R.RayStorefrontTexture() ||
             !FrameHistory::CanReproject(R.nRTGlassReflectionFrame) || !Upscaler::HasGlassReflectionCopy() ||
             previous.Width != FrameHistory::Current().Width || previous.Height != FrameHistory::Current().Height)
             return;
@@ -3233,7 +3278,7 @@ public:
             { previous.JitterPixels[0] / previous.Width, previous.JitterPixels[1] / previous.Height, R.fRTGlassBlend, previous.Near }
         };
         SetStorefrontReflectionConstants(device, kStorefrontReflectionRegister, &constants[0][0], 5);
-        BindSampler(device, kStorefrontReflectionSampler, R.RTGlassReflectionTex->mD3DTexture, D3DTEXF_POINT);
+        BindSampler(device, kStorefrontReflectionSampler, R.RayStorefrontTexture(), D3DTEXF_POINT);
         R.bRTGlassBound = true;
     }
 
@@ -3368,6 +3413,7 @@ public:
                 FusionFix::onEndScene() += []()
                 {
                     AerialPerspectiveEndFrame(rage::grcDevice::GetD3DDevice());
+                    TrimRayTargets();
                 };
                 FrameGeneration::SetSharpener(SharpenShownFrame);
 

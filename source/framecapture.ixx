@@ -371,7 +371,7 @@ namespace FrameCapture
                 FrameHistory::CanReproject(R.nRTGlassReflectionFrame), R.fRTGlassBlend);
             text += "      " + line + "\n";
             summary += line + "\n";
-            saveRayTexture(R.RTGlassReflectionTex ? R.RTGlassReflectionTex->mD3DTexture : nullptr, "DXR storefront", "rt-glass");
+            saveRayTexture(R.RayStorefrontTexture(), "DXR storefront", "rt-glass");
         }
         if (options.rtReflection)
         {
@@ -379,7 +379,7 @@ namespace FrameCapture
                 frame, R.nRTReflectionFrame, R.bRTReflectionValid, FrameHistory::CanReproject(R.nRTReflectionFrame), R.SSREnabled());
             text += "      " + line + "\n";
             summary += line + "\n";
-            saveRayTexture(R.RTReflectionTex ? R.RTReflectionTex->mD3DTexture : nullptr, "DXR world reflection", "rt-reflection");
+            saveRayTexture(R.RayWorldTexture(), "DXR world reflection", "rt-reflection");
         }
     }
 

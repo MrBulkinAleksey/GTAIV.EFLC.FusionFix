@@ -551,7 +551,7 @@ namespace
 
     bool TargetIdle(rage::grcRenderTargetPC* target)
     {
-        return !target || Upscaler::FrameCopiesComplete(target->mD3DTexture);
+        return !target || Upscaler::TargetCopiesComplete(target->mD3DTexture);
     }
 
     void ReleaseComparison()

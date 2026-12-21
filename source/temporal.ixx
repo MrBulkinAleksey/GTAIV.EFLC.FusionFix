@@ -2278,8 +2278,9 @@ public:
 
         // Feed DXR reflections into the upscaler helper when enabled
         Upscaler::RayTracingTargets rtTargets{};
-        const bool wantRt = Upscaler::QueryRayTracingTargets && Upscaler::QueryRayTracingTargets(rtTargets) &&
-            rtTargets.Enabled && rtTargets.Normal && rtTargets.Specular && rtTargets.Reflection;
+        const bool wantRt = Upscaler::IsAvailable(Upscaler::Backend::Native) &&
+            Upscaler::QueryRayTracingTargets && Upscaler::QueryRayTracingTargets(rtTargets) &&
+            rtTargets.Enabled && rtTargets.Normal && rtTargets.Specular;
         static uint32_t previousWater = 0;
         const uint32_t waterModes = wantRt ? rtTargets.WaterFlags : 0;
         if (previousWater != waterModes) frame.Reset = true;

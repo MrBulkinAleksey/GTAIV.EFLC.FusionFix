@@ -371,12 +371,13 @@ public:
     uint32_t environmentFrame = 0;
     float environmentView[8]{};
     bool bRTEnvironment = true;
-    rage::grcRenderTargetPC* RTReflectionTex = nullptr;
-    IDirect3DSurface9* RTReflectionSurf = nullptr;
+    PassTargets<1> rayWorld, rayStorefront;
+    IDirect3DTexture9* RayWorldTexture() const { return rayWorld.targets[0].texture; }
+    IDirect3DTexture9* RayStorefrontTexture() const { return rayStorefront.targets[0].texture; }
     bool bRTReflectionValid = false;
     uint32_t nRTReflectionFrame = 0;
-    rage::grcRenderTargetPC* RTGlassReflectionTex = nullptr;
     uint32_t nRTGlassReflectionFrame = 0;
+    uint32_t nRTEvaluationFrame = 0;
     bool bRTGlassBound = false;
     bool bSSRValidThisFrame = false;
     D3DXVECTOR4 SSRReprojRows[4] = {};
@@ -1127,7 +1128,7 @@ public:
     bool HelperScreenEffect(ScreenEffect effect) const
     {
         if (!(nRTScreenEffects & effect) || SSRDebugMode() || Upscaler::RayReflectionView.load() ||
-            !Upscaler::ConfirmedScreenEffects || !FrameHistory::CanReproject(nRTGlassReflectionFrame)) return false;
+            !Upscaler::ConfirmedScreenEffects || !FrameHistory::CanReproject(nRTEvaluationFrame)) return false;
         namespace F = RayTracingSceneProtocol::ReflectionFlags;
         const auto required = effect == ScreenReflection ? F::Reflections : effect == ScreenOcclusion ?
             F::AmbientOcclusion : effect == ScreenBounce ? F::DiffuseGI : F::SunShadows;
