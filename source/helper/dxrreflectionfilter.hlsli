@@ -286,8 +286,10 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 
         // 3x3 neighbourhood variance clamp + relative firefly limit
         const float tolerance = max(0.08, 0.02 * current.a);
-        float3 m1 = current.rgb;
-        float3 m2 = current.rgb * current.rgb;
+        // Accumulate neighbours first. Subtracting a bright centre's square
+        // after summation can erase the variance of the dimmer samples.
+        float3 m1 = 0.0;
+        float3 m2 = 0.0;
         float count = 1.0;
         // Do not include the centre in its own outlier bound.
         float maxNeighbor = 0.0;
@@ -326,10 +328,13 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const float reference = max(maxNeighbor, fresh ? 0.0 : RadiancePeak(previousColor));
         const float3 bounded = !movingHit && count >= 5.0 && guide.w >= 0.25 && !debugView
             ? LimitRadiance(current.rgb, max(1.0, 3.0 * reference)) : current.rgb;
-        const float3 mean = (m1 - current.rgb + bounded) / count;
-        const float3 sigma = sqrt(max(0.0, (m2 - current.rgb * current.rgb + bounded * bounded) / count - mean * mean));
-        if (!fresh && count >= 3.0)
+        [branch] if (!fresh && count >= 3.0)
         {
+            const float invCount = rcp(count);
+            const float3 mean = (m1 + bounded) * invCount;
+            const float3 sigma = sqrt(max(0.0, (m2 + bounded * bounded) * invCount - mean * mean));
+            const float meanPeak = RadiancePeak(mean);
+            const float sigmaPeak = RadiancePeak(sigma);
             const float sigmaScale = lerp(lerp(1.25, 2.0, saturate(guide.w * 2.0)), 0.75, motionFactor);
             const float3 reach = sigma * sigmaScale + 0.005;
             // Clip along the colour difference to avoid RGB channel shifts.
@@ -337,19 +342,18 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             previousColor = mean + difference / max(1.0, RadiancePeak(abs(difference) / reach));
             if (guide.z > 0.0 && !movingHit && guide.w >= 0.25 && !debugView)
             {
-                const float noise = RadiancePeak(sigma) / (0.04 + RadiancePeak(mean));
+                const float noise = sigmaPeak / (0.04 + meanPeak);
                 const float stable = 1.0 - smoothstep(0.08,0.5,
-                    RadiancePeak(abs(previousColor-mean)) / (0.06 + RadiancePeak(mean)));
+                    RadiancePeak(abs(previousColor-mean)) / (0.06 + meanPeak));
                 blend *= 1.0 - 0.52 * stable * saturate(noise*2.0) * (1.0-motionFactor);
             }
-        }
-        // Smooth reflections follow light changes separately from diffuse GI.
-        // Require neighbourhood support before reacting to a bright, noisy ray.
-        if (!fresh && guide.z > 0.0 && guide.w < 0.2 && count >= 3.0)
-        {
-            float change = RadiancePeak(abs(bounded - previousColor));
-            float scale = 0.03 + RadiancePeak(sigma) + 0.15 * RadiancePeak(mean);
-            blend = lerp(blend, 1.0, smoothstep(scale, 2.0 * scale, change));
+            // Smooth reflections follow light changes separately from diffuse GI.
+            else if (guide.z > 0.0 && guide.w < 0.2)
+            {
+                const float change = RadiancePeak(abs(bounded - previousColor));
+                const float scale = 0.03 + sigmaPeak + 0.15 * meanPeak;
+                blend = lerp(blend, 1.0, smoothstep(scale, 2.0 * scale, change));
+            }
         }
         color.rgb = guide.z > 0.0 || fresh ? lerp(previousColor, bounded, blend) : previousColor;
     }
