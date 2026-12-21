@@ -1642,6 +1642,7 @@ namespace
             uint64_t inputValue = 0;        // the game's copies into Present and HudLess, on the input fence
             uint64_t presentValue = 0;      // on the present fence once both are free
             uint64_t generatedValue = 0;    // Generate of the frame on generatedFence, 0 without
+            uint32_t visibility = 0;        // Hide invalidates all jobs posted before it
             double preparedAt = 0.0;
             bool reset = false;
             bool showGenerated = false;     // the generated frame is shown first
@@ -1661,7 +1662,7 @@ namespace
         bool stopping = false;
         bool busy = false;
         std::atomic<bool> failed{false};
-        bool hidden = false;                // Hide: the game presents itself, until the next job
+        std::atomic<uint32_t> visibility{0};
         bool showRequested = false;          // SW_HIDE may still be pending on the window thread
 
         // Pacing, the present thread's
@@ -1743,7 +1744,8 @@ namespace
         // source into the next back buffer once waitFence reaches waitValue, then presented; signalFence reaches
         // signalValue after the copy. A null waitFence means the preceding
         // copy on this queue already waited for the same frame.
-        uint64_t Show(ID3D12Resource* source, ID3D12Fence* waitFence, uint64_t waitValue, ID3D12Fence* signalFence, uint64_t signalValue, uint32_t syncInterval)
+        uint64_t Show(const Job& job, ID3D12Resource* source, ID3D12Fence* waitFence, uint64_t waitValue,
+            ID3D12Fence* signalFence, uint64_t signalValue)
         {
             if (latency)
             {
@@ -1789,7 +1791,7 @@ namespace
             auto copied = fenceValue;
 
             auto start = Now();
-            auto hr = swapChain->Present(syncInterval, syncInterval == 0 && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+            auto hr = swapChain->Present(job.syncInterval, job.syncInterval == 0 && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
             if (signalFence && amd)
                 RequireGpu(SUCCEEDED(q->Signal(signalFence, signalValue)), "queue submission");
             auto ms = Now() - start;
@@ -1804,7 +1806,7 @@ namespace
             if (SUCCEEDED(hr))
             {
                 std::lock_guard lock(mutex);
-                if (!hidden && (showRequested || !IsWindowVisible(window)))
+                if (job.visibility == visibility.load() && (showRequested || !IsWindowVisible(window)))
                 {
                     ShowWindowAsync(window, SW_SHOWNA);
                     showRequested = false;
@@ -1819,7 +1821,9 @@ namespace
             // rejects generation. Its signal covers both dependencies.
             auto* readyFence = job.generatedValue ? generatedFence : inputFence;
             const auto readyValue = job.generatedValue ? job.generatedValue : job.inputValue;
-            if (failed.load() || !swapChain || !presentTexture)
+            // Stale jobs still own input textures. Release them in order,
+            // without presenting old pixels over a newly resumed game.
+            if (job.visibility != visibility.load() || failed.load() || !swapChain || !presentTexture)
             {
                 RequireGpu(SUCCEEDED(queue->Wait(readyFence, readyValue)), "queue submission");
                 RequireGpu(SUCCEEDED(queue->Signal(presentFence, job.presentValue)), "queue submission");
@@ -1840,10 +1844,10 @@ namespace
             untilShow.Record("Prepare to display processing", job.preparedAt);
             if (job.showGenerated && generatedTexture && frameMs > 0.0)
             {
-                const auto copied = Show(generatedTexture, readyFence, readyValue, nullptr, 0, job.syncInterval);
+                const auto copied = Show(job, generatedTexture, readyFence, readyValue, nullptr, 0);
                 // Even on failure the copy has been submitted after Generate.
                 // Release the inputs in order without touching a failed chain.
-                if (failed.load())
+                if (failed.load() || job.visibility != visibility.load())
                 {
                     RequireGpu(SUCCEEDED(queue->Signal(presentFence, job.presentValue)), "queue submission");
                     return;
@@ -1862,7 +1866,7 @@ namespace
                     const auto remaining = aim - (Now() - shownAt);
                     if (remaining > 1.5)
                         cut = changed.wait_for(lock, std::chrono::microseconds(static_cast<int64_t>((remaining - 1.0) * 1000.0)),
-                            [&] { return stopping || !jobs.empty(); });
+                            [&] { return interruptPacing.load(std::memory_order_relaxed); });
                 }
                 // Do not contend with Post for the mutex in the last millisecond.
                 while (!cut && Now() - shownAt < aim)
@@ -1876,10 +1880,15 @@ namespace
                 stats.aimMs += aim;
                 // The generated copy already waited on readyFence. Queue
                 // order covers the rendered copy even when pacing was cut.
-                Show(presentTexture, nullptr, 0, presentFence, job.presentValue, job.syncInterval);
+                if (job.visibility != visibility.load())
+                {
+                    RequireGpu(SUCCEEDED(queue->Signal(presentFence, job.presentValue)), "release hidden frame");
+                    return;
+                }
+                Show(job, presentTexture, nullptr, 0, presentFence, job.presentValue);
             }
             else
-                Show(presentTexture, readyFence, readyValue, presentFence, job.presentValue, job.syncInterval);
+                Show(job, presentTexture, readyFence, readyValue, presentFence, job.presentValue);
 
             if (++stats.frames >= 300)
             {
@@ -1905,20 +1914,17 @@ namespace
         }
 
         // AmdPacing: the frame shown on the calling thread, generated before it by the swap chain when generated is set
-        void ShowAmd(const Job& job, bool generated)
+        void ShowAmd(Job job, bool generated)
         {
             if (!swapChain || !presentTexture)
             {
                 RejectAmd(job);
                 return;
             }
-            {
-                std::lock_guard lock(mutex);
-                hidden = false;
-            }
+            job.visibility = visibility.load();
             FollowParent();
             untilShow.Record("Prepare to AMD display processing", job.preparedAt);
-            Show(presentTexture, inputFence, job.inputValue, presentFence, job.presentValue, job.syncInterval);
+            Show(job, presentTexture, inputFence, job.inputValue, presentFence, job.presentValue);
             stats.amdRequested += generated;
             if (++stats.frames >= 300)
             {
@@ -2139,9 +2145,9 @@ namespace
             QueryPerformanceCounter(&job.arrived);
             {
                 std::lock_guard lock(mutex);
+                job.visibility = visibility.load();
                 jobs.push_back(job);
                 interruptPacing.store(true, std::memory_order_relaxed);
-                hidden = false;
             }
             changed.notify_all();
         }
@@ -2202,11 +2208,15 @@ namespace
         // The game presents itself (Hide): the window's show and hide messages are posted in this order under the lock
         void Hide()
         {
-            std::lock_guard lock(mutex);
-            hidden = true;
-            showRequested = true;
-            if (window)
-                ShowWindowAsync(window, SW_HIDE);
+            {
+                std::lock_guard lock(mutex);
+                ++visibility;
+                interruptPacing.store(true, std::memory_order_relaxed);
+                showRequested = true;
+                if (window)
+                    ShowWindowAsync(window, SW_HIDE);
+            }
+            changed.notify_all();
         }
 
         // Without the presentation: drained, hidden, its swap chain released
