@@ -513,7 +513,7 @@ float2 ReflectionHistoryUV(float2 uv, float4 clip, float depth, out float expect
     return previous;
 }
 
-bool OutsideHistory(float2 uv)
+bool OutsideViewport(float2 uv)
 {
     return !(all(uv >= 0.0) && all(uv < 1.0));
 }
@@ -969,11 +969,11 @@ float3 ScreenFallback(float3 C, float3 n, out float weight)
             continue;
         float3 pathP = ViewPosFromUVZ(pathUV, pathZ);
         float4 pathClip = HistoryClip(pathP);
-        float2 pathHist = HistoryUV(pathClip);
-        bool outside = OutsideHistory(pathHist);
-        if (outside)
+        float expectedDepth;
+        float2 pathHist = ReflectionHistoryUV(pathUV, pathClip, pathZ, expectedDepth);
+        if (OutsideViewport(pathHist))
             break;
-        if (!HistoryMatches(pathHist, pathClip.w, true, outside))
+        if (!HistoryMatches(pathHist, expectedDepth, true, false))
             continue;
         float2 r = 0.01 * float2(vec2InvViewportSize.x / vec2InvViewportSize.y, 1.0);
         float3 c = 0.0;
@@ -1028,6 +1028,8 @@ float3 NeighbourFill(float2 uv, float2 vPos, float z, out float weight)
     for (int i = 0; i < 12; ++i)
     {
         float2 tapUV = uv + mul(turn, taps[i]) * vec2InvViewportSize;
+        // A clamped edge hit must not count as several neighbours.
+        if (OutsideViewport(tapUV)) continue;
         float4 hit = tex2Dlod(SSRResultTex, float4(tapUV, 0, 0));
         if (hit.a <= 0.0) continue;
         float w = hit.a * saturate(1.0 - abs(LinearDepth(tapUV) - z) / (0.05 * z + 0.05));
@@ -1176,7 +1178,7 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     bool cameraOnly;
     float4 receiver = HistoryClip(C);
     float2 previousReceiver = TemporalHistoryUV(uv, receiver, cameraOnly);
-    if (OutsideHistory(previousReceiver)) return 0.0;
+    if (OutsideViewport(previousReceiver)) return 0.0;
     float2 motion = previousReceiver - HistoryUV(receiver);
     float3 n;
     // Match the DXR paint filter in world space. Keep the centre facing
@@ -1419,6 +1421,7 @@ float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     for (int i = 0; i < 8; ++i)
     {
         float2 tapUV = uv + mul(turn, taps[i]) * fSpreadRadius * vec2InvViewportSize;
+        if (OutsideViewport(tapUV)) continue;
         float4 tap = tex2Dlod(SSRFallbackTex, float4(tapUV, 0, 0));
         if (tap.a <= 0.0) continue;
         float w = tap.a * saturate(1.0 - abs(LinearDepth(tapUV) - z) / (0.05 * z + 0.05));
@@ -1445,7 +1448,7 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss, float surfaceWeigh
     float2 source = ReflectionHistoryUV(uv, old, C.z, expectedDepth);
     // A newly exposed part of the frame has no corresponding texels.
     // Searching from a clamped position stretches the border into it.
-    if (OutsideHistory(source))
+    if (OutsideViewport(source))
         return 0.0;
     float3 raySum = 0.0;
     float hitWeight = 0.0;
@@ -2078,7 +2081,7 @@ float4 ContactTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     bool checkDepth;
     float2 prevUV = TemporalHistoryUV(uv, clip, checkDepth);
     [branch]
-    if (!HistoryMatches(prevUV, clip.w, checkDepth, OutsideHistory(prevUV)))
+    if (!HistoryMatches(prevUV, clip.w, checkDepth, OutsideViewport(prevUV)))
         return float4(current, 0.0, 0.0, 1.0);
 
     float history = clamp(tex2Dlod(SSRAccumTex, float4(prevUV, 0, 0)).r, lo, hi);
@@ -2183,7 +2186,7 @@ float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float2 prevUV = TemporalHistoryUV(uv, clip, checkDepth);
     // Never pull a newly exposed receiver back into history just because
     // the virtual image behind it still projects inside the old frame.
-    bool offScreen = OutsideHistory(prevUV);
+    bool offScreen = OutsideViewport(prevUV);
     [branch]
     if (!offScreen && checkDepth && hitFraction > 0.0)
     {
@@ -2191,7 +2194,7 @@ float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         // clip space without projecting the receiver a second time.
         float scale = hitFraction * fMaxDistance * rsqrt(dot(C,C));
         prevUV = HistoryUV(clip + alongView * scale);
-        offScreen = OutsideHistory(prevUV);
+        offScreen = OutsideViewport(prevUV);
     }
     // The numeric trace needs the raw depth even for off-screen samples.
     // Report view depth, previous depth, expected depth and status bits.
@@ -2333,7 +2336,7 @@ float4 SSGI_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
                     float4 hitClip = HistoryClip(P * (surfaceZ / P.z));
                     bool checkDepth;
                     float2 histUV = TemporalHistoryUV(sampleUV, hitClip, checkDepth);
-                    bool offScreen = !(hitClip.w > 0.0) || OutsideHistory(histUV);
+                    bool offScreen = !(hitClip.w > 0.0) || OutsideViewport(histUV);
                     if (HistoryMatches(histUV, hitClip.w, checkDepth, offScreen))
                     {
                         // Last frame's lighting added the surface's colour times the indirect
@@ -2523,7 +2526,7 @@ GIContactOutput GIContactTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
     bool checkDepth;
     float2 prevUV = TemporalHistoryUV(uv, clip, checkDepth);
     [branch]
-    if (!HistoryMatches(prevUV, clip.w, checkDepth, OutsideHistory(prevUV)))
+    if (!HistoryMatches(prevUV, clip.w, checkDepth, OutsideViewport(prevUV)))
         return o;
 
     if (!giNow)
