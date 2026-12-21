@@ -872,15 +872,15 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, uint2 size, out 
         const float outdoor = smoothstep(-0.2,0.0,reflected.Direction.z) * (1.0 - interiorFactor);
         light = lerp(min(sky,max(0.0,ambientColor * ambientScale)),sky,outdoor);
     }
-    [branch] if (solid || emissionDistance >= 0.0)
+    if (debugView && !solid && emissionDistance < 0.0) return 0.0;
+    [branch] if (!debugView && HasReflectionEndpoint(solid,emissionDistance,emission.a,RadiancePeak(emission.rgb)))
     {
-        if (!debugView)
-            light = CompositeThroughPanes(reflected,reach,ThinPaneMask,
-                light,emission,emissionDistance,dynamicEmission,confidence);
-        const float4 air = ReflectedAir(reflected, emissionDistance > 0.0 ? emissionDistance : hit.t);
-        light = light * air.a + air.rgb;
+        float3 backgroundTint;
+        const float3 foreground = PaneForeground(reflected,reach,ThinPaneMask,
+            light,emission,emissionDistance,dynamicEmission,confidence,backgroundTint);
+        const float4 air = ReflectedLayerAir(reflected,emissionDistance > 0.0 ? emissionDistance : hit.t,emission.a,!solid);
+        light = ReflectionThroughAir(light * backgroundTint,foreground,air.a,air.rgb,!solid);
     }
-    else if (debugView) return 0.0;
     if (solid && !hit.dynamic && !dynamicEmission && emissionDistance<0.0) remoteDepth=hit.t;
     // Return the reflected part of the incident HDR light. The host
     // lights the ink and glass separately. Reused texels already carry

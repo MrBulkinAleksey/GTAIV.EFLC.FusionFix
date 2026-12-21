@@ -320,7 +320,9 @@ bool OpticalPrimary(uint2 pixel, bool mirrorTile, float3 direction, inout float 
         }
         else background = haze.a >= 0.0 ? haze.rgb : SkyRadiance(ray.Direction);
     }
-    radiance = CompositeThroughPanes(ray,distanceHit,mask,background,emission,source,tag,0.0);
+    float3 backgroundTint;
+    const float3 foreground = PaneForeground(ray,distanceHit,mask,background,emission,source,tag,0.0,backgroundTint);
+    radiance = background * backgroundTint + foreground;
     radiance = specular+through*radiance;
     if ((passOptions.w & HasLayerHistory) && mirror && found && tracked && !tag && source < 0.0 &&
         all(isfinite(oldNormal)))
@@ -782,11 +784,10 @@ void FinishReflection(ReflectionJob job)
             }
             else radiance *= through;
         }
-        const float scatter = SkyLayerScatter(emission.a,openSky);
-        float4 air = ReflectedAir(ray, hitDist, scatter == 0.0);
+        const float4 air = ReflectedLayerAir(ray,hitDist,emission.a,openSky);
         // Keep extinction on the foreground even for additive glows.
         // On open sky the transmitted background already includes air.
-        radiance = radiance * (openSky ? 1.0 : air.a) + foregroundEmission * air.a + air.rgb * scatter;
+        radiance = ReflectionThroughAir(radiance,foregroundEmission,air.a,air.rgb,openSky);
         sharp *= air.a;
         // Keep the deterministic lobe separate from stochastic lighting.
         // Reconstruct checker holes per layer, then filter only the residual.

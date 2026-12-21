@@ -5,9 +5,11 @@
 namespace DxrReflections
 {
 #define DXR_UINT unsigned
+#define DXR_RGB float // Test the component-wise equations one channel at a time.
 #define DXR_SHARED inline constexpr
 #else
 #define DXR_UINT uint
+#define DXR_RGB float3
 #define DXR_SHARED
 #endif
 
@@ -229,11 +231,31 @@ DXR_SHARED bool InvisibleSkyLayer(float distanceHit, float transmission, float p
     return distanceHit < 0.f && transmission >= 1.f - 1.f / 255.f && peak < 1.f / 1024.f;
 }
 
+DXR_SHARED bool HasReflectionEndpoint(bool solid, float source, float transmission, float peak)
+{
+    return solid || (source >= 0.f && !InvisibleSkyLayer(-1.f,transmission,peak));
+}
+
 // The open sky already includes scattering along the view ray. Only
 // the covered part of a sprite needs air up to its finite endpoint.
 DXR_SHARED float SkyLayerScatter(float transmission, bool openSky)
 {
     return openSky ? 1.f - transmission : 1.f;
+}
+
+// Both terms have already been weighted by layer coverage. Only the
+// finite part travels through the local segment of air.
+DXR_SHARED DXR_RGB ReflectionThroughAir(DXR_RGB background, DXR_RGB foreground, float airTransmission,
+    DXR_RGB scatter, bool openSky)
+{
+    return background * (openSky ? 1.f : airTransmission) + foreground * airTransmission + scatter;
+}
+
+// Water adds a correction to an existing image. A sky miss keeps the
+// uncovered fraction, including HDR clouds beyond the ray radiance cap.
+DXR_SHARED DXR_RGB ReplacedWaterColor(DXR_RGB base, DXR_RGB backgroundTint, bool solid)
+{
+    return solid ? base : base * (1.f - backgroundTint);
 }
 
 // Only a fully opaque source in front replaces the surface motion.
@@ -1039,6 +1061,7 @@ DXR_SHARED float GuideSurvival(float importance, float pressure)
 }
 
 #undef DXR_UINT
+#undef DXR_RGB
 #undef DXR_SHARED
 #ifdef __cplusplus
 }

@@ -507,3 +507,13 @@ float4 ReflectedAir(RayDesc ray, float reach, bool transmissionOnly = false)
     }
     return air;
 }
+
+// Air on a finite foreground layer over an already integrated sky.
+// A purely additive layer needs extinction but no new scattering query.
+float4 ReflectedLayerAir(RayDesc ray, float reach, float transmission, bool openSky)
+{
+    const float scatter = SkyLayerScatter(transmission,openSky);
+    float4 air = ReflectedAir(ray,reach,scatter == 0.0);
+    air.rgb *= scatter;
+    return air;
+}

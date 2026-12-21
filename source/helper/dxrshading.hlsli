@@ -345,12 +345,15 @@ float3 VisibleEmission(float3 base, float4 emission, uint tag, float screenWeigh
     return emission.rgb;
 }
 
-float3 CompositeThroughPanes(RayDesc ray, float reach, uint mask, float3 background,
-    float4 emission, float source, uint tag, float screenWeight)
+// Keep the background separate until the caller applies segment fog.
+// On a sky miss the native background already includes its atmosphere.
+float3 PaneForeground(RayDesc ray, float reach, uint mask, float3 background,
+    float4 emission, float source, uint tag, float screenWeight, out float3 backgroundTint)
 {
     float3 sourceTint, surfaceLight;
     float3 through = PanePair(ray,reach,source,emission.a,mask,sourceTint,surfaceLight);
     // Remove any screen-space duplicate before applying glass attenuation.
     float3 emitted = VisibleEmission(background,emission,tag,screenWeight);
-    return background*emission.a*through + emitted*sourceTint + surfaceLight;
+    backgroundTint = emission.a * through;
+    return emitted*sourceTint + surfaceLight;
 }

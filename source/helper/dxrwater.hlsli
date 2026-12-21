@@ -353,10 +353,10 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
             float t;
             uint dynamicEmission;
             const float4 emission = ReflectionEmission(ray,reachHit,t,dynamicEmission,EmitterCoverOwner(hit),ThinPaneMask);
-            moving = moving || dynamicEmission != 0u;
-            // Preserve the game's sky, clouds and distant reflection layer on a miss.
-            if (solid || t >= 0.0)
+            // An invisible sprite must not claim a virtual hit or invalidate history.
+            if (HasReflectionEndpoint(solid,t,emission.a,RadiancePeak(emission.rgb)))
             {
+                moving = moving || dynamicEmission != 0u;
                 kind |= 2u;
                 float3 radiance = 0.0;
                 float confidence = 0.0;
@@ -375,10 +375,15 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
                     virtualWaterHit += reflect(t*ray.Direction,n);
                 }
                 const float fill = (1.0 - g.w) * (1.0 - smoothstep(0.6,0.85,g.w));
-                const float3 reflected = LimitRadiance(CompositeThroughPanes(ray,reachHit,ThinPaneMask,
-                    radiance,emission,t,dynamicEmission,confidence),6.0);
-                float4 air = ReflectedAir(ray, t > 0.0 ? t : hit.t);
-                delta += (reflected * air.a + air.rgb - base) * (fresnel * fill * waterIntensity);
+                float3 backgroundTint;
+                const float3 foreground = PaneForeground(ray,reachHit,ThinPaneMask,
+                    radiance,emission,t,dynamicEmission,confidence,backgroundTint);
+                const float3 reflected = LimitRadiance(radiance * backgroundTint + foreground,6.0);
+                const float4 air = ReflectedLayerAir(ray,t > 0.0 ? t : hit.t,emission.a,!solid);
+                // Replace only the covered part of the native water on a sky
+                // miss. Never clamp or fog the original sky a second time.
+                const float3 replaced = ReplacedWaterColor(base,backgroundTint,solid);
+                delta += (reflected * air.a + air.rgb - replaced) * (fresnel * fill * waterIntensity);
             }
         }
     }

@@ -2095,6 +2095,29 @@ TEST(transparent_sky_sprites_do_not_replace_the_background_or_double_fog)
     CHECK(SkyLayerScatter(1.f,false) == 1.f);
 }
 
+TEST(water_and_glass_keep_uncovered_sky_behind_smoke_and_additive_glows)
+{
+    using namespace DxrReflections;
+    CHECK(!HasReflectionEndpoint(false,-1.f,1.f,0.f));
+    CHECK(!HasReflectionEndpoint(false,3.f,0.999f,0.0001f));
+    CHECK(HasReflectionEndpoint(false,3.f,1.f,0.5f));
+    CHECK(HasReflectionEndpoint(false,3.f,0.75f,0.f));
+    CHECK(HasReflectionEndpoint(true,-1.f,1.f,0.f));
+
+    // The existing water can be brighter than the traced radiance limit.
+    CHECK(ReplacedWaterColor(16.f,1.f,false) == 0.f);
+    CHECK(ReplacedWaterColor(16.f,0.75f,false) == 4.f);
+    CHECK(ReplacedWaterColor(16.f,0.f,false) == 16.f);
+    CHECK(ReplacedWaterColor(16.f,1.f,true) == 16.f);
+
+    // Air transmits half the foreground light. Background sky already
+    // includes air, while a finite object needs the full segment.
+    CHECK(ReflectionThroughAir(8.f,2.f,0.5f,0.f,true) == 9.f);
+    const float scatter = 2.f * SkyLayerScatter(0.75f,true);
+    CHECK(ReflectionThroughAir(6.f,2.f,0.5f,scatter,true) == 7.5f);
+    CHECK(ReflectionThroughAir(6.f,2.f,0.5f,2.f,false) == 6.f);
+}
+
 TEST(only_opaque_foreground_emission_replaces_surface_motion)
 {
     using DxrReflections::EmissionHidesSurface;
