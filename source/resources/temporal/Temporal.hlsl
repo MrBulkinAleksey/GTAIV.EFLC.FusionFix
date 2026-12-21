@@ -246,23 +246,24 @@ float3 FetchHistory(float2 uv)
     float2 center = floor(position - 0.5) + 0.5;
     float2 f = position - center;
 
-    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    float2 w3 = f * f * (-0.5 + 0.5 * f);
-
-    float2 w12 = w1 + w2;
+    // The two outer Catmull-Rom weights sum to -tail. The five-tap
+    // cross omits four corners with a combined weight of tail.x * tail.y.
+    float2 tail = 0.5 * f * (1.0 - f);
+    float2 w3 = -tail * f;
+    float2 w0 = -tail - w3;
+    float2 w12 = 1.0 + tail;
+    float2 w2 = f + tail * (3.0 * f - 1.0);
     float2 tc12 = (center + w2 / w12) * gTexel.xy;
     float2 tc0 = (center - 1.0) * gTexel.xy;
     float2 tc3 = (center + 2.0) * gTexel.xy;
 
-    float4 result = float4(tex2Dlod(HistoryTex, float4(tc12.x, tc0.y, 0.0, 0.0)).rgb, 1.0) * (w12.x * w0.y);
-    result += float4(tex2Dlod(HistoryTex, float4(tc0.x, tc12.y, 0.0, 0.0)).rgb, 1.0) * (w0.x * w12.y);
-    result += float4(tex2Dlod(HistoryTex, float4(tc12.x, tc12.y, 0.0, 0.0)).rgb, 1.0) * (w12.x * w12.y);
-    result += float4(tex2Dlod(HistoryTex, float4(tc3.x, tc12.y, 0.0, 0.0)).rgb, 1.0) * (w3.x * w12.y);
-    result += float4(tex2Dlod(HistoryTex, float4(tc12.x, tc3.y, 0.0, 0.0)).rgb, 1.0) * (w12.x * w3.y);
+    float3 result = tex2Dlod(HistoryTex, float4(tc12.x, tc0.y, 0.0, 0.0)).rgb * (w12.x * w0.y);
+    result += tex2Dlod(HistoryTex, float4(tc0.x, tc12.y, 0.0, 0.0)).rgb * (w0.x * w12.y);
+    result += tex2Dlod(HistoryTex, float4(tc12.x, tc12.y, 0.0, 0.0)).rgb * (w12.x * w12.y);
+    result += tex2Dlod(HistoryTex, float4(tc3.x, tc12.y, 0.0, 0.0)).rgb * (w3.x * w12.y);
+    result += tex2Dlod(HistoryTex, float4(tc12.x, tc3.y, 0.0, 0.0)).rgb * (w12.x * w3.y);
 
-    return ToYCoCg(Compress(clamp(result.rgb / result.a, 0.0, 65000.0)));
+    return ToYCoCg(Compress(clamp(result / (1.0 - tail.x * tail.y), 0.0, 65000.0)));
 }
 
 float3 ClipTowardsCenter(float3 boxMin, float3 boxMax, float3 history)
@@ -272,7 +273,7 @@ float3 ClipTowardsCenter(float3 boxMin, float3 boxMax, float3 history)
     float3 offset = history - center;
     float3 units = abs(offset / extents);
     float maxUnit = max(units.x, max(units.y, units.z));
-    return maxUnit > 1.0 ? center + offset / maxUnit : history;
+    return center + offset / max(1.0, maxUnit);
 }
 
 struct ResolveOut
@@ -325,31 +326,35 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
         }
     }
 
-    float2 motion = tex2Dlod(MotionTex, float4(uv + closestOffset * gTexel.xy, 0.0, 0.0)).xy;
-    float2 historyUV = uv + motion;
-
-    float3 mean = m1 / 9.0;
-    float3 sigma = sqrt(max(m2 / 9.0 - mean * mean, 0.0));
-    float3 clipMin = max(boxMin, mean - gTaa.w * sigma);
-    float3 clipMax = min(boxMax, mean + gTaa.w * sigma);
-
+    // A uniform neighbourhood clips every history sample back to
+    // current. Avoid reprojection, five history taps and the reactive read.
     float3 result = filtered;
-    bool onScreen = all(historyUV == saturate(historyUV));
-
-    if (gTaa.z > 0.0 && onScreen)
+    [branch]
+    if (gTaa.z > 0.0 && any(boxMin != boxMax))
     {
-        float3 history = ClipTowardsCenter(clipMin, clipMax, FetchHistory(historyUV));
-
-        float speed = length(motion * gTexel.zw);
-        float currentWeight = lerp(gBlend.x, gBlend.y, saturate(speed * gBlend.z));
-
-        if (gResolveReactive.z > 0.0)
+        float2 motion = tex2Dlod(MotionTex, float4(uv + closestOffset * gTexel.xy, 0.0, 0.0)).xy;
+        float2 historyUV = uv + motion;
+        [branch]
+        if (all(historyUV == saturate(historyUV)))
         {
-            float opaque = tex2Dlod(OpaqueLumaTex, float4(uv, 0.0, 0.0)).r;
-            currentWeight = max(currentWeight, ReactiveValue(centreLuma, opaque, gResolveReactive));
-        }
+            float3 mean = m1 / 9.0;
+            float3 sigma = sqrt(max(m2 / 9.0 - mean * mean, 0.0));
+            float3 clipMin = max(boxMin, mean - gTaa.w * sigma);
+            float3 clipMax = min(boxMax, mean + gTaa.w * sigma);
+            float3 history = ClipTowardsCenter(clipMin, clipMax, FetchHistory(historyUV));
 
-        result = lerp(history, filtered, currentWeight);
+            float speed = length(motion * gTexel.zw);
+            float currentWeight = lerp(gBlend.x, gBlend.y, saturate(speed * gBlend.z));
+
+            [branch]
+            if (gResolveReactive.z > 0.0)
+            {
+                float opaque = tex2Dlod(OpaqueLumaTex, float4(uv, 0.0, 0.0)).r;
+                currentWeight = max(currentWeight, ReactiveValue(centreLuma, opaque, gResolveReactive));
+            }
+
+            result = lerp(history, filtered, currentWeight);
+        }
     }
 
     ResolveOut o;
@@ -428,6 +433,7 @@ float4 PS_SteadyDepth(float2 uv : TEXCOORD0) : COLOR0
     }
 
     // Flat surfaces barely move with the jitter
+    [branch]
     if (farthest - nearest <= gSteadyEdge.x)
         return float4(now, 0.0, 0.0, 1.0);
 

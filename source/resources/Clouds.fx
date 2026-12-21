@@ -857,11 +857,13 @@ float4 SampleCatmullRom(sampler2D tex, float2 uv, float2 texel)
     float2 position = uv / texel;
     float2 centre = floor(position - 0.5) + 0.5;
     float2 f = position - centre;
-    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    float2 w3 = f * f * (-0.5 + 0.5 * f);
-    float2 w12 = w1 + w2;
+    // The two outer Catmull-Rom weights sum to -tail. The five-tap
+    // cross omits four corners with a combined weight of tail.x * tail.y.
+    float2 tail = 0.5 * f * (1.0 - f);
+    float2 w3 = -tail * f;
+    float2 w0 = -tail - w3;
+    float2 w12 = 1.0 + tail;
+    float2 w2 = f + tail * (3.0 * f - 1.0);
     float2 p0 = (centre - 1.0) * texel;
     float2 p3 = (centre + 2.0) * texel;
     float2 p12 = (centre + w2 / w12) * texel;
@@ -870,8 +872,7 @@ float4 SampleCatmullRom(sampler2D tex, float2 uv, float2 texel)
                + tex2Dlod(tex, float4(p12, 0, 0)) * (w12.x * w12.y)
                + tex2Dlod(tex, float4(p3.x, p12.y, 0, 0)) * (w3.x * w12.y)
                + tex2Dlod(tex, float4(p12.x, p3.y, 0, 0)) * (w12.x * w3.y);
-    float weight = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
-    return sum / weight;
+    return sum / (1.0 - tail.x * tail.y);
 }
 
 // Reproject the march's opacity-weighted distance with camera translation and wind.
@@ -885,10 +886,10 @@ float4 CloudsResolve_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
     if (distance > 0.0 && distance < 65504.0)
         dir += float3(vec4PrevX.w, vec4PrevY.w, vec4PrevW.w) / max(distance, 1.0);
     float3 clip = float3(dot(dir, vec4PrevX.xyz), dot(dir, vec4PrevY.xyz), dot(dir, vec4PrevW.xyz));
-    if (clip.z <= 0.0)
+    if (!(clip.z > 1e-5))
         return current;
     float2 prev = clip.xy / clip.z * float2(0.5, -0.5) + 0.5;
-    if (any(prev < 0.0) || any(prev > 1.0))
+    if (any(prev != saturate(prev)))
         return current;
 
     float4 lo = current, hi = current;
