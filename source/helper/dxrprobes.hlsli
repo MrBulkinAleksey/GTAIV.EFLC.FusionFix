@@ -15,7 +15,7 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const float4 tagValue = ProbeTag(tag);
     bool valid = false;
     // An 11-bit stamp is exact in FP16. A collision only delays refresh.
-    float epoch = float(Hash(ScreenSlot(float3(tag)*spacing,0u)) & 2047u);
+    float epoch = float(Hash(LightingStamp(float3(tag)*spacing)) & 2047u);
     float4 oldMoments = float4(0.0,0.0,0.0,epoch);
     if (probeHistory)
     {

@@ -100,11 +100,18 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
     return true;
 }
 
-uint ScreenSlot(float3 position, uint slot)
+uint LightingStamp(float3 position, out bool inGrid)
 {
     const LightIterator grid = BeginLights(position);
     const uint i = grid.cellBase / 2u;
-    return slot ^ cacheEpoch ^ (grid.inGrid ? (cellKeys[i / 4u][i & 3u] & 0x7fffffffu) : 0u);
+    inGrid = grid.inGrid;
+    return cacheEpoch ^ (inGrid ? (cellKeys[i / 4u][i & 3u] & 0x7fffffffu) : 0u);
+}
+
+uint LightingStamp(float3 position)
+{
+    bool inGrid;
+    return LightingStamp(position,inGrid);
 }
 
 // A column carries up to eight emissive dots. The producer selects
@@ -205,7 +212,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         if (!storefront && !hit.dynamic)
         {
             const int3 cell = int3(round(gridPos));
-            StoreRadiance(RadianceKey(cell, ScreenSlot(hitPos, surfaceSlot), hit.worldNormal, hit.frontFace), screenLight / max(hit.albedo, 0.12));
+            StoreRadiance(RadianceKey(cell, surfaceSlot ^ LightingStamp(hitPos), hit.worldNormal, hit.frontFace), screenLight / max(hit.albedo, 0.12));
         }
         return screenLight;
     }
@@ -214,7 +221,14 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     // reads and writes, but share the inlined light and shadow traversal below.
     float3 cachedLight = onScreen ? screenLight : 0.0;
     float cacheBlend = onScreen ? confidence : 0.0;
-    if (!onScreen && !hit.customPbr && !storefront && !hit.dynamic && screenCacheWeight > 0.0)
+    // All off-screen caches use the same local light state at this hit.
+    const bool screenCache = !onScreen && !hit.customPbr && !storefront && !hit.dynamic && screenCacheWeight > 0.0;
+    const bool distantCache = !onScreen && !hit.dynamic && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
+        hit.t > (storefront ? 35.0 : 20.0) && hit.roughness > 0.3;
+    bool inGrid = false;
+    uint lightingStamp = 0u;
+    if (screenCache || distantCache) lightingStamp = LightingStamp(hitPos,inGrid);
+    if (screenCache)
     {
         // Tetrahedral interpolation is continuous across cell faces with
         // four lookups. Sort the fractional coordinates, breaking ties XYZ.
@@ -228,7 +242,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         SortCacheAxes(f,stride);
         const float mid = clamp(sum - f.x - f.z, f.z, f.x);
         const float4 weights = float4(1.0 - f.x, f.x - mid, mid - f.z, f.z);
-        uint base = xyz.x ^ xyz.y ^ xyz.z ^ RadianceSurface(ScreenSlot(hitPos, surfaceSlot), hit.worldNormal, hit.frontFace);
+        uint base = xyz.x ^ xyz.y ^ xyz.z ^ RadianceSurface(surfaceSlot ^ lightingStamp, hit.worldNormal, hit.frontFace);
         uint4 keys = base ^ uint4(0u,stride.x,stride.x ^ stride.y,stride.x ^ stride.y ^ stride.z);
         float3 cachedSum = 0.0;
         float cachedWeight = 0.0;
@@ -256,14 +270,14 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     // Quantized view and normal bins limit changes in the weak specular term.
     // Both words carry the tag so competing writers cannot refresh a stale key.
 #ifndef DXR_COMPACT_TRACE
-    if (!onScreen && !(qualityFlags & DisableTriangleCache) && hit.staticBuilding && !hit.dynamic && !hit.foliage &&
-        !hit.ticker && !hit.customPbr && !storefront && hit.t > 2.0 &&
+    if (screenCache && !(qualityFlags & DisableTriangleCache) && hit.staticBuilding && !hit.foliage &&
+        !hit.ticker && hit.t > 2.0 &&
         hit.roughness >= 0.48 && hit.metallic < 0.05 && hit.specular <= 0.08 &&
         !areaCount && !debugView && screenCacheWeight >= 1.0 && cacheBlend < 0.05)
     {
         CountEvent(53);
         uint material = Hash(hit.triangleKey ^ Hash(hit.slot) ^ Hash(hit.diffuseSlot));
-        uint salt = ScreenSlot(hitPos,material) ^ RadianceSurface(hit.family,viewDir,hit.frontFace);
+        uint salt = material ^ lightingStamp ^ RadianceSurface(hit.family,viewDir,hit.frontFace);
         uint key = RadianceKey(int3(floor(hitPos * (road ? 8.0 : 4.0))),salt,hit.worldNormal,hit.frontFace);
         uint2 at = uint2((key & 1023u)*2u,1024u+((key >> 10u) & 255u));
         uint tag = key >> 18u;
@@ -272,7 +286,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         if ((flags & FlagHistoryValid) && ValidRadiance(packed,stamp,tag,RadianceTime(frame),road ? 3u : 10u))
         {
             CountEvent(54);
-            return DecodeRadiance(packed)*max(hit.albedo,0.12);
+            return lerp(DecodeRadiance(packed)*max(hit.albedo,0.12),cachedLight,cacheBlend);
         }
         writeMode = 2u;
         writeKey = key;
@@ -280,24 +294,21 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
 #endif
     // Short-lived off-screen lighting includes visibility of the sun and brightest
     // local light. Keep it separate from the long-lived screen-derived irradiance.
-    if (!onScreen && !writeMode && !hit.dynamic && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
-        hit.t > (storefront ? 35.0 : 20.0) && hit.roughness > 0.3)
+    if (distantCache && !writeMode && inGrid)
     {
-        const LightIterator grid = BeginLights(hitPos);
-        if (grid.inGrid)
-        {
-            const uint i = grid.cellBase / 2u;
-            const uint salt = (cellKeys[i / 4u][i & 3u] & 0x7fffffffu) ^ cacheEpoch ^ (storefront ? 0x7d91386du : 0x7345a339u);
-            const uint key = RadianceKey(int3(round(hitPos * 2.0)), hit.slot ^ salt, hit.worldNormal, hit.frontFace);
-            float3 cached;
-            if (ReadRadiance(key, cached, hit.t > 60.0 ? 6u : 3u))
-                return cached * max(hit.albedo, 0.12);
-            writeMode = 1u;
-            writeKey = key;
-        }
+        const uint salt = lightingStamp ^ (storefront ? 0x7d91386du : 0x7345a339u);
+        const uint key = RadianceKey(int3(round(hitPos * 2.0)), hit.slot ^ salt, hit.worldNormal, hit.frontFace);
+        float3 cached;
+        if (ReadRadiance(key, cached, hit.t > 60.0 ? 6u : 3u))
+            return lerp(cached * max(hit.albedo,0.12),cachedLight,cacheBlend);
+        writeMode = 1u;
+        writeKey = key;
     }
     float3 rebuilt = RebuiltLight(hit, hitPos, viewDir, SurfaceLightOptions(reflection, storefront));
-    if (!writeMode) return lerp(rebuilt,cachedLight,cacheBlend);
+    // Keep partial screen coverage on cache hits and misses alike. Only
+    // publish the independent local estimate to avoid feeding it back.
+    const float3 result = lerp(rebuilt,cachedLight,cacheBlend);
+    if (!writeMode) return result;
     float3 irradiance = rebuilt / max(hit.albedo,0.12);
     if (writeMode == 1u) StoreRadiance(writeKey,irradiance);
 #ifndef DXR_COMPACT_TRACE
@@ -307,7 +318,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         PublishRadiance(at,writeKey >> 18u,RadianceTime(frame),irradiance);
     }
 #endif
-    return rebuilt;
+    return result;
 }
 
 // The shared scene colour can already contain the forward lens draw.

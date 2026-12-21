@@ -65,11 +65,11 @@ RayDesc GiTailRay(float3 position, float3 normal, uint tail)
 
 uint GiStamp(GiPath path)
 {
-    uint key = ScreenSlot(path.position,0u);
+    uint key = LightingStamp(path.position);
     if (path.tail)
     {
         RayDesc ray = GiTailRay(path.position,path.normal,path.tail);
-        key ^= Hash(ScreenSlot(ray.Origin + ray.Direction*(float(path.tail >> 8u)/32.0),0u));
+        key ^= Hash(LightingStamp(ray.Origin + ray.Direction*(float(path.tail >> 8u)/32.0)));
     }
     return key;
 }
