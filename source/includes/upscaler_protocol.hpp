@@ -38,6 +38,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstddef>
+#include "renderer/frame_pacing.hpp"
 #include "renderer/trace_startup.hpp"
 #include "renderer/scene.hpp"
 
@@ -58,7 +59,8 @@ namespace UpscalerProtocol
 
     constexpr bool NeedsGenerationReset(uint64_t previous, uint64_t current, bool cut)
     {
-        return cut || !previous || !current || previous + 1 != current;
+        // Unlike the embedded interface, this producer reserves zero for no history.
+        return cut || !previous || !RenderScene::ConsecutiveFrames(previous, current);
     }
 
     constexpr uint32_t EnvironmentSide = 256;
@@ -270,7 +272,7 @@ namespace UpscalerProtocol
 
         // Generate (WaitValue and SignalValue as for Evaluate)
         float MaxLuminance;           // nits, HDR output
-        uint32_t GenerateReset;      // Evaluate sets the Prepare reset. Generate/Present can add a late cut.
+        uint32_t GenerateReset;      // Evaluate returns the effective Prepare reset. Generate/Present can add a late cut.
 
         // Presentation by the helper. Configure: the game's window; answer: the helper's child window over it and its
         // present fence, duplicated into the game.

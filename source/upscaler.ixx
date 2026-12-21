@@ -2073,6 +2073,9 @@ namespace
             (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections) != 0))
             Log("Stable upscaling after a transfer failure, retrying DXR");
         lastPrepared = helper.shared->Prepared != 0;
+        // The helper can also detect a missed generation. Collect its actual
+        // reset before deciding whether to display the interpolated image.
+        preparedReset = helper.shared->GenerateReset != 0;
         if (helper.shared->HudLess && !lastPrepared)
             RetryGeneration();
         // Do not reset the retry count just for a successful Configure: the following Evaluate can still stall.
@@ -2738,7 +2741,6 @@ export namespace Upscaler
         {
             if (!prepareGeneration) return;
             preparedFrameId = frameId;
-            preparedReset = resetGeneration;
         };
         const auto copyOutputs = [&]()
         {

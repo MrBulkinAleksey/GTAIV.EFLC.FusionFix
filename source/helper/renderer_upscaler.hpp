@@ -559,6 +559,9 @@ namespace RenderScene::DX12
         bool HasDlss() const { return dlss.Available(); }
         bool HasFrameGeneration() const { return fgAvailable; }
         bool FrameGenReady() const { return fgContext != nullptr; }
+        // A successful reset dispatch seeds history without producing a new view.
+        bool FrameInterpolated() const { return preparation.Interpolated(); }
+        void InvalidateFrameGenHistory() { preparation = {}; }
         UpscalerBackend ActiveBackend() const { return activeBackend; }
 
         bool Init(ID3D12Device* d3d, const std::vector<std::wstring>& searchPaths,
@@ -670,7 +673,7 @@ namespace RenderScene::DX12
 
         bool PrepareFrameGen(ID3D12GraphicsCommandList* cmd, const FrameGenInputs& in, UpscalerLog log = nullptr)
         {
-            preparation = { in.frameId, false, in.reset };
+            preparation.Begin(in.frameId, in.reset);
             if (!cmd || !fgContext || !in.depth || !in.motion ||
                 !maxGenerationInput.Contains(in.renderWidth, in.renderHeight))
                 return false;
@@ -688,6 +691,7 @@ namespace RenderScene::DX12
                 return false;
 
             auto prepare = MakeFrameGenPrepare(cmd, in);
+            prepare.reset = preparation.reset;
 
             auto result = runtime.api.Dispatch(&fgContext, &prepare.header);
             if (result != FFX_API_RETURN_OK)
@@ -701,11 +705,11 @@ namespace RenderScene::DX12
 
         bool GenerateFrame(ID3D12GraphicsCommandList* cmd, const FrameGenInputs& in, UpscalerLog log = nullptr)
         {
-            if (!preparation.Consume(in.frameId) || !cmd || !fgContext || !in.presentColor || !in.generatedOutput)
+            if (!preparation.Consume(in.frameId, in.reset) || !cmd || !fgContext || !in.presentColor || !in.generatedOutput)
                 return false;
 
             auto dispatch = MakeFrameGenDispatch(cmd, in, generationOutput.width, generationOutput.height);
-            dispatch.reset = dispatch.reset || preparation.reset;
+            dispatch.reset = preparation.reset;
 
             auto result = runtime.api.Dispatch(&fgContext, &dispatch.header);
             if (result != FFX_API_RETURN_OK)
@@ -713,6 +717,7 @@ namespace RenderScene::DX12
                 if (log) log("RenderScene::DX12::Upscaler FSR-FG dispatch failed: %u", result);
                 return false;
             }
+            preparation.Finish(true);
             return true;
         }
 

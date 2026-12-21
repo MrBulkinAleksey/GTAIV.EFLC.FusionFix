@@ -180,6 +180,52 @@ TEST(frame_generation_consumes_only_the_matching_preparation_once)
     CHECK(!frame.reset);
 }
 
+TEST(frame_generation_restarts_after_a_skipped_or_failed_pair)
+{
+    RS::FramePreparation frame;
+    auto submit = [&](uint64_t id, bool cut, bool lateCut, bool accepted)
+    {
+        frame.Begin(id, cut);
+        CHECK(!frame.ready && !frame.Interpolated());
+        frame.ready = true;
+        CHECK(frame.Consume(id, lateCut));
+        frame.Finish(accepted);
+    };
+    submit(0, false, false, true);
+    CHECK(frame.reset && !frame.Interpolated());
+    submit(1, false, false, true);
+    CHECK(frame.Interpolated());
+    submit(3, false, false, true);
+    CHECK(frame.reset && !frame.Interpolated());
+    submit(3, false, false, true);
+    CHECK(frame.reset);
+    submit(4, false, true, true);
+    CHECK(frame.reset && !frame.Interpolated());
+    submit(5, true, false, true);
+    CHECK(frame.reset && !frame.Interpolated());
+    submit(6, false, false, false);
+    CHECK(!frame.reset && !frame.Interpolated());
+    submit(7, false, false, true);
+    CHECK(frame.reset);
+    frame.Begin(8, false);
+    frame.ready = true; // Submitted a real frame only.
+    frame.Finish(false);
+    CHECK(!frame.Consume(8));
+    submit(9, false, false, true);
+    CHECK(frame.reset);
+    frame.Begin(10, false); // Prepare failed.
+    submit(11, false, false, true);
+    CHECK(frame.reset);
+    frame.Begin(12, false);
+    frame.ready = true;
+    CHECK(!frame.Consume(13));
+    submit(13, false, false, true);
+    CHECK(frame.reset);
+    submit(UINT64_MAX, false, false, true);
+    submit(0, false, false, true);
+    CHECK(frame.reset);
+}
+
 TEST(frame_pacing_matches_linear_interpolation_with_sparse_queries)
 {
     constexpr size_t count = 128;

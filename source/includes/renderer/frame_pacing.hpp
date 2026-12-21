@@ -32,6 +32,12 @@ namespace RenderScene
         }
     };
 
+    // Frame zero may start a new sequence. Never interpolate across a wrap.
+    constexpr bool ConsecutiveFrames(uint64_t previous, uint64_t current)
+    {
+        return current != 0 && current == previous + 1;
+    }
+
     // A generation request consumes one preparation, including on an ID
     // mismatch. Keep the last attempted ID for gap diagnostics. Hosts can
     // start at frame zero, so an ID alone cannot indicate readiness.
@@ -40,13 +46,32 @@ namespace RenderScene
         uint64_t frameId = 0;
         bool ready = false;
         bool reset = false;
+        bool generated = false;
 
-        bool Consume(uint64_t id)
+        void Begin(uint64_t id, bool cut)
+        {
+            reset = cut || !generated || !ConsecutiveFrames(frameId, id);
+            frameId = id;
+            ready = generated = false;
+        }
+
+        bool Consume(uint64_t id, bool lateCut = false)
         {
             const bool match = ready && frameId == id;
-            ready = false;
+            ready = generated = false;
+            if (match && lateCut) reset = true;
             return match;
         }
+
+        // Only a successful generation supplies the next frame's history.
+        // Call with false also when the host only presents the real frame.
+        void Finish(bool accepted)
+        {
+            ready = false;
+            generated = accepted;
+        }
+
+        bool Interpolated() const { return generated && !reset; }
     };
 
     // One completed, non-disjoint frame. Timestamps on the same command

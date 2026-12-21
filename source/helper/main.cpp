@@ -2565,21 +2565,19 @@ namespace
             // A failed preparation leaves the upscaled frame: Generate of this frame fails instead
             // Recorded into the same command list, which is not executed when the upscaler failed
             const bool prepareGeneration = evaluated && fsr.HasFrameGeneration() && shared.HudLess;
-            const bool resetGeneration = frame.reset || shared.GenerateReset != 0;
-            const bool preparedFrame = prepareGeneration &&
-                fsr.PrepareFrame(cmd, device, frame.ForGeneration(device, shared, resetGeneration));
-            shared.Prepared = preparedFrame ? 1u : 0u;
-            preparedAt = preparedFrame ? ClockMs() : 0.0;
             if (prepareGeneration)
             {
+                generationStats.prepareGaps += preparation.frameId != 0 &&
+                    !RenderScene::ConsecutiveFrames(preparation.frameId, frame.frameId);
+                preparation.Begin(frame.frameId, frame.reset || shared.GenerateReset != 0);
+                preparation.ready = fsr.PrepareFrame(cmd, device, frame.ForGeneration(device, shared, preparation.reset));
                 device.Stamp(cmd);
                 ++generationStats.prepares;
-                generationStats.prepareFailed += !preparedFrame;
-                generationStats.prepareResets += resetGeneration;
-                generationStats.prepareGaps += preparation.frameId != 0 && frame.frameId != preparation.frameId + 1;
-                preparation = { frame.frameId, preparedFrame, resetGeneration };
+                generationStats.prepareFailed += !preparation.ready;
+                generationStats.prepareResets += preparation.reset;
             }
-            else preparation.ready = false;
+            else preparation.Finish(false);
+            preparedAt = preparation.ready ? ClockMs() : 0.0;
             RenderScene::DX12::TransitionCompute(cmd, false, frame.motion, frame.mask, frame.composition,
                 native ? nullptr : frame.litColor);
             transitionFrame(false);
@@ -2693,7 +2691,7 @@ namespace
         // including a Present that chooses to display only the rendered frame.
         bool ConsumePreparation()
         {
-            return preparation.Consume(connection.shared->FrameId);
+            return preparation.Consume(connection.shared->FrameId, connection.shared->GenerateReset != 0);
         }
 
         void RecordGeneration(const char* request, bool prepared, bool accepted)
@@ -2703,8 +2701,8 @@ namespace
             ++g.generates;
             g.unprepared += !prepared;
             g.failed += prepared && !accepted;
-            g.resets += shared.GenerateReset != 0;
-            g.gaps += g.lastId != 0 && shared.FrameId != g.lastId + 1;
+            g.resets += prepared ? preparation.reset : shared.GenerateReset != 0;
+            g.gaps += g.lastId != 0 && !RenderScene::ConsecutiveFrames(g.lastId, shared.FrameId);
             g.lastId = shared.FrameId;
             if (g.generates < 300) return;
             if (g.unprepared || g.failed || g.gaps || g.prepareFailed || g.prepareGaps || g.resets > 2)
@@ -2722,7 +2720,7 @@ namespace
             using T = Protocol::Texture;
             device.Transition(cmd, true, { T::Present, T::Generated, T::HudLess });
             device.Stamp(cmd);
-            const bool generated = fsr.GenerateFrame(cmd, device, shared.FrameId, preparation.reset || shared.GenerateReset != 0,
+            const bool generated = fsr.GenerateFrame(cmd, device, shared.FrameId, preparation.reset,
                 (flags & Protocol::ConfigureFlags::HighDynamicRange) != 0, shared.MaxLuminance);
             device.Stamp(cmd);
             device.Transition(cmd, false, { T::Present, T::Generated, T::HudLess });
@@ -2789,7 +2787,7 @@ namespace
                 job.preparedAt = preparedAt;
                 untilPresent.Record("Prepare to Present request", preparedAt);
             }
-            job.reset = shared.GenerateReset != 0 || (prepared && preparation.reset);
+            job.reset = prepared ? preparation.reset : shared.GenerateReset != 0;
             job.inputValue = shared.WaitValue;
             job.presentValue = shared.SignalValue;
             job.syncInterval = std::min(shared.SyncInterval, 4u);
@@ -2936,6 +2934,10 @@ namespace
                 case Protocol::Command::Evaluate:
                 {
                     ok = Evaluate();
+                    // A failed recording or CPU submission has no usable depth or motion.
+                    if (!ok) preparation = {};
+                    shared.Prepared = preparation.ready ? 1u : 0u;
+                    if (preparation.ready) shared.GenerateReset = preparation.reset;
                     // The first frame, and the first failures
                     static uint32_t evaluated = 0, failed = 0;
                     if (ok && evaluated++ == 0)
@@ -2947,6 +2949,7 @@ namespace
                 case Protocol::Command::Generate:
                 {
                     ok = Generate();
+                    preparation.Finish(ok);
                     static uint32_t generated = 0, failed = 0;
                     if (ok && generated++ == 0)
                         Log("First frame generated");
@@ -2956,13 +2959,16 @@ namespace
                 }
                 case Protocol::Command::Present:
                 {
+                    shared.GenerationAccepted = 0;
                     ok = Present();
+                    preparation.Finish(ok && shared.GenerationAccepted != 0);
                     static uint32_t failed = 0;
                     if (!ok && failed++ < 5)
                         Log("Present failed");
                     break;
                 }
                 case Protocol::Command::Hide:
+                    preparation = {};
                     display.Hide();
                     ok = true;
                     break;
