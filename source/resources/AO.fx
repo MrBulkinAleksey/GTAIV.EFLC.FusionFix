@@ -121,7 +121,7 @@ uniform float fUseMotion;
 uniform float2 vec2MotionJitter;
 uniform float fUsePrevDepth;
 uniform float2 vec2PrevDepthRange; // fNearPlane and fFarDivNear of the scene PrevDepthTex was drawn in
-uniform float fTemporalBlend;      // share of last frame's GTAO kept, 0 while there is none to keep
+uniform float fTemporalBlend;      // share of last frame's GTAO kept
 // AmbientOcclusionHalfResolution: AOTexture is half the size of the screen OutputAO draws to, read back by
 // depth (see UpsampleAO); vec2AOTexelSize is its texel size.
 uniform float2 vec2AOTexelSize;
@@ -215,44 +215,31 @@ float sampleAO(in float2 ssC, in float3 C, in float3 n_C, in float ssDiskRadius,
     return f * f * f * max((vn - fBias) / (epsilon + vv), 0.0);
 }
 
-static const float BilateralDepthTreshold = 0.03;
+static const float BilateralDepthThreshold = 0.03;
 
-float2 BilateralBlur(sampler2D Texture, sampler2D CamDepthTexture, in float2 uv)
-{ // thanks to Parallellines0451
+float BilateralBlur(float2 uv)
+{
+    // Gaussian weights by Parallellines0451.
     static const float GaussianWeights[5] =
     {
-	0.204163688715,
-	0.180173822911,
-	0.123831536806,
-	0.0662822452864,
-	0.0276305506389
+        0.204163688715, 0.180173822911, 0.123831536806, 0.0662822452864, 0.0276305506389
     };
+    float z = tex2Dlod(AOCamDepthTexture, float4(uv, 0, 0)).r;
+    [branch]
+    if (z >= FAR_CLIP) return 1.0;
 
-    float2 refTap;
-    refTap.x = tex2D(Texture, uv).x;
-    refTap.y = tex2Dlod(CamDepthTexture, float4(uv, 0, 0)).x;
-    
-    const float blurThreshold = BilateralDepthTreshold * refTap.y;
-
-    float blurredValue = refTap.x * GaussianWeights[0];
-    
-    float2 texel = vec2BlurDirection;
-
-	[unroll]
+    float centre = tex2Dlod(AOTexture, float4(uv, 0, 0)).r;
+    float sum = centre * GaussianWeights[0];
+    [unroll]
     for (int i = -4; i <= 4; ++i)
     {
-        if (i == 0)
-            continue;
-        float2 offsetUV = uv + (i * texel);
-        float2 tap;
-        tap.x = tex2D(Texture, offsetUV).x;
-        tap.y = tex2Dlod(CamDepthTexture, float4(offsetUV, 0, 0)).x;
-        float weight = GaussianWeights[abs(i)];
-
-        blurredValue += weight * ((abs(refTap.y - tap.y) < blurThreshold) ? tap.x : refTap.x);
+        if (i == 0) continue;
+        float4 tap = float4(uv + i * vec2BlurDirection, 0, 0);
+        float value = tex2Dlod(AOTexture, tap).r;
+        float depth = tex2Dlod(AOCamDepthTexture, tap).r;
+        sum += GaussianWeights[abs(i)] * (abs(z - depth) < BilateralDepthThreshold * z ? value : centre);
     }
-
-    return float2(blurredValue, refTap.y);
+    return sum;
 }
 
 // _DEFERRED_GBUFFER_1_ decoded the way deferred_lighting decodes it, turned into
@@ -423,7 +410,7 @@ float4 ComputeAO(float2 uv, float2 vPos, uniform bool gtao)
 	// (the difference that this makes is subtle)
     
     int2 pixel = ssC;
-    float depthThreshold = BilateralDepthTreshold * C.z;
+    float depthThreshold = BilateralDepthThreshold * C.z;
     
     if (abs(ddx(C.z)) < depthThreshold)
     {
@@ -460,11 +447,14 @@ float4 ComputeGTAO_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 // frame's depth there shows another surface, which a moving car uncovers.
 float4 TemporalAO_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
-    float current = tex2Dlod(AOTexture, float4(uv, 0, 0)).r;
-    if (fTemporalBlend <= 0.0)
-        return float4(current, 0, 0, 1);
+    // A moving foreground edge must never bring its history back
+    // into a receiver clipped by the march.
+    float z = tex2Dlod(AOCamDepthTexture, float4(uv, 0, 0)).r;
+    [branch]
+    if (z >= FAR_CLIP) return float4(1, 0, 0, 1);
 
-    float3 C = ReconstructViewPos(vPos, tex2Dlod(AOCamDepthTexture, float4(uv, 0, 0)).r);
+    float current = tex2Dlod(AOTexture, float4(uv, 0, 0)).r;
+    float3 C = ReconstructViewPos(vPos, z);
     float4 clip = C.x * vec4ViewToPrevClip[0] + C.y * vec4ViewToPrevClip[1] + C.z * vec4ViewToPrevClip[2] + vec4ViewToPrevClip[3];
     if (clip.w <= 0.0)
         return float4(current, 0, 0, 1);
@@ -522,8 +512,8 @@ float MultiBounce(float ao, float albedo)
 
 float4 BlurAOToBuffer_PS(float2 uv : TEXCOORD0) : COLOR0
 {
-    float2 blur = BilateralBlur(AOTexture, AOCamDepthTexture, uv);
-    return float4(blur.x, blur.x, blur.x, 1);
+    float blur = BilateralBlur(uv);
+    return float4(blur, blur, blur, 1);
 }
 
 // The four half-size texels around a pixel, each weighed by how near its depth is to the pixel's own, so
@@ -531,21 +521,34 @@ float4 BlurAOToBuffer_PS(float2 uv : TEXCOORD0) : COLOR0
 float UpsampleAO(float2 uv)
 {
     float z = tex2Dlod(AOCamDepthTexture, float4(uv, 0, 0)).r;
+    [branch]
+    if (z >= FAR_CLIP) return 1.0;
+
     float2 pos = uv / vec2AOTexelSize - 0.5;
     float2 base = (floor(pos) + 0.5) * vec2AOTexelSize;
+    float2 edge = 0.5 * vec2AOTexelSize;
+    float2 offsets[4] = { float2(0, 0), float2(1, 0), float2(0, 1), float2(1, 1) };
+    float2 taps[4];
+    float4 values;
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        taps[i] = clamp(base + offsets[i] * vec2AOTexelSize, edge, 1.0 - edge);
+        values[i] = tex2Dlod(AOTexture, float4(taps[i], 0, 0)).r;
+    }
+    // Normalized weights cannot change a constant neighbourhood.
+    [branch]
+    if (all(values.yzw == values.x)) return values.x;
+
     float2 f = frac(pos);
     float4 bilinear = float4((1 - f.x) * (1 - f.y), f.x * (1 - f.y), (1 - f.x) * f.y, f.x * f.y);
-    float2 offsets[4] = { float2(0, 0), float2(1, 0), float2(0, 1), float2(1, 1) };
     float sum = 0, weights = 0;
     [unroll]
-    for (int i = 0; i < 4; i++)
+    for (int j = 0; j < 4; ++j)
     {
-        float2 edge = 0.5 * vec2AOTexelSize;
-        float2 tap = clamp(base + offsets[i] * vec2AOTexelSize, edge, 1.0 - edge);
-        float a = tex2Dlod(AOTexture, float4(tap, 0, 0)).r;
-        float zt = tex2Dlod(AOCamDepthTexture, float4(tap, 0, 0)).r;
-        float w = bilinear[i] / (abs(zt - z) / max(abs(z), 0.01) * 50.0 + 0.001);
-        sum += a * w;
+        float zt = tex2Dlod(AOCamDepthTexture, float4(taps[j], 0, 0)).r;
+        float w = bilinear[j] / (abs(zt - z) / max(abs(z), 0.01) * 50.0 + 0.001);
+        sum += values[j] * w;
         weights += w;
     }
     // At least one bilinear coefficient is positive and the depth
@@ -555,9 +558,12 @@ float UpsampleAO(float2 uv)
 
 float4 OutputAO_PS(float2 uv : TEXCOORD0) : COLOR0
 {
-    float ao = fUpsample > 0.0 ? UpsampleAO(uv) : tex2D(AOTexture, uv).r;
+    float ao;
     [branch]
-    if (fMultiBounce > 0.0)
+    if (fUpsample > 0.0) ao = UpsampleAO(uv);
+    else ao = tex2Dlod(AOTexture, float4(uv, 0, 0)).r;
+    [branch]
+    if (fMultiBounce > 0.0 && ao < 1.0)
         ao = MultiBounce(ao, dot(tex2Dlod(AlbedoTex, float4(uv, 0, 0)).rgb, float3(0.2126, 0.7152, 0.0722)));
     return float4(0, 0, 0, 1.0 - ao);
 }
