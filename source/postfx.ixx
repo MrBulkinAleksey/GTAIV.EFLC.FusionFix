@@ -1346,6 +1346,7 @@ private:
     }
 
     static inline int nLightingStage = 0;
+    static inline bool bNeedDirectionalLight = false;
     static void SetLightingStage(IDirect3DDevice9* pDevice, int stage)
     {
         static constexpr int kSections[] = { -1, kProfLightSun, kProfLightLocal, kProfLightShafts };
@@ -1354,6 +1355,10 @@ private:
         if (nLightingStage > 0)
             ProfilerMark(pDevice, kSections[nLightingStage], false);
         nLightingStage = stage;
+        // Only the helper consumes this snapshot. Decide once before the sun
+        // draws, not on every candidate while looking for the G-buffer.
+        bNeedDirectionalLight = stage == 1 && (TemporalAA::NativeRayTracing ||
+            (TemporalAA::UsesRayTracingBridge() && Upscaler::RayTracingAvailableAndRequested()));
         if (stage > 0)
             ProfilerMark(pDevice, kSections[stage], true);
     }
@@ -2526,7 +2531,7 @@ public:
     // Read the real device once the directional pass has its G-buffer bound.
     static void CaptureDirectionalLight(IDirect3DDevice9* device, D3DPRIMITIVETYPE, UINT)
     {
-        if (nLightingStage != 1 || !device) return;
+        if (!bNeedDirectionalLight || !device) return;
         auto& R = PostFxResources;
         const auto frame = FrameHistory::Frame();
         if (R.nGameLightsFrame == frame || !R.mDiffuseRT || !R.mNormalRT || !R.mSpecularRT) return;
@@ -2575,6 +2580,7 @@ public:
         }
         R.GameDirLightIntensity = direct[1][3];
         R.nGameLightsFrame = frame;
+        bNeedDirectionalLight = false;
     }
 
     // What deferred_lighting reads besides the game's own inputs: s3 the SSR result (the cleared
@@ -2824,6 +2830,7 @@ public:
         if (auto pDevice = rage::grcDevice::GetD3DDevice(); pDevice && !bDeviceLost)
         {
             nLightingStage = 0; // a frame that never closed its lighting leaves nothing open here
+            bNeedDirectionalLight = false;
             ProfilerMark(pDevice, kProfLighting, true);
             BindLightingInputs(pDevice);
         }

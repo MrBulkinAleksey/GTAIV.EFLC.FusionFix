@@ -802,8 +802,7 @@ public:
         RetireSceneTargets();
         const auto mode = GetMode();
         const bool local = mode == Mode::Off || mode == Mode::TAA;
-        NativeRayTracing = camera.Valid && local && !RenderScale::IsActive() && Upscaler::IsAvailable(Upscaler::Backend::Native) &&
-            Upscaler::RayTracingRequested && Upscaler::RayTracingRequested();
+        NativeRayTracing = camera.Valid && local && !RenderScale::IsActive() && Upscaler::RayTracingAvailableAndRequested();
         // Preserve the configuration through menus, loading and a pending
         // render-scale reset. Only retire it for a deliberate local mode.
         if (camera.Valid && (!local || !RenderScale::IsActive()) &&
@@ -1896,8 +1895,7 @@ public:
         const auto mode = GetMode();
         const bool localBlend = mode == Mode::TAA && !RenderScale::IsActive() && CanReproject(ColorHistory.written);
         // FSR and DXR use the mask independently of local TAA history.
-        const bool dlssWithRays = mode == Mode::DLAA && Upscaler::IsAvailable(Upscaler::Backend::Native) &&
-            Upscaler::RayTracingRequested && Upscaler::RayTracingRequested();
+        const bool dlssWithRays = mode == Mode::DLAA && Upscaler::RayTracingAvailableAndRequested();
         if (!localBlend && !(ReactivePS && (NativeRayTracing || mode == Mode::FSR || dlssWithRays)))
             return;
 

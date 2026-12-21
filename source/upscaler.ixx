@@ -2441,6 +2441,11 @@ export namespace Upscaler
         return backend == Backend::DLSS ? dlssAvailable.load() : fsrAvailable.load();
     }
 
+    bool RayTracingAvailableAndRequested()
+    {
+        return IsAvailable(Backend::Native) && RayTracingRequested && RayTracingRequested();
+    }
+
     // The helper has started or failed to: IsAvailable won't change on its own any more
     bool IsSettled()
     {
