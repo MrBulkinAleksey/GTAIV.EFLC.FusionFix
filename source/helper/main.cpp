@@ -33,6 +33,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <system_error>
 #include <thread>
 
 #include <nvsdk_ngx.h>
@@ -1604,8 +1605,24 @@ namespace
 
     class Display
     {
-        HANDLE windowThread = nullptr;
-        HANDLE ready = nullptr;
+        // CreateWindowEx can block on the parent process. An abandoned
+        // attempt must never publish into a later Display configuration.
+        struct WindowTask
+        {
+            HWND parent = nullptr;
+            HWND child = nullptr;
+            DWORD error = ERROR_SUCCESS;
+            HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
+            ~WindowTask()
+            {
+                if (ready) CloseHandle(ready);
+                if (stop) CloseHandle(stop);
+            }
+        };
+        std::shared_ptr<WindowTask> windowTask;
+        std::thread windowThread;
         HWND parent = nullptr;
 
         FSR* amd = nullptr;                     // AMD's swap chain, made by it
@@ -1689,9 +1706,8 @@ namespace
             }
         }
 
-        static DWORD WINAPI WindowThread(void* parameter)
+        static void WindowThread(std::shared_ptr<WindowTask> task)
         {
-            auto& d = *static_cast<Display*>(parameter);
             WNDCLASSEXW windowClass{ sizeof(windowClass) };
             windowClass.lpfnWndProc = WindowProc;
             windowClass.hInstance = GetModuleHandleW(nullptr);
@@ -1699,23 +1715,54 @@ namespace
             RegisterClassExW(&windowClass);
 
             RECT client{};
-            GetClientRect(d.parent, &client);
-            d.window = CreateWindowExW(WS_EX_NOPARENTNOTIFY | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP, windowClass.lpszClassName, L"",
-                WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS, 0, 0, std::max<LONG>(client.right, 1), std::max<LONG>(client.bottom, 1), d.parent, nullptr,
+            GetClientRect(task->parent, &client);
+            if (WaitForSingleObject(task->stop, 0) != WAIT_TIMEOUT) return;
+            task->child = CreateWindowExW(WS_EX_NOPARENTNOTIFY | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP, windowClass.lpszClassName, L"",
+                WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS, 0, 0, std::max<LONG>(client.right, 1), std::max<LONG>(client.bottom, 1), task->parent, nullptr,
                 windowClass.hInstance, nullptr);
-            if (!d.window)
-                Log("Present: the child window could not be made: error %lu", GetLastError());
-            SetEvent(d.ready);
-            if (!d.window)
-                return 1;
+            if (!task->child) task->error = GetLastError();
+            SetEvent(task->ready);
+            if (!task->child) return;
 
-            MSG message;
-            while (GetMessageW(&message, nullptr, 0, 0) > 0)
+            // Cancellation also works before the thread has a message queue.
+            while (MsgWaitForMultipleObjectsEx(1, &task->stop, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1)
             {
+                MSG message;
+                if (!PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) continue;
+                if (message.message == WM_QUIT) return;
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-            return 0;
+            DestroyWindow(task->child);
+        }
+
+        bool StartWindow(HWND gameWindow)
+        {
+            windowTask = std::make_shared<WindowTask>();
+            windowTask->parent = gameWindow;
+            if (!windowTask->ready || !windowTask->stop) return false;
+            try
+            {
+                windowThread = std::thread(WindowThread, windowTask);
+            }
+            catch (const std::system_error& error)
+            {
+                Log("Present: window thread failed: %s", error.what());
+                return false;
+            }
+            if (WaitForSingleObject(windowTask->ready, 5000) != WAIT_OBJECT_0)
+            {
+                Log("Present: child window did not become ready");
+                return false;
+            }
+            if (!windowTask->child)
+            {
+                Log("Present: child window creation failed: error %lu", windowTask->error);
+                return false;
+            }
+            parent = gameWindow;
+            window = windowTask->child;
+            return true;
         }
 
         double Now() { return ClockMs(); }
@@ -2019,7 +2066,8 @@ namespace
         bool Configure(ComPtr<IDXGIFactory4>& factory, ID3D12Device* d3d, HWND gameWindow, uint32_t w, uint32_t h, DXGI_FORMAT f, bool hdr,
             FSR* amdSwapChain = nullptr, ID3D12CommandQueue* directQueue = nullptr)
         {
-            if (window && parent != gameWindow)
+            if (window && (parent != gameWindow || !IsWindow(window) ||
+                WaitForSingleObject(windowThread.native_handle(), 0) != WAIT_TIMEOUT))
                 Release();
             if (failed.exchange(false)) ReleaseSwapChain();
             if (!queue && !CreateQueue(d3d))
@@ -2036,10 +2084,7 @@ namespace
                     Log("Present: the game's window %p is not a window", gameWindow);
                     return false;
                 }
-                parent = gameWindow;
-                ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-                windowThread = CreateThread(nullptr, 0, WindowThread, this, 0, nullptr);
-                if (!windowThread || WaitForSingleObject(ready, 5000) != WAIT_OBJECT_0 || !window)
+                if (!StartWindow(gameWindow))
                 {
                     Release();
                     return false;
@@ -2191,16 +2236,20 @@ namespace
             for (auto& allocator : allocators) allocator.Reset();
             allocatorValues.fill(0);
             ReleaseSwapChain();
-            if (window)
-                PostMessageW(window, WM_CLOSE, 0, 0);
-            if (windowThread)
+            if (windowThread.joinable())
             {
-                WaitForSingleObject(windowThread, 2000);
-                CloseHandle(windowThread);
+                SetEvent(windowTask->stop);
+                if (WaitForSingleObject(windowThread.native_handle(), 2000) == WAIT_OBJECT_0)
+                    windowThread.join();
+                else
+                {
+                    // The worker retains only its own task, including the
+                    // stop event it will observe once CreateWindowEx returns.
+                    Log("Present: window close delayed, retiring independently");
+                    windowThread.detach();
+                }
             }
-            if (ready)
-                CloseHandle(ready);
-            windowThread = ready = nullptr;
+            windowTask.reset();
             window = nullptr;
             parent = nullptr;
         }
@@ -2534,7 +2583,10 @@ namespace
                 if (presenting && amd && !display.Configure(device.factory, device.device.Get(), window, outputWidth, outputHeight, format, hdr,
                     &fsr, device.queue.Get()))
                 {
-                    Log("Presentation through AMD's swap chain could not be set up: the helper paces the frames itself");
+                    // Both chains need the same child window. A second
+                    // window timeout could exhaust the Configure watchdog.
+                    presenting = display.window != nullptr;
+                    if (presenting) Log("AMD swap chain setup failed, trying helper pacing");
                     amd = false;
                 }
                 if (presenting && !amd)
