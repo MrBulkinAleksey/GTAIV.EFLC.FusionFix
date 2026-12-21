@@ -7,6 +7,8 @@ export module hdr;
 
 import common;
 import comvars;
+import consolegamma;
+import inireload;
 import screenquad;
 import postfxstate;
 import settings;
@@ -51,7 +53,8 @@ public:
     static inline bool bBackBufferFloat = false;
     static inline bool bOutputActive = false;         // swap chain is in the extended sRGB color space
     static inline bool frameSucceeded = false;
-    static inline int32_t nAppliedState = -1;
+    static inline int frameGamma = 0;
+    static inline bool colorSpaceDirty = true;
     static inline float fPeak = HDRBrightness::PeakDefault;
     static inline float fPaperWhite = HDRBrightness::PaperWhiteDefault;
     static inline float fRollOffStart = 0.8f;
@@ -117,7 +120,7 @@ public:
 
     static void OnOutputChanged(int32_t)
     {
-        nAppliedState = -1;
+        colorSpaceDirty = true;
         if (bFormatsUnlocked && bBackBufferFloat != IsEnabled())
             RequestReset();
     }
@@ -152,7 +155,7 @@ public:
         CIniReader cfg(CSettings::GetConfigPath());
         cfg.WriteInteger("HDR", key, static_cast<int32_t>(value), true);
         // The HDR metadata of the swap chain follows
-        nAppliedState = -1;
+        colorSpaceDirty = true;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -190,7 +193,7 @@ public:
         }
 
         bBackBufferFloat = SUCCEEDED(hr) && pp && pp->BackBufferFormat == D3DFMT_A16B16G16R16F;
-        nAppliedState = -1;
+        colorSpaceDirty = true;
         return hr;
     }
 
@@ -215,19 +218,24 @@ public:
     // ---------------------------------------------------------------------------------------------
     // Swap chain color space
 
-    static void ApplyColorSpace(IDirect3DDevice9* device)
+    static bool ApplyColorSpace(IDirect3DDevice9* device)
     {
-        int32_t wanted = IsEnabled() && bBackBufferFloat ? 1 : 0;
-        if (wanted == nAppliedState)
-            return;
-
-        nAppliedState = wanted;
-        bOutputActive = false;
-
         IDirect3DSwapChain9* swapChain = nullptr;
-        if (FAILED(device->GetSwapChain(0, &swapChain)) || !swapChain)
-            return;
+        if (FAILED(device->GetSwapChain(0, &swapChain)) || !swapChain) return false;
+        IDirect3DSurface9* buffer = nullptr;
+        D3DSURFACE_DESC desc{};
+        const bool described = SUCCEEDED(swapChain->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &buffer)) && buffer &&
+            SUCCEEDED(buffer->GetDesc(&desc));
+        SAFE_RELEASE(buffer);
+        if (!described)
+        {
+            swapChain->Release();
+            return false;
+        }
 
+        bBackBufferFloat = desc.Format == D3DFMT_A16B16G16R16F;
+        const bool wanted = IsEnabled() && bBackBufferFloat;
+        bOutputActive = false;
         ID3D9VkExtSwapchain* ext = nullptr;
         if (SUCCEEDED(swapChain->QueryInterface(__uuidof(ID3D9VkExtSwapchain), reinterpret_cast<void**>(&ext))) && ext)
         {
@@ -254,6 +262,8 @@ public:
             ext->Release();
         }
         swapChain->Release();
+        colorSpaceDirty = false;
+        return true;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -271,7 +281,7 @@ public:
                         device->CreatePixelShader((DWORD*)buffer, &OutputPS);
         }
 
-        if (CompositeRT && (CompositeRT->mWidth != desc.Width || CompositeRT->mHeight != desc.Height))
+        if (CompositeRT && (!CompositeRT->mD3DTexture || CompositeRT->mWidth != desc.Width || CompositeRT->mHeight != desc.Height))
             ReleaseResources();
 
         if (!CompositeRT)
@@ -294,35 +304,35 @@ public:
 
     static bool RenderOutput(bool replay)
     {
-        // SDR needs one color space update after creation or reset.
-        if (!replay && !bBackBufferFloat && nAppliedState == 0) return true;
+        if (!replay)
+            frameGamma = std::clamp(ConsoleGamma::nConsoleGammaMode, 0, 2);
+        if (!frameGamma && !bOutputActive && !colorSpaceDirty) return true;
         auto device = rage::grcDevice::GetD3DDevice();
         if (!device) return false;
+
+        // Only the swap chain determines the color space. A pre-HUD target
+        // may be FP16 even when the game presents an SDR back buffer.
+        if (!replay && colorSpaceDirty && !ApplyColorSpace(device)) return false;
+        if (!bOutputActive)
+            return !frameGamma || ConsoleGamma::Apply(device, frameGamma);
+
         if (HDROutput::ProfileOutput)
             HDROutput::ProfileOutput(device, true);
-        const bool ok = RenderOutputPass(device, replay);
+        const bool ok = RenderOutputPass(device);
         if (HDROutput::ProfileOutput)
             HDROutput::ProfileOutput(device, false);
         return ok;
     }
 
-    static bool RenderOutputPass(IDirect3DDevice9* device, bool replay)
+    static bool RenderOutputPass(IDirect3DDevice9* device)
     {
         IDirect3DSurface9* target = nullptr;
         if (FAILED(device->GetRenderTarget(0, &target)) || !target) return false;
         D3DSURFACE_DESC desc{};
-        const bool described = SUCCEEDED(target->GetDesc(&desc));
-        if (described && !replay)
-        {
-            bBackBufferFloat = desc.Format == D3DFMT_A16B16G16R16F;
-            ApplyColorSpace(device);
-        }
-
-        // A pre-HUD target must never change the swap chain color space.
-        if (!described || !bOutputActive || desc.Format != D3DFMT_A16B16G16R16F || !CreateResources(device, desc))
+        if (FAILED(target->GetDesc(&desc)) || desc.Format != D3DFMT_A16B16G16R16F || !CreateResources(device, desc))
         {
             target->Release();
-            return described && !bOutputActive && !replay;
+            return false;
         }
 
         IDirect3DSurface9* surface = nullptr;
@@ -350,8 +360,8 @@ public:
         {
             paperWhite / 80.0f,
             peak / paperWhite,
-            fRollOffStart,
-            1.0f,
+            std::min(fRollOffStart * (peak / paperWhite), 1.0f),
+            float(frameGamma),
         };
 
         D3DVIEWPORT9 viewport = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
@@ -368,8 +378,13 @@ public:
     {
         FusionFix::onInitEvent() += []()
         {
+            auto readOutput = [](CIniReader& ini)
+            {
+                fRollOffStart = std::clamp(IniReload::ReadFinite(ini, "HDR", "RollOffStart", 0.8f), 0.0f, 1.0f);
+            };
             CIniReader iniReader("");
-            fRollOffStart = std::clamp(iniReader.ReadFloat("HDR", "RollOffStart", 0.8f), 0.0f, 1.0f);
+            readOutput(iniReader);
+            IniReload::Add(readOutput);
 
             // An HDR category of Display. Turning HDR on or off resets the device with the other back buffer format,
             // the brightness values take effect immediately.
@@ -436,8 +451,9 @@ public:
             {
                 ReleaseResources();
                 frameSucceeded = false;
+                bOutputActive = false;
                 ApplyBackBufferFormat(pPresentParams);
-                nAppliedState = -1;
+                colorSpaceDirty = true;
             };
 
             FusionFix::onAfterEndScene() += []()
@@ -483,10 +499,14 @@ export namespace HDROutput
         return HDR::GetPaperWhite();
     }
 
-    // The HDR output's pass on render target 0 instead of the back buffer, while it is active: for copies of the frame
-    // that have to match the finished one
+    bool HasOutputPass()
+    {
+        return IsActive() || HDR::frameGamma != 0;
+    }
+
+    // Repeat the exact mode used for the finished frame.
     bool ApplyToRenderTarget()
     {
-        return !IsActive() || (HDR::frameSucceeded && HDR::RenderOutput(true));
+        return HDR::frameSucceeded && HDR::RenderOutput(true);
     }
 }

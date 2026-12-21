@@ -46,7 +46,6 @@ private:
 
     static inline D3DXHANDLE hInputTex2D = nullptr;
     static inline D3DXHANDLE hScreenSize = nullptr;
-    static inline int frameMode = 0;
     static inline D3DXHANDLE hTechniqueBlitXenonGamma = nullptr;
     static inline D3DXHANDLE hTechniqueBlitCellGamma = nullptr;
 
@@ -207,7 +206,8 @@ private:
         }
     }
 
-    static bool Render(IDirect3DDevice9* device, int mode)
+public:
+    static bool Apply(IDirect3DDevice9* device, int mode)
     {
         if (!device || !LoadEffectFile(device) || !CreateSceneTexture(device)) return false;
 
@@ -237,18 +237,6 @@ private:
         return SUCCEEDED(pEffect->End()) && drawn;
     }
 
-public:
-    // Only replay a pass that succeeded on the frame including the HUD.
-    static bool Apply(IDirect3DDevice9* device)
-    {
-        return frameMode > 0 && Render(device, frameMode);
-    }
-
-    static bool FrameNeedsGamma()
-    {
-        return frameMode != 0;
-    }
-
 private:
     static void Shutdown()
     {
@@ -257,7 +245,6 @@ private:
 
         hInputTex2D = nullptr;
         hScreenSize = nullptr;
-        frameMode = 0;
         hTechniqueBlitXenonGamma = nullptr;
         hTechniqueBlitCellGamma = nullptr;
     }
@@ -274,13 +261,6 @@ public:
             {
                 nConsoleGammaMode = value;
             });
-
-            FusionFix::onEndScene() += []()
-            {
-                frameMode = nConsoleGammaMode;
-                if (frameMode && !Render(rage::grcDevice::GetD3DDevice(), frameMode))
-                    frameMode = -1;
-            };
 
             FusionFix::onBeforeReset() += []()
             {

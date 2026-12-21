@@ -15,7 +15,6 @@ export module framegeneration;
 
 import common;
 import comvars;
-import consolegamma;
 import hdr;
 import settings;
 import screenquad;
@@ -995,8 +994,7 @@ namespace
     // its effect was made with.
     bool ApplyFinishingPasses()
     {
-        const bool gamma = ConsoleGamma::FrameNeedsGamma();
-        if (!gamma && !HDROutput::IsActive()) return true;
+        if (!HDROutput::HasOutputPass()) return true;
         auto device = rage::grcDevice::GetD3DDevice();
         if (!device || !HudLessRT || !HudLessRT->mD3DTexture) return false;
         SavedFrameTargets targets(device);
@@ -1004,7 +1002,7 @@ namespace
         const bool ok = targets.DetachSecondary() &&
             SUCCEEDED(HudLessRT->mD3DTexture->GetSurfaceLevel(0, &surface)) && surface &&
             SUCCEEDED(device->SetRenderTarget(0, surface)) &&
-            (!gamma || ConsoleGamma::Apply(device)) && HDROutput::ApplyToRenderTarget();
+            HDROutput::ApplyToRenderTarget();
         SAFE_RELEASE(surface);
         return targets.Restore() && ok;
     }
