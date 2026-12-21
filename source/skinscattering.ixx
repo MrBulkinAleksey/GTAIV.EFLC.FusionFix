@@ -82,24 +82,8 @@ export IDirect3DBaseTexture9* RenderSkinScattering(IDirect3DDevice9* pDevice, ID
     SetDepthRange(effect, h, R.SkinCamera[2], R.SkinCamera[3]);
     effect->SetFloat(h.fSkinStrength, R.fSkinScatteringStrength);
 
-    // Put back in the reverse order as the function ends.
-    SavedVertexInput savedVertexInput(pDevice);
-    SavedTargets savedTargets(pDevice);
-    SavedTextures savedTextures(pDevice);
-    SavedShaders savedShaders(pDevice);
-    SavedFullscreenConstants savedConstants(pDevice);
-    AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
-    AppliedSamplerStates samplerStates(pDevice);
-
-    pDevice->SetDepthStencilSurface(nullptr);
-    pDevice->SetStreamSource(0, nullptr, 0, 0);
-    pDevice->SetVertexDeclaration(nullptr);
-    pDevice->SetFVF(kScreenVertexFVF);
-    D3DVIEWPORT9 vpDesc = {};
-    vpDesc.Width = DWORD(width);
-    vpDesc.Height = DWORD(height);
-    vpDesc.MaxZ = 1.0f;
-    pDevice->SetViewport(&vpDesc);
+    ScreenSpacePass pass(pDevice, kSSRRenderStates);
+    if (!pass) return nullptr;
 
     IDirect3DBaseTexture9* result = nullptr;
     if (scatter)

@@ -215,24 +215,8 @@ export void RenderContactShadows()
     effect->SetTexture(h.SpecularTex2D, grassMark ? R.mSpecularRT->mD3DTexture : nullptr);
     effect->SetFloat(h.fCSGrassGloss, grassMark ? 221.0f : 0.0f);
 
-    // Put back in the reverse order as the function ends.
-    SavedVertexInput savedVertexInput(pDevice);
-    SavedTargets savedTargets(pDevice);
-    SavedTextures savedTextures(pDevice);
-    SavedShaders savedShaders(pDevice);
-    SavedFullscreenConstants savedConstants(pDevice);
-    AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
-    AppliedSamplerStates samplerStates(pDevice);
-
-    pDevice->SetDepthStencilSurface(nullptr);
-    pDevice->SetStreamSource(0, nullptr, 0, 0);
-    pDevice->SetVertexDeclaration(nullptr);
-    pDevice->SetFVF(kScreenVertexFVF);
-    D3DVIEWPORT9 vpDesc = {};
-    vpDesc.Width = DWORD(width);
-    vpDesc.Height = DWORD(height);
-    vpDesc.MaxZ = 1.0f;
-    pDevice->SetViewport(&vpDesc);
+    ScreenSpacePass pass(pDevice, kSSRRenderStates);
+    if (!pass) return;
 
     // At half size the march, the smoothing and the accumulation run on the half size targets, with the pixel
     // size and reconstruction basis of that size, and the result is brought up to full size last, as for the
@@ -282,16 +266,7 @@ export void FinishContactShadows()
     SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip);
     SetTargetSize(effect, h, proj, float(DWORD(width) / 2), float(DWORD(height) / 2));
 
-    SavedVertexInput savedVertexInput(pDevice);
-    SavedTargets savedTargets(pDevice);
-    SavedTextures savedTextures(pDevice);
-    SavedShaders savedShaders(pDevice);
-    SavedFullscreenConstants savedConstants(pDevice);
-    AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
-    AppliedSamplerStates samplerStates(pDevice);
-    pDevice->SetDepthStencilSurface(nullptr);
-    pDevice->SetStreamSource(0, nullptr, 0, 0);
-    pDevice->SetVertexDeclaration(nullptr);
-    pDevice->SetFVF(kScreenVertexFVF);
+    ScreenSpacePass pass(pDevice, kSSRRenderStates);
+    if (!pass) return;
     ContactPostChain(pDevice, vp, raw, R.bContactPendingHistory, true, true, true, width, height);
 }

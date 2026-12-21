@@ -107,8 +107,7 @@ using namespace PostFxProfiler;
 
 // The sampler states SSR.fx declares (MinFilter, MagFilter, MipFilter, AddressU, AddressV), read from its source once
 // it is created: D3DX put them on its own registers too, and the trace showed samplers declared without a filter
-// (SpecularTex, NormalTex) filtered linearly in some passes. Undeclared states are point and clamp, as
-// kSSRSamplerStates leaves them.
+// (SpecularTex, NormalTex) filtered linearly in some passes. Use point and clamp for undeclared states.
 export using SamplerStates = std::array<DWORD, 5>;
 export std::unordered_map<std::string, SamplerStates> SSRSamplerStates;
 

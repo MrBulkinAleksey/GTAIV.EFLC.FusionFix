@@ -89,6 +89,11 @@ namespace PostFxPass
         { D3DRS_STENCILENABLE,    FALSE },
         { D3DRS_FOGENABLE,        FALSE },
         { D3DRS_CLIPPING,         FALSE },
+        { D3DRS_SCISSORTESTENABLE, FALSE },
+        { D3DRS_CLIPPLANEENABLE,  0 },
+        { D3DRS_FILLMODE,         D3DFILL_SOLID },
+        { D3DRS_SRGBWRITEENABLE,  FALSE },
+        { D3DRS_SEPARATEALPHABLENDENABLE, FALSE },
         { D3DRS_CULLMODE,         D3DCULL_NONE },
         { D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA },
     };
@@ -104,7 +109,6 @@ namespace PostFxPass
         { D3DSAMP_SRGBTEXTURE, FALSE },
     };
     export constexpr DWORD kSSRSamplerSlots = 11;
-    export constexpr DWORD kSSRTextureSlots = 11;
 
     // Snapshot only the samplers a pass reads. D3DX may change their
     // state, so restore the runtime values through both device interfaces.
@@ -168,20 +172,21 @@ namespace PostFxPass
         IDirect3DPixelShader9* ps = nullptr;
         IDirect3DVertexShader9* vs = nullptr;
 
-        explicit SavedShaders(IDirect3DDevice9* pDevice) : device(pDevice), real(RealDevice(pDevice))
-        {
-            real->GetPixelShader(&ps);
-            real->GetVertexShader(&vs);
-        }
+        const bool saved;
+        explicit SavedShaders(IDirect3DDevice9* pDevice) : device(pDevice), real(RealDevice(pDevice)),
+            saved(SUCCEEDED(real->GetPixelShader(&ps)) && SUCCEEDED(real->GetVertexShader(&vs))) {}
 
         ~SavedShaders()
         {
-            device->SetPixelShader(ps);
-            device->SetVertexShader(vs);
-            if (real != device)
+            if (saved)
             {
-                real->SetPixelShader(ps);
-                real->SetVertexShader(vs);
+                device->SetPixelShader(ps);
+                device->SetVertexShader(vs);
+                if (real != device)
+                {
+                    real->SetPixelShader(ps);
+                    real->SetVertexShader(vs);
+                }
             }
             SAFE_RELEASE(ps);
             SAFE_RELEASE(vs);
@@ -252,75 +257,6 @@ namespace PostFxPass
 
     export using SavedFullscreenConstants = SavedPixelConstants<0, kPSConstCount>;
 
-    // Render target 0 (unless renderTarget is false), the depth buffer and the viewport, put back on destruction:
-    // the target first, as setting it resets the viewport.
-    export class SavedTargets
-    {
-    public:
-        explicit SavedTargets(IDirect3DDevice9* device, bool renderTarget = true) : device(device), renderTarget(renderTarget)
-        {
-            if (renderTarget)
-                device->GetRenderTarget(0, &rt0);
-            device->GetDepthStencilSurface(&ds);
-            device->GetViewport(&viewport);
-            savedScissor = SUCCEEDED(RealDevice(device)->GetScissorRect(&scissor));
-        }
-
-        ~SavedTargets()
-        {
-            if (renderTarget)
-                device->SetRenderTarget(0, rt0);
-            device->SetDepthStencilSurface(ds);
-            device->SetViewport(&viewport);
-            if (savedScissor) device->SetScissorRect(&scissor);
-            SAFE_RELEASE(rt0);
-            SAFE_RELEASE(ds);
-        }
-
-        SavedTargets(const SavedTargets&) = delete;
-        SavedTargets& operator=(const SavedTargets&) = delete;
-
-    private:
-        IDirect3DDevice9* device;
-        bool renderTarget;
-        IDirect3DSurface9* rt0 = nullptr;
-        IDirect3DSurface9* ds = nullptr;
-        D3DVIEWPORT9 viewport = {};
-        RECT scissor{};
-        bool savedScissor{};
-    };
-
-    // The textures of the first kSSRTextureSlots samplers, put back through the game's wrapper and the device both
-    // (SetTextureBoth) on destruction.
-    export class SavedTextures
-    {
-    public:
-        explicit SavedTextures(IDirect3DDevice9* device) : device(device)
-        {
-            for (DWORD slot = 0; slot < kSSRTextureSlots; ++slot)
-                device->GetTexture(slot, &textures[slot]);
-        }
-
-        ~SavedTextures()
-        {
-            for (DWORD slot = 0; slot < kSSRTextureSlots; ++slot)
-            {
-                SetTextureBoth(device, slot, textures[slot]);
-                SAFE_RELEASE(textures[slot]);
-            }
-        }
-
-        // What was on a sampler as the pass began
-        IDirect3DBaseTexture9* Texture(DWORD slot) const { return textures[slot]; }
-
-        SavedTextures(const SavedTextures&) = delete;
-        SavedTextures& operator=(const SavedTextures&) = delete;
-
-    private:
-        IDirect3DDevice9* device;
-        IDirect3DBaseTexture9* textures[kSSRTextureSlots] = {};
-    };
-
     // Sets the render states of a table (kSSRRenderStates and the like) and puts back what they were on destruction.
     export template <size_t N>
     class AppliedRenderStates
@@ -352,33 +288,28 @@ namespace PostFxPass
         bool valid[N]{}, ready = true;
     };
 
-    // Sets kSSRSamplerStates on the first kSSRSamplerSlots samplers and puts back what they were on destruction.
-    export class AppliedSamplerStates
+    // A chain of SSR.fx passes shares one snapshot. BindEffectSamplers
+    // applies the declared states (including defaults) to the registers
+    // used by each shader, so no blanket sampler setup is needed.
+    export template<size_t N>
+    class ScreenSpacePass
     {
+        SavedSamplerRange<0, kSSRSamplerSlots> samplers;
+        SavedShaders shaders;
+        SavedFullscreenConstants constants;
+        SavedVertexInput input;
+        SavedFrameTargets targets;
+        AppliedRenderStates<N> renderStates;
+        const bool ready;
+
     public:
-        explicit AppliedSamplerStates(IDirect3DDevice9* device) : device(device)
-        {
-            for (DWORD slot = 0; slot < kSSRSamplerSlots; ++slot)
-                for (size_t i = 0; i < std::size(kSSRSamplerStates); ++i)
-                {
-                    device->GetSamplerState(slot, kSSRSamplerStates[i].state, &saved[slot][i]);
-                    device->SetSamplerState(slot, kSSRSamplerStates[i].state, kSSRSamplerStates[i].value);
-                }
-        }
+        ScreenSpacePass(IDirect3DDevice9* device, const RenderStateValue (&states)[N]) :
+            samplers(device), shaders(device), constants(device), input(device), targets(device), renderStates(device, states),
+            ready(samplers.saved && shaders.saved && constants.saved && renderStates &&
+                  targets.DetachSecondary() && SUCCEEDED(device->SetFVF(kScreenVertexFVF))) {}
 
-        ~AppliedSamplerStates()
-        {
-            for (DWORD slot = 0; slot < kSSRSamplerSlots; ++slot)
-                for (size_t i = 0; i < std::size(kSSRSamplerStates); ++i)
-                    device->SetSamplerState(slot, kSSRSamplerStates[i].state, saved[slot][i]);
-        }
-
-        AppliedSamplerStates(const AppliedSamplerStates&) = delete;
-        AppliedSamplerStates& operator=(const AppliedSamplerStates&) = delete;
-
-    private:
-        IDirect3DDevice9* device;
-        DWORD saved[kSSRSamplerSlots][std::size(kSSRSamplerStates)] = {};
+        explicit operator bool() const { return ready; }
+        IDirect3DBaseTexture9* OriginalTexture(DWORD slot) const { return samplers.textures[slot]; }
     };
 
     export void MatrixMultiply(D3DXMATRIX& out, const D3DXMATRIX& a, const D3DXMATRIX& b)
@@ -623,25 +554,28 @@ namespace PostFxPass
         return bindings.emplace(key, std::move(binding)).first->second;
     }
 
-    // Writes the textures (and the float, int and bool constants) of the bound pixel shader from the effect's parameters,
-    // and for SSR.fx, whose callers save samplers 0 to kSSRSamplerSlots - 1 around their passes, the sampler states.
+    // These passes bind their textures directly on fixed sampler slots.
     export void BindEffectConstantsOnly(IDirect3DDevice9* pDevice, ID3DXEffect* effect)
     {
         IDirect3DPixelShader9* ps = nullptr;
-        if (FAILED(pDevice->GetPixelShader(&ps)) || !ps)
+        if (FAILED(RealDevice(pDevice)->GetPixelShader(&ps)) || !ps)
             return;
         const auto& binding = GetEffectBinding(effect, ps);
         ps->Release();
         BindEffectConstants(pDevice, effect, binding);
     }
 
-    export void BindEffectSamplers(IDirect3DDevice9* pDevice, ID3DXEffect* effect)
+    export bool BindEffectSamplers(IDirect3DDevice9* pDevice, ID3DXEffect* effect)
     {
         IDirect3DPixelShader9* ps = nullptr;
-        if (FAILED(pDevice->GetPixelShader(&ps)) || !ps)
-            return;
+        if (FAILED(RealDevice(pDevice)->GetPixelShader(&ps)) || !ps)
+            return false;
         const auto& binding = GetEffectBinding(effect, ps);
         const auto& samplers = binding.samplers;
+        // Keep D3DX's own bindings if the runtime omitted the constant
+        // table. GetEffectBinding retries missing metadata on the next draw.
+        if (samplers.empty() && SSRTrace::Active())
+            SSRTrace::Line("  no sampler metadata, using D3DX bindings");
         BindEffectConstants(pDevice, effect, binding);
         const void* shader = ps;
         ps->Release();
@@ -654,20 +588,27 @@ namespace PostFxPass
             if (sampler.setStates)
             {
                 const SamplerStates& st = sampler.states;
-                SetSamplerStateBoth(pDevice, reg, D3DSAMP_MINFILTER, st[0]);
-                SetSamplerStateBoth(pDevice, reg, D3DSAMP_MAGFILTER, st[1]);
-                SetSamplerStateBoth(pDevice, reg, D3DSAMP_MIPFILTER, st[2]);
-                SetSamplerStateBoth(pDevice, reg, D3DSAMP_ADDRESSU, st[3]);
-                SetSamplerStateBoth(pDevice, reg, D3DSAMP_ADDRESSV, st[4]);
-                SetSamplerStateBoth(pDevice, reg, D3DSAMP_SRGBTEXTURE, FALSE);
+                if (!SetSamplerStateBoth(pDevice, reg, D3DSAMP_MINFILTER, st[0]) ||
+                    !SetSamplerStateBoth(pDevice, reg, D3DSAMP_MAGFILTER, st[1]) ||
+                    !SetSamplerStateBoth(pDevice, reg, D3DSAMP_MIPFILTER, st[2]) ||
+                    !SetSamplerStateBoth(pDevice, reg, D3DSAMP_ADDRESSU, st[3]) ||
+                    !SetSamplerStateBoth(pDevice, reg, D3DSAMP_ADDRESSV, st[4]) ||
+                    !SetSamplerStateBoth(pDevice, reg, D3DSAMP_SRGBTEXTURE, FALSE)) return false;
             }
+            else if (effect == PostFxResources.AOEffect && !SetSamplerStateBoth(pDevice, reg, D3DSAMP_SRGBTEXTURE, FALSE))
+                return false;
             IDirect3DBaseTexture9* want = nullptr;
             IDirect3DBaseTexture9* have = nullptr;
-            effect->GetTexture(param, &want);
+            if (FAILED(effect->GetTexture(param, &want))) return false;
             if (SSRTrace::Active())
                 RealDevice(pDevice)->GetTexture(reg, &have);
             // Always, through both: the wrapper may hold want on record while the device has another
-            SetTextureBoth(pDevice, reg, want);
+            if (!SetTextureBoth(pDevice, reg, want))
+            {
+                SAFE_RELEASE(want);
+                SAFE_RELEASE(have);
+                return false;
+            }
             if (SSRTrace::Active())
             {
                 D3DXPARAMETER_DESC desc = {};
@@ -683,6 +624,7 @@ namespace PostFxPass
         }
         if (SSRTrace::Active())
             SSRTrace::Line("  bind ps %p, %u samplers:%s", shader, unsigned(samplers.size()), traced.c_str());
+        return true;
     }
 
     // Where the passes of SSR.fx read their noise this frame: moved on every frame while they accumulate, so the
@@ -831,8 +773,7 @@ namespace PostFxPass
     // Mip chains and bilateral filters can submit several quads per pass.
     export bool DrawEffectQuad(IDirect3DDevice9* device, ID3DXEffect* effect, const ScreenQuad& quad, int profile = -1)
     {
-        if (FAILED(effect->CommitChanges())) return false;
-        BindEffectSamplers(device, effect);
+        if (FAILED(effect->CommitChanges()) || !BindEffectSamplers(device, effect)) return false;
         if (SSRTrace::Active()) SSRTrace::State(device, "effect pass");
         ProfilerScope timed(device, profile);
         return SUCCEEDED(quad.Draw(device));

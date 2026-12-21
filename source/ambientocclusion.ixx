@@ -240,7 +240,7 @@ export void RenderAmbientOcclusion()
     SavedEffectPassStates savedStates(device);
     SavedShaders savedShaders(device);
     SavedVertexInput savedVertexInput(device);
-    SavedTargets savedTargets(device);
+    SavedFrameTargets savedTargets(device);
     // The effect only sets the colour mask on its last pass. Start with
     // all channels enabled even if the previous draw wrote only alpha.
     static constexpr RenderStateValue states[] = {
@@ -249,9 +249,8 @@ export void RenderAmbientOcclusion()
     };
     AppliedRenderStates overrides(device, states);
     UINT passes = 0;
-    if (savedSamplers.saved && savedConstants.saved && overrides && SUCCEEDED(device->SetDepthStencilSurface(nullptr)) &&
-        SUCCEEDED(device->SetStreamSource(0, nullptr, 0, 0)) &&
-        SUCCEEDED(device->SetVertexDeclaration(nullptr)) && SUCCEEDED(device->SetFVF(kScreenVertexFVF)) &&
+    if (savedSamplers.saved && savedConstants.saved && savedShaders.saved && overrides &&
+        savedTargets.DetachSecondary() && SUCCEEDED(device->SetFVF(kScreenVertexFVF)) &&
         SUCCEEDED(R.AOEffect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
     {
         if (passes >= 7 && DrawOcclusion(device, viewport, specular, depth, mode == 2, history))

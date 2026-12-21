@@ -108,17 +108,6 @@ static void TimecycleSky(D3DXVECTOR4& sky, D3DXVECTOR4& azimuth)
                           0.5f * (west[2] + east[2]) * strength, azimuthHeight);
 }
 
-// What the tables are drawn with besides kSSRRenderStates. The frame's first sky can be the water reflection's, drawn
-// with a clip plane and scissors: a table cut by them stayed dark until the next device reset redrew it.
-static constexpr RenderStateValue kTableRenderStates[] =
-{
-    { D3DRS_SCISSORTESTENABLE,        FALSE },
-    { D3DRS_CLIPPLANEENABLE,          0 },
-    { D3DRS_FILLMODE,                 D3DFILL_SOLID },
-    { D3DRS_SRGBWRITEENABLE,          FALSE },
-    { D3DRS_SEPARATEALPHABLENDENABLE, FALSE },
-};
-
 static bool SetSkySampler(IDirect3DDevice9* device, DWORD slot, DWORD filter = D3DTEXF_LINEAR)
 {
     return SetSamplerStateBoth(device, slot, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP) &&
@@ -144,8 +133,7 @@ static bool DrawTables(IDirect3DDevice9* pDevice, float sunHeight, float haze)
     // SkyAtmosphere.fx only selects shaders. Keep the render states on the
     // runtime device for the entire sequence without changing the game cache.
     AppliedRenderStates states(real, kSSRRenderStates);
-    AppliedRenderStates overrides(real, kTableRenderStates);
-    if (!samplers.saved || !constants.saved || !states || !overrides || !targets.DetachSecondary() ||
+    if (!samplers.saved || !shaders.saved || !constants.saved || !states || !targets.DetachSecondary() ||
         FAILED(pDevice->SetFVF(kScreenVertexFVF)) || !SetSkySampler(pDevice, 0) || !SetSkySampler(pDevice, 1))
         return false;
 

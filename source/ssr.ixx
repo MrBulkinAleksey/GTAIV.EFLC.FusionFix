@@ -91,35 +91,11 @@ export void CaptureRayEnvironment(IDirect3DTexture9* color, const float (*geomet
         return;
     }
 
-    SavedVertexInput input(device);
-    SavedTargets targets(device);
-    SavedShaders shaders(device);
-    SavedTextures textures(device);
-    SavedFullscreenConstants constants(device);
-    AppliedRenderStates states(device, kSSRRenderStates);
-    constexpr RenderStateValue extra[] = {{D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_SRGBWRITEENABLE, FALSE}};
-    AppliedRenderStates overrides(device, extra);
-    AppliedSamplerStates samplers(device);
-    UINT passes = 0;
-    bool ok = false;
-    if (SUCCEEDED(device->SetDepthStencilSurface(nullptr)) && SUCCEEDED(device->SetRenderTarget(0, R.RTEnvironmentSurf)) &&
-        SUCCEEDED(device->SetStreamSource(0, nullptr, 0, 0)) && SUCCEEDED(device->SetVertexDeclaration(nullptr)) &&
-        SUCCEEDED(device->SetFVF(kScreenVertexFVF)) && SUCCEEDED(effect->SetTexture(h.EnvironmentColorTex2D, color)) &&
-        SUCCEEDED(effect->SetTexture(h.EnvironmentDepthTex2D, radial)) && SUCCEEDED(effect->SetTechnique(h.techEnvironment)) &&
-        SUCCEEDED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
-    {
-        if (SUCCEEDED(effect->BeginPass(0)))
-        {
-            if (SUCCEEDED(effect->CommitChanges()))
-            {
-                BindEffectSamplers(device, effect);
-                constexpr float side = float(Upscaler::EnvironmentSide);
-                ok = SUCCEEDED(ScreenQuad::Full(side, side).Draw(device));
-            }
-            effect->EndPass();
-        }
-        effect->End();
-    }
+    ScreenSpacePass state(device, kSSRRenderStates);
+    constexpr float side = float(Upscaler::EnvironmentSide);
+    const bool ok = state && SUCCEEDED(effect->SetTexture(h.EnvironmentColorTex2D, color)) &&
+        SUCCEEDED(effect->SetTexture(h.EnvironmentDepthTex2D, radial)) &&
+        DrawEffectPass(device, effect, h.techEnvironment, R.RTEnvironmentSurf, side, side);
     effect->SetTexture(h.EnvironmentColorTex2D, nullptr);
     effect->SetTexture(h.EnvironmentDepthTex2D, nullptr);
     radial->Release();
@@ -265,9 +241,8 @@ export void RenderScreenSpaceReflections()
     auto* filterSurface = targets[Layout::Filter].surface;
     auto* filterTexture = targets[Layout::Filter].texture;
 
-    SavedVertexInput savedVertexInput(pDevice);
-    SavedFrameTargets savedTargets(pDevice);
-    if (!savedTargets.DetachSecondary() || FAILED(pDevice->SetFVF(kScreenVertexFVF)))
+    ScreenSpacePass state(pDevice, kSSRRenderStates);
+    if (!state || !SetTextureBoth(pDevice, 3, nullptr))
     {
         discard();
         return;
@@ -399,16 +374,6 @@ export void RenderScreenSpaceReflections()
     }
 
     UINT passes = 0;
-    SavedTextures savedTextures(pDevice);
-    SavedShaders savedShaders(pDevice);
-    SavedFullscreenConstants savedConstants(pDevice);
-    AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
-    AppliedSamplerStates samplerStates(pDevice);
-    if (!savedConstants.saved || !renderStates || !SetTextureBoth(pDevice, 3, nullptr))
-    {
-        discard();
-        return;
-    }
     bool resolved = false;
     IDirect3DTexture9* trace = ssrOn ? targets[Layout::Trace].texture : R.TransparentTex();
     if (trace && SUCCEEDED(effect->SetTechnique(h.techSSR)) && SUCCEEDED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
@@ -630,24 +595,13 @@ export void DrawSSRDebugOverlay()
     const float width = float(desc.Width);
     const float height = float(desc.Height);
 
-    // Put back in the reverse order as the function ends; the overlay draws into the target it found.
-    SavedVertexInput savedVertexInput(pDevice);
-    SavedTargets savedTargets(pDevice, false);
-    SavedTextures savedTextures(pDevice);
-    SavedShaders savedShaders(pDevice);
-    SavedFullscreenConstants savedConstants(pDevice);
-    AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
-    AppliedSamplerStates samplerStates(pDevice);
-
-    pDevice->SetDepthStencilSurface(nullptr);
-    pDevice->SetStreamSource(0, nullptr, 0, 0);
-    pDevice->SetVertexDeclaration(nullptr);
-    pDevice->SetFVF(kScreenVertexFVF);
-    D3DVIEWPORT9 vpDesc = {};
-    vpDesc.Width = desc.Width;
-    vpDesc.Height = desc.Height;
-    vpDesc.MaxZ = 1.0f;
-    pDevice->SetViewport(&vpDesc);
+    ScreenSpacePass state(pDevice, kSSRRenderStates);
+    const D3DVIEWPORT9 viewport{ 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
+    if (!state || FAILED(pDevice->SetViewport(&viewport)))
+    {
+        SAFE_RELEASE(rt0);
+        return;
+    }
 
     const ScreenQuad screenQuad = ScreenQuad::Full(width, height);
 

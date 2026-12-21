@@ -94,11 +94,6 @@ static bool RenderFused(IDirect3DDevice9* pDevice, ID3DXEffect* effect, const D3
     if (!DrawEffectPassTwo(pDevice, effect, h.techGIContactTemporal, R.GIAccumSurf[next], R.ContactAccumSurf[contactNext], width, height,
                       kProfGITemporal))
         return false;
-    D3DVIEWPORT9 vpDesc = {};
-    vpDesc.Width = DWORD(fullWidth);
-    vpDesc.Height = DWORD(fullHeight);
-    vpDesc.MaxZ = 1.0f;
-    pDevice->SetViewport(&vpDesc);
     SetTargetSize(effect, h, proj, fullWidth, fullHeight);
     effect->SetTexture(h.SSRResultTex2D, R.GIAccumTex[next]->mD3DTexture);
     effect->SetTexture(h.ContactInTex2D, R.ContactAccumTex[contactNext]->mD3DTexture);
@@ -214,24 +209,12 @@ export void RenderIndirectLight()
     effect->SetFloat(h.fGIRespectAO, specular ? 1.0f : 0.0f);
     effect->SetFloat(h.fGIFeedback, feedback ? 1.0f - 1.0f / R.fGIIntensity : 0.0f);
 
-    // Put back in the reverse order as the function ends.
-    SavedVertexInput savedVertexInput(pDevice);
-    SavedTargets savedTargets(pDevice);
-    SavedTextures savedTextures(pDevice);
-    SavedShaders savedShaders(pDevice);
-    SavedFullscreenConstants savedConstants(pDevice);
-    AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
-    AppliedSamplerStates samplerStates(pDevice);
-
-    pDevice->SetDepthStencilSurface(nullptr);
-    pDevice->SetStreamSource(0, nullptr, 0, 0);
-    pDevice->SetVertexDeclaration(nullptr);
-    pDevice->SetFVF(kScreenVertexFVF);
-    D3DVIEWPORT9 vpDesc = {};
-    vpDesc.Width = DWORD(width);
-    vpDesc.Height = DWORD(height);
-    vpDesc.MaxZ = 1.0f;
-    pDevice->SetViewport(&vpDesc);
+    ScreenSpacePass pass(pDevice, kSSRRenderStates);
+    if (!pass)
+    {
+        R.nGIAccumFrame = 0;
+        return;
+    }
 
     if (!DrawEffectPass(pDevice, effect, h.techSSGI, R.GIRawSurf, width, height, kProfGIMarch))
     {
@@ -306,9 +289,6 @@ export void RenderIndirectLight()
     else
         R.nGIAccumFrame = 0;
 
-    vpDesc.Width = DWORD(fullWidth);
-    vpDesc.Height = DWORD(fullHeight);
-    pDevice->SetViewport(&vpDesc);
     SetTargetSize(effect, h, proj, fullWidth, fullHeight);
     if (h.techGIUpsample && R.GIFullSurf)
     {

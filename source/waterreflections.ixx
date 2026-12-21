@@ -136,6 +136,8 @@ static constexpr RenderStateValue kWaterSSRRenderStates[] =
 {
     { D3DRS_ZENABLE,          FALSE },
     { D3DRS_SCISSORTESTENABLE, FALSE },
+    { D3DRS_CLIPPLANEENABLE,   0 },
+    { D3DRS_FILLMODE,          D3DFILL_SOLID },
     { D3DRS_SRGBWRITEENABLE,   FALSE },
     { D3DRS_ZWRITEENABLE,     FALSE },
     { D3DRS_ALPHATESTENABLE,  FALSE },
@@ -317,22 +319,13 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
     effect->SetVector(h.vec4WaterWorldX, &worldX);
     effect->SetVector(h.vec4WaterWorldY, &worldY);
 
-    // Put back in the reverse order as the function ends; the reflection draws into the target it found.
-    SavedVertexInput savedVertexInput(pDevice);
-    SavedTargets savedTargets(pDevice, !ssr);
-
-    if (FAILED(pDevice->SetDepthStencilSurface(nullptr)) || FAILED(pDevice->SetStreamSource(0, nullptr, 0, 0)) ||
-        FAILED(pDevice->SetVertexDeclaration(nullptr)) || FAILED(pDevice->SetFVF(kScreenVertexFVF)))
-        return;
-
+    ScreenSpacePass state(pDevice, kWaterSSRRenderStates);
+    const D3DVIEWPORT9 viewport{ 0, 0, DWORD(width), DWORD(height), 0.0f, 1.0f };
+    if (!state || !SetTextureBoth(pDevice, 3, nullptr) || FAILED(pDevice->SetViewport(&viewport))) return;
     const ScreenQuad screenQuad = ScreenQuad::Full(width, height);
 
-    UINT passes = 0;
-    SavedTextures savedTextures(pDevice);
-    SetTextureBoth(pDevice, 3, nullptr);
-
-    // The water's surface, as the game's water shader had it on s0
-    IDirect3DBaseTexture9* surface = savedTextures.Texture(0);
+    // Take the water normal map from the actual game draw on s0.
+    IDirect3DBaseTexture9* surface = state.OriginalTexture(0);
     effect->SetTexture(h.SurfaceTex2D, surface);
     effect->SetFloat(h.fWaterNormalStrength, surface ? R.fSSRWaterNormalStrength : 0.0f);
     // The rain's rings, as the game's water shader takes them (WaterRainRings): its reflection is
@@ -344,12 +337,7 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
         effect->SetVector(h.vec4WaterRings, &v);
     }
 
-    SavedFullscreenConstants savedConstants(pDevice);
-    AppliedRenderStates renderStates(pDevice, kWaterSSRRenderStates);
-    AppliedSamplerStates samplerStates(pDevice);
-
-    // The shaders back on both devices, D3DX saves nothing (see SavedShaders); the rest is saved above
-    SavedShaders shaders(pDevice);
+    UINT passes = 0;
     if (FAILED(effect->SetTechnique(h.techSSRWater)) || FAILED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE))) return;
     bool captured = false;
     if (capture && passes >= 3)
@@ -367,7 +355,7 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
                 // overlays the scene and the guide blends over zero.
                 static constexpr RenderStateValue hybrid[] = { { D3DRS_SRCBLEND, D3DBLEND_ONE } };
                 AppliedRenderStates blend(pDevice, hybrid);
-                if (SUCCEEDED(pDevice->ColorFill(guide, nullptr, 0)))
+                if (blend && SUCCEEDED(pDevice->ColorFill(guide, nullptr, 0)))
                 {
                     SecondTarget second(pDevice, guide);
                     captured = second && DrawBoundEffectPass(pDevice, effect, 1, screenQuad);
@@ -381,7 +369,7 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
                     { D3DRS_ALPHABLENDENABLE, FALSE }, { D3DRS_COLORWRITEENABLE, 0xF }
                 };
                 AppliedRenderStates overwrite(pDevice, direct);
-                captured = SUCCEEDED(pDevice->SetRenderTarget(0, guide)) && DrawBoundEffectPass(pDevice, effect, 2, screenQuad);
+                captured = overwrite && SUCCEEDED(pDevice->SetRenderTarget(0, guide)) && DrawBoundEffectPass(pDevice, effect, 2, screenQuad);
             }
         }
         SAFE_RELEASE(guide);
