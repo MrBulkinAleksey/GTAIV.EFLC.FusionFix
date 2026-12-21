@@ -539,6 +539,20 @@ namespace RenderScene
         constexpr uint32_t Lighting = SurfaceLighting | Fog;
     }
 
+    // The producer can discover a cut after the host has prepared its
+    // temporal inputs. Only an epoch change needs the scene drain watchdog.
+    struct ScenePublication
+    {
+        bool retirePrevious = false;
+        bool resetHistory = false;
+
+        static constexpr ScenePublication Changes(bool epochChanged, uint32_t requested, uint32_t published)
+        {
+            const bool cut = (requested & ~published & ReflectionFlags::HistoryValid) != 0;
+            return {epochChanged,epochChanged || cut};
+        }
+    };
+
     // A previous packet may still be recording while the next host scene
     // begins. Bridge only one pending acknowledgement, for unchanged effects
     // that the last completed submission actually recorded.

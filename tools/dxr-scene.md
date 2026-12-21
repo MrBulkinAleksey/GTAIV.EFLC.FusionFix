@@ -550,6 +550,8 @@ If the process exits with code 3 while creating `TraceSorted`, `Trace` or `Direc
 
 ### Scene reset and RT toggles
 
+Switch the diagnostic view, edit a light on a stationary camera and trigger a building swap. If the scene publisher revokes history, the current upscaler and frame generation preparation should restart together. Local TAA must drop its old colour too. These changes do not require a scene drain. Streaming a texture that clears only the radiance cache should preserve temporal history.
+
 Load a second world after driving through a dense area. Compare `DXR scene reset` with the matching `Slow Evaluate` frame. A reset with `deferred 1` transfers old geometry and textures to a background job after the queues drain. `DXR scene background release` reports its separate duration. Geometry and texture times in the reset line then measure only work left on the frame thread.
 
 Open the pause menu with frame generation enabled, then return to gameplay. The helper keeps the context and skips Prepare during the menu. The first frame after the gap resets both Prepare and generation, with no interpolation across the menu. The game checks elapsed time since the previous generation request before Prepare and again after copying the finished inputs. A gap of 250 ms or more forces a reset even with consecutive scene IDs and timing logs disabled. A direct back buffer retry through a staging texture keeps the original timestamp. A late cut between Evaluate and Present can still force a reset. Check both AMD pacing and manual generation. The generation diagnostic counts 300 requests for interpolation. The AMD display summary counts 300 presentations including frames shown without interpolation. Their reporting windows can differ.

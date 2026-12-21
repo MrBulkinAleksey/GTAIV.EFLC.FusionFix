@@ -61,8 +61,7 @@ export namespace Upscaler
     inline void (*Profile)(IDirect3DDevice9* device, ProfilePart part, bool begin) = nullptr;
 
     // Publishes the optional DXR scene on the render thread after the previous helper request completes.
-    // True means the helper must retire the previous scene before processing this one.
-    using ScenePublisher = bool (*)(uint32_t helperGeneration, bool sceneActive, uint64_t localBudgetBytes);
+    using ScenePublisher = RenderScene::ScenePublication (*)(uint32_t helperGeneration, bool sceneActive, uint64_t localBudgetBytes);
     void SetRayTracingScenePublisher(ScenePublisher publish, bool debugSceneLog);
 
     // Callbacks bridging PostFx, Temporal, and RayTracingScene without introducing module cycles.
@@ -2393,7 +2392,7 @@ export namespace Upscaler
         float Sharpness = 0.0f;
         uint32_t DLSSPreset = 0;
         bool Reset = false;
-        bool SceneChanged = false;       // Output: the scene publisher detected a new world.
+        bool SceneChanged = false;       // Output: the scene publisher detected a temporal cut.
         // Frame generation: prepared with this frame's depth and motion vectors, Generate follows
         bool FrameGeneration = false;
         bool ResetGeneration = false;     // the display transfer changed after the last frame
@@ -2734,12 +2733,14 @@ export namespace Upscaler
         shared.HudLess = prepareGeneration;
         const auto publishStart = logDxrEvaluate ? GetTickCount64() : 0;
         const auto sceneBegin = Timing::exchange ? Timing::Now() : 0;
-        const bool sceneReset = publishScene &&
-            publishScene(Generation(), (shared.Flags & Protocol::ConfigureFlags::RayTracingScene) != 0, shared.LocalBudgetBytes);
-        // A new world can precede a detectable camera cut. Reset the
-        // upscaler, preparation and generation together, including local TAA.
-        frame.SceneChanged = sceneReset;
-        shared.Reset = frame.Reset || sceneReset;
+        const auto publication = publishScene ?
+            publishScene(Generation(), (shared.Flags & Protocol::ConfigureFlags::RayTracingScene) != 0, shared.LocalBudgetBytes) :
+            RenderScene::ScenePublication{};
+        // A late cut resets local TAA, upscaling and interpolation together.
+        // Keep ordinary edits and view changes on the normal submission path.
+        const bool sceneReset = publication.retirePrevious;
+        frame.SceneChanged = publication.resetHistory;
+        shared.Reset = frame.Reset || frame.SceneChanged;
         shared.GenerateReset = !prepareGeneration || generationRequests.NeedsReset(frameId,
             shared.Reset != 0 || frame.ResetGeneration,Timing::Now(),Win32FrameClock::Frequency());
         // Reflection textures are consumed next frame. Mirror insets and

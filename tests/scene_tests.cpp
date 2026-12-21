@@ -123,6 +123,20 @@ TEST(deferred_pairs_expire_against_their_original_frame_even_on_late_retry)
     CHECK(RS::FrameIntervalMs(start, start + 2600000, frequency) == 0.0);
 }
 
+TEST(scene_publication_distinguishes_temporal_cuts_from_retiring_the_world)
+{
+    namespace F = RS::ReflectionFlags;
+    constexpr uint32_t input = F::Enabled | F::HistoryValid;
+    const auto edit = RS::ScenePublication::Changes(false,input,F::Enabled | F::ResetCache);
+    CHECK(edit.resetHistory && !edit.retirePrevious);
+    const auto texture = RS::ScenePublication::Changes(false,input,input | F::ResetCache);
+    CHECK(!texture.resetHistory && !texture.retirePrevious);
+    const auto idle = RS::ScenePublication::Changes(false,0,0);
+    CHECK(!idle.resetHistory && !idle.retirePrevious);
+    const auto world = RS::ScenePublication::Changes(true,0,0);
+    CHECK(world.resetHistory && world.retirePrevious);
+}
+
 TEST(helper_pacing_includes_the_second_latency_wait_and_limits_old_pairs)
 {
     const int64_t start = int64_t(1) << 55;
