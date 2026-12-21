@@ -6,6 +6,7 @@ module;
 #include <optional>
 #include <raytracing_scene_protocol.hpp>
 #include "renderer/temporal_filter.hpp"
+#include "resources/temporal/TemporalIds.h"
 #include "FusionLog.hpp"
 
 export module temporal;
@@ -24,21 +25,6 @@ import timecycext;
 import upscaler;
 import vtablepatch;
 import inireload;
-
-#define IDR_TEMPORAL_VS_RIGID           3001
-#define IDR_TEMPORAL_VS_SKINNED         3002
-#define IDR_TEMPORAL_PS_VELOCITY        3003
-#define IDR_TEMPORAL_PS_CAMERA          3006
-#define IDR_TEMPORAL_PS_CAMERA_DEPTH    3017
-#define IDR_TEMPORAL_PS_RESOLVE         3007
-#define IDR_TEMPORAL_PS_OPAQUE_LUMA     3009
-#define IDR_TEMPORAL_PS_REACTIVE        3010
-#define IDR_TEMPORAL_PS_RAIN_LAYER      3011
-#define IDR_TEMPORAL_PS_RAIN_COMPOSITE  3012
-#define IDR_TEMPORAL_PS_STEADY_DEPTH    3013
-#define IDR_TEMPORAL_VS_PLAYER_RIGID    3014
-#define IDR_TEMPORAL_VS_PLAYER_SKINNED  3015
-#define IDR_TEMPORAL_PS_PLAYER_SHADOW   3016
 
 #ifndef SAFE_RELEASE
 #define SAFE_RELEASE(p) { if (p) { (p)->Release(); (p)=NULL; } }
