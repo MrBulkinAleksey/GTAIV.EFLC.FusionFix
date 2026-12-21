@@ -1,15 +1,5 @@
 // The opaque receiver owns depth tests. Each specular branch reprojects
 // the image of its endpoint, independently of the transmitted background.
-struct LayerGuide
-{
-    float2 velocity;
-    float depth;
-    float3 normal;
-    float roughness;
-    float3 diffuse;
-    float3 specular;
-};
-
 struct LayerRecord
 {
     uint stamp, key, surface, normal, rg, bz;
@@ -22,42 +12,23 @@ uint LayerAddress(uint2 pixel, uint branchId)
 }
 
 float3 ResolveSpecularLayer(uint2 pixel, uint branchId, HitInfo h, float3 endpoint,
-    float3 origin, float3 n, float3 oldOrigin, float3 oldNormal, bool stable,
-    float3 radiance, out LayerGuide guide)
+    float3 origin, float3 n, float3 oldOrigin, float3 oldNormal, float3 radiance)
 {
-    guide = (LayerGuide)0;
-    if (!(h.t > 0.0) || !all(isfinite(radiance))) return radiance;
+    if (h.emissionChanged || h.ticker || (h.dynamic && !(h.motion.w > 0.0)) ||
+        !(h.t > 0.0) || !all(isfinite(radiance))) return radiance;
     float3 image = origin+reflect(endpoint-origin,n)-EyePosition();
     float3 prevImage = oldOrigin+reflect(endpoint+h.motion.xyz-oldOrigin,oldNormal)-EyePosition();
     float4 prev = mul(relativeWorldToPreviousClip,float4(prevImage,1.0));
     float z = dot(worldToClip[3].xyz,image);
     if (!(z > nearClip) || z > 65504.0 || !all(isfinite(prev))) return radiance;
-    float2 uv = (float2(pixel)+0.5-jitter)/float2(renderSize);
-    float2 oldUV = PreviousUV(prev);
     float3 virtualN = reflect(h.worldNormal,n);
-    guide.normal = virtualN;
-    guide.roughness = SpecularRoughness(h);
-    guide.diffuse = saturate(h.albedo)*(1.0-h.metallic);
-    guide.specular = lerp(h.specular.xxx,saturate(h.albedo),h.metallic);
-    if (h.family & 2048u)
-    {
-        float film = CoatFresnel(h,1.0);
-        guide.specular = film + guide.specular*(1.0-film)*(1.0-film);
-    }
-    bool valid = stable && !h.emissionChanged && !h.ticker && (!h.dynamic || h.motion.w > 0.0);
-    if (valid && prev.w > nearClip)
-    {
-        guide.depth = z;
-        guide.velocity = clamp(oldUV-uv,-1.0,1.0);
-    }
-    if (!(passOptions.w & HasLayerHistory) || !valid) return radiance;
 
     uint surface = Hash(h.historyOwner ^ Hash(h.meshKey) ^ h.diffuseSlot ^ cacheEpoch);
     uint key = LayerAddress(pixel,branchId);
     const uint slots = MirrorSlots;
     uint base = (frame&1u)*slots;
     bool consecutive = (flags & FlagHistoryValid) != 0u;
-    float2 previous = PreviousRasterFromUV(oldUV);
+    float2 previous = PreviousRaster(prev);
     [branch] if (consecutive && prev.w > nearClip && InsidePreviousRaster(previous))
     {
         uint oldKey = LayerAddress(uint2(previous),branchId);
@@ -79,7 +50,7 @@ float3 ResolveSpecularLayer(uint2 pixel, uint branchId, HitInfo h, float3 endpoi
     }
 
     // Only the first claimant writes this slot. A collision loses a
-    // history sample, never the current radiance or another path's guide.
+    // history sample, never the current radiance.
     uint slot = base+(key&(slots-1u));
     uint stamp;
     InterlockedExchange(layerHistory[slot].stamp,frame,stamp);

@@ -269,8 +269,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         if (opticalValid)
         {
             float3 mirrorLight;
-            LayerGuide mirrorGuide;
-            optical = OpticalPrimary(id.xy,mirrorTile,opticalDir,opticalReach,mirrorLight,mirrorGuide);
+            optical = OpticalPrimary(id.xy,mirrorTile,opticalDir,opticalReach,mirrorLight);
             if (optical)
             {
                 RayDesc camera;

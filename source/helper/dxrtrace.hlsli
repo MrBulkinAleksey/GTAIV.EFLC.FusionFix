@@ -250,9 +250,8 @@ float4 InsetHaze(RayDesc ray)
     return float4(lerp(sky,enclosed,interiorFactor),opacity);
 }
 
-bool OpticalPrimary(uint2 pixel, bool mirrorTile, float3 direction, inout float reach, out float3 radiance, out LayerGuide guide)
+bool OpticalPrimary(uint2 pixel, bool mirrorTile, float3 direction, inout float reach, out float3 radiance)
 {
-    guide = (LayerGuide)0;
     radiance = 0.0;
     float3 contact, normal, oldCentre, oldNormal;
     uint owner;
@@ -306,23 +305,27 @@ bool OpticalPrimary(uint2 pixel, bool mirrorTile, float3 direction, inout float 
     float4 haze = float4(0,0,0,-1);
     // All visible emitters on a short segment are in the clear region too.
     if (mirror && !debugView && distanceHit > InsetClearFraction*ray.TMax) haze = InsetHaze(ray);
-    float3 background;
-    if (found)
-    {
-        background = RebuiltLight(hit,ray.Origin+hit.t*ray.Direction,-ray.Direction,SurfaceLightOptions(true));
-        if (haze.a >= 0.0)
-            background = lerp(haze.rgb,background,InsetVisibility(distanceHit,ray.TMax,haze.a,false));
-    }
-    else background = haze.a >= 0.0 ? haze.rgb : SkyRadiance(ray.Direction);
     float source;
     uint tag;
     const uint mask = PaneMask;
     float4 emission = ReflectionEmission(ray,distanceHit,source,tag,EmitterCoverOwner(hit),mask,false,false,haze);
+    float3 background = 0.0;
+    [branch] if (emission.a > 0.0)
+    {
+        if (found)
+        {
+            background = RebuiltLight(hit,ray.Origin+hit.t*ray.Direction,-ray.Direction,SurfaceLightOptions(true));
+            if (haze.a >= 0.0)
+                background = lerp(haze.rgb,background,InsetVisibility(distanceHit,ray.TMax,haze.a,false));
+        }
+        else background = haze.a >= 0.0 ? haze.rgb : SkyRadiance(ray.Direction);
+    }
     radiance = CompositeThroughPanes(ray,distanceHit,mask,background,emission,source,tag,0.0);
     radiance = specular+through*radiance;
-    if (mirror && found && all(isfinite(oldNormal)))
+    if ((passOptions.w & HasLayerHistory) && mirror && found && tracked && !tag && source < 0.0 &&
+        all(isfinite(oldNormal)))
         radiance = ResolveSpecularLayer(pixel,Hash(owner^0xa3f12u),hit,ray.Origin+hit.t*ray.Direction,
-            contact,normal,oldCentre,oldNormal,tracked && !tag && source < 0.0,radiance,guide);
+            contact,normal,oldCentre,oldNormal,radiance);
     return all(isfinite(radiance));
 }
 
