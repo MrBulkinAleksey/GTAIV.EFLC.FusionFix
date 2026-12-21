@@ -60,6 +60,22 @@ DXR_SHARED float GlassFocusAgreement(float separation, float normalDot)
     return FadeAtLimit(separation,0.08f,GlassFocusTolerance) * FadeAtLimit(-normalDot,-0.95f,-0.85f);
 }
 
+// Keep procedural samples stable when an effect moves between CPU and GPU.
+DXR_SHARED DXR_UINT Hash(DXR_UINT value)
+{
+    value ^= value >> 16;
+    value *= 0x7feb352du;
+    value ^= value >> 15;
+    value *= 0x846ca68bu;
+    value ^= value >> 16;
+    return value;
+}
+
+DXR_SHARED float SprayDropRadius(float age)
+{
+    return 0.026f + 0.075f * age;
+}
+
 // Signed age selects the slower pedestrian wave on both sides of the upload.
 static DXR_SHARED const float RippleHalfWidth = 1.25f;
 static DXR_SHARED const float RippleCellSize = 8.0f;

@@ -27,6 +27,7 @@
 #include "helper/renderer_screen.hpp"
 #include "helper/lightingstudy.hpp"
 #include "helper/dxrflags.hlsli"
+#include "helper/dxrspray.hpp"
 #include "helper/upscaleinputflags.hlsli"
 #include "helper/rasterhistory.hlsli"
 #include "helper/dxrglassbounds.hpp"
@@ -996,6 +997,36 @@ TEST(wake_grid_retains_world_positions_across_shifts_and_substeps)
     layer->Push(192.f,0.f,0.05f);
     layer->Advance(4500u);
     CHECK(grid.active && grid.slope[48*96+47] == 0x8080u);
+}
+
+TEST(spray_clusters_follow_wind_and_retire_after_the_last_drop)
+{
+    using namespace DxrReflections;
+    const float calm[3]{}, wind[3]{1.f,0.f,2.f};
+    for (bool hull : {false,true})
+    {
+        SprayCluster spray;
+        spray.Launch(12.f,-7.f,103u,hull,0.5f);
+        SprayCluster::Drops still{}, drift{};
+        const float bound = spray.Sample(0.2f,0.16f,calm,still);
+        CHECK(bound > 0.f && bound < 1.f);
+        // Sorting moves the impulse and its cached launch velocities together.
+        auto moved = spray;
+        moved.Launch(12.f,-7.f,103u,hull,0.5f);
+        const float radius = moved.Sample(0.2f,0.16f,wind,drift);
+        for (unsigned k = 0; k < 6; ++k)
+        {
+            const auto& d = drift[k];
+            CHECK(std::abs(d.x - still[k].x - 0.05f) < 1e-5f);
+            CHECK(d.y == still[k].y && d.z == still[k].z);
+            CHECK(d.opacity == 1.f && d.opacity == still[k].opacity);
+            CHECK(std::sqrt(d.x*d.x+d.y*d.y+d.z*d.z) + SprayDropRadius(0.2f) <= radius);
+        }
+        // At this amplitude even the fastest drop lands before 400 ms.
+        CHECK(spray.Sample(0.4f,0.045f,calm,still) == 0.f);
+        for (const auto& d : still) CHECK(d.opacity == 0.f);
+        CHECK(spray.Sample(0.8f,0.16f,calm,still) == 0.f);
+    }
 }
 
 TEST(water_ripple_masks_cover_signed_wavefronts_at_grid_edges)

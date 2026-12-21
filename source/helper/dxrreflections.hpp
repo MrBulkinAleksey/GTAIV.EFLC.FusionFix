@@ -1135,7 +1135,9 @@ namespace DxrReflections
                     uploadedNeeVersion[slot] = nee.DataVersion();
                 }
 
-                const bool spray = simulateWaves && ripples.PrepareDetails(cb.eyePosition, cb.worldToClip);
+                const bool spray = simulateWaves && ripples.PrepareDetails(cb.eyePosition, cb.worldToClip, frame->Fx.WaterWind);
+                if (spray)
+                    std::memcpy(frameBytes + SprayOffset, ripples.sprayDrops, cb.rippleCount * sizeof(SprayCluster::Drops));
                 if (simulateWaves)
                     ripples.UploadDetails(frameBytes + DetailsOffset,spray);
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + SceneExtrasOffset, &extras, sizeof(extras));
@@ -1687,8 +1689,10 @@ namespace DxrReflections
         static constexpr UINT64 ShadowMasksOffset = SecondaryDistantOffset + sizeof(Protocol::FrameData::SecondaryDistant);
         static constexpr UINT64 WaterBounceOffset = ShadowMasksOffset + sizeof(ShadowLightMasks);
         static constexpr UINT64 VerticalFinishOffset = WaterBounceOffset + 4 * sizeof(float);
-        static constexpr UINT64 GuideEnd = VerticalFinishOffset + 4 * sizeof(float);
-        static_assert(GuideEnd - NeeOffset == 30960);
+        static constexpr UINT64 SprayOffset = VerticalFinishOffset + 4 * sizeof(float);
+        static_assert(SprayOffset - NeeOffset == 30960);
+        static constexpr UINT64 GuideEnd = SprayOffset + sizeof(Ripples::SprayTable);
+        static_assert(GuideEnd - NeeOffset == 34032);
         static constexpr UINT64 EffectsOffset = (GuideEnd + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 30336);
         static_assert(ReflectorOffset - NeeOffset == 30528);

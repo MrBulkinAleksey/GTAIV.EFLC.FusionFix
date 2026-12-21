@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include "dxrscene.hpp"
-#include "dxrflags.hlsli"
+#include "dxrspray.hpp"
 #include "renderer/water_wake.hpp"
 
 namespace DxrReflections
@@ -29,6 +29,7 @@ namespace DxrReflections
             float amplitude;
             float heading = 0.f;
             bool hull = false;
+            SprayCluster spray{};
         };
         std::unordered_map<uint32_t, Source> previous;
         std::vector<Impulse> waves;
@@ -62,7 +63,7 @@ namespace DxrReflections
             float impulses[32][4]; // xyz world position, signed age (negative for pedestrians)
             float amplitudes[32];
             uint32_t masks[1024];
-            uint32_t sprayMotion[32];
+            float sprayRadius[32];
         } data{};
         static_assert(sizeof(Data) == 4864);
 
@@ -79,7 +80,11 @@ namespace DxrReflections
             if (spray) std::memcpy(dst+offsetof(Details,tiles),details.tiles,sizeof(details.tiles));
         }
 
-        bool PrepareDetails(const float* eye, const float clip[4][4])
+        using SprayTable = SprayCluster::Drops[32];
+        SprayTable sprayDrops{};
+        static_assert(sizeof(SprayTable) == 3072);
+
+        bool PrepareDetails(const float* eye, const float clip[4][4], const float* wind)
         {
             field->UpdateFoam(details.foam);
             if (waves.empty()) return false;
@@ -87,14 +92,15 @@ namespace DxrReflections
             bool visible = false;
             for (uint32_t i = 0; i < waves.size(); ++i)
             {
-                const auto& w = waves[i];
+                auto& w = waves[i];
                 if (w.amplitude < 0.045f || data.impulses[i][3] >= 0.8f) continue;
                 const float x = w.origin.x-eye[0], y = w.origin.y-eye[1], z = w.origin.z-eye[2];
                 if (x*x+y*y+z*z > 45.f*45.f) continue;
                 auto project = [&](int row) { return x*clip[row][0]+y*clip[row][1]+z*clip[row][2]; };
                 const float depth = project(3);
-                constexpr float radius = 3.f;
-                if (depth <= -radius) continue;
+                w.spray.Launch(w.origin.x,w.origin.y,w.origin.time,w.hull,w.heading);
+                const float radius = w.spray.Sample(data.impulses[i][3],w.amplitude,wind,sprayDrops[i]);
+                if (radius <= 0.f || depth <= -radius) continue;
                 int lo[2]{}, hi[2]{15,15};
                 if (depth > radius)
                     for (int a = 0; a < 2; ++a)
@@ -106,8 +112,7 @@ namespace DxrReflections
                         lo[a] = int(std::clamp((1.f+center-extent)*8.f,0.f,16.f));
                         hi[a] = int(std::clamp((1.f+center+extent)*8.f+1.f,0.f,16.f))-1;
                     }
-                data.sprayMotion[i] = (w.origin.time & 65535u) << 16;
-                if (w.hull) data.sprayMotion[i] |= 32768u | (uint32_t((w.heading+3.141593f)*5215.f) & 32767u);
+                data.sprayRadius[i] = radius;
                 for (int v = lo[1]; v <= hi[1]; ++v)
                     for (int u = lo[0]; u <= hi[0]; ++u)
                     {

@@ -92,31 +92,23 @@ float4 WaterSpray(uint2 pixel, float limit, uint mask)
         float3 origin = src.xyz-EyePosition();
         float along = dot(origin,ray);
         float3 offset = origin-ray*along;
-        if (along < -3.0 || along > limit+3.0 || dot(offset,offset) > 9.0) continue;
+        float extent = sprayRadius[j>>2u][j&3u];
+        if (along < -extent || along > limit+extent || dot(offset,offset) > extent*extent) continue;
         --budget;
-        uint packed = sprayMotion[j>>2u][j&3u];
-        uint seed = Hash((packed>>16u) ^ asuint(src.x) ^ Hash(asuint(src.y)));
-        float heading = float(packed & 32767u)/5215.0-3.141593;
-        float power = saturate(ripplePower[j>>2u][j&3u]*10.0);
-        float t = src.w;
+        float radius = SprayDropRadius(src.w);
+        float invRadiusSq = rcp(radius*radius);
         [unroll] for (uint k = 0; k < 6u; ++k)
         {
-            float angle = Random(seed)*6.2831853;
-            if (packed & 32768u) angle = heading + ((k&1u) ? 1.0 : -1.0)*(1.3+angle*0.18);
-            float speed = 1.2+Random(seed)*1.8;
-            float height = (2.1+Random(seed)*2.1)*t*power-4.905*t*t;
-            if (height <= 0.0) continue;
-            float2 lateral = float2(cos(angle),sin(angle))*speed + waterWind.xy*0.25*saturate(waterWind.z);
-            float3 dropPos = origin+float3(lateral*t,height);
+            float4 drop = sprayDrops[j*6u+k];
+            if (drop.w <= 0.0) continue;
+            float3 dropPos = origin+drop.xyz;
             float depth = dot(dropPos,ray);
             if (depth <= 0.1 || depth >= limit) continue;
-            float radius = 0.026 + 0.075*t;
             float3 delta = dropPos-depth*ray;
-            float r2 = dot(delta,delta)/(radius*radius);
+            float r2 = dot(delta,delta)*invRadiusSq;
             if (r2 >= 1.0) continue;
             nearest = min(nearest,depth);
-            opacity += (1.0-r2)*power *
-                smoothstep(0.0,0.12,height)*(1.0-smoothstep(0.45,0.8,t));
+            opacity += (1.0-r2)*drop.w;
         }
     }
     float3 tint = max(0.0,ambientColor*ambientScale+sunColor*sunIntensity*saturate(sunDirection.z));

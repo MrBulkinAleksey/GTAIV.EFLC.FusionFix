@@ -110,7 +110,7 @@ cbuffer NeeGuides : register(b1)
     float4 rippleSources[32];
     float4 ripplePower[8];
     uint4 rippleCells[256];
-    uint4 sprayMotion[8];
+    float4 sprayRadius[8];
     uint4 passOptions; // sharp reflection layer, fast lighting, light hierarchy, optics/spray/LOD flags
     float4 lightNodes[256]; // min position / max power, max position / min inverse radius
     uint4 lightOrder[64];
@@ -139,6 +139,7 @@ cbuffer NeeGuides : register(b1)
     uint4 primaryShadowCells[2]; // one bit per coarse XY cell
     float4 waterBounce; // xy source offset per metre, z eye height above plane, w solar gain
     float4 verticalFinish; // min gloss, mask start, inverse mask width, peak gloss
+    float4 sprayDrops[192]; // six offsets and opacities per source
 };
 
 cbuffer Constants : register(b0)
@@ -311,16 +312,6 @@ void CountEvent(uint index)
         const uint lanes = WaveActiveCountBits(true);
         if (WaveIsFirstLane()) InterlockedAdd(workList[index], lanes);
     }
-}
-
-uint Hash(uint value)
-{
-    value ^= value >> 16;
-    value *= 0x7feb352du;
-    value ^= value >> 15;
-    value *= 0x846ca68bu;
-    value ^= value >> 16;
-    return value;
 }
 
 float Random(inout uint state)
