@@ -734,18 +734,7 @@ void FinishReflection(ReflectionJob job)
         float3 foregroundEmission = 0.0;
         if (combineEmission)
         {
-            if (hitDist < 0.0)
-            {
-                hitDist = emissionDistance;
-                // Keep the captured sky (including lamp glow) behind
-                // translucent exhaust. A facade in the map cannot stand
-                // in for sky, even when only one bilinear tap hits it.
-                [branch] if (emission.a > 0.0)
-                {
-                    float3 sky;
-                    radiance = EnvironmentSky(ray.Direction,sky) ? sky : SkyRadiance(ray.Direction);
-                }
-            }
+            if (hitDist < 0.0) hitDist = emissionDistance;
             if (emission.a <= 0.001 && emissionDistance < hitDist)
             {
                 hitDist = emissionDistance;
@@ -756,6 +745,7 @@ void FinishReflection(ReflectionJob job)
             sharp *= emission.a;
         }
         float paneDistance = 0.0;
+        bool useNativeSky = false;
         if ((hitDist > 0.0 || paint) && showLayers)
         {
             VehiclePane pane;
@@ -770,6 +760,18 @@ void FinishReflection(ReflectionJob job)
                 ThinPaneMask,paint,pane,separate ? emissionDistance : 0.0,sourceTint,true,motionThreshold);
             if (debugView == 8u && pane.t > 0.0 && (pane.weight > PaneBounceMin || any(through < 0.999)))
                 paneDistance = pane.t;
+            // On a miss there was no screen replay to subtract. Delay the
+            // sky lookup until the pane query distinguishes unattenuated
+            // glow from smoke, tinted transmission and secondary bounces.
+            [branch] if (openSky)
+            {
+                useNativeSky = CanOverlaySky(passOptions.w,openSky,emission.a,pane.t > 0.0 || any(through < 1.0));
+                if (!useNativeSky)
+                {
+                    float3 sky;
+                    radiance = (EnvironmentSky(ray.Direction,sky) ? sky : SkyRadiance(ray.Direction)) * emission.a;
+                }
+            }
             foregroundEmission *= separate ? sourceTint : through;
             foregroundEmission += PaneDiffuseLight(pane.diffuse,pane.t,emissionDistance,emission.a);
             sharp = sharp*through + max(0.0,foregroundEmission);
@@ -801,6 +803,9 @@ void FinishReflection(ReflectionJob job)
         // On open sky the transmitted background already includes air.
         radiance = ReflectionThroughAir(radiance,foregroundEmission,air.a,air.rgb,openSky);
         sharp *= air.a;
+        // Keep the real segment length through fog, then pass the
+        // additive radiance directly to the host without an opaque hit.
+        if (useNativeSky) hitDist = SkyGlow;
         // Keep the deterministic lobe separate from stochastic lighting.
         // Reconstruct checker holes per layer, then filter only the residual.
         if (passOptions.x && mirror && hitDist > 0.0 && !debugView && any(sharp > 0.0))
@@ -842,7 +847,7 @@ void FinishReflection(ReflectionJob job)
     if (passOptions.x && hitDist > 0.0 && SupportsSharpLayer(rough))
         mirrorLayer[id] = sharpWord;
     StoreTrace(id,float4(radiance,viewDepth),
-        float4(PackOctNormal(shading),hitDist,PackGuideRoughness(rough,movingHit,dynamicEmission != 0u)),motion);
+        float4(PackOctNormal(shading),hitDist,PackGuideRoughness(rough,movingHit,dynamicEmission != 0u || hitDist == SkyGlow)),motion);
 }
 
 [numthreads(8,8,1)]

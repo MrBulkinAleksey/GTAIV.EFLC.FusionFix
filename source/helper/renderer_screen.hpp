@@ -46,6 +46,9 @@ namespace RenderScene::DX12
         // Set only when glass still contains the last rendered result.
         // A rotating or cleared target needs a full refresh.
         bool glassHistoryAvailable = false;
+        // The host can composite additive RGB over its own sky on a
+        // negative-depth reflection miss. Other hosts receive a full hit.
+        bool additiveSky = false;
 
         bool Valid(bool traceReflections) const
         {

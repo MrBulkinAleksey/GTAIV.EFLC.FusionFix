@@ -2447,6 +2447,35 @@ TEST(reflected_smoke_resolves_the_original_resident_billboard_after_sorting)
     CHECK(resolve(2.f).rotation == 0);
 }
 
+TEST(native_sky_accepts_only_additive_layers_without_glass)
+{
+    using namespace DxrReflections;
+    CHECK(CanOverlaySky(AdditiveSkyOutput,true,1.f,false));
+    CHECK(!CanOverlaySky(0u,true,1.f,false));
+    CHECK(!CanOverlaySky(AdditiveSkyOutput,false,1.f,false));
+    CHECK(!CanOverlaySky(AdditiveSkyOutput,true,0.999f,false));
+    CHECK(!CanOverlaySky(AdditiveSkyOutput,true,1.f,true));
+    CHECK(EmissionHistory(TransientEmission));
+
+    // Mirror SSR.fx's premultiplied resolve for one channel. The HDR
+    // floor must preserve the contribution of mixed solid and sky taps.
+    for (float total : {0.25f,1.f,4.f})
+        for (float solid : {0.f,0.25f,1.f})
+            for (float surface : {0.f,1.f,32.f})
+                for (float glow : {0.f,0.01f,1.f,8.f})
+                {
+                    const float sum = total * (solid * surface + (1.f-solid) * glow);
+                    const float weight = std::max(total*solid,sum/32.f);
+                    const float alpha = weight/total;
+                    const float color = weight > 0.f ? sum/weight : 0.f;
+                    CHECK(alpha >= solid && alpha <= 1.f);
+                    CHECK(color <= 32.f);
+                    CHECK(std::abs(color*alpha - sum/total) < 1e-5f);
+                    if (glow == 0.f) CHECK(alpha == solid);
+                    if (solid == 0.f && glow <= 0.01f) CHECK(alpha < 0.001f);
+                }
+}
+
 TEST(transparent_sky_sprites_do_not_replace_the_background_or_double_fog)
 {
     using DxrReflections::InvisibleSkyLayer;

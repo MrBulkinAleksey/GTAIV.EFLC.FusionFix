@@ -1427,11 +1427,8 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss)
             float2 w = lerp(1.0 - oldF, oldF, corner);
             float dw = checkDepth ? saturate(1.0 - abs(sDepth - old.w) * invTol) : 1.0;
             float weight = sDepth > 0.0 ? w.x * w.y * dw : 0.0;
-            if (s.a > 0.0)
-            {
-                raySum += s.rgb * weight;
-                hitWeight += weight;
-            }
+            raySum += s.rgb * weight;
+            hitWeight += s.a > 0.0 ? weight : 0.0;
             coveredWeight += weight;
         }
     }
@@ -1464,11 +1461,8 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss)
                     if (sDepth <= 0.0)
                         continue;
                     float w = saturate(1.0 - abs(sDepth - old.w) * invTol);
-                    if (s.a > 0.0)
-                    {
-                        raySum += s.rgb * w;
-                        hitWeight += w;
-                    }
+                    raySum += s.rgb * w;
+                    hitWeight += s.a > 0.0 ? w : 0.0;
                     coveredWeight += w;
                 }
             }
@@ -1477,6 +1471,12 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss)
         // Reduce confidence in distant substitutes without darkening their radiance.
         confidence = rcp(1.0 + radius * 0.035);
     }
+    // Negative-depth RGB adds glow without blocking the cloud lookup.
+    // The host blends one colour and coverage. Calculate the minimum
+    // coverage for its 32-unit HDR ceiling once for the whole footprint.
+    // Solid taps are already capped at 32, so they cannot raise this floor
+    // above their accumulated weight on their own.
+    float glowWeight = max(raySum.r,max(raySum.g,raySum.b)) * (1.0 / 32.0);
     // Only negative-depth taps saw open sky. Keep untraced pixels and the clear
     // fraction of each cloud transparent for the game's environment reflection.
     [branch]
@@ -1505,6 +1505,7 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss)
             hitWeight += skyWeight * saturate(1.0 - cloud.a);
         }
     }
+    hitWeight = max(hitWeight,glowWeight);
     return coveredWeight > 0.0 && hitWeight > 0.0
         ? float4(raySum / hitWeight, saturate(confidence * hitWeight / coveredWeight))
         : 0.0;

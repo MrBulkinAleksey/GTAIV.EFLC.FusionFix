@@ -590,6 +590,16 @@ static DXR_SHARED const DXR_UINT StoreGlassDistance = 32768u; // optional in-pla
 
 static DXR_SHARED const DXR_UINT PartialReceiverMotion = 65536u;
 static DXR_SHARED const DXR_UINT HasCurrentSceneMotion = 131072u;
+static DXR_SHARED const DXR_UINT AdditiveSkyOutput = 262144u;
+
+// Guide Z is a positive hit distance, -1 for clear sky, or -2 for
+// transient glow over native sky. The latter never borrows lamp history.
+static DXR_SHARED const float SkyGlow = -2.f;
+
+DXR_SHARED bool CanOverlaySky(DXR_UINT options, bool openSky, float transmission, bool pane)
+{
+    return (options & AdditiveSkyOutput) && openSky && transmission == 1.f && !pane;
+}
 
 DXR_SHARED DXR_UINT CurrentInstanceMotion(DXR_UINT options, DXR_UINT kind)
 {

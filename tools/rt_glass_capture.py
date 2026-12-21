@@ -30,6 +30,7 @@ def main():
     rows = bytearray()
     covered = 0
     no_hit = 0
+    sky_glows = 0
     rgb_sum = [0.0, 0.0, 0.0]
     nonfinite = 0
     stamp = None
@@ -46,8 +47,10 @@ def main():
                 nonfinite += 1
             hit = valid and rgba[3] > 0.0
             missed = kind == "world" and valid and rgba[3] < 0.0
-            rows.append(255 if hit else 128 if missed else 0)
+            glow = missed and any(value > 0.0 for value in rgba[:3])
+            rows.append(255 if hit else 192 if glow else 128 if missed else 0)
             no_hit += missed
+            sky_glows += glow
             if hit:
                 covered += 1
                 for channel in range(3):
@@ -63,8 +66,8 @@ def main():
     print(f"{kind} reflection {width}x{height}" + (f", frame stamp {stamp}" if stamp is not None else ""))
     print(f"reflected hits (positive depth): {covered}/{total} ({100 * covered / total if total else 0:.2f}%), non-finite: {nonfinite}")
     if kind == "world":
-        print(f"no retained hit (negative depth): {no_hit}; untraced/empty pixels: {total - covered - no_hit - nonfinite}")
-        print("mask: white = hit, grey = no retained hit, black = empty or non-finite")
+        print(f"negative depth {no_hit}, including {sky_glows} sky glows, untraced/empty {total - covered - no_hit - nonfinite}")
+        print("White indicates a hit, light grey an additive glow, grey open sky and black empty or non-finite pixels.")
     if covered:
         print("mean RGB at positive-depth pixels:", *(f"{v / covered:.5g}" for v in rgb_sum))
     print(f"mask: {mask}")

@@ -160,7 +160,8 @@ namespace UpscalerProtocol
     // Optional ray-traced reflection textures at render size (ConfigureFlags::RayTracingReflections):
     // RtNormal     DXGI_FORMAT_B8G8R8A8_UNORM     _DEFERRED_GBUFFER_1_ packed world normals
     // RtSpecular   DXGI_FORMAT_B8G8R8A8_UNORM     _DEFERRED_GBUFFER_2_ specular intensity, gloss, AO
-    // RtReflection DXGI_FORMAT_R16G16B16A16_FLOAT written by the helper (HDR radiance, linear view depth)
+    // RtReflection DXGI_FORMAT_R16G16B16A16_FLOAT (HDR radiance, signed linear view depth)
+    // Negative depth keeps the native sky. Its RGB contains only additive light.
     // RtSsr        DXGI_FORMAT_R16G16B16A16_FLOAT half render size raw SSR trace (alpha = SSR hit confidence)
     // RtGlassReflection DXGI_FORMAT_R16G16B16A16_FLOAT half render size (HDR radiance, linear glass depth; frame stamp at 0,0)
     // RtEnvironment DXGI_FORMAT_R16G16B16A16_FLOAT fixed square paraboloid, RGB and radial depth

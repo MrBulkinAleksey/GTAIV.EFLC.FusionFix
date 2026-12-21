@@ -46,7 +46,7 @@ bool FillFromLattice(uint2 coord, int stride, float rough, float viewDepth,
     // bilinear weights at its four corners. Both read traced pixels only.
     const int2 base = int2(coord) & ~(stride - 1);
     const float2 f = float2(int2(coord) - base) / float(stride);
-    float3 sum = 0.0, sharpSum = 0.0;
+    float3 sum = 0.0, sharpSum = 0.0, glowSum = 0.0;
     float total = 0.0, hitSum = 0.0, hitWeight = 0.0, best = 0.0;
     float3 receiver = 0.0;
     if (preserve) receiver = UnpackOctNormal(normal);
@@ -87,9 +87,18 @@ bool FillFromLattice(uint2 coord, int stride, float rough, float viewDepth,
             hitSum += guide.z * weight;
             hitWeight += weight;
         }
+        else if (guide.z == SkyGlow) glowSum += value.rgb * weight;
     }
     if (total <= 0.0) return false;
     const bool hit = hitWeight * 2.0 >= total;
+    // A glow does not vote for solid geometry. Include clear neighbours
+    // in the denominator so a single faint tap cannot expand to a disc.
+    if (!hit && any(glowSum > 0.0))
+    {
+        outputReflection[coord] = float4(glowSum / total,viewDepth);
+        reflectionGuide[coord] = float4(normal,SkyGlow,PackGuideRoughness(rough,true,true));
+        return true;
+    }
     // Keep reflectionMotion read-only during Fill. Temporal consumes the
     // selected displacement before replacing this pixel with its geometry.
     [branch] if (hit && NeedsFilledMotion(rough,dynamicTap,transientTap))
@@ -218,7 +227,12 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 
     // A traced miss has no surface radiance to accumulate. Preserve its
     // signed guide for environment validation and resolve the sky in game.
-    if (current.a > 0.0 && guide.z < 0.0 && !transientHit)
+    if (current.a > 0.0 && guide.z == SkyGlow)
+    {
+        color.rgb = current.rgb;
+        geometry = float4(encodedNormal,current.a,TransientEmission);
+    }
+    else if (current.a > 0.0 && guide.z < 0.0 && !transientHit)
         geometry = float4(encodedNormal, current.a, guide.z);
     else if (current.a > 0.0)
     {
@@ -553,7 +567,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const bool miss = !(centre.a > 0.08);
     const bool exported = !miss && (flags & FlagHistoryValid) && ProjectsMirrorImage(guide.z,guide.w,overlay);
     const bool project = enhanced && !exported && (flags & FlagHistoryValid) && guide.w < ReflectionMotionRange &&
-        (miss ? guide.z < 0.0 : guide.z > 0.0);
+        (miss ? guide.z == -1.0 : guide.z > 0.0);
     // Temporal has consumed the displacement. Read it only for surface
     // motion, lens radiance or inspection, then export one final value.
     float4 displacement = 0.0;
@@ -581,8 +595,10 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     }
     if (miss)
     {
-        // Negative alpha is a traced sky miss, zero is untraced.
-        outputReflection[coord] = float4(0.0, 0.0, 0.0, -depthC);
+        // Negative depth preserves the host sky. RGB can add a transient
+        // glow, but never a reprojected surface from a previous frame.
+        const float3 glow = guide.z == SkyGlow ? clamp(centre.rgb,0.0,8.0) : 0.0;
+        outputReflection[coord] = float4(glow,-depthC);
         return;
     }
 

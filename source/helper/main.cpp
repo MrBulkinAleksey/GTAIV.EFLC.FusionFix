@@ -2720,6 +2720,7 @@ namespace
                 // Configure invalidates history before replacing this
                 // persistent UAV. CopyFromUav leaves its contents intact.
                 targets.glassHistoryAvailable = glass != nullptr;
+                targets.additiveSky = true;
                 const auto transition = [&](bool toUse)
                 {
                     device.Transition(cmd, toUse, {
