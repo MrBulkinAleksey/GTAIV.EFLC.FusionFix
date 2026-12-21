@@ -13,6 +13,7 @@ cbuffer Sizes : register(b0)
     uint2 previousSize;
     float2 inverseDepth; // reciprocal range and far plane
     row_major float3x4 previousXYW;
+    MotionWindow motionWindow;
 };
 Texture2D<float4> scene : register(t0);
 Texture2D<float> depth : register(t1);
@@ -97,7 +98,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const bool validMotion = MotionWithinViewport(receiver.x, receiver.y);
     const float2 centrePx = float2(p) + sampleOffset;
     const float2 previousPx = centrePx + receiver * float2(renderSize);
-    const bool receiverInside = validMotion && InsideRaster(previousPx.x, previousPx.y, renderSize.x, renderSize.y);
+    const bool receiverInside = validMotion && MotionVisible(previousPx.x, previousPx.y, motionWindow);
     const bool finiteMotion = all(isfinite(receiver));
     float2 mv = finiteMotion ? receiver : 0.0;
     float reactive = validMotion ? alpha : 1.0;
@@ -119,7 +120,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 // motion must have been visible before the camera moved.
                 const float2 borrowed = centrePx + foreground * float2(renderSize);
                 const int2 donor = source - p;
-                if (InputBorrowInside(borrowed.x, borrowed.y, donor.x, donor.y, renderSize.x, renderSize.y))
+                if (InputBorrowInside(borrowed.x, borrowed.y, donor.x, donor.y, motionWindow))
                     mv = foreground;
             }
             if (maskEdge)
@@ -134,8 +135,15 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     [branch] if (reflected && (needMasks || mixReflection))
         hit = reflection[p];
     const bool validHit = hit.w > 0.0 && all(isfinite(hit));
-    [branch] if (validHit && !masks && (features & InputTransparency))
-        mixReflection = AllowReflectionMotion(nearCount, thin, InputAlpha(p), receiverInside);
+    // FP16 storage can round an otherwise valid reflected vector past
+    // the edge. Keep its mask response but never steer motion off screen.
+    [branch] if (validHit && mixReflection)
+    {
+        const float2 oldHit = centrePx + hit.xy * float2(renderSize);
+        mixReflection = MotionWithinViewport(hit.x, hit.y) && MotionVisible(oldHit.x, oldHit.y, motionWindow);
+        [branch] if (mixReflection && !masks && (features & InputTransparency))
+            mixReflection = AllowReflectionMotion(nearCount, thin, InputAlpha(p), receiverInside);
+    }
     const float hitConfidence = saturate(hit.w);
     const bool maskReflection = masks && ReflectionCanRaiseMasks(hitConfidence, reactive, coverage);
     [branch] if (validHit && (maskReflection || mixReflection))

@@ -1885,10 +1885,41 @@ TEST(upscale_camera_pan_keeps_disocclusions_outside_history)
     CHECK(!visible(852.f, 533.f));
     CHECK(!visible(1.f, -0.01f));
     CHECK(!visible(std::numeric_limits<float>::quiet_NaN(), 1.f));
-    CHECK(!InputBorrowInside(0.5f, 20.f, -1, 0, 853u, 533u));
-    CHECK(!InputBorrowInside(-0.5f, 20.f, 1, 0, 853u, 533u));
-    CHECK(!InputBorrowInside(852.5f, 532.5f, 0, 1, 853u, 533u));
-    CHECK(InputBorrowInside(852.5f, 532.5f, -1, -1, 853u, 533u));
+    const auto full = PreviousMotionWindow(853u,533u,1.f,1.f,0.f,0.f);
+    CHECK(!InputBorrowInside(0.5f, 20.f, -1, 0, full));
+    CHECK(!InputBorrowInside(-0.5f, 20.f, 1, 0, full));
+    CHECK(!InputBorrowInside(852.5f, 532.5f, 0, 1, full));
+    CHECK(InputBorrowInside(852.5f, 532.5f, -1, -1, full));
+}
+
+TEST(upscale_donors_and_reflections_must_fit_the_previous_raster_after_jitter)
+{
+    using namespace UpscaleInput;
+    // At half resolution a previous 0.375 pixel offset excludes the
+    // last 0.75 pixels of the current render rectangle.
+    const auto reduced = PreviousMotionWindow(1280,800,0.5f,0.5f,0.375f,0.25f);
+    CHECK(MotionVisible(1279.f,799.25f,reduced));
+    CHECK(!MotionVisible(1279.25f,799.25f,reduced));
+    CHECK(!MotionVisible(1279.f,799.5f,reduced));
+    CHECK(!InputBorrowInside(1278.5f,799.f,1,0,reduced));
+    CHECK(!InputBorrowInside(1279.5f,799.f,-1,0,reduced));
+    CHECK(InputBorrowInside(1278.f,798.f,1,1,reduced));
+    // Keep both the camera and raster cuts for hosts with negative offsets.
+    const auto enlarged = PreviousMotionWindow(640,400,2.f,2.f,-0.5f,0.5f);
+    CHECK(!MotionVisible(0.125f,1.f,enlarged));
+    CHECK(MotionVisible(0.25f,0.f,enlarged));
+    CHECK(!MotionVisible(640.f,1.f,enlarged));
+    CHECK(!MotionVisible(1.f,399.75f,enlarged));
+    for (float scale : {0.5f,1.f,2.f})
+        for (float offset : {-0.75f,0.f,0.25f,0.75f})
+        {
+            const auto bounds = PreviousMotionWindow(640,400,scale,scale,offset,offset);
+            for (float x : {-0.5f,0.f,0.375f,1.f,638.5f,639.f,639.75f,640.f})
+            {
+                const float old = LightingHistoryPixel(x,scale,offset);
+                CHECK(MotionVisible(x,20.f,bounds) == RasterHistory::InsideHistoryAxis(old,640.f*scale,offset));
+            }
+        }
 }
 
 TEST(upscale_reflection_motion_ignores_depth_slope_but_preserves_silhouettes)

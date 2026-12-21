@@ -89,11 +89,32 @@ INPUT_SHARED float InputHighlightWeight(bool gatherAlpha, float coverage, float 
     return gatherAlpha && weight > reactive ? weight : 0.0f;
 }
 
-// Only borrow from visible neighbours during a camera pan.
-INPUT_SHARED bool InputBorrowInside(float x, float y, int dx, int dy, INPUT_UINT width, INPUT_UINT height)
+// All motion candidates are projected into unjittered current-grid pixels.
+// Intersect the previous camera and raster rectangles once per frame, with
+// the previous sample offset converted back to the current pixel scale.
+struct MotionWindow
 {
-    return InsideRaster(x, y, width, height) &&
-           InsideRaster(x + float(dx), y + float(dy), width, height);
+    float left, top, right, bottom;
+};
+
+#ifdef __cplusplus
+inline constexpr MotionWindow PreviousMotionWindow(unsigned width, unsigned height,
+    float scaleX, float scaleY, float offsetX, float offsetY)
+{
+    const float x = offsetX / scaleX, y = offsetY / scaleY;
+    return {x < 0.f ? -x : 0.f, y < 0.f ? -y : 0.f,
+        float(width) - (x > 0.f ? x : 0.f), float(height) - (y > 0.f ? y : 0.f)};
+}
+#endif
+
+INPUT_SHARED bool MotionVisible(float x, float y, MotionWindow bounds)
+{
+    return x >= bounds.left && y >= bounds.top && x < bounds.right && y < bounds.bottom;
+}
+
+INPUT_SHARED bool InputBorrowInside(float x, float y, int dx, int dy, MotionWindow bounds)
+{
+    return MotionVisible(x,y,bounds) && MotionVisible(x + float(dx),y + float(dy),bounds);
 }
 
 // A slight depth slope across the receiver is not a silhouette. Protect

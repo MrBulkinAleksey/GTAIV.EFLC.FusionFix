@@ -11,8 +11,9 @@ class UpscaleInputs
         float sampleOffset[2], previousOffset[2], previousScale[2];
         UINT previousWidth, previousHeight;
         RenderScene::LightingDepthProjection depth;
+        UpscaleInput::MotionWindow motionWindow;
     };
-    static_assert(sizeof(Constants) == 28 * sizeof(UINT));
+    static_assert(sizeof(Constants) == 32 * sizeof(UINT));
     static constexpr UINT SizeConstants = sizeof(Constants) / sizeof(UINT);
     static constexpr UINT SrvCount = 8, Count = SrvCount + 5;
     ComPtr<ID3D12RootSignature> root;
@@ -20,7 +21,8 @@ class UpscaleInputs
     ComPtr<ID3D12DescriptorHeap> heap;
     ComPtr<ID3D12Resource> motion, reactive, composition;
     ComPtr<ID3D12Resource> lighting[2];
-    uint64_t lastLitFrame = 0;
+    uint64_t lastFrame = 0;
+    bool lastLit = false;
     UINT unlitFrames = 0;
     struct ScratchRetry
     {
@@ -252,7 +254,7 @@ public:
         return true;
     }
 
-    void DiscardHistory() { lastLitFrame = 0; }
+    void DiscardHistory() { lastFrame = 0; }
 
     void Dispatch(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame, ID3D12Resource* reflected,
         bool spatial, const RenderScene::FrameData* view = nullptr)
@@ -277,8 +279,9 @@ public:
             RenderScene::LightingDepthProjection{};
         const bool store = depth.inverseRange > 0.f && EnsureLighting(d);
         if (!store) RetireLighting();
-        const bool reuse = store && view && !frame.reset && (view->Flags & RenderScene::ReflectionFlags::HistoryValid) &&
-            lastLitFrame && RenderScene::ConsecutiveFrames(lastLitFrame, frame.frameId);
+        // The motion window also applies to DLSS and motion-only FSR.
+        const bool adjacent = !spatial && !frame.reset && lastFrame && RenderScene::ConsecutiveFrames(lastFrame, frame.frameId);
+        const bool reuse = adjacent && lastLit && store && view && (view->Flags & RenderScene::ReflectionFlags::HistoryValid);
         const UINT lightingFeatures = UpscaleInput::LightingFeatures(lit, frame.reactive, store, reuse);
         const bool bindLit = (lightingFeatures & UpscaleInput::InputLighting) != 0;
         const UINT slot = UINT(frame.frameId & 1);
@@ -324,11 +327,13 @@ public:
         using namespace UpscaleInput;
         const UINT features = lightingFeatures | (frame.reactive ? InputTransparency : 0u) |
             (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u);
-        const float scaleX = reuse && lastWidth != frame.width ? float(lastWidth) / frame.width : 1.f;
-        const float scaleY = reuse && lastHeight != frame.height ? float(lastHeight) / frame.height : 1.f;
+        const float scaleX = adjacent && lastWidth != frame.width ? float(lastWidth) / frame.width : 1.f;
+        const float scaleY = adjacent && lastHeight != frame.height ? float(lastHeight) / frame.height : 1.f;
         const Constants constants{frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u,
             {0.5f - frame.rasterOffsetX,0.5f - frame.rasterOffsetY},
-            {lastRasterOffsetX,lastRasterOffsetY},{scaleX,scaleY},lastWidth,lastHeight,depth};
+            {lastRasterOffsetX,lastRasterOffsetY},{scaleX,scaleY},lastWidth,lastHeight,depth,
+            PreviousMotionWindow(frame.width, frame.height, scaleX, scaleY,
+                adjacent ? lastRasterOffsetX : 0.f, adjacent ? lastRasterOffsetY : 0.f)};
         cmd->SetComputeRoot32BitConstants(0, SizeConstants, &constants, 0);
         if (current) RenderScene::DX12::TransitionCompute(cmd, false, current);
         cmd->SetComputeRootDescriptorTable(1, gpu);
@@ -336,16 +341,14 @@ public:
         cmd->Dispatch(((spatial ? frame.outputWidth : frame.width) + 7) / 8,
             ((spatial ? frame.outputHeight : frame.height) + 7) / 8, 1);
         // The fallback replaces a discarded recording. Never reuse that frame.
-        lastLitFrame = store ? frame.frameId : 0;
-        if (current)
+        lastFrame = spatial ? 0 : frame.frameId;
+        lastLit = store;
+        if (!spatial)
         {
             lastWidth = frame.width;
             lastHeight = frame.height;
             lastRasterOffsetX = frame.rasterOffsetX;
             lastRasterOffsetY = frame.rasterOffsetY;
-        }
-        if (!spatial)
-        {
             frame.motion = motion.Get();
             frame.mask = reactive.Get();
             frame.composition = composition.Get();
