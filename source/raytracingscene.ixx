@@ -5068,6 +5068,7 @@ namespace
         {
             const auto& draw = spriteDraws[entry.index];
             const auto& s = draw.effect;
+            const bool reflect = Sprites::CanReflectBillboard(s.Flags);
             uint32_t billboard = 0;
             if (link.shared && billboardCount < Protocol::MaxBillboards)
             {
@@ -5078,11 +5079,11 @@ namespace
                 // An RGB-only or one-bit mask would turn soft smoke
                 // into a solid quad. Keep the analytic profile for those.
                 const auto format = draw.texture.format;
-                if (draw.hasSpriteUV && s.Opacity < 0.f && !(s.Flags & Protocol::BillboardFlags::Multiply) &&
+                if (reflect && draw.hasSpriteUV && s.Opacity < 0.f &&
                     (format == FmtDxt3 || format == FmtDxt5 || format == FmtA8R8G8B8))
                     billboard = idx + 1u;
             }
-            if ((s.Flags & Protocol::BillboardFlags::Triangle) || fx.Particles >= 56 || entry.distanceSquared > 60.f*60.f ||
+            if (!reflect || fx.Particles >= 56 || entry.distanceSquared > 60.f*60.f ||
                 covered(s.Position,0.01f*s.Radius*s.Radius,fx.Particles)) continue;
             Protocol::Sprite particle{};
             std::copy_n(s.Position,3,particle.Position);

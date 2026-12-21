@@ -27,6 +27,15 @@ namespace RenderScene::ReflectionSprites
         return true;
     }
 
+    // A sprite carries additive colour and a scalar transmission. A
+    // multiplicative draw needs its RGB texture and destination colour.
+    // Keep those draws and mesh faces in the full billboard list only.
+    constexpr bool CanReflectBillboard(uint32_t flags)
+    {
+        namespace B = BillboardFlags;
+        return !(flags & (B::Triangle | B::Multiply | B::MeshFace | B::MeshInstance));
+    }
+
     // Use a radial glow, a camera-facing ellipse or a pulled-forward flash.
     inline bool Add(FrameData& frame, const Sprite& sprite, float halfWidth = 0.f,
         float halfHeight = 0.f, float pull = 0.f)

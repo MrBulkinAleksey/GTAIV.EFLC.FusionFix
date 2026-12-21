@@ -2260,6 +2260,16 @@ TEST(dxr_motion_ignores_jitter_when_selecting_rays_and_weighting_history)
     CHECK(MotionFromRaster(2.f - shift, 0.9375f, 0.0625f) == 2.f);
 }
 
+TEST(multiplicative_draws_cannot_be_reflected_as_smoke)
+{
+    using RS::ReflectionSprites::CanReflectBillboard;
+    namespace B = RS::BillboardFlags;
+    CHECK(CanReflectBillboard(B::Lit | B::SoftDepth));
+    CHECK(CanReflectBillboard(B::Premultiplied | B::RequireTexture));
+    for (auto unsupported : {B::Multiply,B::Triangle,B::MeshFace,B::MeshInstance})
+        CHECK(!CanReflectBillboard(B::SoftDepth | B::RequireTexture | unsupported));
+}
+
 TEST(reflected_smoke_resolves_the_original_resident_billboard_after_sorting)
 {
     using DxrReflections::SpriteTexture;
@@ -2276,6 +2286,9 @@ TEST(reflected_smoke_resolves_the_original_resident_billboard_after_sorting)
     };
     const auto mapped = resolve(2.f);
     CHECK(mapped.slot == 17);
+    b.Flags = RS::BillboardFlags::Multiply | RS::BillboardFlags::RequireTexture;
+    CHECK(resolve(2.f).slot == 0);
+    b.Flags = 0;
     CHECK(mapped.uvMin == RS::PackHalf2(0.25f,0.f));
     CHECK(mapped.uvMax == RS::PackHalf2(0.5f,1.f));
     CHECK(mapped.rotation == RS::PackHalf2(1.f,0.f));

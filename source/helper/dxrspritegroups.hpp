@@ -20,8 +20,7 @@ namespace DxrReflections
             if (!(index >= 1.f && index <= float(count) && index <= float(RenderScene::MaxBillboards)) ||
                 index != float(uint32_t(index))) return {};
             const auto& b = draws[uint32_t(index)-1];
-            namespace B = RenderScene::BillboardFlags;
-            if (!(b.Opacity < 0.f) || (b.Flags & (B::Triangle | B::Multiply | B::MeshFace | B::MeshInstance)) ||
+            if (!(b.Opacity < 0.f) || !RenderScene::ReflectionSprites::CanReflectBillboard(b.Flags) ||
                 !b.TextureSlot || b.TextureSlot > RenderScene::MaxBindlessTextures || !resident(b.TextureSlot) ||
                 !std::isfinite(b.Rotation)) return {};
             for (int i=0; i<2; ++i)
