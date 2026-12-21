@@ -1842,16 +1842,16 @@ TEST(scene_transmission_keeps_geometry_and_animates_control_channels)
             for (size_t cursor=0; cursor<r.geometry;)
             {
                 RS::Geometry mesh{};
-                CHECK(r.geometry - cursor >= sizeof(mesh));
-                std::memcpy(&mesh,packet->GeometryData+cursor,sizeof(mesh));
-                cursor += sizeof(mesh);
-                const auto payload = RS::GeometryPayload(mesh);
-                CHECK(payload <= r.geometry - cursor);
-                cursor += static_cast<size_t>(payload);
+                const uint8_t* data = nullptr;
+                const bool valid = RS::ReadGeometry(*packet,cursor,mesh,data);
+                CHECK(valid);
+                if (!valid) break;
                 if (!(mesh.Flags & RS::GeometryFlags::Emissive)) continue;
                 ++panels;
                 CHECK(mesh.Id == items[4].Id || mesh.Id == items[5].Id);
-                CHECK(mesh.Flags & RS::GeometryFlags::HasColors);
+                const bool colored = (mesh.Flags & RS::GeometryFlags::HasColors) != 0;
+                CHECK(colored);
+                if (!colored) continue;
                 const auto* colors = packet->GeometryData+cursor-4*mesh.Vertices;
                 for (uint32_t j=0; j<mesh.Vertices; ++j)
                     CHECK(colors[j*4+3] == (mesh.Id == items[5].Id ? 1 : 0));
