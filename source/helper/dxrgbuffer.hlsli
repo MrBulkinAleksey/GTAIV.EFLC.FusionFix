@@ -128,7 +128,8 @@ float ReceiverDiffuse(uint finish)
 
 uint2 LightingPixel(uint2 cell)
 {
-    return min(cell * 2u + uint2(frame & 1u, (frame >> 1) & 1u), renderSize - 1u);
+    return uint2(LightingSampleAxis(cell.x,renderSize.x,frame),
+                 LightingSampleAxis(cell.y,renderSize.y,frame >> 1u));
 }
 
 uint SurfaceIndex(uint2 p)
@@ -163,11 +164,10 @@ bool HasLightingReceivers()
         ((flags & FlagLocalShadows) && (passOptions.w & LocalShadowPass)) || HasIndirectReceivers();
 }
 
-uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 host, out float distanceToEye)
+uint SelectReceiver(uint2 p, bool sharedMask, bool lighting, out float3 relative, out float3 host, out float distanceToEye)
 {
     relative = host = 0.0;
     distanceToEye = 0.0;
-    const bool lighting = HasLightingReceivers() && all(p == LightingPixel(p >> 1u));
     float4 spec = 0.0;
     float bound = 0.0;
     bool candidate = false;
@@ -294,13 +294,14 @@ uint PatchReceiver(uint2 p, uint patchIndex, float3 relative, float3 host)
     return LightSurface | (witness & 0x3fffffu);
 }
 
-uint ResolveVisibility(uint2 p, uint2 nominal, bool inside, bool sharedMask, out uint2 material)
+uint ResolveVisibility(uint2 p, uint2 nominal, bool inside, bool sharedMask, bool owner, out uint2 material)
 {
     float3 relative = 0.0, host = 0.0;
     float distanceToEye = 0.0;
     uint request = 0u;
-    if (inside) request = SelectReceiver(p,sharedMask,relative,host,distanceToEye);
-    const bool share = HasLightingReceivers() && !debugView;
+    const bool lighting = HasLightingReceivers();
+    if (inside) request = SelectReceiver(p,sharedMask,lighting && owner,relative,host,distanceToEye);
+    const bool share = lighting && !debugView;
     const bool capture = (passOptions.w & HasReceiverMaterials) != 0u;
     // A clamped odd edge still owns the initialisation of its patch,
     // but cannot stand in for a witness outside the original viewport.

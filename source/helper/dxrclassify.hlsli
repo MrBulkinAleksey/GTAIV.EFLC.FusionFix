@@ -125,17 +125,21 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
             InterlockedAdd(workList[76],renderSize.x * renderSize.y - ReceiverCells(renderSize.x,renderSize.y));
     }
     const uint2 p = min(nominal,renderSize - 1u);
+    const bool owner = (passOptions.w & HasSurfaceDispatch) && all(p == LightingPixel(p >> 1u));
     uint2 material;
-    uint receiver = ResolveVisibility(p,nominal,inside,sharedMask,material);
-    if (inside) rasterSurfaces[SurfaceIndex(p)] = receiver;
+    uint receiver = ResolveVisibility(p,nominal,inside,sharedMask,owner,material);
     if ((passOptions.w & HasReceiverMaterials) && (receiver & LightSurface))
     {
         uint index = ReceiverIndex(p >> 1u);
         receiverMaterials[index] = material.x;
         receiverMaterials[index + ReceiverCells(renderSize.x,renderSize.y)] = material.y;
     }
-    // Uniform exit. Direct trace and lighting still consume the same buffer.
-    if (!reflections || !(flags & FlagTiles)) return;
+    // Direct tracing and the compact lighting-only dispatch visit every entry.
+    if (!reflections || !(flags & FlagTiles))
+    {
+        if (inside) rasterSurfaces[SurfaceIndex(p)] = receiver;
+        return;
+    }
     uint tileFlags = 0u;
     if (inside && (receiver & ReflectSurface))
     {
@@ -158,6 +162,9 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
         const bool allowCoarse = (flags & FlagAdaptive) && !(qualityFlags & DisableSparseSampling);
         workList[AgeAddress(group.xy)] = NextTileState(priorTileState,frame,occupied,trackAge,allowCoarse);
     }
+    // Trace only visits listed tiles. Elsewhere only the rotating lighting
+    // owner can be read, even when it must overwrite a stale hit with zero.
+    if (inside && ((occupied & 1u) || owner)) rasterSurfaces[SurfaceIndex(p)] = receiver;
     if (occupied & 1u)
     {
         if (lane == 0)

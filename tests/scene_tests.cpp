@@ -3608,6 +3608,20 @@ TEST(scene_lighting_classification_preserves_phase_witnesses_and_odd_edges)
                             CHECK(samples[index] == ~0u);
                             samples[index] = SurfaceWord(x,y,w,true);
                         }
+                // An inactive 8x8 reflection tile writes only the lighting
+                // owners. They must match the compact dispatch even when
+                // an odd edge moves the owner outside the first 16 lanes.
+                unsigned writes = 0;
+                for (unsigned y = 0; y < h; ++y)
+                    for (unsigned x = 0; x < w; ++x)
+                    {
+                        if (x != LightingSampleAxis(x/2,w,phase) ||
+                            y != LightingSampleAxis(y/2,h,phase >> 1u)) continue;
+                        const unsigned cell = SurfaceWord(x,y,w,false);
+                        CHECK(cell < samples.size() && samples[cell] == SurfaceWord(x,y,w,true));
+                        ++writes;
+                    }
+                CHECK(writes == samples.size());
                 unsigned index = 0;
                 for (unsigned y = 0; y < h; y += 2)
                     for (unsigned x = 0; x < w; x += 2)

@@ -239,6 +239,7 @@ static DXR_SHARED const DXR_UINT LocalShadowPass = 128u;
 static DXR_SHARED const DXR_UINT HasReceiverMotion = 256u;
 static DXR_SHARED const DXR_UINT HasStorefrontEmission = 512u;
 static DXR_SHARED const DXR_UINT HasLocalShadowHistory = 1024u;
+static DXR_SHARED const DXR_UINT HasSurfaceDispatch = 2048u;
 
 // Keep each structured UAV stride identical in C++ and HLSL.
 #ifdef __cplusplus
@@ -558,6 +559,14 @@ DXR_SHARED DXR_UINT ClassifyLightingPixel(DXR_UINT lane, DXR_UINT phase)
     const DXR_UINT x = (owner & 7u) + ((lane & 1u) << 3u);
     const DXR_UINT y = (owner >> 3u) + ((lane & 2u) << 2u);
     return x + y * 16u;
+}
+
+// The final cell has one sample on an odd axis, regardless of phase.
+// Use the same coordinate for sparse writes and all lighting reads.
+DXR_SHARED DXR_UINT LightingSampleAxis(DXR_UINT cell, DXR_UINT extent, DXR_UINT phase)
+{
+    DXR_UINT samplePixel = cell * 2u + (phase & 1u);
+    return samplePixel < extent ? samplePixel : extent - 1u;
 }
 
 DXR_SHARED DXR_UINT ClassifyPatch(DXR_UINT x, DXR_UINT y)
