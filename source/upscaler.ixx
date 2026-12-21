@@ -753,7 +753,7 @@ namespace
             VkCommandPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
             poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
             poolInfo.queueFamilyIndex = queueFamily;
-            if (vk.vkCreateCommandPool(device, &poolInfo, nullptr, &pool) != VK_SUCCESS)
+            if (!CopyOk(vk.vkCreateCommandPool(device, &poolInfo, nullptr, &pool), "vkCreateCommandPool"))
                 return false;
 
             VkCommandBuffer buffers[SlotCount]{};
@@ -761,7 +761,7 @@ namespace
             allocate.commandPool = pool;
             allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             allocate.commandBufferCount = SlotCount;
-            if (vk.vkAllocateCommandBuffers(device, &allocate, buffers) != VK_SUCCESS)
+            if (!CopyOk(vk.vkAllocateCommandBuffers(device, &allocate, buffers), "vkAllocateCommandBuffers"))
                 return false;
 
             for (uint32_t i = 0; i < SlotCount; ++i)
@@ -770,7 +770,7 @@ namespace
                 s.command = buffers[i];
                 s.query = i * 2;
                 VkFenceCreateInfo fenceInfo{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-                if (vk.vkCreateFence(device, &fenceInfo, nullptr, &s.fence) != VK_SUCCESS)
+                if (!CopyOk(vk.vkCreateFence(device, &fenceInfo, nullptr, &s.fence), "vkCreateFence"))
                     return false;
             }
             return true;
@@ -831,8 +831,8 @@ namespace
             info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             if (auto vr = vk.vkCreateImage(device, &info, nullptr, &target.image); vr != VK_SUCCESS)
             {
-                Log("import: vkCreateImage %d", vr);
-                return false;
+                target.image = VK_NULL_HANDLE;
+                return CopyOk(vr, "vkCreateImage");
             }
             target.format = format;
             target.extent = info.extent;
@@ -845,11 +845,9 @@ namespace
             if (!wine)
             {
                 VkMemoryWin32HandlePropertiesKHR handleProperties{ VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR };
-                if (auto vr = vk.vkGetMemoryWin32HandlePropertiesKHR(device, handleType, handle, &handleProperties); vr != VK_SUCCESS)
-                {
-                    Log("import: vkGetMemoryWin32HandlePropertiesKHR %d", vr);
+                if (!CopyOk(vk.vkGetMemoryWin32HandlePropertiesKHR(device, handleType, handle, &handleProperties),
+                        "vkGetMemoryWin32HandlePropertiesKHR"))
                     return false;
-                }
                 types &= handleProperties.memoryTypeBits;
             }
 
@@ -886,16 +884,24 @@ namespace
             allocate.memoryTypeIndex = typeIndex;
             if (auto vr = vk.vkAllocateMemory(device, &allocate, nullptr, &target.memory); vr != VK_SUCCESS)
             {
+                target.memory = VK_NULL_HANDLE;
                 Log("import: vkAllocateMemory %d (size %llu, type %u)", vr, static_cast<unsigned long long>(allocate.allocationSize), allocate.memoryTypeIndex);
-                return false;
+                return CopyOk(vr, "vkAllocateMemory");
             }
 
-            if (auto vr = vk.vkBindImageMemory(device, target.image, target.memory, 0); vr != VK_SUCCESS)
-            {
-                Log("import: vkBindImageMemory %d", vr);
-                return false;
-            }
-            return true;
+            return CopyOk(vk.vkBindImageMemory(device, target.image, target.memory, 0), "vkBindImageMemory");
+        }
+
+        bool CreateTimelineSemaphore(VkSemaphore& semaphore, const VkExportSemaphoreCreateInfo* exportInfo = nullptr)
+        {
+            VkSemaphoreTypeCreateInfo type{ VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
+            type.pNext = exportInfo;
+            type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            VkSemaphoreCreateInfo info{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+            info.pNext = &type;
+            if (CopyOk(vk.vkCreateSemaphore(device, &info, nullptr, &semaphore), "vkCreateSemaphore")) return true;
+            semaphore = VK_NULL_HANDLE;
+            return false;
         }
 
         // A timeline semaphore of the game, its handle duplicated into the helper
@@ -903,27 +909,19 @@ namespace
         {
             VkExportSemaphoreCreateInfo exportInfo{ VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO };
             exportInfo.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-            VkSemaphoreTypeCreateInfo type{ VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
-            type.pNext = &exportInfo;
-            type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-            VkSemaphoreCreateInfo info{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-            info.pNext = &type;
-            if (auto vr = vk.vkCreateSemaphore(device, &info, nullptr, &semaphore); vr != VK_SUCCESS)
-            {
-                Log("game fence: vkCreateSemaphore %d", vr);
-                semaphore = VK_NULL_HANDLE;
-                return false;
-            }
+            if (!CreateTimelineSemaphore(semaphore, &exportInfo)) return false;
 
             HANDLE handle = nullptr;
             VkSemaphoreGetWin32HandleInfoKHR get{ VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR };
             get.semaphore = semaphore;
             get.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
             HANDLE duplicate = nullptr;
-            if (auto vr = vk.vkGetSemaphoreWin32HandleKHR(device, &get, &handle); vr != VK_SUCCESS || !handle ||
+            if (!CopyOk(vk.vkGetSemaphoreWin32HandleKHR(device, &get, &handle), "vkGetSemaphoreWin32HandleKHR"))
+                return false;
+            if (!handle ||
                 !DuplicateHandle(GetCurrentProcess(), handle, helperProcess, &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE))
             {
-                Log("game fence: the semaphore could not be shared (%d, handle %p)", vr, handle);
+                Log("game fence: the semaphore could not be shared (handle %p)", handle);
                 return false;
             }
             target = reinterpret_cast<uint64_t>(duplicate);
@@ -945,22 +943,12 @@ namespace
         // A D3D12 fence of the helper as a timeline semaphore
         bool ImportFence(VkSemaphore& semaphore, HANDLE handle)
         {
-            if (!handle)
-                return false;
-            VkSemaphoreTypeCreateInfo type{ VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
-            type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-            VkSemaphoreCreateInfo info{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-            info.pNext = &type;
-            if (vk.vkCreateSemaphore(device, &info, nullptr, &semaphore) != VK_SUCCESS)
-            {
-                semaphore = VK_NULL_HANDLE;
-                return false;
-            }
+            if (!handle || !CreateTimelineSemaphore(semaphore)) return false;
             VkImportSemaphoreWin32HandleInfoKHR import{ VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR };
             import.semaphore = semaphore;
             import.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
             import.handle = handle;
-            return vk.vkImportSemaphoreWin32HandleKHR(device, &import) == VK_SUCCESS;
+            return CopyOk(vk.vkImportSemaphoreWin32HandleKHR(device, &import), "vkImportSemaphoreWin32HandleKHR");
         }
 
         // Evaluate released the previous imports before the helper's Configure
@@ -1015,20 +1003,22 @@ namespace
             return true;
         }
 
-        void BeginCopyTiming(Slot& s)
+        // Timing is optional. Only a lost device must abort the transfer.
+        bool BeginCopyTiming(Slot& s)
         {
             s.timed = false;
-            if (!Timing::enabled || !timestampMask || timestampMs <= 0) return;
+            if (!Timing::enabled || !timestampMask || timestampMs <= 0) return true;
             if (!copyQueries)
             {
                 VkQueryPoolCreateInfo info{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
                 info.queryType = VK_QUERY_TYPE_TIMESTAMP;
                 info.queryCount = static_cast<uint32_t>(2 * slots.size());
-                if (vk.vkCreateQueryPool(device, &info, nullptr, &copyQueries) != VK_SUCCESS)
+                const auto result = vk.vkCreateQueryPool(device, &info, nullptr, &copyQueries);
+                if (result != VK_SUCCESS)
                 {
                     copyQueries = VK_NULL_HANDLE;
                     timestampMask = 0;
-                    return;
+                    return result != VK_ERROR_DEVICE_LOST || CopyOk(result, "vkCreateQueryPool");
                 }
             }
             s.timed = true;
@@ -1037,6 +1027,7 @@ namespace
             s.textures=0;
             vk.vkCmdResetQueryPool(s.command, copyQueries, s.query, 2);
             vk.vkCmdWriteTimestamp(s.command, VK_PIPELINE_STAGE_TRANSFER_BIT, copyQueries, s.query);
+            return true;
         }
 
         void CountCopy(Slot& s,size_t i)
@@ -1048,13 +1039,15 @@ namespace
             s.textures|=1u<<i;
         }
 
-        void ReadCopyTiming(Slot& s)
+        bool ReadCopyTiming(Slot& s)
         {
-            if (!s.timed) return;
+            if (!s.timed) return true;
             s.timed = false;
             uint64_t ticks[2]{};
-            if (vk.vkGetQueryPoolResults(device, copyQueries, s.query, 2, sizeof(ticks), ticks, sizeof(uint64_t),
-                VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+            const auto result = vk.vkGetQueryPoolResults(device, copyQueries, s.query, 2, sizeof(ticks), ticks,
+                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+            if (result != VK_SUCCESS)
+                return result != VK_ERROR_DEVICE_LOST || CopyOk(result, "vkGetQueryPoolResults", s.waitValue, s.signalValue, &s);
             const uint32_t i = s.direction;
             const double duration = double((ticks[1] - ticks[0]) & timestampMask) * timestampMs;
             copyMs[i] += duration;
@@ -1067,8 +1060,11 @@ namespace
                     const VkCalibratedTimestampInfoEXT domains[]={
                         {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT,nullptr,VK_TIME_DOMAIN_DEVICE_EXT},
                         {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT,nullptr,VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT}};
-                    if (vk.vkGetCalibratedTimestampsEXT(device,2,domains,clock,&deviation)!=VK_SUCCESS)
-                        clock[1]=0;
+                    const auto calibration = vk.vkGetCalibratedTimestampsEXT(device, 2, domains, clock, &deviation);
+                    if (calibration == VK_ERROR_DEVICE_LOST)
+                        return CopyOk(calibration, "vkGetCalibratedTimestampsEXT", s.waitValue, s.signalValue, &s);
+                    if (calibration != VK_SUCCESS)
+                        clock[0] = clock[1] = deviation = 0;
                 }
 #endif
                 Log("DXVK copy_id=%llu direction=%u copy_ms=%.6f start_tick=%llu end_tick=%llu tick_ns=%.9f mask=%llu gpu_ref=%llu qpc_ref=%llu deviation_ns=%llu bytes=%llu textures=%u",
@@ -1080,6 +1076,7 @@ namespace
                 copyCount[i] = 0;
                 copyMs[i] = 0;
             }
+            return true;
         }
 
         bool Acquire(Slot& s, bool wait = true)
@@ -1094,9 +1091,8 @@ namespace
             }
             if (!CopyOk(vk.vkResetFences(device, 1, &s.fence), "vkResetFences", s.waitValue, s.signalValue, &s))
                 return false;
-            ReadCopyTiming(s);
             s.submitted = false;
-            return true;
+            return ReadCopyTiming(s);
         }
 
         VkCommandBuffer BeginCopy(CopyKind direction)
@@ -1110,8 +1106,7 @@ namespace
                 !CopyOk(vk.vkBeginCommandBuffer(s.command, &begin), "vkBeginCommandBuffer"))
                 return VK_NULL_HANDLE;
             s.direction = direction;
-            BeginCopyTiming(s);
-            return s.command;
+            return BeginCopyTiming(s) ? s.command : VK_NULL_HANDLE;
         }
 
         bool SubmitCopy(Slot& s, const TrackedCopies& targets, VkSemaphore waitSemaphore, uint64_t waitValue, uint64_t signalValue)
@@ -2239,6 +2234,9 @@ namespace
         configuredWindow = reinterpret_cast<HWND>(shared.PresentWindow);
         if (shared.ConfigureBackend != Protocol::Backend::None && bridge->PrepareGameFence(shared, helper.process))
             shared.Flags |= Protocol::ConfigureFlags::GameFence;
+        // A failed export can fall back to CPU synchronization only on
+        // a live device. Shutdown closes any handles duplicated into the helper.
+        if (dxvkBridge.deviceLost) return;
         configureStart = GetTickCount64();
         configuring = true;
         helper.Post(Protocol::Command::Configure);
@@ -2307,7 +2305,8 @@ namespace
             Log("AMD's frame generation swap chain could not be set up: the helper paces the frames itself");
         if (!bridge->Import(shared, configuredMaxWidth, configuredMaxHeight, outputWidth, outputHeight))
         {
-            if (flags & Protocol::ConfigureFlags::RayTracingReflections) dxrRetry.Failed(GetTickCount64());
+            if (!dxvkBridge.deviceLost && (flags & Protocol::ConfigureFlags::RayTracingReflections))
+                dxrRetry.Failed(GetTickCount64());
             Log("Configure %ux%u -> %ux%u: the shared resources could not be imported", configuredMaxWidth, configuredMaxHeight, outputWidth, outputHeight);
             ScheduleRetry();
             return;
@@ -2486,6 +2485,8 @@ export namespace Upscaler
             // DXVK or D3D9on12: the D3D9 runtime itself can't share its textures with D3D12
             if (dxvkBridge.Init(device))
                 bridge = &dxvkBridge;
+            else if (IsDxvkDeviceLost())
+                return;
             else if (d3d12Bridge.Init(device))
                 bridge = &d3d12Bridge;
             else
