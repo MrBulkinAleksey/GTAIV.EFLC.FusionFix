@@ -332,6 +332,7 @@ TEST(scene_pose_batch_shares_only_identical_palette_bytes)
     {
         CHECK(plan.jobs[0].copy && !plan.jobs[1].copy && plan.jobs[2].copy);
         CHECK(plan.jobs[0].offset == 0 && plan.jobs[1].offset == 0 && plan.jobs[2].offset == 3*48);
+        CHECK(plan.jobs[0].scratchOffset == 0 && plan.jobs[1].scratchOffset == 512 && plan.jobs[2].scratchOffset == 1024);
         CHECK(plan.scratchBytes == 1024+257);
     }
 }

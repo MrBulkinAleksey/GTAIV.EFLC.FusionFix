@@ -816,6 +816,12 @@ namespace DxrScene
         };
         std::vector<EmitterInput> emitterInputs;
         unsigned emitterRebuilds = 0, emitterHits = 0;
+        // Committed bind and posed buffers keep their addresses for all
+        // skinning dispatches and refits of the same dynamic mesh.
+        struct SkinAddresses
+        {
+            D3D12_GPU_VIRTUAL_ADDRESS bind, posed;
+        };
         struct Bottom : PoseState
         {
             float bounds[2][3]{};
@@ -885,6 +891,7 @@ namespace DxrScene
             uint32_t vertices = 0;
             uint32_t indices = 0;
             std::vector<EmitterTriangle> emitters;
+            SkinAddresses skin{};
             ComPtr<ID3D12Resource> vertexBuffer;
             D3D12_RESOURCE_STATES vertexState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             ComPtr<ID3D12Resource> indexBuffer;
@@ -1989,7 +1996,8 @@ namespace DxrScene
 
         struct SkinDispatch
         {
-            ID3D12Resource *input, *output;
+            SkinAddresses skin;
+            ID3D12Resource* output;
             D3D12_GPU_VIRTUAL_ADDRESS palette;
             uint32_t vertices, indices, bones, flags;
             D3D12_RESOURCE_STATES before;
@@ -2039,11 +2047,17 @@ namespace DxrScene
                 for (size_t i = 0; i < count; ++i)
                 {
                     const auto& job = jobs[i];
-                    list->SetComputeRootShaderResourceView(0, job.input->GetGPUVirtualAddress());
-                    list->SetComputeRootShaderResourceView(1, job.palette);
-                    list->SetComputeRootUnorderedAccessView(2, job.output->GetGPUVirtualAddress());
-                    const uint32_t counts[]{job.vertices,job.indices,job.bones,job.flags};
-                    list->SetComputeRoot32BitConstants(3, 4, counts, 0);
+                    // Faces consumes the posed output and bind data. With one
+                    // job all arguments survive the pipeline change and barrier.
+                    if (!phase || count > 1)
+                    {
+                        list->SetComputeRootShaderResourceView(0, job.skin.bind);
+                        if (!phase && (!i || job.palette != jobs[i-1].palette))
+                            list->SetComputeRootShaderResourceView(1, job.palette);
+                        list->SetComputeRootUnorderedAccessView(2, job.skin.posed);
+                        const uint32_t counts[]{job.vertices,job.indices,job.bones,job.flags};
+                        list->SetComputeRoot32BitConstants(3, 4, counts, 0);
+                    }
                     list->Dispatch(((phase ? job.indices / 3 : job.vertices) + 63) / 64, 1, 1);
                 }
             }
@@ -2352,11 +2366,11 @@ namespace DxrScene
                 if (persistentIb) persistentIb->SetName(L"DxrDynBindIb");
                 list->CopyBufferRegion(persistentIb.Get(), 0, upload.buffer, upload.offset, bindBytes);
                 Transition(persistentIb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                const SkinDispatch bind{persistentIb.Get(),persistentVb.Get(),upload.Address()+paletteOffset,
-                    mesh.Vertices,mesh.Indices,(mesh.Flags & Protocol::GeometryFlags::Deform) ? 0u : mesh.Reserved,poseFlags,D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-                vertexState = SkinBatch(&bind,1);
                 inputs->VertexBuffer.StartAddress = persistentVb->GetGPUVirtualAddress();
                 inputs->IndexBuffer = persistentIb->GetGPUVirtualAddress();
+                const SkinDispatch bind{{inputs->IndexBuffer,inputs->VertexBuffer.StartAddress},persistentVb.Get(),upload.Address()+paletteOffset,
+                    mesh.Vertices,mesh.Indices,(mesh.Flags & Protocol::GeometryFlags::Deform) ? 0u : mesh.Reserved,poseFlags,D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                vertexState = SkinBatch(&bind,1);
             }
             else
             {
@@ -2466,6 +2480,7 @@ namespace DxrScene
             }
             entry.vertices = mesh.Vertices;
             entry.indices = mesh.Indices;
+            if (dynamic) entry.skin = {inputs->IndexBuffer,inputs->VertexBuffer.StartAddress};
             entry.vertexBuffer = std::move(persistentVb);
             entry.vertexState = vertexState;
             entry.indexBuffer = std::move(persistentIb);
@@ -2484,7 +2499,7 @@ namespace DxrScene
             return true;
         }
 
-        void UpdateBottom(Bottom& bottom, uint64_t& dynScratchCursor)
+        void UpdateBottom(Bottom& bottom, D3D12_GPU_VIRTUAL_ADDRESS scratchStart)
         {
             constexpr UINT PositionSize = 3 * sizeof(float);
             bottom.refitFrame = shared->Frame.FrameIndex;
@@ -2494,14 +2509,12 @@ namespace DxrScene
                 bottom.cutout ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
             geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
             geometry.Triangles.VertexCount = bottom.vertices;
-            geometry.Triangles.VertexBuffer.StartAddress = bottom.vertexBuffer->GetGPUVirtualAddress();
+            geometry.Triangles.VertexBuffer.StartAddress = bottom.skin.posed;
             geometry.Triangles.VertexBuffer.StrideInBytes = PositionSize;
             geometry.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
             geometry.Triangles.IndexCount = bottom.indices;
-            geometry.Triangles.IndexBuffer = bottom.indexBuffer->GetGPUVirtualAddress();
+            geometry.Triangles.IndexBuffer = bottom.skin.bind;
 
-            const uint64_t scratchOffset = (dynScratchCursor + 255) & ~uint64_t(255);
-            dynScratchCursor = scratchOffset + bottom.updateScratchBytes;
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
             build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
             build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
@@ -2512,7 +2525,7 @@ namespace DxrScene
             build.Inputs.pGeometryDescs = &geometry;
             build.SourceAccelerationStructureData = bottom.address;
             build.DestAccelerationStructureData = bottom.address;
-            build.ScratchAccelerationStructureData = dynamicScratch->GetGPUVirtualAddress() + scratchOffset;
+            build.ScratchAccelerationStructureData = scratchStart;
             list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
         }
 
@@ -3169,7 +3182,6 @@ namespace DxrScene
                 }
 
             uint8_t* dynMapped = nullptr;
-            uint64_t dynScratchCursor = 0;
             if (totalDynUploadBytes > 0)
             {
                 if (!dynamicUpload || totalDynUploadBytes > dynamicUploadCapacity)
@@ -3198,12 +3210,13 @@ namespace DxrScene
             rejectedMeshes = 0;
             skinDispatches.clear();
             const auto poseBase = poses.jobs.empty() ? 0 : dynamicUpload->GetGPUVirtualAddress();
+            const auto scratchBase = poses.jobs.empty() ? 0 : dynamicScratch->GetGPUVirtualAddress();
             for (const auto& job : poses.jobs)
             {
                 auto& bottom = *job.target;
                 if (job.copy) std::memcpy(dynMapped + job.offset,job.palette,job.bones * 48u);
                 else sharedPaletteBytes += job.bones * 48u;
-                skinDispatches.push_back({bottom.indexBuffer.Get(),bottom.vertexBuffer.Get(),
+                skinDispatches.push_back({bottom.skin,bottom.vertexBuffer.Get(),
                     poseBase+job.offset,bottom.vertices,bottom.indices,
                     job.deform ? 0u : job.bones,bottom.poseFlags | Bottom::Refit,bottom.vertexState});
             }
@@ -3215,7 +3228,7 @@ namespace DxrScene
                 const auto& job = poses.jobs[i];
                 auto& bottom = *job.target;
                 bottom.vertexState = batch ? batchState : SkinBatch(&skinDispatches[i],1);
-                UpdateBottom(bottom,dynScratchCursor);
+                UpdateBottom(bottom,scratchBase + job.scratchOffset);
                 bottom.pose.assign(job.palette,job.palette + job.bones * 48u);
                 bottom.deform = job.deform;
                 updatedBottoms.push_back(&bottom);

@@ -363,8 +363,8 @@ namespace DxrScene
             const uint8_t* palette;
             uint32_t bones;
             bool deform;
-            uint64_t offset = 0;
             bool copy = true;
+            uint64_t offset = 0, scratchOffset = 0;
         };
         std::vector<Job> jobs;
         uint64_t uploadBytes = 0, scratchBytes = 0;
@@ -416,8 +416,9 @@ namespace DxrScene
                     dst.offset = share ? jobs[count-1].offset : uploadBytes;
                     dst.copy = !share;
                     if (!share) uploadBytes += size;
+                    dst.scratchOffset = (scratchBytes + 255) & ~uint64_t(255);
+                    scratchBytes = dst.scratchOffset + mesh.updateScratchBytes;
                     ++count;
-                    scratchBytes = ((scratchBytes + 255) & ~uint64_t(255)) + mesh.updateScratchBytes;
                 }
             }
             jobs.resize(count);
