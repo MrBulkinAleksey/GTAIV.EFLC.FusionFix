@@ -28,6 +28,7 @@
 #include "helper/dxrlightinggrid.hlsli"
 #include "helper/dxrlightbudget.hpp"
 #include "helper/dxrlighthistory.hpp"
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -351,6 +352,24 @@ TEST(lighting_history_matches_rotating_pixel_centres_and_odd_edges)
                 previous = centre;
             }
         }
+}
+
+TEST(upscale_highlight_culling_preserves_the_full_reactive_mask)
+{
+    using namespace UpscaleInput;
+    CHECK(InputHighlightWeight(false,1.f,0.f) == 0.f);
+    CHECK(InputHighlightWeight(true,1.f,0.5f) == 0.f);
+    CHECK(InputHighlightWeight(true,1.f,0.25f) == 0.5f);
+    for (float alpha : {0.f,0.1f,0.5f,1.f})
+        for (float coverage : {alpha,0.25f,0.5f,1.f})
+            for (float reactive : {alpha,0.25f,0.75f,1.f})
+                for (float peak : {0.f,0.5f,1.f})
+                {
+                    if (reactive < alpha || coverage < alpha) continue;
+                    const float full = peak * std::max(alpha, coverage * 0.5f);
+                    const float culled = peak * InputHighlightWeight(true, coverage, reactive);
+                    CHECK(std::max(reactive,full) == std::max(reactive,culled));
+                }
 }
 
 TEST(upscale_reflection_motion_ignores_depth_slope_but_preserves_silhouettes)

@@ -97,31 +97,13 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     [branch] if (dilate || (masks && nearCount > 0))
     {
         const float2 foreground = velocity[source];
-        const float separation = length((mv - foreground) * float2(renderSize));
         if (all(abs(foreground) < 1.0))
         {
-            if (dilate && (separation > 0.5 || !validMotion)) mv = foreground;
-            reactive = max(reactive, (thin ? 0.18 : 0.45) * smoothstep(0.5, 5.0, separation));
-        }
-    }
-    const bool lit = (features & InputLighting) != 0;
-    float3 rgb = 0.0;
-    [branch] if (lit || gatherAlpha) rgb = max(scene[p].rgb,0.0);
-    if (lit)
-    {
-        // Compare the signed lighting contribution on the same receiver.
-        // Store 1-z so half precision retains detail near the far plane.
-        const float3 luma = float3(0.2126, 0.7152, 0.0722);
-        const float delta = dot(max(litScene[p].rgb, 0.0) - rgb, luma) / (0.12 + dot(rgb, luma));
-        const float light = isfinite(delta) ? clamp(delta, -1.0, 4.0) : 0.0;
-        currentLighting[p] = float2(light, 1.0 - z);
-        const float2 old = float2(p) + 0.5 + receiver * float2(renderSize) + jitterDelta;
-        if ((features & InputLightingHistory) && validMotion && all(isfinite(old)) && all(old >= 0.0) && all(old < float2(renderSize)))
-        {
-            const float2 prior = previousLighting[int2(old)];
-            const float confidence = 1.0 - smoothstep(tolerance, 2.0 * tolerance, abs(prior.y - (1.0 - z)));
-            const float change = abs(light - prior.x) / (1.0 + max(abs(light), abs(prior.x)));
-            reactive = max(reactive, confidence * 0.75 * smoothstep(0.04, 0.5, change));
+            const float2 offset = (mv - foreground) * float2(renderSize);
+            const float distanceSq = dot(offset, offset);
+            if (dilate && (distanceSq > 0.25 || !validMotion)) mv = foreground;
+            if (masks)
+                reactive = max(reactive, (thin ? 0.18 : 0.45) * smoothstep(0.5, 5.0, sqrt(distanceSq)));
         }
     }
     const bool mixReflection = AllowReflectionMotion(nearCount,thin,alpha,validMotion);
@@ -144,11 +126,31 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 mv = lerp(mv, hit.xy, 0.35 * weight);
         }
     }
+    const bool lit = (features & InputLighting) != 0;
+    const float highlight = InputHighlightWeight(gatherAlpha, coverage, reactive);
+    float3 rgb = 0.0;
+    [branch] if (lit || highlight > 0.0) rgb = max(scene[p].rgb,0.0);
+    if (lit)
+    {
+        // Compare the signed lighting contribution on the same receiver.
+        // Store 1-z so half precision retains detail near the far plane.
+        const float3 luma = float3(0.2126, 0.7152, 0.0722);
+        const float delta = dot(max(litScene[p].rgb, 0.0) - rgb, luma) / (0.12 + dot(rgb, luma));
+        const float light = isfinite(delta) ? clamp(delta, -1.0, 4.0) : 0.0;
+        currentLighting[p] = float2(light, 1.0 - z);
+        const float2 old = float2(p) + 0.5 + receiver * float2(renderSize) + jitterDelta;
+        if ((features & InputLightingHistory) && validMotion && all(isfinite(old)) && all(old >= 0.0) && all(old < float2(renderSize)))
+        {
+            const float2 prior = previousLighting[int2(old)];
+            const float confidence = 1.0 - smoothstep(tolerance, 2.0 * tolerance, abs(prior.y - (1.0 - z)));
+            const float change = abs(light - prior.x) / (1.0 + max(abs(light), abs(prior.x)));
+            reactive = max(reactive, confidence * 0.75 * smoothstep(0.04, 0.5, change));
+        }
+    }
     motionOut[p] = all(isfinite(mv)) ? clamp(mv, -1.0, 1.0) : 0.0;
     if (masks)
     {
-        if (gatherAlpha)
-            reactive = max(reactive, saturate(Peak(rgb) - 1.0) * max(alpha, coverage * 0.5));
+        reactive = max(reactive, saturate(Peak(rgb) - 1.0) * highlight);
         reactiveOut[p] = saturate(reactive);
         compositionOut[p] = saturate(coverage);
     }

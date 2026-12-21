@@ -28,6 +28,14 @@ INPUT_SHARED bool InputForeground(float candidate, float depth, float tolerance)
     return candidate > 0.0f && candidate < depth-tolerance;
 }
 
+// Reactive starts at alpha and only grows. Even a saturated HDR peak
+// cannot raise it unless half the neighbourhood coverage exceeds it.
+INPUT_SHARED float InputHighlightWeight(bool gatherAlpha, float coverage, float reactive)
+{
+    float weight = coverage * 0.5f;
+    return gatherAlpha && weight > reactive ? weight : 0.0f;
+}
+
 // A slight depth slope across the receiver is not a silhouette. Protect
 // actual foreground edges, thin objects and transparent receivers.
 INPUT_SHARED bool AllowReflectionMotion(int nearCount, bool thin, float alpha, bool validMotion)
