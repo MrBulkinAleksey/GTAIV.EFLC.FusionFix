@@ -1077,14 +1077,15 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float wetOnly, rawDepth, gloss;
     if (SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss) <= 0.0) return 0.0;
     float3 C = ReconstructViewPos(vPos, DecodeDepth(rawDepth));
-    if (C.z > 35.0) return 0.0;
+    float dist = length(C);
+    if (dist >= 35.0) return 0.0;
     float3 n = ReceiverNormal(uv, C);
     // Average decoded normals on the same smooth panel. Packed low bits
     // cannot be interpolated before decoding, especially at half resolution.
     [branch] if (fUseGBufferNormals > 0.0)
     {
         float3 sum = n * 2.0;
-        int taps = fFineReflections > 0.0 && dot(C,C) < 144.0 ? 8 : 4;
+        int taps = fFineReflections > 0.0 && dist < 12.0 ? 8 : 4;
         [loop] for (int k = 0; k < taps; ++k)
         {
             float2 axis = k < 2 ? float2(1,0) : k < 4 ? float2(0,1) : k < 6 ? float2(1,1) : float2(1,-1);
@@ -1098,7 +1099,10 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         n = normalize(sum);
     }
     float3 dir = reflect(normalize(C), n);
-    float3 start = C + n * 0.025;
+    // Match the default smooth paint ray in dxrtrace.hlsli. A fixed
+    // offset places the windscreen edge at different pixels as we move.
+    float bias = lerp(0.022, 0.06, smoothstep(2.0, 12.0, dist));
+    float3 start = C + n * max(bias, 0.003 * dist);
     bool cameraOnly;
     float4 receiver = HistoryClip(C);
     float2 motion = TemporalHistoryUV(uv, receiver, cameraOnly) - HistoryUV(receiver);
@@ -1108,9 +1112,12 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float last = 0.0, lastGap = 0.0, bestT = 0.0, bestGap = 1e5;
     float2 bracket = 0.0, gaps = 0.0;
     bool lastValid = false;
+    // Hybrid panes can bypass SSR temporal filtering. Keep their samples
+    // stable even on the first frame after a cut.
+    bool accumulate = fTemporalBlend > 0.0 && fUseRayReflections < 0.5;
     // A pane edge may cut a step before a sign change. Move the interior
     // samples across frames so coverage doesn't snap to fixed distance bands.
-    float phase = fTemporalBlend > 0.0 && fStepJitter > 0.0 && any(vec2NoiseOffset != 0.0)
+    float phase = accumulate && fStepJitter > 0.0 && any(vec2NoiseOffset != 0.0)
         ? PixelJitter(vPos + vec2NoiseOffset) - 0.5 : 0.0;
     [loop] [fastopt]
     for (int i = 1; i <= 24; ++i)
@@ -1194,7 +1201,7 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float4 colour = FilterPane(pos,refined.w + bestGap,tolerance);
     // Temporal accumulation integrates partial coverage at the silhouette.
     float coverage = colour.a * (1.0 - smoothstep(0.5 * tolerance,tolerance,abs(bestGap)));
-    float threshold = fTemporalBlend > 0.0 ? PixelJitter(vPos.yx + vec2NoiseOffset) : 0.5;
+    float threshold = accumulate ? PixelJitter(vPos.yx + vec2NoiseOffset) : 0.5;
     if (coverage <= threshold) return 0.0;
     return float4(clamp(colour.rgb / max(colour.a,0.001),0.0,HISTORY_CLAMP), bestT);
 }
@@ -1203,6 +1210,10 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 // tell those pixels by one read of its target instead of the depth, specular and, in the rain,
 // normal reads of SSRSurfaceWeight each. Both targets are half float, so it stays negative.
 static const float4 kNoSurface = -1.0;
+// A replay sees the pane from the camera. Keep its RGB as a fallback,
+// but leave the paint pixel available for a ray from the actual receiver.
+// The raw trace is point sampled. Only the helper's skip mask is resized.
+static const float kPaneFallback = -0.25;
 
 bool NoSurface(float4 trace)
 {
@@ -1234,8 +1245,11 @@ TraceOutput SSRTrace_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
         if (pane.a > 0.0 && (hit.z <= 0.0 || pane.a < hit.w * fMaxDistance))
         {
             // Yellow distinguishes forward glass from both opaque depth classes.
-            o.colour = float4(fDebugMode > 2.5 && fDebugMode < 3.5 ? float3(1,1,0) : pane.rgb, 1.0);
-            o.distance = pane.a / fMaxDistance;
+            bool debugPane = fDebugMode > 2.5 && fDebugMode < 3.5;
+            bool hybrid = fUseRayReflections > 0.5 && !debugPane;
+            o.colour = float4(debugPane ? float3(1,1,0) : pane.rgb, hybrid ? kPaneFallback : 1.0);
+            // The helper filters the reflected image using its own hit motion.
+            o.distance = hybrid ? 0.0 : pane.a / fMaxDistance;
             return o;
         }
     }
@@ -1262,7 +1276,7 @@ static const float kFallbackBelow = 0.1;
 float4 SSRFallback_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
     float4 trace = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
-    if (NoSurface(trace) || trace.a >= kFallbackBelow)
+    if (trace.a < 0.0 || trace.a >= kFallbackBelow)
         return 0.0;
     float z = LinearDepth(uv);
     float weight = 0.0;
@@ -1288,7 +1302,7 @@ float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
     float4 own = tex2Dlod(SSRFallbackTex, float4(uv, 0, 0));
     float4 trace = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
-    if (own.a >= max(fFallback, fNeighbourFill) * 0.99 || NoSurface(trace) || trace.a >= kFallbackBelow)
+    if (own.a >= max(fFallback, fNeighbourFill) * 0.99 || trace.a < 0.0 || trace.a >= kFallbackBelow)
         return own;
     float2x2 turn = FillTurn(vPos);
     static const float2 taps[8] =
@@ -1485,6 +1499,12 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
             dxr.a *= nearWeight;
         }
     }
+    // A pane replay already contains the transmitted scene. Blend complete
+    // colours by reprojection confidence, keeping the replay on disocclusion.
+    // Leave headroom for vehicle lens emission above the ordinary sample cap.
+    dxr.rgb = clamp(dxr.rgb, 0.0, 32.0);
+    if (r.a == kPaneFallback)
+        r = float4(lerp(r.rgb, dxr.rgb, dxr.a), 1.0);
     float screenFill = lerp(1.0, mask.x, saturate(dxr.a));
     [branch]
     if (screenFill > 0.0 && max(fFallback, fNeighbourFill) > 0.0 && r.a < kFallbackBelow)
@@ -1498,10 +1518,6 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     [branch]
     if (dxr.a > 0.0 && r.a < 1.0)
     {
-        // The helper caps ordinary samples at 8 before reprojection.
-        // Leave headroom for the original vehicle lens emission.
-        dxr.rgb = clamp(dxr.rgb, 0.0, 32.0);
-
         // Match the helper's 0.85 skip threshold without a step in the DXR weight.
         float fill = dxr.a * (1.0 - r.a) * (1.0 - smoothstep(0.60, 0.85, r.a));
         float a = r.a + fill;
@@ -1763,7 +1779,7 @@ float DenoiseWeight(float2 tap, float2 offset, float centreZ)
 float4 SSRDenoise_PS(float2 uv : TEXCOORD0) : COLOR0
 {
     // The point sampler holds the original trace for both SSR modes.
-    // Its negative alpha already encodes the depth, gloss and wetness test.
+    // The non-receiver sentinel already encodes the depth, gloss and wetness test.
     float confidence = 0.0;
     [branch]
     if (fDenoiseSSROnly > 0.0)

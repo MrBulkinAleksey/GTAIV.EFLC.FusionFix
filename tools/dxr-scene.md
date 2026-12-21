@@ -264,7 +264,7 @@ Face a parked car from just above the bonnet in first person. Keep a bright buil
 
 - With SSR and SSRCarWindows enabled, SSR debug view 3 marks hits on replayed glass in yellow. The placement report includes the number of successful glass replays. The ASI and the three forward vehglass shaders must come from the same package.
 - With SSR off and RT Reflections on, the nearest vehicle pane can reflect one additional ray. Check the visible cabin through tinted glass, including when the background is sky.
-- With both enabled, the captured pane takes priority over a more distant opaque hit. Check the edges in motion and after cutting the camera. The SSR lookup estimates pane motion from the paint, which can differ between moving vehicles.
+- With both enabled, the replay blocks more distant opaque SSR hits but leaves DXR active. A valid DXR sample sees the pane from the paint. The camera replay fills missing reprojection coverage. Check the edges in motion and after cutting the camera, including windows on a different moving vehicle. Debug view 3 still marks the replay candidate in yellow before resolve.
 
 Both paths limit pane intersections to five metres from the reflecting paint on nearby vehicles. Check `Vehicle glass replay` with **Ctrl+Shift+F10**. Local SSR requests a replay after a successful trace. The first marked window draw then allocates one render-size RGBA16F target. A cut, resize or switch from helper tracing can leave one frame without a matching replay. Watch for old window silhouettes during that transition. The helper can retain an earlier allocation for fallback. Switching off SSR or `SSRCarWindows` frees it.
 

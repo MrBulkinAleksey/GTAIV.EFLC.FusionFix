@@ -8,7 +8,8 @@ bool IsSsrSkipped(uint2 coord)
         return false;
     const int2 maxP = int2(min(uint2(ssrW, ssrH), max(renderSize / 2u, 1u))) - 1;
     const int2 p = min(int2(coord >> 1), maxP);
-    // Raw SSRTrace_PS alpha: -1 = no surface, 0 = miss, 0..1 = SSR hit confidence.
+    // Raw SSRTrace_PS alpha is -1 for no surface, -0.25 for a pane replay
+    // awaiting DXR, zero for a miss and positive for SSR hit confidence.
     // Skip DXR only where SSR has a solid hit (>= 0.85) both here and across the 4 half-res
     // cardinal neighbours (~2 full-res px margin) so SSR/DXR boundaries and small camera motion
     // stay seamless without 1-frame holes.
