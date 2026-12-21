@@ -474,7 +474,7 @@ Turn off both depth of field and sun shafts and close the map before checking th
 
 ### D3D9 effect startup
 
-The plugin packages the source and stock FXO bytecode for nine effects. CI compares the built ASI resources with the input files. Check `PostFx.Shaders` on first launch for embedded bytecode timings as each effect loads. Optional effects can load later. A compiler failure should log diagnostics without opening a dialog.
+The plugin packages the source and stock FXO bytecode for nine effects. CI compares the built ASI resources with the input files. For SSR and clouds it also checks signed constants moved into scalar break_ge loop limits in the packaged SM3 code. A negative limit can silently skip the entire march even after a successful FXC build. Check `PostFx.Shaders` on first launch for embedded bytecode timings as each effect loads. Optional effects can load later. A compiler failure should log diagnostics without opening a dialog.
 
 Change a compile-time setting such as `SSRSteps = 48` and restart twice. The first run should compile the custom variant if absent. The second should read it from `FusionFixShaderCache`. Only a matching `.fxcache` header, size and payload checksum allow a disk hit. Earlier raw `.fxo` files cannot supply a custom variant. Restore the default to check embedded loading again.
 

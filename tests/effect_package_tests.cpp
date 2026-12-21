@@ -12,6 +12,124 @@
 #include <iterator>
 #include <string>
 
+static DWORD RegisterType(DWORD token)
+{
+    return ((token & D3DSP_REGTYPE_MASK) >> D3DSP_REGTYPE_SHIFT) |
+           ((token & D3DSP_REGTYPE_MASK2) >> D3DSP_REGTYPE_SHIFT2);
+}
+
+static DWORD OperandCount(DWORD token)
+{
+    return (token & D3DSI_OPCODE_MASK) == D3DSIO_COMMENT
+        ? (token & D3DSI_COMMENTSIZE_MASK) >> D3DSI_COMMENTSIZE_SHIFT
+        : (token & D3DSI_INSTLENGTH_MASK) >> D3DSI_INSTLENGTH_SHIFT;
+}
+
+// FXC can select the wrong sign when a fastopt loop limit shares a
+// constant with another expression. Match only a scalar mov immediately
+// consumed as the upper bound of a break_ge, including the register lane.
+struct MarchBounds
+{
+    const DWORD* definitions[224]{};
+    const DWORD* move = nullptr;
+    unsigned checked = 0;
+
+    bool Observe(DWORD instruction, const DWORD* args, DWORD count)
+    {
+        const auto opcode = instruction & D3DSI_OPCODE_MASK;
+        const auto* previous = move;
+        move = nullptr;
+        if (opcode == D3DSIO_DEF && count == 5 && RegisterType(args[0]) == D3DSPR_CONST)
+        {
+            const DWORD index = args[0] & D3DSP_REGNUM_MASK;
+            if (index < std::size(definitions)) definitions[index] = args + 1;
+        }
+        if (opcode == D3DSIO_MOV && count == 2 && RegisterType(args[0]) == D3DSPR_TEMP &&
+            RegisterType(args[1]) == D3DSPR_CONST)
+            move = args;
+
+        // SM3 comparison control 3 is GE. The right operand must be
+        // exactly the value written by the preceding instruction.
+        if (!previous || opcode != D3DSIO_BREAKC || count != 2 || ((instruction >> 16) & 7) != 3)
+            return true;
+        const DWORD reg = args[1];
+        const DWORD lane = (reg >> 16) & 3;
+        if (RegisterType(reg) != D3DSPR_TEMP || (reg & D3DSP_SRCMOD_MASK) ||
+            (reg & D3DSP_REGNUM_MASK) != (previous[0] & D3DSP_REGNUM_MASK) ||
+            (previous[0] & D3DSP_WRITEMASK_ALL) != (D3DSP_WRITEMASK_0 << lane))
+            return true;
+
+        const DWORD source = previous[1], index = source & D3DSP_REGNUM_MASK;
+        const DWORD modifier = source & D3DSP_SRCMOD_MASK;
+        if (index >= std::size(definitions) || !definitions[index] ||
+            (modifier != D3DSPSM_NONE && modifier != D3DSPSM_NEG)) return true;
+        const DWORD component = (source >> (16 + 2 * lane)) & 3;
+        float value;
+        std::memcpy(&value, definitions[index] + component, sizeof(value));
+        ++checked;
+        return (modifier == D3DSPSM_NEG ? -value : value) > 0.f;
+    }
+};
+
+static bool CheckMarchBounds(const std::string& effect, const char* name)
+{
+    if (effect.empty() || effect.size() % sizeof(DWORD)) return false;
+    std::vector<DWORD> words(effect.size() / sizeof(DWORD));
+    std::memcpy(words.data(), effect.data(), effect.size());
+    unsigned checked = 0;
+    for (size_t start = 0; start + 2 < words.size(); ++start)
+    {
+        // The CTAB comment contains a second copy of the shader version.
+        if (words[start] != D3DPS_VERSION(3, 0) || (words[start + 1] & D3DSI_OPCODE_MASK) != D3DSIO_COMMENT)
+            continue;
+        MarchBounds bounds;
+        size_t i = start + 1;
+        for (;;)
+        {
+            if (i == words.size()) return false;
+            const DWORD token = words[i++];
+            if ((token & D3DSI_OPCODE_MASK) == D3DSIO_END) break;
+            const DWORD count = OperandCount(token);
+            if (count > words.size() - i) return false;
+            if (!bounds.Observe(token, words.data() + i, count))
+            {
+                std::printf("%s has a nonpositive loop limit at byte %zu\n", name, (i - 1) * sizeof(DWORD));
+                return false;
+            }
+            i += count;
+        }
+        checked += bounds.checked;
+        start = i - 1;
+    }
+    std::printf("%s checked %u compiled march limits\n", name, checked);
+    return checked != 0;
+}
+
+TEST(fxc_loop_guard_follows_the_signed_scalar_consumed_by_break_ge)
+{
+    // def c63, -192, 5, 0, 0
+    // mov r6.w, -c63.x
+    // break_ge r3.w, r6.w
+    const DWORD definition[]{0xa00f003f,0xc3400000,0x40a00000,0,0};
+    DWORD move[]{0x80080006,0xa100003f};
+    const DWORD operands[]{0x80ff0003,0x80ff0006};
+    MarchBounds bounds;
+    CHECK(bounds.Observe(D3DSIO_DEF, definition, 5));
+    const auto observe = [&](DWORD source) {
+        move[1] = source;
+        CHECK(bounds.Observe(D3DSIO_MOV, move, 2));
+        return bounds.Observe(0x0203002d, operands, 2);
+    };
+    CHECK(observe(0xa100003f));  // -(-192)
+    CHECK(observe(0xa055003f));  // 5
+    CHECK(!observe(0xa155003f)); // -5
+    CHECK(!observe(0xa0aa003f)); // zero
+    CHECK(bounds.checked == 4);
+    move[0] = 0x80040006;       // r6.z, not the compared lane
+    CHECK(observe(0xa155003f));
+    CHECK(bounds.checked == 4);
+}
+
 // Read the SM3 resources used by the game. Count static texture instructions
 // per sampler, including those guarded by runtime branches.
 static bool PixelPass(HMODULE plugin, int id, std::initializer_list<DWORD> channels,
@@ -28,11 +146,6 @@ static bool PixelPass(HMODULE plugin, int id, std::initializer_list<DWORD> chann
 
     DWORD writes[4]{}, samples[16]{};
     if (channels.size() > 4 || reads.size() > 16) return false;
-    auto registerType = [](DWORD token)
-    {
-        return ((token & D3DSP_REGTYPE_MASK) >> D3DSP_REGTYPE_SHIFT) |
-               ((token & D3DSP_REGTYPE_MASK2) >> D3DSP_REGTYPE_SHIFT2);
-    };
     for (size_t i = 1; i < shader.size();)
     {
         const DWORD token = shader[i++];
@@ -56,9 +169,7 @@ static bool PixelPass(HMODULE plugin, int id, std::initializer_list<DWORD> chann
             }
             return matched;
         }
-        const DWORD count = op == D3DSIO_COMMENT
-            ? (token & D3DSI_COMMENTSIZE_MASK) >> D3DSI_COMMENTSIZE_SHIFT
-            : (token & D3DSI_INSTLENGTH_MASK) >> D3DSI_INSTLENGTH_SHIFT;
+        const DWORD count = OperandCount(token);
         if (count > shader.size() - i) return false;
         // These full-screen passes must overwrite their destinations without a clear.
         if (op == D3DSIO_TEXKILL) return false;
@@ -67,7 +178,7 @@ static bool PixelPass(HMODULE plugin, int id, std::initializer_list<DWORD> chann
         if (op == D3DSIO_TEX || op == D3DSIO_TEXLDD || op == D3DSIO_TEXLDL)
         {
             // Destination, coordinates, sampler, then optional gradients.
-            if (count < 3 || registerType(shader[i + 2]) != D3DSPR_SAMPLER) return false;
+            if (count < 3 || RegisterType(shader[i + 2]) != D3DSPR_SAMPLER) return false;
             const DWORD sampler = shader[i + 2] & D3DSP_REGNUM_MASK;
             if (sampler >= 16) return false;
             ++samples[sampler];
@@ -75,7 +186,7 @@ static bool PixelPass(HMODULE plugin, int id, std::initializer_list<DWORD> chann
         if (op != D3DSIO_COMMENT && op != D3DSIO_DCL && count)
         {
             const DWORD dst = shader[i];
-            if (registerType(dst) == D3DSPR_COLOROUT)
+            if (RegisterType(dst) == D3DSPR_COLOROUT)
             {
                 const DWORD slot = dst & D3DSP_REGNUM_MASK;
                 if (slot >= 4) return false;
@@ -116,7 +227,12 @@ TEST(packaged_effects_match_their_source_and_default_bytecode)
             const auto loaded = info ? LoadResource(plugin, info) : nullptr;
             const auto bytes = loaded ? LockResource(loaded) : nullptr;
             if (bytes && !expected.empty() && SizeofResource(plugin, info) == expected.size() &&
-                std::memcmp(bytes, expected.data(), expected.size()) == 0) return true;
+                std::memcmp(bytes, expected.data(), expected.size()) == 0)
+            {
+                if ((effect.id == 136 || effect.id == 138) && std::strcmp(extension, ".fxo") == 0)
+                    return CheckMarchBounds(expected, effect.name);
+                return true;
+            }
             std::printf("Missing or stale resource %d (%s)\n", effect.id, file.c_str());
             return false;
         };
