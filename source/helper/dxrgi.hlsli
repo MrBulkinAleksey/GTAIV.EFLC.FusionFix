@@ -139,8 +139,8 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
         uint candidates = budgetPressure > 0.5 ? 1u : (extended && budgetPressure < 0.25 ? 3u : 2u);
         // Spend reconnection tests on noisy receivers. Uninitialised history,
         // disocclusions and large movements keep the pressure-based policy.
-        if (!(qualityFlags & DisableAdaptiveGI) && passOptions.y && (flags & FlagAdaptive) &&
-            all(center == int2(cell)) && prior.speed < 1.5)
+        [branch] if (!(qualityFlags & DisableAdaptiveGI) && HasShortLightingHistory() && (flags & FlagAdaptive) &&
+            UseGiVariance(all(center == int2(cell)),prior.speed,prior.nearest.x))
         {
             uint originalCandidates = candidates;
             float4 moments = oldFastLighting[cell];
@@ -158,7 +158,7 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
             if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
             float agreement = prior.nearest.x;
             [branch] if (j != 0u) agreement = MatchLightingSurface(tap,prior.depth,n).x;
-            if (!(agreement >= 0.95)) continue;
+            if (!CompatibleGiSurface(agreement)) continue;
             int2 a = tap * int2(4,2);
             uint tag = oldGiReservoirs[a + int2(3,0)];
             uint count = min(tag >> 24u, j == 0 ? 4u : 1u);

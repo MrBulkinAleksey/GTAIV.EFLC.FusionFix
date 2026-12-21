@@ -664,6 +664,18 @@ TEST(reflection_filter_loads_the_entire_kernel_for_each_spatial_lane)
         }
 }
 
+TEST(adaptive_gi_uses_variance_only_on_the_matching_receiver)
+{
+    using DxrReflections::UseGiVariance;
+    CHECK(!UseGiVariance(true,0.f,-2.f)); // rejected depth
+    CHECK(!UseGiVariance(true,0.f,0.949f));
+    CHECK(!UseGiVariance(true,0.f,std::numeric_limits<float>::quiet_NaN()));
+    CHECK(UseGiVariance(true,0.f,0.95f));
+    CHECK(UseGiVariance(true,1.49f,1.f));
+    CHECK(!UseGiVariance(true,1.5f,1.f));
+    CHECK(!UseGiVariance(false,0.f,1.f));
+}
+
 TEST(lighting_history_matches_rotating_pixel_centres_and_odd_edges)
 {
     using DxrReflections::LightingCoordinate;

@@ -13,6 +13,18 @@ namespace DxrReflections
 
 static DXR_SHARED const DXR_UINT RasterGiSeed = 1u;
 static DXR_SHARED const DXR_UINT RasterGiReuse = 2u;
+// MatchLightingSurface returns a negative agreement for invalid depth.
+// The variance estimate must belong to a usable reservoir receiver.
+DXR_SHARED bool CompatibleGiSurface(float agreement)
+{
+    return agreement >= 0.95f;
+}
+
+DXR_SHARED bool UseGiVariance(bool sameCell, float speed, float agreement)
+{
+    return sameCell && speed < 1.5f && CompatibleGiSurface(agreement);
+}
+
 static DXR_SHARED const DXR_UINT ReflectSurface = 1u << 30;
 static DXR_SHARED const DXR_UINT LightSurface = 1u << 31;
 static DXR_SHARED const DXR_UINT MirrorSlots = 262144u;

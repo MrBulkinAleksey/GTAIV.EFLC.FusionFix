@@ -78,6 +78,13 @@ struct LightingProjection
 
 static const float InvalidAlignment = -2.0;
 
+// New screen-space coverage changes the residual being estimated.
+// Restart both accumulation and adaptive sampling from the current frame.
+bool HasShortLightingHistory()
+{
+    return passOptions.y && !(changedCoverage & FlagScreenGI);
+}
+
 float LightingStability(float previous, float current)
 {
     float difference = abs(previous-current) / max(0.04,max(previous,current));
@@ -123,18 +130,26 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     const float trust = 1.0 - reprojection.reactive;
     const float2 nearest = reprojection.nearest;
     const float stable = LightingStability(nearest.y,luma);
-    const float4 history = previousLighting[tap];
+    const bool reuseTaps = !(disabledOptimizations & DisableLightingTaps);
+    const float shadowPersistence = lerp(0.84, 0.46, saturate(velocity / 16.0));
+    float4 history = 0.0;
     float4 result = sampleValue;
     const bool separate = (passOptions.w & HasReceiverMaterials) != 0u;
     const float shadowLimit = !separate && (changedCoverage & FlagScreenAO) ? 0.35 : 1.0;
     const float4 fresh = occlusion;
     float4 lastOcclusion = 0.0;
-    if (separate) lastOcclusion = UnpackRgba8(receiverMaterials[VisibilityIndex(uint2(tap),parity ^ 1u)]);
-    // Keep the nearest fallback when indirect lighting has no reliable footprint.
-    if (nearest.x > InvalidAlignment && all(isfinite(history)))
+    // The nearest fallback accepts a wider normal cone than GI. If it
+    // has zero weight, the same tap also contributes nothing below.
+    const float nearestAlignment = smoothstep(0.82,0.97,nearest.x);
+    const bool useNearest = !reuseTaps || (nearestAlignment > 0.0 && stable > 0.0);
+    [branch] if (useNearest)
     {
-        const float alignment = smoothstep(0.82,0.97,nearest.x);
-        const float keep = alignment * trust * stable * lerp(0.84, 0.46, saturate(velocity / 16.0));
+        history = previousLighting[tap];
+        if (separate) lastOcclusion = UnpackRgba8(receiverMaterials[VisibilityIndex(uint2(tap),parity ^ 1u)]);
+    }
+    if (useNearest && nearest.x > InvalidAlignment && all(isfinite(history)))
+    {
+        const float keep = nearestAlignment * trust * stable * shadowPersistence;
         // Visibility can change even on a stationary, uniformly lit receiver.
         const float edge = smoothstep(0.12, 0.45, abs(sampleValue.w - history.w));
         if (isfinite(keep))
@@ -156,7 +171,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     float shortWeight = 0.0;
     float3 positiveSum = 0.0;
     float weight = 0.0;
-    const bool reuseTaps = !(disabledOptimizations & DisableLightingTaps);
+    const bool useShort = HasShortLightingHistory();
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
@@ -188,7 +203,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
             [branch] if (!sameTap) loss = UnpackRgba8(receiverMaterials[VisibilityIndex(uint2(at),parity ^ 1u)]);
             priorOcclusion += loss*k;
         }
-        if (passOptions.y)
+        if (useShort)
         {
             float4 recent = oldFastLighting[at];
             if (recent.a >= 0.0 && all(isfinite(recent)))
@@ -213,7 +228,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         // validated GI footprint, with a short response at moving edges.
         const float priorShadow = sum.w / weight;
         const float edge = smoothstep(0.12, 0.45, abs(sampleValue.w - priorShadow));
-        const float keep = min(trust * lerp(0.84, 0.46, saturate(velocity / 16.0)),shadowLimit);
+        const float keep = min(trust * shadowPersistence,shadowLimit);
         result.w = lerp(result.w, lerp(sampleValue.w, priorShadow, keep * (1.0 - 0.55 * edge)), confidence);
         if (separate)
             occlusion = lerp(occlusion,FilterReceiverOcclusion(fresh,priorOcclusion/weight,keep),confidence);
@@ -232,7 +247,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
             lerp(incoming, bounded, smoothstep(0.25, 0.85, confidence));
         float3 retained = prior;
         float response = 0.0;
-        if (passOptions.y && shortWeight > 0.25 && !(changedCoverage & FlagScreenGI))
+        if (useShort && shortWeight > 0.25)
         {
             // Short mean and noise use the same validated subpixel taps as
             // the slow estimate. Bound the innovation so a moving edge cannot
