@@ -45,6 +45,7 @@ import upscaler;
 //  lines            matching draws written (3000)
 //  pictures         pictures of stretches' targets (128)
 //  draw_pictures    matching draws followed by a picture of rt0 (24)
+//  draw_before      also picture rt0 immediately before those draws (0)
 //  constants        matching draws with every non-zero shader constant (4)
 //  stretch_pictures 0 for none of the stretches' targets (1)
 //  probes           points x,y (shares of the target's size, 0 to 1) apart by '/', read in every picture
@@ -64,6 +65,7 @@ export namespace FrameCapture
         uint32_t lines = 3000, pictures = 128, drawPictures = 24, constants = 4;
         bool inspect = false;
         bool stretchPictures = true;
+        bool drawBefore = false;
         bool rtGlass = false;
         bool rtReflection = false;
         std::vector<DrawCapture::Point> probes;
@@ -79,10 +81,9 @@ export namespace FrameCapture
 
     // The last capture written: its number (0 for none), its stretches in short and the pictures it wrote
     uint32_t Done();
-    std::string Summary();
+    std::string Result(uint32_t number, std::vector<std::string>& files);
     std::string Inspection(uint32_t number, std::map<uint16_t, uint32_t>& models);
-    void CancelInspection(uint32_t number);
-    std::vector<std::string> Pictures();
+    void CancelPending(uint32_t number);
 }
 
 namespace FrameCapture
@@ -110,7 +111,8 @@ namespace FrameCapture
     static Options options;
     static bool capturing = false;
     static uint32_t armedFrame = 0, captureFrame = 0, captureNumber = 0, draws = 0, matches = 0, pictures = 0, drawPictures = 0, dumps = 0;
-    static uint32_t pendingDraw = 0;    // a matching draw whose rt0 is pictured at the next draw, once it is drawn
+    static uint32_t stretchPictures = 0;
+    static IDirect3DDevice9* drawDevice = nullptr; // borrowed until RenderSkip::FinishDraw
     static std::string text, summary;
     static std::vector<std::string> pictureNames;
     static EntityClass::Kind currentKind = EntityClass::Kind::Unknown;
@@ -174,6 +176,8 @@ namespace FrameCapture
             o.pictures = std::min(ParseNumber(value, false), 1000u);
         else if (key == "draw_pictures")
             o.drawPictures = std::min(ParseNumber(value, false), 1000u);
+        else if (key == "draw_before")
+            o.drawBefore = value != "0" && value != "false";
         else if (key == "constants")
             o.constants = ParseNumber(value, false);
         else if (key == "stretch_pictures")
@@ -201,7 +205,15 @@ namespace FrameCapture
                 const auto comma = point.find(',');
                 if (comma == std::string::npos)
                     throw std::runtime_error("probes: x,y/x,y, shares of the target's size");
-                o.probes.push_back({ std::stof(point.substr(0, comma)), std::stof(point.substr(comma + 1)) });
+                const auto coordinate = [](const std::string& field)
+                {
+                    size_t used = 0;
+                    const float n = std::stof(field, &used);
+                    if (used != field.size() || !(n >= 0.f && n <= 1.f))
+                        throw std::runtime_error("probe coordinates must be in [0,1]");
+                    return n;
+                };
+                o.probes.push_back({ coordinate(point.substr(0, comma)), coordinate(point.substr(comma + 1)) });
             }
         }
         else
@@ -217,10 +229,10 @@ namespace FrameCapture
         return ++asked;
     }
 
-    void CancelInspection(uint32_t number)
+    void CancelPending(uint32_t number)
     {
         std::lock_guard lock(mutex);
-        if (armed && asked == number && armedOptions.inspect)
+        if (armed && asked == number)
             armed = false;
     }
 
@@ -229,16 +241,12 @@ namespace FrameCapture
         return done;
     }
 
-    std::string Summary()
+    std::string Result(uint32_t number, std::vector<std::string>& files)
     {
         std::lock_guard lock(mutex);
+        if (number != lastNumber) throw std::runtime_error("frame capture interrupted by reset or another capture");
+        files = lastPictures;
         return lastSummary;
-    }
-
-    std::vector<std::string> Pictures()
-    {
-        std::lock_guard lock(mutex);
-        return lastPictures;
     }
 
     // When the game started, in the files' names: the captures count from 1 each run, and would write over the last run's
@@ -264,22 +272,47 @@ namespace FrameCapture
     static void Picture(IDirect3DDevice9* real, IDirect3DSurface9* surface, int index, const std::string& point = "", bool raw = false)
     {
         std::string name, rawName;
-        if (pictures < options.pictures + options.drawPictures)
+        // The draw budget counts matching draws. Paired pictures and
+        // raw stretch dumps must not consume each other's allowance.
+        if (!point.empty() || stretchPictures < options.pictures)
         {
-            name = std::format("GTAIV.EFLC.FusionFix.FrameCapture.{}-{}.{:03}-s{}-rt{}{}.bmp", RunStamp(), captureNumber, pictures++, stretch.number, index, point);
-            pictureNames.push_back(name);
+            if (point.empty()) ++stretchPictures;
+            name = std::format("GTAIV.EFLC.FusionFix.FrameCapture.{}-{}.{:03}-s{}-rt{}{}.bmp", RunStamp(), captureNumber, pictures, stretch.number, index, point);
         }
         if (raw)
         {
             rawName = std::format("GTAIV.EFLC.FusionFix.FrameCapture.{}-{}.s{}-rt{}{}.raw", RunStamp(), captureNumber, stretch.number, index, point);
-            pictureNames.push_back(rawName);
         }
-        text += std::format("      rt{}{}: {}\n", index, point, DrawCapture::SaveSurface(real, surface, name, options.probes, rawName));
+        const auto result = DrawCapture::SaveSurface(real, surface, name, options.probes, rawName);
+        if (!name.empty() && result.find(name) != std::string::npos)
+        {
+            pictureNames.push_back(name);
+            ++pictures;
+        }
+        if (raw && result.find(rawName) != std::string::npos) pictureNames.push_back(rawName);
+        text += std::format("      rt{}{}: {}\n", index, point, result);
+    }
+
+    static void AfterDraw(HRESULT result)
+    {
+        auto* real = drawDevice;
+        drawDevice = nullptr;
+        if (FAILED(result))
+            text += std::format("      draw {} failed (0x{:08X})\n", draws, static_cast<unsigned long>(result));
+        else if (real && stretch.targets[0])
+            Picture(real, stretch.targets[0], 0, std::format("-after-draw-{}", draws));
     }
 
     static bool TargetWanted()
     {
         return options.target.empty() || Lower(stretch.name).find(options.target) != std::string::npos;
+    }
+
+    static void ReleaseStretch()
+    {
+        for (auto* surface : stretch.targets)
+            if (surface) surface->Release();
+        stretch = {};
     }
 
     // The stretch ends: what it drew, and its targets as it left them
@@ -297,20 +330,10 @@ namespace FrameCapture
         for (int i = 0; i < 4; ++i)
             if (auto surface = stretch.targets[i])
             {
-                if (raw)
-                    Picture(real, surface, i, "", true);
-                else if (wanted && (pictures < options.pictures || !options.probes.empty()))
-                {
-                    // Over the stretches' share of pictures only the probes are read
-                    if (pictures < options.pictures)
-                        Picture(real, surface, i);
-                    else
-                        text += std::format("      rt{}: {}\n", i, DrawCapture::SaveSurface(real, surface, "", options.probes));
-                }
-                surface->Release();
-                stretch.targets[i] = nullptr;
+                if (raw || (wanted && (stretchPictures < options.pictures || !options.probes.empty())))
+                    Picture(real, surface, i, "", raw);
             }
-        stretch = {};
+        ReleaseStretch();
     }
 
 #include "MaterialInspector.inl"
@@ -319,7 +342,7 @@ namespace FrameCapture
     {
         capturing = true;
         captureFrame = frame;
-        draws = matches = pictures = drawPictures = dumps = stretches = pendingDraw = 0;
+        draws = matches = pictures = drawPictures = dumps = stretches = stretchPictures = 0;
         pictureNames.clear();
         inspectedModels.clear();
         summary.clear();
@@ -504,10 +527,6 @@ namespace FrameCapture
             Inspector::Observe(real);
             return;
         }
-        // The last matching draw is done by now: rt0 as it left it
-        if (pendingDraw && stretch.targets[0])
-            Picture(real, stretch.targets[0], 0, std::format("-after-draw-{}", pendingDraw));
-        pendingDraw = 0;
         ++draws;
 
         // A new stretch whenever a colour target changes
@@ -592,10 +611,13 @@ namespace FrameCapture
             ++dumps;
             text += Constants(real);
         }
-        if (drawPictures < options.drawPictures)
+        if (drawPictures < options.drawPictures && stretch.targets[0])
         {
             ++drawPictures;
-            pendingDraw = draws;
+            if (options.drawBefore)
+                Picture(real, stretch.targets[0], 0, std::format("-before-draw-{}", draws));
+            drawDevice = real;
+            RenderSkip::pAfterDraw = AfterDraw;
         }
     }
 
@@ -665,12 +687,15 @@ public:
             FrameCapture::ReadIni(iniReader);
             FusionFix::onBeforeReset() += []()
             {
-                if (FrameCapture::capturing && FrameCapture::options.inspect)
-                {
-                    FrameCapture::Inspector::Clear();
-                    FrameCapture::capturing = false;
-                    FrameCapture::done = FrameCapture::captureNumber;
-                }
+                if (!FrameCapture::capturing) return;
+                // No readbacks on a lost device. The references obtained
+                // by GetRenderTarget must be gone before D3D9 Reset.
+                RenderSkip::pAfterDraw = nullptr;
+                FrameCapture::drawDevice = nullptr;
+                if (FrameCapture::options.inspect) FrameCapture::Inspector::Clear();
+                FrameCapture::ReleaseStretch();
+                FrameCapture::capturing = false;
+                FrameCapture::done = FrameCapture::captureNumber;
             };
             IniReload::Add(FrameCapture::ReadIni);
             FusionFix::onGameProcessEvent() += FrameCapture::PollKey;

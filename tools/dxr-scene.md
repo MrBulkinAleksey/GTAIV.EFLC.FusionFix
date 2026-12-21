@@ -232,6 +232,16 @@ At night, hold the camera still near two headlights and a traffic signal. Check 
 5. Check water impulses, wakes and the reflection of a moving vehicle. Inspect windows while strafing. The two targets track reflected hit depth separately from receiver depth.
 6. Check the helper's opacity map log and the scene inspector. With recent headers and DXR 1.2 the helper can use uniform triangle indices. Coverage must agree through mip level two for both the shader shortcut and hardware micromaps. Mixed coverage uses shader evaluation. Compare foliage silhouettes, frame time and mesh rejection counts with a DXR 1.1 device.
 
+## Isolating a draw in a live frame
+
+The debug server accepts `draw_before` with `frame_capture`. For one pair, supply the pixel shader number and the current model hash from a previous capture. Example for the driver's glass in one vehicle
+
+```json
+{"cmd":"frame_capture","ps":"2EA","model":"34B7390F","draw_before":1,"draw_pictures":1,"stretch_pictures":0,"pictures":0,"constants":1,"probes":"0.440,0.430/0.650,0.360"}
+```
+
+Check that the two filenames end in `before-draw-N.bmp` and `after-draw-N.bmp` with the same draw number. Compare HDR probes in the log before judging the half-size previews. Each pair requires two synchronous readbacks. Keep captures separate from timings. Repeat without `draw_before` for one file per matching draw. Trigger a device reset mid-capture and verify the request reports an interruption and the next capture gets fresh targets.
+
 ## Headlight contour during camera turns
 
 At night, stand in a headlight beam facing the vehicle with a wall running alongside it. The alley near (-943, 930, 14.5) reproduces this with a vehicle near (-941, 922, 13.4). Pan across the wall. Check that the beam fades smoothly and a sharp arc never tracks the camera. Compare `[PERFORMANCE] LightVolumeDepth` on and off, then repeat with `DepthBoundsLights` off. Keep the vehicle and its lights stationary.

@@ -103,7 +103,7 @@ export namespace RenderSkip
     uint32_t glassReplays = 0, lensReplays = 0, signalReplays = 0, sirenReplays = 0;
     thread_local IDirect3DSurface9* tickerHistory = nullptr;
     uint32_t tickerReplays = 0;
-    // One-shot callback armed by the material inspector for the draw just observed.
+    // One-shot callback for frame capture or material inspection of the observed draw.
     void (*pAfterDraw)(HRESULT result) = nullptr;
     // Render thread: called as the water's reflection target is unlocked, before the game resolves it, with whether its
     // draws were left out (Water Far Layer's composite); set once at init

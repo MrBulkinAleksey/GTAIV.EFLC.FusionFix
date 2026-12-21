@@ -538,7 +538,7 @@ namespace DebugServer
         }
         else
         {
-            for (const char* key : { "kinds", "model", "ps", "vs", "target", "lines", "pictures", "draw_pictures", "constants", "stretch_pictures", "probes", "raw", "raw_ps", "rtglass", "rtreflection" })
+            for (const char* key : { "kinds", "model", "ps", "vs", "target", "lines", "pictures", "draw_pictures", "draw_before", "constants", "stretch_pictures", "probes", "raw", "raw_ps", "rtglass", "rtreflection" })
                 if (request.Has(key))
                     FrameCapture::SetOption(options, key, request.Get(key));
         }
@@ -549,17 +549,18 @@ namespace DebugServer
         {
             if (std::chrono::steady_clock::now() > deadline)
             {
-                if (inspect) FrameCapture::CancelInspection(number);
+                FrameCapture::CancelPending(number);
                 throw std::runtime_error("no scene frame was captured within " + std::to_string(seconds) + " s (is the game minimized or in a menu?)");
             }
             Sleep(20);
         }
         if (inspect) return InspectionResponse(number);
-        std::vector<std::string> pictures;
-        for (const auto& name : FrameCapture::Pictures())
+        std::vector<std::string> files, pictures;
+        const auto summary = FrameCapture::Result(number, files);
+        for (const auto& name : files)
             pictures.push_back(Quote(name));
         return Object({{"capture", std::to_string(number)}, {"log", Quote(Utf8(FusionLog::PathFor("FrameCapture")))},
-            {"summary", Quote(FrameCapture::Summary())}, {"pictures", Array(pictures)}});
+            {"summary", Quote(summary)}, {"pictures", Array(pictures)}});
     }
 
     // ---- the GPU profiler (PostFxProfiler): on for the request, a block started afresh, its rows when it is written
