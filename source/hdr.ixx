@@ -62,8 +62,7 @@ public:
     static inline D3DFORMAT OriginalBackBufferFormat = D3DFMT_UNKNOWN;
 
     static inline D3DSURFACE_DESC outputDesc{};
-    static inline IDirect3DTexture9* composite = nullptr;
-    static inline IDirect3DSurface9* compositeSurface = nullptr;
+    static inline PostFxPass::ColorTarget composite;
     static inline IDirect3DPixelShader9* hdrPS = nullptr;
     static inline IDirect3DPixelShader9* sdrPS = nullptr;
     static inline DWORD failedAt = 0;
@@ -278,8 +277,7 @@ public:
 
     static void ReleaseComposite()
     {
-        SAFE_RELEASE(compositeSurface);
-        SAFE_RELEASE(composite);
+        composite.Release();
         failedAt = 0;
     }
 
@@ -299,8 +297,7 @@ public:
         }
         // Keep the swap chain's quantization for both draws. The pre-HUD
         // target may be FP16 even when the displayed frame is SDR.
-        if (!shader || (!composite && !PostFxPass::CreatePassTarget(device, outputDesc.Width, outputDesc.Height,
-            composite, compositeSurface, outputDesc.Format)))
+        if (!shader || (!composite && !composite.Create(device, outputDesc.Width, outputDesc.Height, outputDesc.Format)))
         {
             failedAt = PostFxPass::PassTargetFailureTime();
             return false;
@@ -342,7 +339,7 @@ public:
         D3DSURFACE_DESC desc{};
         const bool copied = SUCCEEDED(target->GetDesc(&desc)) && desc.Width == outputDesc.Width &&
             desc.Height == outputDesc.Height && (!bOutputActive || desc.Format == D3DFMT_A16B16G16R16F) &&
-            SUCCEEDED(device->StretchRect(target, nullptr, compositeSurface, nullptr, D3DTEXF_POINT));
+            SUCCEEDED(device->StretchRect(target, nullptr, composite.surface, nullptr, D3DTEXF_POINT));
         target->Release();
         if (!copied) return false;
 
@@ -369,7 +366,7 @@ public:
 
         D3DVIEWPORT9 viewport = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
         const bool drawn = SUCCEEDED(device->SetViewport(&viewport)) &&
-            RageDirect3DDevice9::SetTextureBoth(device, 0, composite) &&
+            RageDirect3DDevice9::SetTextureBoth(device, 0, composite.texture) &&
             SUCCEEDED(device->SetPixelShader(shader)) && SUCCEEDED(device->SetPixelShaderConstantF(0, constants, 1)) &&
             SUCCEEDED(device->SetVertexShader(nullptr)) && SUCCEEDED(device->SetFVF(kScreenVertexFVF)) &&
             SUCCEEDED(ScreenQuad::Full(float(desc.Width), float(desc.Height)).Draw(device));

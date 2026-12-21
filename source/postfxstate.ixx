@@ -40,6 +40,32 @@ namespace PostFxPass
         return true;
     }
 
+    // Owned by the render thread. Release explicitly before a D3D9
+    // reset and only after retiring any outstanding bridge copies.
+    export struct ColorTarget
+    {
+        IDirect3DTexture9* texture = nullptr;
+        IDirect3DSurface9* surface = nullptr;
+
+        ColorTarget() = default;
+        ColorTarget(const ColorTarget&) = delete;
+        ColorTarget& operator=(const ColorTarget&) = delete;
+        explicit operator bool() const { return texture != nullptr; }
+
+        bool Create(IDirect3DDevice9* device, UINT width, UINT height, D3DFORMAT format)
+        {
+            return !texture && CreatePassTarget(device, width, height, texture, surface, format);
+        }
+
+        bool Release()
+        {
+            if (!texture) return false;
+            SAFE_RELEASE(surface);
+            SAFE_RELEASE(texture);
+            return true;
+        }
+    };
+
     export bool PassTargetCoolingDown(DWORD failedAt)
     {
         return failedAt && GetTickCount() - failedAt < 2000u;
