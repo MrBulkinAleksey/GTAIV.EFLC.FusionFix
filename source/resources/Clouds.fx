@@ -904,6 +904,11 @@ float4 CloudsResolve_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
             hi = max(hi, s);
         }
     }
+    // A uniform 3x3 neighbourhood clamps every history value to current.
+    // Skip all five filtered reads on clear sky and behind opaque geometry.
+    [branch]
+    if (all(lo == hi))
+        return current;
     float4 history = SampleCatmullRom(HistoryTex, prev, vec3History.yz);
     // A NaN in the history would stay there as long as the camera keeps no cut
     float h = dot(history, 1.0);

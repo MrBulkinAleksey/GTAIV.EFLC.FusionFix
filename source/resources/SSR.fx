@@ -354,7 +354,9 @@ uniform float fGIOcclusion;         // 0..1, how much of the ambient the indirec
 uniform float fGIRespectAO;         // 1 when SpecularTex holds the occlusion deferred_lighting multiplies the ambient by, see SSGI_PS
 
 // Light scattering under the skin, see SkinScatter_PS.
-uniform float4 vec4SkinStep;        // xy: screen offset of one kernel unit at view depth 1, along this pass; w: metres in one kernel unit
+// xy gives the UV offset at unit depth, z the last depth with distinct
+// point samples on either axis and w the length of one kernel unit in metres.
+uniform float4 vec4SkinStep;
 uniform float fSkinStrength;        // 0..2, the share of light that scatters, times the skin profile's
 
 #ifndef GI_RAYS
@@ -2445,6 +2447,7 @@ float3 SkinAlbedo(float2 uv)
 // The light on skin, with its view depth in alpha; 0 where there is no skin.
 float4 SkinLight_PS(float2 uv : TEXCOORD0) : COLOR0
 {
+    [branch]
     if (SkinMask(uv) <= 0.0)
         return 0.0;
     return float4(tex2Dlod(SceneTex, float4(uv, 0, 0)).rgb / SkinAlbedo(uv), LinearDepth(uv));
@@ -2472,8 +2475,10 @@ float3 SkinBlur(float2 uv, float4 centre)
 float4 SkinScatter_PS(float2 uv : TEXCOORD0) : COLOR0
 {
     float4 centre = tex2Dlod(SkinLightTex, float4(uv, 0, 0));
-    if (centre.a <= 0.0)
-        return 0.0;
+    // Retain the unblurred light and depth for neighbouring vertical taps.
+    [branch]
+    if (centre.a <= 0.0 || centre.a > vec4SkinStep.z)
+        return centre;
     return float4(SkinBlur(uv, centre), centre.a);
 }
 
@@ -2483,7 +2488,9 @@ float4 SkinScatterFinal_PS(float2 uv : TEXCOORD0) : COLOR0
 {
     float4 scene = tex2Dlod(SceneTex, float4(uv, 0, 0));
     float4 centre = tex2Dlod(SkinLightTex, float4(uv, 0, 0));
-    if (centre.a <= 0.0)
+    // Preserve the original HDR colour when neither axis scattered light.
+    [branch]
+    if (centre.a <= 0.0 || centre.a > vec4SkinStep.z)
         return scene;
     return float4(lerp(scene.rgb, SkinBlur(uv, centre) * SkinAlbedo(uv), fSkinStrength), scene.a);
 }

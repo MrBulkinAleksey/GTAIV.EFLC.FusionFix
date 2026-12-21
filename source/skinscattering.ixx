@@ -105,12 +105,19 @@ export IDirect3DBaseTexture9* RenderSkinScattering(IDirect3DDevice9* pDevice, ID
         // A kernel unit is half SkinScatteringWidth, and a metre at view depth 1 spans _11 / 2
         // of the screen across and _22 / 2 down.
         const float unit = R.fSkinScatteringWidth * 0.25f;
-        D3DXVECTOR4 step(R.SkinCamera[0] * unit, 0.0f, 0.0f, R.fSkinScatteringWidth * 0.5f);
+        const float dx = R.SkinCamera[0] * unit;
+        const float dy = R.SkinCamera[1] * unit;
+        // The outer taps are two units from the centre. Beyond this depth
+        // both point-sampled passes stay inside the centre texel, with a
+        // small margin for UV interpolation and half-float depth rounding.
+        const float lastBlurDepth = (std::max)(dx * width, dy * height) * (2.0f / 0.49f);
+        D3DXVECTOR4 step(dx, 0.0f, lastBlurDepth, R.fSkinScatteringWidth * 0.5f);
         if (FAILED(effect->SetVector(h.vec4SkinStep, &step)) ||
             FAILED(effect->SetTexture(h.SkinLightTex2D, light.targets[0].texture)) ||
             !DrawEffectPass(pDevice, effect, h.techSkinScatter, light.targets[1].surface, width, height, kProfSkinScatter))
             return nullptr;
-        step = D3DXVECTOR4(0.0f, R.SkinCamera[1] * unit, 0.0f, R.fSkinScatteringWidth * 0.5f);
+        step.x = 0.0f;
+        step.y = dy;
         if (FAILED(effect->SetVector(h.vec4SkinStep, &step)) ||
             FAILED(effect->SetTexture(h.SkinLightTex2D, light.targets[1].texture)) ||
             !DrawEffectPass(pDevice, effect, h.techSkinScatterFinal, light.targets[0].surface, width, height, kProfSkinFinal))
