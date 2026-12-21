@@ -245,31 +245,34 @@ float3 FromYCoCg(float3 c)
     return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
 }
 
-float3 FetchHistory(float2 uv)
+float3 FetchHistory(float2 historyUV, float2 motionPx)
 {
-    // Catmull-Rom through five bilinear taps
-    float2 position = uv * gTexel.zw;
-    float2 center = floor(position - 0.5) + 0.5;
-    float2 f = position - center;
-
-    // The two outer Catmull-Rom weights sum to -tail. The five-tap
-    // cross omits four corners with a combined weight of tail.x * tail.y.
+    // ScreenQuad starts at texel centres and local TAA runs at native
+    // resolution. Take the fraction before adding the large pixel index.
+    float2 f = frac(motionPx);
     float2 tail = 0.5 * f * (1.0 - f);
-    float2 w3 = -tail * f;
-    float2 w0 = -tail - w3;
     float2 w12 = 1.0 + tail;
-    float2 w2 = f + tail * (3.0 * f - 1.0);
-    float2 tc12 = (center + w2 / w12) * gTexel.xy;
-    float2 tc0 = (center - 1.0) * gTexel.xy;
-    float2 tc3 = (center + 2.0) * gTexel.xy;
+    // The central bilinear offset relative to historyUV is w2/w12 - f.
+    float2 tc12 = historyUV + (tail * (2.0 * f - 1.0) / w12) * gTexel.xy;
+    float3 result = tex2Dlod(HistoryTex, float4(tc12, 0.0, 0.0)).rgb;
 
-    float3 result = tex2Dlod(HistoryTex, float4(tc12.x, tc0.y, 0.0, 0.0)).rgb * (w12.x * w0.y);
-    result += tex2Dlod(HistoryTex, float4(tc0.x, tc12.y, 0.0, 0.0)).rgb * (w0.x * w12.y);
-    result += tex2Dlod(HistoryTex, float4(tc12.x, tc12.y, 0.0, 0.0)).rgb * (w12.x * w12.y);
-    result += tex2Dlod(HistoryTex, float4(tc3.x, tc12.y, 0.0, 0.0)).rgb * (w3.x * w12.y);
-    result += tex2Dlod(HistoryTex, float4(tc12.x, tc3.y, 0.0, 0.0)).rgb * (w12.x * w3.y);
-
-    return ToYCoCg(Compress(clamp(result / (1.0 - tail.x * tail.y), 0.0, 65000.0)));
+    // At whole-pixel displacements the four outer Catmull-Rom weights
+    // vanish. This includes all stationary background pixels.
+    [branch] if (any(f != 0.0))
+    {
+        float2 w3 = -tail * f;
+        float2 w0 = -tail - w3;
+        float2 tc0 = historyUV - (1.0 + f) * gTexel.xy;
+        float2 tc3 = historyUV + (2.0 - f) * gTexel.xy;
+        result *= w12.x * w12.y;
+        result += tex2Dlod(HistoryTex, float4(tc12.x, tc0.y, 0.0, 0.0)).rgb * (w12.x * w0.y);
+        result += tex2Dlod(HistoryTex, float4(tc0.x, tc12.y, 0.0, 0.0)).rgb * (w0.x * w12.y);
+        result += tex2Dlod(HistoryTex, float4(tc3.x, tc12.y, 0.0, 0.0)).rgb * (w3.x * w12.y);
+        result += tex2Dlod(HistoryTex, float4(tc12.x, tc3.y, 0.0, 0.0)).rgb * (w12.x * w3.y);
+        // The five-tap cross omits four corners with this combined weight.
+        result /= 1.0 - tail.x * tail.y;
+    }
+    return ToYCoCg(Compress(clamp(result, 0.0, 65000.0)));
 }
 
 float3 ClipTowardsCenter(float3 boxMin, float3 boxMax, float3 history)
@@ -374,9 +377,10 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
             float3 sigma = sqrt(max(m2 / 9.0 - mean * mean, 0.0));
             float3 clipMin = max(boxMin, mean - gTaa.w * sigma);
             float3 clipMax = min(boxMax, mean + gTaa.w * sigma);
-            float3 history = ClipTowardsCenter(clipMin, clipMax, FetchHistory(historyUV));
+            float2 motionPx = motion * gTexel.zw;
+            float3 history = ClipTowardsCenter(clipMin, clipMax, FetchHistory(historyUV, motionPx));
 
-            float speed = length(motion * gTexel.zw);
+            float speed = length(motionPx);
             float currentWeight = lerp(gBlend.x, gBlend.y, saturate(speed * gBlend.z));
 
             [branch]
