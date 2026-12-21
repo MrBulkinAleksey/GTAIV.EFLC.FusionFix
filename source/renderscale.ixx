@@ -262,8 +262,15 @@ namespace
         {
             surface = s;
             width = height = 0;
-            SurfaceSize(s, width, height);
+            // Native resolution needs the pointer for tracing, never the
+            // descriptor. If scaling starts, refresh from the live binding.
+            if (bActive && s) SurfaceSize(s, width, height);
             known = true;
+        }
+
+        bool NeedsQuery() const
+        {
+            return !known || (bActive && surface && !width);
         }
     };
     Bound BoundTarget;
@@ -272,7 +279,7 @@ namespace
     // Size of render target 0
     bool TargetSize(IDirect3DDevice9* device, uint32_t& width, uint32_t& height)
     {
-        if (!BoundTarget.known)
+        if (BoundTarget.NeedsQuery())
         {
             IDirect3DSurface9* rt = nullptr;
             if (FAILED(device->GetRenderTarget(0, &rt)))
@@ -283,19 +290,20 @@ namespace
         }
         width = BoundTarget.width;
         height = BoundTarget.height;
-        return BoundTarget.surface != nullptr;
+        return width && height;
     }
 
     Bound& DepthBound(IDirect3DDevice9* device)
     {
-        if (!BoundDepth.known)
+        if (BoundDepth.NeedsQuery())
         {
             IDirect3DSurface9* ds = nullptr;
-            if (RealGetDepthStencilSurface)
-                RealGetDepthStencilSurface(device, &ds);
+            const HRESULT result = RealGetDepthStencilSurface
+                ? RealGetDepthStencilSurface(device, &ds) : device->GetDepthStencilSurface(&ds);
+            if (SUCCEEDED(result) || result == D3DERR_NOTFOUND)
+                BoundDepth.Set(ds);
             else
-                device->GetDepthStencilSurface(&ds);
-            BoundDepth.Set(ds);
+                BoundDepth = {};
             if (ds)
                 ds->Release();
         }
@@ -311,7 +319,10 @@ namespace
     bool BindDepth(IDirect3DDevice9* device, IDirect3DSurface9* surface)
     {
         if (!RealSetDepthStencilSurface || FAILED(RealSetDepthStencilSurface(device, surface))) return false;
-        BoundDepth.Set(surface);
+        // The two surfaces this helper swaps already have known sizes.
+        BoundDepth = surface == FullDepth
+            ? Bound{surface, DisplayWidth, DisplayHeight, true}
+            : Bound{surface, RenderWidth, RenderHeight, true};
         return true;
     }
 
@@ -434,6 +445,12 @@ namespace
     template <class T>
     void ScaleRect(T& x0, T& y0, T& x1, T& y1, uint32_t width, uint32_t height)
     {
+        if (x0 == 0 && y0 == 0 && x1 == static_cast<T>(DisplayWidth) && y1 == static_cast<T>(DisplayHeight))
+        {
+            x1 = static_cast<T>(width);
+            y1 = static_cast<T>(height);
+            return;
+        }
         auto sx = static_cast<double>(RenderWidth) / static_cast<double>(DisplayWidth);
         auto sy = static_cast<double>(RenderHeight) / static_cast<double>(DisplayHeight);
         x0 = static_cast<T>(std::clamp<double>(std::floor(x0 * sx), 0.0, width));
