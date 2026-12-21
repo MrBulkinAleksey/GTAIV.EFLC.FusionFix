@@ -87,16 +87,26 @@ namespace PostFxPass
     struct SavedSamplerRange
     {
         IDirect3DDevice9* device;
+        static_assert(First + Count <= 16);
         IDirect3DBaseTexture9* textures[Count]{};
         DWORD states[Count][std::size(kSSRSamplerStates)]{};
         bool saved = true;
 
-        explicit SavedSamplerRange(IDirect3DDevice9* pDevice) : device(pDevice)
+        // Masks use absolute sampler numbers. Only volume textures need W.
+        const DWORD slots;
+        const DWORD volumeSlots;
+        DWORD addressW[Count]{};
+
+        explicit SavedSamplerRange(IDirect3DDevice9* pDevice, DWORD mask = ~0u, DWORD volumes = 0)
+            : device(pDevice), slots(mask), volumeSlots(volumes)
         {
             auto* real = RealDevice(device);
             for (DWORD i = 0; i < Count; ++i)
             {
+                const DWORD bit = 1u << (First + i);
+                if (!(slots & bit)) continue;
                 if (FAILED(real->GetTexture(First + i, &textures[i]))) saved = false;
+                if ((volumeSlots & bit) && FAILED(real->GetSamplerState(First + i, D3DSAMP_ADDRESSW, &addressW[i]))) saved = false;
                 for (size_t j = 0; j < std::size(kSSRSamplerStates); ++j)
                     if (FAILED(real->GetSamplerState(First + i, kSSRSamplerStates[j].state, &states[i][j]))) saved = false;
             }
@@ -106,8 +116,10 @@ namespace PostFxPass
         {
             for (DWORD i = 0; i < Count; ++i)
             {
-                if (saved)
+                const DWORD bit = 1u << (First + i);
+                if (saved && (slots & bit))
                 {
+                    if (volumeSlots & bit) SetSamplerStateBoth(device, First + i, D3DSAMP_ADDRESSW, addressW[i]);
                     for (size_t j = 0; j < std::size(kSSRSamplerStates); ++j)
                         SetSamplerStateBoth(device, First + i, kSSRSamplerStates[j].state, states[i][j]);
                     SetTextureBoth(device, First + i, textures[i]);

@@ -94,12 +94,12 @@ public:
         savedScissor = SUCCEEDED(device->GetScissorRect(&scissor));
     }
 
-    bool DetachSecondary() const
+    bool DetachSecondary(bool keepDepth = false) const
     {
         if (!targets[0] || !saved[0] || !savedViewport || !savedScissor || !savedDepth) return false;
         for (DWORD i = 1; i < 4; ++i)
             if (!saved[i] || (targets[i] && FAILED(device->SetRenderTarget(i, nullptr)))) return false;
-        return !depth || SUCCEEDED(device->SetDepthStencilSurface(nullptr));
+        return keepDepth || !depth || SUCCEEDED(device->SetDepthStencilSurface(nullptr));
     }
 
     void Restore()

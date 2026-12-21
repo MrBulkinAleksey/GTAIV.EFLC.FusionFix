@@ -55,7 +55,7 @@ using namespace PostFxPass;
 
 // Volumetric clouds (Clouds.fx) over the sky, in the fog pass and in reflections.
 
-static constexpr struct { D3DRENDERSTATETYPE state; DWORD value; } kCloudRenderStates[] =
+static constexpr RenderStateValue kCloudRenderStates[] =
 {
     { D3DRS_ZENABLE,          FALSE },
     { D3DRS_ZWRITEENABLE,     FALSE },
@@ -66,6 +66,8 @@ static constexpr struct { D3DRENDERSTATETYPE state; DWORD value; } kCloudRenderS
     { D3DRS_FOGENABLE,        FALSE },
     { D3DRS_CLIPPING,         FALSE },
     { D3DRS_SCISSORTESTENABLE, FALSE },
+    { D3DRS_CLIPPLANEENABLE, 0 },
+    { D3DRS_FILLMODE, D3DFILL_SOLID },
     { D3DRS_CULLMODE,         D3DCULL_NONE },
     { D3DRS_SRGBWRITEENABLE,  FALSE },
     { D3DRS_ALPHABLENDENABLE, TRUE },
@@ -172,17 +174,19 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     ProfilerScope timedAll(pDevice, reflection ? kProfCloudReflection : -1);
     ProfilerScope timed(pDevice, reflection ? reflectionSection : kProfClouds);
     auto& R = PostFxResources;
-    auto skip = [&](const char* why) { (reflection ? R.szCloudsReflectionStatus : R.szCloudsStatus) = why; };
+    auto status = [&](const char* why) { (reflection ? R.szCloudsReflectionStatus : R.szCloudsStatus) = why; };
     if (!R.VolumetricCloudsEnabled())
-        return skip("off in the ini");
+        return status("off in the ini");
     if (!R.CloudsEffect)
-        return skip("no effect");
+        return status("no effect");
     if (!R.bCloudParamsRegistered)
-        return skip("cloud parameters not registered");
+        return status("cloud parameters not registered");
     if (!sceneBase && !reflection)
-        return skip("no scene texture");
+        return status("no scene texture");
     if (reflection && !R.bVolumetricCloudsReflections)
-        return skip("VolumetricCloudsReflections 0");
+        return status("VolumetricCloudsReflections 0");
+    if (reflection && !(R.fVolumetricCloudsReflectionBrightness > 0.0f))
+        return status("cloud reflection brightness is zero");
     // At night cloud reflections showed nothing for some 2.6 GPU milliseconds. The sun-shadow cutoff
     // is higher than the horizon, however, and also hid brightly lit clouds at sunrise and sunset.
     bool rayClouds = !reflection && R.RTReflectionsEnabled() && R.bVolumetricCloudsReflections &&
@@ -193,15 +197,15 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         if (std::isnan(elevation) ? RenderSkip::SunIsLow() : elevation < -6.0f)
         {
             if (reflection)
-                return skip("night, VolumetricCloudsReflectionsAtNight 0");
+                return status("night, VolumetricCloudsReflectionsAtNight 0");
             rayClouds = false;
         }
     }
-    if (!R.mDepthRT || !R.mDepthRT->mD3DTexture)
-        return skip("no depth texture");
+    if (!reflection && (!R.mDepthRT || !R.mDepthRT->mD3DTexture))
+        return status("no depth texture");
     rage::grcViewport* vp = rage::GetCurrentViewport();
     if (!vp)
-        return skip("no viewport");
+        return status("no viewport");
 
     // The game's clouds: until the sky has been drawn once these read zero.
     // gta_atmoscatt_clouds colours its clouds CloudColor, brightened by CloudInscatteringRange
@@ -213,13 +217,13 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     const auto& sunDirection = rage::grmShaderInfo::getShaderParamData(R.CloudSunDirectionIdx);
     float exposure = rage::grmShaderInfo::getShaderParamData(R.CloudExposureIdx)[0] * R.fVolumetricCloudsBrightness;
     if (exposure <= 0.0f)
-        return skip("HDRExposure of the sky reads zero");
+        return status("HDRExposure of the sky reads zero");
     if (reflection) exposure *= R.fVolumetricCloudsReflectionBrightness;
     // The sky's SunDirection is y up; the world is z up.
     D3DXVECTOR4 sun(sunDirection[0], -sunDirection[2], sunDirection[1], 0.0f);
     const float sunLength = std::sqrt(sun.x * sun.x + sun.y * sun.y + sun.z * sun.z);
     if (sunLength <= 0.0f)
-        return skip("SunDirection of the sky reads zero");
+        return status("SunDirection of the sky reads zero");
     sun /= sunLength;
     const D3DXVECTOR4 skySun = sun;
     // Below the horizon the sun hands the clouds over to the moon. The sun still lights their
@@ -250,25 +254,31 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     auto coverage = R.CloudNoiseTex();
     auto detail = R.CloudDetailTex();
     if (!coverage)
-        return skip("no coverage texture");
+        return status("no coverage texture");
     if (!detail)
-        return skip("no detail texture");
+        return status("no detail texture");
 
+    auto* real = RealDevice(pDevice);
     IDirect3DSurface9* sceneSurface = nullptr;
     if (reflection)
-        pDevice->GetRenderTarget(0, &sceneSurface);
+        real->GetRenderTarget(0, &sceneSurface);
     else
     {
         IDirect3DTexture9* scene = nullptr;
         if (FAILED(sceneBase->QueryInterface(__uuidof(IDirect3DTexture9), reinterpret_cast<void**>(&scene))) || !scene)
-            return skip("the scene is no 2D texture");
+            return status("the scene is no 2D texture");
         scene->GetSurfaceLevel(0, &sceneSurface);
         scene->Release();
     }
     if (!sceneSurface)
-        return skip("no scene surface");
+        return status("no scene surface");
     D3DSURFACE_DESC desc = {};
-    sceneSurface->GetDesc(&desc);
+    auto fail = [&](const char* reason) {
+        SAFE_RELEASE(sceneSurface);
+        status(reason);
+    };
+    if (FAILED(sceneSurface->GetDesc(&desc)) || !desc.Width || !desc.Height)
+        return fail("invalid scene surface");
     float width = float(desc.Width), height = float(desc.Height);
     // A reflection is drawn through its own viewport, which may be a part of its target (a map
     // drawn in parts, as two halves of one texture): the clouds go into that part only, the
@@ -277,21 +287,18 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     if (reflection)
     {
         D3DVIEWPORT9 current = {};
-        pDevice->GetViewport(&current);
+        real->GetViewport(&current);
         R.CloudReflectionViewport = current;
         R.CloudReflectionTarget[0] = desc.Width;
         R.CloudReflectionTarget[1] = desc.Height;
         if (current.Width == 0 || current.Height == 0 || current.X + current.Width > desc.Width || current.Y + current.Height > desc.Height)
-        {
-            sceneSurface->Release();
-            return skip("viewport outside its target");
-        }
+            return fail("viewport outside its target");
         originX = float(current.X);
         originY = float(current.Y);
         width = float(current.Width);
         height = float(current.Height);
     }
-    skip("drawn");
+    status("draw failed");
 
     ID3DXEffect* effect = R.CloudsEffect;
     const D3DMATRIX& proj = *(const D3DMATRIX*)vp->mProjectionMatrix;
@@ -363,8 +370,8 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     }
     // Matched to the sky in the scene behind them, while the march has targets of its own to draw
     // into and can read the scene; the reflections keep the game's cloud colour.
-    const bool canReadScene = !reflection && R.CloudSurf[0] && R.CloudSurf[1] && R.CloudSurf[2] && R.CloudSkyRefSurf &&
-                              R.CloudMarchSurf[0] && R.CloudMarchSurf[1];
+    const bool halfSize = !reflection && R.CloudSurf[0] && R.CloudSurf[1] && R.CloudSurf[2] && R.CloudMarchSurf[0] && R.CloudMarchSurf[1];
+    const bool canReadScene = halfSize && R.CloudSkyRefSurf;
     // The shaded side is lit by the sky above it rather than the sun: it takes the sky's hue at its
     // own brightness, by VolumetricCloudsSkyLight, and the sunlit side some of it too. The hue of
     // the sky on screen (CloudsSkyRef, in Clouds.fx), the reflections that of the frame before:
@@ -566,54 +573,24 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     effect->SetFloat(effect->GetParameterByName(nullptr, "fEffectPressure"), RenderScale::EffectPressure());
     effect->SetFloat(effect->GetParameterByName(nullptr, "fMaxDistance"), R.fVolumetricCloudsMaxDistance);
 
-    IDirect3DSurface9* oldTarget = nullptr;
-    IDirect3DSurface9* oldTarget1 = nullptr;
-    IDirect3DSurface9* oldDepth = nullptr;
-    IDirect3DPixelShader9* oldPS = nullptr;
-    IDirect3DVertexShader9* oldVS = nullptr;
-    IDirect3DBaseTexture9* oldTextures[11] = {};
-    D3DVIEWPORT9 oldViewport = {};
-    DWORD savedRenderStates[std::size(kCloudRenderStates)] = {};
-    static constexpr D3DSAMPLERSTATETYPE kSamplerStates[] = { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_ADDRESSW,
-                                                               D3DSAMP_MAGFILTER, D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER,
-                                                               D3DSAMP_SRGBTEXTURE };
-    DWORD savedSamplerStates[11][std::size(kSamplerStates)] = {};
-
-    pDevice->GetRenderTarget(0, &oldTarget);
-    pDevice->GetRenderTarget(1, &oldTarget1);
-    pDevice->GetDepthStencilSurface(&oldDepth);
-    pDevice->GetViewport(&oldViewport);
+    // Exterior maps use RayClouds (coverage, detail and sky brightness).
+    // Planar maps also need a null scene depth, and the half-size pass uses s4.
+    const bool halfReflection = paraboloid ? R.bCarCloudReflectionsHalfRes : R.bVolumetricCloudsReflectionsHalfRes;
+    constexpr DWORD cloudInputs = (1u << 1) | (1u << 2) | (1u << 7);
+    const DWORD slots = reflection ? cloudInputs | (paraboloid ? 0u : 1u) | (halfReflection ? 1u << 4 : 0u) : ~0u;
     SavedVertexInput savedVertexInput(pDevice);
-    pDevice->GetPixelShader(&oldPS);
-    pDevice->GetVertexShader(&oldVS);
+    SavedShaders shaders(pDevice);
     SavedFullscreenConstants constants(pDevice);
-    for (DWORD slot = 0; slot < 11; ++slot)
-    {
-        pDevice->GetTexture(slot, &oldTextures[slot]);
-        for (size_t i = 0; i < std::size(kSamplerStates); ++i)
-            pDevice->GetSamplerState(slot, kSamplerStates[i], &savedSamplerStates[slot][i]);
-    }
-    for (size_t i = 0; i < std::size(kCloudRenderStates); ++i)
-    {
-        pDevice->GetRenderState(kCloudRenderStates[i].state, &savedRenderStates[i]);
-        pDevice->SetRenderState(kCloudRenderStates[i].state, kCloudRenderStates[i].value);
-    }
-
-    if (oldTarget1)
-        pDevice->SetRenderTarget(1, nullptr);
+    SavedSamplerRange<0, 11> samplers(pDevice, slots, 1u << 2);
+    SavedFrameTargets targets(real);
+    AppliedRenderStates states(real, kCloudRenderStates);
     // Keep the reflection depth test so the quad only draws over sky.
-    if (reflection)
-        pDevice->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
-    else
-        pDevice->SetDepthStencilSurface(nullptr);
-    pDevice->SetStreamSource(0, nullptr, 0, 0);
-    pDevice->SetVertexDeclaration(nullptr);
-    pDevice->SetFVF(kScreenVertexFVF);
+    if (!samplers.saved || !constants.saved || !states || !targets.DetachSecondary(reflection) ||
+        (reflection && FAILED(real->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE))) ||
+        FAILED(pDevice->SetFVF(kScreenVertexFVF)))
+        return fail("cloud state setup failed");
     const float quadZ = reflection ? 1.0f : 0.0f;
 
-    // Half size, accumulated, laid over the scene at full size; one full size pass straight into
-    // the scene while the half size targets are missing, and for the reflections.
-    const bool halfSize = !reflection && R.CloudSurf[0] && R.CloudSurf[1] && R.CloudSurf[2] && R.CloudMarchSurf[0] && R.CloudMarchSurf[1];
     const int prevAccum = 1 + R.nCloudAccumIndex;
     const int nextAccum = 1 + (R.nCloudAccumIndex ^ 1);
     D3DSURFACE_DESC halfDesc = {};
@@ -645,43 +622,51 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     // the same filtering and read linear data, including the noise volumes.
     for (DWORD slot = 0; slot < 11; ++slot)
     {
-        const bool wrap = slot == 1 || slot == 2;
-        const bool linear = slot != 0 && slot != 3 && slot != 8 && slot != 9;
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSU, wrap ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSV, wrap ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSW, wrap ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MAGFILTER, linear ? D3DTEXF_LINEAR : D3DTEXF_POINT);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MINFILTER, linear ? D3DTEXF_LINEAR : D3DTEXF_POINT);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MIPFILTER, slot == 1 ? D3DTEXF_LINEAR : D3DTEXF_NONE);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_SRGBTEXTURE, FALSE);
+        if (!(slots & (1u << slot))) continue;
+        const DWORD address = slot == 1 || slot == 2 ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP;
+        const DWORD filter = slot != 0 && slot != 3 && slot != 8 && slot != 9 ? D3DTEXF_LINEAR : D3DTEXF_POINT;
+        if (!SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSU, address) ||
+            !SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSV, address) ||
+            (slot == 2 && !SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSW, address)) ||
+            !SetSamplerStateBoth(pDevice, slot, D3DSAMP_MAGFILTER, filter) ||
+            !SetSamplerStateBoth(pDevice, slot, D3DSAMP_MINFILTER, filter) ||
+            !SetSamplerStateBoth(pDevice, slot, D3DSAMP_MIPFILTER, slot == 1 ? D3DTEXF_LINEAR : D3DTEXF_NONE) ||
+            !SetSamplerStateBoth(pDevice, slot, D3DSAMP_SRGBTEXTURE, FALSE))
+            return fail("cloud sampler setup failed");
     }
 
     IDirect3DTexture9* reflectionHalf = nullptr;    // while CloudsUpscale lays it over the reflection
     auto* lightTarget = R.CloudSurf[history ? 0 : nextAccum];
     auto bindTextures = [&](IDirect3DSurface9* target)
     {
-        const bool light = halfSize && target == lightTarget;
-        const bool resolve = history && target == R.CloudSurf[nextAccum];
-        const bool composite = halfSize && target == sceneSurface;
-        const bool readScene = halfSize && (light || target == R.CloudSkyRefSurf);
-        const bool readSkyRef = target != R.CloudSkyRefSurf && R.nCloudSkyRefFrame &&
-            FrameHistory::Frame() - R.nCloudSkyRefFrame <= 2;
-        // The samplers have fixed registers: s0 depth, s1 coverage, s2 detail, s3 this frame's
-        // half size clouds, s4 the history, s5 the accumulated clouds, s6 the scene, for the sky's
-        // brightness, never while drawing into it, s7 that brightness, s8 and s9 the march's sums, s10 the
-        // physical sky's SkyView table.
-        // The reflections have no depth texture of their own: none reads as sky everywhere.
-        SetTextureBoth(pDevice, 0, reflection ? nullptr : R.mDepthRT->mD3DTexture);
-        SetTextureBoth(pDevice, 1, coverage);
-        SetTextureBoth(pDevice, 2, detail);
-        SetTextureBoth(pDevice, 3, resolve ? R.CloudTex[0]->mD3DTexture : nullptr);
-        SetTextureBoth(pDevice, 4, resolve ? R.CloudTex[prevAccum]->mD3DTexture : reflectionHalf);
-        SetTextureBoth(pDevice, 5, composite ? R.CloudTex[nextAccum]->mD3DTexture : nullptr);
-        SetTextureBoth(pDevice, 6, readScene ? sceneBase : nullptr);
-        SetTextureBoth(pDevice, 7, readSkyRef && R.CloudSkyRefTex ? R.CloudSkyRefTex->mD3DTexture : nullptr);
-        SetTextureBoth(pDevice, 8, light ? R.CloudMarchTex[0]->mD3DTexture : nullptr);
-        SetTextureBoth(pDevice, 9, light || resolve ? R.CloudMarchTex[1]->mD3DTexture : nullptr);
-        SetTextureBoth(pDevice, 10, !reflection && pbrShare > 0.0f && R.SkyViewTex ? R.SkyViewTex->mD3DTexture : nullptr);
+        // Bind just the inputs read by this entry point in Clouds.fx. Each
+        // intermediate is written before its first read in this sequence.
+        if (reflectionHalf)
+            return SetTextureBoth(pDevice, 4, reflectionHalf);
+        auto depth = [&] { return SetTextureBoth(pDevice, 0, reflection ? nullptr : R.mDepthRT->mD3DTexture); };
+        auto noise = [&] { return SetTextureBoth(pDevice, 1, coverage) && SetTextureBoth(pDevice, 2, detail); };
+        auto sky = [&] { return SetTextureBoth(pDevice, 10, pbrShare > 0.0f && R.SkyViewTex ? R.SkyViewTex->mD3DTexture : nullptr); };
+        auto brightness = [&] {
+            const bool recent = R.nCloudSkyRefFrame && FrameHistory::Frame() - R.nCloudSkyRefFrame <= 2;
+            return SetTextureBoth(pDevice, 7, recent && R.CloudSkyRefTex ? R.CloudSkyRefTex->mD3DTexture : nullptr);
+        };
+        if (!halfSize) // Full-size fallback or native reflections. Only planar rays sample depth.
+            return (paraboloid || depth()) && noise() && brightness();
+        if (target == R.CloudSkyRefSurf)
+            return depth() && SetTextureBoth(pDevice, 6, sceneBase) && sky();
+        if (target == R.RayCloudSurf)
+            return noise() && brightness();
+        if (target == R.CloudMarchSurf[0])
+            return depth() && noise();
+        if (target == lightTarget)
+            return SetTextureBoth(pDevice, 2, detail) && SetTextureBoth(pDevice, 6, sceneBase) && brightness() &&
+                SetTextureBoth(pDevice, 8, R.CloudMarchTex[0]->mD3DTexture) &&
+                SetTextureBoth(pDevice, 9, R.CloudMarchTex[1]->mD3DTexture) && sky();
+        if (history && target == R.CloudSurf[nextAccum])
+            return SetTextureBoth(pDevice, 3, R.CloudTex[0]->mD3DTexture) &&
+                SetTextureBoth(pDevice, 4, R.CloudTex[prevAccum]->mD3DTexture) &&
+                SetTextureBoth(pDevice, 9, R.CloudMarchTex[1]->mD3DTexture);
+        return target == sceneSurface && depth() && SetTextureBoth(pDevice, 5, R.CloudTex[nextAccum]->mD3DTexture);
     };
     // The passes are timed apart only in the scene's clouds, not in the reflection map's.
     auto drawPass = [&](const char* techniqueName, IDirect3DSurface9* target, float w, float h, bool blend, int profile,
@@ -696,21 +681,24 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         if (tile) w = h = float(R.RayCloudTileSize());
         const float x0 = target == sceneSurface ? originX : float(phase % side) * w;
         const float y0 = target == sceneSurface ? originY : float(phase / side) * h;
-        if (target == sceneSurface && halfSize && !history)
-            SetTextureBoth(pDevice, 6, nullptr); // Light went directly into the accumulation.
-        if (FAILED(pDevice->SetRenderTarget(0, target)) ||
-            (halfSize && target == R.CloudMarchSurf[0] && FAILED(pDevice->SetRenderTarget(1, R.CloudMarchSurf[1]))))
+        // The light pass sampled the scene. Unbind it before compositing.
+        if (target == sceneSurface && halfSize && !SetTextureBoth(pDevice, 6, nullptr))
+            return false;
+        if (FAILED(real->SetRenderTarget(0, target)) ||
+            (halfSize && target == R.CloudMarchSurf[0] && FAILED(real->SetRenderTarget(1, R.CloudMarchSurf[1]))))
             return false;
         D3DVIEWPORT9 viewport = { DWORD(x0), DWORD(y0), DWORD(w), DWORD(h), 0.0f, 1.0f };
-        if (FAILED(pDevice->SetViewport(&viewport)))
+        if (FAILED(real->SetViewport(&viewport)))
             return false;
-        pDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, blend ? TRUE : FALSE);
-        pDevice->SetRenderState(D3DRS_COLORWRITEENABLE, blend ? (D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE) : 0xF);
+        if (FAILED(real->SetRenderState(D3DRS_ALPHABLENDENABLE, blend ? TRUE : FALSE)) ||
+            FAILED(real->SetRenderState(D3DRS_COLORWRITEENABLE, blend ? 0x7 : 0xF)))
+            return false;
         // VPOS counts from the target's corner: the rays start from the viewport's.
         D3DXVECTOR4 info = ProjInfo(proj, w, h);
         info.z -= x0 * info.x;
         info.w -= y0 * info.y;
-        effect->SetVector(effect->GetParameterByName(nullptr, "vec4ProjInfo"), &info);
+        if (FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4ProjInfo"), &info)))
+            return false;
         ScreenQuad screenQuad = ScreenQuad::Rect(x0, y0, w, h, quadZ);
         // Transform only the cloud march. CloudsUpscale samples the resulting
         // texture in its original target coordinates, with the sky depth test.
@@ -737,9 +725,8 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         bool drawn = false;
         if (passes && SUCCEEDED(effect->BeginPass(0)))
         {
-            if (SUCCEEDED(effect->CommitChanges()))
+            if (SUCCEEDED(effect->CommitChanges()) && bindTextures(target))
             {
-                bindTextures(target);
                 BindEffectConstantsOnly(pDevice, effect);
                 ProfilerScope timedPass(pDevice, reflection ? -1 : profile);
                 drawn = SUCCEEDED(screenQuad.Draw(pDevice));
@@ -756,7 +743,6 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         return true;
     };
 
-    const bool halfReflection = paraboloid ? R.bCarCloudReflectionsHalfRes : R.bVolumetricCloudsReflectionsHalfRes;
     if (halfSize)
     {
         // The sky's brightness first, blended into its 1 x 1 target; the march reads it.
@@ -781,13 +767,14 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         }
         // The march into its two targets, then its light into the half size clouds.
         const bool marched = drawPass("CloudsMarch", R.CloudMarchSurf[0], halfWidth, halfHeight, false, kProfCloudsMarch);
-        const bool detached = SUCCEEDED(pDevice->SetRenderTarget(1, nullptr));
+        const bool detached = SUCCEEDED(real->SetRenderTarget(1, nullptr));
         // Without history the resolve would just copy the light pass.
         if (marched && detached &&
             drawPass("CloudsLight", lightTarget, halfWidth, halfHeight, false, kProfCloudsLight) &&
             (!history || drawPass("CloudsResolve", R.CloudSurf[nextAccum], halfWidth, halfHeight, false, kProfCloudsResolve)) &&
             drawPass("CloudsComposite", sceneSurface, width, height, true, kProfCloudsComposite))
         {
+            status("drawn");
             R.nCloudAccumIndex ^= 1;
             R.cloudHistoryEye[0] = worldX.w;
             R.cloudHistoryEye[1] = worldY.w;
@@ -802,38 +789,23 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     else if (auto* halfTarget = reflection && halfReflection ? ReflectionHalfTarget(pDevice, width, height) : nullptr)
     {
         // Depth-test the upscaled result against the reflection at its original size.
-        pDevice->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
-        const bool drawn = drawPass("Clouds", halfTarget->surf, float(halfTarget->width), float(halfTarget->height), false, kProfCloudsMarch, paraboloid);
-        pDevice->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
-        if (drawn)
+        const bool drawn = SUCCEEDED(real->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE)) &&
+            drawPass("Clouds", halfTarget->surf, float(halfTarget->width), float(halfTarget->height), false, kProfCloudsMarch, paraboloid);
+        if (drawn && SUCCEEDED(real->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE)))
         {
             reflectionHalf = halfTarget->tex;
-            drawPass("CloudsUpscale", sceneSurface, width, height, true, kProfCloudsComposite);
+            if (drawPass("CloudsUpscale", sceneSurface, width, height, true, kProfCloudsComposite))
+            {
+                status("drawn at half resolution");
+                if (paraboloid) R.carCloudSize = halfTarget->width;
+            }
         }
     }
-    else
-        drawPass("Clouds", sceneSurface, width, height, true, kProfCloudsMarch, paraboloid);
-
-    for (size_t i = 0; i < std::size(kCloudRenderStates); ++i)
-        pDevice->SetRenderState(kCloudRenderStates[i].state, savedRenderStates[i]);
-    for (DWORD slot = 0; slot < 11; ++slot)
+    else if (drawPass("Clouds", sceneSurface, width, height, true, kProfCloudsMarch, paraboloid))
     {
-        SetTextureBoth(pDevice, slot, oldTextures[slot]);
-        for (size_t i = 0; i < std::size(kSamplerStates); ++i)
-            SetSamplerStateBoth(pDevice, slot, kSamplerStates[i], savedSamplerStates[slot][i]);
-        SAFE_RELEASE(oldTextures[slot]);
+        status("drawn at full resolution");
+        if (paraboloid) R.carCloudSize = UINT(width);
     }
-    pDevice->SetPixelShader(oldPS);
-    pDevice->SetVertexShader(oldVS);
-    pDevice->SetRenderTarget(0, oldTarget);
-    pDevice->SetRenderTarget(1, oldTarget1);
-    pDevice->SetDepthStencilSurface(oldDepth);
-    pDevice->SetViewport(&oldViewport);
 
-    SAFE_RELEASE(oldPS);
-    SAFE_RELEASE(oldVS);
-    SAFE_RELEASE(oldDepth);
-    SAFE_RELEASE(oldTarget);
-    SAFE_RELEASE(oldTarget1);
     SAFE_RELEASE(sceneSurface);
 }

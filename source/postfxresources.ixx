@@ -888,6 +888,7 @@ public:
     int nWaterSsrSurface = -1;
     D3DVIEWPORT9 CloudReflectionViewport = {};
     UINT CloudReflectionTarget[2] = {};
+    UINT carCloudSize = 0; // Last completed exterior cloud march since the previous log, before any upscale.
     HRESULT hrCloudsEffect = S_OK;
     IDirect3DTexture9* CloudNoiseTexture = nullptr;
     IDirect3DTexture9* CloudNoiseTex();

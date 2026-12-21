@@ -93,14 +93,14 @@ export bool SharpenShownFrame(IDirect3DDevice9* device, IDirect3DTexture9* frame
     SavedVertexInput input(device);
     SavedShaders shaders(device);
     SavedPixelConstants<200, 2> constants(device);
-    SavedSamplerRange<2, 3> samplers(device);
+    const bool rendered = frame == present && R.CASRendered_PS;
+    SavedSamplerRange<2, 3> samplers(device, rendered ? (1u << 2) | (1u << 4) : ~0u);
     AppliedRenderStates renderStates(device, states);
     SavedFrameTargets targets(device);
     const D3DVIEWPORT9 viewport{ 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
     if (!samplers.saved || !constants.saved || !renderStates || !targets.DetachSecondary() ||
         FAILED(device->SetRenderTarget(0, target)) || FAILED(device->SetViewport(&viewport))) return false;
 
-    const bool rendered = frame == present && R.CASRendered_PS;
     IDirect3DTexture9* textures[] = { frame, present, hudLess };
     for (DWORD i = 0; i < std::size(textures); ++i)
     {
