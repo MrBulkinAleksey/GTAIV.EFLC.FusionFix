@@ -142,6 +142,7 @@ namespace
 
     // Depth buffer of the screen size for targets of the screen size, and the scene's one it stands in for
     IDirect3DSurface9* FullDepth = nullptr;
+    DWORD fullDepthFailedAt = 0;
     IDirect3DSurface9* SceneDepth = nullptr;
     // Made and released under this lock: while the game loads, the main thread draws the loading screens as the render
     // thread draws too, and both made a full size depth buffer at once; the one written over had no owner left and
@@ -307,10 +308,11 @@ namespace
     }
 
     // Binds a depth buffer past the hooks, and keeps track of it
-    void BindDepth(IDirect3DDevice9* device, IDirect3DSurface9* surface)
+    bool BindDepth(IDirect3DDevice9* device, IDirect3DSurface9* surface)
     {
-        if (SUCCEEDED(RealSetDepthStencilSurface(device, surface)))
-            BoundDepth.Set(surface);
+        if (!RealSetDepthStencilSurface || FAILED(RealSetDepthStencilSurface(device, surface))) return false;
+        BoundDepth.Set(surface);
+        return true;
     }
 
     // Pairs the scene's depth buffer with targets of its size, and the full size one with the others
@@ -328,30 +330,40 @@ namespace
 
         if (ds.surface != FullDepth && IsRenderSize(ds.width, ds.height) && (rtWidth > ds.width || rtHeight > ds.height))
         {
+            if (rtWidth > DisplayWidth || rtHeight > DisplayHeight) return;
             // INTZ is a texture format, a plain depth surface takes D24S8
             if (!FullDepth)
             {
                 std::lock_guard lock(FullDepthMutex);
                 if (!FullDepth)
                 {
+                    if (rage::grcDevice::IsDeviceLost() || PostFxPass::PassTargetCoolingDown(fullDepthFailedAt)) return;
                     IDirect3DSurface9* depth = nullptr;
-                    device->CreateDepthStencilSurface(DisplayWidth, DisplayHeight, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &depth, nullptr);
+                    if (FAILED(device->CreateDepthStencilSurface(DisplayWidth, DisplayHeight, D3DFMT_D24S8,
+                        D3DMULTISAMPLE_NONE, 0, FALSE, &depth, nullptr)) || !depth)
+                    {
+                        fullDepthFailedAt = PostFxPass::PassTargetFailureTime();
+                        LogOnce(5, "Full size depth unavailable, retrying in two seconds");
+                        return;
+                    }
                     FullDepth = depth;
-                    Log("full size depth %ux%u %s on thread %lu", DisplayWidth, DisplayHeight, depth ? "made" : "NOT made", GetCurrentThreadId());
+                    fullDepthFailedAt = 0;
+                    Log("full size depth %ux%u made on thread %lu", DisplayWidth, DisplayHeight, GetCurrentThreadId());
                 }
             }
-            if (FullDepth && rtWidth <= DisplayWidth && rtHeight <= DisplayHeight)
+            // BindDepth also updates ds. Remember the original only if the
+            // runtime accepted the replacement.
+            auto* original = ds.surface;
+            if (FullDepth && BindDepth(device, FullDepth))
             {
-                SceneDepth = ds.surface;
-                BindDepth(device, FullDepth);
+                SceneDepth = original;
                 if (RenderScale::TraceDepth)
                     RenderScale::TraceDepth("full size depth in for the scene's", SceneDepth, BoundTarget.surface, 0);
             }
         }
         else if (ds.surface == FullDepth && IsRenderSize(rtWidth, rtHeight) && SceneDepth)
         {
-            BindDepth(device, SceneDepth);
-            if (RenderScale::TraceDepth)
+            if (BindDepth(device, SceneDepth) && RenderScale::TraceDepth)
                 RenderScale::TraceDepth("scene's depth back in for the full size one", SceneDepth, BoundTarget.surface, 0);
         }
     }
@@ -387,11 +399,14 @@ namespace
     HRESULT __stdcall GetDepthStencilSurface(IDirect3DDevice9* device, IDirect3DSurface9** surface)
     {
         auto hr = RealGetDepthStencilSurface(device, surface);
-        if (SUCCEEDED(hr) && surface && *surface && *surface == FullDepth && SceneDepth)
+        if (SUCCEEDED(hr) && surface && *surface && *surface == FullDepth)
         {
             (*surface)->Release();
             *surface = SceneDepth;
-            SceneDepth->AddRef();
+            // A resize can temporarily leave the private depth bound without
+            // a known game counterpart. Never leak its reference into a state save.
+            if (!*surface) return D3DERR_NOTFOUND;
+            (*surface)->AddRef();
         }
         return hr;
     }
@@ -641,10 +656,13 @@ namespace
         if (rage::grcDevice::IsDeviceLost() || FAILED(device->CreateQuery(D3DQUERYTYPE_EVENT, &retiredFence))) return;
         RetiredTextures.reserve(count);
         RetiredSurfaces.reserve(count);
+        IDirect3DSurface9* resizedDepth = nullptr;
         for (size_t j = 0; j < count; ++j)
         {
             auto& item = batch[j];
             auto rt = item.rt;
+            if (SceneDepth && rt->mD3DSurface == SceneDepth)
+                resizedDepth = item.surface;
             if (item.texture)
             {
                 RetiredTextures.push_back(rt->mD3DTexture);
@@ -664,8 +682,9 @@ namespace
         BoundTarget = {};
         RenderWidth = w;
         RenderHeight = h;
-        // The depth pairing derives the scene's depth again from the new sizes
-        SceneDepth = nullptr;
+        // FullDepth may still be bound while the game saves its next targets.
+        // Keep only an exact match from this batch, never the retired pointer.
+        SceneDepth = resizedDepth;
         BoundDepth = {};
         ApplyGlobalScreenSize(bInScene);
         RenderScale::OnDynamicResize(w, h);
@@ -706,6 +725,7 @@ namespace
             if (FullDepth)
                 FullDepth->Release();
             FullDepth = nullptr;
+            fullDepthFailedAt = 0;
         }
         SceneDepth = nullptr;
         BoundTarget = {};
