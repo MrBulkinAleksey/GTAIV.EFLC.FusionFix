@@ -34,9 +34,20 @@ namespace DxrReflections
         return changed;
     }
 
-    constexpr uint32_t DiffuseHistoryMode(bool enabled, bool valid, uint32_t changed)
+    // Eight R32 words per half-resolution cell. One texture suffices
+    // for deferred hits, two allow reconnection across frames.
+    constexpr uint32_t GiBufferCount(uint32_t columns, uint32_t rows)
+    {
+        if (!columns || !rows || columns > 4096u || rows > 8192u) return 0u;
+        constexpr uint64_t budget = 160ull * 1024 * 1024;
+        const uint64_t bytes = uint64_t(columns) * rows * 32u;
+        return bytes > budget ? 0u : (bytes * 2u > budget ? 1u : 2u);
+    }
+
+    constexpr uint32_t DiffuseHistoryMode(bool enabled, bool valid, uint32_t changed, bool havePair = true)
     {
         if (!enabled) return 0u;
+        if (!havePair) return RasterGiHitsOnly;
         return valid && !(changed & RenderScene::ReflectionFlags::ScreenGI) ? RasterGiReuse : RasterGiSeed;
     }
 

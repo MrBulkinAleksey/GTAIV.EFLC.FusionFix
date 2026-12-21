@@ -127,6 +127,12 @@ DXR_SHARED float EmissionReplayWeight(DXR_UINT tag, DXR_UINT replayMask, bool pr
 
 static DXR_SHARED const DXR_UINT RasterGiSeed = 1u;
 static DXR_SHARED const DXR_UINT RasterGiReuse = 2u;
+static DXR_SHARED const DXR_UINT RasterGiHitsOnly = 3u;
+
+DXR_SHARED bool StoresGiReservoirs(DXR_UINT mode)
+{
+    return mode == RasterGiSeed || mode == RasterGiReuse;
+}
 
 // Each queue holds at most 128 rays, so no sum can carry into the
 // next byte. Multiplication gives four inclusive prefix sums per word.

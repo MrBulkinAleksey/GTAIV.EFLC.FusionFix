@@ -33,7 +33,7 @@ float4 UnpackGiRadiance(uint rg, uint bw)
 // only if it could itself exceed the local bound.
 void RejectGiOutlier(uint2 cell, float limit)
 {
-    if (!giMode || limit >= MaxGiBouncePeak) return;
+    if (!StoresGiReservoirs(giMode) || limit >= MaxGiBouncePeak) return;
     const uint2 dest = cell * uint2(4,2);
     const uint2 tagAt = dest + uint2(3,0);
     if (!GiReservoirCount(giReservoirs[tagAt])) return;

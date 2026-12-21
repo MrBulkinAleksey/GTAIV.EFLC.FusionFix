@@ -781,6 +781,9 @@ namespace DxrReflections
                 // Keep a margin for the rotating subpixel and camera motion.
                 extras.reuseDistance = LightingReuseDistance(cb.budgetPressure,previousLightingPressure,travel);
                 extras.interiorFactor = std::clamp(frame->InteriorFactor, 0.0f, 1.0f);
+                // Keep the single-texture fallback small. The optional
+                // receiver cache costs more per cell than a second reservoir.
+                if (diffuseGi && !oldGiReservoirs) cb.qualityFlags |= DisablePreparedReceivers;
                 if (diffuseGi && !(cb.qualityFlags & DisablePreparedReceivers))
                 {
                     if (!receivers && !receiverFailed)
@@ -825,7 +828,8 @@ namespace DxrReflections
                     cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
                 // Each GI reservoir holds the residual after screen coverage.
                 // Rebuild it on handover without dropping unrelated histories.
-                cb.giMode = DiffuseHistoryMode(diffuseGi, lastGi && (cb.flags & F::HistoryValid), extras.changedCoverage);
+                cb.giMode = DiffuseHistoryMode(diffuseGi, lastGi && (cb.flags & F::HistoryValid),
+                    extras.changedCoverage, oldGiReservoirs.Get() != nullptr);
                 // Temporal and Filter reuse the ray metadata UAV for motion.
                 // On cuts and in diagnostic views there is no useful motion to export.
                 if (!exportReflectionMotion || frame->Fx.Debug || !(cb.flags & F::HistoryValid))
@@ -1543,7 +1547,7 @@ namespace DxrReflections
                             lightingDelta.Swap(previousLighting);
                         lightingSurface.Swap(previousSurface);
                         if (useReservoirs) reservoirs.Swap(previousReservoirs);
-                        if (cb.giMode) giReservoirs.Swap(oldGiReservoirs);
+                        if (StoresGiReservoirs(cb.giMode)) giReservoirs.Swap(oldGiReservoirs);
                     }
                     if (traceWater)
                     {
@@ -1602,7 +1606,7 @@ namespace DxrReflections
                 wroteMotion = reflections && (cb.flags & F::EnhancedInputs);
                 parity ^= 1u;
                 hasHistory = true;
-                lastGi = cb.giMode != 0;
+                lastGi = StoresGiReservoirs(cb.giMode);
                 lastLocalReservoirs = useReservoirs;
                 lastWater = cb.waterFlags;
                 std::memcpy(waterForward, cb.worldToClip[3], sizeof(waterForward));
@@ -2017,16 +2021,28 @@ namespace DxrReflections
             const UINT w = (texWidth + 1) / 2, h = (texHeight + 1) / 2;
             try
             {
-                if (w > 4096 || uint64_t(w) * h * 64 > 160ull * 1024 * 1024)
-                    throw std::runtime_error("history exceeds 160 MiB or texture width limit");
-                auto first = CreateUavTexture(w * 4, h * 2, DXGI_FORMAT_R32_UINT);
+                const UINT count = GiBufferCount(w,h);
+                if (!count)
+                    throw std::runtime_error("hit buffer exceeds 160 MiB or texture dimension limit");
+                giReservoirs = CreateUavTexture(w * 4, h * 2, DXGI_FORMAT_R32_UINT);
+                if (count == 1u)
+                {
+                    log("DXR diffuse GI hits only: %.1f MiB (history exceeds 160 MiB)", double(w) * h * 32 / 1048576.0);
+                    return;
+                }
                 oldGiReservoirs = CreateUavTexture(w * 4, h * 2, DXGI_FORMAT_R32_UINT);
-                giReservoirs.Swap(first);
                 log("DXR GI reservoirs: %.1f MiB", double(w) * h * 64 / 1048576.0);
             }
             catch (const std::exception& ex)
             {
                 if (FAILED(device->GetDeviceRemovedReason())) throw;
+                if (giReservoirs)
+                {
+                    // TraceDiffuseHits still owns u24. Keep its fresh paths
+                    // and the independent filtered lighting history.
+                    log("DXR diffuse GI hits only: %.1f MiB (history unavailable: %s)", double(w) * h * 32 / 1048576.0, ex.what());
+                    return;
+                }
                 giFailed = true;
                 log("DXR diffuse GI disabled for this size: %s", ex.what());
             }

@@ -304,7 +304,7 @@ bool WriteLightingSample(uint3 id)
             directEmission = max(guided, direct) - radiance.nativeFill;
         }
 #ifdef DEFERRED_DIFFUSE
-        resample = giMode && solid && !screenHit;
+        resample = StoresGiReservoirs(giMode) && solid && !screenHit;
 #endif
     }
     const LightingProjection prior = ProjectLighting(pixel,relativePos,n);

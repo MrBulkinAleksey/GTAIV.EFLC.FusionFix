@@ -1124,6 +1124,30 @@ TEST(temporary_diffuse_hits_never_publish_gi_history)
     CHECK(GiReservoirCount(0x07000000u) == 7u);
 }
 
+TEST(gi_keeps_deferred_hits_when_only_one_texture_fits)
+{
+    using namespace DxrReflections;
+    CHECK(GiBufferCount(640,400) == 2u);
+    CHECK(GiBufferCount(2048,1280) == 2u); // exactly 160 MiB for the pair
+    CHECK(GiBufferCount(2048,1281) == 1u);
+    CHECK(GiBufferCount(2560,1440) == 1u);
+    CHECK(GiBufferCount(4096,1280) == 1u);
+    CHECK(GiBufferCount(4096,1281) == 0u);
+    CHECK(GiBufferCount(4097,1) == 0u);
+    CHECK(GiBufferCount(1,8193) == 0u);
+    CHECK(GiBufferCount(0,400) == 0u);
+    CHECK(!StoresGiReservoirs(0u));
+    CHECK(StoresGiReservoirs(RasterGiSeed));
+    CHECK(StoresGiReservoirs(RasterGiReuse));
+    CHECK(!StoresGiReservoirs(RasterGiHitsOnly));
+    for (bool valid : {false,true})
+    {
+        CHECK(DiffuseHistoryMode(false,valid,0u,false) == 0u);
+        CHECK(DiffuseHistoryMode(true,valid,0u,false) == RasterGiHitsOnly);
+        CHECK(DiffuseHistoryMode(true,valid,RS::ReflectionFlags::ScreenGI,false) == RasterGiHitsOnly);
+    }
+}
+
 TEST(gi_coverage_handover_reseeds_only_the_diffuse_reservoir)
 {
     using namespace DxrReflections;

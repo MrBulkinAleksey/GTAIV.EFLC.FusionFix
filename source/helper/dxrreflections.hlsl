@@ -185,7 +185,7 @@ cbuffer Constants : register(b0)
     uint4 lampMasks[128];
     float waterTime;
     uint flashWords;
-    uint giMode; // 0 disabled, 1 seed, 2 reuse
+    uint giMode; // 0 disabled, 1 seed, 2 reuse, 3 deferred hits only
     uint rippleCount;
     float4 signCenters[32]; // xyz world centre, w bounding radius
     float4 signExtents[32]; // xyz world half extents, w active strength
