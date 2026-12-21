@@ -105,19 +105,21 @@ public:
         return keepDepth || !depth || SUCCEEDED(device->SetDepthStencilSurface(nullptr));
     }
 
-    void Restore()
+    bool Restore()
     {
-        if (!device) return;
+        if (!device) return true;
+        bool ok = true;
         for (DWORD i = 0; i < 4; ++i)
         {
-            if (saved[i] && (i || targets[i])) device->SetRenderTarget(i, targets[i]);
+            if (saved[i] && (i || targets[i]) && FAILED(device->SetRenderTarget(i, targets[i]))) ok = false;
             if (targets[i]) targets[i]->Release();
         }
-        if (savedDepth) device->SetDepthStencilSurface(depth);
+        if (savedDepth && FAILED(device->SetDepthStencilSurface(depth))) ok = false;
         if (depth) depth->Release();
-        if (savedViewport) device->SetViewport(&viewport);
-        if (savedScissor) device->SetScissorRect(&scissor);
+        if (savedViewport && FAILED(device->SetViewport(&viewport))) ok = false;
+        if (savedScissor && FAILED(device->SetScissorRect(&scissor))) ok = false;
         device = nullptr;
+        return ok;
     }
 
     ~SavedFrameTargets() { Restore(); }
