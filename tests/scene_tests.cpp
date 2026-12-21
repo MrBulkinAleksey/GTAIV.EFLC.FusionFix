@@ -10,6 +10,7 @@
 #include "renderer/resolution_budget.hpp"
 #include "renderer/temporal_filter.hpp"
 #include "renderer/light_depth.hpp"
+#include "renderer/shadow_cascade.hpp"
 #include "renderer/frame_comparison.hpp"
 #include "renderer/frame_pacing.hpp"
 #include "renderer/display_transfer.hpp"
@@ -45,6 +46,55 @@
 #endif
 
 namespace RS = RenderScene;
+
+TEST(cascade_reuse_includes_the_receivers_scale_offset_and_depth_origin)
+{
+    float frame[0x270 / 4]{};
+    frame[0] = 2;
+    frame[1] = -1;
+    frame[4] = 1;
+    frame[8] = 0.25f;
+    frame[10] = 0.25f;
+    frame[0x60 / 4] = frame[0x60 / 4 + 5] = 1;
+    frame[0x250 / 4 + 2] = 1;
+    float* camera = frame + 0x260 / 4;
+    camera[2] = 10;
+    const auto drawn = RS::ShadowProjection::Read(frame, 2);
+    CHECK(drawn.rows[0][0] == 1 && drawn.rows[0][3] == 0.5);
+    CHECK(drawn.rows[2][2] == -1 && drawn.rows[2][3] == 10);
+    float texels, depth;
+    auto fits = [&] { return drawn.Fits(RS::ShadowProjection::Read(frame, 2), camera, 85, 2048, texels, depth); };
+    frame[11] = 2; // The fourth quarter cannot affect the third.
+    CHECK(fits());
+    frame[10] += 0.5f / 8192;
+    CHECK(fits() && texels == 0.5f);
+    frame[10] += 0.25f / 8192;
+    CHECK(!fits());
+    frame[10] = 0.25f;
+    frame[14] = 0.5f / 2048;
+    CHECK(fits() && texels == 0.5f);
+    camera[2] += 0.0625f;
+    CHECK(!fits() && depth == 0.0625f);
+}
+
+TEST(cascade_reuse_checks_the_far_edge_even_when_the_centre_matches)
+{
+    RS::ShadowProjection drawn{};
+    drawn.rows[0][0] = drawn.rows[1][1] = drawn.rows[2][2] = 1;
+    float camera[] = { 1024, 0, 0 };
+    float texels, depth;
+    auto current = drawn;
+    current.rows[0][0] += 1.0 / (8192 * 256);
+    current.rows[0][3] -= 1024.0 / (8192 * 256);
+    CHECK(drawn.Fits(current, camera, 128, 2048, texels, depth) && texels == 0.5f);
+    CHECK(!drawn.Fits(current, camera, 256, 2048, texels, depth) && texels == 1);
+    current = drawn;
+    current.rows[2][2] = 0;
+    CHECK(!drawn.Fits(current, camera, 256, 2048, texels, depth));
+    current = drawn;
+    current.rows[0][3] = std::numeric_limits<double>::quiet_NaN();
+    CHECK(!drawn.Fits(current, camera, 256, 2048, texels, depth));
+}
 
 TEST(presentation_cadence_restarts_after_a_cut_pause_or_invalid_interval)
 {
