@@ -27,6 +27,7 @@
 #include "renderer/water_wake.hpp"
 #include "helper/effectstudy.hpp"
 #include "helper/renderer_screen.hpp"
+#include "helper/renderer_temporal_inputs.hpp"
 #include "helper/lightingstudy.hpp"
 #include "helper/dxrflags.hlsli"
 #include "helper/dxrspray.hpp"
@@ -421,6 +422,43 @@ TEST(temporal_rectangles_stay_inside_their_context)
     CHECK(!size.AcceptsOutput(960, 600, false));
     CHECK(!size.AcceptsOutput(1280, 801, true));
     CHECK(!RS::RenderDimensions{}.AcceptsOutput(0, 0, true));
+}
+
+TEST(temporal_outputs_are_distinct_from_the_inputs_sampled_by_each_dispatch)
+{
+    uintptr_t slots[4]{};
+    auto resource = [&](int slot) { return reinterpret_cast<ID3D12Resource*>(&slots[slot]); };
+    RS::DX12::UpscaleInputs up{};
+    up.color = resource(0);
+    up.depth = resource(1);
+    up.motion = resource(2);
+    CHECK(!up.CanUpscale(false));
+    up.output = resource(3);
+    CHECK(up.CanUpscale(true));
+    up.reactive = up.output;
+    CHECK(!up.CanUpscale(true));
+    CHECK(up.CanUpscale(false)); // DLSS does not bind FSR masks.
+    up.reactive = nullptr;
+    up.composition = up.output;
+    CHECK(!up.CanUpscale(true));
+    for (auto* input : {up.color,up.depth,up.motion})
+    {
+        up.output = input;
+        CHECK(!up.CanUpscale(false));
+        CHECK(!up.CanUpscale(true));
+    }
+
+    RS::DX12::FrameGenInputs prepare{}, generate{};
+    prepare.hudLess = resource(0);
+    generate.presentColor = resource(1);
+    CHECK(!generate.CanGenerate(prepare.hudLess));
+    generate.generatedOutput = generate.presentColor;
+    CHECK(!generate.CanGenerate(nullptr));
+    generate.generatedOutput = prepare.hudLess;
+    CHECK(!generate.CanGenerate(prepare.hudLess));
+    generate.generatedOutput = resource(2);
+    CHECK(generate.CanGenerate(prepare.hudLess));
+    CHECK(generate.CanGenerate(nullptr));
 }
 
 TEST(frame_generation_consumes_only_the_matching_preparation_once)

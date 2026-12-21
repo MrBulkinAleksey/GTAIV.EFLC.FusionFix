@@ -22,6 +22,7 @@
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers.h>
 
+#include "renderer_temporal_inputs.hpp"
 #include "renderer_fidelityfx.hpp"
 #include <ffx_upscale.h>
 #include <ffx_framegeneration.h>
@@ -92,61 +93,6 @@ namespace RenderScene::DX12
     {
         return TemporalJitter(frameIndex, JitterPhaseCount(renderWidth, displayWidth));
     }
-
-    struct UpscaleInputs
-    {
-        ID3D12Resource* color = nullptr;
-        ID3D12Resource* depth = nullptr;
-        ID3D12Resource* motion = nullptr;
-        ID3D12Resource* reactive = nullptr;
-        ID3D12Resource* composition = nullptr;
-        // Optional G-buffer guides for future Ray Reconstruction backends.
-        ID3D12Resource* diffuseAlbedo = nullptr;
-        ID3D12Resource* specularAlbedo = nullptr;
-        ID3D12Resource* normalRoughness = nullptr;
-        ID3D12Resource* specularHitDistance = nullptr;
-        ID3D12Resource* output = nullptr;
-        uint32_t renderWidth = 0;
-        uint32_t renderHeight = 0;
-        uint32_t displayWidth = 0;
-        uint32_t displayHeight = 0;
-        float jitterX = 0.0f;
-        float jitterY = 0.0f;
-        float motionScaleX = 1.0f;
-        float motionScaleY = 1.0f;
-        float sharpness = 0.0f;
-        float frameTimeMs = 16.6667f;
-        float cameraNear = 0.1f;
-        float cameraFar = 1000.0f;
-        float cameraFovY = 0.785398f;
-        bool reset = false;
-    };
-
-    struct FrameGenInputs
-    {
-        ID3D12Resource* depth = nullptr;
-        ID3D12Resource* motion = nullptr;
-        ID3D12Resource* presentColor = nullptr;
-        ID3D12Resource* hudLess = nullptr;
-        ID3D12Resource* generatedOutput = nullptr;
-        uint64_t frameId = 0;
-        uint32_t renderWidth = 0;
-        uint32_t renderHeight = 0;
-        float jitterX = 0.0f;
-        float jitterY = 0.0f;
-        float motionScaleX = 1.0f;
-        float motionScaleY = 1.0f;
-        float frameTimeMs = 16.6667f;
-        float cameraNear = 0.1f;
-        float cameraFar = 1000.0f;
-        float cameraFovY = 0.785398f;
-        float cameraPosition[3]{};
-        float cameraUp[3]{ 0.0f, 0.0f, 1.0f };
-        float cameraRight[3]{ 1.0f, 0.0f, 0.0f };
-        float cameraForward[3]{ 0.0f, 1.0f, 0.0f };
-        float maxLuminance = DefaultGenerationPeakNits;
-        bool reset = false;
-    };
 
     inline constexpr char DefaultNgxProjectId[] = "1b4f6c2e-9a3d-4e57-8c21-6f0d3b7a9e14";
 
@@ -501,7 +447,7 @@ namespace RenderScene::DX12
 
         bool Evaluate(ID3D12GraphicsCommandList* cmd, const UpscaleInputs& in, UpscalerLog log = nullptr)
         {
-            if (!feature || !cmd || !in.color || !in.output || !in.depth || !in.motion) return false;
+            if (!feature || !cmd || !in.CanUpscale(false)) return false;
 
             auto eval = MakeDlssEvaluation(in);
             auto result = NGX_D3D12_EVALUATE_DLSS_EXT(cmd, feature, parameters, &eval);
@@ -547,6 +493,7 @@ namespace RenderScene::DX12
         bool generationHdr = false;
         bool upscaleHistoryValid = false;
         FramePreparation preparation;
+        ID3D12Resource* preparedHudLess = nullptr; // non-owning, valid while ready
         RenderDimensions maxUpscaleInput;
         RenderDimensions maxUpscaleOutput;
         RenderDimensions maxGenerationInput;
@@ -575,7 +522,7 @@ namespace RenderScene::DX12
         // A successful reset dispatch seeds history without producing a new view.
         bool FrameInterpolated() const { return preparation.Interpolated(); }
         void InvalidateUpscaleHistory() { upscaleHistoryValid = false; }
-        void InvalidateFrameGenHistory() { preparation = {}; }
+        void InvalidateFrameGenHistory() { preparation = {}; preparedHudLess = nullptr; }
         UpscalerBackend ActiveBackend() const { return activeBackend; }
 
         bool Init(ID3D12Device* d3d, const std::vector<std::wstring>& searchPaths,
@@ -655,7 +602,7 @@ namespace RenderScene::DX12
                 return upscaleHistoryValid;
             }
 
-            if (!cmd || !in.color || !in.depth || !in.motion || !in.output) return false;
+            if (!cmd || !in.CanUpscale(true)) return false;
             if (activeBackend == UpscalerBackend::FSR && fsrContext)
             {
                 auto dispatch = MakeFsrDispatch(cmd, in);
@@ -697,6 +644,7 @@ namespace RenderScene::DX12
 
         bool PrepareFrameGen(ID3D12GraphicsCommandList* cmd, const FrameGenInputs& in, UpscalerLog log = nullptr)
         {
+            preparedHudLess = nullptr;
             preparation.Begin(in.frameId, in.reset);
             if (!cmd || !fgContext || !in.depth || !in.motion ||
                 !maxGenerationInput.Contains(in.renderWidth, in.renderHeight))
@@ -725,13 +673,16 @@ namespace RenderScene::DX12
                 if (log) log("RenderScene::DX12::Upscaler FSR-FG prepare failed: %u", result);
                 return false;
             }
+            preparedHudLess = in.hudLess;
             preparation.ready = true;
             return true;
         }
 
         bool GenerateFrame(ID3D12GraphicsCommandList* cmd, const FrameGenInputs& in, UpscalerLog log = nullptr)
         {
-            if (!preparation.Consume(in.frameId, in.reset) || !cmd || !fgContext || !in.presentColor || !in.generatedOutput)
+            const auto* hudLess = preparedHudLess;
+            preparedHudLess = nullptr;
+            if (!preparation.Consume(in.frameId, in.reset) || !cmd || !fgContext || !in.CanGenerate(hudLess))
                 return false;
 
             auto dispatch = MakeFrameGenDispatch(cmd, in, generationOutput.width, generationOutput.height, generationHdr);
@@ -762,7 +713,7 @@ namespace RenderScene::DX12
         {
             if (fgContext) runtime.api.DestroyContext(&fgContext, nullptr);
             fgContext = nullptr;
-            preparation = {};
+            InvalidateFrameGenHistory();
             maxGenerationInput = {};
             generationOutput = {};
         }
