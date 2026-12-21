@@ -594,7 +594,36 @@ namespace
         uint32_t copyFailures = 0;
         bool directPresent = false;
 
-        bool CopyOk(VkResult result, const char* operation, uint64_t waitValue = 0, uint64_t signalValue = 0)
+        VkQueryPool copyQueries = VK_NULL_HANDLE;
+        double timestampMs = 0;
+        uint64_t timestampMask = 0;
+        // Preserve the numeric directions used by the camera trace.
+        enum CopyKind : uint32_t { SceneInputs, SceneOutputs, PresentInputs, GeneratedOutput, CopyKinds };
+        static constexpr const char* CopyNames[] = { "scene inputs", "scene outputs", "presentation inputs", "generated output" };
+        static_assert(std::size(CopyNames) == CopyKinds);
+        double copyMs[CopyKinds]{};
+        uint32_t copyCount[CopyKinds]{};
+        VkCommandPool pool = VK_NULL_HANDLE;
+        struct Slot
+        {
+            // The fence protects one submission regardless of copy direction.
+            VkCommandBuffer command = VK_NULL_HANDLE;
+            VkFence fence = VK_NULL_HANDLE;
+            CopyKind direction = SceneInputs;
+            uint32_t query = 0;
+            uint64_t waitValue = 0, signalValue = 0;
+            uint64_t exchange = 0, bytes = 0;
+            uint32_t textures = 0;
+            bool timed = false;
+            bool submitted = false;
+            TrackedCopies trackedCopies;
+        };
+        static constexpr uint32_t SlotCount = 8;
+        std::array<Slot, SlotCount> slots{};
+        uint32_t slot = 0;
+
+        bool CopyOk(VkResult result, const char* operation, uint64_t waitValue = 0, uint64_t signalValue = 0,
+            const Slot* batch = nullptr)
         {
             if (result == VK_SUCCESS) return true;
             // Reconfiguring the helper does not replace DXVK's VkDevice.
@@ -605,29 +634,11 @@ namespace
             }
             else if (Report(copyFailures))
                 Log("DXVK %s failed: VkResult %d (wait %llu, signal %llu)", operation, int(result), waitValue, signalValue);
+            else return false;
+            if (batch)
+                Log("DXVK transfer slot %u: %s", unsigned(batch - slots.data()), CopyNames[batch->direction]);
             return false;
         }
-
-        VkQueryPool copyQueries = VK_NULL_HANDLE;
-        double timestampMs = 0;
-        uint64_t timestampMask = 0;
-        double copyMs[4]{};
-        uint32_t copyCount[4]{};
-        VkCommandPool pool = VK_NULL_HANDLE;
-        struct Slot
-        {
-            VkCommandBuffer inputs = VK_NULL_HANDLE;
-            VkCommandBuffer output = VK_NULL_HANDLE;
-            VkFence fence = VK_NULL_HANDLE;
-            uint32_t query = 0, direction = 0;
-            uint64_t exchange = 0, bytes = 0;
-            uint32_t textures = 0;
-            bool timed = false;
-            bool submitted = false;
-            TrackedCopies trackedCopies;
-        };
-        std::array<Slot, 8> slots{};   // one for each submission, its fence tracks it
-        uint32_t slot = 0;
 
         struct SharedImage
         {
@@ -745,18 +756,19 @@ namespace
             if (vk.vkCreateCommandPool(device, &poolInfo, nullptr, &pool) != VK_SUCCESS)
                 return false;
 
-            for (auto& s : slots)
-            {
-                VkCommandBuffer buffers[2]{};
-                VkCommandBufferAllocateInfo allocate{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
-                allocate.commandPool = pool;
-                allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-                allocate.commandBufferCount = 2;
-                if (vk.vkAllocateCommandBuffers(device, &allocate, buffers) != VK_SUCCESS)
-                    return false;
-                s.inputs = buffers[0];
-                s.output = buffers[1];
+            VkCommandBuffer buffers[SlotCount]{};
+            VkCommandBufferAllocateInfo allocate{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+            allocate.commandPool = pool;
+            allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            allocate.commandBufferCount = SlotCount;
+            if (vk.vkAllocateCommandBuffers(device, &allocate, buffers) != VK_SUCCESS)
+                return false;
 
+            for (uint32_t i = 0; i < SlotCount; ++i)
+            {
+                auto& s = slots[i];
+                s.command = buffers[i];
+                s.query = i * 2;
                 VkFenceCreateInfo fenceInfo{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
                 if (vk.vkCreateFence(device, &fenceInfo, nullptr, &s.fence) != VK_SUCCESS)
                     return false;
@@ -1003,7 +1015,7 @@ namespace
             return true;
         }
 
-        void BeginCopyTiming(Slot& s, VkCommandBuffer cmd, uint32_t direction)
+        void BeginCopyTiming(Slot& s)
         {
             s.timed = false;
             if (!Timing::enabled || !timestampMask || timestampMs <= 0) return;
@@ -1020,13 +1032,11 @@ namespace
                 }
             }
             s.timed = true;
-            s.direction = direction;
-            s.exchange = direction<2u ? Timing::exchange : 0;
+            s.exchange = s.direction == SceneInputs || s.direction == SceneOutputs ? Timing::exchange : 0;
             s.bytes=0;
             s.textures=0;
-            s.query = slot * 2;
-            vk.vkCmdResetQueryPool(cmd, copyQueries, s.query, 2);
-            vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, copyQueries, s.query);
+            vk.vkCmdResetQueryPool(s.command, copyQueries, s.query, 2);
+            vk.vkCmdWriteTimestamp(s.command, VK_PIPELINE_STAGE_TRANSFER_BIT, copyQueries, s.query);
         }
 
         void CountCopy(Slot& s,size_t i)
@@ -1045,7 +1055,7 @@ namespace
             uint64_t ticks[2]{};
             if (vk.vkGetQueryPoolResults(device, copyQueries, s.query, 2, sizeof(ticks), ticks, sizeof(uint64_t),
                 VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
-            const auto i = s.direction;
+            const uint32_t i = s.direction;
             const double duration = double((ticks[1] - ticks[0]) & timestampMask) * timestampMs;
             copyMs[i] += duration;
             if (s.exchange)
@@ -1066,8 +1076,7 @@ namespace
             }
             if (++copyCount[i] == 300)
             {
-                constexpr const char* labels[] = { "scene inputs", "scene outputs", "presentation inputs", "generated output" };
-                Log("DXVK GPU copies: %s %.3f ms per batch over %u submissions", labels[i], copyMs[i] / copyCount[i], copyCount[i]);
+                Log("DXVK GPU copies: %s %.3f ms per batch over %u submissions", CopyNames[i], copyMs[i] / copyCount[i], copyCount[i]);
                 copyCount[i] = 0;
                 copyMs[i] = 0;
             }
@@ -1081,21 +1090,42 @@ namespace
                 Timing::Scope timed(Upscaler::TimingPart::FenceWait);
                 const auto result = vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, wait ? 2000000000ull : 0ull);
                 if (!wait && result == VK_TIMEOUT) return false;
-                if (!CopyOk(result, "vkWaitForFences")) return false;
+                if (!CopyOk(result, "vkWaitForFences", s.waitValue, s.signalValue, &s)) return false;
             }
-            if (!CopyOk(vk.vkResetFences(device, 1, &s.fence), "vkResetFences")) return false;
+            if (!CopyOk(vk.vkResetFences(device, 1, &s.fence), "vkResetFences", s.waitValue, s.signalValue, &s))
+                return false;
             ReadCopyTiming(s);
             s.submitted = false;
             return true;
         }
 
-        bool Submit(VkCommandBuffer buffer, VkSemaphore waitSemaphore, uint64_t waitValue, VkSemaphore signalSemaphore, uint64_t signalValue, VkFence fence)
+        VkCommandBuffer BeginCopy(CopyKind direction)
         {
+            slot = (slot + 1) % SlotCount;
+            auto& s = slots[slot];
+            if (!Acquire(s)) return VK_NULL_HANDLE;
+            VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            if (!CopyOk(vk.vkResetCommandBuffer(s.command, 0), "vkResetCommandBuffer") ||
+                !CopyOk(vk.vkBeginCommandBuffer(s.command, &begin), "vkBeginCommandBuffer"))
+                return VK_NULL_HANDLE;
+            s.direction = direction;
+            BeginCopyTiming(s);
+            return s.command;
+        }
+
+        bool SubmitCopy(Slot& s, const TrackedCopies& targets, VkSemaphore waitSemaphore, uint64_t waitValue, uint64_t signalValue)
+        {
+            if (s.timed) vk.vkCmdWriteTimestamp(s.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, copyQueries, s.query + 1);
+            if (!CopyOk(vk.vkEndCommandBuffer(s.command), "vkEndCommandBuffer")) return false;
+
+            // With CPU synchronization there are no shared timeline operations.
+            if (WaitOnCpu()) waitValue = signalValue = 0;
             VkTimelineSemaphoreSubmitInfo timeline{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
             VkSubmitInfo submit{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
             submit.pNext = &timeline;
             submit.commandBufferCount = 1;
-            submit.pCommandBuffers = &buffer;
+            submit.pCommandBuffers = &s.command;
 
             VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
             if (waitValue)
@@ -1109,16 +1139,21 @@ namespace
             if (signalValue)
             {
                 submit.signalSemaphoreCount = 1;
-                submit.pSignalSemaphores = &signalSemaphore;
+                submit.pSignalSemaphores = &inputSemaphore;
                 timeline.signalSemaphoreValueCount = 1;
                 timeline.pSignalSemaphoreValues = &signalValue;
             }
 
             Timing::Scope timed(Upscaler::TimingPart::Submit);
             interop->LockSubmissionQueue();
-            auto result = vk.vkQueueSubmit(queue, 1, &submit, fence);
+            const auto result = vk.vkQueueSubmit(queue, 1, &submit, s.fence);
             interop->ReleaseSubmissionQueue();
-            return CopyOk(result, "vkQueueSubmit", waitValue, signalValue);
+            if (!CopyOk(result, "vkQueueSubmit", waitValue, signalValue, &s)) return false;
+            s.waitValue = waitValue;
+            s.signalValue = signalValue;
+            s.trackedCopies = targets;
+            s.submitted = true;
+            return true;
         }
 
         bool SubmitInputs(const Inputs& inputs, uint64_t signalValue, uint64_t waitValue, uint32_t activeW, uint32_t activeH) override
@@ -1158,16 +1193,9 @@ namespace
             }
             Timing::Add(Upscaler::TimingPart::Images, imagesStart);
 
-            slot = (slot + 1) % slots.size();
+            const auto cmd = BeginCopy(activeW ? SceneInputs : PresentInputs);
+            if (!cmd) return false;
             auto& s = slots[slot];
-            if (!Acquire(s)) return false;
-            auto cmd = s.inputs;
-            if (!CopyOk(vk.vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer (inputs)")) return false;
-            VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-            begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            if (!CopyOk(vk.vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer (inputs)")) return false;
-
-            BeginCopyTiming(s, cmd, activeW ? 0u : 2u);
             VkImageMemoryBarrier before[TextureCount * 2];
             VkImageMemoryBarrier after[TextureCount * 2];
             uint32_t barriers = 0;
@@ -1200,23 +1228,9 @@ namespace
                 vk.vkCmdCopyImage(cmd, sources[i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
             }
             vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, barriers, after);
-            if (s.timed) vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, copyQueries, s.query + 1);
-            if (!CopyOk(vk.vkEndCommandBuffer(cmd), "vkEndCommandBuffer (inputs)")) return false;
-
-            s.trackedCopies = TrackedCopies::From(inputs);
-            if (!WaitOnCpu())
-            {
-                if (!Submit(cmd, waitValue ? presentSemaphore : VK_NULL_HANDLE, waitValue, inputSemaphore, signalValue, s.fence))
-                    return false;
-                s.submitted = true;
-                return true;
-            }
-
-            // Wine: done before the helper is asked to read them
-            if (!Submit(cmd, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, 0, s.fence))
-                return false;
-            s.submitted = true;
-            return Acquire(s);
+            if (!SubmitCopy(s, TrackedCopies::From(inputs), presentSemaphore, waitValue, signalValue)) return false;
+            // Under Wine without game semaphores the helper reads only after the copy completes.
+            return !WaitOnCpu() || Acquire(s);
         }
 
         bool SubmitOutputs(Textures& outputs, uint64_t waitValue, bool afterInputs) override
@@ -1246,16 +1260,9 @@ namespace
                 if (Report(copyFailures)) Log("DXVK required output texture %zu unavailable or incompatible", required);
                 return false;
             }
-            slot = (slot + 1) % slots.size();
+            const auto cmd = BeginCopy(required == size_t(Protocol::Texture::Generated) ? GeneratedOutput : SceneOutputs);
+            if (!cmd) return false;
             auto& s = slots[slot];
-            if (!Acquire(s)) return false;
-            auto cmd = s.output;
-            VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-            begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            if (!CopyOk(vk.vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer (outputs)") ||
-                !CopyOk(vk.vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer (outputs)"))
-                return false;
-            BeginCopyTiming(s, cmd, required == size_t(Protocol::Texture::Generated) ? 3u : 1u);
             VkImageMemoryBarrier before[TextureCount * 2], after[TextureCount * 2];
             uint32_t count = 0;
             for (size_t i = 0; i < TextureCount; ++i)
@@ -1282,13 +1289,7 @@ namespace
                     targets[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
             }
             vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, count, after);
-            if (s.timed) vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, copyQueries, s.query + 1);
-            if (!CopyOk(vk.vkEndCommandBuffer(cmd), "vkEndCommandBuffer (outputs)") ||
-                !Submit(cmd, WaitOnCpu() ? VK_NULL_HANDLE : outputSemaphore, WaitOnCpu() ? 0 : waitValue, VK_NULL_HANDLE, 0, s.fence))
-                return false;
-            s.trackedCopies = TrackedCopies::From(outputs);
-            s.submitted = true;
-            return true;
+            return SubmitCopy(s, TrackedCopies::From(outputs), outputSemaphore, waitValue, 0);
         }
 
         void SignalFromCpu(uint64_t value) override
