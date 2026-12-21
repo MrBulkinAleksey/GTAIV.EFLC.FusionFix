@@ -2650,7 +2650,7 @@ namespace
             {
                 auto* reflected = rendered.reflectionMotion;
                 if (reflected) RenderScene::DX12::TransitionCompute(cmd, true, reflected);
-                inputs.Dispatch(device, cmd, frame, reflected, false);
+                inputs.Dispatch(device, cmd, frame, reflected, false, rtFrame);
                 if (reflected) RenderScene::DX12::TransitionCompute(cmd, false, reflected);
             }
             device.Stamp(cmd);

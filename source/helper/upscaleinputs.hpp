@@ -5,7 +5,15 @@
 // after the direct queue's corresponding allocator has completed.
 class UpscaleInputs
 {
-    static constexpr UINT SizeConstants = 14;
+    struct Constants
+    {
+        UINT width, height, outputWidth, outputHeight, features, padding;
+        float sampleOffset[2], previousOffset[2], previousScale[2];
+        UINT previousWidth, previousHeight;
+        RenderScene::LightingDepthProjection depth;
+    };
+    static_assert(sizeof(Constants) == 28 * sizeof(UINT));
+    static constexpr UINT SizeConstants = sizeof(Constants) / sizeof(UINT);
     static constexpr UINT SrvCount = 8, Count = SrvCount + 5;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> prepare, fallback;
@@ -228,7 +236,8 @@ public:
     bool Available() const { return prepare != nullptr; }
     void DiscardHistory() { lastLitFrame = 0; }
 
-    void Dispatch(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame, ID3D12Resource* reflected, bool spatial)
+    void Dispatch(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame, ID3D12Resource* reflected,
+        bool spatial, const RenderScene::FrameData* view = nullptr)
     {
         using T = Protocol::Texture;
         const UINT page = d.direct.frame;
@@ -246,9 +255,12 @@ public:
             if (reactive) lightingRetry.backoff.Failed(GetTickCount64());
         }
         const bool lit = !spatial && reactive && frame.litColor;
-        const bool store = lit && EnsureLighting(d);
+        const auto depth = lit && view ? RenderScene::LightingDepthProjection::From(*view,frame.width,frame.height) :
+            RenderScene::LightingDepthProjection{};
+        const bool store = depth.inverseRange > 0.f && EnsureLighting(d);
         if (!store) RetireLighting();
-        const bool reuse = store && !frame.reset && lastLitFrame && RenderScene::ConsecutiveFrames(lastLitFrame, frame.frameId);
+        const bool reuse = store && view && !frame.reset && (view->Flags & RenderScene::ReflectionFlags::HistoryValid) &&
+            lastLitFrame && RenderScene::ConsecutiveFrames(lastLitFrame, frame.frameId);
         const UINT lightingFeatures = UpscaleInput::LightingFeatures(lit, frame.reactive, store, reuse);
         const bool bindLit = (lightingFeatures & UpscaleInput::InputLighting) != 0;
         const UINT slot = UINT(frame.frameId & 1);
@@ -291,12 +303,10 @@ public:
             (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u);
         const float scaleX = reuse && lastWidth != frame.width ? float(lastWidth) / frame.width : 1.f;
         const float scaleY = reuse && lastHeight != frame.height ? float(lastHeight) / frame.height : 1.f;
-        const UINT constants[] = { frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u,
-            std::bit_cast<UINT>(0.5f - frame.rasterOffsetX), std::bit_cast<UINT>(0.5f - frame.rasterOffsetY),
-            std::bit_cast<UINT>(lastRasterOffsetX), std::bit_cast<UINT>(lastRasterOffsetY),
-            std::bit_cast<UINT>(scaleX), std::bit_cast<UINT>(scaleY), lastWidth, lastHeight };
-        static_assert(std::size(constants) == SizeConstants);
-        cmd->SetComputeRoot32BitConstants(0, std::size(constants), constants, 0);
+        const Constants constants{frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u,
+            {0.5f - frame.rasterOffsetX,0.5f - frame.rasterOffsetY},
+            {lastRasterOffsetX,lastRasterOffsetY},{scaleX,scaleY},lastWidth,lastHeight,depth};
+        cmd->SetComputeRoot32BitConstants(0, SizeConstants, &constants, 0);
         if (current) RenderScene::DX12::TransitionCompute(cmd, false, current);
         cmd->SetComputeRootDescriptorTable(1, gpu);
         cmd->SetPipelineState(spatial ? fallback.Get() : prepare.Get());

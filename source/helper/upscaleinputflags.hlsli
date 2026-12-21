@@ -38,6 +38,20 @@ INPUT_SHARED float LightingHistoryPixel(float position, float previousScale, flo
     return position * previousScale + previousOffset;
 }
 
+// Compare reciprocal depths in the current camera. Multiplying the
+// previous sample by the clip W ratio avoids a per-pixel division.
+// Zero denotes sky. A mismatched sky or behind-eye sample has no history.
+INPUT_SHARED float LightingDepthError(float current, float previous, float wRatio, float dx, float dy, float tolerance)
+{
+    if (current == 0.f && previous == 0.f && wRatio > 0.f) return 0.f;
+    if (!(current > 0.f && previous > 0.f && wRatio > 0.f)) return 2.f * tolerance;
+    // A moving object can follow the eye. Use its own depth when the
+    // camera and receiver disagree by a pixel in homogeneous coordinates.
+    bool followsCamera = dx*dx + dy*dy < wRatio*wRatio;
+    float delta = previous * (followsCamera ? wRatio : 1.f) - current;
+    return delta < 0.f ? -delta : delta;
+}
+
 INPUT_SHARED bool InputForeground(float candidate, float depth, float tolerance)
 {
     return candidate > 0.0f && candidate < depth-tolerance;

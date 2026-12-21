@@ -11,6 +11,8 @@ cbuffer Sizes : register(b0)
     float2 previousRasterOffset;
     float2 previousScale;
     uint2 previousSize;
+    float2 inverseDepth; // reciprocal range and far plane
+    row_major float3x4 previousXYW;
 };
 Texture2D<float4> scene : register(t0);
 Texture2D<float> depth : register(t1);
@@ -164,21 +166,30 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     if (storeLighting)
     {
         // Compare the signed lighting contribution on the same receiver.
-        // Store 1-z so half precision retains detail near the far plane.
+        // Reciprocal metres keep half precision independent of clip planes.
         const float3 luma = float3(0.2126, 0.7152, 0.0722);
         const float3 base = max(scene[p].rgb, 0.0);
         const float delta = dot(rgb - base, luma) / (0.12 + dot(base, luma));
         const float light = isfinite(delta) ? clamp(delta, -1.0, 4.0) : 0.0;
-        currentLighting[p] = float2(light, 1.0 - z);
+        const float invZ = z < 1.0 ? (1.0-z)*inverseDepth.x + inverseDepth.y : 0.0;
+        currentLighting[p] = float2(light, invZ);
         const float2 old = float2(LightingHistoryPixel(previousPx.x, previousScale.x, previousRasterOffset.x),
                                   LightingHistoryPixel(previousPx.y, previousScale.y, previousRasterOffset.y));
         [branch] if ((features & InputLightingHistory) && receiverInside && reactive < LightingMaskLimit &&
             InsideRaster(old.x, old.y, previousSize.x, previousSize.y))
         {
             const float2 prior = previousLighting[int2(old)];
-            const float confidence = 1.0 - smoothstep(tolerance, 2.0 * tolerance, abs(prior.y - (1.0 - z)));
             const float change = abs(light - prior.x) / (1.0 + max(abs(light), abs(prior.x)));
-            reactive = max(reactive, confidence * LightingMaskLimit * smoothstep(0.04, 0.5, change));
+            const float weight = LightingMaskLimit * smoothstep(0.04, 0.5, change);
+            [branch] if (weight > reactive)
+            {
+                const float3 camera = mul(previousXYW,float4(centrePx,1.0-z,1.0));
+                const float2 drift = camera.xy - camera.z * previousPx;
+                const float limit = tolerance * inverseDepth.x;
+                const float error = LightingDepthError(invZ,prior.y,camera.z,drift.x,drift.y,limit);
+                const float confidence = 1.0 - smoothstep(limit, 2.0 * limit, error);
+                reactive = max(reactive, confidence * weight);
+            }
         }
     }
     motionOut[p] = all(isfinite(mv)) ? clamp(mv, -1.0, 1.0) : 0.0;

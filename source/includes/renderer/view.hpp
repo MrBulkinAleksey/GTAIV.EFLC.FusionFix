@@ -7,6 +7,46 @@
 
 namespace RenderScene
 {
+    // Convert (unjittered pixel XY, 1-z, 1) to the previous homogeneous
+    // pixel XYW, keeping both images in current render pixels. W is the
+    // ratio of previous to current view depth for a static receiver.
+    struct LightingDepthProjection
+    {
+        float inverseRange = 0.f;
+        float inverseFar = 0.f;
+        float previous[3][4]{};
+
+        static LightingDepthProjection From(const FrameData& frame, uint32_t width, uint32_t height)
+        {
+            if (!width || !height || !(frame.NearClip > 0.f && frame.FarClip > frame.NearClip)) return {};
+            const double farInv = 1.0 / frame.FarClip;
+            const double range = 1.0 / frame.NearClip - farInv;
+            LightingDepthProjection result{float(range),float(farInv)};
+            double clip[3][4]{};
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const auto& row = frame.RelativeWorldToPreviousClip[axis == 2 ? 3 : axis];
+                for (int i = 0; i < 4; ++i)
+                    for (int j = 0; j < 3; ++j)
+                        clip[axis][i] += double(row[j]) * frame.ClipToRelativeWorld[j][i];
+                auto& v = clip[axis];
+                // Evaluate homogeneous W from the clip distances. Subtracting
+                // the inverse matrix's large Z terms loses far-plane detail.
+                v[3] += v[2] - v[0] + v[1] + row[3] * farInv;
+                v[2] = row[3] * range - v[2];
+                v[0] *= 2.0 / width;
+                v[1] *= -2.0 / height;
+            }
+            for (int i = 0; i < 4; ++i)
+            {
+                result.previous[0][i] = float((clip[2][i] + clip[0][i]) * (0.5 * width));
+                result.previous[1][i] = float((clip[2][i] - clip[1][i]) * (0.5 * height));
+                result.previous[2][i] = float(clip[2][i]);
+            }
+            return result;
+        }
+    };
+
     // All changes are relative to the authored camera and light rig.
     struct ViewAdjustments
     {

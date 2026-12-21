@@ -10,6 +10,7 @@
 #include "renderer/ray_budget.hpp"
 #include "renderer/resolution_budget.hpp"
 #include "renderer/temporal_filter.hpp"
+#include "renderer/view.hpp"
 #include "renderer/light_depth.hpp"
 #include "renderer/shadow_cascade.hpp"
 #include "renderer/frame_comparison.hpp"
@@ -1411,6 +1412,58 @@ TEST(lighting_history_matches_rotating_pixel_centres_and_odd_edges)
                 previous = centre;
             }
         }
+}
+
+TEST(upscale_lighting_reprojects_depth_and_pixels_across_camera_and_clip_changes)
+{
+    using namespace UpscaleInput;
+    RS::FrameData frame{};
+    RS::ViewSequence camera;
+    constexpr unsigned width = 853, height = 533;
+    constexpr float aspect = float(width)/height;
+    CHECK(camera.Perspective(frame,90,aspect,0.1f,500,0,0,0,0,0));
+    frame.Flags |= RS::ReflectionFlags::HistoryValid;
+    CHECK(camera.Perspective(frame,90,aspect,0.05f,800,1,2,-1,0,0));
+    const auto projection = RS::LightingDepthProjection::From(frame,width,height);
+    CHECK(RS::LightingDepthProjection::From(frame,0,height).inverseRange == 0.f);
+    CHECK(std::abs(projection.inverseFar - 1.f/800.f) < 1e-8f);
+    CHECK(std::abs(projection.inverseRange - (20.f-1.f/800.f)) < 1e-5f);
+    for (float distance : {5.f,20.f,400.f})
+    {
+        // The camera advanced two metres, one right and one down. At a
+        // 90 degree vertical FOV one metre spans height/(2*distance) pixels.
+        const float q = (1.f/distance - projection.inverseFar) / projection.inverseRange;
+        const float before = distance + 2.f;
+        for (float x : {0.25f,426.75f,852.5f})
+            for (float y : {0.5f,266.f,532.75f})
+            {
+                const auto project = [&](int row)
+                {
+                    const auto& r = projection.previous[row];
+                    return r[0]*x + r[1]*y + r[2]*q + r[3];
+                };
+                const float ratio = project(2);
+                CHECK(std::abs(ratio - before/distance) < 1e-5f);
+                CHECK(std::abs(project(0)/ratio - (x*distance + width + 0.5f*height)/before) < 0.001f);
+                CHECK(std::abs(project(1)/ratio - (y*distance + height + 0.5f*height)/before) < 0.001f);
+                const float limit = InputDepthTolerance(1.f-q)*projection.inverseRange;
+                CHECK(LightingDepthError(1.f/distance,1.f/before,ratio,0.f,0.f,limit) < limit);
+                CHECK(LightingDepthError(1.f/distance,0.5f/before,ratio,0.f,0.f,limit) > 2.f*limit);
+            }
+    }
+}
+
+TEST(upscale_lighting_distinguishes_object_motion_sky_and_invalid_projection)
+{
+    using UpscaleInput::LightingDepthError;
+    constexpr float limit = 0.01f;
+    CHECK(LightingDepthError(0.25f,0.25f,1.5f,1.5f,0.f,limit) == 0.f);
+    CHECK(LightingDepthError(0.25f,0.25f,1.5f,0.f,1.f,limit) > 2.f*limit);
+    CHECK(LightingDepthError(0.f,0.f,1.f,0.f,0.f,limit) == 0.f);
+    CHECK(LightingDepthError(0.f,0.f,-1.f,0.f,0.f,limit) >= 2.f*limit);
+    CHECK(LightingDepthError(0.f,0.001f,1.f,0.f,0.f,limit) >= 2.f*limit);
+    CHECK(LightingDepthError(0.001f,0.f,1.f,0.f,0.f,limit) >= 2.f*limit);
+    CHECK(LightingDepthError(0.25f,0.25f,-1.f,4.f,0.f,limit) >= 2.f*limit);
 }
 
 TEST(upscale_highlights_follow_the_lit_scene_without_requiring_history)
