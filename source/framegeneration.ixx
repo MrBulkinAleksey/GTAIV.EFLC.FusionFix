@@ -179,6 +179,7 @@ namespace
                      : "Generated frames: shown by the game's Present at the frame's end, the rendered one inside the next frame");
     }
     bool bInPresent = false;
+    bool bRetryAtEnd = false;       // leave the pair intact until the last draw has finished
     bool bEndOfFrameOnly = false;   // the runtime refused a Present inside the game's scene
     bool bBackBufferDrawn = false;  // the post processing of this frame began: the back buffer has the frame from then on
     LARGE_INTEGER PendingDue{};
@@ -535,7 +536,7 @@ namespace
         FrameMs = DrawsEma = 0.0;
         TargetDraws[0] = TargetDraws[1] = 0.0;
         DrawsThisFrame = 0;
-        bPending = bPendingGenerated = bSkipPresent = false;
+        bPending = bPendingGenerated = bRetryAtEnd = bSkipPresent = false;
         bGeneratedTaken = bDeferredFlow = false;
         Upscaler::ResetGenerationHistory();
     }
@@ -590,7 +591,7 @@ namespace
     void ReleaseTargets(bool deviceReset = false)
     {
         // Device reset can run on the main thread. The render thread owns interpolation history.
-        bPending = bPendingGenerated = bSkipPresent = false;
+        bPending = bPendingGenerated = bRetryAtEnd = bSkipPresent = false;
         if (deviceReset) resetAfterDeviceLoss = true;
         else ResetPacing();
         ReleaseGpuTiming(deviceReset);
@@ -696,122 +697,130 @@ namespace
     {
         auto start = Upscaler::TimingStart();
         Profile(device, Upscaler::ProfilePart::FrameGenerationPresent, true);
+        bInPresent = true;
         PresentFrame(device, late, generated);
+        bInPresent = false;
         Profile(device, Upscaler::ProfilePart::FrameGenerationPresent, false);
         Upscaler::TimingAdd(Upscaler::TimingPart::FrameGenerationPresent, start);
     }
 
-    // Deferred: the generated frame into the back buffer, sharpened as it is shown when the post processing left it
-    bool FillGenerated(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer)
-    {
-        if (bPendingGeneratedSharpen && SharpenFrame(device, GeneratedRT, backBuffer, HudLessFrame == PendingFrame))
-            return true;
-        return CopySurface(device, GeneratedRT.surface, backBuffer);
-    }
+    enum class PresentOutcome { Shown, RetryAtEnd, Failed };
 
-    // The rendered frame into the back buffer, sharpened as it is shown when the post processing left it
-    bool FillRendered(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer)
+    PresentOutcome ShowWaiting(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer, bool late, bool generated)
     {
-        if (bPendingRenderedSharpen && SharpenFrame(device, PresentRT, backBuffer, HudLessFrame == PendingFrame))
-            return true;
-        return CopySurface(device, PresentRT.surface, backBuffer);
-    }
-
-    void PresentFrame(IDirect3DDevice9* device, bool late, bool generated)
-    {
-        if (generated)
+        SavedFrameTargets targets(device);
+        const bool bound = targets.Primary() == backBuffer;
+        // The game clears the whole back buffer at the start of post processing.
+        const bool keep = late || bBackBufferDrawn || bound;
+        if (!targets || (keep && !CopySurface(device, backBuffer, SavedRT)))
         {
-            bPendingGenerated = false;
-            // Copied out of the helper once, here and not at the frame's end: the GPU went on with this frame meanwhile
-            if (!bGeneratedTaken)
-            {
-                bGeneratedTaken = true;
-                if (!Upscaler::TakeGenerated(GeneratedRT.texture))
-                {
-                    LogOnce(9, "A generated frame could not be taken from the helper: the rendered frame goes alone");
-                    GeneratedAt = PendingDue = Now();
-                    if (!bPending) return;
-                    bPending = false;
-                    generated = false;
-                }
-            }
+            targets.Discard();
+            LogOnce(15, "Could not save the render targets or back buffer before a waiting frame");
+            return PresentOutcome::RetryAtEnd;
         }
-        else
-        {
-            bPending = false;
-        }
-        bool retry = false;
-        IDirect3DSurface9* backBuffer = nullptr;
-        if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) || !backBuffer)
-            return;
 
-        // Nothing of this frame is in the back buffer before its post processing, which clears it and draws the whole
-        // frame: only a back buffer the game drew into, or is drawing into, is kept and given back after the Present
-        IDirect3DSurface9* bound = nullptr;
-        device->GetRenderTarget(0, &bound);
-        bool keep = late || bBackBufferDrawn || bound == backBuffer;
-        SAFE_RELEASE(bound);
-
-        bInPresent = true;
-        if ((!keep || CopySurface(device, backBuffer, SavedRT)) &&
-            (generated ? FillGenerated(device, backBuffer) : FillRendered(device, backBuffer)))
+        const auto& frame = generated ? GeneratedRT : PresentRT;
+        const bool sharpen = generated ? bPendingGeneratedSharpen : bPendingRenderedSharpen;
+        const bool filled = (sharpen && SharpenFrame(device, frame, backBuffer, HudLessFrame == PendingFrame)) ||
+            CopySurface(device, frame.surface, backBuffer);
+        HRESULT hr = E_FAIL;
+        bool sceneReady = true;
+        LARGE_INTEGER presentedAt{};
+        if (filled)
         {
             Mark(device, backBuffer, generated);
-            // Present moves the images of the two back buffers around: what is bound to the device is bound again
-            // afterwards, so that the rest of the frame draws into the back buffer it had
-            SavedFrameTargets targets(device);
-
-            // The game is inside its scene. Within a frame it stays so: D3D9, and DXVK as it, only lets go of the vertex
-            // and index buffers the game unbound at EndScene, and the game goes on drawing with ones it unbound, which
-            // came out black after an EndScene of ours. At the end of the frame nothing is drawn after it.
-            auto presentedAt = Now();
-            if (bGpuRecording && !late && !generated)
+            presentedAt = Now();
+            if (bGpuRecording && !late && !generated && GeneratedAt.QuadPart)
             {
                 auto& f = GpuFrames[GpuSlot];
                 f.hadPresent = SUCCEEDED(f.presented->Issue(D3DISSUE_END));
             }
-            if (late)
-                device->EndScene();
-            auto hr = device->Present(nullptr, nullptr, nullptr, nullptr);
-            if (late)
-                device->BeginScene();
-            if (hr == D3DERR_INVALIDCALL && !late)
+            // EndScene can release streams that the game still needs. Only
+            // bracket a late Present, after the last draw of the frame.
+            if (!late || SUCCEEDED(device->EndScene()))
             {
-                // Not inside a scene with this runtime: from now on when the next frame ends
-                Log("Present inside the game's scene was refused: the rendered frames go when the next frame ends");
-                bEndOfFrameOnly = true;
-                retry = true;
+                hr = device->Present(nullptr, nullptr, nullptr, nullptr);
+                if (late) sceneReady = SUCCEEDED(device->BeginScene());
             }
-            else if (FAILED(hr))
-                LogOnce(6, "Present of a waiting frame failed");
-
-            // The game's back buffer as it was, in whichever surface is the back buffer now
-            IDirect3DSurface9* current = nullptr;
-            if (keep && SUCCEEDED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &current)) && current)
-            {
-                CopySurface(device, SavedRT, current);
-                current->Release();
-            }
-
-            targets.Restore();
-
-            if (retry)
-                (generated ? bPendingGenerated : bPending) = true;
-            else if (generated)
-            {
-                // The rendered frame follows FrameGenerationDelay of a frame later
-                GeneratedAt = presentedAt;
-                PendingDue = After(presentedAt, std::clamp(FrameMs * fDelay, 0.0, 50.0));
-            }
-            else
-                Stats.Add(Ms(GeneratedAt, presentedAt), Ms(GeneratedAt, PendingDue), late);
+            if (FAILED(hr) && bGpuRecording && !late && !generated)
+                GpuFrames[GpuSlot].hadPresent = false;
         }
+        else LogOnce(5, "A waiting frame could not be put into the back buffer");
+
+        // A failed fill or refused Present leaves the original surface in
+        // place. After a successful flip restore into the new back buffer.
+        IDirect3DSurface9* current = nullptr;
+        bool restored = true;
+        if (keep)
+        {
+            if (SUCCEEDED(hr))
+                restored = SUCCEEDED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &current)) && current;
+            if (restored) restored = CopySurface(device, SavedRT, current ? current : backBuffer);
+        }
+        const bool rebound = targets.Restore(bound ? current : nullptr);
+        SAFE_RELEASE(current);
+        if (!restored || !rebound || !sceneReady)
+        {
+            LogOnce(16, "Could not restore the game's back buffer, targets or scene after a waiting frame");
+            return PresentOutcome::Failed;
+        }
+        if (!filled) return PresentOutcome::RetryAtEnd;
+        if (!late && hr == D3DERR_INVALIDCALL)
+        {
+            Log("Present inside the game's scene was refused, switching to end-of-frame presentation");
+            bEndOfFrameOnly = true;
+            return PresentOutcome::RetryAtEnd;
+        }
+        if (FAILED(hr))
+        {
+            LogOnce(6, "Present of a waiting frame failed");
+            return PresentOutcome::Failed;
+        }
+
+        if (generated)
+        {
+            GeneratedAt = presentedAt;
+            PendingDue = After(presentedAt, std::clamp(FrameMs * fDelay, 0.0, 50.0));
+        }
+        else if (GeneratedAt.QuadPart)
+            Stats.Add(Ms(GeneratedAt, presentedAt), Ms(GeneratedAt, PendingDue), late);
+        return PresentOutcome::Shown;
+    }
+
+    void PresentFrame(IDirect3DDevice9* device, bool late, bool generated)
+    {
+        if (generated && !bGeneratedTaken)
+        {
+            // A retry uses the same copy. TakeGenerated consumes the fence value.
+            bGeneratedTaken = Upscaler::TakeGenerated(GeneratedRT.texture);
+            if (!bGeneratedTaken)
+            {
+                LogOnce(9, "A generated frame could not be taken from the helper: the rendered frame goes alone");
+                bPendingGenerated = false;
+                GeneratedAt = {};
+                if (!bPending) return;
+                generated = false;
+            }
+        }
+
+        IDirect3DSurface9* backBuffer = nullptr;
+        auto outcome = PresentOutcome::RetryAtEnd;
+        if (SUCCEEDED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) && backBuffer)
+            outcome = ShowWaiting(device, backBuffer, late, generated);
+        else LogOnce(0, "The back buffer is not available");
+        SAFE_RELEASE(backBuffer);
+
+        if (outcome == PresentOutcome::Shown)
+            (generated ? bPendingGenerated : bPending) = false;
+        else if (!late && outcome == PresentOutcome::RetryAtEnd)
+            bRetryAtEnd = true;
         else
         {
-            LogOnce(5, "A waiting frame could not be put into the back buffer");
+            // Never replace another rendered frame with an interpolation
+            // while the manual presentation path is failing.
+            ResetPacing();
+            retryTargetsAfter = GetTickCount64() + 2000;
         }
-        bInPresent = false;
-        backBuffer->Release();
     }
 
     // Whether a waiting frame's time has come: 0 the generated one, 1 the rendered one
@@ -837,6 +846,9 @@ namespace
         if (bGpuRecording && GpuFrames[GpuSlot].count < MaxCheckpoints - 1 && DrawsThisFrame % CheckpointEvery == 0)
             Checkpoint(device, DrawsThisFrame);
 
+        // Wait until the hook has consumed the game's Present. If a
+        // proxy bypasses it, the rendered image may already be visible.
+        if (bSkipPresent || bRetryAtEnd) return;
         if (bPendingGenerated)
         {
             if (IsDue(0, PendingGeneratedDue))
@@ -1264,7 +1276,8 @@ namespace
         // shown out of order
         if (bSkipPresent)
         {
-            bSkipPresent = false;
+            // Never replay the old pair over a frame the game showed.
+            ResetPacing();
             bDeferredBroken = true;
             auto vtable = *reinterpret_cast<void***>(device);
             Log("The game's Present did not come through the device's Present (the device's vtable has it at %p in %s now): the generated frames go at the frame's end again",
@@ -1272,6 +1285,7 @@ namespace
         }
 
         // This frame ended before the last one's frames went: they go first, in their order
+        bRetryAtEnd = false;
         if (bPendingGenerated)
             PresentWaiting(device, true, true);
         if (bPending)
@@ -1279,7 +1293,7 @@ namespace
         bBackBufferDrawn = false;
 
         // Finish the previous pair before invalidating its generated texture.
-        if (!Upscaler::IsFrameGenerationReady() || IsMenuActive() || !hudLess)
+        if (!Upscaler::IsFrameGenerationReady() || IsMenuActive() || !hudLess || WaitingForTargets())
         {
             Upscaler::ResetGenerationHistory();
             if (sharpen)

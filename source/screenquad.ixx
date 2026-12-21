@@ -97,28 +97,50 @@ public:
         savedScissor = SUCCEEDED(device->GetScissorRect(&scissor));
     }
 
-    bool DetachSecondary(bool keepDepth = false) const
+    explicit operator bool() const
     {
-        if (!targets[0] || !saved[0] || !savedViewport || !savedScissor || !savedDepth) return false;
+        return device && targets[0] && saved[0] && saved[1] && saved[2] && saved[3] &&
+            savedViewport && savedScissor && savedDepth;
+    }
+
+    IDirect3DSurface9* Primary() const { return device ? targets[0] : nullptr; }
+
+    bool DetachSecondary(bool keepDepth = false)
+    {
+        if (!*this)
+        {
+            Discard();
+            return false;
+        }
         for (DWORD i = 1; i < 4; ++i)
-            if (!saved[i] || (targets[i] && FAILED(device->SetRenderTarget(i, nullptr)))) return false;
+            if (targets[i] && FAILED(device->SetRenderTarget(i, nullptr))) return false;
         return keepDepth || !depth || SUCCEEDED(device->SetDepthStencilSurface(nullptr));
     }
 
-    bool Restore()
+    // A failed preflight has not touched the device. Rebinding just
+    // target zero would reset a viewport we may have failed to capture.
+    void Discard()
+    {
+        if (!device) return;
+        for (auto* target : targets)
+            if (target) target->Release();
+        if (depth) depth->Release();
+        device = nullptr;
+    }
+
+    bool Restore(IDirect3DSurface9* newPrimary = nullptr)
     {
         if (!device) return true;
         bool ok = true;
         for (DWORD i = 0; i < 4; ++i)
         {
-            if (saved[i] && (i || targets[i]) && FAILED(device->SetRenderTarget(i, targets[i]))) ok = false;
-            if (targets[i]) targets[i]->Release();
+            auto* target = !i && newPrimary ? newPrimary : targets[i];
+            if (saved[i] && (i || target) && FAILED(device->SetRenderTarget(i, target))) ok = false;
         }
         if (savedDepth && FAILED(device->SetDepthStencilSurface(depth))) ok = false;
-        if (depth) depth->Release();
         if (savedViewport && FAILED(device->SetViewport(&viewport))) ok = false;
         if (savedScissor && FAILED(device->SetScissorRect(&scissor))) ok = false;
-        device = nullptr;
+        Discard();
         return ok;
     }
 
