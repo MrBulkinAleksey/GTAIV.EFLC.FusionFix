@@ -28,6 +28,9 @@ namespace RenderScene::DX12
         // Optional vertical finish on untagged surfaces. Minimum gloss,
         // specular mask start, reciprocal mask width and peak gloss.
         std::array<float,4> verticalFinish{};
+        // Camera-only or incomplete motion still supports filtering.
+        // It cannot establish that the receiver is stationary.
+        bool partialMotion{};
     };
 
     struct Targets
@@ -145,7 +148,7 @@ namespace RenderScene::DX12
                 s.color,s.depth,s.normal,s.specular,s.ssr,output,targets.glass,s.glassColor,
                 s.diffuse,s.material,s.water,s.environment,s.environmentView,s.motion,s.reactive,
                 targets.width,targets.height,targets.hdr,result.color,log,s.verticalFinish,targets.exportReflectionMotion,
-                targets.glassHistoryAvailable);
+                targets.glassHistoryAvailable,s.partialMotion);
             result.failed = pass.Failed();
             result.pending = pass.PipelinesPending();
             result.reflectionWritten = pass.ReflectionWritten();

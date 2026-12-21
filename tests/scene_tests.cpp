@@ -784,6 +784,27 @@ TEST(shared_ray_targets_reserve_only_enabled_consumers_across_visibility_changes
     CHECK(((fog | shadows | keep) & ~C::RayTargets) == keep);
 }
 
+TEST(partial_object_motion_keeps_filtering_but_cannot_validate_a_static_receiver)
+{
+    namespace C = UpscalerProtocol::ConfigureFlags;
+    namespace E = UpscalerProtocol::EvaluateFlags;
+    using namespace DxrReflections;
+    const unsigned configured = C::RayTargets | C::FrameGeneration | C::EnhancedInputs | C::GameFence;
+    const unsigned partial = E::WithMotionCoverage(configured,true);
+    CHECK((partial & E::PartialMotion) != 0u);
+    CHECK((partial & configured) == configured);
+    CHECK(E::WithMotionCoverage(partial,true) == partial);
+    CHECK(E::WithMotionCoverage(partial,false) == configured);
+    CHECK(E::WithMotionCoverage(0u,false) == 0u);
+
+    const unsigned guides = HasReceiverMotion | HasMaterialGuide;
+    CHECK(CanVerifyReceiverMotion(guides));
+    CHECK(!CanVerifyReceiverMotion(HasMaterialGuide));
+    CHECK(!CanVerifyReceiverMotion(guides | PartialReceiverMotion));
+    CHECK(!CanReuseReceiverLighting(guides | PartialReceiverMotion));
+    CHECK(CanReuseReceiverLighting(guides));
+}
+
 TEST(upscaler_packet_only_accepts_the_matching_response)
 {
     namespace P = UpscalerProtocol;

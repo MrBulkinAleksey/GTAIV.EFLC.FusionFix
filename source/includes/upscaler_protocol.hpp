@@ -259,6 +259,18 @@ namespace UpscalerProtocol
             (texture == Texture::Reactive && MayOmitReactive(backend, flags));
     }
 
+    // Per-frame metadata in the high bits of Shared::Flags. Configure
+    // writes only ConfigureFlags. Older v40 hosts leave this bit clear.
+    namespace EvaluateFlags
+    {
+        constexpr uint32_t PartialMotion = 1u << 31;
+
+        constexpr uint32_t WithMotionCoverage(uint32_t flags, bool partial)
+        {
+            return partial ? flags | PartialMotion : flags & ~PartialMotion;
+        }
+    }
+
     // A reset still runs the SDK and signals completion. The generated
     // image is only consumed by hosts that explicitly display it or by
     // older hosts that zero the whole v40 mapping at startup.
@@ -300,7 +312,7 @@ namespace UpscalerProtocol
         uint32_t Width;
         uint32_t Height;
         uint32_t DLSSPreset;          // NVSDK_NGX_DLSS_Hint_Render_Preset, 0 is the default
-        uint32_t Flags;               // ConfigureFlags, GameFence cleared by the helper when it falls back to the CPU
+        uint32_t Flags;               // ConfigureFlags plus per-frame EvaluateFlags during Evaluate
         uint32_t OutputWidth;         // upscaled size, Width x Height or larger
         uint32_t OutputHeight;
         uint32_t HasReactive; // per-frame, independent of context creation

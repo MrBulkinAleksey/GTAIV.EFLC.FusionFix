@@ -2357,6 +2357,7 @@ export namespace Upscaler
         IDirect3DTexture9* Color = nullptr;
         IDirect3DTexture9* Depth = nullptr;   // R32F, standard [0, 1] depth
         IDirect3DTexture9* Motion = nullptr;  // G16R16F, previous - current in texture coordinates
+        bool PartialMotion = false;          // object motion unavailable or incomplete
         IDirect3DTexture9* Reactive = nullptr; // R16F, optional
         IDirect3DTexture9* Output = nullptr;  // A16B16G16R16F
         IDirect3DTexture9* RtNormal = nullptr;     // A8R8G8B8 (_DEFERRED_GBUFFER_1_), optional
@@ -2705,6 +2706,7 @@ export namespace Upscaler
         shared.HasReactive = inputs[reactiveIndex] != nullptr;
         std::memcpy(shared.Environment, frame.EnvironmentView, sizeof(shared.Environment));
         if (!hasEnvironment) shared.Environment[3] = 0.f;
+        shared.Flags = Protocol::EvaluateFlags::WithMotionCoverage(shared.Flags, frame.PartialMotion);
         shared.HasRtMaterial = inputs[static_cast<size_t>(Protocol::Texture::RtMaterial)] != nullptr;
         shared.TimingFrameId = Timing::exchange;
         shared.Prepared = 0;

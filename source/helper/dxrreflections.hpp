@@ -337,7 +337,7 @@ namespace DxrReflections
             ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* material, ID3D12Resource* water,
             ID3D12Resource* environment, const float* environmentView, ID3D12Resource* motion, ID3D12Resource* reactive,
             uint32_t width, uint32_t height, ID3D12Resource* nativeOutput, ID3D12Resource*& litColor, LogFunction log,
-            const std::array<float,4>& verticalFinish, bool exportReflectionMotion, bool glassHistoryAvailable)
+            const std::array<float,4>& verticalFinish, bool exportReflectionMotion, bool glassHistoryAvailable, bool partialMotion)
         {
             pipelinesPending = false;
             wroteMotion = wroteReflection = false;
@@ -1086,7 +1086,8 @@ namespace DxrReflections
                 }
                 // b0 fills 64 KiB. Reserve the top bit for one-frame reuse,
                 // comparing the full hashes before packing the shader keys.
-                const uint32_t receiverGuides = (motion ? HasReceiverMotion : 0u) | (material ? HasMaterialGuide : 0u);
+                const uint32_t receiverGuides = (motion ? HasReceiverMotion : 0u) |
+                    (partialMotion ? PartialReceiverMotion : 0u) | (material ? HasMaterialGuide : 0u);
                 const bool trackCells = useShortHistory && reuse && (cb.flags & F::DiffuseGI)
                     && CanReuseReceiverLighting(receiverGuides) && !(cb.qualityFlags & DisableLightingReuse);
                 const bool compareCells = trackCells && haveCellKeys && !resetCache && (cb.flags & F::HistoryValid)

@@ -457,12 +457,18 @@ static DXR_SHARED const DXR_UINT HasMaterialGuide = 8192u; // host material ID t
 static DXR_SHARED const DXR_UINT HasEnvironmentHistory = 16384u; // validated capture and foreground grid
 static DXR_SHARED const DXR_UINT StoreGlassDistance = 32768u; // optional in-place glass history
 
+static DXR_SHARED const DXR_UINT PartialReceiverMotion = 65536u;
+
+DXR_SHARED bool CanVerifyReceiverMotion(DXR_UINT options)
+{
+    return (options & (HasReceiverMotion | PartialReceiverMotion)) == HasReceiverMotion;
+}
+
 // Category zero is valid. A null SRV cannot establish that two pixels
 // match or that a stationary receiver is not vehicle paint.
 DXR_SHARED bool CanReuseReceiverLighting(DXR_UINT options)
 {
-    const DXR_UINT required = HasMaterialGuide | HasReceiverMotion;
-    return (options & required) == required;
+    return (options & HasMaterialGuide) != 0u && CanVerifyReceiverMotion(options);
 }
 
 // Keep each structured UAV stride identical in C++ and HLSL.

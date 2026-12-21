@@ -913,6 +913,7 @@ public:
     static inline std::vector<void*> EntityStack;
     static inline IDirect3DSurface9* SceneDepthSurface = nullptr;
     static inline bool bCapturing = false;
+    static inline uint32_t ObjectCaptureFrame = 0;
     static inline DWORD RenderThreadId = 0;
     static inline thread_local bool bInternalDraw = false;
 
@@ -928,6 +929,7 @@ public:
     {
         EndCaptureCleanup();
         ClearPlayerShadowCaptures();
+        PartialMotion = false;
         const bool reset = bSceneReset.exchange(false);
         if (reset)
         {
@@ -939,6 +941,7 @@ public:
         // pools. Start both sides afresh in that case or after device loss.
         if (reset || bCapturing || bCapturingPlayerShadow)
         {
+            ObjectCaptureFrame = 0;
             EntitiesCurrent.clear();
             EntitiesPrevious.clear();
             BonesCurrent.clear();
@@ -1163,6 +1166,7 @@ public:
         {
             if (FAILED(device->GetStreamSource(i, &capture.Streams[i], &capture.Offsets[i], &capture.Strides[i])))
             {
+                if (moved) PartialMotion = true;
                 capture.ReleaseBuffers();
                 return;
             }
@@ -1179,6 +1183,7 @@ public:
         if (FAILED(device->GetVertexShaderConstantF(8, capture.WorldViewProj, 4)) ||
             FAILED(device->GetRenderState(D3DRS_CULLMODE, &capture.CullMode)))
         {
+            PartialMotion = true;
             capture.ReleaseBuffers();
             return;
         }
@@ -1382,8 +1387,10 @@ public:
                     ProfileMotion(device, true);
                 if (backup.DetachSecondary() && RenderCameraMotion(device, sceneDepth, writtenDepth))
                 {
-                    if (objects)
-                        RenderObjectMotion(device);
+                    const bool replayed = !objects || RenderObjectMotion(device);
+                    // The camera pass always writes a velocity texture. Only
+                    // consecutive captures can identify moving receivers.
+                    PartialMotion = PartialMotion || !capturing || !CanReproject(ObjectCaptureFrame) || !replayed;
                     MotionFrame = SceneFrame;
                 }
                 if (ProfileMotion)
@@ -1408,6 +1415,7 @@ public:
 
         // Keep the draws of this frame for the next one. The records of the frame before are reused, their memory
         // kept; those of entities not drawn this frame go.
+        ObjectCaptureFrame = capturing ? SceneFrame : 0;
         std::swap(EntitiesPrevious, EntitiesCurrent);
         for (auto it = EntitiesCurrent.begin(); it != EntitiesCurrent.end();)
         {
@@ -1426,6 +1434,7 @@ public:
     }
 
     static inline uint32_t MotionFrame = 0;
+    static inline bool PartialMotion = false;
 
     static bool RenderCameraMotion(IDirect3DDevice9* device, IDirect3DSurface9* sceneDepth, IDirect3DSurface9*& writtenDepth)
     {
@@ -1552,13 +1561,13 @@ public:
         return true;
     }
 
-    static void RenderObjectMotion(IDirect3DDevice9* device)
+    static bool RenderObjectMotion(IDirect3DDevice9* device)
     {
         using namespace TemporalAA;
 
         // RenderCameraMotion left the motion target and viewport bound.
         if (!SceneDepthSurface || FAILED(device->SetDepthStencilSurface(SceneDepthSurface)))
-            return;
+            return false;
 
         auto& camera = CurrentCamera;
 
@@ -1580,9 +1589,10 @@ public:
             FAILED(device->SetPixelShader(VelocityPS)) ||
             FAILED(device->SetPixelShaderConstantF(0, depthParams, 1)) ||
             FAILED(device->SetVertexShaderConstantF(12, viewProjections, 8)))
-            return;
+            return false;
 
         const bool previousReady = bSkinnedMotionVectors && UploadPreviousBones(device);
+        size_t drawn = 0;
         int32_t boundPose = -1;
         for (auto& capture : Captures)
         {
@@ -1614,10 +1624,12 @@ public:
             }
             else if (FAILED(device->SetVertexShader(VelocityRigidVS))) continue;
 
-            capture.Draw(device);
+            if (capture.Draw(device) && (capture.PrevBones < 0 || (previousReady && capture.BoneRow >= 0)))
+                ++drawn;
         }
 
         device->SetTexture(D3DVERTEXTEXTURESAMPLER0, nullptr);
+        return drawn == Captures.size();
     }
 
     static bool RenderPlayerShadowAtlas(IDirect3DDevice9* device, TemporalAA::PlayerShadowTileRequest* tiles, uint32_t count,
@@ -2111,6 +2123,7 @@ public:
         frame.Color = scene;
         frame.Depth = DepthRT.Texture();
         frame.Motion = MotionRT.Texture();
+        frame.PartialMotion = PartialMotion;
         frame.Output = output;
         frame.Width = static_cast<uint32_t>(HistoryWidth);
         frame.Height = static_cast<uint32_t>(HistoryHeight);

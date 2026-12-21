@@ -491,6 +491,7 @@ float ReceiverHistorySpeed(uint2 pixel, float2 projected, float driftSquared)
 
 bool FollowsCamera(uint2 pixel, float2 cameraMotion)
 {
+    if (!CanVerifyReceiverMotion(passOptions.w)) return false;
     float2 velocity;
     if (!ReadReceiverVelocity(pixel,velocity) || !MotionWithinViewport(velocity.x,velocity.y)) return false;
     float2 drift = velocity * float2(renderSize) - cameraMotion;
@@ -583,6 +584,6 @@ bool ScreenContact(float3 start, float3 dir, float reach, out ScreenHit hit, uin
 bool StaticScreenContact(float3 start, float3 dir, float reach, uint steps, float threshold, out ScreenHit hit)
 {
     hit = (ScreenHit)0;
-    if (!(passOptions.w & HasReceiverMotion) || !(flags & FlagHistoryValid)) return false;
+    if (!CanVerifyReceiverMotion(passOptions.w) || !(flags & FlagHistoryValid)) return false;
     return ScreenContact(start,dir,reach,hit,steps,threshold);
 }
