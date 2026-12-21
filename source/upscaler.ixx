@@ -2663,7 +2663,7 @@ export namespace Upscaler
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)] = frame.RtGlassSceneColor;
         }
-        if (startCamera && rtActive)
+        if (startCamera && (rtActive || bridge->frameGeneration))
         {
             Timing::exchange = frameId+1;
             Timing::flushBegin = Timing::flushEnd = 0;

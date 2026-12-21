@@ -298,7 +298,7 @@ namespace UpscalerProtocol
         uint32_t HasRtMaterial;       // Evaluate: a matching material ID buffer was copied
         volatile EvaluateStage Progress;
         float Environment[8]; // capture centre + age in frames plus one (zero absent), projected XY basis
-        uint64_t TimingFrameId; // Evaluate only. Zero skips the diagnostic queue marker.
+        uint64_t TimingFrameId; // Evaluate and matching manual generation. Zero skips diagnostic markers.
         RenderScene::TraceStartup Trace;
         // Startup response for the adapter opened by LUID. Zero if unavailable.
         uint64_t LocalBudgetBytes;

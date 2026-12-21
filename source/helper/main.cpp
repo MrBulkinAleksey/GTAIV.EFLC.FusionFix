@@ -285,7 +285,7 @@ namespace
             struct Trace
             {
                 uint64_t id{};
-                bool beforeWait=false, end=false;
+                bool beforeWait = false, reset = false;
             };
             std::array<Trace,Frames> trace{};
             std::array<ComPtr<ID3D12GraphicsCommandList>,Frames> markers;
@@ -326,14 +326,16 @@ namespace
         // waits on the game's side
         // Four existing stage boundaries, plus the end of the command list
         // and a diagnostic timestamp immediately before the input fence.
-        static constexpr uint32_t StampsPerFrame = 6;
+        static constexpr uint32_t MaxStages = 4;
+        static constexpr uint32_t WaitMarker = MaxStages + 1;
+        static constexpr uint32_t StampsPerFrame = WaitMarker + 1;
         ComPtr<ID3D12QueryHeap> queryHeap;
         ComPtr<ID3D12Resource> queryReadback;
         const uint64_t* queryData = nullptr;
         struct GpuStats
         {
             uint32_t evaluates = 0, generates = 0, prepares = 0, asyncGenerates = 0;
-            double inputsMs = 0.0, upscale = 0.0, prepare = 0.0, generate = 0.0, evaluateList = 0.0, generateList = 0.0;
+            double inputsMs = 0.0, upscale = 0.0, prepare = 0.0, generate = 0.0, evaluateStages = 0.0;
             double upscaleMax = 0.0, generateMax = 0.0;
         } gpuStats;
 
@@ -373,7 +375,7 @@ namespace
         void Stamp(ID3D12GraphicsCommandList* cmd)
         {
             auto& r = *current;
-            if (!queryHeap || !r.ticksPerMs || r.stampCounts[r.frame] >= 4u)
+            if (!queryHeap || !r.ticksPerMs || r.stampCounts[r.frame] >= MaxStages)
                 return;
             cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, r.stampBase + r.frame * StampsPerFrame + r.stampCounts[r.frame]++);
         }
@@ -382,17 +384,17 @@ namespace
         void MarkBeforeInput(Ring& r)
         {
             const auto slot=r.frame;
-            if (!r.trace[slot].id || !queryHeap || &r!=&direct) return;
+            if (!r.trace[slot].id || !r.stampCounts[slot]) return;
             auto& marker=r.markers[slot];
             // The main list is closed and the allocator is fenced by this
             // same slot. Failure to allocate instrumentation is nonfatal.
             if (!marker)
             {
-                if (FAILED(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,r.allocators[slot].Get(),
+                if (FAILED(device->CreateCommandList(0,r.list->GetType(),r.allocators[slot].Get(),
                     nullptr,IID_PPV_ARGS(&marker)))) return;
             }
             else if (FAILED(marker->Reset(r.allocators[slot].Get(),nullptr))) return;
-            const auto index=r.stampBase+slot*StampsPerFrame+5;
+            const auto index=r.stampBase+slot*StampsPerFrame+WaitMarker;
             marker->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,index);
             marker->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,index,1,queryReadback.Get(),8ull*index);
             if (FAILED(marker->Close())) { marker.Reset(); return; }
@@ -404,17 +406,16 @@ namespace
         void ResolveStamps()
         {
             auto& r = *current;
-            auto first = r.stampBase + r.frame * StampsPerFrame;
-            if (r.trace[r.frame].id && queryHeap && r.stampCounts[r.frame])
-            {
-                auto* last=fog.pending ? fog.tail.Get() : r.list.Get();
-                last->EndQuery(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,first+4);
-                last->ResolveQueryData(queryHeap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,first+4,1,queryReadback.Get(),8ull*(first+4));
-                r.trace[r.frame].end=true;
-            }
-            if (queryHeap && r.stampCounts[r.frame])
-                (fog.pending ? fog.tail.Get() : r.list.Get())->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first, r.stampCounts[r.frame], queryReadback.Get(),
-                    sizeof(uint64_t) * first);
+            auto count = r.stampCounts[r.frame];
+            if (!count) return;
+            const auto first = r.stampBase + r.frame * StampsPerFrame;
+            auto* last = fog.pending ? fog.tail.Get() : r.list.Get();
+            // Append the diagnostic end directly after the valid stages. Resolve
+            // once without crossing an unwritten Prepare or Generate slot.
+            if (r.trace[r.frame].id)
+                last->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first + count++);
+            last->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first, count,
+                queryReadback.Get(), sizeof(uint64_t) * first);
         }
 
         // The timestamps of a frame the GPU has finished: Evaluate has start, inputs ready, upscaled, prepared; Generate start, generated
@@ -429,19 +430,26 @@ namespace
             auto t = queryData + r.stampBase + slot * StampsPerFrame;
             auto ms = [&](uint32_t from, uint32_t to) { return t[to] > t[from] ? static_cast<double>(t[to] - t[from]) / r.ticksPerMs : 0.0; };
             auto& g = gpuStats;
+            const auto& trace = r.trace[slot];
+            if (trace.id)
+            {
+                uint64_t gpu = 0, qpc = 0;
+                const auto a = FrameQpc();
+                if (FAILED(r.queue->GetClockCalibration(&gpu, &qpc))) qpc = 0;
+                const auto b = FrameQpc();
+                const auto waitTick = trace.beforeWait ? t[WaitMarker] : 0ull;
+                const auto waitSpan = trace.beforeWait ? ms(WaitMarker, 0) : -1.;
+                if (work == Work::Generate)
+                    Log("DX12 generate_id=%llu slot=%u compute=%u reset=%u start_tick=%llu end_tick=%llu wait_tick=%llu wait_span_ms=%.6f generate_ms=%.6f tail_ms=%.6f gpu_ref=%llu qpc_ref=%llu calibration_ticks=%lld ticks_ms=%.6f",
+                        trace.id, slot, unsigned(&r == &compute), unsigned(trace.reset), t[0], t[count], waitTick, waitSpan,
+                        ms(0,1), ms(1,count), gpu, qpc, b-a, r.ticksPerMs);
+                else if (work == Work::Evaluate && count >= 3)
+                    Log("DX12 gpu_id=%llu slot=%u start_tick=%llu end_tick=%llu wait_tick=%llu wait_span_ms=%.6f inputs_ms=%.6f upscale_ms=%.6f prepare_ms=%.6f evaluate_ms=%.6f gpu_ref=%llu qpc_ref=%llu calibration_ticks=%lld ticks_ms=%.6f",
+                        trace.id, slot, t[0], t[count], waitTick, waitSpan,
+                        ms(0,1), ms(1,2), count >= 4 ? ms(2,3) : -1., ms(0,count), gpu, qpc, b-a, r.ticksPerMs);
+            }
             if (work == Work::Evaluate && count >= 3)
             {
-                const auto& trace=r.trace[slot];
-                if (trace.id && trace.end)
-                {
-                    uint64_t gpu=0,qpc=0;
-                    const auto a=FrameQpc();
-                    if (FAILED(r.queue->GetClockCalibration(&gpu,&qpc))) qpc=0;
-                    const auto b=FrameQpc();
-                    Log("DX12 gpu_id=%llu slot=%u start_tick=%llu end_tick=%llu wait_tick=%llu wait_span_ms=%.6f inputs_ms=%.6f upscale_ms=%.6f prepare_ms=%.6f evaluate_ms=%.6f gpu_ref=%llu qpc_ref=%llu calibration_ticks=%lld ticks_ms=%.6f",
-                        trace.id,slot,t[0],t[4],trace.beforeWait?t[5]:0ull,trace.beforeWait?ms(5,0):-1.,
-                        ms(0,1),ms(1,2),count >= 4 ? ms(2,3) : -1.,ms(0,4),gpu,qpc,b-a,r.ticksPerMs);
-                }
                 ++g.evaluates;
                 g.inputsMs += ms(0, 1);
                 auto upscale = ms(1, 2);
@@ -452,7 +460,7 @@ namespace
                     ++g.prepares;
                     g.prepare += ms(2, 3);
                 }
-                g.evaluateList += ms(0, count - 1);
+                g.evaluateStages += ms(0, count - 1);
             }
             else if (work == Work::Generate)
             {
@@ -461,17 +469,15 @@ namespace
                 auto generate = ms(0, 1);
                 g.generate += generate;
                 g.generateMax = std::max(g.generateMax, generate);
-                g.generateList += ms(0, count - 1);
             }
 
             if (g.evaluates >= 300)
             {
-                Log("GPU milliseconds of the helper's work over %u frames: DXR and inputs %.3f, upscaler %.3f (%.3f at most), Evaluate's command list %.3f",
-                    g.evaluates, g.inputsMs / g.evaluates, g.upscale / g.evaluates, g.upscaleMax, g.evaluateList / g.evaluates);
+                Log("GPU milliseconds of the helper's work over %u frames: DXR and inputs %.3f, upscaler %.3f (%.3f at most), Evaluate stages %.3f",
+                    g.evaluates, g.inputsMs / g.evaluates, g.upscale / g.evaluates, g.upscaleMax, g.evaluateStages / g.evaluates);
                 if (g.prepares)
-                    Log("  frame generation: prepare %.3f over %u frames, generate %.3f (%.3f at most) over %u frames (%u on the compute queue), Generate's command list %.3f",
-                        g.prepare / g.prepares, g.prepares, g.generates ? g.generate / g.generates : 0.0, g.generateMax, g.generates, g.asyncGenerates,
-                        g.generates ? g.generateList / g.generates : 0.0);
+                    Log("  frame generation: prepare %.3f over %u frames, generate %.3f (%.3f at most) over %u frames (%u on the compute queue)",
+                        g.prepare / g.prepares, g.prepares, g.generates ? g.generate / g.generates : 0.0, g.generateMax, g.generates, g.asyncGenerates);
                 ReportVideoMemory();
                 g = {};
             }
@@ -549,7 +555,7 @@ namespace
         }
 
         // Command list of one frame
-        ID3D12GraphicsCommandList* BeginFrame(Work work, uint64_t timingFrameId = 0)
+        ID3D12GraphicsCommandList* BeginFrame(Work work, uint64_t timingFrameId = 0, bool reset = false)
         {
             fog.pending = false;
             current = work == Work::Generate && asyncGeneration && compute.queue ? &compute : &direct;
@@ -563,7 +569,7 @@ namespace
                 ReadStamps(r, r.frame);
             r.stampCounts[r.frame] = 0;
             r.stampWork[r.frame] = work;
-            r.trace[r.frame] = { timingFrameId };
+            r.trace[r.frame] = { timingFrameId, false, reset };
             RequireGpu(SUCCEEDED(r.allocators[r.frame]->Reset()) &&
                 SUCCEEDED(r.list->Reset(r.allocators[r.frame].Get(), nullptr)), "frame allocator");
             return r.list.Get();
@@ -605,7 +611,10 @@ namespace
             auto& r = *current;
             ResolveStamps();
             if (FAILED((fog.pending ? fog.tail.Get() : r.list.Get())->Close()))
+            {
+                r.stampCounts[r.frame] = 0;
                 return false;
+            }
             ExecuteFrameLists(r);
             RequireGpu(SUCCEEDED(r.queue->Signal(localFence.Get(), ++localValue)), "queue submission");
             r.allocatorValues[r.frame] = localValue;
@@ -2736,7 +2745,7 @@ namespace
             const bool prepared = ConsumePreparation();
             if (prepared) untilGenerate.Record("Prepare to Generate request", preparedAt);
             // Even a rejected request must advance the shared output fence.
-            auto cmd = device.BeginFrame(Device::Work::Generate);
+            auto cmd = device.BeginFrame(Device::Work::Generate, shared.TimingFrameId, preparation.reset);
             const bool generated = prepared && RecordGenerationCommands(cmd);
             if (generated && device.wine) device.CopyFromUav(cmd, Protocol::Texture::Generated);
             RecordGeneration("Generate", prepared, generated);
@@ -2799,7 +2808,7 @@ namespace
             {
                 if (prepared)
                 {
-                    auto cmd = device.BeginFrame(Device::Work::Generate);
+                    auto cmd = device.BeginFrame(Device::Work::Generate, shared.TimingFrameId, preparation.reset);
                     ok = RecordGenerationCommands(cmd);
                     shared.GenerationAccepted = ok;
                     job.generatedValue = device.SubmitGenerated(shared.WaitValue, ok);
