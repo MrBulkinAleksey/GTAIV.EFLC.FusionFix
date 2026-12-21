@@ -47,24 +47,26 @@ export class SavedVertexInput
 public:
     explicit SavedVertexInput(IDirect3DDevice9* device) : device(device)
     {
-        device->GetFVF(&fvf);
-        device->GetVertexDeclaration(&declaration);
-        device->GetStreamSource(0, &stream, &offset, &stride);
+        // A non-zero FVF already describes the declaration to restore.
+        if (FAILED(device->GetFVF(&fvf))) fvf = 0;
+        savedDeclaration = fvf || SUCCEEDED(device->GetVertexDeclaration(&declaration));
+        savedStream = SUCCEEDED(device->GetStreamSource(0, &stream, &offset, &stride));
     }
 
     ~SavedVertexInput()
     {
         if (fvf)
             device->SetFVF(fvf);
-        else
+        else if (savedDeclaration)
             device->SetVertexDeclaration(declaration);
-        device->SetStreamSource(0, stream, offset, stride);
+        if (savedStream) device->SetStreamSource(0, stream, offset, stride);
         if (declaration)
             declaration->Release();
         if (stream)
             stream->Release();
     }
 
+    explicit operator bool() const { return savedDeclaration && savedStream; }
     SavedVertexInput(const SavedVertexInput&) = delete;
     SavedVertexInput& operator=(const SavedVertexInput&) = delete;
 
@@ -74,6 +76,7 @@ private:
     IDirect3DVertexBuffer9* stream = nullptr;
     UINT offset = 0, stride = 0;
     DWORD fvf = 0;
+    bool savedDeclaration = false, savedStream = false;
 };
 
 // A pass inserted into a game draw can inherit several colour targets and

@@ -593,94 +593,43 @@ void FullscreenQuadVS(in float4 iPos : POSITION, in float2 iUV : TEXCOORD0,
 }
 
 
+// The host sets fullscreen state once. Only OutputAO blends into the
+// game's specular target and writes its blue channel.
 technique AmbientOcclusion
 {
     pass ComputeCamDepth
     {
         PixelShader = compile ps_3_0 ComputeCamDepth_PS();
         VertexShader = compile vs_3_0 FullscreenQuadVS();
-        AlphaBlendEnable = FALSE;
-        AlphaTestEnable = FALSE;
-        ZEnable = 0;
-        ZWriteEnable = FALSE;
-        StencilEnable = FALSE;
     }
     pass CamDepthMinify
     {
         PixelShader = compile ps_3_0 CamDepthMinify_PS();
         VertexShader = compile vs_3_0 FullscreenQuadVS();
-        AlphaBlendEnable = FALSE;
-        AlphaTestEnable = FALSE;
-        ZEnable = 0;
-        ZWriteEnable = FALSE;
-        StencilEnable = FALSE;
     }
     pass ComputeAO
     {
         PixelShader = compile ps_3_0 ComputeAO_PS();
         VertexShader = compile vs_3_0 FullscreenQuadVS();
-        AlphaBlendEnable = FALSE;
-        AlphaTestEnable = FALSE;
-        ZEnable = 0;
-        ZWriteEnable = FALSE;
-        StencilEnable = FALSE;
-        CullMode = NONE;
-        FogEnable = FALSE;
-        Clipping = FALSE;
     }
     pass BlurAOToBuffer
     {
         PixelShader = compile ps_3_0 BlurAOToBuffer_PS();
         VertexShader = compile vs_3_0 FullscreenQuadVS();
-        AlphaBlendEnable = FALSE;
-        AlphaTestEnable = FALSE;
-        ZEnable = 0;
-        ZWriteEnable = FALSE;
-        StencilEnable = FALSE;
-        CullMode = NONE;
-        FogEnable = FALSE;
-        Clipping = FALSE;
     }
     pass OutputAO
     {
         PixelShader = compile ps_3_0 OutputAO_PS();
         VertexShader = compile vs_3_0 FullscreenQuadVS();
-        AlphaBlendEnable = TRUE;
-        SrcBlend = SRCALPHA;
-        DestBlend = INVSRCALPHA;
-        AlphaTestEnable = FALSE;
-        ZEnable = 0;
-        ZWriteEnable = FALSE;
-        StencilEnable = FALSE;
-        CullMode = NONE;
-        FogEnable = FALSE;
-        Clipping = FALSE;   
-        ColorWriteEnable = BLUE; // output ao
     }
     pass ComputeGTAO // in place of ComputeAO, see ComputeAO
     {
         PixelShader = compile ps_3_0 ComputeGTAO_PS();
         VertexShader = compile vs_3_0 FullscreenQuadVS();
-        AlphaBlendEnable = FALSE;
-        AlphaTestEnable = FALSE;
-        ZEnable = 0;
-        ZWriteEnable = FALSE;
-        StencilEnable = FALSE;
-        CullMode = NONE;
-        FogEnable = FALSE;
-        Clipping = FALSE;
     }
     pass TemporalAO // after ComputeGTAO, into the accumulation
     {
         PixelShader = compile ps_3_0 TemporalAO_PS();
         VertexShader = compile vs_3_0 FullscreenQuadVS();
-        AlphaBlendEnable = FALSE;
-        AlphaTestEnable = FALSE;
-        ZEnable = 0;
-        ZWriteEnable = FALSE;
-        StencilEnable = FALSE;
-        CullMode = NONE;
-        FogEnable = FALSE;
-        Clipping = FALSE;
     }
 }

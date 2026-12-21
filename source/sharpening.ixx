@@ -98,7 +98,7 @@ export bool SharpenShownFrame(IDirect3DDevice9* device, IDirect3DTexture9* frame
     AppliedRenderStates renderStates(device, states);
     SavedFrameTargets targets(device);
     const D3DVIEWPORT9 viewport{ 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
-    if (!samplers.saved || !shaders.saved || !constants.saved || !renderStates || !targets.DetachSecondary() ||
+    if (!input || !samplers.saved || !shaders.saved || !constants.saved || !renderStates || !targets.DetachSecondary() ||
         FAILED(device->SetRenderTarget(0, target)) || FAILED(device->SetViewport(&viewport))) return false;
 
     IDirect3DTexture9* textures[] = { frame, present, hudLess };

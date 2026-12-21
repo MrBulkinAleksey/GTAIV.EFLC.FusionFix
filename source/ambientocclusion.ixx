@@ -212,7 +212,15 @@ static bool DrawOcclusion(IDirect3DDevice9* device, rage::grcViewport* viewport,
     effect->SetTexture(h.AOTexture2D, result);
     effect->SetFloatArray(h.vec2AOTexelSize, aoTexel, 2);
     effect->SetFloat(h.fUpsample, half ? 1.0f : 0.0f);
-    return SUCCEEDED(device->SetRenderTarget(0, specular)) &&
+    // OutputAO returns zero RGB and opacity 1 - visibility. Only the
+    // stored blue channel is multiplied by the remaining visibility.
+    static constexpr RenderStateValue output[] = {
+        { D3DRS_ALPHABLENDENABLE, TRUE }, { D3DRS_BLENDOP, D3DBLENDOP_ADD },
+        { D3DRS_SRCBLEND, D3DBLEND_ZERO }, { D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA },
+        { D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_BLUE }
+    };
+    AppliedRenderStates blend(RealDevice(device), output);
+    return blend && SUCCEEDED(device->SetRenderTarget(0, specular)) &&
            DrawBoundEffectPass(device, effect, 4, screenQuad, kProfAOApply);
 }
 
@@ -232,30 +240,18 @@ export void RenderAmbientOcclusion()
     auto* viewport = rage::GetCurrentViewport();
     auto* depth = LightingDepth();
     IDirect3DSurface9* specular = nullptr;
-    if (!device || !viewport || !depth || FAILED(R.mSpecularRT->mD3DTexture->GetSurfaceLevel(0, &specular)))
+    if (!device || !MatchesSceneGrid(viewport) || !depth || FAILED(R.mSpecularRT->mD3DTexture->GetSurfaceLevel(0, &specular)) || !specular)
         return;
 
-    SavedSamplerRange<0, 8> savedSamplers(device);
-    SavedFullscreenConstants savedConstants(device);
-    SavedEffectPassStates savedStates(device);
-    SavedShaders savedShaders(device);
-    SavedVertexInput savedVertexInput(device);
-    SavedFrameTargets savedTargets(device);
-    // The effect only sets the colour mask on its last pass. Start with
-    // all channels enabled even if the previous draw wrote only alpha.
-    static constexpr RenderStateValue states[] = {
-        { D3DRS_SCISSORTESTENABLE, FALSE }, { D3DRS_SRGBWRITEENABLE, FALSE },
-        { D3DRS_BLENDOP, D3DBLENDOP_ADD }, { D3DRS_COLORWRITEENABLE, 0xF }
-    };
-    AppliedRenderStates overrides(device, states);
+    ScreenSpacePass state(device, kSSRRenderStates, 0xffu);
     UINT passes = 0;
-    if (savedSamplers.saved && savedConstants.saved && savedShaders.saved && overrides &&
-        savedTargets.DetachSecondary() && SUCCEEDED(device->SetFVF(kScreenVertexFVF)) &&
-        SUCCEEDED(R.AOEffect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
+    if (state && SUCCEEDED(R.AOEffect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
     {
-        if (passes >= 7 && DrawOcclusion(device, viewport, specular, depth, mode == 2, history))
+        const bool applied = passes >= 7 && DrawOcclusion(device, viewport, specular, depth, mode == 2, history);
+        if (SUCCEEDED(R.AOEffect->End()) && applied)
             R.nAOAppliedFrame = FrameHistory::Frame();
-        R.AOEffect->End();
+        else
+            R.nAOAccumFrame = 0;
     }
     SAFE_RELEASE(specular);
 }

@@ -613,7 +613,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     SavedFrameTargets targets(real);
     AppliedRenderStates states(real, kCloudRenderStates);
     // Keep the reflection depth test so the quad only draws over sky.
-    if (!samplers.saved || !shaders.saved || !constants.saved || !states || !targets.DetachSecondary(reflection) ||
+    if (!savedVertexInput || !samplers.saved || !shaders.saved || !constants.saved || !states || !targets.DetachSecondary(reflection) ||
         (reflection && FAILED(real->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE))) ||
         FAILED(pDevice->SetFVF(kScreenVertexFVF)))
         return fail("cloud state setup failed");

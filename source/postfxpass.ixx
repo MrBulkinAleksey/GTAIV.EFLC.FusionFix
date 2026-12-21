@@ -272,37 +272,6 @@ namespace PostFxPass
         SavedShaders& operator=(const SavedShaders&) = delete;
     };
 
-    // The render states the passes of FusionFix's effects set (AO.fx's are the most)
-    export struct SavedEffectPassStates
-    {
-        static constexpr D3DRENDERSTATETYPE kStates[] =
-        {
-            D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_ALPHATESTENABLE,
-            D3DRS_STENCILENABLE, D3DRS_CULLMODE, D3DRS_FOGENABLE, D3DRS_CLIPPING, D3DRS_COLORWRITEENABLE,
-        };
-        IDirect3DDevice9* device;
-        IDirect3DDevice9* real;
-        DWORD values[std::size(kStates)] = {};
-
-        explicit SavedEffectPassStates(IDirect3DDevice9* pDevice) : device(pDevice), real(RealDevice(pDevice))
-        {
-            for (size_t i = 0; i < std::size(kStates); ++i)
-                real->GetRenderState(kStates[i], &values[i]);
-        }
-
-        ~SavedEffectPassStates()
-        {
-            for (size_t i = 0; i < std::size(kStates); ++i)
-            {
-                device->SetRenderState(kStates[i], values[i]);
-                if (real != device)
-                    real->SetRenderState(kStates[i], values[i]);
-            }
-        }
-
-        SavedEffectPassStates(const SavedEffectPassStates&) = delete;
-        SavedEffectPassStates& operator=(const SavedEffectPassStates&) = delete;
-    };
     export constexpr UINT kPSConstCount = 224;
     export float savedPSConsts[kPSConstCount * 4];
 
@@ -364,7 +333,7 @@ namespace PostFxPass
         bool valid[N]{}, ready = true;
     };
 
-    // A chain of SSR.fx passes shares one snapshot. BindEffectSamplers
+    // A chain of fullscreen passes shares one snapshot. BindEffectSamplers
     // applies the declared states (including defaults) to the registers
     // used by each shader, so no blanket sampler setup is needed.
     export template<size_t N>
@@ -379,9 +348,9 @@ namespace PostFxPass
         const bool ready;
 
     public:
-        ScreenSpacePass(IDirect3DDevice9* device, const RenderStateValue (&states)[N]) :
-            samplers(device), shaders(device), constants(device), input(device), targets(device), renderStates(device, states),
-            ready(samplers.saved && shaders.saved && constants.saved && renderStates &&
+        ScreenSpacePass(IDirect3DDevice9* device, const RenderStateValue (&states)[N], DWORD slots = ~0u) :
+            samplers(device, slots), shaders(device), constants(device), input(device), targets(device), renderStates(device, states),
+            ready(samplers.saved && shaders.saved && constants.saved && input && renderStates &&
                   targets.DetachSecondary() && SUCCEEDED(device->SetFVF(kScreenVertexFVF))) {}
 
         explicit operator bool() const { return ready; }

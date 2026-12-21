@@ -133,7 +133,7 @@ static bool DrawTables(IDirect3DDevice9* pDevice, float sunHeight, float haze)
     // SkyAtmosphere.fx only selects shaders. Keep the render states on the
     // runtime device for the entire sequence without changing the game cache.
     AppliedRenderStates states(real, kSSRRenderStates);
-    if (!samplers.saved || !shaders.saved || !constants.saved || !states || !targets.DetachSecondary() ||
+    if (!vertexInput || !samplers.saved || !shaders.saved || !constants.saved || !states || !targets.DetachSecondary() ||
         FAILED(pDevice->SetFVF(kScreenVertexFVF)) || !SetSkySampler(pDevice, 0) || !SetSkySampler(pDevice, 1))
         return false;
 

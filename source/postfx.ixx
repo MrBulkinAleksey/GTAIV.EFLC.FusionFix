@@ -1076,7 +1076,7 @@ private:
         SavedVertexInput savedVertexInput(pDevice);
 
         D3DVIEWPORT9 vp = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
-        const bool ok = SUCCEEDED(pDevice->SetViewport(&vp)) &&
+        const bool ok = savedVertexInput && SUCCEEDED(pDevice->SetViewport(&vp)) &&
                         SUCCEEDED(pDevice->SetVertexShader(nullptr)) &&
                         SUCCEEDED(pDevice->SetFVF(kScreenVertexFVF)) &&
                         SUCCEEDED(pDevice->SetPixelShader(PostFxResources.Blit_PS)) &&
