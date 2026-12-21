@@ -208,6 +208,34 @@ TEST(temporal_sdk_timing_resets_at_discontinuities_and_keeps_valid_intervals)
     }
 }
 
+TEST(temporal_rotation_cuts_include_roll_and_ignore_axis_scale)
+{
+    double world[4][4] = {{2,0,0,0},{0,3,0,0},{0,0,0.5,0},{50,-20,0,1}};
+    RS::CameraBasis first, next;
+    CHECK(first.FromRows(world));
+    CHECK(!first.RotationCut(first));
+    // The view direction stays fixed for the entire roll.
+    world[0][0] = 3; world[0][1] = 4;
+    world[1][0] = -4; world[1][1] = 3;
+    CHECK(next.FromRows(world));
+    CHECK(!next.RotationCut(first));
+    world[0][0] = world[1][1] = 0;
+    CHECK(next.FromRows(world));
+    CHECK(next.RotationCut(first));
+    // A small turn between two rolled frames still reprojects.
+    RS::CameraBasis rolled = next;
+    world[0][0] = world[1][1] = -1;
+    CHECK(next.FromRows(world));
+    CHECK(!next.RotationCut(rolled));
+    const double yaw[4][4] = {{0,0,-1,0},{0,1,0,0},{1,0,0,0},{0,0,0,1}};
+    CHECK(next.FromRows(yaw));
+    CHECK(next.RotationCut(first));
+    world[2][2] = 0;
+    CHECK(!next.FromRows(world));
+    world[2][2] = std::numeric_limits<double>::infinity();
+    CHECK(!next.FromRows(world));
+}
+
 TEST(temporal_rectangles_stay_inside_their_context)
 {
     const RS::RenderDimensions size{1280, 800};

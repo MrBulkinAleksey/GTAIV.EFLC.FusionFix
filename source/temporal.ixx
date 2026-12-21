@@ -172,6 +172,7 @@ export namespace TemporalAA
     {
         TemporalMath::Matrix View;
         TemporalMath::Matrix InverseView;
+        RenderScene::CameraBasis Basis;
         TemporalMath::Matrix Projection;        // as rendered, jittered
         TemporalMath::Matrix ProjectionNoJitter;
         TemporalMath::Matrix ViewProjectionNoJitter;
@@ -790,7 +791,8 @@ public:
             camera.FovY > 0.0f && camera.FovY < 3.14159265f &&
             std::isfinite(camera.JitterPixels[0]) && std::isfinite(camera.JitterPixels[1]) &&
             std::abs(camera.Projection.m[0][0]) > 1e-8 && verticalScale > 1e-8 &&
-            camera.Projection.FitsShader() && camera.ViewProjectionNoJitter.FitsShader() && camera.View.TryInverse(camera.InverseView);
+            camera.Projection.FitsShader() && camera.ViewProjectionNoJitter.FitsShader() &&
+            camera.View.TryInverse(camera.InverseView) && camera.Basis.FromRows(camera.InverseView.m);
         camera.Cut = camera.Valid && (!continuous || IsCameraCut());
 
         Upscaler::Update();
@@ -2139,17 +2141,14 @@ public:
         frame.PresentWindow = native ? nullptr : FrameGeneration::HelperPresentWindow();
         frame.AmdPacing = FrameGeneration::UsesAmdPacing();
         const auto& world = CurrentCamera.InverseView;
-        auto normalized = [&](int row, float sign, float (&out)[3])
-        {
-            auto length = std::sqrt(world.m[row][0] * world.m[row][0] + world.m[row][1] * world.m[row][1] + world.m[row][2] * world.m[row][2]);
-            for (int i = 0; i < 3; ++i)
-                out[i] = length > 0.0 ? static_cast<float>(sign * world.m[row][i] / length) : 0.0f;
-        };
-        normalized(0, 1.0f, frame.CameraRight);
-        normalized(1, 1.0f, frame.CameraUp);
-        normalized(2, -1.0f, frame.CameraForward);
+        const auto& axes = CurrentCamera.Basis.axes;
         for (int i = 0; i < 3; ++i)
+        {
+            frame.CameraRight[i] = axes[0][i];
+            frame.CameraUp[i] = axes[1][i];
+            frame.CameraForward[i] = -axes[2][i];
             frame.CameraPosition[i] = static_cast<float>(world.m[3][i]);
+        }
 
         // Feed DXR reflections into the upscaler helper when enabled
         Upscaler::RayTracingTargets rtTargets{};
@@ -2572,9 +2571,7 @@ public:
         if (dx * dx + dy * dy + dz * dz > fCameraCutDistance * fCameraCutDistance)
             return true;
 
-        // forward vectors more than ~60 degrees apart
-        auto dot = currentInverse.m[2][0] * previousInverse.m[2][0] + currentInverse.m[2][1] * previousInverse.m[2][1] + currentInverse.m[2][2] * previousInverse.m[2][2];
-        return dot < 0.5;
+        return CurrentCamera.Basis.RotationCut(PreviousCamera.Basis);
     }
 
     // At startup and on Ctrl+Shift+F10 (IniReload): each of these is looked at every frame; the ones that decide which

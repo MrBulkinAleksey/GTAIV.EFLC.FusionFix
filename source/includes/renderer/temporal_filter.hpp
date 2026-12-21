@@ -26,6 +26,38 @@ namespace RenderScene
         }
     };
 
+    // Normalized world-space camera axes for cut detection and interpolation.
+    // The host chooses the forward sign when sending the basis to its SDK.
+    struct CameraBasis
+    {
+        float axes[3][3]{};
+
+        bool FromRows(const double (&world)[4][4])
+        {
+            for (int i = 0; i < 3; ++i)
+            {
+                const auto& row = world[i];
+                const double squared = row[0]*row[0] + row[1]*row[1] + row[2]*row[2];
+                if (!(squared > 0.0) || !std::isfinite(squared)) return false;
+                const double scale = 1.0 / std::sqrt(squared);
+                for (int j = 0; j < 3; ++j)
+                    axes[i][j] = float(row[j] * scale);
+            }
+            return true;
+        }
+
+        bool RotationCut(const CameraBasis& previous) const
+        {
+            // The trace of the relative rotation is 1 + 2*cos(angle).
+            // A turn beyond 60 degrees breaks history, including pure roll.
+            double trace = 0.0;
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j)
+                    trace += double(axes[i][j]) * previous.axes[i][j];
+            return trace < 2.0;
+        }
+    };
+
     struct JitterSample
     {
         float x = 0.f;
