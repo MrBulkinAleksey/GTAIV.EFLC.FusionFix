@@ -346,6 +346,26 @@ TEST(frame_generation_restarts_after_a_skipped_or_failed_pair)
     CHECK(frame.reset);
 }
 
+TEST(evaluate_timestamps_keep_input_refinement_separate_from_sdk_prepare)
+{
+    using RS::EvaluateStages;
+    for (bool split : {false,true})
+        for (bool prepare : {false,true})
+        {
+            const uint32_t count = 3u + unsigned(split) + unsigned(prepare);
+            const auto stages = EvaluateStages::Decode(count,split);
+            CHECK(count <= EvaluateStages::MaxStamps);
+            CHECK(stages.inputsReady == (split ? 2u : 1u));
+            CHECK(stages.upscaled == stages.inputsReady + 1u);
+            CHECK(stages.prepared == prepare);
+            CHECK(stages.upscaled + unsigned(prepare) == count-1u);
+        }
+    CHECK(!EvaluateStages::Decode(2,false).inputsReady);
+    CHECK(!EvaluateStages::Decode(3,true).inputsReady);
+    CHECK(!EvaluateStages::Decode(5,false).inputsReady);
+    CHECK(!EvaluateStages::Decode(6,true).inputsReady);
+}
+
 TEST(gpu_stage_timings_require_an_ordered_written_range)
 {
     using RS::OrderedGpuTimestamps;

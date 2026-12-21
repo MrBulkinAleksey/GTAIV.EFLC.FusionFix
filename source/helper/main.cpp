@@ -284,7 +284,7 @@ namespace
             struct Trace
             {
                 uint64_t id{};
-                bool beforeWait = false, reset = false;
+                bool beforeWait = false, reset = false, splitInputs = false;
             };
             std::array<Trace,Frames> trace{};
             std::array<ComPtr<ID3D12GraphicsCommandList>,Frames> markers;
@@ -325,9 +325,9 @@ namespace
         // GPU time of the helper's own work, a few timestamps a command list, read back once its allocator is reused
         // and logged every 300 frames: what the upscaler and the frame generation cost without the copies and the
         // waits on the game's side
-        // Four existing stage boundaries, plus the end of the command list
-        // and a diagnostic timestamp immediately before the input fence.
-        static constexpr uint32_t MaxStages = 4;
+        // Tracing can split DXR from input refinement. Reserve two more
+        // slots for the command list end and the pre-fence timestamp.
+        static constexpr uint32_t MaxStages = RenderScene::EvaluateStages::MaxStamps;
         static constexpr uint32_t WaitMarker = MaxStages + 1;
         static constexpr uint32_t StampsPerFrame = WaitMarker + 1;
         ComPtr<ID3D12QueryHeap> queryHeap;
@@ -381,6 +381,14 @@ namespace
             cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, r.stampBase + r.frame * StampsPerFrame + r.stampCounts[r.frame]++);
         }
 
+        void MarkInputRefinement(ID3D12GraphicsCommandList* cmd)
+        {
+            auto& trace = current->trace[current->frame];
+            if (!trace.id) return;
+            trace.splitInputs = true;
+            Stamp(cmd);
+        }
+
         // The extra marker includes the queue submission gap around Wait.
         void MarkBeforeInput(Ring& r)
         {
@@ -419,7 +427,7 @@ namespace
                 queryReadback.Get(), sizeof(uint64_t) * first);
         }
 
-        // The timestamps of a frame the GPU has finished: Evaluate has start, inputs ready, upscaled, prepared; Generate start, generated
+        // The allocator fence has retired every timestamp in this slot.
         void ReadStamps(Ring& r, uint32_t slot)
         {
             auto count = r.stampCounts[slot];
@@ -430,6 +438,8 @@ namespace
                 return;
             const auto* t = queryData + r.stampBase + slot * StampsPerFrame;
             const auto& trace = r.trace[slot];
+            const auto stages = RenderScene::EvaluateStages::Decode(count,trace.splitInputs);
+            if (work == Work::Evaluate && !stages.inputsReady) return;
             if (!RenderScene::OrderedGpuTimestamps(t, count + (trace.id ? 1u : 0u))) return;
             auto ms = [&](uint32_t from, uint32_t to) { return static_cast<double>(t[to] - t[from]) / r.ticksPerMs; };
             auto& g = gpuStats;
@@ -446,22 +456,24 @@ namespace
                     Log("DX12 generate_id=%llu slot=%u compute=%u reset=%u start_tick=%llu end_tick=%llu wait_tick=%llu wait_span_ms=%.6f generate_ms=%.6f tail_ms=%.6f gpu_ref=%llu qpc_ref=%llu calibration_ticks=%lld ticks_ms=%.6f",
                         trace.id, slot, unsigned(&r == &compute), unsigned(trace.reset), t[0], t[count], waitTick, waitSpan,
                         ms(0,1), ms(1,count), gpu, qpc, b-a, r.ticksPerMs);
-                else if (work == Work::Evaluate && count >= 3)
-                    Log("DX12 gpu_id=%llu slot=%u start_tick=%llu end_tick=%llu wait_tick=%llu wait_span_ms=%.6f inputs_ms=%.6f upscale_ms=%.6f prepare_ms=%.6f evaluate_ms=%.6f gpu_ref=%llu qpc_ref=%llu calibration_ticks=%lld ticks_ms=%.6f",
+                else if (work == Work::Evaluate)
+                    Log("DX12 gpu_id=%llu slot=%u start_tick=%llu end_tick=%llu wait_tick=%llu wait_span_ms=%.6f inputs_ms=%.6f upscale_ms=%.6f prepare_ms=%.6f evaluate_ms=%.6f gpu_ref=%llu qpc_ref=%llu calibration_ticks=%lld ticks_ms=%.6f scene_ms=%.6f refine_ms=%.6f tail_ms=%.6f",
                         trace.id, slot, t[0], t[count], waitTick, waitSpan,
-                        ms(0,1), ms(1,2), count >= 4 ? ms(2,3) : -1., ms(0,count), gpu, qpc, b-a, r.ticksPerMs);
+                        ms(0,stages.inputsReady), ms(stages.inputsReady,stages.upscaled),
+                        stages.prepared ? ms(stages.upscaled,count-1) : -1., ms(0,count), gpu, qpc, b-a, r.ticksPerMs,
+                        ms(0,1), trace.splitInputs ? ms(1,stages.inputsReady) : -1., ms(count-1,count));
             }
-            if (work == Work::Evaluate && count >= 3)
+            if (work == Work::Evaluate)
             {
                 ++g.evaluates;
-                g.inputsMs += ms(0, 1);
-                auto upscale = ms(1, 2);
+                g.inputsMs += ms(0,stages.inputsReady);
+                auto upscale = ms(stages.inputsReady,stages.upscaled);
                 g.upscale += upscale;
                 g.upscaleMax = std::max(g.upscaleMax, upscale);
-                if (count >= 4)
+                if (stages.prepared)
                 {
                     ++g.prepares;
-                    g.prepare += ms(2, 3);
+                    g.prepare += ms(stages.upscaled,count-1);
                 }
                 g.evaluateStages += ms(0, count - 1);
             }
@@ -2652,6 +2664,7 @@ namespace
             }
             if (enhance)
             {
+                device.MarkInputRefinement(cmd);
                 auto* reflected = rendered.reflectionMotion;
                 if (reflected) RenderScene::DX12::TransitionCompute(cmd, true, reflected);
                 inputs.Dispatch(device, cmd, frame, reflected, false, rtFrame);

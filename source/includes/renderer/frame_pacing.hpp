@@ -126,6 +126,23 @@ namespace RenderScene
         return true;
     }
 
+    // Evaluate timestamps end after upscale or optional generation Prepare.
+    // The diagnostic end marker is outside this count. Four stamps can
+    // mean either a split input pass or an unsplit pass with Prepare.
+    struct EvaluateStages
+    {
+        static constexpr uint32_t MaxStamps = 5;
+        uint32_t inputsReady = 0, upscaled = 0;
+        bool prepared = false;
+
+        static constexpr EvaluateStages Decode(uint32_t count, bool splitInputs)
+        {
+            const uint32_t ready = splitInputs ? 2u : 1u;
+            if (count != ready + 2 && count != ready + 3) return {};
+            return {ready,ready + 1,count == ready + 3};
+        }
+    };
+
     // One completed, non-disjoint frame. Timestamps on the same command
     // stream are ordered. Read only the brackets of the desired fractions
     // and share any common checkpoints between the two presents.
