@@ -22,6 +22,15 @@ namespace GtaIV
 
         const float* Center() const { return data + 12; }
 
+        // c67 is relative to the vehicle. Suspension and steering can
+        // move the hub a little, but a jump to another axle or across
+        // the chassis is less reliable than dropping one history sample.
+        static constexpr bool CanTrack(float distanceSquared)
+        {
+            constexpr float maxHubTravel = 0.6f;
+            return distanceSquared >= 0.f && distanceSquared <= maxHubTravel * maxHubTravel;
+        }
+
         bool Valid() const
         {
             for (float value : data)

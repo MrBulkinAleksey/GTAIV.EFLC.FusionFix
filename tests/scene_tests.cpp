@@ -109,6 +109,10 @@ TEST(rigid_tire_motion_tracks_spin_suspension_and_deformation_independently_of_j
     CHECK(GtaIV::RigidTireShader(2760) && GtaIV::RigidTireShader(2762));
     CHECK(!GtaIV::RigidTireShader(2761) && !GtaIV::RigidTireShader(2763));
     CHECK(!GtaIV::RigidTireShader(2764) && !GtaIV::RigidTireShader(0));
+    CHECK(GtaIV::WheelPose::CanTrack(0.f));
+    CHECK(GtaIV::WheelPose::CanTrack(0.15f * 0.15f));
+    CHECK(!GtaIV::WheelPose::CanTrack(1.5f * 1.5f));
+    CHECK(!GtaIV::WheelPose::CanTrack(std::numeric_limits<float>::quiet_NaN()));
     GtaIV::WheelPose base;
     base.data[0] = base.data[5] = base.data[10] = base.data[15] = 1.f;
     base.data[12] = -0.75f;

@@ -1094,6 +1094,8 @@ public:
                 if (dd == 0.0f) break;
             }
         }
+        if (current.Wheel >= 0 && !GtaIV::WheelPose::CanTrack(bestDistance))
+            return nullptr;
         return best;
     }
 
