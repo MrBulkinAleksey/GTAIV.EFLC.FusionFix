@@ -833,13 +833,22 @@ namespace
             return textures[static_cast<size_t>(index)].resource.Get();
         }
 
+        struct TextureUse
+        {
+            Protocol::Texture index;
+            bool active;
+
+            TextureUse(Protocol::Texture texture, bool enabled = true) : index(texture), active(enabled) {}
+        };
+
         // The textures of one pass from the common state to their use, or back
-        void Transition(ID3D12GraphicsCommandList* cmd, bool toUse, std::initializer_list<Protocol::Texture> indices)
+        void Transition(ID3D12GraphicsCommandList* cmd, bool toUse, std::initializer_list<TextureUse> indices)
         {
             D3D12_RESOURCE_BARRIER barriers[static_cast<size_t>(Protocol::Texture::Count)]{};
             UINT count = 0;
-            for (auto index : indices)
+            for (auto [index, active] : indices)
             {
+                if (!active) continue;
                 auto resource = Texture(index);
                 if (!resource)
                     continue;
@@ -2376,14 +2385,12 @@ namespace
                 const uint32_t ssrH = Protocol::TextureDimension(T::RtSsr,maxHeight,outputHeight);
                 if (!device.CreateTexture(T::RtNormal, maxWidth, maxHeight, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
                     !device.CreateTexture(T::RtSpecular, maxWidth, maxHeight, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
-                    !device.CreateTexture(T::RtReflection, maxWidth, maxHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ||
-                    !device.CreateTexture(T::RtSsr, ssrW, ssrH, DXGI_FORMAT_R16G16B16A16_FLOAT, false))
+                    !device.CreateTexture(T::RtReflection, maxWidth, maxHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, true))
                 {
                     Log("DXR reflection shared textures could not be created at %ux%u", maxWidth, maxHeight);
                     device.ReleaseTexture(T::RtNormal);
                     device.ReleaseTexture(T::RtSpecular);
                     device.ReleaseTexture(T::RtReflection);
-                    device.ReleaseTexture(T::RtSsr);
                     flags &= ~Protocol::ConfigureFlags::RayTracingReflections;
                     shared.Flags = flags;
                     releaseUnusedRayTracing();
@@ -2395,6 +2402,11 @@ namespace
                 }
                 else
                 {
+                    if (!device.CreateTexture(T::RtSsr, ssrW, ssrH, DXGI_FORMAT_R16G16B16A16_FLOAT, false))
+                    {
+                        device.ReleaseTexture(T::RtSsr);
+                        Log("DXR SSR mask unavailable, tracing without screen coverage");
+                    }
                     if (!device.CreateTexture(T::RtEnvironment, Protocol::EnvironmentSide, Protocol::EnvironmentSide,
                         DXGI_FORMAT_R16G16B16A16_FLOAT, false))
                     {
@@ -2647,9 +2659,9 @@ namespace
             using T = Protocol::Texture;
             const auto* rtFrame = renderer.Frame();
             const bool runRtReflections = !rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
-                renderer.Ready() && device.Texture(T::RtReflection) &&
+                rtFrame && renderer.Ready() && device.Texture(T::RtReflection) &&
                 device.Texture(T::RtNormal) && device.Texture(T::RtSpecular);
-            const bool dxrFrame = runRtReflections && rtFrame &&
+            const bool dxrFrame = runRtReflections &&
                 (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::Enabled);
             const bool logDxrEvaluate = logFirstDxrEvaluate && dxrFrame;
             if (logDxrEvaluate) Log("DXR first scene ready for frame %llu, recording inputs", frame.frameId);
@@ -2666,58 +2678,43 @@ namespace
             device.Transition(cmd, true, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
             if (runRtReflections)
             {
-                device.Transition(cmd, true, { T::RtNormal, T::RtSpecular, T::RtReflection, T::RtSsr });
-                const bool traceStorefronts = rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::Storefronts) &&
-                    renderer.HasStorefronts();
-                auto glass = traceStorefronts ? device.Texture(T::RtGlassReflection) : nullptr;
-                auto glassColor = (
-                    rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasGlassSceneColor))
-                    ? device.Texture(T::RtGlassSceneColor) : nullptr;
-                if (glass)
-                    device.Transition(cmd, true, { T::RtGlassReflection });
-                if (glassColor)
-                    device.Transition(cmd, true, { T::RtGlassSceneColor });
-                auto diffuse = (
-                    rtFrame && (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::HasDiffuse))
-                    ? device.Texture(T::RtDiffuse) : nullptr;
-                if (diffuse)
-                    device.Transition(cmd, true, { T::RtDiffuse });
-                auto environment = shared.Environment[3] > 0.f ? device.Texture(T::RtEnvironment) : nullptr;
-                if (environment) device.Transition(cmd, true, { T::RtEnvironment });
-                auto material = shared.HasRtMaterial ? device.Texture(T::RtMaterial) : nullptr;
-                if (material) device.Transition(cmd, true, { T::RtMaterial });
-                auto water = rtFrame && rtFrame->Water ? device.Texture(T::RtWater) : nullptr;
-                if (water) device.Transition(cmd, true, { T::RtWater });
+                namespace F = RayTracingSceneProtocol::ReflectionFlags;
+                const auto features = rtFrame->Flags;
+                auto glass = (features & F::Storefronts) && renderer.HasStorefronts() ? device.Texture(T::RtGlassReflection) : nullptr;
                 RenderScene::DX12::ScreenInputs screen{};
                 screen.color = device.Texture(T::Color);
                 screen.depth = device.Texture(T::Depth);
                 screen.normal = device.Texture(T::RtNormal);
                 screen.specular = device.Texture(T::RtSpecular);
-                screen.ssr = device.Texture(T::RtSsr);
-                screen.glassColor = glassColor;
-                screen.diffuse = diffuse;
-                screen.material = material;
-                screen.water = water;
-                screen.environment = environment;
+                screen.ssr = (features & F::HasSsrMask) ? device.Texture(T::RtSsr) : nullptr;
+                screen.glassColor = (features & F::HasGlassSceneColor) ? device.Texture(T::RtGlassSceneColor) : nullptr;
+                screen.diffuse = (features & F::HasDiffuse) ? device.Texture(T::RtDiffuse) : nullptr;
+                screen.material = shared.HasRtMaterial ? device.Texture(T::RtMaterial) : nullptr;
+                screen.water = rtFrame->Water ? device.Texture(T::RtWater) : nullptr;
+                screen.environment = shared.Environment[3] > 0.f ? device.Texture(T::RtEnvironment) : nullptr;
                 screen.environmentView = shared.Environment;
                 screen.motion = device.Texture(T::Motion);
                 screen.reactive = frame.reactive ? device.Texture(T::Reactive) : nullptr;
                 RenderScene::DX12::Targets targets{frame.width,frame.height,
                     native ? device.Texture(T::Output) : nullptr,device.Texture(T::RtReflection),glass};
+                // Keep specular readable for motion refinement after Render.
+                // The command list can change during async fog recording.
+                const auto transition = [&](bool toUse)
+                {
+                    device.Transition(cmd, toUse, {
+                        T::RtNormal, T::RtReflection, { T::RtSpecular, toUse },
+                        { T::RtSsr, screen.ssr != nullptr }, { T::RtGlassReflection, glass != nullptr },
+                        { T::RtGlassSceneColor, screen.glassColor != nullptr }, { T::RtDiffuse, screen.diffuse != nullptr },
+                        { T::RtMaterial, screen.material != nullptr }, { T::RtWater, screen.water != nullptr },
+                        { T::RtEnvironment, screen.environment != nullptr }
+                    });
+                };
+                transition(true);
                 rendered = renderer.Render(cmd,device.direct.frame,targets,Log,
                     screen,device.compute.queue ? &device.fog : nullptr);
                 frame.litColor = rendered.color;
-                if (environment) device.Transition(cmd, false, { T::RtEnvironment });
-                if (water) device.Transition(cmd, false, { T::RtWater });
-                if (material) device.Transition(cmd, false, { T::RtMaterial });
                 if (inputs.Available()) reflected = rendered.reflectionMotion;
-                if (diffuse)
-                    device.Transition(cmd, false, { T::RtDiffuse });
-                if (glassColor)
-                    device.Transition(cmd, false, { T::RtGlassSceneColor });
-                if (glass)
-                    device.Transition(cmd, false, { T::RtGlassReflection });
-                device.Transition(cmd, false, { T::RtNormal, T::RtReflection, T::RtSsr });
+                transition(false);
             }
             if (inputs.Available())
             {

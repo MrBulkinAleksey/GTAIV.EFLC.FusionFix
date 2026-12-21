@@ -2644,7 +2644,8 @@ export namespace Upscaler
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtDiffuse)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtDiffuse)] = frame.RtDiffuse;
             inputs[static_cast<size_t>(Protocol::Texture::RtSpecular)] = frame.RtSpecular;
-            inputs[static_cast<size_t>(Protocol::Texture::RtSsr)] = frame.RtSsr;
+            if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtSsr)])
+                inputs[static_cast<size_t>(Protocol::Texture::RtSsr)] = frame.RtSsr;
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtGlassSceneColor)] = frame.RtGlassSceneColor;
         }
