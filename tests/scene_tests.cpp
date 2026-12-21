@@ -3105,6 +3105,20 @@ TEST(compact_probe_atlas_preserves_wrapping_and_ray_sequence)
             }
 }
 
+TEST(probe_visibility_needs_variance_only_beyond_the_mean_and_margin)
+{
+    using namespace DxrReflections;
+    CHECK(ProbeDepthExcess(0.35f,0.f) == 0.f);
+    CHECK(ProbeDepthExcess(2.34f,2.f) < 0.f);
+    CHECK(ProbeDepthExcess(2.36f,2.f) > 0.f);
+    for (float mean : {0.f,0.25f,1.f,4.f,32.f})
+        for (float d : {0.01f,0.35f,1.f,4.f,8.f})
+        {
+            const auto prior = (std::max)(0.f,d-mean-(std::min)(0.35f,0.12f*ProbeSpacing));
+            CHECK((std::max)(0.f,ProbeDepthExcess(d,mean)) == prior);
+        }
+}
+
 TEST(short_lighting_history_only_follows_active_indirect_passes)
 {
     using namespace DxrReflections;

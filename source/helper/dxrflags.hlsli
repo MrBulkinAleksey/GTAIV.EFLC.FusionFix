@@ -164,6 +164,14 @@ static DXR_SHARED const float ProbeSpacing = 4.0f;
 DXR_SHARED DXR_UINT ProbeColumn(DXR_UINT x) { return (x & 15u) * 9u; }
 DXR_SHARED DXR_UINT ProbeRow(DXR_UINT y, DXR_UINT z) { return (y & 15u) + (z & 7u) * 16u; }
 
+// In front of the mean blocker distance the variance bound is one,
+// independently of the second moment stored in a separate texel.
+DXR_SHARED float ProbeDepthExcess(float distanceToProbe, float mean)
+{
+    const float margin = 0.12f * ProbeSpacing;
+    return distanceToProbe - mean - (margin < 0.35f ? margin : 0.35f);
+}
+
 DXR_SHARED DXR_UINT ProbeSampleIndex(DXR_UINT column, DXR_UINT row)
 {
     // Preserve the ray sequence from the former second atlas slice.

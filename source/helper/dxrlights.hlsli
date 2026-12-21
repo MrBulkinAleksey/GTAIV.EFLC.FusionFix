@@ -859,9 +859,10 @@ float3 ProbeRadiance(uint2 base, float3 n)
 float ProbeVisibility(uint2 base, uint face, float d)
 {
     float mean = probeAtlas[base+uint2(face,0)].w;
+    const float excess = ProbeDepthExcess(d,mean);
+    [branch] if (excess <= 0.0) return 1.0;
     float m2 = probeAtlas[base+uint2(7u+(face-1u)/3u,0)][(face-1u)%3u];
     float variance = max(0.01,m2-mean*mean);
-    float excess = max(0.0,d-mean-min(0.35,0.12*ProbeSpacing));
     float p = variance/(variance+excess*excess);
     return p*p*p;
 }
@@ -877,10 +878,12 @@ float3 CachedBounce(float3 pos, float3 n)
     const float spacing = ProbeSpacing;
     int3 cell = int3(round((pos + n * min(0.35,0.35*spacing)) / spacing));
     uint2 base = ProbeAddress(cell);
-    if (any(probeAtlas[base] != ProbeTag(cell))) return 0.0;
     float3 delta = float3(cell) * spacing - pos;
     float d = max(length(delta),0.01);
-    float visibility = ProbeVisibility(base,ProbeFace(delta),d) * saturate(0.65 + dot(n,delta) / d);
+    const float facing = saturate(0.65 + dot(n,delta) / d);
+    [branch] if (facing == 0.0) return 0.0;
+    if (any(probeAtlas[base] != ProbeTag(cell))) return 0.0;
+    float visibility = ProbeVisibility(base,ProbeFace(delta),d) * facing;
     if (visibility <= 0.0) return 0.0;
     return visibility * ProbeRadiance(base,n);
 }
