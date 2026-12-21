@@ -916,6 +916,26 @@ TEST(reflected_water_light_needs_a_nearby_sunlit_plane)
     CHECK(WaterSourceOffset(-0.6f,0.8f) < 0.f);
 }
 
+TEST(water_fresnel_and_caustic_support_keep_the_physical_endpoints)
+{
+    using DxrReflections::WaterFresnel;
+    using DxrReflections::WaterFocusPossible;
+    CHECK(WaterFresnel(1.f) == 0.0204f);
+    CHECK(std::abs(WaterFresnel(0.f)-1.f) < 1e-6f);
+    for (unsigned i = 0; i < 32; ++i)
+    {
+        const float cosine = float(i)/32.f;
+        const float expected = 0.0204f + 0.9796f*std::pow(1.f-cosine,5.f);
+        CHECK(std::abs(WaterFresnel(cosine)-expected) < 1e-6f);
+    }
+    CHECK(WaterFocusPossible(0.f,3u));
+    CHECK(!WaterFocusPossible(0.f,2u));
+    CHECK(WaterFocusPossible(0.25f,2u));
+    CHECK(!WaterFocusPossible(1.f,1u));
+    CHECK(!WaterFocusPossible(2.f,0u));
+    CHECK(WaterFocusPossible(2.01f,0u));
+}
+
 TEST(water_focus_only_adds_light_for_compressed_footprints)
 {
     using DxrReflections::WaterConcentration;

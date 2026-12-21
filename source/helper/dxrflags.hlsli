@@ -27,6 +27,21 @@ DXR_SHARED float PaneSheetReflection(float fresnel)
     return 2.0f * fresnel / (1.0f + fresnel);
 }
 
+// Air to water, shared by the viewing ray and the bounced sunlight.
+DXR_SHARED float WaterFresnel(float cosine)
+{
+    const float grazing = 1.0f - cosine;
+    const float square = grazing * grazing;
+    return 0.0204f + 0.9796f * square * square * grazing;
+}
+
+// At most one unit of support remains per unvisited opposing pair.
+// The six-axis caustic estimate is zero at or below two units.
+DXR_SHARED bool WaterFocusPossible(float support, DXR_UINT remaining)
+{
+    return support + float(remaining) > 2.0f;
+}
+
 // Reflect the incoming sun ray in a horizontal water plane. The source
 // moves towards the sun from the receiver by rise * sun.xy / sun.z.
 DXR_SHARED bool WaterBounceRange(float eyeHeight, float sunZ, float intensity)

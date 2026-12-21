@@ -1165,9 +1165,7 @@ namespace DxrReflections
                         waterBounce[0] = WaterSourceOffset(cb.sunDirection[0], z);
                         waterBounce[1] = WaterSourceOffset(cb.sunDirection[1], z);
                         waterBounce[2] = height;
-                        const float grazing = 1.f - z, square = grazing * grazing;
-                        const float fresnel = 0.0204f + 0.9796f * square * square * grazing;
-                        waterBounce[3] = cb.sunIntensity * fresnel * z * std::clamp((z - 0.16f) * 5.f, 0.f, 1.f);
+                        waterBounce[3] = cb.sunIntensity * WaterFresnel(z) * z * std::clamp((z - 0.16f) * 5.f, 0.f, 1.f);
                     }
                 }
                 std::memcpy(frameBytes + WaterBounceOffset, waterBounce, sizeof(waterBounce));

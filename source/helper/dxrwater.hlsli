@@ -126,7 +126,7 @@ float3 WaterSunSlope(float4 clip, bool bounce)
         weight += w.x * w.y;
         normalXY += g.xy * (w.x * w.y);
     }
-    if (weight < 0.5) return 0.0;
+    if (weight <= 0.5) return 0.0;
     const float3 n = WaveNormal(normalXY / weight);
     if (bounce)
     {
@@ -138,6 +138,14 @@ float3 WaterSunSlope(float4 clip, bool bounce)
     if (ray.z >= -0.05) return 0.0;
     return float3(ray.xy / -ray.z, smoothstep(0.5,1.0,weight));
 }
+
+// Midpoints of six equal sectors in a half-turn, starting at 15 degrees.
+// Keep the heavy sampling loop rolled without evaluating sin/cos per pair.
+static const float2 WaterFocusAxes[6] = {
+    float2( 0.965925826,0.258819045), float2( 0.707106781,0.707106781),
+    float2( 0.258819045,0.965925826), float2(-0.258819045,0.965925826),
+    float2(-0.707106781,0.707106781), float2(-0.965925826,0.258819045)
+};
 
 // The derivative of the game's bilinear wave map jumps at texel boundaries.
 // Estimate the Jacobian of the refracted footprint over a disk in metres.
@@ -152,8 +160,7 @@ float WaterFocus(float3 relativePos, float drop)
     [loop]
     for (int i = 0; i < 6; ++i)
     {
-        const float angle = (i + 0.5) * 0.523598776;
-        const float2 axis = float2(cos(angle),sin(angle));
+        const float2 axis = WaterFocusAxes[i];
         // Opposite donors share one projected offset before perspective division.
         const float4 offset = mul(worldToClip,float4(axis * radius,0.0,0.0));
         const float3 plus = WaterSunSlope(centre + offset,false);
@@ -163,6 +170,7 @@ float WaterFocus(float3 relativePos, float drop)
         dx += axis.x * change;
         dy += axis.y * change;
         support += w;
+        if (!WaterFocusPossible(support,5u - uint(i))) return 0.0;
     }
     const float scale = drop / (6.0 * radius);
     const float2 a = float2(1,0) + dx * scale;
@@ -294,7 +302,7 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
     const float cosine = saturate(dot(-view,n));
     if (cosine <= 0.0) return 0.0;
     CountEvent(11);
-    const float fresnel = 0.0204 + 0.9796 * pow(1.0 - cosine, 5.0);
+    const float fresnel = WaterFresnel(cosine);
     const float3 base = max(sceneColor[pixel].rgb,0.0);
     const float transmitted = (1.0 - fresnel) * (1.0 - g.w);
     float3 delta = 0.0;
