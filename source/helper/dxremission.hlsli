@@ -568,7 +568,7 @@ SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, float
 }
 
 float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission,
-    uint coverOwner, uint paneMask, bool mainReflection, float4 haze, out float spriteDistance)
+    uint coverOwner, uint paneMask, bool mainReflection, float4 haze, out uint spriteKind)
 {
     dynamicEmission = 0u;
     firstDistance = -1.0;
@@ -592,8 +592,11 @@ float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance
     // A distant proxy outside the inset range must not enter the sprite tail.
     if (haze.a >= 0.0) blocker = min(blocker,ray.TMax);
     SpriteStack sprites = GatherSprites(ray,solidDistance,blocker,haze);
-    // A mesh wins equal-depth ties in the merge below.
-    spriteDistance = hits.count && hits.depths[0] <= sprites.first.t ? NoSprite : sprites.first.t;
+    // A mesh wins equal-depth ties in the merge below. A billboard
+    // with unit transmission adds light but cannot darken the background.
+    spriteKind = 0u;
+    if (debugView == 8u && mainReflection && sprites.tag && (!hits.count || sprites.first.t < hits.depths[0]))
+        spriteKind = sprites.first.layer.a < 1.0 ? 2u : 1u;
     if (sprites.tag) dynamicEmission = sprites.tag;
     if (!sprites.tag)
     {
@@ -655,7 +658,7 @@ float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance
 float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission,
     uint coverOwner, uint paneMask, float4 haze = float4(0,0,0,-1))
 {
-    float spriteDistance;
+    uint spriteKind;
     return SurfaceEmission(ray,solidDistance,firstDistance,dynamicEmission,coverOwner,paneMask,
-        false,haze,spriteDistance);
+        false,haze,spriteKind);
 }

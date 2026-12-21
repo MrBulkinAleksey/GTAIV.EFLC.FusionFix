@@ -197,9 +197,10 @@ Use `python3 tools/dxr_editor.py view layers` to identify the nearest contributi
 
 | Colour | Nearest layer |
 | --- | --- |
-| Magenta | Particle or distant light billboard |
+| Magenta | Particle that attenuates the background |
+| White | Additive glow or distant light billboard |
 | Orange | Emissive surface or lamp aperture |
-| Cyan | Vehicle glass with reflection or tint |
+| Cyan | Thin glass with reflection or tint |
 | Red | Vehicle geometry with an owner |
 | Green | Foliage |
 | Yellow | Other moving geometry |

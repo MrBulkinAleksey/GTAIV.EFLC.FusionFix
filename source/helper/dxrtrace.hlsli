@@ -678,9 +678,9 @@ void FinishReflection(ReflectionJob job)
         }
         float emissionDistance;
         const float backgroundDistance = hitDist > 0.0 ? hitDist : ray.TMax;
-        float spriteDistance;
+        uint spriteKind;
         const float4 emission = SurfaceEmission(ray,backgroundDistance,emissionDistance,dynamicEmission,
-            EmitterCoverOwner(hit),ThinPaneMask,true,float4(0,0,0,-1),spriteDistance);
+            EmitterCoverOwner(hit),ThinPaneMask,true,float4(0,0,0,-1),spriteKind);
         if ((passOptions.w & CaptureLensReport) && dynamicEmission >= FirstControlTag && dynamicEmission < FirstBandTag)
         {
             const uint key = dynamicEmission - FirstControlTag;
@@ -807,7 +807,7 @@ void FinishReflection(ReflectionJob job)
             if (paneDistance > 0.0 && (!combineEmission || paneDistance < emissionDistance))
                 layer = float3(0,1,1);
             else if (combineEmission)
-                layer = spriteDistance == emissionDistance ? float3(1,0,1) : float3(1,0.5,0);
+                layer = spriteKind == 2u ? float3(1,0,1) : spriteKind == 1u ? float3(1,1,1) : float3(1,0.5,0);
             else if (solid)
                 layer = hit.foliage ? float3(0,1,0) : hit.vehicleOwner ? float3(1,0,0) :
                     hit.dynamic ? float3(1,1,0) : float3(0.35,0.35,0.35);
