@@ -383,12 +383,12 @@ namespace DxrReflections
                     if (glass) ClearOutput(cmd, glass, 7);
                     return glass != nullptr;
                 }
-                // World-space waves do not depend on the active render grid.
-                // Capture host continuity before discarding screen histories.
+                // A turn or an effect toggle can invalidate reprojection while
+                // the same world-space wake is still in view. Capture continuity
+                // before resizing screen targets clears the last water flags.
                 const bool sceneChanged = sceneEpoch != frame->SceneEpoch;
                 const bool consecutive = lastFrame + 1u == frame->FrameIndex;
-                const bool keepWakes = hasHistory && !sceneChanged && consecutive &&
-                    (frame->Flags & Protocol::ReflectionFlags::HistoryValid);
+                const bool keepWakes = hasHistory && !sceneChanged && consecutive && lastWater != 0;
                 // Lighting-only configurations share the same maximum render
                 // extent through the normal buffer, including dynamic resolution.
                 const auto capacity = (output ? output : inputs.normal)->GetDesc();
@@ -870,9 +870,9 @@ namespace DxrReflections
                 const bool simulateWaves = cb.waterFlags != 0;
                 if (simulateWaves)
                 {
-                    const bool continuous = keepWakes && lastWater == cb.waterFlags && travel < 64.f && alignment > 0.8f;
-                    const auto update = wakeClock.Advance(frame->WaterTimeMs,continuous);
-                    if (previousWater && !update.reset && (cb.flags & F::HistoryValid) && lastWaterIntensity == cb.waterIntensity)
+                    const auto update = wakeClock.Advance(frame->WaterTimeMs,keepWakes && travel < 64.f);
+                    if (previousWater && !update.reset && (cb.flags & F::HistoryValid) && alignment > 0.8f &&
+                        lastWater == cb.waterFlags && lastWaterIntensity == cb.waterIntensity)
                         cb.waterHistory |= 1u;
                     cb.rippleCount = ripples.Prepare(scene, cb.eyePosition, cb.gridOrigin, frame->WaterTimeMs,
                         update, frame->Fx);
