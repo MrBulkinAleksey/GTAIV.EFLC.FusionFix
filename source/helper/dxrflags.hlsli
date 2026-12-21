@@ -104,7 +104,10 @@ DXR_SHARED bool UseGiVariance(bool sameCell, float speed, float agreement)
 static DXR_SHARED const DXR_UINT ReflectSurface = 1u << 30;
 static DXR_SHARED const DXR_UINT LightSurface = 1u << 31;
 static DXR_SHARED const DXR_UINT MirrorSlots = 262144u;
+static DXR_SHARED const DXR_UINT WaterTileCountIndex = 52u;
 static DXR_SHARED const DXR_UINT EventCount = 86u;
+static DXR_SHARED const DXR_UINT LensWords = 19u;
+static DXR_SHARED const DXR_UINT HeaderWords = EventCount + 64u * LensWords;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
 
 // Only roughness bytes below 51 (0.2) can carry a separate sharp layer.

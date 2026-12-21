@@ -265,7 +265,7 @@ void ClassifyWater(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uin
         if (lane == 0u)
         {
             uint index;
-            InterlockedAdd(workList[WATER_TILE_COUNT], 1u, index);
+            InterlockedAdd(workList[WaterTileCountIndex], 1u, index);
             workList[WaterTileBase() + index] = group.x | (group.y << 16);
         }
     }
@@ -469,7 +469,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     if (waterHistory & 2u)
     {
         const uint index = TileListIndex(id.x >> 3, id.y >> 3);
-        if (index >= workList[WATER_TILE_COUNT]) return;
+        if (index >= workList[WaterTileCountIndex]) return;
         const uint tile = workList[WaterTileBase() + index];
         id.xy = uint2(tile & 65535u, tile >> 16) * 8u + (id.xy & 7u);
     }

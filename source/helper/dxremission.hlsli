@@ -88,7 +88,7 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
         const bool controlledEmitter = (family & 8192u) != 0u;
         const uint lensRow = (family >> 24u) - 1u;
         const bool inspect = mainReflection && controlledEmitter && lensRow < 64u && debugView == 7u && (flags & FlagProfile);
-        const uint report = LENS_START + lensRow * LENS_WORDS;
+        const uint report = LENS_START + lensRow * LensWords;
         uint channelMask = 0u;
         if (inspect)
         {

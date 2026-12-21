@@ -24,15 +24,27 @@ bool IsSsrSkipped(uint2 coord)
 [numthreads(64, 1, 1)]
 void ResetTiles(uint index : SV_GroupIndex)
 {
-    // Slots 72..75 are per-frame states. All other counters start at zero.
-    for (uint j = index; j < LENS_START; j += 64u)
+    if (!(flags & FlagProfile))
     {
-        uint value = 0u;
-        if (j == 72u) value = (flags & FlagHistoryValid) ? 0u : 1u;
-        if (j == 73u) value = (changedCoverage & FlagScreenAO) ? 1u : 0u;
-        if (j == 74u) value = (changedCoverage & FlagScreenGI) ? 1u : 0u;
-        if (j == 75u) value = guideFeedback == 2u ? 1u : 0u;
-        workList[j] = value;
+        // Only the two indirect dispatch counts are live without profiling.
+        if (!index)
+        {
+            workList[0] = 0u;
+            workList[WaterTileCountIndex] = 0u;
+        }
+    }
+    else
+    {
+        // Slots 72..75 are per-frame states. All other counters start at zero.
+        for (uint j = index; j < LENS_START; j += 64u)
+        {
+            uint value = 0u;
+            if (j == 72u) value = (flags & FlagHistoryValid) ? 0u : 1u;
+            if (j == 73u) value = (changedCoverage & FlagScreenAO) ? 1u : 0u;
+            if (j == 74u) value = (changedCoverage & FlagScreenGI) ? 1u : 0u;
+            if (j == 75u) value = guideFeedback == 2u ? 1u : 0u;
+            workList[j] = value;
+        }
     }
     if (guideFeedback)
     {
@@ -46,7 +58,7 @@ void ResetTiles(uint index : SV_GroupIndex)
         }
     }
     if (debugView == 7u && (flags & FlagProfile))
-        for (uint j = 0u; j < LENS_WORDS; ++j)
+        for (uint j = 0u; j < LensWords; ++j)
             workList[LENS_START + index + j * 64u] = 0u;
 }
 
@@ -201,7 +213,7 @@ void TileArgs()
     dispatchArgs[0] = TileDispatchWidth(count);
     dispatchArgs[1] = TileDispatchHeight(count);
     dispatchArgs[2] = 1u;
-    const uint wet = workList[WATER_TILE_COUNT];
+    const uint wet = workList[WaterTileCountIndex];
     dispatchArgs[3] = TileDispatchWidth(wet);
     dispatchArgs[4] = TileDispatchHeight(wet);
     dispatchArgs[5] = 1u;

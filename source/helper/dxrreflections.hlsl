@@ -295,12 +295,10 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Slots 68..71 count plane reuse, rejected guides, diffuse screen hits and fog guides.
 // Slots 80..83 count paired local sources, second aperture tests, partial
 // shadows and pairs collapsed to a single significant aperture.
-#define WATER_TILE_COUNT 52
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
 #define LENS_START EventCount
-#define LENS_WORDS 19
 // GPU-only banks, separate from the CPU counter and lens readback.
-#define GUIDE_AGES (LENS_START + 64 * LENS_WORDS)
+#define GUIDE_AGES HeaderWords
 #define GUIDE_OBSERVATIONS (GUIDE_AGES + GuideTiles)
 #define WORK_LIST_HEADER (GUIDE_OBSERVATIONS + GuideTiles)
 RWStructuredBuffer<uint> workList : register(u11);

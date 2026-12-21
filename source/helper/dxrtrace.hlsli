@@ -673,7 +673,7 @@ void FinishReflection(ReflectionJob job)
             // Quantize only the diagnostic value, in 1/8 stops from 2^-16.
             const uint level = uint(clamp(round(log2(max(peak, 1e-8)) * 8.0) + 128.0, 1.0, 255.0));
             if (peak > 0.0 && (key & 15u) < 15u && all(id.xy < 4096u))
-                InterlockedMax(workList[LENS_START + (key >> 4u) * LENS_WORDS + 4u + (key & 15u)],
+                InterlockedMax(workList[LENS_START + (key >> 4u) * LensWords + 4u + (key & 15u)],
                     (level << 24u) | (id.y << 12u) | id.x);
         }
         // A scrolling dot can switch on stationary backing, including

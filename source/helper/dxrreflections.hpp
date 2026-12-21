@@ -269,6 +269,7 @@ namespace DxrReflections
             classify.Reset();
             tileArgs.Reset();
             indirect.Reset();
+            mappedCounters = nullptr;
             counters.Reset();
             std::fill_n(counterReady, FrameSlots, false);
             std::fill_n(lensReady, FrameSlots, false);
@@ -1566,8 +1567,10 @@ namespace DxrReflections
                         lensFrames[slot] = cb.frame;
                         lensRows[slot] = previousLenses;
                     }
-                    cmd->CopyBufferRegion(counters.Get(), slot * ReadbackBytes, workList.Get(), 0,
-                        captureLenses ? ReadbackBytes : EventBytes);
+                    // Discovery alone only needs the water count. Keep the same slot layout.
+                    const UINT offset = profile ? 0u : WaterTileCountIndex * sizeof(uint32_t);
+                    const UINT bytes = profile ? (captureLenses ? ReadbackBytes : EventBytes) : sizeof(uint32_t);
+                    cmd->CopyBufferRegion(counters.Get(), slot * ReadbackBytes + offset, workList.Get(), offset, bytes);
                     BufferUse(cmd, workList.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, true);
                     counterReady[slot] = profile;
                     waterProbeReady[slot] = detectWater;
@@ -1702,15 +1705,14 @@ namespace DxrReflections
         ComPtr<ID3D12PipelineState> resetTiles, classify, tileArgs;
         ComPtr<ID3D12CommandSignature> indirect;
         ComPtr<ID3D12Resource> workList, dispatchArgs, counters, gbuffer, lightingGbuffer;
+        const uint32_t* mappedCounters = nullptr;
         bool counterReady[FrameSlots]{};
         LightHistory lightHistory;
         NeeCache nee;
         uint64_t uploadedNeeVersion[FrameSlots]{};
         Ripples ripples;
-        static constexpr UINT WaterCount = 52;
+        static_assert(WaterTileCountIndex < EventCount);
         static constexpr UINT EventBytes = sizeof(uint32_t) * EventCount;
-        static constexpr UINT LensWords = 19;
-        static constexpr UINT HeaderWords = EventCount + 64 * LensWords;
         static constexpr UINT ReadbackBytes = HeaderWords * sizeof(uint32_t);
         bool lensReady[FrameSlots]{};
         uint32_t lensFrames[FrameSlots]{};
@@ -2057,6 +2059,7 @@ namespace DxrReflections
                 catch (const std::exception& ex)
                 {
                     indirect.Reset();
+                    mappedCounters = nullptr;
                     counters.Reset();
                     log("Optional DXR tile pipeline: %s", ex.what());
                 }
@@ -2137,15 +2140,8 @@ namespace DxrReflections
             const bool probe = waterProbeReady[slot], profile = counterReady[slot];
             if (!profile && !probe) return;
             waterProbeReady[slot] = counterReady[slot] = false;
-            const size_t offset = slot * ReadbackBytes;
-            D3D12_RANGE range{ offset, offset + (lensReady[slot] ? ReadbackBytes : EventBytes) };
-            void* data{};
-            if (FAILED(counters->Map(0, &range, &data)))
-            {
-                if (probe) waterDetected = true; // direct warmup if readback is unavailable
-                return;
-            }
-            const auto* words = static_cast<const uint32_t*>(data) + slot * HeaderWords;
+            // As with timestamps, the allocator fence protects this slot until reuse.
+            const auto* words = mappedCounters + slot * HeaderWords;
             if (lensReady[slot] && lensSample++ % 12u == 0u)
             {
                 log("DXR lenses frame %u: receivers %u SSR skips %u primary %u", lensFrames[slot], words[9], words[1], words[2]);
@@ -2170,15 +2166,13 @@ namespace DxrReflections
                     }
                 }
             }
-            if (probe && !waterDetected && words[WaterCount])
+            if (probe && !waterDetected && words[WaterTileCountIndex])
             {
                 waterDetected = true;
-                log("DXR water detected in %u tiles", words[WaterCount]);
+                log("DXR water detected in %u tiles", words[WaterTileCountIndex]);
             }
             if (profile)
                 for (UINT i = 0; i < EventCount; ++i) events[i] += words[i];
-            const D3D12_RANGE none{};
-            counters->Unmap(0, &none);
             if (!profile || ++profiles < 300) return;
             log("DXR continuity over %u frames: %llu history resets, %llu host AO changes, %llu host GI changes, %llu guide feedback frames",
                 profiles, events[72], events[73], events[74], events[75]);
@@ -2237,9 +2231,9 @@ namespace DxrReflections
             if (events[36] || events[38])
                 log("DXR empty segments per frame: glass %.0f/%.0f, emitters %.0f/%.0f",
                     double(events[37])/profiles, double(events[36])/profiles, double(events[39])/profiles, double(events[38])/profiles);
-            if (events[11] || events[WaterCount])
+            if (events[11] || events[WaterTileCountIndex])
                 log("DXR water per frame: %.1f occupied tiles, %llu samples, %llu reflection rays, %llu shadow rays, %llu refraction rays, %llu bottom hits",
-                    double(events[WaterCount])/profiles, events[11]/profiles, events[12]/profiles, events[13]/profiles, events[14]/profiles, events[15]/profiles);
+                    double(events[WaterTileCountIndex])/profiles, events[11]/profiles, events[12]/profiles, events[13]/profiles, events[14]/profiles, events[15]/profiles);
             std::fill_n(events, EventCount, 0ull);
             profiles = 0;
         }
@@ -2392,6 +2386,13 @@ namespace DxrReflections
                 D3D12_COMMAND_SIGNATURE_DESC sig{ sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &arg, 0 };
                 Check(device->CreateCommandSignature(&sig, nullptr, IID_PPV_ARGS(&indirect)), "DXR indirect dispatch");
                 counters = MakeBuffer(ReadbackBytes * FrameSlots, true);
+                void* mapped = nullptr;
+                if (FAILED(counters->Map(0, nullptr, &mapped)) || !mapped)
+                {
+                    counters.Reset();
+                    log("DXR counter readback unavailable, using direct water warmup");
+                }
+                else mappedCounters = static_cast<const uint32_t*>(mapped);
             }
             catch (const std::exception& e) { log("Optional DXR tile pipeline: %s", e.what()); }
             D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
