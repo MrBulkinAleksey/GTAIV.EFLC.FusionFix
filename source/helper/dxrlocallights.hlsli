@@ -209,7 +209,7 @@ float ResampleLocalShadow(uint2 cell, uint2 pixel, float3 relativePos, float3 po
     float sum = total;
     uint samples = 1;
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
-    if ((flags & FlagHistoryValid) && prev.w > 0.01)
+    if ((passOptions.w & HasLocalShadowHistory) && prev.w > 0.01)
     {
         const int2 center = PreviousCell(PreviousReceiver(pixel, prev));
         const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);

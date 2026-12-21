@@ -488,15 +488,6 @@ namespace DxrReflections
                 bool lighting = !lightingFailed && (traceWater || resolveColour);
                 if ((reflections || (lighting && wantsSurface)) && !gbuffer)
                     gbuffer = MakeBuffer(texWidth * texHeight * sizeof(uint32_t));
-                if (lighting && wantsSurface && (frame->Flags & (F::LocalShadows | F::SunShadows)) && !blockers && !blockersFailed)
-                {
-                    try { blockers = CreateUavTexture(((texWidth+1)/2)*2, (texHeight+1)/2, DXGI_FORMAT_R32_UINT); }
-                    catch (const std::exception& ex)
-                    {
-                        blockersFailed = true;
-                        log("DXR opaque blocker cache unavailable: %s", ex.what());
-                    }
-                }
                 if (lighting && ((!nativeOutput && !litComposite) || (wantsSurface && !lightingDelta)))
                 {
                     try
@@ -536,6 +527,9 @@ namespace DxrReflections
 
                 Constants cb{};
                 cb.flags = frame->Flags;
+                cb.lightCount = (std::min)(frame->LightCount, Protocol::MaxLights);
+                const auto localWork = lighting && wantsSurface ?
+                    PlanLocalShadows(cb.flags & ~unavailable, frame->Lights, cb.lightCount) : LocalShadowWork{};
                 ID3D12PipelineState* surfacePipeline = nullptr;
                 if (lighting)
                 {
@@ -544,7 +538,7 @@ namespace DxrReflections
                         const bool resolveReady = Pipeline(psoResolve, log, "ResolveLighting", DxrResolveLightingShader);
                         if (wantsSurface)
                         {
-                            const bool shadowsReady = PrepareShadows(cb.flags, frame->SunIntensity, log);
+                            const bool shadowsReady = PrepareShadows(cb.flags, frame->SunIntensity, localWork.dispatch, log);
                             surfacePipeline = PrepareSurfaceLighting(cb.flags, log);
                             if (!shadowsReady) surfacePipeline = nullptr;
                         }
@@ -704,7 +698,7 @@ namespace DxrReflections
                 if (!previousLighting) cb.flags &= ~F::Reservoirs;
                 prepare(F::Reservoirs, [&]
                 {
-                    if (reservoirs) return;
+                    if (!localWork.reservoirs || reservoirs) return;
                     auto make = [&] { return CreateUavTexture(((texWidth + 1) / 2) * 2, (texHeight + 1) / 2, DXGI_FORMAT_R32_UINT); };
                     auto first = make();
                     previousReservoirs = make();
@@ -829,7 +823,6 @@ namespace DxrReflections
                     cb.flags &= ~Protocol::ReflectionFlags::HasSsrMask;
                 if (!glassColor)
                     cb.flags &= ~Protocol::ReflectionFlags::HasGlassSceneColor;
-                cb.lightCount = (std::min)(frame->LightCount, Protocol::MaxLights);
                 cb.storefrontRange = Protocol::StorefrontRange;
                 cb.nightEmission = frame->NightEmission;
                 cb.emissionBandCount = (std::min)(frame->EmissionBandCount,Protocol::MaxEmissionBands);
@@ -1069,8 +1062,22 @@ namespace DxrReflections
                 haveCellKeys = false;
                 if (cb.lightCount)
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
+                const auto shadowPasses = surfaceLighting ? SurfaceShadowPasses(cb.flags, cb.sunIntensity, localWork.dispatch) : 0u;
+                if (shadowPasses && !(disabled & Protocol::PerfDisable::Blockers) && !blockers && !blockersFailed)
+                {
+                    try { blockers = CreateUavTexture(((texWidth+1)/2)*2, (texHeight+1)/2, DXGI_FORMAT_R32_UINT); }
+                    catch (const std::exception& ex)
+                    {
+                        blockersFailed = true;
+                        log("DXR opaque blocker cache unavailable: %s", ex.what());
+                    }
+                }
+                // Keep the requested sampling mode stable across changes in lamp count.
+                // Only the local reservoir loses its history after a skipped dispatch.
+                const bool useReservoirs = (shadowPasses & LocalShadowPass) && localWork.reservoirs && (cb.flags & F::Reservoirs);
+                if (!useReservoirs) cb.flags &= ~F::Reservoirs;
+                const bool reuseReservoirs = useReservoirs && lastLocalReservoirs && (cb.flags & F::HistoryValid);
                 // Both reservoirs refer to the same previous frame's lamp ranking.
-                const bool useReservoirs = lighting && surfaceLighting && previousLighting && (cb.flags & F::Reservoirs);
                 const bool trackLights = useReservoirs || fog.cache;
                 if (!trackLights || (!fog.previousSlices && !(cb.flags & F::HistoryValid))) lightHistory.Reset();
                 if (trackLights) lightHistory.Prepare(cb.lights, cb.lightCount, cb.previousToCurrent);
@@ -1107,7 +1114,7 @@ namespace DxrReflections
                 if (cb.rippleCount)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + RippleOffset, &ripples.data, sizeof(ripples.data));
                 ShadowLightMasks shadowMasks{};
-                const auto* shadowCells = (cb.flags & (F::LocalShadows | F::Reservoirs)) ? cb.masks : nullptr;
+                const auto* shadowCells = (shadowPasses & LocalShadowPass) ? cb.masks : nullptr;
                 const bool useTree = cb.lightCount >= 64;
                 if (useTree)
                 {
@@ -1133,14 +1140,14 @@ namespace DxrReflections
                         log("DXR reflection layer history unavailable: %s",e.what());
                     }
                 }
-                const auto shadowPasses = surfaceLighting ? SurfaceShadowPasses(cb.flags, cb.sunIntensity) : 0u;
                 if (shadowPasses & LocalShadowPass) PrepareStorefrontEmission(cb, log);
                 const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u,
                     useShortHistory ? 1u : 0u, useTree ? 1u : 0u,
                     (spray ? HasSpray : 0u) | (layers && layerHistory ? HasLayerHistory : 0u) |
                     (hasMedia ? HasMedia : 0u) | (hasMirrors ? HasMirrors : 0u) |
                     (scene.HasLodTransitions() ? HasLodTransitions : 0u) | (useMaterials ? HasReceiverMaterials : 0u) |
-                    (motion ? HasReceiverMotion : 0u) | (storefrontEmission ? HasStorefrontEmission : 0u) | shadowPasses };
+                    (motion ? HasReceiverMotion : 0u) | (storefrontEmission ? HasStorefrontEmission : 0u) |
+                    (reuseReservoirs ? HasLocalShadowHistory : 0u) | shadowPasses };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));
@@ -1553,6 +1560,7 @@ namespace DxrReflections
                 parity ^= 1u;
                 hasHistory = true;
                 lastGi = cb.giMode != 0;
+                lastLocalReservoirs = useReservoirs;
                 lastWater = cb.waterFlags;
                 std::memcpy(waterForward, cb.worldToClip[3], sizeof(waterForward));
                 lastSampling = sampling;
@@ -1770,6 +1778,7 @@ namespace DxrReflections
         ComPtr<ID3D12Resource> receiverMaterials;
         bool materialsFailed = false, lastReceiverMaterials = false;
         bool giFailed = false, lastGi = false;
+        bool lastLocalReservoirs = false;
         ComPtr<ID3D12Resource> probes, nextProbes, froxels, reservoirs, previousReservoirs;
         bool probeReady = false;
         ComPtr<ID3D12Resource> fogCells, oldFogCells;
@@ -1887,7 +1896,7 @@ namespace DxrReflections
             }
         }
 
-        bool PrepareShadows(uint32_t& flags, float sunIntensity, LogFunction log)
+        bool PrepareShadows(uint32_t& flags, float sunIntensity, bool haveLocal, LogFunction log)
         {
             namespace F = Protocol::ReflectionFlags;
             constexpr auto local = F::LocalShadows | F::Reservoirs;
@@ -1899,16 +1908,16 @@ namespace DxrReflections
             // its scratch, so one failed allocation leaves the other usable.
             bool ready = true;
             auto queue = [&](uint32_t mask, auto& target, const char* name, const auto& code,
-                             ComPtr<ID3D12Resource>& scratch, UINT stride)
+                             ComPtr<ID3D12Resource>& scratch, UINT stride, bool active)
             {
                 try
                 {
                     if (!Pipeline(target, log, name, code))
                     {
-                        ready = false;
+                        if (active) ready = false;
                         return;
                     }
-                    if (!scratch) AllocateShadowBuffer(scratch, stride, name, log);
+                    if (active && !scratch) AllocateShadowBuffer(scratch, stride, name, log);
                 }
                 catch (const std::exception& ex)
                 {
@@ -1919,9 +1928,10 @@ namespace DxrReflections
                 }
             };
             if (passes & SunShadowPass)
-                queue(F::SunShadows, psoSunShadows, "TraceSunShadows", DxrTraceSunShadowsShader, sunLighting, sizeof(SunLighting));
+                queue(F::SunShadows, psoSunShadows, "TraceSunShadows", DxrTraceSunShadowsShader, sunLighting, sizeof(SunLighting), true);
             if (passes & LocalShadowPass)
-                queue(local, psoLocalShadows, "TraceLocalShadows", DxrTraceLocalShadowsShader, localLighting, sizeof(LocalLighting));
+                queue(local, psoLocalShadows, "TraceLocalShadows", DxrTraceLocalShadowsShader,
+                    localLighting, sizeof(LocalLighting), haveLocal);
             return ready;
         }
 
@@ -2473,6 +2483,7 @@ namespace DxrReflections
             storefrontEmissionFailed = false;
             receiverFailed = false;
             giFailed = lastGi = false;
+            lastLocalReservoirs = false;
             unavailable = 0;
             texWidth = texHeight = 0;
             hasHistory = false;

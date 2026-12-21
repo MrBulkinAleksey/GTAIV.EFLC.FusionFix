@@ -16,12 +16,44 @@ namespace DxrReflections
         return haveGiBuffers && !giPipelineFailed ? requested : requested & ~RenderScene::ReflectionFlags::DiffuseGI;
     }
 
-    // Use the same mask for pipeline requests, dispatches and scratch reads.
-    constexpr uint32_t SurfaceShadowPasses(uint32_t flags, float sunIntensity)
+    struct LocalShadowWork
+    {
+        bool dispatch = false;
+        bool reservoirs = false;
+    };
+
+    // LocalOcclusion ranks two lamps directly. Only the remaining lamps can
+    // enter ResampleLocalShadow. Window fills have a separate visibility test.
+    inline LocalShadowWork PlanLocalShadows(uint32_t flags, const RenderScene::Light* lights, uint32_t count)
+    {
+        namespace F = RenderScene::ReflectionFlags;
+        namespace L = RenderScene::LightFlags;
+        LocalShadowWork work;
+        if (!(flags & (F::LocalShadows | F::Reservoirs))) return work;
+        uint32_t ranked = 0;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const auto kind = lights[i].Flags;
+            if (!PrimaryShadowLight(kind)) continue;
+            const bool window = (flags & F::LocalShadows) && (kind & (L::Window | L::OutdoorFill));
+            if (!window && (kind & L::Fill)) continue;
+            work.dispatch = true;
+            if (!(flags & F::Reservoirs)) break;
+            if (!window && ++ranked > 2)
+            {
+                work.reservoirs = true;
+                break;
+            }
+        }
+        return work;
+    }
+
+    // Warm the requested pipelines even before their first eligible lamp.
+    constexpr uint32_t SurfaceShadowPasses(uint32_t flags, float sunIntensity, bool haveLocal = true)
     {
         namespace F = RenderScene::ReflectionFlags;
         return ((flags & F::SunShadows) && sunIntensity > 0.f ? SunShadowPass : 0u) |
-            ((flags & (F::LocalShadows | F::Reservoirs)) ? LocalShadowPass : 0u);
+            (haveLocal && (flags & (F::LocalShadows | F::Reservoirs)) ? LocalShadowPass : 0u);
     }
 
     // Window fill indices are one-based. A missing texture leaves a hole

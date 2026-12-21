@@ -1283,6 +1283,35 @@ TEST(scene_direct_lighting_only_reads_dispatched_shadow_passes)
     CHECK(ReceiverCells(1279,799) == ReceiverCells(1280,800));
 }
 
+TEST(local_shadow_work_keeps_flashes_separate_and_only_samples_the_tail)
+{
+    using namespace DxrReflections;
+    namespace F = RS::ReflectionFlags;
+    namespace L = RS::LightFlags;
+    constexpr auto flags = F::LocalShadows | F::Reservoirs | F::SunShadows;
+    RS::Light lights[7]{};
+    lights[0].Flags = L::Emergency | L::Spot;
+    lights[1].Flags = L::Fill;
+    lights[2].Flags = L::Window | L::Fill;
+    lights[3].Flags = L::OutdoorFill | L::Fill;
+    lights[4].Flags = L::Spot;
+    lights[5].Flags = L::MovingSource;
+    CHECK(!PlanLocalShadows(flags, nullptr, 0).dispatch);
+    const auto empty = PlanLocalShadows(flags, lights, 2);
+    CHECK(!empty.dispatch && !empty.reservoirs);
+    CHECK(SurfaceShadowPasses(flags, 1.f, empty.dispatch) == SunShadowPass);
+    CHECK(SurfaceShadowPasses(flags, 0.f, empty.dispatch) == 0u);
+    CHECK(PlanLocalShadows(flags, lights, 3).dispatch);
+    CHECK(PlanLocalShadows(flags, lights + 3, 1).dispatch);
+    CHECK(!PlanLocalShadows(flags, lights, 6).reservoirs);
+    const auto full = PlanLocalShadows(flags, lights, 7);
+    CHECK(full.dispatch && full.reservoirs);
+    CHECK(!PlanLocalShadows(F::LocalShadows, lights, 7).reservoirs);
+    CHECK(!PlanLocalShadows(F::SunShadows, lights, 7).dispatch);
+    CHECK(!PlanLocalShadows(F::Reservoirs, lights, 4).dispatch);
+    CHECK(PlanLocalShadows(F::Reservoirs, lights, 7).reservoirs);
+}
+
 TEST(storefront_scratch_requires_a_matching_resident_pane_and_drawn_fill)
 {
     using DxrReflections::NeedsStorefrontEmission;

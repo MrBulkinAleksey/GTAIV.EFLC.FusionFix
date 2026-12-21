@@ -157,7 +157,7 @@ bool HasIndirectReceivers()
 bool HasLightingReceivers()
 {
     return ((flags & FlagSunShadows) && sunIntensity > 0.0) ||
-        ((flags & FlagLocalShadows) && lightCount) || HasIndirectReceivers();
+        ((flags & FlagLocalShadows) && (passOptions.w & LocalShadowPass)) || HasIndirectReceivers();
 }
 
 uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 host, out float distanceToEye)
@@ -213,7 +213,7 @@ uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 ho
     {
         bool sun = (flags & FlagSunShadows) && sunIntensity > 0.0 && dot(host,sunDirection) > 0.0;
         if (sun || HasIndirectReceivers()) consumers |= LightSurface;
-        else if ((flags & FlagLocalShadows) && lightCount)
+        else if ((flags & FlagLocalShadows) && (passOptions.w & LocalShadowPass))
         {
             // No other consumer needs this camera ray. Flash correction
             // has its own full-resolution mask in ResolveLighting.
