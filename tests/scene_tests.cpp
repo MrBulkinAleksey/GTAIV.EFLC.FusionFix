@@ -998,6 +998,29 @@ TEST(wake_grid_retains_world_positions_across_shifts_and_substeps)
     CHECK(grid.active && grid.slope[48*96+47] == 0x8080u);
 }
 
+TEST(water_ripple_masks_cover_signed_wavefronts_at_grid_edges)
+{
+    using namespace DxrReflections;
+    const auto young = RippleCells(12.f,RippleTravel(0.01f) + RippleHalfWidth);
+    CHECK(young.first == 1 && young.last == 1);
+    const auto pedestrian = RippleCells(12.f,RippleTravel(-1.39f) + RippleHalfWidth);
+    CHECK(pedestrian.first == 1 && pedestrian.last == 1);
+    const auto hull = RippleCells(12.f,RippleTravel(1.39f) + RippleHalfWidth);
+    CHECK(hull.first == 0 && hull.last == 2);
+    for (float center : {-6.f,-1.f,0.f,7.99f,8.f,127.f,255.99f,257.f,262.f})
+        for (float age : {-1.39f,-0.01f,0.01f,0.6f,1.39f})
+        {
+            const float radius = RippleTravel(age) + RippleHalfWidth;
+            const auto cells = RippleCells(center,radius);
+            for (int i = 0; i < 32; ++i)
+            {
+                const bool overlap = center + radius >= i * RippleCellSize &&
+                    center - radius < (i+1) * RippleCellSize;
+                CHECK((cells.first <= i && i <= cells.last) == overlap);
+            }
+        }
+}
+
 TEST(water_blast_preserves_ring_spacing_in_both_wake_layers)
 {
     using Field = RS::WaterWakeField;

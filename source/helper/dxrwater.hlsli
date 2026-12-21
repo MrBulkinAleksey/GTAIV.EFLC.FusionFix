@@ -46,7 +46,7 @@ float WakeFoam(float2 pos)
 
 float2 RippleSlope(float3 pos)
 {
-    int2 cell = int2(floor((pos.xy - gridOrigin.xy - 64.0) / 8.0));
+    int2 cell = int2(floor((pos.xy - gridOrigin.xy - 64.0) / RippleCellSize));
     if (!rippleCount || any(cell < 0) || any(cell >= 32)) return 0.0;
     uint address = cell.y * 32 + cell.x;
     uint mask = rippleCells[address >> 2u][address & 3u];
@@ -61,9 +61,9 @@ float2 RippleSlope(float3 pos)
         const float age = abs(src.w);
         const float2 delta = pos.xy - src.xy;
         const float r = length(delta);
-        const float phase = r - age * (src.w < 0.0 ? 1.7 : 3.2);
-        if (abs(phase) >= 1.25) continue;
-        const float envelope = (1.0 - smoothstep(0.0,1.25,abs(phase))) * saturate(1.0 - age / 1.4);
+        const float phase = r - RippleTravel(src.w);
+        if (abs(phase) >= RippleHalfWidth) continue;
+        const float envelope = (1.0 - smoothstep(0.0,RippleHalfWidth,abs(phase))) * saturate(1.0 - age / 1.4);
         slope += delta / max(0.1,r) * (sin(phase * 9.0) * envelope * ripplePower[j >> 2u][j & 3u]);
     }
     return clamp(slope, -0.12, 0.12);

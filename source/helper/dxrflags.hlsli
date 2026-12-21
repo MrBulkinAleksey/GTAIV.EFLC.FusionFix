@@ -60,6 +60,28 @@ DXR_SHARED float GlassFocusAgreement(float separation, float normalDot)
     return FadeAtLimit(separation,0.08f,GlassFocusTolerance) * FadeAtLimit(-normalDot,-0.95f,-0.85f);
 }
 
+// Signed age selects the slower pedestrian wave on both sides of the upload.
+static DXR_SHARED const float RippleHalfWidth = 1.25f;
+static DXR_SHARED const float RippleCellSize = 8.0f;
+
+DXR_SHARED float RippleTravel(float signedAge)
+{
+    return signedAge < 0.0f ? -signedAge * 1.7f : signedAge * 3.2f;
+}
+
+#ifdef __cplusplus
+struct RippleSpan { int first, last; };
+
+inline constexpr RippleSpan RippleCells(float center, float radius)
+{
+    // Keep an empty span for a wave wholly outside the mask.
+    const float lo = (center - radius) / RippleCellSize;
+    const float hi = (center + radius) / RippleCellSize;
+    if (!(hi >= 0.f && lo < 32.f)) return {0,-1};
+    return {lo > 0.f ? int(lo) : 0, hi < 32.f ? int(hi) : 31};
+}
+#endif
+
 // Air to water, shared by the viewing ray and the bounced sunlight.
 DXR_SHARED float WaterFresnel(float cosine)
 {

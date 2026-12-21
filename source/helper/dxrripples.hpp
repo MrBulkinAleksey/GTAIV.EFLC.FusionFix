@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include "dxrscene.hpp"
+#include "dxrflags.hlsli"
 #include "renderer/water_wake.hpp"
 
 namespace DxrReflections
@@ -277,10 +278,12 @@ namespace DxrReflections
                 data.impulses[i][2] = p.z;
                 data.impulses[i][3] = waves[i].amplitude < 0 ? -age : age;
                 data.amplitudes[i] = std::abs(waves[i].amplitude);
-                const int x = int(std::floor((p.x - grid[0] - 64) / 8));
-                const int y = int(std::floor((p.y - grid[1] - 64) / 8));
-                for (int v = (std::max)(0,y-1); v <= (std::min)(31,y+1); ++v)
-                    for (int u = (std::max)(0,x-1); u <= (std::min)(31,x+1); ++u)
+                // Allow a centimetre for rounding at cell boundaries.
+                const float radius = RippleTravel(data.impulses[i][3]) + RippleHalfWidth + 0.01f;
+                const auto x = RippleCells(p.x - grid[0] - 64.f, radius);
+                const auto y = RippleCells(p.y - grid[1] - 64.f, radius);
+                for (int v = y.first; v <= y.last; ++v)
+                    for (int u = x.first; u <= x.last; ++u)
                         data.masks[v*32+u] |= 1u << i;
             }
             return uint32_t(waves.size());
