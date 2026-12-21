@@ -1894,6 +1894,7 @@ namespace
     uint64_t generationRetryAt = 0;
     uint64_t frameId = 0;
     uint64_t preparedFrameId = 0;      // 0: this frame was not prepared
+    int64_t preparedSince = 0;         // host clock at the matching Evaluate
     Protocol::GenerationRequests generationRequests;
     bool preparedReset = false;
     bool generatedReset = false;       // the last Generate had nothing to interpolate from
@@ -2741,8 +2742,9 @@ export namespace Upscaler
         const bool sceneReset = publication.retirePrevious;
         frame.SceneChanged = publication.resetHistory;
         shared.Reset = frame.Reset || frame.SceneChanged;
+        const int64_t generationStart = prepareGeneration ? Timing::Now() : 0;
         shared.GenerateReset = !prepareGeneration || generationRequests.NeedsReset(frameId,
-            shared.Reset != 0 || frame.ResetGeneration,Timing::Now(),Win32FrameClock::Frequency());
+            shared.Reset != 0 || frame.ResetGeneration,generationStart,Win32FrameClock::Frequency());
         // Reflection textures are consumed next frame. Mirror insets and
         // refractive boundaries, however, modify the current HDR scene.
         const bool sideOutputs = backend == Backend::Native && rtActive && frame.CopyReflections &&
@@ -2759,6 +2761,7 @@ export namespace Upscaler
         {
             if (!prepareGeneration) return;
             preparedFrameId = frameId;
+            preparedSince = generationStart;
         };
         const auto copyOutputs = [&]()
         {
@@ -2900,8 +2903,10 @@ export namespace Upscaler
     // or scRGB, or A8R8G8B8 with IsFrameGenerationEightBit), hudLess the same before the HUD, when Evaluate was told it
     // comes. The helper generates the frame between the previous one and it, which TakeGenerated copies out later: the
     // game's GPU work goes on meanwhile. False: nothing to take.
-    bool PostGenerate(IDirect3DTexture9* present, IDirect3DTexture9* hudLess, float maxLuminance, bool showReset)
+    bool PostGenerate(IDirect3DTexture9* present, IDirect3DTexture9* hudLess, float maxLuminance, bool showReset,
+        int64_t& pairStart)
     {
+        pairStart = 0;
         generatedValue = 0;
         if (!IsFrameGenerationReady() || !present || !hudLess)
         {
@@ -2910,6 +2915,9 @@ export namespace Upscaler
         }
         Timing::Scope timed(TimingPart::Generate);
         auto id = preparedFrameId;
+        // A later Evaluate may replace the preparation before the deferred
+        // image is taken. Give its original timestamp to the presentation path.
+        pairStart = preparedSince;
         preparedFrameId = 0;
 
         if (!CollectPending() || generationFailed || !lastPrepared || configureFailed)

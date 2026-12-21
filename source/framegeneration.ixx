@@ -1371,8 +1371,11 @@ namespace
         {
             Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, true);
             const bool showReset = mode == Mode::ShowGenerated;
+            // Cadence measures finished frames. Age the pair from Evaluate
+            // so HUD work and a late copy share the same expiry window.
+            int64_t pairStart = 0;
             const bool posted = Upscaler::PostGenerate(PresentRT.texture, HudLessRT.texture,
-                HDROutput::CapturePeakNits(), showReset);
+                HDROutput::CapturePeakNits(), showReset, pairStart);
             // Seed the helper after a cut, but only fetch a frame we can
             // show or compare. Keep the immediate copy adjacent to the post
             // so DXVK can skip a second flush.
@@ -1383,7 +1386,7 @@ namespace
             const auto result = take ? Upscaler::TakeGenerated(GeneratedRT.texture, true)
                                      : Upscaler::GeneratedResult::Skipped;
             const bool taken = result == Upscaler::GeneratedResult::Copied;
-            bool fresh = !paced || !ExpirePair(Cadence.last);
+            bool fresh = !paced || !ExpirePair(pairStart);
             const bool waiting = deferred && paced && fresh;
             if (!waiting && !take) Upscaler::DropGenerated();
             Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, false);
@@ -1399,7 +1402,7 @@ namespace
                     LogOnce(17, "Frame comparison readback failed, retrying in two seconds");
                 }
                 // A blocking readback can age the pair even on failure.
-                if (paced) fresh = !ExpirePair(Cadence.last);
+                if (paced) fresh = !ExpirePair(pairStart);
             }
 
             Profile(device, Upscaler::ProfilePart::FrameGenerationShow, true);
@@ -1412,7 +1415,7 @@ namespace
             }
             // An immediate copy can stall too. The game will present
             // this buffer, so put the saved real frame back on expiry.
-            if (shown && paced && ExpirePair(Cadence.last))
+            if (shown && paced && ExpirePair(pairStart))
             {
                 shown = false;
                 if (!FillFrameBuffer(device, backBuffer, false, sharpen, HudLessRT, paperWhite))
@@ -1432,7 +1435,7 @@ namespace
                 bMaskInGenerated = false;
                 PendingPaperWhite = paperWhite;
                 PendingFrame = FrameNumber;
-                pendingSince = Cadence.last;
+                pendingSince = pairStart;
                 bPending = true;
                 if (bDeferredFlow != waiting) ResetPacingTargets();
                 bDeferredFlow = waiting;
