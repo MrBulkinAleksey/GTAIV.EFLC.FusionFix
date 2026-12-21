@@ -246,6 +246,7 @@ namespace DxrReflections
         {
             if (width != texWidth || height != texHeight) ReleaseSizeDependent();
             else if (!reflections) ReleaseReflectionTargets();
+            else lightingGbuffer.Reset();
         }
 
         bool ReflectionWritten() const { return wroteReflection; }
@@ -486,8 +487,13 @@ namespace DxrReflections
                     }
                 }
                 bool lighting = !lightingFailed && (traceWater || resolveColour);
-                if ((reflections || (lighting && wantsSurface)) && !gbuffer)
-                    gbuffer = MakeBuffer(texWidth * texHeight * sizeof(uint32_t));
+                // A standalone host can toggle reflections without draining.
+                // Reuse a large buffer for either layout and retain the small
+                // allocation until TrimTargets retires its descriptor slices.
+                if (reflections && !gbuffer)
+                    gbuffer = MakeBuffer(SurfaceWords(texWidth,texHeight,true) * sizeof(uint32_t));
+                else if (lighting && wantsSurface && !gbuffer && !lightingGbuffer)
+                    lightingGbuffer = MakeBuffer(SurfaceWords(texWidth,texHeight,false) * sizeof(uint32_t));
                 if (lighting && ((!nativeOutput && !litComposite) || (wantsSurface && !lightingDelta)))
                 {
                     try
@@ -1388,7 +1394,8 @@ namespace DxrReflections
                 {
                     UavBarrier(cmd, nullptr);
                     cmd->SetPipelineState(classify.Get());
-                    cmd->Dispatch(gx, gy, 1);
+                    if (reflections) cmd->Dispatch(gx, gy, 1);
+                    else cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
                 }
                 // Also orders a lighting-only frame against the preceding frame.
                 // TileArgs reads the counts and transitions its own indirect buffer.
@@ -1688,7 +1695,7 @@ namespace DxrReflections
         ComPtr<ID3D12RootSignature> rootSig;
         ComPtr<ID3D12PipelineState> resetTiles, classify, tileArgs;
         ComPtr<ID3D12CommandSignature> indirect;
-        ComPtr<ID3D12Resource> workList, dispatchArgs, counters, gbuffer;
+        ComPtr<ID3D12Resource> workList, dispatchArgs, counters, gbuffer, lightingGbuffer;
         bool counterReady[FrameSlots]{};
         LightHistory lightHistory;
         NeeCache nee;
@@ -2461,7 +2468,7 @@ namespace DxrReflections
 
         void ReleaseSizeDependent()
         {
-            gbuffer.Reset();
+            lightingGbuffer.Reset();
             receiverMaterials.Reset();
             materialsFailed = lastReceiverMaterials = false;
             workList.Reset();
@@ -2512,6 +2519,7 @@ namespace DxrReflections
 
         void ReleaseReflectionTargets()
         {
+            gbuffer.Reset();
             reflectionGuide.Reset();
             reflectionMotion.Reset();
             glassHitDistance.Reset();
@@ -2701,7 +2709,7 @@ namespace DxrReflections
             bufferView(11, workList.Get());
             bufferView(31, lightGrid.Get());
             bufferView(35, receivers.Get(), sizeof(PreparedReceiver));
-            bufferView(36, gbuffer.Get(), sizeof(uint32_t));
+            bufferView(36, gbuffer ? gbuffer.Get() : lightingGbuffer.Get(), sizeof(uint32_t));
             bufferView(37, layerHistory.Get(), MirrorStride);
             bufferView(38, receiverMaterials.Get());
             bufferView(39, sunLighting.Get(), sizeof(SunLighting));

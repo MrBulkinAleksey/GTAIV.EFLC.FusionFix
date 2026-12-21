@@ -40,6 +40,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <vector>
 #ifdef _WIN32
 #include <filesystem>
 #include <process.h>
@@ -3371,6 +3372,61 @@ TEST(scene_classification_visits_each_pixel_and_groups_lighting_owners)
             CHECK((x % 2 + 2 * (y % 2) == phase) == (lane < 16));
             CHECK((x % 4 == phase % 2 && y % 4 == phase / 2) == (lane < 4));
         }
+    }
+}
+
+TEST(scene_lighting_classification_preserves_phase_witnesses_and_odd_edges)
+{
+    using namespace DxrReflections;
+    CHECK(SurfaceWords(1920,1080,true) == 2073600u);
+    CHECK(SurfaceWords(1920,1080,false) == 518400u);
+    for (unsigned phase = 0; phase < 4; ++phase)
+    {
+        unsigned witnesses[16]{};
+        for (unsigned lane = 0; lane < 64; ++lane)
+        {
+            const unsigned local = ClassifyLightingPixel(lane,phase);
+            const unsigned x = local % 16, y = local / 16;
+            CHECK(local < 256u);
+            CHECK(x % 2 + 2 * (y % 2) == phase);
+            const bool anchor = x % 4 == phase % 2 && y % 4 == phase / 2;
+            CHECK(anchor == (lane < 16u));
+            const unsigned patch = ClassifyPatch(x,y);
+            CHECK(patch == x/4 + 4*(y/4));
+            if (anchor && patch < 16) ++witnesses[patch];
+        }
+        for (unsigned count : witnesses) CHECK(count == 1);
+
+        // Compare with the full grid across single-pixel and partial groups.
+        for (unsigned w : {1u,3u,8u,15u,16u,17u,30u,33u})
+            for (unsigned h : {1u,2u,13u,16u,17u,31u})
+            {
+                std::vector<unsigned> samples(SurfaceWords(w,h,false),~0u);
+                for (unsigned gy = 0; gy < h; gy += 16)
+                    for (unsigned gx = 0; gx < w; gx += 16)
+                        for (unsigned lane = 0; lane < 64; ++lane)
+                        {
+                            const unsigned local = ClassifyLightingPixel(lane,phase);
+                            const unsigned u = gx + local % 16, v = gy + local / 16;
+                            if ((u & ~1u) >= w || (v & ~1u) >= h) continue;
+                            const unsigned x = (std::min)(u,w-1), y = (std::min)(v,h-1);
+                            const unsigned index = SurfaceWord(x,y,w,false);
+                            CHECK(index < samples.size());
+                            if (index >= samples.size()) continue;
+                            CHECK(samples[index] == ~0u);
+                            samples[index] = SurfaceWord(x,y,w,true);
+                        }
+                unsigned index = 0;
+                for (unsigned y = 0; y < h; y += 2)
+                    for (unsigned x = 0; x < w; x += 2)
+                    {
+                        const unsigned px = (std::min)(x + phase % 2,w-1);
+                        const unsigned py = (std::min)(y + phase / 2,h-1);
+                        CHECK(index < samples.size() && samples[index] == py*w+px);
+                        ++index;
+                    }
+                CHECK(index == samples.size());
+            }
     }
 }
 

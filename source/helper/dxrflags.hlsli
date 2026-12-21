@@ -508,6 +508,31 @@ DXR_SHARED DXR_UINT ClassifyPixel(DXR_UINT lane, DXR_UINT phase)
     return x + y * 8u;
 }
 
+// A lighting-only group takes just the 16 owners from each of four
+// adjacent 8x8 tiles. Keep the 16 plane witnesses in the first lanes.
+DXR_SHARED DXR_UINT ClassifyLightingPixel(DXR_UINT lane, DXR_UINT phase)
+{
+    const DXR_UINT owner = ClassifyPixel(lane >> 2u,phase);
+    const DXR_UINT x = (owner & 7u) + ((lane & 1u) << 3u);
+    const DXR_UINT y = (owner >> 3u) + ((lane & 2u) << 2u);
+    return x + y * 16u;
+}
+
+DXR_SHARED DXR_UINT ClassifyPatch(DXR_UINT x, DXR_UINT y)
+{
+    return ((x >> 2u) & 3u) | (y & 12u);
+}
+
+DXR_SHARED DXR_UINT SurfaceWords(DXR_UINT width, DXR_UINT height, bool reflections)
+{
+    return reflections ? width * height : ReceiverCells(width,height);
+}
+
+DXR_SHARED DXR_UINT SurfaceWord(DXR_UINT x, DXR_UINT y, DXR_UINT width, bool reflections)
+{
+    return reflections ? y * width + x : (y >> 1u) * ((width + 1u) >> 1u) + (x >> 1u);
+}
+
 // Keep the near field exact. Fade radiance later than geometry, but reach
 // the same background at the trace limit. Opacity is the full air column.
 static DXR_SHARED const float InsetClearFraction = 0.60f;

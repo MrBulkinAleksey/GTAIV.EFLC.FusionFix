@@ -1,4 +1,4 @@
-// One word per active pixel. The host owns the depth and the final specular
+// One word per pixel or lighting cell. The host owns the depth and final specular
 // weight. The scene supplies an independent normal and confirms coverage.
 // Bits 0..21 are an octahedral normal, 22..29 roughness, 30..31 consumers.
 RWStructuredBuffer<uint> rasterSurfaces : register(u36);
@@ -131,7 +131,10 @@ uint2 LightingPixel(uint2 cell)
     return min(cell * 2u + uint2(frame & 1u, (frame >> 1) & 1u), renderSize - 1u);
 }
 
-uint SurfaceIndex(uint2 p) { return p.y * renderSize.x + p.x; }
+uint SurfaceIndex(uint2 p)
+{
+    return SurfaceWord(p.x,p.y,renderSize.x,(flags & FlagReflections) != 0u);
+}
 
 float3 ReceiverNormal(uint packed, float3 host)
 {
@@ -262,9 +265,9 @@ uint ConfirmReceiver(uint request, float3 relative, float3 host, float distanceT
 // One rotating lighting owner in each 4x4 patch can confirm nearby
 // lighting-only pixels. Reflections, dynamic geometry and edges always
 // retain their own query. All lanes participate, including partial tiles.
-groupshared float3 patchPosition[4];
-groupshared uint patchNormal[4], patchMaterial[4];
-groupshared uint2 patchFinish[4];
+groupshared float3 patchPosition[16];
+groupshared uint patchNormal[16], patchMaterial[16];
+groupshared uint2 patchFinish[16];
 
 uint PatchReceiver(uint2 p, uint patchIndex, float3 relative, float3 host)
 {
@@ -280,7 +283,7 @@ uint PatchReceiver(uint2 p, uint patchIndex, float3 relative, float3 host)
     return LightSurface | (witness & 0x3fffffu);
 }
 
-uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out uint2 material)
+uint ResolveVisibility(uint2 p, uint2 nominal, bool inside, bool sharedMask, out uint2 material)
 {
     float3 relative = 0.0, host = 0.0;
     float distanceToEye = 0.0;
@@ -288,8 +291,10 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out uint2 material
     if (inside) request = SelectReceiver(p,sharedMask,relative,host,distanceToEye);
     const bool share = HasLightingReceivers() && !debugView;
     const bool capture = (passOptions.w & HasReceiverMaterials) != 0u;
-    const uint patchIndex = ((p.x >> 2u) & 1u) + ((p.y >> 1u) & 2u);
-    const bool anchor = all((p & 3u) == uint2(frame & 1u,(frame >> 1u) & 1u));
+    // A clamped odd edge still owns the initialisation of its patch,
+    // but cannot stand in for a witness outside the original viewport.
+    const uint patchIndex = ClassifyPatch(nominal.x,nominal.y);
+    const bool anchor = all((nominal & 3u) == uint2(frame & 1u,(frame >> 1u) & 1u));
     const bool pending = share && !anchor && request == LightSurface;
     uint result = 0u;
     material = 0u;
@@ -314,7 +319,7 @@ uint ResolveVisibility(uint2 p, bool inside, bool sharedMask, out uint2 material
         {
             ReceiverHit hit;
             result = ConfirmReceiver(request,relative,host,distanceToEye,
-                share && anchor && (request & LightSurface),planar,hit);
+                share && anchor && all(nominal == p) && (request & LightSurface),planar,hit);
             [branch] if (capture && (result & LightSurface))
                 material = CaptureReceiverMaterial(hit);
         }

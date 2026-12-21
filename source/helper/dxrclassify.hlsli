@@ -85,9 +85,10 @@ bool SharedSsrSkip(uint2 p)
 [numthreads(8, 8, 1)]
 void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
 {
+    const bool reflections = (flags & FlagReflections) != 0u;
+    const bool sharedMask = reflections && (flags & FlagHasSsrMask) && !(qualityFlags & DisableSsrCoverage);
     // Keep the frame stamp tile even with zero receivers.
-    if (lane == 0) occupied = all(group.xy == 0u) ? 1u : 0u;
-    bool sharedMask = (flags & FlagReflections) && (flags & FlagHasSsrMask) && !(qualityFlags & DisableSsrCoverage);
+    if (reflections && lane == 0u) occupied = all(group.xy == 0u) ? 1u : 0u;
     if (sharedMask)
     {
         if (lane < 36u)
@@ -99,12 +100,27 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
             ssrTile[lane] = all(hi >= 0) ? ssrTrace[clamp(tap,0,hi)].a : 0.0;
         }
     }
-    GroupMemoryBarrierWithGroupSync();
-    const uint local = ClassifyPixel(lane,frame);
-    const uint2 p = group.xy * 8u + uint2(local & 7u, local >> 3u);
-    const bool inside = all(p < renderSize);
+    uint2 nominal;
+    bool inside;
+    if (reflections)
+    {
+        GroupMemoryBarrierWithGroupSync();
+        const uint local = ClassifyPixel(lane,frame);
+        nominal = group.xy * 8u + uint2(local & 7u, local >> 3u);
+        inside = all(nominal < renderSize);
+    }
+    else
+    {
+        const uint local = ClassifyLightingPixel(lane,frame);
+        nominal = group.xy * 16u + uint2(local & 15u, local >> 4u);
+        inside = all((nominal & ~1u) < renderSize);
+        // Keep the before-unprojection counter comparable with full dispatch.
+        if ((flags & FlagProfile) && !lane && all(group.xy == 0u))
+            InterlockedAdd(workList[76],renderSize.x * renderSize.y - ReceiverCells(renderSize.x,renderSize.y));
+    }
+    const uint2 p = min(nominal,renderSize - 1u);
     uint2 material;
-    uint receiver = ResolveVisibility(p,inside,sharedMask,material);
+    uint receiver = ResolveVisibility(p,nominal,inside,sharedMask,material);
     if (inside) rasterSurfaces[SurfaceIndex(p)] = receiver;
     if ((passOptions.w & HasReceiverMaterials) && (receiver & LightSurface))
     {
@@ -113,7 +129,7 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
         receiverMaterials[index + ReceiverCells(renderSize.x,renderSize.y)] = material.y;
     }
     // Uniform exit. Direct trace and lighting still consume the same buffer.
-    if (!(flags & FlagReflections) || !(flags & FlagTiles)) return;
+    if (!reflections || !(flags & FlagTiles)) return;
     uint tileFlags = 0u;
     if (inside && (receiver & ReflectSurface))
     {
