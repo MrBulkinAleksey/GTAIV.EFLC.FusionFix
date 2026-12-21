@@ -403,6 +403,23 @@ uint FilterEdges(uint x, uint y, uint upper)
            (y < 2u ? 4u : y >= upper ? 8u : 0u);
 }
 
+// Project sky directions without translation. A finite hit follows the
+// virtual point behind its receiver, including any rigid displacement.
+float4 UpscalerReflectionMotion(uint2 coord, float travel, float roughness, float3 normal, float4 displacement)
+{
+    bool valid;
+    float3 relative = RelativeWorldAt(int2(coord), valid);
+    if (!valid) return 0.0;
+    const bool sky = travel < 0.0;
+    if (!sky) relative = PreviousMirrorPoint(relative, travel, normal, displacement);
+    const float4 clip = mul(relativeWorldToPreviousClip, float4(relative, sky ? 0.0 : 1.0));
+    if (!(clip.w > 0.01)) return 0.0;
+    const float2 oldUv = clip.xy / clip.w * float2(0.5,-0.5) + 0.5;
+    if (!all(oldUv >= 0.0) || !all(oldUv <= 1.0)) return 0.0;
+    const float2 nowUv = (float2(coord) + 0.5 - jitter) / float2(renderSize);
+    return float4(oldUv - nowUv, 0.0, saturate(1.0 - roughness * 4.0));
+}
+
 [numthreads(8, 8, 1)]
 void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
@@ -435,22 +452,36 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     if (!dispatched || any(id.xy >= renderSize)) return;
     const uint2 coord = id.xy;
-    // Temporal has consumed the rigid displacement. Reuse its texture for previous-current UV.
-    const bool enhanced = (flags & FlagEnhancedInputs) != 0u;
-    const bool overlay = tileGuide[centreIndex].w < -1.0;
-    const float4 displacement = (enhanced || overlay || debugView >= 6u) ? reflectionMotion[coord] : 0.0;
-    if (enhanced) reflectionMotion[coord] = 0.0;
-    if (all(coord == 0u))
-    {
-        outputReflection[coord] = float4(frame & 2047u, (frame >> 11) & 2047u, frame >> 22, 0.0);
-        return;
-    }
     const float4 centre = tileColor[centreIndex];
     const float depthC = tileDepthNormalZ[centreIndex].x;
-    if (depthC <= 0.0)
+    const bool stamp = all(coord == 0u);
+    const bool enhanced = (flags & FlagEnhancedInputs) != 0u;
+    if (stamp || !(depthC > 0.0))
     {
-        outputReflection[coord] = 0.0;
+        if (enhanced) reflectionMotion[coord] = 0.0;
+        outputReflection[coord] = stamp ? float4(frame & 2047u, (frame >> 11) & 2047u, frame >> 22, 0.0) : 0.0;
         return;
+    }
+
+    float4 guide = tileGuide[centreIndex];
+    const bool movingHit = guide.w < 0.0;
+    const bool overlay = guide.w < -1.0;
+    guide.w = GuideRoughness(guide.w);
+    const float3 normal = FilterNormal(guide.xy,centreIndex);
+    const bool miss = !(centre.a > 0.08);
+    const bool project = enhanced && (flags & FlagHistoryValid) && guide.w < 0.25 &&
+        (miss ? guide.z < 0.0 : guide.z > 0.0);
+    // Temporal has consumed the displacement. Read it only for surface
+    // motion, lens radiance or inspection, then export one final value.
+    float4 displacement = 0.0;
+    [branch] if ((!miss && (project || overlay)) || debugView == 6u || debugView == 7u)
+        displacement = reflectionMotion[coord];
+    if (enhanced)
+    {
+        float4 motion = 0.0;
+        [branch] if (project && (miss || !movingHit || displacement.w > 0.0))
+            motion = UpscalerReflectionMotion(coord, guide.z, guide.w, normal, displacement);
+        reflectionMotion[coord] = motion;
     }
     if (debugView == 7u)
     {
@@ -465,46 +496,13 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         outputReflection[coord] = float4(tint, depthC);
         return;
     }
-    if (centre.a <= 0.08)
+    if (miss)
     {
-        // The distant sky has angular motion only. Camera translation
-        // must not drag it across a smooth receiver.
-        if (enhanced && (flags & FlagHistoryValid) && tileGuide[centreIndex].z < 0.0)
-        {
-            bool skyValid;
-            float3 relative = RelativeWorldAt(int2(coord), skyValid);
-            float4 clip = mul(relativeWorldToPreviousClip, float4(relative, 0.0));
-            if (skyValid && clip.w > 0.01)
-            {
-                float2 oldUv = clip.xy / clip.w * float2(0.5,-0.5) + 0.5;
-                float2 nowUv = (float2(coord) + 0.5 - jitter) / float2(renderSize);
-                if (all(oldUv >= 0.0) && all(oldUv <= 1.0))
-                    reflectionMotion[coord] = float4(oldUv - nowUv, 0.0, saturate(1.0 - 4.0 * GuideRoughness(tileGuide[centreIndex].w)));
-            }
-        }
-        // Negative alpha encodes a traced sky miss at depthC (distinct from 0 = untraced/disoccluded).
+        // Negative alpha is a traced sky miss, zero is untraced.
         outputReflection[coord] = float4(0.0, 0.0, 0.0, -depthC);
         return;
     }
 
-    float4 guide = tileGuide[centreIndex];
-    const bool movingHit = guide.w < 0.0;
-    guide.w = GuideRoughness(guide.w);
-    const float3 normal = FilterNormal(guide.xy,centreIndex);
-    if (enhanced && (flags & FlagHistoryValid) && guide.z > 0.0 && guide.w < 0.25 && (!movingHit || displacement.w > 0.0))
-    {
-        bool valid;
-        const float3 relativePos = RelativeWorldAt(int2(coord), valid);
-        const float3 virtualPos = PreviousMirrorPoint(relativePos,guide.z,normal,displacement);
-        const float4 old = mul(relativeWorldToPreviousClip, float4(virtualPos, 1.0));
-        if (valid && old.w > 0.01)
-        {
-            const float2 prevUv = old.xy / old.w * float2(0.5, -0.5) + 0.5;
-            const float2 nowUv = (float2(coord) + 0.5 - jitter) / float2(renderSize);
-            if (all(prevUv >= 0.0) && all(prevUv <= 1.0))
-                reflectionMotion[coord] = float4(prevUv - nowUv, 0.0, saturate(1.0 - guide.w * 4.0));
-        }
-    }
     const float spread = 0.5 + 0.75 * guide.w;
     const float tolerance = max(0.08, 0.02 * depthC);
     float3 sum = centre.rgb;
@@ -529,6 +527,8 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 }
             }
         }
+        const float minRange = (qualityFlags & DisableCloseReflection) ? 0.35 : 0.09;
+        const float inverseRange = rcp(max(minRange, guide.z * (0.1 + guide.w)));
         // Separable Gaussian factors. One exponential per pixel.
         const float g = exp(-0.5 / (spread * spread));
         const float gauss[3] = { 1.0, g, g*g*g*g };
@@ -551,8 +551,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 const float4 other = tileGuide[k];
                 if (abs(GuideRoughness(other.w) - guide.w) > 0.12 || dot(normal, FilterNormal(other.xy,k)) < 0.9) continue;
                 if (other.w < 0.0 || (other.z > 0.0) != (guide.z > 0.0)) continue;
-                const float minRange = (qualityFlags & DisableCloseReflection) ? 0.35 : 0.09;
-                const float range = abs(other.z-guide.z) / max(minRange,guide.z * (0.1+guide.w));
+                const float range = (other.z - guide.z) * inverseRange;
                 const float w = gauss[abs(x)] * gauss[abs(y)] * value.a / (1.0+range*range);
                 sum += value.rgb * w;
                 weight += w;
