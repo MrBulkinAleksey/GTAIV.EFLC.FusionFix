@@ -35,7 +35,7 @@ uint CornerNormalOffset(uint address, uint dedicated, bool pbrMaps)
 
 uint CornerNormalOffset(uint address)
 {
-    uint dedicated = instanceMeta.Load(address + MetaMotionAndNormals) >> 1u;
+    uint dedicated = instanceMeta.Load(address + MetaNormalOffset);
     if (dedicated) return dedicated;
     return CornerNormalOffset(address,0u,HasPbrMaps(instanceMeta.Load(address + MetaSurface)));
 }
@@ -181,6 +181,19 @@ float3 PreviousPose(float3 position, uint tableOffset, uint primitiveId, float2 
         PoseDelta(words.y)*bary.x + PoseDelta(words.z)*bary.y;
 }
 
+// Solid and transmissive hits share pose interpolation and the same
+// teleport limit. A stationary match bypasses this entire reconstruction.
+float4 ReprojectHitMotion(uint address, uint pose, uint primitiveId, float2 bary,
+    float3 objectPoint, float3 world)
+{
+    float4 local = float4(PreviousPose(objectPoint,pose,primitiveId,bary),1);
+    float3 previous = float3(dot(asfloat(instanceMeta.Load4(address+MetaPrevious)),local),
+        dot(asfloat(instanceMeta.Load4(address+MetaPrevious+16u)),local),
+        dot(asfloat(instanceMeta.Load4(address+MetaPrevious+32u)),local));
+    float3 delta = previous - world;
+    return dot(delta,delta) < 64.0 ? float4(delta,1) : float4(0,0,0,0);
+}
+
 // The middle byte is a wetness limit on procedural finishes and a
 // metallic factor on imported materials. A zero code keeps the default.
 void ApplyPbrCodes(uint packed, uint profile, float2 roughMetal, inout float rough,
@@ -199,7 +212,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
 {
     const uint4 meta = instanceMeta.Load4(instanceId * MetaStride);
     const uint address = instanceId * MetaStride;
-    const uint4 stamp = instanceMeta.Load4(address + MetaMotionFrame);
+    const uint4 stamp = instanceMeta.Load4(address + MetaMotionKind);
     const uint4 surface = instanceMeta.Load4(address + MetaSurface);
     uint2 temporal = instanceMeta.Load2(address+MetaHistoryOwner);
     info.historyOwner = temporal.x;
@@ -218,10 +231,10 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     const uint diffuseSlot = meta.z;
     const uint albedoRgb = meta.y & 0x00ffffffu;
     const bool pbrMaps = HasPbrMaps(surface.x);
-    const uint normalOffset = stamp.y >> 1u;
+    const uint normalOffset = stamp.y;
     const uint baseNormal = CornerNormalOffset(address,normalOffset,pbrMaps);
     const uint family = stamp.w & 0x00ffffffu;
-    const bool plainWorld = ((meta.y >> 24u) & 255u) <= 3u && !(stamp.y & 1u) &&
+    const bool plainWorld = ((meta.y >> 24u) & 255u) <= 3u && !stamp.x &&
         !(family & ~(524288u | 8388608u)) && (surface.x & 2u) &&
         !(surface.x & (16u | 128u | 256u | 1024u | 16384u));
     const bool simpleOpaque = !(qualityFlags & DisablePlainOpaque) && coarse && plainWorld &&
@@ -638,16 +651,10 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         info.roughness = lerp(info.roughness, 0.34-0.14*damp, mud);
     }
     info.roughness = sqrt(saturate(info.roughness*info.roughness+normalVariance));
-    if ((stamp.y & 1u) && stamp.x == frame)
-    {
-        objectPosition = PreviousPose(objectPosition,temporal.y,primitiveId,bary);
-        const float3 world = ray.Origin + ray.Direction * info.t;
-        const float4 localPos = float4(objectPosition, 1.0);
-        const float3 previous = float3(dot(asfloat(instanceMeta.Load4(address + MetaPrevious)), localPos),
-            dot(asfloat(instanceMeta.Load4(address + MetaPrevious+16u)), localPos), dot(asfloat(instanceMeta.Load4(address + MetaPrevious+32u)), localPos));
-        const float3 delta = previous - world;
-        if (dot(delta, delta) < 64.0) info.motion = float4(delta, 1.0);
-    }
+    uint motionKind = CurrentInstanceMotion(passOptions.w,stamp.x);
+    if (motionKind == MotionStationary) info.motion = float4(0,0,0,1);
+    else if (motionKind == MotionReproject)
+        info.motion = ReprojectHitMotion(address,temporal.y,primitiveId,bary,objectPosition,ray.Origin + ray.Direction * info.t);
     info.slot = ((surface.x & 16384u) || (stamp.w & 17u)) ? Hash(meta.x ^ meta.w) : meta.w;
     info.dynamic = info.dynamic || info.ticker || ((meta.y >> 24) & (4u | 8u)) != 0u || dot(info.motion.xyz, info.motion.xyz) > 1e-6;
     return true;

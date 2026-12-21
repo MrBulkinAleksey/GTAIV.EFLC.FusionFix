@@ -496,6 +496,12 @@ static DXR_SHARED const DXR_UINT HasEnvironmentHistory = 16384u; // validated ca
 static DXR_SHARED const DXR_UINT StoreGlassDistance = 32768u; // optional in-place glass history
 
 static DXR_SHARED const DXR_UINT PartialReceiverMotion = 65536u;
+static DXR_SHARED const DXR_UINT HasCurrentSceneMotion = 131072u;
+
+DXR_SHARED DXR_UINT CurrentInstanceMotion(DXR_UINT options, DXR_UINT kind)
+{
+    return (options & HasCurrentSceneMotion) ? kind : 0u;
+}
 
 DXR_SHARED bool CanVerifyReceiverMotion(DXR_UINT options)
 {

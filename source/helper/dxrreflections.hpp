@@ -1208,6 +1208,7 @@ namespace DxrReflections
                     (spray ? HasSpray : 0u) | (layers && layerHistory ? HasLayerHistory : 0u) |
                     (hasMedia ? HasMedia : 0u) | (hasMirrors ? HasMirrors : 0u) |
                     (scene.HasLodTransitions() ? HasLodTransitions : 0u) | (useMaterials ? HasReceiverMaterials : 0u) |
+                    (scene.HasCurrentMotion(cb.frame) ? HasCurrentSceneMotion : 0u) |
                     receiverGuides | (storefrontEmission ? HasStorefrontEmission : 0u) |
                     (reuseReservoirs ? HasLocalShadowHistory : 0u) | (surfaceLighting ? HasSurfaceDispatch : 0u) |
                     (reuseEnvironment ? HasEnvironmentHistory : 0u) | (storeGlass ? StoreGlassDistance : 0u) |

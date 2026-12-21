@@ -183,12 +183,12 @@ bool ProbeInset(bool mirrorTile, float3 direction, float reach, out RayDesc ray,
     if (dot(normal,direction) >= 0.0) return false;
     contact = probe.Origin + direction*q.CommittedRayT();
     uint address = q.CommittedInstanceID()*MetaStride;
-    uint2 stamp = instanceMeta.Load2(address+MetaMotionFrame);
+    uint motionKind = CurrentInstanceMotion(passOptions.w,instanceMeta.Load(address+MetaMotionKind));
     owner = instanceMeta.Load(address+MetaHistoryOwner);
-    tracked = stamp.x == frame && (stamp.y & 1u);
+    tracked = motionKind != 0u;
     oldCentre = contact;
     oldNormal = normal;
-    if (tracked)
+    if (motionKind == MotionReproject)
     {
         float4 a = asfloat(instanceMeta.Load4(address+MetaPrevious));
         float4 b = asfloat(instanceMeta.Load4(address+MetaPrevious+16u));
@@ -199,7 +199,7 @@ bool ProbeInset(bool mirrorTile, float3 direction, float reach, out RayDesc ray,
         oldCentre = float3(a.w,b.w,c.w) + xy.x*float3(a.x,b.x,c.x) + xy.y*float3(a.y,b.y,c.y);
         oldNormal = normalize(float3(a.z,b.z,c.z));
     }
-    else if (!owner)
+    else if (!tracked && !owner)
     {
         // Static placements have no transform history. Their current plane
         // is valid in both frames, even when the camera moves.

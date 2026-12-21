@@ -884,6 +884,45 @@ TEST(renderer_screen_inputs_require_matching_guides_and_distinct_active_outputs)
     CHECK(!targets.Valid(false));
 }
 
+TEST(scene_motion_reuse_advances_the_baseline_without_replaying_old_motion)
+{
+    using namespace DxrReflections;
+    DxrScene::SceneMotionFrames frames{};
+    frames.Built(27);
+    frames.Reused(27);
+    CHECK(frames.Current(27));
+    frames.Reused(28);
+    CHECK(!frames.Current(28));
+    CHECK(frames.Consecutive(29));
+    CHECK(!frames.Consecutive(30));
+    frames.Built(UINT32_MAX);
+    CHECK(frames.Consecutive(0));
+    CHECK(!frames.Current(0));
+    const auto guides = HasReceiverMotion | HasMaterialGuide;
+    for (unsigned kind : {0u,DxrScene::MotionStationary,DxrScene::MotionReproject})
+    {
+        CHECK(CurrentInstanceMotion(guides,kind) == 0u);
+        CHECK(CurrentInstanceMotion(guides | HasCurrentSceneMotion,kind) == kind);
+    }
+    CHECK(!CanVerifyReceiverMotion(HasCurrentSceneMotion));
+}
+
+TEST(scene_motion_distinguishes_stationary_matches_from_pose_and_rigid_changes)
+{
+    using namespace DxrScene;
+    RenderScene::Instance old{};
+    old.Transform[0][0] = old.Transform[1][1] = old.Transform[2][2] = 1.f;
+    auto item = old;
+    CHECK(InstanceMotionKind(item.Transform,old.Transform,0) == MotionStationary);
+    CHECK(InstanceMotionKind(item.Transform,old.Transform,0x80000002u) == MotionStationary);
+    CHECK(InstanceMotionKind(item.Transform,old.Transform,1u) == MotionReproject);
+    item.Transform[2][3] = 0.000001f;
+    CHECK(InstanceMotionKind(item.Transform,old.Transform,0) == MotionReproject);
+    item = old;
+    item.Transform[0][0] = -1.f;
+    CHECK(InstanceMotionKind(item.Transform,old.Transform,0) == MotionReproject);
+}
+
 TEST(partial_object_motion_keeps_filtering_but_cannot_validate_a_static_receiver)
 {
     namespace C = UpscalerProtocol::ConfigureFlags;

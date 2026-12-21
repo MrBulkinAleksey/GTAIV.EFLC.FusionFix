@@ -123,17 +123,14 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
             // Opacity and the distance fade can only reduce the final weight.
             [branch] if (pane.t < PaneBounceLimit && pane.weight > motionThreshold)
             {
-                uint2 stamp = instanceMeta.Load2(address + MetaMotionFrame);
-                if (stamp.x == frame && (stamp.y & 1u))
+                uint motionKind = CurrentInstanceMotion(passOptions.w,instanceMeta.Load(address + MetaMotionKind));
+                if (motionKind == MotionStationary) pane.motion = float4(0,0,0,1);
+                else if (motionKind == MotionReproject)
                 {
                     float3 world = ray.Origin + pane.t * ray.Direction;
                     float3 objectPoint = mul(q.CandidateWorldToObject3x4(), float4(world,1));
-                    float4 local = float4(PreviousPose(objectPoint,instanceMeta.Load(address+MetaPoseDeltaOffset),
-                        q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics()),1);
-                    float3 prev = float3(dot(asfloat(instanceMeta.Load4(address+MetaPrevious)),local),
-                        dot(asfloat(instanceMeta.Load4(address+MetaPrevious+16u)),local), dot(asfloat(instanceMeta.Load4(address+MetaPrevious+32u)),local));
-                    float3 delta = prev - world;
-                    if (dot(delta,delta) < 64.0) pane.motion = float4(delta,1);
+                    pane.motion = ReprojectHitMotion(address,instanceMeta.Load(address+MetaPoseDeltaOffset),
+                        q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),objectPoint,world);
                 }
             }
             pane.diffuse = 0.0;

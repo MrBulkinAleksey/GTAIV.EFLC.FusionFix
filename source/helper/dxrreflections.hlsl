@@ -700,8 +700,7 @@ void TrackBlocker(uint id, uint primitiveId = 0u, float2 bary = float2(0,0), boo
 {
     if (!gTrackBlockers || gMovingBlocker) return;
     uint address = id*MetaStride;
-    uint2 stamp = instanceMeta.Load2(address+MetaMotionFrame);
-    if (stamp.x != frame || !(stamp.y & 1u)) return;
+    if (CurrentInstanceMotion(passOptions.w,instanceMeta.Load(address+MetaMotionKind)) != MotionReproject) return;
     if (queryHit)
     {
         uint pose = instanceMeta.Load(address+MetaPoseDeltaOffset);

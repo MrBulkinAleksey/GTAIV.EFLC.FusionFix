@@ -32,8 +32,12 @@ DXR_META MetaColorOffset = 20u;
 DXR_META MetaTangentOffset = 24u;
 DXR_META MetaMaterialSlots = 28u;
 DXR_META MetaPrevious = 32u;
-DXR_META MetaMotionFrame = 80u;
-DXR_META MetaMotionAndNormals = 84u;
+// Every tracked instance belongs to the dynamic prefix, refreshed as a
+// unit. One frame stamp validates the table, zero means no row history.
+DXR_META MotionStationary = 1u;
+DXR_META MotionReproject = 2u;
+DXR_META MetaMotionKind = 80u;
+DXR_META MetaNormalOffset = 84u;
 DXR_META MetaBlockerInfo = 88u;
 DXR_META MetaExtraFlags = 92u;
 DXR_META MetaSurface = 96u;

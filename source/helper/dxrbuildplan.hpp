@@ -436,6 +436,27 @@ namespace DxrScene
         }
     }
 
+    // Rendering the same packet again advances the baseline for the next
+    // build. Its previous transforms still describe only the original frame.
+    struct SceneMotionFrames
+    {
+        uint32_t baseline = 0, built = 0;
+
+        void Built(uint32_t frame) { baseline = built = frame; }
+        void Reused(uint32_t frame) { baseline = frame; }
+        bool Consecutive(uint32_t frame) const { return baseline + 1u == frame; }
+        bool Current(uint32_t frame) const { return built == frame; }
+    };
+
+    // Call only for a matched instance on consecutive frames. Articulated
+    // vertices can move independently of an unchanged object transform.
+    inline uint32_t InstanceMotionKind(const float (&current)[3][4], const float (&previous)[3][4],
+        uint32_t poseDeltaOffset)
+    {
+        const bool deformed = poseDeltaOffset && !(poseDeltaOffset & 0x80000000u);
+        return deformed || std::memcmp(current,previous,sizeof(current)) ? MotionReproject : MotionStationary;
+    }
+
     struct PoseState
     {
         bool deform = false;

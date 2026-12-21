@@ -72,8 +72,7 @@ namespace DxrScene
         uint32_t meshSlot;       // mesh hash, packed PBR, coating or pane optics, or emissive multiplier bits
         uint32_t uvOffset, colorOffset, tangentOffset, materialSlots;
         float previous[3][4];
-        // motionAndNormals bit 0 validates previous, bits 1..31 store the normal word offset.
-        uint32_t motionFrame, motionAndNormals, blockerInfo, extraFlags; // bit 0 static building, remaining bits index opaque faces
+        uint32_t motionKind, normalOffset, blockerInfo, extraFlags; // bit 0 static building, remaining bits index opaque faces
         uint32_t surface, layers, tint, damage;
         float current[3][4]; // deferred hit material frame
         uint32_t historyOwner, poseDeltaOffset; // high bit tags a rigid detail page, never a pose address
@@ -88,8 +87,8 @@ namespace DxrScene
     static_assert(offsetof(InstanceMeta, tangentOffset) == MetaTangentOffset);
     static_assert(offsetof(InstanceMeta, materialSlots) == MetaMaterialSlots);
     static_assert(offsetof(InstanceMeta, previous) == MetaPrevious);
-    static_assert(offsetof(InstanceMeta, motionFrame) == MetaMotionFrame);
-    static_assert(offsetof(InstanceMeta, motionAndNormals) == MetaMotionAndNormals);
+    static_assert(offsetof(InstanceMeta, motionKind) == MetaMotionKind);
+    static_assert(offsetof(InstanceMeta, normalOffset) == MetaNormalOffset);
     static_assert(offsetof(InstanceMeta, blockerInfo) == MetaBlockerInfo);
     static_assert(offsetof(InstanceMeta, extraFlags) == MetaExtraFlags);
     static_assert(offsetof(InstanceMeta, surface) == MetaSurface);
@@ -156,7 +155,7 @@ namespace DxrScene
             if (shared->Serial == shared->SeenSerial)
             {
                 // An unchanged scene still rendered this frame with the same transforms.
-                lastMotionFrame = shared->Frame.FrameIndex;
+                motionFrames.Reused(shared->Frame.FrameIndex);
                 return;
             }
             try
@@ -300,7 +299,7 @@ namespace DxrScene
                         log("DXR uniform opacity maps: %zu resident meshes",size_t(std::count_if(bottoms.begin(),bottoms.end(),
                             [](const auto& pair){ return pair.second.opacitySlot!=0; })));
                     const auto smoothCount = std::count_if(residentMeta.begin(),residentMeta.begin()+placedInstances,
-                        [](const auto& meta) { return (meta.motionAndNormals >> 1) != 0; });
+                        [](const auto& meta) { return meta.normalOffset != 0; });
                     log("DXR coverage serial %u: %u/%u placed, %u with vertex normals",
                         shared->Serial,placedInstances,shared->InstanceCount,uint32_t(smoothCount));
                     log("DXR scene: %u/%u placed instances (%u storefronts, %u emissive, %zu sign guides), %u resident meshes (%u new, %u rejected), %u textures (%.1f MiB payload), %.1f/%u MiB of geometry (%.1f MiB storefronts), %u instances skipped by budget",
@@ -729,6 +728,7 @@ namespace DxrScene
         struct Reflector { float Transform[3][4]; };
         const auto& Reflectors() const { return reflectors; }
         bool HasMedia() const { return media[0] || media[1]; }
+        bool HasCurrentMotion(uint32_t frame) const { return motionFrames.Current(frame); }
         bool HasLodTransitions() const { return lodTransitions[0] || lodTransitions[1]; }
         bool HasStorefronts() const { return placedStorefronts != 0 && shared && shared->Result == Protocol::Status::Ready; }
         bool HasEmissive() const { return placedEmissive != 0 && shared && shared->Result == Protocol::Status::Ready; }
@@ -1492,7 +1492,7 @@ namespace DxrScene
         }
         // Mirrors the single GPU metadata table, independent of upload packet rotation.
         std::vector<InstanceMeta> residentMeta;
-        uint32_t lastMotionFrame = 0;
+        SceneMotionFrames motionFrames;
 
         static void Check(HRESULT hr, const char* message)
         {
@@ -3374,7 +3374,7 @@ namespace DxrScene
             // Stable slots give direct access to the previous transform on motion packets.
             // Only reconstruct an identity lookup when membership changes.
             const bool indexed = !(disabled & Protocol::PerfDisable::InstanceIndex);
-            const bool consecutive = lastMotionFrame + 1u == shared->Frame.FrameIndex;
+            const bool consecutive = motionFrames.Consecutive(shared->Frame.FrameIndex);
             std::map<TransformKey, size_t> previousSlots;
             if (!motion && consecutive && dynamic)
             {
@@ -3709,9 +3709,9 @@ namespace DxrScene
                 if (bottom.poseFlags & Bottom::TangentPairs)
                     meta.tangentOffset = meta.triangleOffset + tris + ((bottom.poseFlags & Bottom::Corners) ? tris*3u : 0u);
                 if (bottom.poseFlags & Bottom::Corners)
-                    meta.motionAndNormals = (meta.triangleOffset + tris) << 1;
+                    meta.normalOffset = meta.triangleOffset + tris;
                 else if (bottom.smoothOffset)
-                    meta.motionAndNormals = (meta.uvOffset + bottom.smoothOffset) << 1;
+                    meta.normalOffset = meta.uvOffset + bottom.smoothOffset;
                 if (i < dynamic)
                 {
                     // An unkeyed delta retains its packet slot. Do not match
@@ -3791,9 +3791,10 @@ namespace DxrScene
                     }
                     if (j < lastTransforms.size() && matches(j))
                     {
-                        std::memcpy(meta.previous, lastTransforms[j].Transform, sizeof(meta.previous));
-                        meta.motionFrame = shared->Frame.FrameIndex;
-                        meta.motionAndNormals |= 1u;
+                        const auto& previous = lastTransforms[j].Transform;
+                        meta.motionKind = InstanceMotionKind(meta.current,previous,meta.poseDeltaOffset);
+                        if (meta.motionKind == MotionReproject)
+                            std::memcpy(meta.previous,previous,sizeof(meta.previous));
                     }
                 }
                 if (placed >= known || std::memcmp(&meta, &residentMeta[placed], sizeof(meta)) != 0)
@@ -3851,7 +3852,6 @@ namespace DxrScene
             }
             lastTransforms.assign(sceneInput, sceneInput + (std::min)(dynamic, total));
             QueryPerformanceCounter(&stages.instances);
-            lastMotionFrame = shared->Frame.FrameIndex;
             const bool gaps = placed < writeCount;
             gapPackets += gaps;
             const uint32_t count = reuseStatic ? placedInstances : placed;
@@ -3934,7 +3934,8 @@ namespace DxrScene
                     std::memcpy(metaDst+start, residentMeta.data()+start, size);
                     dirtyBytes += size;
                 }
-                metaUpload->Unmap(0, nullptr);
+                const D3D12_RANGE written{ranges[0].start*sizeof(InstanceMeta),ranges[rangeCount-1].end*sizeof(InstanceMeta)};
+                metaUpload->Unmap(0, &written);
                 metaBytes += dirtyBytes;
                 metaCopies += rangeCount;
             }
@@ -4067,6 +4068,7 @@ namespace DxrScene
                     packetDone, newBottoms, uint32_t(updatedBottoms.size()), placed, tlasPoolSize,
                     subsetCounts[0], subsetCounts[1], shadowCount, gatherMask, mainAction };
             }
+            motionFrames.Built(shared->Frame.FrameIndex);
             placedInstances = placed;
             placedStorefronts = storefronts;
             placedEmissive = emissives;
