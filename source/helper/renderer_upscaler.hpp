@@ -161,6 +161,37 @@ namespace RenderScene::DX12
         bool hdr = true;
     };
 
+    inline constexpr char DefaultNgxProjectId[] = "1b4f6c2e-9a3d-4e57-8c21-6f0d3b7a9e14";
+
+    // NGX keeps using the feature search paths after initialization.
+    // Keep their storage with the owner of the SDK context until shutdown.
+    class NgxInitialization
+    {
+        std::vector<std::wstring> paths;
+        std::vector<const wchar_t*> pointers;
+        std::string project;
+
+    public:
+        NgxInitialization() = default;
+        NgxInitialization(const NgxInitialization&) = delete;
+        NgxInitialization& operator=(const NgxInitialization&) = delete;
+
+        NVSDK_NGX_Result Init(ID3D12Device* device, const std::vector<std::wstring>& searchPaths,
+                              const std::wstring& dataPath, const char* projectId = DefaultNgxProjectId)
+        {
+            project = projectId && *projectId ? projectId : DefaultNgxProjectId;
+            paths = searchPaths;
+            pointers.clear();
+            pointers.reserve(paths.size());
+            for (const auto& path : paths) pointers.push_back(path.c_str());
+            NVSDK_NGX_FeatureCommonInfo info{};
+            info.PathListInfo.Path = pointers.data();
+            info.PathListInfo.Length = static_cast<unsigned int>(pointers.size());
+            return NVSDK_NGX_D3D12_Init_with_ProjectID(project.c_str(), NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0",
+                dataPath.c_str(), device, &info, NVSDK_NGX_Version_API);
+        }
+    };
+
     inline NVSDK_NGX_PerfQuality_Value DlssQuality(uint32_t width, uint32_t outputWidth)
     {
         if (width >= outputWidth) return NVSDK_NGX_PerfQuality_Value_DLAA;
@@ -363,8 +394,7 @@ namespace RenderScene::DX12
         NVSDK_NGX_Parameter* ngxCapabilities = nullptr;
         NVSDK_NGX_Parameter* ngxParameters = nullptr;
         NVSDK_NGX_Handle* dlssFeature = nullptr;
-        std::vector<std::wstring> ngxPaths;
-        std::vector<const wchar_t*> ngxPathPtrs;
+        NgxInitialization ngx;
         bool ngxInitialized = false;
         bool dlssAvailable = false;
 
@@ -408,20 +438,10 @@ namespace RenderScene::DX12
                 log("RenderScene::DX12::Upscaler FSR=%u, FSR-FG=%u", unsigned(fsrAvailable), unsigned(fgAvailable));
         }
 
-        void InitDlss(const std::vector<std::wstring>& searchPaths, const std::wstring& dataPath, UpscalerLog log)
+        void InitDlss(const std::vector<std::wstring>& searchPaths, const std::wstring& dataPath,
+                      const char* projectId, UpscalerLog log)
         {
-            ngxPaths = searchPaths;
-            ngxPathPtrs.clear();
-            for (const auto& p : ngxPaths) ngxPathPtrs.push_back(p.c_str());
-
-            NVSDK_NGX_FeatureCommonInfo info{};
-            info.PathListInfo.Path = ngxPathPtrs.data();
-            info.PathListInfo.Length = static_cast<unsigned int>(ngxPathPtrs.size());
-
-            auto result = NVSDK_NGX_D3D12_Init_with_ProjectID(
-                "1b4f6c2e-9a3d-4e57-8c21-6f0d3b7a9e14",
-                NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0",
-                dataPath.c_str(), device, &info, NVSDK_NGX_Version_API);
+            auto result = ngx.Init(device, searchPaths, dataPath, projectId);
             if (NVSDK_NGX_FAILED(result)) return;
             ngxInitialized = true;
 
@@ -448,13 +468,14 @@ namespace RenderScene::DX12
         UpscalerBackend ActiveBackend() const { return activeBackend; }
 
         bool Init(ID3D12Device* d3d, const std::vector<std::wstring>& searchPaths,
-                  const std::wstring& dataPath, UpscalerLog log = nullptr)
+                  const std::wstring& dataPath, UpscalerLog log = nullptr,
+                  const char* projectId = DefaultNgxProjectId)
         {
             Shutdown();
             if (!d3d) return false;
             device = d3d;
             InitFsr(searchPaths, log);
-            InitDlss(searchPaths, dataPath, log);
+            InitDlss(searchPaths, dataPath, projectId, log);
             return fsrAvailable || dlssAvailable;
         }
 

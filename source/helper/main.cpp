@@ -960,9 +960,7 @@ namespace
         NVSDK_NGX_Handle* feature = nullptr;
         bool initialized = false;
 
-        // NGX keeps using the feature search paths after initialization
-        std::vector<std::wstring> paths;
-        std::vector<const wchar_t*> pathPointers;
+        RenderScene::DX12::NgxInitialization ngx;
 
     public:
         bool available = false;
@@ -971,18 +969,7 @@ namespace
         {
             device = d3d;
 
-            paths = searchPaths;
-            pathPointers.clear();
-            for (auto& path : paths)
-                pathPointers.push_back(path.c_str());
-
-            NVSDK_NGX_FeatureCommonInfo info{};
-            info.PathListInfo.Path = pathPointers.data();
-            info.PathListInfo.Length = static_cast<unsigned int>(pathPointers.size());
-
-            // Identifies this integration to NGX, a project id is only needed for NVIDIA-registered titles
-            auto result = NVSDK_NGX_D3D12_Init_with_ProjectID("1b4f6c2e-9a3d-4e57-8c21-6f0d3b7a9e14", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0",
-                dataPath.c_str(), device, &info, NVSDK_NGX_Version_API);
+            auto result = ngx.Init(device, searchPaths, dataPath);
             if (NVSDK_NGX_FAILED(result))
             {
                 message = "NGX initialization failed: " + std::to_string(static_cast<uint32_t>(result));
