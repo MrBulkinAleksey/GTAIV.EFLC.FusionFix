@@ -1071,57 +1071,60 @@ namespace
         }
     }
 
-    // A stream-in can reuse the resource and pixel addresses. Sample the CPU
-    // backing only, never lock a GPU texture just to test for changes.
-    bool TryCopyCompressedD3DMips(IDirect3DTexture9* d3dTex, uint32_t width, uint32_t height, uint32_t format,
-        uint8_t* dst, size_t maxBytes, uint32_t& outMips, size_t& outBytes)
+    enum class CompressedCopy { Unavailable, Deferred, Copied };
+
+    CompressedCopy TryCopyCompressedD3DMips(IDirect3DTexture9* d3dTex, uint32_t format,
+        const Protocol::TextureRecord& texture, uint8_t* dst, size_t maxBytes, uint32_t remaining,
+        RenderScene::CompressedUploadPlan& plan)
     {
-        if (!d3dTex) return false;
+        if (!d3dTex) return CompressedCopy::Unavailable;
+        // Avoid even the driver metadata queries if level zero cannot fit.
+        if (Protocol::TexturePayloadBytes(texture) > maxBytes) return CompressedCopy::Deferred;
+        const uint32_t width = texture.Width, height = texture.Height;
         const uint32_t blockBytes = format == FmtDxt1 ? 8u : 16u;
         __try
         {
             D3DSURFACE_DESC desc{};
-            if (d3dTex->GetType() != D3DRTYPE_TEXTURE || FAILED(d3dTex->GetLevelDesc(0, &desc))) return false;
-            if (desc.Pool != D3DPOOL_MANAGED && desc.Pool != D3DPOOL_SYSTEMMEM) return false;
-            if (desc.Width != width || desc.Height != height || desc.Format != static_cast<D3DFORMAT>(format)) return false;
+            if (d3dTex->GetType() != D3DRTYPE_TEXTURE || FAILED(d3dTex->GetLevelDesc(0, &desc))) return CompressedCopy::Unavailable;
+            if (desc.Pool != D3DPOOL_MANAGED && desc.Pool != D3DPOOL_SYSTEMMEM) return CompressedCopy::Unavailable;
+            if (desc.Width != width || desc.Height != height || desc.Format != static_cast<D3DFORMAT>(format)) return CompressedCopy::Unavailable;
+            plan = RenderScene::PlanCompressedUpload(texture,d3dTex->GetLevelCount());
+            if (!plan.levels) return CompressedCopy::Unavailable;
+            if (!plan.Fits(maxBytes,remaining)) return CompressedCopy::Deferred;
             TextureWrites::ObserveLocks(d3dTex);
-            const UINT totalLevels = d3dTex->GetLevelCount();
-            const UINT maxMips = (std::min)(totalLevels, 12u);
             size_t written = 0;
-            uint32_t copiedMips = 0;
             uint32_t mw = width, mh = height;
-            for (UINT lvl = 0; lvl < maxMips; ++lvl)
+            for (UINT lvl = 0; lvl < plan.levels; ++lvl)
             {
                 const uint32_t rowBytes = ((mw + 3u) / 4u) * blockBytes;
                 const uint32_t rows = (mh + 3u) / 4u;
                 const size_t mipBytes = size_t(rowBytes) * rows;
-                if (written + mipBytes > maxBytes)
-                    break;
+                if (written + mipBytes > maxBytes) return CompressedCopy::Unavailable;
                 D3DLOCKED_RECT lr{};
-                if (FAILED(d3dTex->LockRect(lvl, &lr, nullptr, D3DLOCK_READONLY))) break;
+                if (FAILED(d3dTex->LockRect(lvl, &lr, nullptr, D3DLOCK_READONLY))) return CompressedCopy::Unavailable;
                 if (!lr.pBits || lr.Pitch < int(rowBytes))
                 {
                     d3dTex->UnlockRect(lvl);
-                    break;
+                    return CompressedCopy::Unavailable;
                 }
                 const auto* src = static_cast<const uint8_t*>(lr.pBits);
-                for (uint32_t r = 0; r < rows; ++r)
-                    std::memcpy(dst + written + size_t(r) * rowBytes, src + size_t(r) * lr.Pitch, rowBytes);
+                if (lr.Pitch == int(rowBytes))
+                    std::memcpy(dst + written, src, mipBytes);
+                else
+                {
+                    for (uint32_t r = 0; r < rows; ++r)
+                        std::memcpy(dst + written + size_t(r) * rowBytes, src + size_t(r) * lr.Pitch, rowBytes);
+                }
                 d3dTex->UnlockRect(lvl);
                 written += mipBytes;
-                ++copiedMips;
-                if (mw == 1u && mh == 1u) break;
                 mw = mw > 1u ? (mw >> 1u) : 1u;
                 mh = mh > 1u ? (mh >> 1u) : 1u;
             }
-            if (!copiedMips) return false;
-            outMips = copiedMips;
-            outBytes = written;
-            return true;
+            return written == plan.bytes ? CompressedCopy::Copied : CompressedCopy::Unavailable;
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
-            return false;
+            return CompressedCopy::Unavailable;
         }
     }
 
@@ -1138,6 +1141,8 @@ namespace
         return 0;
     }
 
+    // A stream-in can reuse the resource and pixel addresses. Sample the CPU
+    // backing only, never lock a GPU texture just to test for changes.
     uint32_t Signature(const TextureKey& key)
     {
         if (key.display || !key.texture) return static_cast<uint32_t>(key.d3d ^ (uint64_t(key.d3d) >> 32));
@@ -1313,7 +1318,7 @@ namespace
         };
 
         // Native compressed BC1/BC2/BC3 bindless fast-path for all 4 tiers (up to 2048px Close/Detailed, 1024px Standard/Fallback).
-        const uint32_t maxBcDim = (level == Protocol::TextureTier::Close || level == Protocol::TextureTier::Detailed) ? 2048u : 1024u;
+        const uint32_t maxBcDim = RenderScene::CompressedTextureSide(level);
         const bool canBindlessBc = !key.lens && key.d3d &&
             (format == FmtDxt1 || format == FmtDxt3 || format == FmtDxt5) &&
             width >= 32u && height >= 32u && width <= maxBcDim && height <= maxBcDim &&
@@ -1331,31 +1336,24 @@ namespace
             auto* dst = link.shared->TextureData + bytes;
             auto* payload = dst + sizeof(Protocol::TextureRecord);
             const size_t avail = Protocol::TextureCapacity - bytes - sizeof(Protocol::TextureRecord);
-            uint32_t copiedMips = 0;
-            size_t copiedBytes = 0;
-            // Defer a promotion instead of caching a truncated mip chain or
-            // permanently decimating a large texture to the linear pool size.
-            const uint32_t levels = std::bit_width((std::max)(width,height));
-            const Protocol::TextureRecord chain{ 1u,width,height,bcFlag | (levels << Protocol::TextureFlags::MipShift) };
-            if (Protocol::TexturePayloadBytes(chain) > avail)
+            Protocol::TextureRecord record{ 0u, width, height, bcFlag };
+            RenderScene::CompressedUploadPlan plan{};
+            const auto result = TryCopyCompressedD3DMips(reinterpret_cast<IDirect3DTexture9*>(key.d3d),
+                format, record, payload, avail, bcBudget, plan);
+            if (result == CompressedCopy::Deferred)
             {
                 if (!refreshOnly) link.moreToSend = true;
                 return previousSlot;
             }
-            if (TryCopyCompressedD3DMips(reinterpret_cast<IDirect3DTexture9*>(key.d3d), width, height, format, payload, avail, copiedMips, copiedBytes))
+            if (result == CompressedCopy::Copied)
             {
-                const uint32_t cost = (std::min)(2u, (std::max)(1u, static_cast<uint32_t>(copiedBytes >> 18)));
-                if (cost <= bcBudget)
-                {
-                    bcBudget -= cost;
-                    const auto slot = commit(copiedBytes,true);
-                    const Protocol::TextureRecord record{ slot, width, height, bcFlag | (copiedMips << Protocol::TextureFlags::MipShift) };
-                    std::memcpy(dst, &record, sizeof(record));
-                    bytes += sizeof(Protocol::TextureRecord) + copiedBytes;
-                    return slot;
-                }
-                if (!refreshOnly) link.moreToSend = true;
-                return previousSlot;
+                bcBudget -= plan.cost;
+                const auto copiedBytes = static_cast<size_t>(plan.bytes);
+                record.Slot = commit(copiedBytes,true);
+                record.Flags |= plan.levels << Protocol::TextureFlags::MipShift;
+                std::memcpy(dst, &record, sizeof(record));
+                bytes += sizeof(record) + copiedBytes;
+                return record.Slot;
             }
         }
         const uint32_t outW = (std::min)(width, maxSide);

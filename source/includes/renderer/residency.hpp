@@ -27,6 +27,28 @@ namespace RenderScene
         return 512;
     }
 
+    // Check both packet space and streaming cost before locking the first mip.
+    struct CompressedUploadPlan
+    {
+        uint32_t levels;
+        uint64_t bytes;
+        uint32_t cost;
+
+        bool Fits(uint64_t space, uint32_t remaining) const
+        {
+            return levels && bytes <= space && cost <= remaining;
+        }
+    };
+
+    inline CompressedUploadPlan PlanCompressedUpload(TextureRecord texture, uint32_t availableLevels)
+    {
+        if (!availableLevels || !(texture.Flags & TextureFlags::FormatMask)) return {};
+        texture.Flags = (texture.Flags & ~TextureFlags::MipMask) |
+            ((std::min)(availableLevels, MaxTextureMips) << TextureFlags::MipShift);
+        const auto bytes = TexturePayloadBytes(texture);
+        return {TextureUploadLevels(texture), bytes, bytes >= (512u << 10) ? 2u : 1u};
+    }
+
     // Slots belong to the shared instance table. Sorting the input snapshot
     // remaps indices to slots without changing the last payload for each slot.
     template<class Matrix>

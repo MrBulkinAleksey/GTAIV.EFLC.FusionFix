@@ -671,6 +671,25 @@ TEST(scene_blas_budget_uses_the_render_adapter_and_preserves_overrides)
     CHECK(RS::SelectBlasBudgetMiB(4096, 4096 * mib) == RS::MaxBlasBudgetMiB);
 }
 
+TEST(compressed_texture_streaming_checks_native_levels_and_cost_before_copy)
+{
+    namespace T = RS::TextureFlags;
+    const RS::TextureRecord bc{0,1024,1024,T::Bc1};
+    const auto single = RS::PlanCompressedUpload(bc,1);
+    CHECK(single.levels == 1 && single.bytes == 524288 && single.cost == 2);
+    CHECK(!single.Fits(single.bytes,1));
+    CHECK(!single.Fits(single.bytes-1,2));
+    CHECK(single.Fits(single.bytes,2));
+    const auto chain = RS::PlanCompressedUpload(bc,16);
+    CHECK(chain.levels == 11 && chain.bytes > single.bytes);
+    CHECK(!chain.Fits(single.bytes,2));
+    const auto narrow = RS::PlanCompressedUpload({0,8,4,T::Bc3},12);
+    CHECK(narrow.levels == 4 && narrow.bytes == 80 && narrow.cost == 1);
+    CHECK(narrow.Fits(80,1));
+    CHECK(!RS::PlanCompressedUpload(bc,0).Fits(524288,2));
+    CHECK(!RS::PlanCompressedUpload({0,8,4,T::Srgb},1).Fits(1024,2));
+}
+
 TEST(scene_texture_uploads_validate_the_whole_chain_before_advancing)
 {
     namespace T = RS::TextureFlags;

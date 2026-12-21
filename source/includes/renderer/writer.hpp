@@ -144,6 +144,11 @@ namespace RenderScene
             slot > TextureBase(TextureTier::Standard) ? TextureTier::Standard : TextureTier::Fallback;
     }
 
+    constexpr uint32_t CompressedTextureSide(TextureTier tier)
+    {
+        return tier == TextureTier::Close || tier == TextureTier::Detailed ? 2048u : 1024u;
+    }
+
     inline bool ValidTexture(const TextureRecord& t, uint32_t budget)
     {
         const auto tier = TierForSlot(t.Slot);
@@ -151,7 +156,7 @@ namespace RenderScene
         if (fmt)
         {
             const uint32_t mips = (t.Flags & TextureFlags::MipMask) >> TextureFlags::MipShift;
-            const uint32_t maxDim = (tier == TextureTier::Close || tier == TextureTier::Detailed) ? 2048u : 1024u;
+            const uint32_t maxDim = CompressedTextureSide(tier);
             return t.Slot && t.Slot <= MaxTextureSlots &&
                 t.Slot - TextureBase(tier) <= TextureSlots(budget, tier) &&
                 t.Width >= 4u && t.Height >= 4u && t.Width <= maxDim && t.Height <= maxDim &&
