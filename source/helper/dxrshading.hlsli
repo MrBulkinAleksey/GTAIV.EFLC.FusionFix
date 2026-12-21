@@ -250,15 +250,11 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         // Tetrahedral interpolation is continuous across cell faces with
         // four lookups. Sort the fractional coordinates, breaking ties XYZ.
         const int3 cell = int3(floor(gridPos));
-        float3 f = frac(gridPos);
-        float sum = f.x + f.y + f.z;
         // Stepping an axis toggles only its contribution to the hash.
         // Derive all four keys from three multiplies and one surface tag.
         uint3 xyz = asuint(cell) * RadiancePrimes;
         uint3 stride = xyz ^ (xyz + RadiancePrimes);
-        SortCacheAxes(f,stride);
-        const float mid = clamp(sum - f.x - f.z, f.z, f.x);
-        const float4 weights = float4(1.0 - f.x, f.x - mid, mid - f.z, f.z);
+        const float4 weights = TetrahedralWeights(frac(gridPos),stride);
         uint base = xyz.x ^ xyz.y ^ xyz.z ^ RadianceSurface(surfaceSlot ^ lightingStamp, hit.worldNormal, hit.frontFace);
         uint4 keys = base ^ uint4(0u,stride.x,stride.x ^ stride.y,stride.x ^ stride.y ^ stride.z);
         float3 cachedSum = 0.0;

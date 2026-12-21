@@ -209,11 +209,9 @@ bool ReflectedFogSample(float3 p, float3 view, out float4 incident)
     uint3 a = uint3(coord);
     uint3 stride = uint3(a.x < 159u ? 1u : 0u, a.y < 89u ? 160u : 0u,
                          a.z + 1u < uint(fogPreviousSlices) ? 14400u : 0u);
-    float3 f = frac(coord);
-    SortCacheAxes(f,stride);
+    const float4 weights = TetrahedralWeights(frac(coord),stride);
     uint base = FogAddress(a.xy,a.z);
     uint4 taps = base + uint4(0u,stride.x,stride.x+stride.y,stride.x+stride.y+stride.z);
-    float4 weights = float4(1.0-f.x,f.x-f.y,f.y-f.z,f.z);
     [unroll]
     for (uint j = 0u; j < 4u; ++j)
     {

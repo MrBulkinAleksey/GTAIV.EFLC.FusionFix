@@ -16,11 +16,13 @@ uint RadianceKey(int3 cell, uint slot, float3 normal, bool frontFace)
 
 // Both caches interpolate four corners. Sort axis steps with the fractions
 // so equal coordinates retain XYZ order for either address representation.
-void SortCacheAxes(inout float3 f, inout uint3 stride)
+float4 TetrahedralWeights(float3 f, inout uint3 stride)
 {
     if (f.x < f.y) { f.xy = f.yx; stride.xy = stride.yx; }
     if (f.y < f.z) { f.yz = f.zy; stride.yz = stride.zy; }
     if (f.x < f.y) { f.xy = f.yx; stride.xy = stride.yx; }
+    // Subtract the sorted fractions directly so tied axes skip the tap exactly.
+    return float4(1.0 - f.x, f.x - f.y, f.y - f.z, f.z);
 }
 
 uint2 RadianceTexel(uint key)
