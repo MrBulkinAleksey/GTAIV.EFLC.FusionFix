@@ -342,8 +342,7 @@ namespace PostFxPass
                     differs |= want[e * 4 + k] != have[e * 4 + k];
             if (differs)
             {
-                const HRESULT hr = pDevice->SetPixelShaderConstantF(c.reg, want, c.count);
-                ok &= SUCCEEDED(real == pDevice ? hr : real->SetPixelShaderConstantF(c.reg, want, c.count));
+                ok &= RageDirect3DDevice9::SetPixelConstantsBoth(pDevice, c.reg, want, c.count);
                 if (SSRTrace::Active())
                 {
                     char item[160];

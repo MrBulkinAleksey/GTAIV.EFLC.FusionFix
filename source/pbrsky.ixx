@@ -231,13 +231,11 @@ export void ReleaseSkyBindings()
     aerialBinding.Restore(nullptr);
 }
 
-static void SetStrength(IDirect3DDevice9* pDevice, float strength)
+static bool SetStrength(IDirect3DDevice9* pDevice, float strength)
 {
     // On the game's caching wrapper and on the device behind it, as SetTextureBoth does
     const float value[4] = { strength, 0.0f, 0.0f, 0.0f };
-    pDevice->SetPixelShaderConstantF(kStrengthRegister, value, 1);
-    if (auto real = RealDevice(pDevice); real && real != pDevice)
-        real->SetPixelShaderConstantF(kStrengthRegister, value, 1);
+    return RageDirect3DDevice9::SetPixelConstantsBoth(pDevice, kStrengthRegister, value, 1);
 }
 
 // Before one of the sky's draws: draws the frame's tables if not yet drawn, binds SkyView and sets its share.
@@ -290,7 +288,11 @@ export void PbrSkyBeforeDraw(IDirect3DDevice9* pDevice)
 
     if (!skyBinding.Bind(pDevice, R.SkyViewTex->mD3DTexture))
         return skip("sky sampler unavailable");
-    SetStrength(pDevice, strength);
+    if (!SetStrength(pDevice, strength))
+    {
+        skyBinding.Restore(pDevice);
+        return skip("sky constants unavailable");
+    }
     ++R.nPbrSkyDraws;
     R.fPbrSkyLastStrength = strength;
     R.szPbrSkyStatus = "drawn";
@@ -393,11 +395,9 @@ export float AerialExtinction()
     return R.fAerialLastStrength * kAerialScale[level - 1] * (rayleigh + 0.004440f * R.fAerialLastHaze) / 1000.0f;
 }
 
-static void SetAerialConstants(IDirect3DDevice9* pDevice, const float (&values)[12])
+static bool SetAerialConstants(IDirect3DDevice9* pDevice, const float (&values)[12])
 {
-    pDevice->SetPixelShaderConstantF(kAerialRegister, values, 3);
-    if (auto real = RealDevice(pDevice); real && real != pDevice)
-        real->SetPixelShaderConstantF(kAerialRegister, values, 3);
+    return RageDirect3DDevice9::SetPixelConstantsBoth(pDevice, kAerialRegister, values, 3);
 }
 
 // Before the fog pass: SkyView on s14 and the constants, if the Physical Sky is drawn.
@@ -434,7 +434,11 @@ export void AerialPerspectiveBind(IDirect3DDevice9* pDevice)
     };
 
     if (!aerialBinding.Bind(pDevice, R.SkyViewTex->mD3DTexture)) return;
-    SetAerialConstants(pDevice, values);
+    if (!SetAerialConstants(pDevice, values))
+    {
+        aerialBinding.Restore(pDevice);
+        return;
+    }
     R.nAerialFrame = FrameHistory::Frame();
     R.fAerialLastShare = share;
     R.fAerialLastStrength = strength;

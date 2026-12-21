@@ -70,6 +70,7 @@ import timecycext;
 // accumulation read the G-buffer normals as its depth while the right depth was "bound" through the wrapper alone.
 using RageDirect3DDevice9::RealDevice;
 using RageDirect3DDevice9::SetTextureBoth;
+using RageDirect3DDevice9::SetPixelConstantsBoth;
 using RageDirect3DDevice9::SetSamplerStateBoth;
 using namespace PostFxProfiler;
 using namespace PostFxPass;
@@ -3157,22 +3158,13 @@ public:
     static void SetGlassInsideTint(IDirect3DDevice9* pDevice, bool inside)
     {
         const float tint[4] = { inside ? 0.4f : 0.0f, inside ? 2.5f * 2.5f : 0.0f, 0.0f, 0.0f };
-        pDevice->SetPixelShaderConstantF(204, tint, 1);
-        if (auto real = RealDevice(pDevice); real != pDevice)
-            real->SetPixelShaderConstantF(204, tint, 1);
+        SetPixelConstantsBoth(pDevice, 204, tint, 1);
     }
 
     // c169-c173 in zzz_dxr_storefronts.patch: frame stamp, previous clip X/Y/W, jitter/blend/near plane.
     static constexpr DWORD kStorefrontReflectionRegister = 169;
     // Lighting releases s8 before glass, while forward draws can bind their depth texture to s12.
     static constexpr DWORD kStorefrontReflectionSampler = 8;
-
-    static void SetStorefrontReflectionConstants(IDirect3DDevice9* device, DWORD reg, const float* data, UINT count)
-    {
-        device->SetPixelShaderConstantF(reg, data, count);
-        if (auto real = RealDevice(device); real != device)
-            real->SetPixelShaderConstantF(reg, data, count);
-    }
 
     static void BindStorefrontReflections(IDirect3DDevice9* device)
     {
@@ -3194,9 +3186,12 @@ public:
             { vp._14, vp._24, vp._34, vp._44 },
             { previous.JitterPixels[0] / previous.Width, previous.JitterPixels[1] / previous.Height, R.fRTGlassBlend, previous.Near }
         };
-        SetStorefrontReflectionConstants(device, kStorefrontReflectionRegister, &constants[0][0], 5);
-        BindDataSampler(device, kStorefrontReflectionSampler, R.RayStorefrontTexture(), D3DTEXF_POINT);
+        // The last register enables the shader. Publish it only after
+        // the texture is readable and roll back partial bindings on failure.
         R.bRTGlassBound = true;
+        if (!BindDataSampler(device, kStorefrontReflectionSampler, R.RayStorefrontTexture(), D3DTEXF_POINT) ||
+            !SetPixelConstantsBoth(device, kStorefrontReflectionRegister, &constants[0][0], 5))
+            UnbindStorefrontReflections(device);
     }
 
     static void UnbindStorefrontReflections(IDirect3DDevice9* device)
@@ -3205,7 +3200,7 @@ public:
         if (!R.bRTGlassBound)
             return;
         const float disabled[4] = {};
-        SetStorefrontReflectionConstants(device, kStorefrontReflectionRegister + 4, disabled, 1);
+        SetPixelConstantsBoth(device, kStorefrontReflectionRegister + 4, disabled, 1);
         SetTextureBoth(device, kStorefrontReflectionSampler, nullptr);
         R.bRTGlassBound = false;
     }
@@ -3283,20 +3278,21 @@ public:
             if (ok)
             {
                 // A32B32G32R32F stores each texel as r, g, b, a floats.
-                memcpy(locked.pBits, R.GlassParams, sizeof(R.GlassParams));
-                R.GlassParamsTex->UnlockRect(0);
+                ok = locked.pBits && locked.Pitch >= int(sizeof(R.GlassParams));
+                if (ok) memcpy(locked.pBits, R.GlassParams, sizeof(R.GlassParams));
+                if (FAILED(R.GlassParamsTex->UnlockRect(0))) ok = false;
             }
         }
 
         if (ok)
         {
-            BindDataSampler(pDevice, 9, R.GlassParamsTex, D3DTEXF_POINT);
-            BindDataSampler(pDevice, 11, R.PreAlphaDepthCopyRT->mD3DTexture, D3DTEXF_POINT);
-            BindDataSampler(pDevice, 13, R.SSRHistoryTex->mD3DTexture, D3DTEXF_LINEAR);
+            // The magic value on s9 enables the ray march. Bind it last.
             R.bGlassBound = true;
+            ok = BindDataSampler(pDevice, 11, R.PreAlphaDepthCopyRT->mD3DTexture, D3DTEXF_POINT) &&
+                BindDataSampler(pDevice, 13, R.SSRHistoryTex->mD3DTexture, D3DTEXF_LINEAR) &&
+                BindDataSampler(pDevice, 9, R.GlassParamsTex, D3DTEXF_POINT);
         }
-        else
-            UnbindGlassReflections();
+        if (!ok) UnbindGlassReflections();
         BindStorefrontReflections(pDevice);
     }
 

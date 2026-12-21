@@ -328,9 +328,7 @@ namespace PostFxPass
         ~SavedPixelConstants()
         {
             if (!saved || !count) return;
-            device->SetPixelShaderConstantF(First, ps.data(), count);
-            if (auto* real = RealDevice(device); real != device)
-                real->SetPixelShaderConstantF(First, ps.data(), count);
+            RageDirect3DDevice9::SetPixelConstantsBoth(device, First, ps.data(), count);
         }
 
         SavedPixelConstants(const SavedPixelConstants&) = delete;

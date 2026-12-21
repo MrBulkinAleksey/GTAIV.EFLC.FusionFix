@@ -2745,6 +2745,14 @@ export namespace RageDirect3DDevice9
         return SUCCEEDED(result);
     }
 
+    bool SetPixelConstantsBoth(IDirect3DDevice9* device, UINT first, const float* data, UINT count)
+    {
+        const HRESULT result = device->SetPixelShaderConstantF(first, data, count);
+        if (auto real = RealDevice(device); real != device)
+            return SUCCEEDED(real->SetPixelShaderConstantF(first, data, count));
+        return SUCCEEDED(result);
+    }
+
     bool SetSamplerStateBoth(IDirect3DDevice9* device, DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD value)
     {
         const HRESULT result = device->SetSamplerState(sampler, type, value);
