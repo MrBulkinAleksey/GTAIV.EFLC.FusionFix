@@ -169,15 +169,20 @@ namespace
         return Win32FrameClock::Milliseconds(FrameQpc());
     }
 
+    bool PreparationExpired(int64_t start)
+    {
+        return RenderScene::FrameExpired(start,FrameQpc(),Win32FrameClock::Frequency());
+    }
+
     struct CpuInterval
     {
         double total{}, peak{};
         unsigned samples{};
 
-        void Record(const char* label, double start)
+        void Record(const char* label, int64_t start)
         {
             if (!start) return;
-            const double ms = ClockMs() - start;
+            const double ms = Win32FrameClock::Milliseconds(FrameQpc() - start);
             total += ms;
             peak = std::max(peak, ms);
             if (++samples >= 300)
@@ -970,6 +975,7 @@ namespace
         IDXGISwapChain4* amdSwapChain = nullptr;    // the reference is the Display's
         ID3D12Resource* swapChainHudLess = nullptr; // configured for the frame it generates, moved into the read state there
         bool swapChainReset = false;
+        int64_t swapChainPreparedAt = 0;
         float swapChainPeakNits = 0.0f;
         bool swapChainEnabled = false;              // generating, as configured last
         std::atomic<uint32_t> callbackOk{0}, callbackReset{0}, callbackFailed{0};
@@ -1204,7 +1210,9 @@ namespace
             auto& f = *static_cast<FSR*>(user);
             // The child swap chain does not inherit the game's HDR metadata.
             RenderScene::DX12::SetFrameGenColor(*params, f.swapChainPeakNits > 0.0f, f.swapChainPeakNits);
-            params->reset = params->reset || f.swapChainReset;
+            // The swap chain can block on latency or an allocator after the
+            // game submits. Make the final decision when recording the SDK work.
+            params->reset = params->reset || f.swapChainReset || PreparationExpired(f.swapChainPreparedAt);
             f.swapChainReset = false;
             auto cmd = static_cast<ID3D12GraphicsCommandList*>(params->commandList);
             D3D12_RESOURCE_BARRIER barrier{};
@@ -1281,9 +1289,10 @@ namespace
             return swapChain;
         }
 
-        void SetSwapChainFrame(bool reset, float peakNits)
+        void SetSwapChainFrame(bool reset, float peakNits, int64_t prepared)
         {
             swapChainReset = reset;
+            swapChainPreparedAt = prepared;
             swapChainPeakNits = peakNits;
         }
 
@@ -1314,6 +1323,7 @@ namespace
             }
             swapChainHudLess = nullptr;
             swapChainEnabled = swapChainReset = false;
+            swapChainPreparedAt = 0;
             swapChainPeakNits = 0.0f;
             callbackRejected = false;
             return detached;
@@ -1328,6 +1338,7 @@ namespace
             amdSwapChain = nullptr;
             swapChainHudLess = nullptr;
             swapChainEnabled = swapChainReset = false;
+            swapChainPreparedAt = 0;
             swapChainPeakNits = 0.0f;
             callbackRejected = false;
             TakeCallbackCounts();
@@ -1430,7 +1441,7 @@ namespace
             uint64_t presentValue = 0;      // on the present fence once both are free
             uint64_t generatedValue = 0;    // Generate of the frame on generatedFence, 0 without
             uint32_t visibility = 0;        // Hide invalidates all jobs posted before it
-            double preparedAt = 0.0;
+            int64_t preparedAt = 0;
             bool reset = false;
             bool showGenerated = false;     // the generated frame is shown first
             uint32_t syncInterval = 1;
@@ -1459,7 +1470,7 @@ namespace
         // Logged every 300 frames
         struct Stats
         {
-            uint32_t frames = 0, generated = 0, cut = 0, amdRequested = 0;
+            uint32_t frames = 0, generated = 0, expired = 0, cut = 0, amdRequested = 0;
             double presentMs = 0.0, presentMax = 0.0, latencyMs = 0.0, gapMs = 0.0, aimMs = 0.0;
         } stats;
 
@@ -1552,11 +1563,9 @@ namespace
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
 
-        // source into the next back buffer once waitFence reaches waitValue, then presented; signalFence reaches
-        // signalValue after the copy. A null waitFence means the preceding
-        // copy on this queue already waited for the same frame.
-        uint64_t Show(const Job& job, ID3D12Resource* source, ID3D12Fence* waitFence, uint64_t waitValue,
-            ID3D12Fence* signalFence, uint64_t signalValue)
+        // Acquire once per Present. Select the image after both waits so a
+        // stale interpolation can yield its slot to the rendered frame.
+        void AcquireSlot()
         {
             if (latency)
             {
@@ -1566,6 +1575,14 @@ namespace
             }
             allocatorIndex = (allocatorIndex + 1) % Lists;
             WaitLocal(allocatorValues[allocatorIndex], 1000);
+        }
+
+        // source into the next back buffer once waitFence reaches waitValue, then presented; signalFence reaches
+        // signalValue after the copy. A null waitFence means the preceding
+        // copy on this queue already waited for the same frame.
+        uint64_t Show(const Job& job, ID3D12Resource* source, ID3D12Fence* waitFence, uint64_t waitValue,
+            ID3D12Fence* signalFence, uint64_t signalValue)
+        {
             RequireGpu(SUCCEEDED(allocators[allocatorIndex]->Reset()) &&
                 SUCCEEDED(list->Reset(allocators[allocatorIndex].Get(), nullptr)), "present allocator");
 
@@ -1645,7 +1662,15 @@ namespace
             cadence.Advance(job.arrived.QuadPart,Win32FrameClock::Frequency(),job.reset);
             const double frameMs = cadence.milliseconds;
             untilShow.Record("Prepare to display processing", job.preparedAt);
-            if (job.showGenerated && generatedTexture && frameMs > 0.0)
+            AcquireSlot();
+            const bool interpolate = job.showGenerated && generatedTexture && frameMs > 0.0;
+            const bool expired = interpolate && PreparationExpired(job.preparedAt);
+            if (expired)
+            {
+                ++stats.expired;
+                cadence = {};
+            }
+            if (interpolate && !expired)
             {
                 const auto copied = Show(job, generatedTexture, readyFence, readyValue, nullptr, 0);
                 // Even on failure the copy has been submitted after Generate.
@@ -1688,6 +1713,7 @@ namespace
                     RequireGpu(SUCCEEDED(queue->Signal(presentFence, job.presentValue)), "release hidden frame");
                     return;
                 }
+                AcquireSlot();
                 Show(job, presentTexture, nullptr, 0, presentFence, job.presentValue);
             }
             else
@@ -1696,9 +1722,9 @@ namespace
             if (++stats.frames >= 300)
             {
                 auto& s = stats;
-                Log("Present over %u frames (%.2f ms each, sync interval %u): %u generated frames shown, the rendered one %.2f ms after them "
+                Log("Present over %u frames (%.2f ms each, sync interval %u): %u generated frames shown (%u expired), the rendered one %.2f ms after them "
                     "(aimed at %.2f, %u cut short by the next frame); Present %.3f ms of the CPU on average (%.3f at most), "
-                    "the latency wait %.3f ms", s.frames, frameMs, job.syncInterval, s.generated, s.generated ? s.gapMs / s.generated : 0.0,
+                    "the latency wait %.3f ms", s.frames, frameMs, job.syncInterval, s.generated, s.expired, s.generated ? s.gapMs / s.generated : 0.0,
                     s.generated ? s.aimMs / s.generated : 0.0, s.cut, s.presentMs / (s.frames + s.generated), s.presentMax,
                     s.latencyMs / (s.frames + s.generated));
                 s = {};
@@ -1727,6 +1753,7 @@ namespace
             job.visibility = visibility.load();
             FollowParent();
             untilShow.Record("Prepare to AMD display processing", job.preparedAt);
+            AcquireSlot();
             Show(job, presentTexture, inputFence, job.inputValue, presentFence, job.presentValue);
             stats.amdRequested += generated;
             if (++stats.frames >= 300)
@@ -2580,7 +2607,7 @@ namespace
                 generationStats.prepareResets += preparation.reset;
             }
             else preparation.Finish(false);
-            preparedAt = preparation.ready ? ClockMs() : 0.0;
+            preparedAt = preparation.ready ? FrameQpc() : 0;
             RenderScene::DX12::TransitionCompute(cmd, false, frame.motion, frame.mask, frame.composition,
                 native ? nullptr : frame.litColor);
             transitionFrame(false);
@@ -2679,7 +2706,7 @@ namespace
         }
 
         CpuInterval untilGenerate, untilPresent;
-        double preparedAt = 0.0;
+        int64_t preparedAt = 0;
         RenderScene::FramePreparation preparation;
 
         // What the frame generation was asked, logged every 300 Generate requests
@@ -2825,7 +2852,7 @@ namespace
             auto& shared = *connection.shared;
             bool generate = shared.PresentGenerate && prepared;
             const bool hdr = (flags & Protocol::ConfigureFlags::HighDynamicRange) != 0;
-            fsr.SetSwapChainFrame(job.reset, generate && hdr ? shared.MaxLuminance : 0.0f);
+            fsr.SetSwapChainFrame(job.reset, generate && hdr ? shared.MaxLuminance : 0.0f, job.preparedAt);
             using T = Protocol::Texture;
             auto* hud = generate ? device.Texture(T::HudLess) : nullptr;
             bool configured = fsr.ConfigureGeneration(generate, shared.FrameId, hud);

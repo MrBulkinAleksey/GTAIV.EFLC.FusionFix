@@ -6,13 +6,18 @@
 
 namespace RenderScene
 {
-    // Use the same discontinuity threshold for the camera, SDK preparation
-    // and both presentation paths. Subtract ticks before converting to double.
+    // A quarter second breaks continuity. A pair checked on the same
+    // tick is fresh, even though it cannot yield an interval for pacing.
+    // Compare integer deltas first, including clocks not divisible by four.
+    constexpr bool FrameExpired(int64_t start, int64_t now, int64_t frequency)
+    {
+        return start <= 0 || now < start || frequency <= 0 || now - start > (frequency - 1) / 4;
+    }
+
     inline double FrameIntervalMs(int64_t start, int64_t now, int64_t frequency)
     {
-        if (start <= 0 || now <= start || frequency <= 0) return 0.0;
-        const double elapsed = double(now - start) * 1000.0 / double(frequency);
-        return elapsed < 250.0 ? elapsed : 0.0;
+        if (FrameExpired(start, now, frequency)) return 0.0;
+        return double(now - start) * 1000.0 / double(frequency);
     }
 
     // A cut seeds the clock with the current rendered frame. The first

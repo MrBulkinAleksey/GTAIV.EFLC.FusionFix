@@ -102,6 +102,15 @@ TEST(deferred_pairs_expire_against_their_original_frame_even_on_late_retry)
 {
     const int64_t start = int64_t(1) << 55;
     const int64_t frequency = 10000000;
+    CHECK(!RS::FrameExpired(start, start, frequency));
+    CHECK(RS::FrameIntervalMs(start, start, frequency) == 0.0);
+    CHECK(!RS::FrameExpired(start, start + 2499999, frequency));
+    CHECK(RS::FrameExpired(start, start + 2500000, frequency));
+    CHECK(RS::FrameExpired(start, start - 1, frequency));
+    CHECK(RS::FrameExpired(0, 0, frequency));
+    CHECK(RS::FrameExpired(start, start, 0));
+    CHECK(!RS::FrameExpired(start, start + 250, 1001));
+    CHECK(RS::FrameExpired(start, start + 251, 1001));
     CHECK(RS::FrameIntervalMs(start, start + 2499999, frequency) > 0.0);
     CHECK(RS::FrameIntervalMs(start, start + 2500000, frequency) == 0.0);
     CHECK(RS::FrameIntervalMs(start, start - 1, frequency) == 0.0);

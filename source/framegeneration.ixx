@@ -790,7 +790,7 @@ namespace
     // observed the pause. Taking a generated texture can itself stall.
     bool ExpirePair(int64_t start)
     {
-        if (RenderScene::FrameIntervalMs(start, Now().QuadPart, Win32FrameClock::Frequency()) > 0.0) return false;
+        if (!RenderScene::FrameExpired(start, Now().QuadPart, Win32FrameClock::Frequency())) return false;
         ResetPacing();
         FusionFix::bFrameGenerationPresenting = false;
         return true;
