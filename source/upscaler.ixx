@@ -312,7 +312,7 @@ namespace
     }
 
     // The helper duplicated its handles into this process, they are closed once imported or not
-    void CloseSharedHandles(Protocol::Shared& shared)
+    void CloseSharedHandles(Protocol::Shared& shared, bool localFences = true)
     {
         for (auto& handle : shared.TextureHandles)
         {
@@ -320,6 +320,9 @@ namespace
                 CloseHandle(reinterpret_cast<HANDLE>(handle));
             handle = 0;
         }
+        // A Wine helper can exit before it consumes the game-exported
+        // semaphores. Those values belong to the other process.
+        if (!localFences) return;
         for (auto handle : { &shared.InputFenceHandle, &shared.OutputFenceHandle, &shared.PresentFenceHandle })
         {
             if (*handle)
@@ -390,7 +393,8 @@ namespace
         // Null checks all work before releasing imports. A specific frame
         // target can retire while unrelated scene copies are still running.
         virtual bool CopiesComplete(IDirect3DResource9* targetTexture = nullptr) = 0;
-        virtual void ReleaseImports() = 0;
+        // Nonblocking. Reconfiguration must not overwrite live imports.
+        virtual bool ReleaseImports() = 0;
         // Game textures -> shared textures, then the input fence reaches signalValue. Null inputs are skipped, a texture
         // given twice is copied from once into both. waitValue: of the present fence, the helper done with the textures
         // before (the frame it presented); 0 for none. activeW/activeH: the render size of this frame's inputs, copied
@@ -764,20 +768,17 @@ namespace
             if (deviceLost) return false;
             for (auto& s : slots)
             {
-                if (!s.submitted || (targetTexture && !s.trackedCopies.Uses(targetTexture))) continue;
-                const auto result = vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, 0);
-                if (result == VK_TIMEOUT || !CopyOk(result, "vkWaitForFences (retire)")) return false;
+                if (targetTexture && !s.trackedCopies.Uses(targetTexture)) continue;
+                if (!Acquire(s, false)) return false;
             }
             return true;
         }
 
-        void ReleaseImports() override
+        bool ReleaseImports() override
         {
-            // Nothing may still be using the images: wait for the last submissions
-            for (auto& s : slots)
-            {
-                if (!Acquire(s)) return;
-            }
+            // Retire each completed slot once. A pending slot keeps the
+            // entire import set alive until the next render-thread poll.
+            if (!CopiesComplete(nullptr)) return false;
             for (auto& image : images)
             {
                 if (image.image)
@@ -792,6 +793,7 @@ namespace
             width = height = outputWidth = outputHeight = 0;
             frameGeneration = false;
             eightBitFrames = false;
+            return true;
         }
 
         // Windows: a D3D12 resource handle. Wine: the same as an opaque handle, which is what vkd3d-proton exports
@@ -1071,14 +1073,15 @@ namespace
             }
         }
 
-        bool Acquire(Slot& s)
+        bool Acquire(Slot& s, bool wait = true)
         {
             if (deviceLost) return false;
             if (!s.submitted) return true;
             {
                 Timing::Scope timed(Upscaler::TimingPart::FenceWait);
-                if (!CopyOk(vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, 2000000000ull), "vkWaitForFences"))
-                    return false;
+                const auto result = vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, wait ? 2000000000ull : 0ull);
+                if (!wait && result == VK_TIMEOUT) return false;
+                if (!CopyOk(result, "vkWaitForFences")) return false;
             }
             if (!CopyOk(vk.vkResetFences(device, 1, &s.fence), "vkResetFences")) return false;
             ReadCopyTiming(s);
@@ -1405,11 +1408,21 @@ namespace
         {
             Timing::Scope timed(Upscaler::TimingPart::FenceWait);
             if (value == UINT64_MAX) return false;
-            if (fence->GetCompletedValue() < value &&
-                (FAILED(fence->SetEventOnCompletion(value, event)) || WaitForSingleObject(event, 2000) != WAIT_OBJECT_0))
-                return false;
             auto completed = fence->GetCompletedValue();
-            return completed != UINT64_MAX && completed >= value;
+            if (completed >= value) return completed != UINT64_MAX;
+            if (FAILED(fence->SetEventOnCompletion(value, event))) return false;
+            // A wait that timed out can still signal this auto-reset event
+            // later. The requested fence value is the completion condition.
+            const auto deadline = GetTickCount64() + 2000;
+            for (;;)
+            {
+                const auto now = GetTickCount64();
+                if (now >= deadline) return false;
+                const auto wait = WaitForSingleObject(event, static_cast<DWORD>(deadline - now));
+                completed = fence->GetCompletedValue();
+                if (completed >= value) return completed != UINT64_MAX;
+                if (wait != WAIT_OBJECT_0) return false;
+            }
         }
 
         bool Acquire(Slot& s)
@@ -1476,9 +1489,9 @@ namespace
             return true;
         }
 
-        void ReleaseImports() override
+        bool ReleaseImports() override
         {
-            if (!WaitFor(fenceValue)) return;
+            if (!CopiesComplete(nullptr)) return false;
             for (auto& s : slots)
                 if (s.flush) { s.flush->Release(); s.flush = nullptr; }
             for (auto& image : images)
@@ -1496,6 +1509,7 @@ namespace
             width = height = outputWidth = outputHeight = 0;
             frameGeneration = false;
             eightBitFrames = false;
+            return true;
         }
 
         bool Import(Protocol::Shared& shared, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh) override
@@ -1921,16 +1935,19 @@ namespace
         frameGenerationAvailable = false;
         ++generation;
         helper.Stop(true);
+        helper.Close();
     }
 
     // The helper exited while it worked: it is started again, a few times, and the upscaler stays offered meanwhile.
     // Without this the choice vanished from the menu until the game was restarted.
     void Lost()
     {
+        // The process has exited. Any handles already duplicated by a
+        // partial Configure still belong to the game, even without a reply.
+        if (configuring && helper.shared) CloseSharedHandles(*helper.shared, !bridge->wine);
         configuring = draining = false;
-        // The helper has exited. Release any queue wait before retiring its imported resources.
         bridge->SignalFromCpu(fenceValue);
-        if (!bridge->CopiesComplete())
+        if (!bridge->ReleaseImports())
         {
             state = State::Retiring;
             return;
@@ -1977,7 +1994,6 @@ namespace
         // The next process truncates its log. Retain the last failed session.
         if (helper.shared)
             MoveFileExW(helper.shared->LogPath, FusionLog::PathFor("UpscalerHelperPrevious").c_str(), MOVEFILE_REPLACE_EXISTING);
-        bridge->ReleaseImports();
         helper.Stop(false);
         helper.Close();
         if (dxvkBridge.deviceLost)
@@ -2199,9 +2215,7 @@ namespace
     // on the render thread for the remaining GPU copies.
     bool PrepareConfiguration()
     {
-        if (!bridge->CopiesComplete()) return false;
-        bridge->ReleaseImports();
-        if (dxvkBridge.deviceLost) return false;
+        if (!bridge->ReleaseImports()) return false;
         fenceValue = presentedValue = 0;
         preparedFrameId = generatedFrameId = generatedValue = 0;
         presentWindow = nullptr;
@@ -2483,6 +2497,7 @@ export namespace Upscaler
             {
                 Log("The helper could not be started: error %lu", GetLastError());
                 helper.Stop(false);
+                helper.Close();
                 return;
             }
             state = State::Starting;
