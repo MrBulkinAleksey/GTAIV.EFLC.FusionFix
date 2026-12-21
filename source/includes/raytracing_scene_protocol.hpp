@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cwchar>
+#include "d3d9_raster.hpp"
 #include "renderer/scene.hpp"
 
 // GTA IV shared-memory transport. Other producers submit RenderScene::Packet directly.
@@ -16,8 +17,8 @@ namespace RayTracingSceneProtocol
     {
         for (int axis = 0; axis < 2; ++axis)
         {
-            frame.Jitter[axis] = current[axis] + 0.5f;
-            frame.PreviousJitter[axis] = previous[axis] + 0.5f;
+            frame.Jitter[axis] = GtaIV::D3D9Raster::Offset(current[axis]);
+            frame.PreviousJitter[axis] = GtaIV::D3D9Raster::Offset(previous[axis]);
         }
     }
 

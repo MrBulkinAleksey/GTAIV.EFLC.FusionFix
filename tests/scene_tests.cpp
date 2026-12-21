@@ -2394,6 +2394,32 @@ TEST(scene_height_lists_and_receiver_bounds)
     CHECK(volume.Reaches(eye,1.f));
 }
 
+TEST(d3d9_texture_projection_and_dxr_agree_at_full_and_half_resolution)
+{
+    using Raster = GtaIV::D3D9Raster;
+    for (const int width : { 1280, 1919, 1920 })
+    {
+        const int height = width == 1280 ? 800 : 1080;
+        const Raster raster(width, height);
+        for (const float jitter : { -0.375f, 0.f, 0.25f })
+        {
+            // A point projects to window (320,180) before jitter.
+            const float dxrU = (320.f + Raster::Offset(jitter)) / width;
+            const float dxrV = (180.f + Raster::Offset(jitter)) / height;
+            const float u = (320.f + jitter) / width + 0.5f * raster.x;
+            const float v = (180.f + jitter) / height - 0.5f * raster.y;
+            CHECK(std::abs(u - dxrU) < 1e-7f);
+            CHECK(std::abs(v - dxrV) < 1e-7f);
+            // The storefront shader projects into a half-size texture
+            // using normalized offsets in full-resolution render pixels.
+            const float glassU = 320.f / width + Raster::OffsetUV(jitter, width);
+            const float glassV = 180.f / height + Raster::OffsetUV(jitter, height);
+            CHECK(std::abs(glassU - dxrU) < 1e-7f);
+            CHECK(std::abs(glassV - dxrV) < 1e-7f);
+        }
+    }
+}
+
 TEST(d3d9_receivers_follow_the_depth_sample_at_grazing_angles)
 {
     auto frame = std::make_unique<RS::FrameData>();

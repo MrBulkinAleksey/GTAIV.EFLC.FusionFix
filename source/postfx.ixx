@@ -2798,7 +2798,7 @@ public:
         SetPixelConstantsBoth(pDevice, 204, tint, 1);
     }
 
-    // c169-c173 in zzz_dxr_storefronts.patch: frame stamp, previous clip X/Y/W, jitter/blend/near plane.
+    // c169-c173 in zzz_dxr_storefronts.patch: frame stamp, previous clip X/Y/W, raster offset/blend/near plane.
     static constexpr DWORD kStorefrontReflectionRegister = 169;
     // Lighting releases s8 before glass, while forward draws can bind their depth texture to s12.
     static constexpr DWORD kStorefrontReflectionSampler = 8;
@@ -2821,7 +2821,8 @@ public:
             { vp._11, vp._21, vp._31, vp._41 },
             { vp._12, vp._22, vp._32, vp._42 },
             { vp._14, vp._24, vp._34, vp._44 },
-            { previous.JitterPixels[0] / previous.Width, previous.JitterPixels[1] / previous.Height, R.fRTGlassBlend, previous.Near }
+            { GtaIV::D3D9Raster::OffsetUV(previous.JitterPixels[0], previous.Width),
+              GtaIV::D3D9Raster::OffsetUV(previous.JitterPixels[1], previous.Height), R.fRTGlassBlend, previous.Near }
         };
         // The last register enables the shader. Publish it only after
         // the texture is readable and roll back partial bindings on failure.
