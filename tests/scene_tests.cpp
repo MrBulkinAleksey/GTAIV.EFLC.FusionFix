@@ -732,6 +732,46 @@ TEST(adaptive_reflection_contrast_uses_a_distinct_neighbour_at_the_border)
         }
 }
 
+TEST(inactive_reflection_tiles_clear_both_histories_before_skipping_stores)
+{
+    using namespace DxrReflections;
+    for (bool trackAge : {false,true})
+    {
+        unsigned word = 0u;
+        // Cross the frame stamp wrap while the tile is empty.
+        unsigned frame = 0x003ffffeu;
+        for (unsigned empty = 0; empty < 5; ++empty, ++frame)
+        {
+            const unsigned prior = PreviousTileState(word,frame);
+            CHECK(ClearedTileHistories(prior) == (empty < 2u ? empty : 2u));
+            word = NextTileState(prior,frame,0u,trackAge,true);
+            CHECK((word & 255u) == 0u);
+        }
+        CHECK(PreviousTileState(word,frame + 1u) == 0u);
+        // An active tile must invalidate both clears even with age tracking off.
+        word = NextTileState(PreviousTileState(word,frame),frame,1u,trackAge,true);
+        CHECK(ClearedTileHistories(PreviousTileState(word,frame + 1u)) == 0u);
+        CHECK((word & 255u) == (trackAge ? 1u : 0u));
+    }
+}
+
+TEST(reflection_tile_age_and_coarse_flag_are_independent_of_idle_clears)
+{
+    using namespace DxrReflections;
+    unsigned word = NextTileState(0u,0u,0u,true,true);
+    for (unsigned frame = 1u; frame <= 132u; ++frame)
+    {
+        word = NextTileState(PreviousTileState(word,frame),frame,1u,true,true);
+        CHECK((word & 127u) == (frame < 127u ? frame : 127u));
+        CHECK(bool(word & 128u) == (frame >= 6u));
+        CHECK(ClearedTileHistories(PreviousTileState(word,frame + 1u)) == 0u);
+    }
+    const unsigned prior = PreviousTileState(word,133u);
+    CHECK((NextTileState(prior,133u,5u,true,true) & 255u) == 127u);
+    CHECK((NextTileState(prior,133u,1u,true,false) & 255u) == 127u);
+    CHECK((NextTileState(prior,133u,3u,true,true) & 255u) == 0u);
+}
+
 TEST(indirect_tiles_cover_the_list_without_padding_small_dispatches)
 {
     using namespace DxrReflections;

@@ -57,7 +57,7 @@ uint AgeAddress(uint2 tile)
     return WORK_LIST_HEADER + grid.x * grid.y + tile.y * grid.x + tile.x;
 }
 
-groupshared uint occupied;
+groupshared uint occupied, priorTileState;
 groupshared float ssrTile[36];
 bool SharedSsrSkip(uint2 p)
 {
@@ -88,7 +88,13 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
     const bool reflections = (flags & FlagReflections) != 0u;
     const bool sharedMask = reflections && (flags & FlagHasSsrMask) && !(qualityFlags & DisableSsrCoverage);
     // Keep the frame stamp tile even with zero receivers.
-    if (reflections && lane == 0u) occupied = all(group.xy == 0u) ? 1u : 0u;
+    if (reflections && lane == 0u)
+    {
+        occupied = all(group.xy == 0u) ? 1u : 0u;
+        priorTileState = 0u;
+        [branch] if ((flags & FlagTiles) && (flags & FlagHistoryValid))
+            priorTileState = PreviousTileState(workList[AgeAddress(group.xy)],frame);
+    }
     if (sharedMask)
     {
         if (lane < 36u)
@@ -146,15 +152,11 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
     uint waveFlags = WaveActiveBitOr(tileFlags);
     if (WaveIsFirstLane() && waveFlags) InterlockedOr(occupied,waveFlags);
     GroupMemoryBarrierWithGroupSync();
-    if (lane == 0 && ((flags & FlagAdaptive) || budgetPressure > 0.0))
+    if (lane == 0u)
     {
-        const uint address = AgeAddress(group.xy);
-        const uint old = (flags & FlagHistoryValid) ? workList[address] : 0u;
-        const uint age = (old >> 8u) == ((frame - 1u) & 0x00ffffffu) ? old & 127u : 0u;
-        uint nextAge = (occupied & 3u) == 1u ? min(127u,age+1u) : 0u;
-        uint coarse = occupied == 1u && nextAge >= 6u && (flags & FlagAdaptive) &&
-            !(qualityFlags & DisableSparseSampling) ? 128u : 0u;
-        workList[address] = (frame << 8u) | nextAge | coarse;
+        const bool trackAge = (flags & FlagAdaptive) || budgetPressure > 0.0;
+        const bool allowCoarse = (flags & FlagAdaptive) && !(qualityFlags & DisableSparseSampling);
+        workList[AgeAddress(group.xy)] = NextTileState(priorTileState,frame,occupied,trackAge,allowCoarse);
     }
     if (occupied & 1u)
     {
@@ -167,15 +169,21 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
     }
     else if (inside)
     {
-        // Neighbours still sample these borders. Clear only the destination history.
+        // The shared output belongs to the host. Internal textures persist
+        // until a resize. Clear the guide and motion on entry, then clear
+        // each alternating history destination once for neighbouring taps.
         outputReflection[p] = 0.0;
-        // Fill rejects these taps by zero depth regardless of the motion
-        // tag. Initialise on a cut and clear for full-screen motion consumers.
-        if (!(flags & FlagHistoryValid) || (flags & FlagEnhancedInputs))
+        const uint cleared = ClearedTileHistories(priorTileState);
+        [branch] if (!cleared)
+        {
             reflectionMotion[p] = 0.0;
-        reflectionGuide[p] = 0.0;
-        currentReflectionColor[p] = 0.0;
-        currentReflectionGeometry[p] = 0.0;
+            reflectionGuide[p] = 0.0;
+        }
+        [branch] if (cleared < 2u)
+        {
+            currentReflectionColor[p] = 0.0;
+            currentReflectionGeometry[p] = 0.0;
+        }
     }
 }
 

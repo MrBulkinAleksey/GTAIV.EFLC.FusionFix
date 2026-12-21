@@ -110,6 +110,32 @@ DXR_SHARED DXR_UINT TileListIndex(DXR_UINT groupX, DXR_UINT groupY)
     return groupY * TileRowPitch + groupX;
 }
 
+// The low byte retains the age and coarse flag used by Trace. Two
+// more bits count consecutive clears, one for each history destination.
+// Never reuse the count across a cut, missing dispatch or resize.
+DXR_SHARED DXR_UINT PreviousTileState(DXR_UINT word, DXR_UINT frameIndex)
+{
+    return (word >> 10u) == ((frameIndex - 1u) & 0x003fffffu) ? word & 1023u : 0u;
+}
+
+DXR_SHARED DXR_UINT ClearedTileHistories(DXR_UINT prior)
+{
+    return prior >> 8u;
+}
+
+DXR_SHARED DXR_UINT NextTileState(DXR_UINT prior, DXR_UINT frameIndex, DXR_UINT occupiedFlags,
+    bool trackAge, bool allowCoarse)
+{
+    DXR_UINT stamp = frameIndex << 10u;
+    if (!(occupiedFlags & 1u))
+        return stamp | ((ClearedTileHistories(prior) ? 2u : 1u) << 8u);
+    if (!trackAge || (occupiedFlags & 3u) != 1u) return stamp;
+    DXR_UINT age = prior & 127u;
+    if (age < 127u) ++age;
+    DXR_UINT coarse = occupiedFlags == 1u && age >= 6u && allowCoarse ? 128u : 0u;
+    return stamp | age | coarse;
+}
+
 // Enumerate only the border of an 8x8 tile. Full rows above and below
 // the tile precede the left and right strips alongside its eight rows.
 struct TileBorderTap

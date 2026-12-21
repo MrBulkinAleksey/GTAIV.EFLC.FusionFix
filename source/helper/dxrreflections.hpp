@@ -276,7 +276,7 @@ namespace DxrReflections
             timingSamples = profiles = budgetSamples = 0;
             budgetSum = pressure = target = 0;
             activeWidth = activeHeight = 0;
-            previousGlass = lastPressure = lastFeedback = false;
+            previousGlass = lastFeedback = false;
             psoTrace.Reset();
             psoSorted.Reset();
             tracePlan = {};
@@ -745,9 +745,8 @@ namespace DxrReflections
                 }
                 const float sharedPressure = frame->EffectPressure;
                 cb.budgetPressure = (std::max)(pressure, sharedPressure);
-                // Adaptive tiles already have a valid age when pressure first rises.
-                if (tiled && !(cb.flags & F::Adaptive) && cb.budgetPressure > 0 && !lastPressure)
-                    cb.flags &= ~F::HistoryValid;
+                // Classify stamps every tiled frame, even at zero pressure.
+                // Starting age tracking no longer invalidates all histories.
                 const bool reuse = (cb.flags & Protocol::ReflectionFlags::Adaptive) || cb.budgetPressure > 0;
                 auto quantize = [](float x) { return std::isfinite(x) ? uint32_t(int(std::clamp(x, -10000.f, 10000.f) * 32.f)) : 0u; };
                 cb.qualityFlags = frame->Fx.Paint.DisabledQuality;
@@ -1591,7 +1590,6 @@ namespace DxrReflections
                 std::memcpy(waterForward, cb.worldToClip[3], sizeof(waterForward));
                 lastSampling = sampling;
                 previousLightingPressure = cb.budgetPressure;
-                lastPressure = cb.budgetPressure > 0;
                 lastFeedback = extras.guideFeedback != 0;
                 lastLightingEpoch = cb.cacheEpoch;
                 haveCellKeys = trackCells;
@@ -1716,7 +1714,7 @@ namespace DxrReflections
         unsigned budgetSamples = 0;
         float pressure = 0, target = 0;
         float previousLightingPressure = 1.f;
-        bool lastPressure = false, lastFeedback = false;
+        bool lastFeedback = false;
         ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass, psoResolve;
         ComPtr<ID3D12PipelineState> psoSunShadows, psoLocalShadows;
         ComPtr<ID3D12PipelineState> psoDiffuseHits, psoShadeLighting, psoNoBounce;

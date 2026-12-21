@@ -459,7 +459,7 @@ Compare `DXR TLAS decisions` with `DXR TLAS packing` on a streaming route. The p
 
 Half-resolution lighting, shadow and water history use the previous frame's rotated sample positions. Reprojection rejects pixels outside the active image before mapping to the nearest valid grid edge. With odd dimensions the final pair of centres can be just one pixel apart. The nearest and bilinear lighting reads share that coordinate.
 
-In a capture, compare two consecutive frames with tiled DXR reflections enabled. The helper binds previous colour and geometry at u2 and u4 and the current pair at u3 and u5. The resources exchange roles each frame. Inactive tiles clear only the current pair. Check for alternating brightness as a reflective object enters an empty tile and after a camera cut.
+In a capture, compare two consecutive frames with tiled DXR reflections enabled. The helper binds previous colour and geometry at u2 and u4 and the current pair at u3 and u5. The resources exchange roles each frame. The first inactive frame clears the guide, motion and current pair. The second clears the other pair. Further inactive frames clear just the shared output. A camera cut, resize, gap or renewed activity restarts this sequence. Check for alternating brightness as a reflective object enters an empty tile and after a camera cut.
 
 Pan slowly across a bright window at each screen edge. Reflection, glass, layer and lighting history require both the unjittered projection and the previous raster lookup to stay inside the active image. A sample just beyond the edge cannot become valid again through jitter.
 
