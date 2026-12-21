@@ -96,6 +96,21 @@ TEST(cascade_reuse_checks_the_far_edge_even_when_the_centre_matches)
     CHECK(!drawn.Fits(current, camera, 256, 2048, texels, depth));
 }
 
+TEST(deferred_pairs_expire_against_their_original_frame_even_on_late_retry)
+{
+    const int64_t start = int64_t(1) << 55;
+    const int64_t frequency = 10000000;
+    CHECK(RS::FrameIntervalMs(start, start + 2499999, frequency) > 0.0);
+    CHECK(RS::FrameIntervalMs(start, start + 2500000, frequency) == 0.0);
+    CHECK(RS::FrameIntervalMs(start, start - 1, frequency) == 0.0);
+    CHECK(RS::FrameIntervalMs(0, 100, frequency) == 0.0);
+    CHECK(RS::FrameIntervalMs(start, start + 1, 0) == 0.0);
+    RS::PresentationCadence cadence{start, 16.0};
+    cadence.Advance(start + 2400000, frequency);
+    CHECK(RS::FrameIntervalMs(cadence.last, start + 2600000, frequency) == 20.0);
+    CHECK(RS::FrameIntervalMs(start, start + 2600000, frequency) == 0.0);
+}
+
 TEST(presentation_cadence_restarts_after_a_cut_pause_or_invalid_interval)
 {
     RS::PresentationCadence timing;

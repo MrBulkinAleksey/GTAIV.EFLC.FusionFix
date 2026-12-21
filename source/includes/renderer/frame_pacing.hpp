@@ -6,6 +6,15 @@
 
 namespace RenderScene
 {
+    // Use the same discontinuity threshold for the camera, SDK preparation
+    // and both presentation paths. Subtract ticks before converting to double.
+    inline double FrameIntervalMs(int64_t start, int64_t now, int64_t frequency)
+    {
+        if (start <= 0 || now <= start || frequency <= 0) return 0.0;
+        const double elapsed = double(now - start) * 1000.0 / double(frequency);
+        return elapsed < 250.0 ? elapsed : 0.0;
+    }
+
     // A cut seeds the clock with the current rendered frame. The first
     // usable interval after a gap must not contain any time spent paused.
     struct PresentationCadence
@@ -15,10 +24,9 @@ namespace RenderScene
 
         void Advance(int64_t now, int64_t frequency, bool reset = false)
         {
-            const double elapsed = !reset && last > 0 && now > last && frequency > 0 ?
-                double(now - last) * 1000.0 / double(frequency) : 0.0;
+            const double elapsed = reset ? 0.0 : FrameIntervalMs(last, now, frequency);
             last = now;
-            if (!(elapsed > 0.0 && elapsed < 250.0)) milliseconds = 0.0;
+            if (!elapsed) milliseconds = 0.0;
             else if (milliseconds > 0.0) milliseconds += (elapsed - milliseconds) * 0.1;
             else milliseconds = elapsed;
         }

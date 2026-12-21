@@ -172,6 +172,7 @@ namespace
     bool bSkipPresent = false;
     bool bDeferredFlow = false;             // the waiting frames came from the deferred flow
     LARGE_INTEGER PendingGeneratedDue{};
+    int64_t pendingSince = 0; // the original pair's timestamp, even during a late retry
 
     // Logs the order the frames go in whenever it changes
     void LogFlow(bool deferred)
@@ -791,12 +792,24 @@ namespace
         return PresentOutcome::Shown;
     }
 
+    // A draw can present the previous pair before OnBeforePresent has
+    // observed the pause. Taking a generated texture can itself stall.
+    bool ExpirePair(int64_t start)
+    {
+        if (RenderScene::FrameIntervalMs(start, Now().QuadPart, Frequency.QuadPart) > 0.0) return false;
+        ResetPacing();
+        FusionFix::bFrameGenerationPresenting = false;
+        return true;
+    }
+
     void PresentFrame(IDirect3DDevice9* device, bool late, bool generated)
     {
+        if (ExpirePair(pendingSince)) return;
         if (generated && !bGeneratedTaken)
         {
             // A retry uses the same copy. TakeGenerated consumes the fence value.
             bGeneratedTaken = Upscaler::TakeGenerated(GeneratedRT.texture);
+            if (ExpirePair(pendingSince)) return;
             if (!bGeneratedTaken)
             {
                 LogOnce(9, "A generated frame could not be taken from the helper: the rendered frame goes alone");
@@ -1350,13 +1363,14 @@ namespace
             const bool measurePair = compare && comparison.Consecutive(FrameNumber) && !Upscaler::WasGenerateReset();
             const bool take = posted && !deferred && (show || measurePair);
             const bool taken = take && Upscaler::TakeGenerated(GeneratedRT.texture, true);
-            const bool waiting = deferred && paced;
+            const bool fresh = !paced || !ExpirePair(Cadence.last);
+            const bool waiting = deferred && paced && fresh;
             if (!waiting && !take) Upscaler::DropGenerated();
             Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, false);
 
             if (!posted || (take && !taken))
                 LogOnce(2, "Generate failed, see GTAIV.EFLC.FusionFix.Upscaler.log and GTAIV.EFLC.FusionFix.UpscalerHelper.log");
-            if (posted && compare && (!take || taken) && !CompareGenerated(device, measurePair))
+            if (fresh && posted && compare && (!take || taken) && !CompareGenerated(device, measurePair))
             {
                 comparison.Reset();
                 comparisonFailedAt = PostFxPass::PassTargetFailureTime();
@@ -1365,7 +1379,7 @@ namespace
 
             Profile(device, Upscaler::ProfilePart::FrameGenerationShow, true);
             bool shown = false;
-            if (taken && show)
+            if (taken && show && fresh)
             {
                 shown = (sharpen && SharpenFrame(device, GeneratedRT, backBuffer, HudLessRT, HDROutput::DisplayPaperWhiteNits())) ||
                     CopySurface(device, GeneratedRT.surface, backBuffer);
@@ -1383,6 +1397,7 @@ namespace
                 bMaskInGenerated = false;
                 PendingPaperWhite = HDROutput::DisplayPaperWhiteNits();
                 PendingFrame = FrameNumber;
+                pendingSince = Cadence.last;
                 bPending = true;
                 if (bDeferredFlow != waiting) ResetPacingTargets();
                 bDeferredFlow = waiting;

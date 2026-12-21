@@ -6,6 +6,7 @@ module;
 #include <optional>
 #include <raytracing_scene_protocol.hpp>
 #include "renderer/temporal_filter.hpp"
+#include "renderer/frame_pacing.hpp"
 #include "resources/temporal/TemporalIds.h"
 #include "FusionLog.hpp"
 
@@ -505,10 +506,9 @@ public:
         ResolvePresent = 0;
         UpscalerFrame = 0;
         UpscaleTried = 0;
-        UpscalerTime = {};
-        // Declarations by address: one made after the reset at the address of a released one is another. Emptied on
-        // the render thread, which reads them; the reset runs on the main thread
-        bDeclCacheStale = true;
+        // Device reset can run on the main thread. Retire camera history and
+        // cached declarations together on the next render-thread scene.
+        bSceneReset = true;
     }
 
     static bool MotionReady()
@@ -724,12 +724,34 @@ public:
     // ---------------------------------------------------------------------------------------------
     // Render thread: scene camera
 
+    static inline float sceneIntervalMs = 16.6f;
+    static inline std::atomic<bool> bSceneReset = false;
+
+    // Scene numbers remain consecutive across a pause without any camera
+    // draws. Timestamp the same point in every scene, including local TAA.
+    static bool AdvanceSceneClock()
+    {
+        static const auto frequency = [] {
+            LARGE_INTEGER value{};
+            QueryPerformanceFrequency(&value);
+            return value.QuadPart;
+        }();
+        static int64_t previous = 0;
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        const double elapsed = RenderScene::FrameIntervalMs(previous, now.QuadPart, frequency);
+        previous = now.QuadPart;
+        sceneIntervalMs = elapsed ? std::clamp(float(elapsed), 1.0f, 200.0f) : 16.6f;
+        return elapsed > 0.0;
+    }
+
     static void OnSceneBegin()
     {
         using namespace TemporalAA;
 
         FrameGeneration::BeginScene();
         RenderScale::BeginScene();
+        const bool continuous = AdvanceSceneClock();
 
         // A missing camera still separates two scenes. Never reuse a pose from before the gap.
         PreviousCamera = CurrentCamera;
@@ -778,7 +800,7 @@ public:
             std::isfinite(camera.JitterPixels[0]) && std::isfinite(camera.JitterPixels[1]) &&
             std::abs(camera.Projection.m[0][0]) > 1e-8 && verticalScale > 1e-8 &&
             camera.Projection.FitsShader() && camera.ViewProjectionNoJitter.FitsShader() && camera.View.TryInverse(camera.InverseView);
-        camera.Cut = camera.Valid && IsCameraCut();
+        camera.Cut = camera.Valid && (!continuous || IsCameraCut());
 
         Upscaler::Update();
         RetireSceneTargets();
@@ -886,7 +908,6 @@ public:
     };
 
     static inline std::unordered_map<IDirect3DVertexDeclaration9*, DeclInfo> DeclCache;
-    static inline std::atomic<bool> bDeclCacheStale = false;
     static inline std::unordered_map<void*, EntityRecord> EntitiesCurrent;
     static inline std::unordered_map<void*, EntityRecord> EntitiesPrevious;
     static inline std::vector<float> BonesCurrent;
@@ -914,8 +935,13 @@ public:
     {
         EndCaptureCleanup();
         ClearPlayerShadowCaptures();
-        const bool reset = bDeclCacheStale.exchange(false);
-        if (reset) DeclCache.clear();
+        const bool reset = bSceneReset.exchange(false);
+        if (reset)
+        {
+            DeclCache.clear();
+            TemporalAA::CurrentCamera.Cut = TemporalAA::CurrentCamera.Valid;
+            sceneIntervalMs = 16.6f;
+        }
         // An interrupted G-buffer pass never swapped its draws and pose
         // pools. Start both sides afresh in that case or after device loss.
         if (reset || bCapturing || bCapturingPlayerShadow)
@@ -2042,7 +2068,6 @@ public:
 
     static inline uint32_t UpscalerFrame = 0;             // Last successful helper evaluation
     static inline uint32_t UpscaleTried = 0;              // Last scene submitted to the helper
-    static inline LARGE_INTEGER UpscalerTime{};
 
     // Ctrl+Shift+F8: the upscaler's inputs and output of one frame as DDS files next to the plugin, and the jitter of
     // the frames before it in GTAIV.EFLC.FusionFix.Upscaler.log, to tell what the upscaler was given from what it made
@@ -2082,12 +2107,6 @@ public:
     {
         using namespace TemporalAA;
 
-        LARGE_INTEGER now, frequency;
-        QueryPerformanceCounter(&now);
-        QueryPerformanceFrequency(&frequency);
-        auto frameTime = UpscalerTime.QuadPart ? static_cast<float>(static_cast<double>(now.QuadPart - UpscalerTime.QuadPart) * 1000.0 / static_cast<double>(frequency.QuadPart)) : 16.6f;
-        UpscalerTime = now;
-
         const bool native = backend == Upscaler::Backend::Native;
         Upscaler::Frame frame;
         frame.Color = scene;
@@ -2109,7 +2128,7 @@ public:
         frame.CameraNear = CurrentCamera.Near;
         frame.CameraFar = CurrentCamera.Far;
         frame.CameraFovY = CurrentCamera.FovY;
-        frame.FrameTimeMs = std::clamp(frameTime, 1.0f, 200.0f);
+        frame.FrameTimeMs = sceneIntervalMs;
         frame.Sharpness = backend == Upscaler::Backend::FSR ? RenderScale::QualityValue(sharpnessByScale) : 0.0f;
         frame.DLSSPreset = static_cast<uint32_t>(nDLSSPreset);
         frame.Reset = !CanReproject(UpscalerFrame);
