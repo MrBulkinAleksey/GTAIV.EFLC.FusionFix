@@ -134,49 +134,6 @@ workspace "GTAIV.EFLC.FusionFix"
    files { "source/gxt/src/**.h", "source/gxt/src/**.cpp" }
    files { "data/plugins/*.ini" }
 
-   prebuildcommands {
-      -- Package the default D3D9 effects beside their configurable sources.
-      "for %%f in (\"..\\source\\resources\\*.fx\") do (\"..\\source\\dxsdk\\lib\\x86\\fxc.exe\" /T fx_2_0 /nologo /Fo \"%%~dpnf.fxo\" \"%%~ff\" || exit /b 1)",
-      "for /R \"../source/resources/snow/\" %%f in (*.ps) do (\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E main /Fo \"../source/resources/snow/%%~nfps.pso\" %%f)",
-      "for /R \"../source/resources/snow/\" %%f in (*.vs) do (\"../source/dxsdk/lib/x86/fxc.exe\" /T vs_3_0 /nologo /E main /Fo \"../source/resources/snow/%%~nfvs.vso\" %%f)",
-
-      -- Compile HLSL shaders to .pso/.vso (output to ../source/resources/)
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E SSDraw /Fo \"../source/resources/SSDraw_PS.pso\" \"../source/resources/SunShafts_PS.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E SSPrepass /Fo \"../source/resources/SSPrepass_PS.pso\" \"../source/resources/SunShafts_PS.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E SSAdd /Fo \"../source/resources/SSAdd_PS.pso\" \"../source/resources/SunShafts_PS.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E ApplyFXAA /Fo \"../source/resources/FxaaPS.pso\" \"../source/resources/FXAA3_11.h\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E DX9_SMAALumaEdgeDetectionPS /Fo \"../source/resources/SMAA_EdgeDetection.pso\" \"../source/resources/SMAA.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E DX9_SMAABlendingWeightCalculationPS /Fo \"../source/resources/SMAA_BlendingWeightsCalculation.pso\" \"../source/resources/SMAA.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E DX9_SMAANeighborhoodBlendingPS /Fo \"../source/resources/SMAA_NeighborhoodBlending.pso\" \"../source/resources/SMAA.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E DX9_SMAANeighborhoodBlendingHDRPS /Fo \"../source/resources/SMAA_NeighborhoodBlendingHDR.pso\" \"../source/resources/SMAA.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T vs_3_0 /nologo /E DX9_SMAAEdgeDetectionVS /Fo \"../source/resources/SMAA_EdgeDetectionVS.vso\" \"../source/resources/SMAA.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T vs_3_0 /nologo /E DX9_SMAABlendingWeightCalculationVS /Fo \"../source/resources/SMAA_BlendingWeightsCalculationVS.vso\" \"../source/resources/SMAA.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T vs_3_0 /nologo /E DX9_SMAANeighborhoodBlendingVS /Fo \"../source/resources/SMAA_NeighborhoodBlendingVS.vso\" \"../source/resources/SMAA.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E ApplyCAS /Fo \"../source/resources/CAS_PS.pso\" \"../source/resources/CAS.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E ApplyCASMasked /Fo \"../source/resources/CASMasked_PS.pso\" \"../source/resources/CAS.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E ApplyCASRendered /Fo \"../source/resources/CASRendered_PS.pso\" \"../source/resources/CAS.hlsl\"",
-
-      -- Temporal anti-aliasing
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T vs_3_0 /nologo /E VS_VelocityRigid /Fo \"../source/resources/temporal/VelocityRigid.vso\" \"../source/resources/temporal/Temporal.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T vs_3_0 /nologo /E VS_VelocitySkinned /Fo \"../source/resources/temporal/VelocitySkinned.vso\" \"../source/resources/temporal/Temporal.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_Velocity /Fo \"../source/resources/temporal/Velocity.pso\" \"../source/resources/temporal/Temporal.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_CameraMotion /Fo \"../source/resources/temporal/CameraMotion.pso\" \"../source/resources/temporal/Temporal.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_CameraMotion /D WRITE_SCENE_DEPTH=1 /Fo \"../source/resources/temporal/CameraMotionDepth.pso\" \"../source/resources/temporal/Temporal.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_TemporalResolve /Fo \"../source/resources/temporal/TemporalResolve.pso\" \"../source/resources/temporal/Temporal.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_OpaqueLuma /Fo \"../source/resources/temporal/OpaqueLuma.pso\" \"../source/resources/temporal/Temporal.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_Reactive /Fo \"../source/resources/temporal/Reactive.pso\" \"../source/resources/temporal/Temporal.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_RainLayer /Fo \"../source/resources/temporal/RainLayer.pso\" \"../source/resources/temporal/Temporal.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_RainComposite /Fo \"../source/resources/temporal/RainComposite.pso\" \"../source/resources/temporal/Temporal.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_SteadyDepth /Fo \"../source/resources/temporal/SteadyDepth.pso\" \"../source/resources/temporal/Temporal.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T vs_3_0 /nologo /E VS_PlayerShadowRigid /Fo \"../source/resources/temporal/PlayerShadowRigid.vso\" \"../source/resources/temporal/Temporal.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T vs_3_0 /nologo /E VS_PlayerShadowSkinned /Fo \"../source/resources/temporal/PlayerShadowSkinned.vso\" \"../source/resources/temporal/Temporal.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_PlayerShadow /Fo \"../source/resources/temporal/PlayerShadow.pso\" \"../source/resources/temporal/Temporal.hlsl\"",
-
-      -- Final SDR and HDR output
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_SDROutput /Fo \"../source/resources/hdr/SDROutput.pso\" \"../source/resources/hdr/HDR.hlsl\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_HDROutput /Fo \"../source/resources/hdr/HDROutput.pso\" \"../source/resources/hdr/HDR.hlsl\"",
-   }
-
    filter "configurations:Debug"
       defines { "DEBUG" }
       symbols "On"
@@ -189,6 +146,56 @@ workspace "GTAIV.EFLC.FusionFix"
 
 project "GTAIV.EFLC.FusionFix"
    targetdir "bin"
+
+   -- Only the ASI embeds these files. Workspace commands let the installer,
+   -- tests and proxy overwrite the same outputs concurrently under MSBuild -m.
+   local function compileShader(source, profile, entry, output, options)
+      return string.format('"../source/dxsdk/lib/x86/fxc.exe" /T %s /nologo /E %s%s /Fo "../source/resources/%s" "../source/resources/%s" || exit /b 1',
+         profile, entry, options and (" " .. options) or "", output, source)
+   end
+
+   prebuildcommands {
+      -- Package the default D3D9 effects beside their configurable sources.
+      "for %%f in (\"..\\source\\resources\\*.fx\") do (\"..\\source\\dxsdk\\lib\\x86\\fxc.exe\" /T fx_2_0 /nologo /Fo \"%%~dpnf.fxo\" \"%%~ff\" || exit /b 1)",
+      "for /R \"../source/resources/snow/\" %%f in (*.ps) do (\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E main /Fo \"../source/resources/snow/%%~nfps.pso\" \"%%~ff\" || exit /b 1)",
+      "for /R \"../source/resources/snow/\" %%f in (*.vs) do (\"../source/dxsdk/lib/x86/fxc.exe\" /T vs_3_0 /nologo /E main /Fo \"../source/resources/snow/%%~nfvs.vso\" \"%%~ff\" || exit /b 1)",
+
+      -- Compile HLSL shaders to .pso/.vso (output to ../source/resources/)
+      compileShader("SunShafts_PS.hlsl", "ps_3_0", "SSDraw", "SSDraw_PS.pso"),
+      compileShader("SunShafts_PS.hlsl", "ps_3_0", "SSPrepass", "SSPrepass_PS.pso"),
+      compileShader("SunShafts_PS.hlsl", "ps_3_0", "SSAdd", "SSAdd_PS.pso"),
+      compileShader("FXAA3_11.h", "ps_3_0", "ApplyFXAA", "FxaaPS.pso"),
+      compileShader("SMAA.hlsl", "ps_3_0", "DX9_SMAALumaEdgeDetectionPS", "SMAA_EdgeDetection.pso"),
+      compileShader("SMAA.hlsl", "ps_3_0", "DX9_SMAABlendingWeightCalculationPS", "SMAA_BlendingWeightsCalculation.pso"),
+      compileShader("SMAA.hlsl", "ps_3_0", "DX9_SMAANeighborhoodBlendingPS", "SMAA_NeighborhoodBlending.pso"),
+      compileShader("SMAA.hlsl", "ps_3_0", "DX9_SMAANeighborhoodBlendingHDRPS", "SMAA_NeighborhoodBlendingHDR.pso"),
+      compileShader("SMAA.hlsl", "vs_3_0", "DX9_SMAAEdgeDetectionVS", "SMAA_EdgeDetectionVS.vso"),
+      compileShader("SMAA.hlsl", "vs_3_0", "DX9_SMAABlendingWeightCalculationVS", "SMAA_BlendingWeightsCalculationVS.vso"),
+      compileShader("SMAA.hlsl", "vs_3_0", "DX9_SMAANeighborhoodBlendingVS", "SMAA_NeighborhoodBlendingVS.vso"),
+      compileShader("CAS.hlsl", "ps_3_0", "ApplyCAS", "CAS_PS.pso"),
+      compileShader("CAS.hlsl", "ps_3_0", "ApplyCASMasked", "CASMasked_PS.pso"),
+      compileShader("CAS.hlsl", "ps_3_0", "ApplyCASRendered", "CASRendered_PS.pso"),
+
+      -- Temporal anti-aliasing
+      compileShader("temporal/Temporal.hlsl", "vs_3_0", "VS_VelocityRigid", "temporal/VelocityRigid.vso"),
+      compileShader("temporal/Temporal.hlsl", "vs_3_0", "VS_VelocitySkinned", "temporal/VelocitySkinned.vso"),
+      compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_Velocity", "temporal/Velocity.pso"),
+      compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_CameraMotion", "temporal/CameraMotion.pso"),
+      compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_CameraMotion", "temporal/CameraMotionDepth.pso", "/D WRITE_SCENE_DEPTH=1"),
+      compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_TemporalResolve", "temporal/TemporalResolve.pso"),
+      compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_OpaqueLuma", "temporal/OpaqueLuma.pso"),
+      compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_Reactive", "temporal/Reactive.pso"),
+      compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_RainLayer", "temporal/RainLayer.pso"),
+      compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_RainComposite", "temporal/RainComposite.pso"),
+      compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_SteadyDepth", "temporal/SteadyDepth.pso"),
+      compileShader("temporal/Temporal.hlsl", "vs_3_0", "VS_PlayerShadowRigid", "temporal/PlayerShadowRigid.vso"),
+      compileShader("temporal/Temporal.hlsl", "vs_3_0", "VS_PlayerShadowSkinned", "temporal/PlayerShadowSkinned.vso"),
+      compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_PlayerShadow", "temporal/PlayerShadow.pso"),
+
+      -- Final SDR and HDR output
+      compileShader("hdr/HDR.hlsl", "ps_3_0", "PS_SDROutput", "hdr/SDROutput.pso"),
+      compileShader("hdr/HDR.hlsl", "ps_3_0", "PS_HDROutput", "hdr/HDROutput.pso"),
+   }
 
    local gamedir = envdir("GTAIV_DIR")
    if gamedir then
