@@ -39,6 +39,32 @@ namespace RenderScene
         }
     };
 
+    // A long section without draws has no intermediate presentation
+    // slots. Track its position in GPU time, independent of clock units.
+    struct DrawFreeInterval
+    {
+        double begin = 0.0, end = 0.0;
+
+        bool Observe(uint64_t first, uint64_t before, uint64_t after, uint64_t last)
+        {
+            if (first > before || before > after || after > last || first == last) return false;
+            const double scale = 1.0 / static_cast<double>(last - first);
+            const double weight = end > begin ? 0.25 : 1.0;
+            begin += (static_cast<double>(before - first) * scale - begin) * weight;
+            end += (static_cast<double>(after - first) * scale - end) * weight;
+            return true;
+        }
+
+        // Use opposite edges only if they are the closer choices for
+        // the two targets and the gap covers the normal early tolerance.
+        bool Separates(double generated, double rendered) const
+        {
+            const double middle = (begin + end) * 0.5;
+            return generated < rendered && generated <= middle && middle <= rendered &&
+                end - begin >= (rendered - generated) * 0.8;
+        }
+    };
+
     // The latency slot for the rendered frame can take most of the gap
     // after the generated copy. Only wait out the balance, and never extend
     // the pair past its continuity window on purpose.
@@ -237,21 +263,24 @@ namespace RenderScene
         std::array<bool, Capacity> known{};
 
         template<class Read>
+        bool Fetch(size_t i, Read&& read)
+        {
+            if (i >= Capacity) return false;
+            if (!known[i]) known[i] = read(i, times[i]);
+            return known[i];
+        }
+
+        template<class Read>
         bool DrawAt(const std::array<uint32_t, Capacity>& draws, size_t count, double fraction, Read&& read, double& draw)
         {
             if (count < 3 || count > Capacity || !(fraction >= 0.0 && fraction <= 1.0)) return false;
-            auto fetch = [&](size_t i)
-            {
-                if (!known[i]) known[i] = read(i, times[i]);
-                return known[i];
-            };
             size_t lo = 0, hi = count - 1;
-            if (!fetch(hi) || !fetch(lo) || times[hi] <= times[lo]) return false;
+            if (!Fetch(hi, read) || !Fetch(lo, read) || times[hi] <= times[lo]) return false;
             const double aim = fraction * static_cast<double>(times[hi] - times[lo]);
             while (hi - lo > 1)
             {
                 const size_t mid = (lo + hi) / 2;
-                if (!fetch(mid) || times[mid] < times[lo] || times[mid] > times[hi] ||
+                if (!Fetch(mid, read) || times[mid] < times[lo] || times[mid] > times[hi] ||
                     draws[mid] < draws[lo] || draws[mid] > draws[hi]) return false;
                 // The first timestamp at the aim wins, including ties.
                 if (static_cast<double>(times[mid] - times[0]) < aim) lo = mid;

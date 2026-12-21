@@ -506,6 +506,37 @@ TEST(frame_pacing_matches_linear_interpolation_with_sparse_queries)
     }
 }
 
+TEST(frame_pacing_uses_the_edges_of_a_long_draw_free_exchange)
+{
+    const uint64_t base = uint64_t(1) << 55;
+    const std::array<uint64_t, 6> ticks{base,base+10,base+15,base+85,base+95,base+100};
+    const std::array<uint32_t, 6> draws{0,255,318,318,348,356};
+    std::array<unsigned, 6> reads{};
+    auto read = [&](size_t i, uint64_t& time) { ++reads[i]; time = ticks[i]; return true; };
+    RS::FrameTimeline<6> timeline;
+    double draw = 0.0;
+    for (double fraction : {0.2,0.7})
+    {
+        CHECK(timeline.DrawAt(draws, 6, fraction, read, draw));
+        CHECK(draw == 318.0);
+    }
+    CHECK(timeline.Fetch(2, read) && timeline.Fetch(3, read));
+    CHECK(reads[2] == 1 && reads[3] == 1 && !timeline.Fetch(6, read));
+    RS::DrawFreeInterval gap;
+    CHECK(!gap.Separates(0.2,0.7));
+    CHECK(gap.Observe(ticks[0],ticks[2],ticks[3],ticks[5]));
+    CHECK(gap.Separates(0.2,0.7));
+    CHECK(!gap.Separates(0.7,0.9) && !gap.Separates(0.1,0.2));
+    CHECK(!gap.Separates(0.5,0.5));
+    CHECK(!gap.Observe(10,9,12,15) && !gap.Observe(10,13,12,15));
+    CHECK(!gap.Observe(10,11,16,15) && !gap.Observe(10,10,10,10));
+    CHECK(gap.Separates(0.2,0.7));
+    CHECK(gap.Observe(0,49,51,100));
+    CHECK(gap.Separates(0.2,0.7));
+    for (int i = 0; i < 4; ++i) CHECK(gap.Observe(0,49,51,100));
+    CHECK(!gap.Separates(0.2,0.7));
+}
+
 TEST(frame_pacing_rejects_missing_or_backwards_timestamps)
 {
     RS::FrameTimeline<5> timeline;
