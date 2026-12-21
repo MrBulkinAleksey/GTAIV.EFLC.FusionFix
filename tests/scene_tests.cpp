@@ -1,4 +1,5 @@
 #include "check.hpp"
+#include "debug_transfer.hpp"
 #include "raytracing_scene_protocol.hpp"
 #include "vehicle_plates.hpp"
 #include "vehicle_motion.hpp"
@@ -54,6 +55,40 @@
 #endif
 
 namespace RS = RenderScene;
+
+TEST(debug_transfer_pads_only_the_final_block_and_stops_on_io_failure)
+{
+    using namespace DebugTransfer;
+    std::vector<uint8_t> data(BlockBytes + 3, 0);
+    data[BlockBytes] = 0xff;
+    data[BlockBytes+1] = 0xee;
+    data[BlockBytes+2] = 0xdd;
+    std::string encoded;
+    size_t reads = 0;
+    auto read = [&](size_t offset, size_t count) -> const uint8_t*
+    {
+        ++reads;
+        return count && count <= BlockBytes && offset + count <= data.size() ? data.data() + offset : nullptr;
+    };
+    auto write = [&](std::string_view block) { encoded.append(block); return true; };
+    CHECK(WriteBase64(0,read,write));
+    CHECK(encoded.empty() && reads == 0);
+    const std::string prefix(BlockBytes / 3 * 4,'A');
+    const char* tails[] = {"","/w==","/+4=","/+7d"};
+    for (size_t n = 0; n <= 3; ++n)
+    {
+        encoded.clear();
+        CHECK(WriteBase64(BlockBytes+n,read,write));
+        CHECK(encoded == prefix + tails[n]);
+    }
+    reads = 0;
+    CHECK(!WriteBase64(data.size(),read,[](std::string_view) { return false; }));
+    CHECK(reads == 1);
+    encoded.clear();
+    auto shortRead = [&](size_t offset, size_t count) { return offset ? nullptr : read(offset,count); };
+    CHECK(!WriteBase64(data.size(),shortRead,write));
+    CHECK(encoded == prefix);
+}
 
 TEST(cascade_reuse_includes_the_receivers_scale_offset_and_depth_origin)
 {

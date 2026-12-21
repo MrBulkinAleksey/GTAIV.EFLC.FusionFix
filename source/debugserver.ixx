@@ -28,6 +28,7 @@ module;
 #include <unordered_map>
 #include <vector>
 #include "FusionLog.hpp"
+#include "debug_transfer.hpp"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -379,22 +380,29 @@ namespace DebugServer
         }
     }
 
-    std::string Base64(const uint8_t* bytes, size_t size)
+    // Send file contents after all fallible request validation and JSON
+    // formatting. Never hold the screenshot mutex while writing a socket.
+    struct BinaryReply
     {
-        static constexpr char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        std::string out;
-        out.reserve((size + 2) / 3 * 4);
-        for (size_t i = 0; i < size; i += 3)
+        std::unique_ptr<std::ifstream> file;
+        std::vector<uint8_t> png;
+        size_t size = 0;
+
+        bool Active() const { return file || !png.empty(); }
+
+        template<class Write>
+        bool Send(Write write)
         {
-            const uint32_t chunk = uint32_t(bytes[i]) << 16 | (i + 1 < size ? uint32_t(bytes[i + 1]) << 8 : 0) |
-                (i + 2 < size ? uint32_t(bytes[i + 2]) : 0);
-            out += table[chunk >> 18 & 63];
-            out += table[chunk >> 12 & 63];
-            out += i + 1 < size ? table[chunk >> 6 & 63] : '=';
-            out += i + 2 < size ? table[chunk & 63] : '=';
+            std::array<uint8_t, DebugTransfer::BlockBytes> block;
+            auto read = [&](size_t offset, size_t count) -> const uint8_t*
+            {
+                if (!file) return png.data() + offset;
+                if (!file->read(reinterpret_cast<char*>(block.data()), std::streamsize(count))) return nullptr;
+                return block.data();
+            };
+            return DebugTransfer::WriteBase64(size, read, write);
         }
-        return out;
-    }
+    };
 
     // ---- screenshots: asked for by the server's thread, taken on the render thread before the frame is presented
 
@@ -466,7 +474,8 @@ namespace DebugServer
             else
             {
                 const auto* bytes = static_cast<const uint8_t*>(file->GetBufferPointer());
-                png.assign(bytes, bytes + file->GetBufferSize());
+                try { png.assign(bytes, bytes + file->GetBufferSize()); }
+                catch (const std::bad_alloc&) { error = "out of memory"; }
             }
         }
         for (IUnknown* object : std::initializer_list<IUnknown*>{file, memory, target, backBuffer})
@@ -474,7 +483,7 @@ namespace DebugServer
                 object->Release();
         {
             std::lock_guard lock(capture.mutex);
-            if (number != capture.asked)
+            if (number != capture.asked || !capture.pending)
                 return; // (the request timed out and another came meanwhile: this frame is not for it)
             capture.png = std::move(png);
             capture.width = width;
@@ -486,7 +495,7 @@ namespace DebugServer
         capture.done.notify_all();
     }
 
-    std::string Screenshot(const Request& request)
+    std::string Screenshot(const Request& request, BinaryReply& binary)
     {
         std::unique_lock lock(capture.mutex);
         const uint64_t number = ++capture.asked;
@@ -500,11 +509,15 @@ namespace DebugServer
         }
         if (!capture.error.empty())
             throw std::runtime_error(capture.error);
+        const auto width = capture.width, height = capture.height;
+        binary.png = std::move(capture.png);
+        lock.unlock();
+        binary.size = binary.png.size();
+        if (!binary.size) throw std::runtime_error("empty screenshot");
         const auto path = FusionLog::PathFor("Screenshot", L".png");
-        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(capture.png.data()), std::streamsize(capture.png.size()));
-        return Object({{"mime", Quote("image/png")}, {"width", std::to_string(capture.width)},
-            {"height", std::to_string(capture.height)}, {"file", Quote(Utf8(path))},
-            {"data", Quote(Base64(capture.png.data(), capture.png.size()))}});
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(binary.png.data()), std::streamsize(binary.size));
+        return Object({{"mime", Quote("image/png")}, {"width", std::to_string(width)},
+            {"height", std::to_string(height)}, {"file", Quote(Utf8(path))}});
     }
 
     // ---- frame capture (framecapture.ixx): the next whole scene frame with the request's options, answered once written
@@ -1260,7 +1273,7 @@ namespace DebugServer
         return Object({{"files", Array(items)}});
     }
 
-    std::string File(const Request& request)
+    std::string File(const Request& request, BinaryReply& binary)
     {
         const std::string name = request.Get("name");
         const bool bare = !name.empty() && name.find_first_of("/\\:") == std::string::npos && name.find("..") == std::string::npos &&
@@ -1274,11 +1287,10 @@ namespace DebugServer
             throw std::runtime_error("no file " + name);
         if (size > kMaxFileBytes)
             throw std::runtime_error(name + " is over 64 MB");
-        std::ifstream file(path, std::ios::binary);
-        std::vector<uint8_t> bytes(static_cast<size_t>(size));
-        if (!file.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(bytes.size())))
-            throw std::runtime_error("cannot read " + name);
-        return Object({{"name", Quote(name)}, {"size", std::to_string(size)}, {"data", Quote(Base64(bytes.data(), bytes.size()))}});
+        binary.file = std::make_unique<std::ifstream>(path, std::ios::binary);
+        if (!*binary.file) throw std::runtime_error("cannot read " + name);
+        binary.size = static_cast<size_t>(size);
+        return Object({{"name", Quote(name)}, {"size", std::to_string(size)}});
     }
 
     std::string LogTail(const Request& request)
@@ -2524,7 +2536,7 @@ namespace DebugServer
         return Object({{"total", std::to_string(found.size())}, {"entities", Array(items)}});
     }
 
-    std::string Handle(const Request& request)
+    std::string Handle(const Request& request, BinaryReply& binary)
     {
         const std::string command = request.Get("cmd");
         if (command == "ping") return Object({{"pong", "true"}});
@@ -2539,8 +2551,8 @@ namespace DebugServer
         if (command == "ini_set") return IniSet(request);
         if (command == "log_tail") return LogTail(request);
         if (command == "files") return Files(request);
-        if (command == "file") return File(request);
-        if (command == "screenshot") return Screenshot(request);
+        if (command == "file") return File(request, binary);
+        if (command == "screenshot") return Screenshot(request, binary);
         if (command == "scene") return Scene();
         if (command == "teleport") return Teleport(request);
         if (command == "set_time") return SetTime(request);
@@ -2577,19 +2589,27 @@ namespace DebugServer
     }
 
     // The answer with "ok" and the request's "id" put in front of its fields.
-    std::string Answer(const std::string& line)
+    std::string Answer(const std::string& line, BinaryReply& binary)
     {
         std::string id = "null";
         try
         {
             const Request request = Parse(line);
             id = request.idJson;
-            std::string body = Handle(request);
-            return "{\"ok\":true,\"id\":" + id + (body.size() > 2 ? "," + body.substr(1) : "}");
+            std::string body = Handle(request, binary);
+            std::string reply = "{\"ok\":true,\"id\":" + id;
+            if (body.size() > 2)
+            {
+                reply += ',';
+                reply.append(body, 1, body.size() - 2);
+            }
+            reply += binary.Active() ? ",\"data\":\"" : "}\n";
+            return reply;
         }
         catch (const std::exception& exception)
         {
-            return "{\"ok\":false,\"id\":" + id + ",\"error\":" + Quote(exception.what()) + "}";
+            binary = {};
+            return "{\"ok\":false,\"id\":" + id + ",\"error\":" + Quote(exception.what()) + "}\n";
         }
     }
 
@@ -2607,15 +2627,23 @@ namespace DebugServer
                 return;
             for (size_t newline; (newline = pending.find('\n')) != std::string::npos;)
             {
-                std::string reply = Answer(pending.substr(0, newline)) + "\n";
+                BinaryReply binary;
+                const auto reply = Answer(pending.substr(0, newline), binary);
                 pending.erase(0, newline + 1);
-                for (size_t sent = 0; sent < reply.size();)
+                const auto write = [client](std::string_view bytes)
                 {
-                    const int result = send(client, reply.data() + sent, int(std::min<size_t>(reply.size() - sent, 1 << 20)), 0);
-                    if (result <= 0)
-                        return;
-                    sent += size_t(result);
-                }
+                    while (!bytes.empty())
+                    {
+                        const int sent = send(client, bytes.data(), int(std::min<size_t>(bytes.size(), 1 << 20)), 0);
+                        if (sent <= 0) return false;
+                        bytes.remove_prefix(size_t(sent));
+                    }
+                    return true;
+                };
+                if (!write(reply)) return;
+                // A truncated file or disconnected peer cannot be followed
+                // by another JSON reply on the same line.
+                if (binary.Active() && (!binary.Send(write) || !write("\"}\n"))) return;
             }
         }
     }
@@ -2656,7 +2684,8 @@ namespace DebugServer
                     continue;
                 }
                 FusionLog::Write("DebugServer", "", "client connected\n");
-                Serve(client);
+                try { Serve(client); }
+                catch (const std::bad_alloc&) { /* Drop this connection if even the error reply cannot fit. */ }
                 closesocket(client);
                 FusionLog::Write("DebugServer", "", "client disconnected\n");
             }
