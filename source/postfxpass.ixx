@@ -865,14 +865,15 @@ namespace PostFxPass
         return drawn && SUCCEEDED(end);
     }
 
-    // One full screen quad. Callers hold SavedShaders along with the other
-    // state guards across all draws in the chain.
+    // Change the primary grid before binding the second output. The previous
+    // pass may have been at a different resolution (notably before upsampling).
     export bool DrawEffectPass(IDirect3DDevice9* pDevice, ID3DXEffect* effect, D3DXHANDLE technique, IDirect3DSurface9* target,
-                               float width, float height, int profile = -1)
+                               float width, float height, int profile = -1, IDirect3DSurface9* secondary = nullptr)
     {
+        if (!target || !technique || FAILED(pDevice->SetRenderTarget(0, target))) return false;
+        SecondTarget second(pDevice, secondary);
         UINT passes = 0;
-        if (!target || !technique || FAILED(pDevice->SetRenderTarget(0, target)) ||
-            FAILED(effect->SetTechnique(technique)) || FAILED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
+        if ((secondary && !second) || FAILED(effect->SetTechnique(technique)) || FAILED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
             return false;
         if (SSRTrace::Active())
         {

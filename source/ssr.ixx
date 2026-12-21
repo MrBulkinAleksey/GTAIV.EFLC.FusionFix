@@ -339,10 +339,11 @@ export void RenderScreenSpaceReflections()
     IDirect3DTexture9* trace = ssrOn ? targets[Layout::Trace].texture : R.TransparentTex();
     if (trace && SUCCEEDED(effect->SetTechnique(h.techSSR)) && SUCCEEDED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
     {
-        auto draw = [&](UINT pass, IDirect3DSurface9* target)
+        auto draw = [&](UINT pass, IDirect3DSurface9* target, IDirect3DSurface9* secondary = nullptr)
         {
-            const bool ok = target && pass < passes && SUCCEEDED(pDevice->SetRenderTarget(0, target)) &&
-                            DrawBoundEffectPass(pDevice, effect, pass, screenQuad);
+            if (!target || pass >= passes || FAILED(pDevice->SetRenderTarget(0, target))) return false;
+            SecondTarget second(pDevice, secondary);
+            const bool ok = (!secondary || second) && DrawBoundEffectPass(pDevice, effect, pass, screenQuad);
             if (SSRTrace::Active())
                 SSRTrace::Line("ssr: pass %u of %u into %p, drawn %d", pass, passes, static_cast<void*>(target), int(ok));
             return ok;
@@ -382,10 +383,7 @@ export void RenderScreenSpaceReflections()
             // The march also writes how far its rays went, for the accumulation and the fill's distance gate.
             bool distances = false;
             if ((temporal || gate) && distanceSurf && distanceTex)
-            {
-                SecondTarget second(pDevice, distanceSurf);
-                if (second) distances = draw(0, targets[Layout::Trace].surface);
-            }
+                distances = draw(0, targets[Layout::Trace].surface, distanceSurf);
             traceOk = distances || draw(0, targets[Layout::Trace].surface);
             temporal = temporal && distances;
             effect->SetTexture(h.vehicleGlassTex, nullptr);

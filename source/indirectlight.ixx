@@ -54,17 +54,6 @@ using namespace PostFxPass;
 
 using Layout = PostFxResource::LightingLayout;
 
-// Before deferred lighting, after contact shadows: indirect light at half resolution,
-// smoothed and accumulated, into GIResult for deferred_lighting. It reads the scene the fog
-// pass copied last frame, with the camera of last frame (FrameHistory).
-// A pass into two targets of one size: colour writes on for the second, which the game may have left off.
-static bool DrawEffectPassTwo(IDirect3DDevice9* pDevice, ID3DXEffect* effect, D3DXHANDLE technique, IDirect3DSurface9* target0,
-                              IDirect3DSurface9* target1, float width, float height, int profile)
-{
-    SecondTarget second(pDevice, target1);
-    return second && DrawEffectPass(pDevice, effect, technique, target0, width, height, profile);
-}
-
 // FusedLightingPasses: indirect light from its march and the contact shadows left waiting
 // (ContactPending), both at half size (width, height), smoothed, accumulated and brought up to full size by three
 // passes for both (GIContact*_PS in SSR.fx), into GIResult and ContactResult. The effect holds the march's depth,
@@ -82,7 +71,8 @@ static bool RenderFused(IDirect3DDevice9* pDevice, ID3DXEffect* effect, const D3
     effect->SetTexture(h.SSRResultTex2D, gi.targets[Layout::Raw].texture);
     effect->SetTexture(h.ContactInTex2D, contact);
     effect->SetFloat(h.fDenoiseRadius, R.fSSRDenoiseRadius * 0.5f);
-    if (!DrawEffectPassTwo(pDevice, effect, h.techGIContactDenoise, gi.targets[Layout::Filter].surface, shadows.targets[Layout::Filter].surface, width, height, kProfGIDenoise))
+    if (!DrawEffectPass(pDevice, effect, h.techGIContactDenoise, gi.targets[Layout::Filter].surface,
+                        width, height, kProfGIDenoise, shadows.targets[Layout::Filter].surface))
         return false;
 
     const int prev = gi.historyIndex, next = prev ^ 1;
@@ -95,13 +85,14 @@ static bool RenderFused(IDirect3DDevice9* pDevice, ID3DXEffect* effect, const D3
     BindMotionVectors(effect, history || contactHistory);
     effect->SetFloat(h.fTemporalBlend, history ? R.fGITemporalBlend : 0.0f);
     effect->SetFloat(h.fContactBlend, contactHistory ? R.fContactTemporalBlend : 0.0f);
-    if (!DrawEffectPassTwo(pDevice, effect, h.techGIContactTemporal, gi.History(next).surface, shadows.History(contactNext).surface, width, height,
-                      kProfGITemporal))
+    if (!DrawEffectPass(pDevice, effect, h.techGIContactTemporal, gi.History(next).surface,
+                        width, height, kProfGITemporal, shadows.History(contactNext).surface))
         return false;
     SetTargetSize(effect, h, proj, fullWidth, fullHeight);
     effect->SetTexture(h.SSRResultTex2D, gi.History(next).texture);
     effect->SetTexture(h.ContactInTex2D, shadows.History(contactNext).texture);
-    if (!DrawEffectPassTwo(pDevice, effect, h.techGIContactUpsample, gi.targets[Layout::Full].surface, shadows.targets[Layout::Full].surface, fullWidth, fullHeight, kProfGIUpsample))
+    if (!DrawEffectPass(pDevice, effect, h.techGIContactUpsample, gi.targets[Layout::Full].surface,
+                        fullWidth, fullHeight, kProfGIUpsample, shadows.targets[Layout::Full].surface))
         return false;
     R.ContactPending = nullptr;
     gi.historyIndex = next;
@@ -268,7 +259,8 @@ export void RenderIndirectLight(IDirect3DDevice9* pDevice)
 
     // FusedLightingPasses: the contact shadows left waiting (RenderContactShadows) go through the same three
     // passes, each for both into two targets
-    if (R.ContactPending)
+    if (R.ContactPending && filter.surface && full.surface && gi.HasHistoryPair() &&
+        R.contactWork.targets[Layout::Filter].surface && R.contactWork.targets[Layout::Full].surface && R.contactWork.HasHistoryPair())
     {
         if (RenderFused(pDevice, effect, proj, width, height, fullWidth, fullHeight))
         {
