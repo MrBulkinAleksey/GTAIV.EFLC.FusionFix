@@ -12,6 +12,7 @@ module;
 #include <dxvk_interop.hpp>
 #include <upscaler_protocol.hpp>
 #include <upscaler_copy.hpp>
+#include <d3d12_fence.hpp>
 #include <renderer/dxr_retry.hpp>
 #include <raytracing_scene_protocol.hpp>
 
@@ -1407,22 +1408,7 @@ namespace
         bool WaitFor(uint64_t value)
         {
             Timing::Scope timed(Upscaler::TimingPart::FenceWait);
-            if (value == UINT64_MAX) return false;
-            auto completed = fence->GetCompletedValue();
-            if (completed >= value) return completed != UINT64_MAX;
-            if (FAILED(fence->SetEventOnCompletion(value, event))) return false;
-            // A wait that timed out can still signal this auto-reset event
-            // later. The requested fence value is the completion condition.
-            const auto deadline = GetTickCount64() + 2000;
-            for (;;)
-            {
-                const auto now = GetTickCount64();
-                if (now >= deadline) return false;
-                const auto wait = WaitForSingleObject(event, static_cast<DWORD>(deadline - now));
-                completed = fence->GetCompletedValue();
-                if (completed >= value) return completed != UINT64_MAX;
-                if (wait != WAIT_OBJECT_0) return false;
-            }
+            return D3D12Sync::WaitForFence(fence, value, event, 2000);
         }
 
         bool Acquire(Slot& s)

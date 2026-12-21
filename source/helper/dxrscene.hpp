@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d12.h>
+#include "d3d12_fence.hpp"
 #include "dxr_Skin.h"
 #include "dxr_ReduceTexture.h"
 #include "dxr_GatherInstances.h"
@@ -131,8 +132,7 @@ namespace DxrScene
         {
             if (event)
             {
-                if (fenceValue && fence->GetCompletedValue() < fenceValue && SUCCEEDED(fence->SetEventOnCompletion(fenceValue, event)))
-                    WaitForSingleObject(event, 2000);
+                if (fenceValue) D3D12Sync::WaitForFence(fence.Get(), fenceValue, event, 2000);
                 CloseHandle(event);
             }
             if (sceneUploadRing && sceneUploadRingMapped)
@@ -2523,16 +2523,10 @@ namespace DxrScene
             {
                 LARGE_INTEGER start{}, end{};
                 QueryPerformanceCounter(&start);
-                Check(fence->SetEventOnCompletion(value, event), "could not wait for scene build");
-                const DWORD wait = WaitForSingleObject(event, 1000);
-                // Removal also signals the event. Never recycle this packet or
-                // read its query results when the fence reports device loss.
-                completed = fence->GetCompletedValue();
-                if (completed == UINT64_MAX)
-                    throw std::runtime_error("device removed while waiting for scene build");
+                if (!D3D12Sync::WaitPending(fence.Get(), value, event, 1000, completed))
+                    throw std::runtime_error(completed == UINT64_MAX ?
+                        "device removed while waiting for scene build" : "scene build wait failed or timed out");
                 lastObservedCompletion = completed;
-                if (wait != WAIT_OBJECT_0 || completed < value)
-                    throw std::runtime_error("scene build timed out");
                 QueryPerformanceCounter(&end);
                 waitTicks += end.QuadPart - start.QuadPart;
             }

@@ -48,6 +48,7 @@
 
 #include "upscaler_protocol.hpp"
 #include "upscaler_copy.hpp"
+#include "d3d12_fence.hpp"
 #include "PrepareInputs.h"
 #include "SpatialFallback.h"
 #include "gtaivscene.hpp"
@@ -525,13 +526,7 @@ namespace
 
         bool WaitFence(ID3D12Fence* fence, uint64_t value, DWORD timeout)
         {
-            auto done = fence->GetCompletedValue();
-            if (done == UINT64_MAX) return false;
-            if (done >= value) return true;
-            if (FAILED(fence->SetEventOnCompletion(value, fenceEvent)) ||
-                WaitForSingleObject(fenceEvent, timeout) != WAIT_OBJECT_0) return false;
-            done = fence->GetCompletedValue();
-            return done != UINT64_MAX && done >= value;
+            return D3D12Sync::WaitForFence(fence, value, fenceEvent, timeout);
         }
 
         // Command list for immediate work, e.g. feature creation, waited for on the CPU
@@ -563,7 +558,7 @@ namespace
             if (fence)
                 RequireGpu(WaitFence(fence, r.allocatorValues[r.frame], 2000), "frame fence");
             // Timestamps the GPU wrote: only once it is past the frame
-            if (r.stampCounts[r.frame] && fence && fence->GetCompletedValue() >= r.allocatorValues[r.frame])
+            if (r.stampCounts[r.frame] && fence)
                 ReadStamps(r, r.frame);
             r.stampCounts[r.frame] = 0;
             r.stampWork[r.frame] = work;
@@ -1770,11 +1765,7 @@ namespace
         void WaitLocal(uint64_t value, DWORD timeout)
         {
             if (!value) return;
-            if (fence->GetCompletedValue() < value)
-                RequireGpu(SUCCEEDED(fence->SetEventOnCompletion(value, fenceEvent)) &&
-                    WaitForSingleObject(fenceEvent, timeout) == WAIT_OBJECT_0, "present fence");
-            const auto done = fence->GetCompletedValue();
-            RequireGpu(done != UINT64_MAX && done >= value, "present completion");
+            RequireGpu(D3D12Sync::WaitForFence(fence.Get(), value, fenceEvent, timeout), "present fence");
         }
 
         // The window follows the size of the game's window's client area; the swap chain stretches into it
