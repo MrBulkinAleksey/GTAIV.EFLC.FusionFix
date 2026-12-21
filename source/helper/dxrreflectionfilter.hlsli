@@ -1,9 +1,7 @@
 float3 SharpRadiance(uint2 coord, float roughness)
 {
     [branch] if (!passOptions.x || !SupportsSharpLayer(roughness)) return 0.0;
-    uint word = mirrorLayer[coord];
-    uint3 rgb = uint3(word, word >> 10u, word >> 20u) & 1023u;
-    return UnpackCacheHdr(float3(rgb) / 1023.0);
+    return UnpackCacheHdr10(mirrorLayer[coord]);
 }
 
 // Keep the pane bounce separate from the temporal residual on every
@@ -16,8 +14,7 @@ void StoreFilledReflection(uint2 texel, float rough, float viewDepth, float2 nor
     {
         // Gather did not touch this hole. Write zero for a smooth hit
         // without sharp neighbours so old highlights cannot leak through.
-        uint3 packed = uint3(round(PackCacheHdr(sharpSum / hitWeight) * 1023.0));
-        mirrorLayer[texel] = packed.x | (packed.y << 10) | (packed.z << 20);
+        mirrorLayer[texel] = PackCacheHdr10(sharpSum / hitWeight);
     }
     outputReflection[texel] = float4(hit ? sum / hitWeight : 0.0, viewDepth);
     reflectionGuide[texel] = float4(normal, hit ? hitSum / hitWeight : -1.0,

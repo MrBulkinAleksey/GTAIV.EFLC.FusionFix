@@ -806,9 +806,9 @@ void FinishReflection(ReflectionJob job)
         // Reconstruct checker holes per layer, then filter only the residual.
         if (passOptions.x && mirror && hitDist > 0.0 && !debugView && any(sharp > 0.0))
         {
-            uint3 packed = uint3(round(PackCacheHdr(min(sharp, max(radiance,0.0))) * 1023.0));
-            sharpWord = packed.x | (packed.y << 10) | (packed.z << 20);
-            radiance = max(0.0, radiance - UnpackCacheHdr(float3(packed) / 1023.0));
+            float3 encoded;
+            sharpWord = PackCacheHdr10(min(sharp, max(radiance,0.0)),encoded);
+            radiance = max(0.0, radiance - UnpackCacheHdr(encoded));
         }
         // Pass lens radiance or a source tag through the motion UAV. History
         // stays in scene units so the same colour/depth tests run in view 6.

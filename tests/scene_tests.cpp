@@ -3242,6 +3242,21 @@ TEST(scene_receiver_patches_do_not_copy_uv_dependent_finishes)
     }
 }
 
+TEST(scene_solid_emission_keeps_ten_bits_per_hdr_channel)
+{
+    using DxrReflections::CacheHdrWord;
+    CHECK(CacheHdrWord(0,0,0) == 0u);
+    CHECK(CacheHdrWord(1023,1023,1023) == 0x3fffffffu);
+    // A red peak of 32 used to round to the top 5-bit code and decode to 250.
+    const auto peak = unsigned(std::round(std::sqrt(32.f / 33.f) * 1023.f));
+    const auto word = CacheHdrWord(peak,512,1);
+    CHECK(((word >> 10) & 1023u) == 512u);
+    CHECK((word >> 20) == 1u);
+    const float r = float(word & 1023u) / 1023.f;
+    const float restored = r*r / (1.f - r*r);
+    CHECK(std::abs(restored - 32.f) < 1.f);
+}
+
 TEST(scene_receiver_materials_keep_identity_and_finish_separate)
 {
     using namespace DxrReflections;

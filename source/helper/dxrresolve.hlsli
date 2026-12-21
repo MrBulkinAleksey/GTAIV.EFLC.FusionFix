@@ -153,7 +153,7 @@ ResolveTap LoadResolveTap(int2 cell)
         sampleData.identity = receiverMaterials[index];
         uint finish = receiverMaterials[index + ReceiverCells(renderSize.x,renderSize.y)];
         if (ReceiverHasEmission(sampleData.identity))
-            sampleData.material = float4(UnpackCacheHdr(ReceiverBase(finish >> 16u)),1.0);
+            sampleData.material = float4(UnpackCacheHdr10(finish),1.0);
         else
         {
             float3 base = 0.0;

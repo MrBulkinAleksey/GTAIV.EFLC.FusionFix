@@ -788,6 +788,12 @@ DXR_SHARED bool ShareReceiverMaterial(DXR_UINT identity, bool hasDiffuse, DXR_UI
     return !ReceiverHasEmission(identity) && !finishSlot && (hasDiffuse || !(identity >> 16u));
 }
 
+// Quantized HDR triples for the sharp reflection layer and solid emitters.
+DXR_SHARED DXR_UINT CacheHdrWord(DXR_UINT r, DXR_UINT g, DXR_UINT b)
+{
+    return r | (g << 10u) | (b << 20u);
+}
+
 DXR_SHARED DXR_UINT ReceiverFinish(DXR_UINT rgb565, DXR_UINT rough, DXR_UINT metal, DXR_UINT spec)
 {
     return (rgb565 & 65535u) | ((rough & 31u) << 16u) | ((metal & 31u) << 21u) | ((spec & 63u) << 26u);

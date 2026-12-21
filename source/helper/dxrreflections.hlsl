@@ -353,6 +353,26 @@ float3 UnpackCacheHdr(float3 encoded)
     return sq * rcp(max(1.0 - peak, 0.004));
 }
 
+uint PackCacheHdr10(float3 linearRgb, out float3 encoded)
+{
+    uint3 codes = uint3(round(PackCacheHdr(linearRgb) * 1023.0));
+    // The sharp reflection residual must subtract exactly what the reader sees.
+    encoded = float3(codes) / 1023.0;
+    return CacheHdrWord(codes.x,codes.y,codes.z);
+}
+
+uint PackCacheHdr10(float3 linearRgb)
+{
+    float3 unused;
+    return PackCacheHdr10(linearRgb,unused);
+}
+
+float3 UnpackCacheHdr10(uint word)
+{
+    uint3 codes = uint3(word,word >> 10u,word >> 20u) & 1023u;
+    return UnpackCacheHdr(float3(codes) / 1023.0);
+}
+
 float2 PackOctNormal(float3 n)
 {
     n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);

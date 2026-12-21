@@ -38,10 +38,15 @@ struct ReceiverHit
     float t;
 };
 
+float ReceiverTextureLod(float distanceToEye)
+{
+    return clamp(log2(max(distanceToEye,1.0)*0.125),0.0,5.0);
+}
+
 // Only a solid surface with an emissive layer can reach the camera
 // query. Keep separate forward layers and banded emitters on their
 // existing paths. Emission here reserves HDR energy, never adds it.
-float3 ReceiverEmission(ReceiverHit hit, uint address, uint3 meta, float lod)
+float3 ReceiverEmission(ReceiverHit hit, uint address, uint3 meta)
 {
     if (!(flags & FlagHasEmissive) || !meta.y || (meta.x & (64u << 24u))) return 0.0;
     uint4 offsets = instanceMeta.Load4(address + MetaUvOffset);
@@ -70,13 +75,13 @@ float3 ReceiverEmission(ReceiverHit hit, uint address, uint3 meta, float lod)
     }
     if (meta.x & (128u << 24u)) strength *= nightEmission;
     if (!(strength > 0.0) || !isfinite(strength)) return 0.0;
-    float4 texel = SampleTextureRGBALod(meta.y,uv,controlled ? 0.0 : lod);
+    float4 texel = SampleTextureRGBALod(meta.y,uv,controlled ? 0.0 : ReceiverTextureLod(hit.t));
     float alpha = EmitterAlpha(controlled,offsets.w,texel.a,vertex.a);
     return texel.rgb * vertex.rgb * (strength*alpha);
 }
 
 // Ordinary receivers retain the host's full-resolution diffuse when
-// available. Emissive solids use the finish bits for the HDR estimate.
+// available. Emissive solids use the whole material word for the HDR estimate.
 uint2 CaptureReceiverMaterial(ReceiverHit hit, out bool shareable)
 {
     shareable = false;
@@ -84,12 +89,10 @@ uint2 CaptureReceiverMaterial(ReceiverHit hit, out bool shareable)
     uint3 meta = instanceMeta.Load3(address + MetaAlbedoAndFlags);
     bool emissive = (meta.x & (32u << 24u)) != 0u;
     uint identity = ReceiverIdentity(hit.instanceId,meta.y,emissive);
-    float3 base = UnpackRgba8(meta.x).rgb;
-    float lod = clamp(log2(max(hit.t,1.0)*0.125),0.0,5.0);
     [branch] if (emissive)
     {
-        float3 emitted = ReceiverEmission(hit,address,meta,lod);
-        return uint2(identity,ReceiverRgb565(base) | (ReceiverRgb565(PackCacheHdr(emitted)) << 16u));
+        float3 emitted = ReceiverEmission(hit,address,meta);
+        return uint2(identity,PackCacheHdr10(emitted));
     }
     uint surface = instanceMeta.Load(address + MetaSurface);
     bool pbr = (surface & 16384u) != 0u;
@@ -98,9 +101,11 @@ uint2 CaptureReceiverMaterial(ReceiverHit hit, out bool shareable)
         map = instanceMeta.Load(address + MetaMaterialSlots) >> 16u;
     float2 roughMetal = 1.0;
     const bool hasDiffuse = (flags & FlagHasDiffuse) != 0u;
+    float3 base = UnpackRgba8(meta.x).rgb;
     shareable = ShareReceiverMaterial(identity,hasDiffuse,map);
     [branch] if (!shareable)
     {
+        float lod = ReceiverTextureLod(hit.t);
         uint offset = instanceMeta.Load(address + MetaUvOffset);
         float2 uv = SurfaceUV(offset,hit.primitiveId,float3(1.0-hit.bary.x-hit.bary.y,hit.bary));
         if (!hasDiffuse && meta.y)
@@ -114,7 +119,9 @@ uint2 CaptureReceiverMaterial(ReceiverHit hit, out bool shareable)
     float rough = 0.45, metal = 0.0, spec = 0.04, wetLimit = 0.14;
     if (pbr) ApplyPbrCodes(meta.z,(meta.z >> 24u) & 7u,roughMetal,rough,metal,spec,wetLimit);
     uint3 finish = uint3(round(saturate(float3(rough,metal,spec))*float3(31,31,63)));
-    return uint2(identity,ReceiverFinish(ReceiverRgb565(base),finish.x,finish.y,finish.z));
+    uint fallback = 0u;
+    [branch] if (!hasDiffuse) fallback = ReceiverRgb565(base);
+    return uint2(identity,ReceiverFinish(fallback,finish.x,finish.y,finish.z));
 }
 
 float3 ReceiverBase(uint finish)
