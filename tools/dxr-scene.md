@@ -183,6 +183,14 @@ For a placement check, use an intact `BM_NYtraflite6d` (model 1951). Child 4 bel
 
 Compare native geometry and reflections at the standalone `cj_telgrphpole_4` (model 1158) near `(-1472.25, 414.63, 18.77)`. Its detailed drawable has six meshes. Check that the post and hardware occlude wires behind them, the leaves retain cutouts and the lamp lights up at dusk without illuminating the whole post. Repeat on a breakable streetlight while crossing the 25 m close-object boundary.
 
+## Pedestrian animation outside the camera
+
+CE can keep moving a pedestrian while the animation weight is zero. Compare the root position and the transforms of both feet relative to the pelvis before investigating pose uploads. A translating skeleton with fixed relative transforms is already frozen at the source.
+
+The GTA adapter extends the two animation visibility calls at CE 0xB57975 and 0xB57A4E. It requests up to eight admitted skinned pedestrians per snapshot, in collection priority order. Storefronts use the reflected frusta. Opaque reflective facades have no such frustum, so world reflections also request off-camera pedestrians within 32 m. Player and seated poses are excluded. The pool handle must still resolve to the original address within 250 ms.
+
+Keep a storefront in view and track a pedestrian walking behind the camera. Check foot motion on both sides of the screen edge and compare CPU frame time in a crowd with reflections enabled and disabled. Check seated passengers and slot reuse after a scene change.
+
 ## Reflected building shadows
 
 At the LOMBANK entrance near (-400, 1194, 15), look at the square pillar and pavement through the reflection in the right pane. Compare the shaded return of the pillar with the sunlit outer face. Check a slow pan until reflected paving crosses the bottom edge of the source image. Inspect the world reflection capture first. This pane may be drawn as opaque polished geometry even when the separate storefront buffer is empty.

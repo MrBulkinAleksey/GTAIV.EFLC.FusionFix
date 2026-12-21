@@ -13,6 +13,29 @@ namespace SceneSkin
 {
     constexpr unsigned MaxBones = 192;
 
+    // Filled in scene priority order. An address alone can outlive its actor.
+    struct ReflectedPoses
+    {
+        struct Entry { uintptr_t entity; int32_t handle; };
+        std::array<Entry,8> actors{};
+        size_t count = 0;
+        uint64_t collected = 0;
+
+        void Add(uintptr_t entity, int32_t handle)
+        {
+            if (entity && handle >= 0 && !(handle & 0x80) && count < actors.size())
+                actors[count++] = {entity,handle};
+        }
+
+        int32_t Find(uintptr_t entity, uint64_t now) const
+        {
+            if (now - collected <= 250)
+                for (size_t i = 0; i < count; ++i)
+                    if (actors[i].entity == entity) return actors[i].handle;
+            return -1;
+        }
+    };
+
     using Float3 = std::array<float,3>;
 
     // Expand the original triangle list in draw order. Reuse its input buffer

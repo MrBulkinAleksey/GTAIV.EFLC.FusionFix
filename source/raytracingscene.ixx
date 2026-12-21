@@ -244,6 +244,7 @@ namespace
 
     struct Snapshot
     {
+        SceneSkin::ReflectedPoses reflectedPoses;
         std::shared_ptr<const WorldView> world;
         std::shared_ptr<const WindowList> windows;
         uint32_t swapRevision = 0;
@@ -328,6 +329,7 @@ namespace
         Vector eye{};
         bool interior = false;
         bool storefronts = false;
+        bool worldReflections = false;
         bool adaptive = false;
         float lodPressure = 0.f;
         bool water = false;
@@ -1629,6 +1631,7 @@ namespace
         camera.adaptive = (frame.Flags & Protocol::ReflectionFlags::Adaptive) != 0;
         if (camera.adaptive && !(disabledQuality.load(std::memory_order_relaxed) & 2048u) && std::isfinite(frame.EffectPressure))
             camera.lodPressure = std::clamp(frame.EffectPressure,0.f,1.f);
+        camera.worldReflections = (frame.Flags & Protocol::ReflectionFlags::Reflections) != 0;
         camera.storefronts = (frame.Flags & Protocol::ReflectionFlags::Storefronts) != 0;
 
         const auto& clip = frame.WorldToClip;
@@ -4357,6 +4360,45 @@ namespace
         return base;
     }
 
+    // Off-camera meshes can still cast shadows or appear in glass.
+    constexpr RenderScene::PoseCadence poseCadence{32.f,55.f,0.12f,2,4,4};
+
+    using PoseVisibility = bool (__fastcall*)(uintptr_t, void*);
+    PoseVisibility nativePoseVisible = nullptr;
+
+    bool __fastcall ReflectedPoseVisible(uintptr_t entity, void* edx)
+    {
+        if (nativePoseVisible(entity, edx)) return true;
+        if (!reflectionsEnabled.load(std::memory_order_relaxed)) return false;
+        const auto snapshot = published.load();
+        if (!snapshot || !snapshot->reflectedPoses.count) return false;
+        const int32_t handle = snapshot->reflectedPoses.Find(entity, GetTickCount64());
+        if (handle < 0) return false;
+        const auto pool = CPed::GetPedPool();
+        return pool && pool->m_aFlags && pool->m_aStorage && (handle >> 8) < pool->m_nSize &&
+            pool->GetAt(handle) == reinterpret_cast<void*>(entity);
+    }
+
+    // CE tests camera visibility before setting the animation weight in two
+    // paths. Leave the global predicate, entity flags and detail mask alone.
+    void InstallPoseVisibility(uintptr_t base)
+    {
+        const auto predicate = base + 0x7105F0;
+        constexpr uintptr_t calls[] = {0x757975, 0x757A4E};
+        if (Read<uint32_t>(predicate) != 0x00F481F6 || Read<uint32_t>(predicate + 4) != 0x74040000)
+            return;
+        for (auto offset : calls)
+        {
+            const auto site = base + offset;
+            if (Read<uint16_t>(site - 2) != 0xCF8B || Read<uint8_t>(site) != 0xE8 ||
+                site + 5 + Read<int32_t>(site + 1) != predicate || Read<uint16_t>(site + 5) != 0xC084)
+                return;
+        }
+        nativePoseVisible = reinterpret_cast<PoseVisibility>(predicate);
+        for (auto offset : calls)
+            injector::MakeCALL(reinterpret_cast<uint8_t*>(base + offset), ReflectedPoseVisible);
+    }
+
     // A UV controller belongs to a placement. Several signs sharing the same
     // shader can have different clip clocks. Resolve the matching 64-byte
     // channel while collecting static geometry, before the render thread
@@ -6670,6 +6712,7 @@ namespace
                     if (host != vehicleBounds.end() && ReadVehiclePose(car, pose))
                         AttachOccupant(posed, host->placement, pose);
                 }
+                bool admittedSkin = false;
                 const auto bones = skinThisPed ? std::make_shared<std::vector<SkinMatrix>>(std::move(skinMats)) : nullptr;
                 for (const auto& pm : pedMeshes)
                 {
@@ -6691,6 +6734,7 @@ namespace
                     instance.closeTexture = candidate.distanceSquared <= CloseTextureRadiusSquared;
                     if (skinnedInstance)
                     {
+                        admittedSkin = true;
                         const DynamicMeshKey key{ candidate.entity, pm.mesh->id };
                         auto [it, inserted] = pedDynamicIds.try_emplace(key, DynamicMeshEntry{ 0, now });
                         if (inserted)
@@ -6702,6 +6746,18 @@ namespace
                     const auto& transform = skinnedInstance ? posed : candidate.placement;
                     std::memcpy(instance.objectToWorld, transform.rows, sizeof(instance.objectToWorld));
                     stats.triangles += pm.mesh->indices.size() / 3;
+                }
+                // Opaque reflective facades have no storefront frustum. Limit
+                // their fallback to nearby off-screen actors at full pose rate.
+                const Vector toEye{xyz[0] - camera.eye.x, xyz[1] - camera.eye.y, xyz[2] - camera.eye.z};
+                if (nativePoseVisible && admittedSkin && !car && candidate.entity != playerPed &&
+                    ((camera.storefronts && candidate.priorityDistanceSquared == -1.f) ||
+                     (camera.worldReflections && camera.frustum.count &&
+                      Dot(toEye,toEye) <= poseCadence.nearDistance * poseCadence.nearDistance &&
+                      !candidate.bounds.Intersects(camera.frustum))))
+                {
+                    if (auto* pool = CPed::GetPedPool())
+                        snapshot->reflectedPoses.Add(candidate.entity, pool->GetIndex(reinterpret_cast<void*>(candidate.entity)));
                 }
                 if (skinThisPed)
                     AddPedProps(candidate, models[candidate.model].info, pedPose, posed, *snapshot, stats, now, contact, waterZ);
@@ -6875,6 +6931,7 @@ namespace
             }
             staticCache.replacements = std::move(activeDummyObjects);
         }
+        snapshot->reflectedPoses.collected = now;
         snapshot->poseBytes = poseCapacity - poseBudget;
         auto split = snapshot->instances.begin() + worldInstanceCount;
         // Submit body parts and their rigid attachments together, before
@@ -6916,7 +6973,8 @@ namespace
             previous->world != snapshot->world ||
             previous->worldCount != snapshot->worldCount || previous->missingOwners != snapshot->missingOwners ||
             previous->mirrorTargets != snapshot->mirrorTargets || previous->instances != snapshot->instances;
-        if (geometryChanged || previous->hidePlayerHead != snapshot->hidePlayerHead ||
+        if (geometryChanged || snapshot->reflectedPoses.count || previous->reflectedPoses.count ||
+            previous->hidePlayerHead != snapshot->hidePlayerHead ||
             previous->dimmers != snapshot->dimmers || previous->signUV != snapshot->signUV)
         {
             // Visibility is checked against the submitted view in Publish.
@@ -7740,9 +7798,6 @@ namespace
         for (uint32_t i = 0; i < out.LightCount; ++i)
             Protocol::FinalizeLight(out.Lights[i]);
     }
-
-    // Off-camera meshes can still cast shadows or appear in glass.
-    constexpr RenderScene::PoseCadence poseCadence{32.f,55.f,0.12f,2,4,4};
 
     uint64_t PosePhase(const Instance& inst)
     {
@@ -8851,6 +8906,7 @@ namespace
                 }
                 if (const auto base = SceneCEBase())
                 {
+                    InstallPoseVisibility(base);
                     constexpr uint32_t sites[] = {0x640AAA, 0x64100E, 0x64146F, 0x6417DF, 0x641DDA, 0x64230E};
                     static SafetyHookMid sirenHooks[std::size(sites)];
                     for (size_t i = 0; i < std::size(sites); ++i)

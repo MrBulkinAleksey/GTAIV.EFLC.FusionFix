@@ -3,6 +3,23 @@
 #include "renderer/scene.hpp"
 #include <limits>
 
+TEST(reflected_pose_requests_keep_the_first_eight_live_handles_and_expire)
+{
+    SceneSkin::ReflectedPoses poses;
+    poses.collected = 1000;
+    poses.Add(0,1);
+    poses.Add(42,-1);
+    poses.Add(43,0x180);
+    CHECK(poses.count == 0);
+    for (int i = 0; i < 10; ++i) poses.Add(100 + i,(i << 8) | 3);
+    CHECK(poses.count == 8);
+    CHECK(poses.Find(100,1000) == 3);
+    CHECK(poses.Find(107,1250) == 0x703);
+    CHECK(poses.Find(108,1050) == -1);
+    CHECK(poses.Find(100,1251) == -1);
+    CHECK(poses.Find(100,999) == -1);
+}
+
 TEST(draw_indices_preserve_faces_and_visit_only_used_vertices_once)
 {
     uint16_t ids[]{4,1,3,3,1,0};
