@@ -828,6 +828,8 @@ public:
     struct DeclInfo
     {
         uint32_t Streams = 0;
+        uint16_t PositionStream = 0, PositionOffset = 0;
+        uint8_t PositionType = D3DDECLTYPE_UNUSED;
         bool Skinned = false;
     };
 
@@ -835,6 +837,7 @@ public:
     {
         IDirect3DIndexBuffer9* IndexBuffer = nullptr;
         IDirect3DVertexBuffer9* VertexBuffer = nullptr;
+        GtaIV::MotionStream Stream{};
         UINT StartIndex = 0;
         UINT PrimitiveCount = 0;
         UINT NumVertices = 0;
@@ -1026,6 +1029,12 @@ public:
             for (UINT i = 0; i < count && elements[i].Stream != 0xFF; ++i)
             {
                 info.Streams = std::max<uint32_t>(info.Streams, elements[i].Stream + 1u);
+                if (elements[i].Usage == D3DDECLUSAGE_POSITION && elements[i].UsageIndex == 0)
+                {
+                    info.PositionStream = elements[i].Stream;
+                    info.PositionOffset = elements[i].Offset;
+                    info.PositionType = elements[i].Type;
+                }
                 if (elements[i].Usage == D3DDECLUSAGE_BLENDINDICES)
                     info.Skinned = true;
             }
@@ -1060,7 +1069,8 @@ public:
         auto& draws = it->second.Draws;
         auto matches = [&](const DrawRecord& d)
         {
-            return d.IndexBuffer == current.IndexBuffer && d.VertexBuffer == current.VertexBuffer && d.StartIndex == current.StartIndex &&
+            return d.IndexBuffer == current.IndexBuffer && d.VertexBuffer == current.VertexBuffer &&
+                d.Stream == current.Stream && d.StartIndex == current.StartIndex &&
                 d.PrimitiveCount == current.PrimitiveCount && d.NumVertices == current.NumVertices &&
                 (d.Bones >= 0) == (current.Bones >= 0) && (d.Wheel >= 0) == (current.Wheel >= 0);
         };
@@ -1161,12 +1171,13 @@ public:
             decl->Release();
             return;
         }
-        IDirect3DVertexBuffer9* stream0 = nullptr;
-        UINT offset0 = 0, stride0 = 0;
+        IDirect3DVertexBuffer9* positionBuffer = nullptr;
+        UINT positionOffset = 0, positionStride = 0;
         const auto& declInfo = GetDeclInfo(decl);
+        const UINT slot = declInfo.PositionStream;
         DrawRecord draw;
         if (!declInfo.Streams || declInfo.Streams > MaxStreams ||
-            FAILED(device->GetStreamSource(0, &stream0, &offset0, &stride0)) ||
+            FAILED(device->GetStreamSource(slot, &positionBuffer, &positionOffset, &positionStride)) || !positionBuffer ||
             FAILED(device->GetVertexShaderConstantF(0, draw.World, 4)) ||
             (declInfo.Skinned && !ReadBonePalette(device, draw.Bones)) ||
             (bCapturing && vehicle && !declInfo.Skinned && !ReadWheel(device, draw)))
@@ -1174,7 +1185,7 @@ public:
             if (bCapturing) PartialMotion = true;
             decl->Release();
             indices->Release();
-            SAFE_RELEASE(stream0);
+            SAFE_RELEASE(positionBuffer);
             return;
         }
 
@@ -1184,7 +1195,9 @@ public:
         if (bCapturing)
         {
             draw.IndexBuffer = indices;
-            draw.VertexBuffer = stream0;
+            draw.VertexBuffer = positionBuffer;
+            draw.Stream = GtaIV::MotionStream::From(positionOffset, positionStride, baseVertex,
+                declInfo.PositionOffset, static_cast<uint8_t>(type), declInfo.PositionType);
             draw.StartIndex = startIndex;
             draw.PrimitiveCount = primitiveCount;
             draw.NumVertices = numVertices;
@@ -1204,7 +1217,7 @@ public:
         {
             decl->Release();
             indices->Release();
-            SAFE_RELEASE(stream0);
+            SAFE_RELEASE(positionBuffer);
             return;
         }
 
@@ -1222,11 +1235,12 @@ public:
         capture.Bones = draw.Bones;
         std::memcpy(capture.World, draw.World, sizeof(capture.World));
 
-        capture.Streams[0] = stream0;
-        capture.Offsets[0] = offset0;
-        capture.Strides[0] = stride0;
-        for (uint32_t i = 1; i < capture.StreamCount; ++i)
+        capture.Streams[slot] = positionBuffer;
+        capture.Offsets[slot] = positionOffset;
+        capture.Strides[slot] = positionStride;
+        for (uint32_t i = 0; i < capture.StreamCount; ++i)
         {
+            if (i == slot) continue;
             if (FAILED(device->GetStreamSource(i, &capture.Streams[i], &capture.Offsets[i], &capture.Strides[i])))
             {
                 if (moved) PartialMotion = true;

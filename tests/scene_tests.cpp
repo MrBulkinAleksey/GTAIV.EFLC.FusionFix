@@ -140,6 +140,21 @@ TEST(cascade_reuse_checks_the_far_edge_even_when_the_centre_matches)
     CHECK(!drawn.Fits(current, camera, 256, 2048, texels, depth));
 }
 
+TEST(object_motion_matches_the_addressed_positions_and_topology)
+{
+    using Stream = GtaIV::MotionStream;
+    const auto mesh = Stream::From(64, 32, 0, 4, 4, 2);
+    CHECK(mesh == Stream::From(0, 32, 2, 4, 4, 2));
+    CHECK(mesh == Stream::From(100, 32, -1, 0, 4, 2));
+    CHECK(mesh != Stream::From(64, 32, 1, 4, 4, 2));
+    CHECK(mesh != Stream::From(64, 24, 0, 4, 4, 2));
+    CHECK(mesh != Stream::From(64, 32, 0, 8, 4, 2));
+    CHECK(mesh != Stream::From(64, 32, 0, 4, 5, 2));
+    CHECK(mesh != Stream::From(64, 32, 0, 4, 4, 3));
+    CHECK(Stream::From(0, 32, -1, 0, 4, 2).origin == -32);
+    CHECK(Stream::From(0, 32, 1 << 27, 0, 4, 2).origin == (int64_t(1) << 32));
+}
+
 TEST(rigid_tire_motion_tracks_spin_suspension_and_deformation_independently_of_jitter)
 {
     CHECK(GtaIV::RigidTireShader(2760) && GtaIV::RigidTireShader(2762));

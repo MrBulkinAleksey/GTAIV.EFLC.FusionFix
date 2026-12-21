@@ -13,6 +13,24 @@ namespace GtaIV
         return shader == 2760 || shader == 2762;
     }
 
+    // A shared index buffer can address several parts of one vertex buffer.
+    // The stream binding and signed base vertex can split the same byte
+    // displacement differently between draws.
+    struct MotionStream
+    {
+        int64_t origin;
+        uint32_t stride;
+        uint8_t topology, positionType;
+
+        static constexpr MotionStream From(uint32_t offset, uint32_t stride, int32_t baseVertex,
+            uint16_t elementOffset, uint8_t topology, uint8_t positionType)
+        {
+            return { int64_t(baseVertex) * stride + offset + elementOffset, stride, topology, positionType };
+        }
+
+        constexpr bool operator==(const MotionStream&) const = default;
+    };
+
     struct WheelPose
     {
         // Four transform rows, two optional tyre deformation parameters,
