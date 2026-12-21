@@ -1516,30 +1516,35 @@ namespace
             swapChainReset = reset;
         }
 
-        // Its presents done, before what they read goes
-        void WaitForPresents()
+        // Detach the callback before its generation context goes away.
+        // Never reuse a chain if the SDK could not confirm detachment.
+        bool StopSwapChainGeneration()
         {
-            if (!swapChainContext)
-                return;
+            if (!amdSwapChain || !swapChainContext) return false;
+            bool detached = true;
+            if (frameGeneration)
+            {
+                ffxConfigureDescFrameGeneration configure{};
+                configure.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+                configure.swapChain = amdSwapChain;
+                configure.frameGenerationEnabled = false;
+                configure.generationRect = { 0, 0, static_cast<int32_t>(displayWidth), static_cast<int32_t>(displayHeight) };
+                const auto result = functions.Configure(&frameGeneration, &configure.header);
+                detached = result == FFX_API_RETURN_OK;
+                if (!detached) Log("AMD swap chain callback detach failed (%u), discarding the chain", result);
+            }
             ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 wait{};
             wait.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12;
-            functions.Dispatch(&swapChainContext, &wait.header);
-        }
-
-        // The swap chain keeps the frame generation's context for its callback: told to generate nothing before that goes
-        void StopSwapChainGeneration()
-        {
-            if (!amdSwapChain || !frameGeneration)
-                return;
-            ffxConfigureDescFrameGeneration configure{};
-            configure.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-            configure.swapChain = amdSwapChain;
-            configure.frameGenerationEnabled = false;
-            configure.generationRect = { 0, 0, static_cast<int32_t>(displayWidth), static_cast<int32_t>(displayHeight) };
-            functions.Configure(&frameGeneration, &configure.header);
-            WaitForPresents();
+            const auto result = functions.Dispatch(&swapChainContext, &wait.header);
+            if (result != FFX_API_RETURN_OK)
+            {
+                Log("AMD swap chain wait failed (%u), discarding the chain", result);
+                return false;
+            }
             swapChainHudLess = nullptr;
-            swapChainEnabled = false;
+            swapChainEnabled = swapChainReset = false;
+            callbackRejected = false;
+            return detached;
         }
 
         // After the Display let its reference go
@@ -1555,9 +1560,10 @@ namespace
             TakeCallbackCounts();
         }
 
+        // Display::Unbind has drained the previous configuration. A new
+        // context that failed during setup was never used by Present.
         void ReleaseFrameGeneration()
         {
-            StopSwapChainGeneration();
             if (frameGeneration)
                 functions.DestroyContext(&frameGeneration, nullptr);
             frameGeneration = nullptr;
@@ -2134,25 +2140,26 @@ namespace
             changed.notify_all();
         }
 
-        // Every job presented and the queue idle, before what they use goes
-        void Drain()
+        // All presentation work belongs to one binding. Retire it once,
+        // before any frame-generation context or shared texture is freed.
+        void Unbind()
         {
-            if (!queue)
-                return;
+            if (!Ready()) return;
+            Hide();
             {
                 std::unique_lock lock(mutex);
                 RequireGpu(changed.wait_for(lock, std::chrono::seconds(2), [&] { return jobs.empty() && !busy; }), "present drain");
             }
-            if (amd)
-                amd->WaitForPresents();
+            const bool reusable = !amd || amd->StopSwapChainGeneration();
             RequireGpu(SUCCEEDED((amd ? gameQueue : queue.Get())->Signal(fence.Get(), ++fenceValue)), "queue submission");
             WaitLocal(fenceValue, 2000);
+            Bind(nullptr, nullptr, nullptr, nullptr, nullptr);
+            if (!reusable) ReleaseSwapChain();
         }
 
         void Release()
         {
-            Drain();
-            Bind(nullptr, nullptr, nullptr, nullptr, nullptr);
+            Unbind();
             if (thread.joinable())
             {
                 {
@@ -2199,10 +2206,7 @@ namespace
         // Without the presentation: drained, hidden, its swap chain released
         void Stop()
         {
-            Drain();
-            Bind(nullptr, nullptr, nullptr, nullptr, nullptr);
-            if (window)
-                ShowWindowAsync(window, SW_HIDE);
+            Unbind();
             ReleaseSwapChain();
         }
     };
@@ -2286,10 +2290,7 @@ namespace
             // The GPU first: the contexts go before the textures, and nothing may still run with them, the frames waiting to
             // be presented included. AMD's swap chain is told first to generate nothing: it keeps the context.
             const auto stopStart = GetTickCount64();
-            fsr.StopSwapChainGeneration();
-            display.Drain();
-            display.Hide();
-            display.Bind(nullptr, nullptr, nullptr, nullptr, nullptr);
+            display.Unbind();
             const auto presentDone = GetTickCount64();
             RequireGpu(device.Flush(), "queue drain");
             const auto queuesDone = GetTickCount64();
@@ -2940,7 +2941,6 @@ namespace
         bool CheckPresentation()
         {
             if (!display.Failed()) return true;
-            fsr.StopSwapChainGeneration();
             display.Stop();
             return false;
         }
