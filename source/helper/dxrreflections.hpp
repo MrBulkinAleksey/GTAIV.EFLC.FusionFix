@@ -1127,6 +1127,22 @@ namespace DxrReflections
                     shadowMasks.Build(cb.lights, cb.lightCount, nullptr, shadowCells);
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + ShadowMasksOffset,
                     &shadowMasks, sizeof(shadowMasks));
+                float waterBounce[4]{};
+                if (cb.waterFlags & Protocol::WaterFlags::Caustics)
+                {
+                    const float height = scene.WaterEyeHeight(), z = cb.sunDirection[2];
+                    if (WaterBounceRange(height, z, cb.sunIntensity) && std::isfinite(cb.sunIntensity) &&
+                        std::isfinite(cb.sunDirection[0]) && std::isfinite(cb.sunDirection[1]))
+                    {
+                        waterBounce[0] = WaterSourceOffset(cb.sunDirection[0], z);
+                        waterBounce[1] = WaterSourceOffset(cb.sunDirection[1], z);
+                        waterBounce[2] = height;
+                        const float grazing = 1.f - z, square = grazing * grazing;
+                        const float fresnel = 0.0204f + 0.9796f * square * square * grazing;
+                        waterBounce[3] = cb.sunIntensity * fresnel * z * std::clamp((z - 0.16f) * 5.f, 0.f, 1.f);
+                    }
+                }
+                std::memcpy(frameBytes + WaterBounceOffset, waterBounce, sizeof(waterBounce));
                 const bool layers = lighting && hasMirrors;
                 if (layers && !layerHistory && !layerHistoryFailed)
                 {
@@ -1619,8 +1635,9 @@ namespace DxrReflections
         static constexpr UINT64 SecondaryDistantOffset = ReflectorOffset + sizeof(ReflectorTiles);
         static constexpr UINT MirrorStride = 24;
         static constexpr UINT64 ShadowMasksOffset = SecondaryDistantOffset + sizeof(Protocol::FrameData::SecondaryDistant);
-        static constexpr UINT64 GuideEnd = ShadowMasksOffset + sizeof(ShadowLightMasks);
-        static_assert(GuideEnd - NeeOffset == 30928);
+        static constexpr UINT64 WaterBounceOffset = ShadowMasksOffset + sizeof(ShadowLightMasks);
+        static constexpr UINT64 GuideEnd = WaterBounceOffset + 4 * sizeof(float);
+        static_assert(GuideEnd - NeeOffset == 30944);
         static constexpr UINT64 EffectsOffset = (GuideEnd + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 30336);
         static_assert(ReflectorOffset - NeeOffset == 30528);

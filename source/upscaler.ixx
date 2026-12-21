@@ -75,6 +75,7 @@ export namespace Upscaler
         uint32_t WaterFlags = 0;
         float WaterIntensity = 1.0f;
         float WaterWind = 0.0f;
+        float WaterLevel = 0.0f;
         IDirect3DTexture9* Water = nullptr;
         float ScreenGIRange = 0, ScreenGIRayLength = 0, FogDensity = 0, SceneFogDensity = 0, FogLightDensity = 0, CloudCover = 0, ScreenGIIntensity = 0;
         IDirect3DTexture9* Diffuse = nullptr;
@@ -105,7 +106,7 @@ export namespace Upscaler
     };
     inline bool (*QueryRayTracingTargets)(RayTracingTargets& out) = nullptr;
     inline bool (*ObserveRayTracingLight)(const rage::CLightSource&, float twinSpacing) = nullptr;
-    inline void (*SetRayTracingFrame)(const RayTracingSceneProtocol::FrameData& frame, float sceneRadius, bool waterGuide) = nullptr;
+    inline void (*SetRayTracingFrame)(const RayTracingSceneProtocol::FrameData& frame, float sceneRadius, bool waterGuide, float waterLevel) = nullptr;
     // Inspect the packet after publication, including motion-only updates.
     inline bool (*RayTracingOpticsVisible)() = nullptr;
     inline uint32_t (*ConfirmedScreenEffects)(uint32_t frame) = nullptr;

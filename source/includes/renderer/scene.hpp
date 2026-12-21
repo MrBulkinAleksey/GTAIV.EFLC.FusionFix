@@ -915,7 +915,10 @@ namespace RenderScene
     struct WaterGrid
     {
         int32_t x, y;
-        uint32_t count, reserved;
+        uint32_t count;
+        // Optional distance in metres above the horizontal plane used for
+        // the current raster water guide. Zero keeps older captures valid.
+        float eyeHeight;
         float heights[16];
         uint8_t cells[64*64];
     };

@@ -98,15 +98,22 @@ float3 WaterRelative(uint2 pixel, float depth)
 
 // Project a point on the same water plane into the full-resolution guide.
 // Interpolate only valid water texels so a shoreline or a boat cannot bend the rays.
-float3 WaterSunSlope(float3 relativePos)
+float3 WaterSunSlope(float4 clip, bool bounce)
 {
-    const float4 clip = mul(worldToClip, float4(relativePos, 0.0));
     if (clip.w <= 0.01) return 0.0;
     const float2 uv = clip.xy / clip.w * float2(0.5,-0.5) + 0.5;
     const float2 at = uv * float2(renderSize) + jitter - 0.5;
     const int2 cell = int2(floor(at));
     if (any(cell < 0) || any(cell + 1 >= int2(renderSize))) return 0.0;
     const float2 f = frac(at);
+    // At a swimmer's eye height adjacent water texels can be far apart
+    // in view depth. Allow one pixel of slope on the same raster plane.
+    float tolerance = 0.02;
+    if (bounce)
+    {
+        const float2 dz = abs(clipToRelativeWorld[2].xy) * (2.0 / float2(renderSize));
+        tolerance = clamp((dz.x + dz.y) * clip.w / max(0.05,waterBounce.z),0.02,0.12);
+    }
     float2 normalXY = 0.0;
     float weight = 0.0;
     [unroll]
@@ -114,13 +121,20 @@ float3 WaterSunSlope(float3 relativePos)
     {
         const int2 corner = int2(k & 1,k >> 1);
         const float4 g = waterGuide[cell + corner];
-        if (g.z <= 0.0 || !all(isfinite(g)) || abs(g.z - clip.w) > max(0.08,0.02 * clip.w)) continue;
+        if (g.z <= 0.0 || !all(isfinite(g)) || abs(g.z - clip.w) > max(0.08,tolerance * clip.w)) continue;
         const float2 w = lerp(1.0 - f,f,float2(corner));
         weight += w.x * w.y;
         normalXY += g.xy * (w.x * w.y);
     }
     if (weight < 0.5) return 0.0;
-    const float3 ray = refract(-sunDirection,WaveNormal(normalXY / weight),0.7502);
+    const float3 n = WaveNormal(normalXY / weight);
+    if (bounce)
+    {
+        const float3 up = reflect(-sunDirection,n);
+        if (up.z <= 0.08) return 0.0;
+        return float3(up.xy / up.z, smoothstep(0.5,1.0,weight) * smoothstep(0.08,0.25,up.z));
+    }
+    const float3 ray = refract(-sunDirection,n,0.7502);
     if (ray.z >= -0.05) return 0.0;
     return float3(ray.xy / -ray.z, smoothstep(0.5,1.0,weight));
 }
@@ -132,6 +146,7 @@ float WaterFocus(float3 relativePos, float drop)
 {
     if (drop < 0.06 || drop >= 6.0) return 0.0;
     const float radius = 0.12 + 0.06 * saturate(drop * 0.5);
+    const float4 centre = mul(worldToClip,float4(relativePos,0.0));
     float2 dx = 0.0, dy = 0.0;
     float support = 0.0;
     [loop]
@@ -139,9 +154,10 @@ float WaterFocus(float3 relativePos, float drop)
     {
         const float angle = (i + 0.5) * 0.523598776;
         const float2 axis = float2(cos(angle),sin(angle));
-        const float3 offset = float3(axis * radius,0.0);
-        const float3 plus = WaterSunSlope(relativePos + offset);
-        const float3 minus = WaterSunSlope(relativePos - offset);
+        // Opposite donors share one projected offset before perspective division.
+        const float4 offset = mul(worldToClip,float4(axis * radius,0.0,0.0));
+        const float3 plus = WaterSunSlope(centre + offset,false);
+        const float3 minus = WaterSunSlope(centre - offset,false);
         const float w = min(plus.z,minus.z);
         const float2 change = (plus.xy - minus.xy) * w;
         dx += axis.x * change;
@@ -151,9 +167,7 @@ float WaterFocus(float3 relativePos, float drop)
     const float scale = drop / (6.0 * radius);
     const float2 a = float2(1,0) + dx * scale;
     const float2 b = float2(0,1) + dy * scale;
-    const float projected = abs(a.x * b.y - a.y * b.x);
-    // Compress the peak continuously near folds instead of clipping it to a flat patch.
-    const float focus = saturate((1.0 - projected) / (1.0 + 0.6 * projected));
+    const float focus = WaterConcentration(a.x * b.y - a.y * b.x);
     return focus * smoothstep(2.0,5.5,support) * (1.0 - smoothstep(2.0,6.0,drop));
 }
 
@@ -413,8 +427,11 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
     delta *= 1.0 - smoothstep(0.7 * reach,reach,dist);
     if (!all(isfinite(delta))) return 0.0;
     const uint2 xy = uint2(round(saturate(n.xy * 0.5 + 0.5) * 1023.0));
+    // Resolve also needs sun visibility when only caustics are enabled.
+    // Keep the original shadow history comparison when shadows are off.
+    const uint visibility = waterBounce.w > 0.0 && (!sunlit || blocked) ? 1u : 0u;
     stamp = xy.x | (xy.y << 10u) | (uint(round(saturate(g.w)*255.0)) << 20u) |
-        (kind << 28u) | (moving ? 0x80000000u : 0u);
+        ((kind | visibility) << 28u) | (moving ? 0x80000000u : 0u);
     if ((waterHistory & 1u) && (flags & FlagHistoryValid) && !moving)
     {
         // Project the virtual object for reflection-dominated pixels. Keep
@@ -432,7 +449,7 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
                 if (old.w > 0.0 && abs(old.w - receiverPrev.w) < max(0.08,0.025 * receiverPrev.w))
                 {
                     const uint tag = previousWaterNormals[tap];
-                    if ((tag >> 28u) != kind) return float4(delta, g.z);
+                    if (!WaterHistoryMatches(tag,stamp,(waterFlags & WaterShadow) != 0u)) return float4(delta, g.z);
                     const float2 oldXY = float2(tag & 1023u,(tag >> 10u) & 1023u) * (2.0 / 1023.0) - 1.0;
                     const float oldSSR = float((tag >> 20u) & 255u) / 255.0;
                     const float keep = (1.0 - smoothstep(0.005,0.08,length(oldXY-n.xy))) *
@@ -462,6 +479,61 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     waterDelta[id.xy] = value;
     // As in ClassifyWater, zero depth invalidates any previous normal tag.
     if (value.w > 0.0) waterNormals[id.xy] = stamp;
+}
+
+// Gather the sun visibility already traced for the current water surface.
+// A dry cell has no valid normal tag. Use the rotating sample centres, so a
+// stationary shadow does not move by one pixel every checkerboard phase.
+float WaterSunVisibility(float2 raster)
+{
+    const float2 cell = (raster - 0.5 - float2(LightingPixel(uint2(0,0)))) * 0.5;
+    const int2 base = int2(floor(cell));
+    const float2 f = frac(cell);
+    float lit = 0.0;
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        const int2 corner = int2(i & 1, i >> 1);
+        const int2 p = base + corner;
+        if (any(p < 0) || any(p * 2 >= int2(renderSize))) continue;
+        [branch] if (!(waterDelta[p].w > 0.0)) continue;
+        if (waterNormals[p] & (1u << 28u)) continue;
+        const float2 weight = lerp(1.0 - f,f,float2(corner));
+        lit += weight.x * weight.y;
+    }
+    return lit;
+}
+
+// Approximate the inverse map on a flat water plane, then measure how
+// neighbouring reflected rays concentrate at the receiver's height.
+// Only visible, sunlit water can light a facing hull or quay.
+float3 ReflectedWaterLight(float3 relativePos, float3 n, float rise, float reach)
+{
+    const float facing = dot(n,float3(sunDirection.xy,-sunDirection.z));
+    if (facing <= 0.0) return 0.0;
+    const float3 waterPoint = float3(relativePos.xy + waterBounce.xy * rise,-waterBounce.z);
+    const float4 clip = mul(worldToClip,float4(waterPoint,0.0));
+    if (clip.w <= 0.05) return 0.0;
+    const float2 at = (clip.xy / clip.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + jitter;
+    const float2 edge = min(at,float2(renderSize) - at);
+    if (!all(edge > 1.0)) return 0.0;
+    const float visibility = WaterSunVisibility(at);
+    [branch] if (visibility <= 0.0) return 0.0;
+
+    // World-space offsets keep the ripple scale independent of resolution.
+    const float radius = 0.10 + 0.06 * saturate(rise);
+    const float4 x = mul(worldToClip,float4(radius,0,0,0));
+    const float4 y = mul(worldToClip,float4(0,radius,0,0));
+    const float3 right = WaterSunSlope(clip + x,true), left = WaterSunSlope(clip - x,true);
+    const float3 top = WaterSunSlope(clip + y,true), bottom = WaterSunSlope(clip - y,true);
+    const float support = min(min(right.z,left.z),min(top.z,bottom.z));
+    const float scale = rise / (2.0 * radius);
+    const float2 a = float2(1,0) + (right.xy - left.xy) * scale;
+    const float2 b = float2(0,1) + (top.xy - bottom.xy) * scale;
+    const float focus = WaterConcentration(a.x * b.y - a.y * b.x);
+    const float fade = smoothstep(0.025,0.16,rise) * (1.0 - smoothstep(0.65,2.4,rise)) *
+        (1.0 - smoothstep(14.0,24.0,reach)) * smoothstep(1.0,14.0,min(edge.x,edge.y));
+    return sunColor * (waterBounce.w * facing * visibility * support * focus * fade);
 }
 
 float3 ResolveWater(uint2 pixel, float4 guide)

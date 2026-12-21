@@ -602,6 +602,45 @@ static_assert(DxrReflections::DisableSignWeights == RS::PerfDisable::SignWeights
 static_assert(DxrReflections::DisableLightingStores == RS::PerfDisable::LightingStores);
 static_assert(DxrReflections::DisableLightingTaps == RS::PerfDisable::LightingTaps);
 
+TEST(reflected_water_light_needs_a_nearby_sunlit_plane)
+{
+    using DxrReflections::WaterBounceRange;
+    using DxrReflections::WaterSourceOffset;
+    CHECK(WaterBounceRange(0.4f,0.8f,1.f));
+    CHECK(!WaterBounceRange(0.f,0.8f,1.f));
+    CHECK(!WaterBounceRange(27.f,0.8f,1.f));
+    CHECK(!WaterBounceRange(std::numeric_limits<float>::quiet_NaN(),0.8f,1.f));
+    CHECK(!WaterBounceRange(1.f,0.16f,1.f));
+    CHECK(!WaterBounceRange(1.f,0.8f,0.f));
+    // A receiver two metres up sees the source 1.5 m towards the sun.
+    CHECK(std::abs(2.f * WaterSourceOffset(0.6f,0.8f) - 1.5f) < 1e-6f);
+    CHECK(WaterSourceOffset(-0.6f,0.8f) < 0.f);
+}
+
+TEST(water_focus_only_adds_light_for_compressed_footprints)
+{
+    using DxrReflections::WaterConcentration;
+    CHECK(WaterConcentration(1.f) == 0.f);
+    CHECK(WaterConcentration(-1.5f) == 0.f);
+    CHECK(WaterConcentration(0.f) == 1.f);
+    CHECK(WaterConcentration(-0.25f) == WaterConcentration(0.25f));
+    CHECK(WaterConcentration(0.25f) > WaterConcentration(0.75f));
+    CHECK(WaterConcentration(0.75f) > 0.f);
+}
+
+TEST(water_history_ignores_only_visibility_when_water_shadows_are_off)
+{
+    using DxrReflections::WaterHistoryMatches;
+    for (unsigned a = 0; a < 16; ++a)
+        for (unsigned b = 0; b < 16; ++b)
+        {
+            const unsigned last = (a << 28) | 0x1234u;
+            const unsigned now = (b << 28) | 0x5abcdu;
+            CHECK(WaterHistoryMatches(last,now,true) == (a == b));
+            CHECK(WaterHistoryMatches(last,now,false) == ((a >> 1) == (b >> 1)));
+        }
+}
+
 TEST(sharp_layer_eligibility_survives_signed_half_guide_encoding)
 {
     for (unsigned code = 0; code < 255; ++code)

@@ -493,6 +493,7 @@ private:
                 if (!reflections && !out.WaterFlags && !R.RTLightingEnabled(out.FeatureFlags)) return false;
                 out.BuildFogCloud = [](auto& frame) { PostFxResources.BuildFogCloud(frame); };
                 out.WaterIntensity = R.fRTWaterIntensity;
+                out.WaterLevel = R.lastWaterPlane;
                 out.WaterWind = std::clamp(R.Cloud.wind, 0.0f, 2.0f);
                 if (out.WaterFlags && R.waterGuideFrame && R.waterGuideFrame == FrameHistory::Frame() &&
                     FrameHistory::Current().Valid && !memcmp(R.waterGuideCamera,

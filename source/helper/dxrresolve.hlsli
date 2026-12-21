@@ -167,6 +167,12 @@ ResolveTap LoadResolveTap(int2 cell)
     return sampleData;
 }
 
+float3 ResolveTint(int2 pixel, float3 source)
+{
+    if (flags & FlagHasDiffuse) return gbufferDiffuse[pixel].rgb;
+    return saturate((max(source, 0.0) + 0.04) / (max(RadiancePeak(source), 0.0) + 0.16));
+}
+
 [numthreads(8, 8, 1)]
 void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
@@ -259,7 +265,9 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float4 fog = float4(0,0,0,1);
     if (flags & FlagFog) fog = FogAt(id.xy,reach);
     float4 spray = WaterSpray(id.xy,(valid || optical) ? reach : 50.0);
-    if (optical || !valid || !surface || depth <= 0.01 || depth > 100.0)
+    const float rise = relativePos.z + waterBounce.z;
+    const bool nearWater = waterBounce.w > 0.0 && reach < 24.0 && rise > 0.025 && rise < 2.4;
+    if (optical || !valid || (!surface && !nearWater) || depth <= 0.01 || depth > 100.0)
     {
         litComposite[id.xy] = float4(lerp(front * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
         return;
@@ -268,16 +276,24 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const uint activity = tiled ? resolveActivity & (ownerBit | (ownerBit << 16u)) : 0xffffffffu;
     const uint flashes = FlashWordMask(relativePos);
     // Flashes use full-resolution receivers even on empty half-res tiles.
-    if (!activity && !flashes)
+    const bool shade = surface && (activity || flashes);
+    if (!shade && historyOwner) previousLighting[home] = 0.0;
+
+    // Use this frame's waves outside the opaque history, including when
+    // caustics are the only effect. Share the receiver normal and tint.
+    float3 n = 0.0;
+    if (shade || nearWater) n = FacingGBufferNormal(pixel,relativePos);
+    float3 bounce = 0.0;
+    [branch] if (nearWater) bounce = ReflectedWaterLight(relativePos,n,rise,reach);
+    if (!shade)
     {
-        if (historyOwner) previousLighting[home] = 0.0;
-        litComposite[id.xy] = float4(lerp(source.rgb * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
+        if (any(bounce > 0.0)) front += ResolveTint(pixel,source.rgb) * bounce;
+        litComposite[id.xy] = float4(lerp(front * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
         return;
     }
     const bool checkOutliers = gi && (activity >> 16u);
     const int2 localCell = int2((id.xy & 7u) >> 1u);
     const int firstTap = localCell.y * 6 + localCell.x;
-    const float3 n = FacingGBufferNormal(pixel,relativePos);
     const bool materials = (passOptions.w & HasReceiverMaterials) != 0u;
     float4 materialSum = 0.0;
     float3 emissionSum = 0.0;
@@ -417,8 +433,9 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const float4 correction = sum * normalization;
     const float4 occlusion = occlusionSum * normalization;
     // Fall back to the HDR chromaticity on builds without a compatible diffuse buffer.
-    float3 tint = (flags & FlagHasDiffuse) ? gbufferDiffuse[pixel].rgb :
-        saturate((max(source.rgb, 0.0) + 0.04) / (max(RadiancePeak(source.rgb), 0.0) + 0.16));
+    float3 tint = ResolveTint(pixel,source.rgb);
+    // Keep the bounce independent of the rotating half-resolution support.
+    front += tint * bounce;
     if (!(flags & FlagHasDiffuse) && baseWeight > 0.0)
         tint = lerp(tint,materialSum.rgb/baseWeight,smoothstep(0.05,0.5,baseWeight));
     float diffuse = materials && total > 0.0 ? saturate(materialSum.w/total) : 1.0;
@@ -446,6 +463,6 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const float3 remaining = max(0.0, shadowable - flashShadow) * (1.0 - shadow);
     const float3 transfer = min(correction.rgb,0.0) + max(correction.rgb,0.0) * diffuse;
     const float3 adjustment = max(tint * transfer, -0.9 * remaining);
-    const float3 lit = source.rgb - ambientLoss - flashShadow - (shadowable - flashShadow) * shadow + adjustment;
+    const float3 lit = front - ambientLoss - flashShadow - (shadowable - flashShadow) * shadow + adjustment;
     litComposite[id.xy] = float4(lerp(lit * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
 }

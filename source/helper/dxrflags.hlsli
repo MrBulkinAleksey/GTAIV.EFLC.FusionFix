@@ -11,6 +11,34 @@ namespace DxrReflections
 #define DXR_SHARED
 #endif
 
+// Reflect the incoming sun ray in a horizontal water plane. The source
+// moves towards the sun from the receiver by rise * sun.xy / sun.z.
+DXR_SHARED bool WaterBounceRange(float eyeHeight, float sunZ, float intensity)
+{
+    return eyeHeight > 0.0f && eyeHeight < 27.0f && sunZ > 0.16f && sunZ <= 1.0f && intensity > 0.0f;
+}
+
+DXR_SHARED float WaterSourceOffset(float sunAxis, float sunZ)
+{
+    return sunAxis / sunZ;
+}
+
+// Compression of a projected patch. Uniform tilt preserves area. Folds
+// approach a bounded peak and divergence contributes no extra light.
+DXR_SHARED float WaterConcentration(float determinant)
+{
+    const float area = determinant < 0.0f ? -determinant : determinant;
+    return area < 1.0f ? (1.0f - area) / (1.0f + 0.6f * area) : 0.0f;
+}
+
+// Bit 28 doubles as a sun visibility marker for reflected caustics.
+// Only water shadowing needs this bit to invalidate its own history.
+DXR_SHARED bool WaterHistoryMatches(DXR_UINT previous, DXR_UINT current, bool shadows)
+{
+    const DXR_UINT mask = shadows ? 15u : 14u;
+    return (((previous ^ current) >> 28u) & mask) == 0u;
+}
+
 // Only these effects consume the second, short-term lighting history.
 static DXR_SHARED const DXR_UINT FlagDiffuseGI = 1u << 11;
 static DXR_SHARED const DXR_UINT FlagEmissive = 1u << 12;

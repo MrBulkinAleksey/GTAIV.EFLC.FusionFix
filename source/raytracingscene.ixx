@@ -306,6 +306,7 @@ namespace
 
     // Render-thread frame parameters set by Temporal right before Upscaler::Evaluate.
     Protocol::FrameData currentFrame{};
+    float waterEyeHeight = 0.f;
 
     struct PriorityPlane
     {
@@ -8094,6 +8095,7 @@ namespace
         // Keep captured managed textures alive through all uploads and early exits.
         struct ReleaseSprites { ~ReleaseSprites() { spriteDraws.clear(); } } releaseSprites;
         FillFrameData(shared.Frame,snapshot.get());
+        shared.WaterMap.eyeHeight = waterEyeHeight;
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
         shared.Frame.BlasBudgetMiB = link.blasBudgetMiB;
         shared.Frame.SceneEpoch = epoch;
@@ -9027,7 +9029,7 @@ namespace
                     }
                 };
                 Upscaler::SetRayTracingScenePublisher(Publish, debugSceneLog);
-                Upscaler::SetRayTracingFrame = [](const Protocol::FrameData& frame, float sceneRadius, bool waterGuide)
+                Upscaler::SetRayTracingFrame = [](const Protocol::FrameData& frame, float sceneRadius, bool waterGuide, float waterLevel)
                 {
                     currentFrame = frame;
                     const auto camera = MakePriorityCamera(frame);
@@ -9037,6 +9039,7 @@ namespace
                     }
                     reflectionsEnabled.store((frame.Flags & Protocol::ReflectionFlags::Enabled) != 0 && !helperUnavailable.load());
                     if (!waterGuide) currentFrame.Water = 0;
+                    waterEyeHeight = waterGuide ? frame.EyePosition[2] - waterLevel : 0.f;
 
                     if (sceneRadius >= 25.0f && sceneRadius <= 2000.0f)
                         activeRadius.store(sceneRadius);

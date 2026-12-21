@@ -2047,7 +2047,7 @@ public:
     {
         RenderScale::RayTargetMs(false);
         if (Upscaler::SetRayTracingFrame)
-            Upscaler::SetRayTracingFrame({}, 0.0f, false);
+            Upscaler::SetRayTracingFrame({}, 0.0f, false, 0.0f);
         if (Upscaler::NotifyRayTracingEvaluated)
             Upscaler::NotifyRayTracingEvaluated(false, TemporalAA::SceneFrame);
         PublishedRT = false;
@@ -2371,7 +2371,7 @@ public:
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::ResetCache;
             if (Upscaler::SetRayTracingFrame)
             {
-                Upscaler::SetRayTracingFrame(rtInput, rtTargets.SceneRadius, frame.RtWater != nullptr);
+                Upscaler::SetRayTracingFrame(rtInput, rtTargets.SceneRadius, frame.RtWater != nullptr, rtTargets.WaterLevel);
                 PublishedRT = true;
             }
 

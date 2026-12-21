@@ -756,6 +756,7 @@ namespace DxrScene
             std::atomic_ref(shared->ScreenSerial).store(shared->FrameSerial, std::memory_order_release);
         }
         void ConfirmLocalShadows() const { shared->LocalShadowSerial = shared->FrameSerial; }
+        float WaterEyeHeight() const { return shared ? shared->WaterMap.eyeHeight : 0.f; }
         const Protocol::FrameData* Frame() const
         {
             return shared && shared->Signature == Protocol::Magic ? &shared->Frame : nullptr;

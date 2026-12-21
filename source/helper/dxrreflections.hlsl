@@ -137,6 +137,7 @@ cbuffer NeeGuides : register(b1)
     uint4 secondaryDistant;
     uint4 primaryShadowMasks[4]; // submission order, then tree order
     uint4 primaryShadowCells[2]; // one bit per coarse XY cell
+    float4 waterBounce; // xy source offset per metre, z eye height above plane, w solar gain
 };
 
 cbuffer Constants : register(b0)
