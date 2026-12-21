@@ -288,6 +288,15 @@ namespace
         return bDeferredFlow ? std::min(fShowGeneratedAt + fDelay, 0.98f) : fDelay;
     }
 
+    uint32_t DueDraws[2]{};
+
+    void UpdateDrawThresholds()
+    {
+        for (int which = 0; which < 2; ++which)
+            DueDraws[which] = RenderScene::PresentationDraw(nPacing == 2 ? TargetDraws[which] : 0.0,
+                DrawsEma, Aim(which));
+    }
+
     // Aim for 32 samples and leave room for a sudden increase in draw
     // count. Always reserve the last timestamp for the frame boundary.
     constexpr size_t MaxCheckpoints = 128;
@@ -330,6 +339,8 @@ namespace
     void ResetPacingTargets()
     {
         TargetDraws[0] = TargetDraws[1] = 0.0;
+        // A settings reload or query failure can occur during a pending pair.
+        UpdateDrawThresholds();
         EvaluateInterval = {};
         Stats = {};
         GpuStats = {};
@@ -991,11 +1002,10 @@ namespace
     bool IsDue(int which)
     {
         if (nPacing == 0) return Now().QuadPart >= PendingWindow.target;
-        const double target = nPacing == 2 && TargetDraws[which] > 0.0
-            ? TargetDraws[which] : Aim(which) * DrawsEma;
-        const bool predicted = target > 0.0 && DrawsThisFrame >= target;
+        const uint32_t target = DueDraws[which];
+        const bool predicted = target && DrawsThisFrame >= target;
         if (nPacing != 2 || !bDeferredFlow)
-            return target > 0.0 ? predicted : Now().QuadPart >= PendingWindow.target;
+            return target ? predicted : Now().QuadPart >= PendingWindow.target;
 
         // Sample periodically during geometry. Check every draw once the
         // prediction arrives or sparse, expensive post processing begins.
@@ -1018,9 +1028,9 @@ namespace
         const bool stamp = bGpuRecording && !f.discard && DrawsThisFrame >= NextCheckpoint &&
             f.count < MaxCheckpoints - (f.evaluated ? 1u : 3u);
         if (!stamp && !Pending) return;
-        if (DeviceUnavailable()) return;
         if (stamp)
         {
+            if (DeviceUnavailable()) return;
             NextCheckpoint = DrawsThisFrame + CheckpointEvery;
             if (!Checkpoint(device, DrawsThisFrame)) SuspendGpuTiming();
         }
@@ -1032,6 +1042,7 @@ namespace
         // can exceed the desired gap even when CPU submissions are close.
         if ((f.evaluated && f.presentAfterEvaluate) || IsDue(Pending.Generated() ? 0 : 1))
         {
+            if (DeviceUnavailable()) return;
             f.presentAfterEvaluate = false;
             PresentWaiting(device, false);
         }
@@ -1585,8 +1596,12 @@ namespace
                 PendingFrame = FrameNumber;
                 pendingSince = pairStart;
                 Pending.Begin(waiting);
-                if (bDeferredFlow != waiting) ResetPacingTargets();
-                bDeferredFlow = waiting;
+                if (bDeferredFlow != waiting)
+                {
+                    bDeferredFlow = waiting;
+                    ResetPacingTargets();
+                }
+                else UpdateDrawThresholds();
                 LogFlow(waiting);
                 FusionFix::bFrameGenerationPresenting = true;
                 if (waiting)

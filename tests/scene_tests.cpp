@@ -219,6 +219,26 @@ TEST(deferred_presentation_has_one_slot_at_frame_end)
     }
 }
 
+TEST(presentation_draw_keeps_fractional_targets_and_clock_fallback)
+{
+    using RS::PresentationDraw;
+    CHECK(PresentationDraw(0,0,0.2) == 0);
+    CHECK(PresentationDraw(0,7000,0) == 0);
+    CHECK(PresentationDraw(0,6011,0.2) == 1203);
+    CHECK(PresentationDraw(0.25,6011,0.2) == 1);
+    CHECK(PresentationDraw(4130,6011,0.7) == 4130);
+    CHECK(PresentationDraw(4130.01,6011,0.7) == 4131);
+    CHECK(PresentationDraw(UINT32_MAX,0,0) == UINT32_MAX);
+    for (double predicted : {0.0, 0.5, 245.25, 6022.0, 6022.00001})
+        for (double fraction : {0.0, 0.2, 0.7, 0.98})
+        {
+            const double target = predicted > 0.0 ? predicted : 5818.4 * fraction;
+            const auto first = PresentationDraw(predicted,5818.4,fraction);
+            CHECK((first == 0) == (target == 0.0));
+            if (first) CHECK(first - 1 < target && first >= target);
+        }
+}
+
 TEST(deferred_presentation_bounds_early_draws_and_missing_predictions)
 {
     constexpr int64_t start = int64_t(1) << 55;

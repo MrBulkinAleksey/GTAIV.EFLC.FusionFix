@@ -20,6 +20,18 @@ namespace RenderScene
         return double(now - start) * 1000.0 / double(frequency);
     }
 
+    // The draw hook observes integer counts. Round the prediction up once
+    // per pair to preserve the first draw at or beyond the fractional aim.
+    // Zero retains the clock fallback until a positive estimate is available.
+    constexpr uint32_t PresentationDraw(double prediction, double average, double fraction)
+    {
+        const double target = prediction > 0.0 ? prediction : average * fraction;
+        if (!(target > 0.0)) return 0;
+        if (target >= UINT32_MAX) return UINT32_MAX;
+        const auto whole = static_cast<uint32_t>(target);
+        return whole + (target > whole);
+    }
+
     // A previous GPU timeline predicts a draw, not a time. Let that draw
     // absorb up to a fifth of the interval for the copy and Present. Once
     // the clock reaches the target, a shorter draw list must not block it.
