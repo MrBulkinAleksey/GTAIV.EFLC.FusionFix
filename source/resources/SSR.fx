@@ -849,9 +849,16 @@ float SSRSurfaceWeight(float2 uv, out float wetOnly, out float rawDepth, out flo
         // its puddles, which go by their own gloss of 0.9 above: at full weight over all the ground, tree trunks
         // showed in the roads and lawns, and the puddles did not stand out of the film around them.
         float film = 0.35 * smoothstep(0.2, 0.46, gloss);
-        float wet = fWetness * film * smoothstep(0.75, 0.9, GBufferNormalWorld(uv).z);
-        wetOnly = saturate(wet - weight);
-        weight = max(weight, wet);
+        // The normal can only reduce the film contribution. Glossy paint and
+        // dry materials already above this bound need no normal fetch here.
+        float maxWet = fWetness * film;
+        [branch]
+        if (maxWet > weight)
+        {
+            float wet = maxWet * smoothstep(0.75, 0.9, GBufferNormalWorld(uv).z);
+            wetOnly = saturate(wet - weight);
+            weight = max(weight, wet);
+        }
     }
     return weight;
 }
@@ -1513,12 +1520,12 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     if (fVehicleScale != 1.0)
     {
         float id = floor(tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r * 255.0 + 0.5);
-        id -= id >= 128.0 ? 128.0 : 0.0;
-        if (fmod(id, 8.0) == 2.0)
+        // Bits 3 and 7 disappear together when taking the low three bits.
+        if (frac(id * 0.125) == 0.25)
             r.rgb *= fVehicleScale;
     }
     [branch]
-    if (wetReflectionScale.z > 0.0)
+    if (any(mask > 0.0))
     {
         // Keep more sky at grazing angles. The deferred pass already scales
         // specular intensity, so use only a gentle Fresnel modulation here.
