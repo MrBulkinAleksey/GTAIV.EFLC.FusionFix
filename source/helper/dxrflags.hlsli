@@ -693,6 +693,21 @@ DXR_SHARED bool CheckerHole(DXR_UINT x, DXR_UINT y, DXR_UINT frameId)
     return ((x ^ y ^ frameId) & 1u) != 0u;
 }
 
+// Give both checker phases a chance to find a narrow light on the
+// unperturbed coat ray before rotating the sample to another pixel.
+DXR_SHARED bool CoatCentrePhase(DXR_UINT x, DXR_UINT y, DXR_UINT frameId, bool checker)
+{
+    const DXR_UINT phase = checker ? frameId >> 1u : frameId;
+    return ((x + 2u*y + phase) & 3u) == 0u;
+}
+
+DXR_SHARED bool NeedsFixedEmitterHistory(bool hole, bool forcedMirror, float coat, bool centre)
+{
+    // An emitter can change either the sampling decision or the direction
+    // of an already scheduled ray. A forced mirror has no scatter.
+    return !forcedMirror && (hole || (coat > 0.f && !centre));
+}
+
 // Only odd/odd checker holes have four diagonal 2x2 anchors. Restrict
 // the fallback to mixed sampling rates and a known receiver normal.
 DXR_SHARED bool RetryCheckerFill(DXR_UINT x, DXR_UINT y, int stride, bool preserve, bool sparseNeighbour)

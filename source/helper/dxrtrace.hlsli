@@ -401,6 +401,10 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     float4 material = 0.0;
     [branch] if (schedule || (vehicle && scatter)) material = gbufferSpecular[pixel];
 
+    const bool forcedMirror = mirror && ((dist < 18.0 && budgetPressure < 0.5) ||
+        (!(qualityFlags & DisablePaintGlassSky) && paint && dist < 4.0));
+    const float coat = vehicle && scatter ? smoothstep(0.50, 0.60, material.g) : 0.0;
+    const bool centrePhase = CoatCentrePhase(id.x,id.y,frame,(flags & FlagFastChecker) != 0u);
     bool followEmitter = false;
     int skip = IsCheckerSkipped(id.xy, rough) ? 1 : (IsRoughSkipped(id.xy, rough) ? 2 : 0);
     if (!(flags & FlagHistoryValid))
@@ -493,10 +497,10 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         // Rotate a fine sample through the sparse lattice while retaining the fixed anchor.
         if (skip == 4 && refresh) skip = 0;
     }
-    else if (skip != 0)
+    else if (NeedsFixedEmitterHistory(skip != 0,forcedMirror,coat,centrePhase))
     {
-        // Fixed checkerboard has no receiver reprojection. Refresh smoke
-        // and mixed glows as well as lenses before filling from bodywork.
+        // Preserve the centre direction on both checker phases, including
+        // traced anchors. Fixed sampling has no receiver reprojection.
         const float4 old = previousReflectionGeometry[id.xy];
         followEmitter = EmissionHistory(old.w) && abs(old.z - viewDepth) < max(0.08, viewDepth * 0.02) &&
             dot(normal, UnpackOctNormal(old.xy)) > 0.94;
@@ -504,8 +508,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     }
     // Use one deterministic centre sample on nearby mirror lobes. Retain
     // the adaptive checkerboard when the frame is already over budget.
-    if (mirror && dist < 18.0 && budgetPressure < 0.5) skip = 0;
-    if (!(qualityFlags & DisablePaintGlassSky) && paint && mirror && dist < 4.0) skip = 0;
+    if (forcedMirror) skip = 0;
     if (skip != 0)
     {
         // Negative w reserves this vector for Fill. Preserve the exact
@@ -544,11 +547,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         // Match the vehicle mask in SSR.fx: category 2 is the car body.
         // Keep the base gloss for coverage and sampling density. Only the clear
         // top layer determines the reflected ray spread on glossy paint.
-        const float coat = vehicle ? smoothstep(0.50, 0.60, material.g) : 0.0;
-        // Periodically sample the centre of the coat lobe to find narrow
-        // lenses. Re-test that direction even when a lens was dark.
-        const uint phase = (flags & FlagFastChecker) ? frame >> 1u : frame;
-        const bool centre = followEmitter || ((id.x + 2u * id.y + phase) & 3u) == 0u;
+        const bool centre = followEmitter || centrePhase;
         const float rayRoughness = lerp(rough, centre ? 0.0 : min(rough, 0.10), coat);
         const float radius = sqrt(Random(state)) * rayRoughness * rayRoughness * 0.35;
         const float3 tangent = normalize(cross(abs(reflDir.z) < 0.95 ? float3(0,0,1) : float3(0,1,0), reflDir));

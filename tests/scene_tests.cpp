@@ -2958,6 +2958,22 @@ TEST(smooth_reflection_fill_keeps_the_receiver_across_checker_phases)
     CHECK(!CompatibleFillNormal(-1.0f));
 }
 
+TEST(fixed_coat_sampling_follows_lights_on_both_checker_phases)
+{
+    using namespace DxrReflections;
+    for (unsigned frame = 0; frame < 8; ++frame)
+    {
+        const bool hole = CheckerHole(3,2,frame);
+        const bool centre = CoatCentrePhase(3,2,frame,true);
+        CHECK(centre == (frame == 2 || frame == 3));
+        CHECK(CoatCentrePhase(3,2,frame,false) == (frame % 4 == 1));
+        CHECK(NeedsFixedEmitterHistory(hole,false,1.f,centre) == (hole || !centre));
+        CHECK(NeedsFixedEmitterHistory(false,false,0.5f,centre) == !centre);
+        CHECK(NeedsFixedEmitterHistory(hole,false,0.f,centre) == hole);
+        CHECK(!NeedsFixedEmitterHistory(hole,true,0.f,centre));
+    }
+}
+
 TEST(scene_checker_axial_taps_use_the_opposite_phase)
 {
     using namespace DxrReflections;
