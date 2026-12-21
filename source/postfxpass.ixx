@@ -273,7 +273,6 @@ namespace PostFxPass
         const UINT first = binding.firstFloat;
         const bool snapshot = binding.endFloat > first &&
             SUCCEEDED(real->GetPixelShaderConstantF(first, registers.data() + 4 * first, binding.endFloat - first));
-        bool ok = true;
         std::string traced;
         for (const auto& c : binding.constants)
         {
@@ -291,17 +290,18 @@ namespace PostFxPass
                     if (c.type == D3DXPT_FLOAT)
                     {
                         float f[4] = {};
-                        ok &= SUCCEEDED(effect->GetFloatArray(h, f, columns));
+                        if (FAILED(effect->GetFloatArray(h, f, columns))) return false;
                         for (UINT k = 0; k < columns; ++k)
                             values[e * 4 + k] = int(f[k]);
                     }
-                    else
-                        ok &= SUCCEEDED(effect->GetIntArray(h, &values[e * 4], columns));
+                    else if (FAILED(c.type == D3DXPT_BOOL ? effect->GetBoolArray(h, &values[e * 4], columns)
+                                                        : effect->GetIntArray(h, &values[e * 4], columns)))
+                        return false;
                 }
                 if (c.set == D3DXRS_INT4)
                 {
                     const HRESULT hr = pDevice->SetPixelShaderConstantI(c.reg, values, c.count);
-                    ok &= SUCCEEDED(real == pDevice ? hr : real->SetPixelShaderConstantI(c.reg, values, c.count));
+                    if (FAILED(real == pDevice ? hr : real->SetPixelShaderConstantI(c.reg, values, c.count))) return false;
                 }
                 else
                 {
@@ -309,7 +309,7 @@ namespace PostFxPass
                     for (UINT e = 0; e < (std::min)(c.count, 16u); ++e)
                         b[e] = values[e * 4] != 0;
                     const HRESULT hr = pDevice->SetPixelShaderConstantB(c.reg, b, c.count);
-                    ok &= SUCCEEDED(real == pDevice ? hr : real->SetPixelShaderConstantB(c.reg, b, c.count));
+                    if (FAILED(real == pDevice ? hr : real->SetPixelShaderConstantB(c.reg, b, c.count))) return false;
                 }
                 continue;
             }
@@ -317,21 +317,21 @@ namespace PostFxPass
                 continue;
             auto* have = registers.data() + 4 * c.reg;
             if (!snapshot && FAILED(real->GetPixelShaderConstantF(c.reg, have, c.count)))
-            {
-                ok = false;
-                continue;
-            }
+                return false;
             float want[16 * 4];
             std::memcpy(want, have, c.count * 4 * sizeof(float));
             for (UINT e = 0; e < elements; ++e)
             {
                 D3DXHANDLE h = c.elements[e];
                 if (c.type == D3DXPT_FLOAT)
-                    ok &= SUCCEEDED(effect->GetFloatArray(h, &want[e * 4], columns));
+                {
+                    if (FAILED(effect->GetFloatArray(h, &want[e * 4], columns))) return false;
+                }
                 else
                 {
                     int v[4] = {};
-                    ok &= SUCCEEDED(effect->GetIntArray(h, v, columns));
+                    if (FAILED(c.type == D3DXPT_BOOL ? effect->GetBoolArray(h, v, columns)
+                                                    : effect->GetIntArray(h, v, columns))) return false;
                     for (UINT k = 0; k < columns; ++k)
                         want[e * 4 + k] = float(v[k]);
                 }
@@ -342,7 +342,7 @@ namespace PostFxPass
                     differs |= want[e * 4 + k] != have[e * 4 + k];
             if (differs)
             {
-                ok &= RageDirect3DDevice9::SetPixelConstantsBoth(pDevice, c.reg, want, c.count);
+                if (!RageDirect3DDevice9::SetPixelConstantsBoth(pDevice, c.reg, want, c.count)) return false;
                 if (SSRTrace::Active())
                 {
                     char item[160];
@@ -354,7 +354,7 @@ namespace PostFxPass
         }
         if (SSRTrace::Active() && !traced.empty())
             SSRTrace::Line("  constants set:%s", traced.c_str());
-        return ok;
+        return true;
     }
 
     // The registers of a shader of an effect and the parameters they take, read once
@@ -468,9 +468,9 @@ namespace PostFxPass
         // table. GetEffectBinding retries missing metadata on the next draw.
         if (samplers.empty() && SSRTrace::Active())
             SSRTrace::Line("  no sampler metadata, using D3DX bindings");
-        BindEffectConstants(pDevice, effect, binding);
         const void* shader = ps;
         ps->Release();
+        if (!BindEffectConstants(pDevice, effect, binding)) return false;
 
         std::string traced;
         for (const auto& sampler : samplers)

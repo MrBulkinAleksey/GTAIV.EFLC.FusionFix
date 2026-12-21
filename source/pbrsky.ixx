@@ -159,12 +159,9 @@ static bool DrawTables(IDirect3DDevice9* pDevice, float sunHeight, float haze)
             ok = SUCCEEDED(effect->CommitChanges()) &&
                 SetTextureBoth(pDevice, 0, transmittance ? nullptr : R.SkyTransmittanceTex->mD3DTexture) &&
                 SetTextureBoth(pDevice, 1, transmittance || scatter ? nullptr : R.SkyMultiScatterTex->mD3DTexture) &&
-                SetTextureBoth(pDevice, 2, cached ? R.SkySideTex : nullptr);
-            if (ok)
-            {
-                BindEffectConstantsOnly(pDevice, effect);
-                ok = SUCCEEDED(ScreenQuad::Full(float(width), float(height)).Draw(pDevice));
-            }
+                SetTextureBoth(pDevice, 2, cached ? R.SkySideTex : nullptr) &&
+                BindEffectConstantsOnly(pDevice, effect) &&
+                SUCCEEDED(ScreenQuad::Full(float(width), float(height)).Draw(pDevice));
             if (FAILED(effect->EndPass())) ok = false;
         }
         return SUCCEEDED(effect->End()) && ok;
