@@ -3711,6 +3711,31 @@ TEST(scene_paired_spots_share_native_power_and_skip_dark_apertures)
     }
 }
 
+TEST(scene_lighting_epoch_tracks_sky_interior_and_effective_inputs)
+{
+    using DxrReflections::LightingEpoch;
+    namespace F = RS::ReflectionFlags;
+    auto frame = std::make_unique<RS::FrameData>();
+    const auto initial = LightingEpoch(*frame,F::DiffuseGI,0u);
+    frame->FrameIndex++;
+    frame->EyePosition[0] = 4.f;
+    frame->SkyHorizonColor[0] = 0.01f;
+    CHECK(LightingEpoch(*frame,F::DiffuseGI | F::HistoryValid | F::Profile,0u) == initial);
+    frame->SkyHorizonColor[0] = 0.5f;
+    CHECK(LightingEpoch(*frame,F::DiffuseGI,0u) != initial);
+    frame->SkyHorizonColor[0] = 0.f;
+    frame->SkyZenithColor[2] = 0.75f;
+    CHECK(LightingEpoch(*frame,F::DiffuseGI,0u) != initial);
+    frame->SkyZenithColor[2] = 0.f;
+    frame->InteriorFactor = 1.f;
+    CHECK(LightingEpoch(*frame,F::DiffuseGI,0u) != initial);
+    frame->InteriorFactor = 0.f;
+    CHECK(LightingEpoch(*frame,F::DiffuseGI | F::Probes,0u) != initial);
+    CHECK(LightingEpoch(*frame,F::DiffuseGI | F::Emissive,0u) != initial);
+    CHECK(LightingEpoch(*frame,F::DiffuseGI | F::HasGlassSceneColor,0u) != initial);
+    CHECK(LightingEpoch(*frame,F::DiffuseGI,1u) != initial);
+}
+
 TEST(scene_light_cell_keys_track_shape_and_window_emission)
 {
     using DxrReflections::LightCellKey;

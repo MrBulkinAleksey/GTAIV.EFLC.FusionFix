@@ -465,6 +465,8 @@ With Physical Sky active, check the horizon, sunset tint, cloud highlights and f
 
 Pan across the edge of a reflected matte facade at 20–35 m and beyond 35 m. Partial coverage in the screen irradiance cache keeps the same weight when a triangle or distant lighting entry becomes available or expires. The cached local estimate excludes the screen contribution.
 
+Hold sunlight and ambient colour constant while changing only the horizon or zenith colour, then vary the interior blend. Inspect distant glass beyond 42 m for alternating old and new colours. A change of quantized lighting state should refresh both halves of the glass, invalidate cached radiance and raise probe update priority. Repeat when the pre-fog colour input becomes unavailable.
+
 With a fixed camera, change a lamp radius from 40 to 80 m. Cells covered by both radii must refresh even if the light list stays identical. Changing only volumetric scattering leaves the surface key intact. Repeat with a window fill and an unpaired emissive window. Changes to pane height, emission strength or UV mapping must refresh affected cells.
 
 The triangle cache reserves 2 MiB for static matte hits. It keys samples by triangle, material, world cell, view, normal and local light state. Road entries expire after three frames and other entries after ten. The GPU can remove storefront-only and emission-only records from the main TLAS when dedicated lists cover them and at least 128 records and 1/16 of the list can be removed. The CPU still provides exact sizes. Main compaction uses an additional 1 MiB of descriptor storage. Tile coverage takes eight bytes per 8 × 8 tile.

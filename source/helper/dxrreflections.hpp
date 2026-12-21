@@ -801,12 +801,10 @@ namespace DxrReflections
                 }
                 if (cb.qualityFlags != lastQualityFlags || useMaterials != lastReceiverMaterials)
                     cb.flags &= ~F::HistoryValid;
-                cb.cacheEpoch = cb.qualityFlags * 0x9e3779b9u ^ QuantizeLighting(cb.sunIntensity) ^ (QuantizeLighting(cb.ambientScale) << 16);
-                for (int i = 0; i < 3; ++i)
-                    cb.cacheEpoch = cb.cacheEpoch * 16777619u + QuantizeLighting(cb.sunDirection[i]) +
-                        257u * QuantizeLighting(cb.sunColor[i]) + 65537u * QuantizeLighting(cb.ambientColor[i]);
-                cb.cacheEpoch = cb.cacheEpoch * 16777619u + QuantizeLighting(cb.wetness) + 257u * QuantizeLighting(frame->NightEmission);
-                if (reuse && cb.cacheEpoch == lastLightingEpoch) cb.flags |= 1u << 31;
+                if (!glassColor) cb.flags &= ~F::HasGlassSceneColor;
+                cb.cacheEpoch = LightingEpoch(*frame, cb.flags, cb.qualityFlags);
+                const bool stableLighting = reuse && cb.cacheEpoch == lastLightingEpoch;
+                if (stableLighting) cb.flags |= 1u << 31;
                 if (!diffuse) cb.flags &= ~Protocol::ReflectionFlags::HasDiffuse;
                 if (scene.HasEmissive())
                 {
@@ -837,12 +835,10 @@ namespace DxrReflections
                     extras.guideFeedback = lastFeedback && (cb.flags & F::HistoryValid) &&
                         travel < 1.f && alignment > 0.995f ? 2u : 1u;
                 // Only the same shared glass output from the immediately preceding scene frame.
-                if (previousGlass && traceGlass && reuse && (cb.flags & Protocol::ReflectionFlags::HistoryValid) && !resetCache)
+                if (previousGlass && traceGlass && stableLighting && (cb.flags & F::HistoryValid) && !resetCache)
                     cb.flags |= ReuseGlass;
                 if (!ssr)
                     cb.flags &= ~Protocol::ReflectionFlags::HasSsrMask;
-                if (!glassColor)
-                    cb.flags &= ~Protocol::ReflectionFlags::HasGlassSceneColor;
                 cb.storefrontRange = Protocol::StorefrontRange;
                 cb.nightEmission = frame->NightEmission;
                 cb.emissionBandCount = (std::min)(frame->EmissionBandCount,Protocol::MaxEmissionBands);
@@ -1069,7 +1065,7 @@ namespace DxrReflections
                 const bool trackCells = useShortHistory && reuse && (cb.flags & F::DiffuseGI)
                     && CanReuseReceiverLighting(receiverGuides) && !(cb.qualityFlags & DisableLightingReuse);
                 const bool compareCells = trackCells && haveCellKeys && !resetCache && (cb.flags & F::HistoryValid)
-                    && (cb.flags & 0x80000000u) && !std::memcmp(lastGridXY, cb.gridOrigin, sizeof(lastGridXY));
+                    && stableLighting && !std::memcmp(lastGridXY, cb.gridOrigin, sizeof(lastGridXY));
                 for (unsigned i = 0; i < 256; ++i)
                 {
                     const uint32_t key = cb.cellKeys[i];

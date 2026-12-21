@@ -106,6 +106,31 @@ namespace DxrReflections
         return std::isfinite(value) ? uint32_t(int(std::clamp(value,-10000.f,10000.f)*32.f)) : 0u;
     }
 
+    // Include the environment sampled by probe misses and off-screen
+    // specular lighting. Ignore small changes within a quantization step.
+    // Use the effective pass flags after optional inputs and pipelines fall back.
+    inline uint32_t LightingEpoch(const RenderScene::FrameData& frame, uint32_t flags, uint32_t quality)
+    {
+        namespace F = RenderScene::ReflectionFlags;
+        uint32_t key = quality * 0x9e3779b9u;
+        auto mix = [&](uint32_t value) { key = (key ^ value) * 16777619u; };
+        mix(flags & (F::Probes | F::Emissive | F::HasGlassSceneColor));
+        mix(QuantizeLighting(frame.SunIntensity));
+        mix(QuantizeLighting(frame.AmbientScale));
+        for (int i = 0; i < 3; ++i)
+        {
+            mix(QuantizeLighting(frame.SunDirection[i]));
+            mix(QuantizeLighting(frame.SunColor[i]));
+            mix(QuantizeLighting(frame.AmbientColor[i]));
+            mix(QuantizeLighting(frame.SkyHorizonColor[i]));
+            mix(QuantizeLighting(frame.SkyZenithColor[i]));
+        }
+        mix(QuantizeLighting(frame.Wetness));
+        mix(QuantizeLighting(frame.NightEmission));
+        mix(QuantizeLighting(std::clamp(frame.InteriorFactor,0.f,1.f)));
+        return key;
+    }
+
     // Match LightHistory for shape changes. Quantizing inverse metres at
     // 1/32 would give every light beyond 32 m the same radius code.
     inline uint32_t LightCellKey(const RenderScene::Light& light)
