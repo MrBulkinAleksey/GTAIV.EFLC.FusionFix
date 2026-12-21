@@ -1,3 +1,5 @@
+#include "../../helper/rasterhistory.hlsli"
+
 // Temporal anti-aliasing shaders: object motion vectors, camera motion vectors and the resolve.
 //
 // Motion vectors are stored as (previous - current) in texture coordinates, jitter excluded:
@@ -284,6 +286,25 @@ struct ResolveOut
 #endif
 };
 
+// A newly visible pixel must reject history even if the nearer neighbour
+// is still in view. Check both ends of a borrowed vector at silhouettes.
+float2 HistoryMotion(sampler2D vectors, float2 uv, float2 texel, float2 offset)
+{
+    float2 motion = tex2Dlod(vectors, float4(uv, 0.0, 0.0)).xy;
+    float2 own = uv + motion;
+    [branch]
+    if (any(offset != 0.0) && InsideRaster(own.x, own.y, 1.0, 1.0))
+    {
+        float2 donor = clamp(uv + offset * texel, 0.5 * texel, 1.0 - 0.5 * texel);
+        float2 candidate = tex2Dlod(vectors, float4(donor, 0.0, 0.0)).xy;
+        float2 source = donor + candidate;
+        float2 target = uv + candidate;
+        if (InsideRaster(source.x, source.y, 1.0, 1.0) && InsideRaster(target.x, target.y, 1.0, 1.0))
+            motion = candidate;
+    }
+    return motion;
+}
+
 ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
 {
     static const float2 offsets[9] =
@@ -300,9 +321,6 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
     float3 filtered = 0.0;
     float centreLuma = 0.0;
 
-    float closestDepth = 1.0;
-    float2 closestOffset = 0.0;
-
     [unroll]
     for (int i = 0; i < 9; ++i)
     {
@@ -317,15 +335,6 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
         boxMax = max(boxMax, c);
 
         filtered += c * gKernel[i / 3][i % 3];
-
-        float depth = tex2Dlod(DepthTex, float4(tap, 0.0, 0.0)).r;
-        // Equal depths are common on flat surfaces. Prefer this pixel's
-        // motion over the top-left neighbour across a coplanar edge.
-        if (depth < closestDepth || (i == 4 && depth == closestDepth))
-        {
-            closestDepth = depth;
-            closestOffset = offsets[i];
-        }
     }
 
     // A uniform neighbourhood clips every history sample back to
@@ -334,10 +343,28 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
     [branch]
     if (gTaa.z > 0.0 && any(boxMin != boxMax))
     {
-        float2 motion = tex2Dlod(MotionTex, float4(uv + closestOffset * gTexel.xy, 0.0, 0.0)).xy;
+        // Only pixels that can reuse history need the nine depth samples.
+        // Start below the centre depth so a smooth slope keeps its vector.
+        float centreDepth = tex2Dlod(DepthTex, float4(uv, 0.0, 0.0)).r;
+        float closestDepth = centreDepth - InputDepthTolerance(centreDepth);
+        float2 closestOffset = 0.0;
+        [unroll]
+        for (int j = 0; j < 9; ++j)
+        {
+            if (j == 4) continue;
+            float2 tap = uv + offsets[j] * gTexel.xy;
+            float depth = tex2Dlod(DepthTex, float4(tap, 0.0, 0.0)).r;
+            if (depth < closestDepth)
+            {
+                closestDepth = depth;
+                closestOffset = offsets[j];
+            }
+        }
+
+        float2 motion = HistoryMotion(MotionTex, uv, gTexel.xy, closestOffset);
         float2 historyUV = uv + motion;
         [branch]
-        if (all(historyUV == saturate(historyUV)))
+        if (InsideRaster(historyUV.x, historyUV.y, 1.0, 1.0))
         {
             float3 mean = m1 / 9.0;
             float3 sigma = sqrt(max(m2 / 9.0 - mean * mean, 0.0));
@@ -441,9 +468,10 @@ float4 PS_SteadyDepth(float2 uv : TEXCOORD0) : COLOR0
     if (farthest - nearest <= gSteadyEdge.x)
         return float4(now, 0.0, 0.0, 1.0);
 
-    float2 motion = tex2Dlod(SteadyMotionTex, float4(uv + nearestOffset * gSteadyTexel.xy, 0.0, 0.0)).xy;
+    if (now - nearest <= gSteadyEdge.x) nearestOffset = 0.0;
+    float2 motion = HistoryMotion(SteadyMotionTex, uv, gSteadyTexel.xy, nearestOffset);
     float2 historyUV = uv + motion;
-    if (any(historyUV != saturate(historyUV)))
+    if (!InsideRaster(historyUV.x, historyUV.y, 1.0, 1.0))
         return float4(now, 0.0, 0.0, 1.0);
 
     float history = clamp(tex2Dlod(SteadyHistTex, float4(historyUV, 0.0, 0.0)).r, nearest, farthest);

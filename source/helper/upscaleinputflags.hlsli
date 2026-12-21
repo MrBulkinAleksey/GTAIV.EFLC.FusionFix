@@ -7,6 +7,7 @@
 namespace UpscaleInput
 {
 using RasterHistory::InsideRaster;
+using RasterHistory::InputDepthTolerance;
 #define INPUT_UINT unsigned
 #define INPUT_SHARED inline constexpr
 #else
@@ -19,12 +20,6 @@ static INPUT_SHARED const INPUT_UINT InputLighting = 1u << 1;
 static INPUT_SHARED const INPUT_UINT InputReflection = 1u << 2;
 static INPUT_SHARED const INPUT_UINT OutputMasks = 1u << 3;
 static INPUT_SHARED const INPUT_UINT InputLightingHistory = 1u << 4;
-
-INPUT_SHARED float InputDepthTolerance(float depth)
-{
-    float tolerance = (1.0f-depth)*0.04f;
-    return tolerance > 1e-6f ? tolerance : 1e-6f;
-}
 
 INPUT_SHARED bool InputForeground(float candidate, float depth, float tolerance)
 {
