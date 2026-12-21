@@ -1250,7 +1250,21 @@ namespace DxrScene
             uint64_t dynamicCapacity{}, normalCapacity{}, done{}, revision{}, subsetRevision{};
             UINT index{};
             bool tailsOnly{};
-        } spare[2];
+
+            // Only after the scene fence has drained. Fixed-size resources
+            // belong to the device. All content and fence stamps belong to
+            // the old scene, including the compact descriptor layout.
+            void ResetForScene()
+            {
+                Packet fresh{};
+                fresh.index = index;
+                fresh.allocator.Swap(allocator);
+                fresh.instances.Swap(instances);
+                fresh.metaUpload.Swap(metaUpload);
+                *this = std::move(fresh);
+            }
+        } spare[SceneUploadCursor::Slots-1];
+        static_assert(SceneUploadCursor::Slots == 3); // active plus two alternating spares
         UINT packetIndex = 0, nextPacket = 0;
         uint64_t packetDone = 0, revision = 0, currentRevision = 0, fullRevision = 0;
         static constexpr uint32_t DescsPerBlock = 64;
@@ -1319,7 +1333,8 @@ namespace DxrScene
             uint64_t signal{};
             uint32_t added{}, poses{}, placed{}, main{}, panes{}, emitters{}, shadows{}, gather{};
             const char* mainAction{};
-        } buildTrace[3]{};
+        } buildTrace[SceneUploadCursor::Slots]{};
+        static constexpr UINT TimestampsPerPacket = 3;
         LogFunction traceWriter{};
         ComPtr<ID3D12QueryHeap> buildQueries;
         ComPtr<ID3D12Resource> buildResults;
@@ -1382,8 +1397,8 @@ namespace DxrScene
             WaitForSceneFence(packetDone);
             if (buildResults && packetDone)
             {
-                const size_t base = packetIndex * 3;
-                D3D12_RANGE read{ base * 8, (base + 3) * 8 };
+                const size_t base = packetIndex * TimestampsPerPacket;
+                D3D12_RANGE read{ base * sizeof(uint64_t), (base + TimestampsPerPacket) * sizeof(uint64_t) };
                 void* ptr{};
                 if (SUCCEEDED(buildResults->Map(0, &read, &ptr)))
                 {
@@ -1538,7 +1553,7 @@ namespace DxrScene
             queue = direct;
             listType = (queue && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
                 ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT;
-            D3D12_QUERY_HEAP_DESC q{ D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 9, 0 };
+            D3D12_QUERY_HEAP_DESC q{ D3D12_QUERY_HEAP_TYPE_TIMESTAMP, SceneUploadCursor::Slots * TimestampsPerPacket, 0 };
             if (SUCCEEDED(queue->GetTimestampFrequency(&gpuHz)) && gpuHz &&
                 SUCCEEDED(device->CreateQueryHeap(&q, IID_PPV_ARGS(&buildQueries))))
             {
@@ -1546,7 +1561,7 @@ namespace DxrScene
                 heap.Type = D3D12_HEAP_TYPE_READBACK;
                 D3D12_RESOURCE_DESC d{};
                 d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                d.Width = 9 * sizeof(uint64_t);
+                d.Width = q.Count * sizeof(uint64_t);
                 d.Height = d.DepthOrArraySize = d.MipLevels = d.SampleDesc.Count = 1;
                 d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
                 if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d,
@@ -1726,7 +1741,7 @@ namespace DxrScene
         // Each descriptor page lives until BeginPacket waits on the matching
         // allocator fence. A dispatch exposes only the preceding mip as an SRV.
         static constexpr UINT MipPageSize = 4096;
-        std::vector<ComPtr<ID3D12DescriptorHeap>> mipPages[3];
+        std::vector<ComPtr<ID3D12DescriptorHeap>> mipPages[SceneUploadCursor::Slots];
         ComPtr<ID3D12RootSignature> mipRoot;
         ComPtr<ID3D12PipelineState> mipPipeline;
         bool mipFailed = false;
@@ -2865,9 +2880,21 @@ namespace DxrScene
             Check(queue->Signal(fence.Get(), ++fenceValue), "could not signal DXR scene reset");
             WaitForSceneFence(fenceValue);
             const auto drained = GetTickCount64();
-            for (auto& p : spare) p = {};
+            const bool rotate = (shared->Frame.Flags & Protocol::ReflectionFlags::AsyncBuild) != 0;
+            unsigned retained = 0;
+            for (auto& p : spare)
+            {
+                if (rotate && p.allocator)
+                {
+                    p.ResetForScene();
+                    ++retained;
+                }
+                else p = {};
+            }
+            // Preserve the ring permutation even if only one spare exists.
+            // A newly allocated second spare still receives slot two.
+            if (!retained) packetIndex = nextPacket = 0;
             singlePacket = false;
-            packetIndex = nextPacket = 0;
             packetDone = revision = currentRevision = fullRevision = 0;
             for (auto& trace : buildTrace) trace = {};
             blockRevision.fill(0);
@@ -2940,9 +2967,9 @@ namespace DxrScene
             gridCached = false;
             residentMeta.clear();
             const auto done = GetTickCount64();
-            log("DXR scene reset %llu ms (fences %llu, packets %llu, detail %llu, geometry %llu, textures %llu, other %llu, deferred %u)",
+            log("DXR scene reset %llu ms (fences %llu, packets %llu, detail %llu, geometry %llu, textures %llu, other %llu, deferred %u, retained spares %u)",
                 done-start,drained-start,detailStart-drained,detailDone-detailStart,geometryDone-detailDone,
-                texturesDone-geometryDone,done-texturesDone,unsigned(deferred));
+                texturesDone-geometryDone,done-texturesDone,unsigned(deferred),retained);
         }
 
         // A static mesh ID identifies immutable local triangles for the
@@ -3143,7 +3170,7 @@ namespace DxrScene
             Check(list->Reset(allocator.Get(), nullptr), "could not reset scene list");
             frameCompactCount = 0;
 
-            const UINT queryBase = packetIndex * 3;
+            const UINT queryBase = packetIndex * TimestampsPerPacket;
             if (buildQueries) list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase);
             Barrier(nullptr);
             // A cold packet can have no placed geometry. Its atlas still
@@ -4032,7 +4059,8 @@ namespace DxrScene
             if (buildQueries)
             {
                 list->EndQuery(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase + 2);
-                list->ResolveQueryData(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase, 3, buildResults.Get(), queryBase * 8ull);
+                list->ResolveQueryData(buildQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase,
+                    TimestampsPerPacket, buildResults.Get(), queryBase * sizeof(uint64_t));
             }
             Check(list->Close(), "could not close scene build");
             if (atlasUpload || pageUpload || (placed && dirty) || dirtyBytes || newBottoms ||
