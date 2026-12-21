@@ -51,7 +51,7 @@ export namespace Occlusion
     // CoronasOcclusion: 0 off, 1 the game camera's coronas hidden behind the world are given no quad, 2 counted only
     int nCoronas = 1;
     // The grid is built while anything tests against it
-    bool Enabled() { return nMode != 0 || bLampShadows || nCoronas != 0; }
+    bool Enabled();
 
     // The latest grid with what this moment needs to test against it: how far the camera has moved and turned since.
     // Taken once for a batch of tests, on any thread.
@@ -113,6 +113,11 @@ namespace Occlusion
 
     uint32_t* pScenePhase = nullptr;    // CE 0x159af24
     float* pCamera = nullptr;           // CE 0x128e340, the game camera's position (main thread)
+
+    bool Enabled()
+    {
+        return pCamera && nOccluderCategories && (nMode != 0 || bLampShadows || nCoronas != 0);
+    }
 
     // The game's frame (counted in onGameProcessEvent); the rest belongs to the thread that builds the lists: the frame
     // it last saw, the grid taken for it, and what each entity was found
@@ -209,8 +214,11 @@ namespace Occlusion
     void Publish(const uint8_t* texels, uint32_t pitchBytes, int width, int height, float scaleU, float scaleV,
                  const float viewProjection[16], const float position[3], float nearPlane, float farPlane, uint32_t renderFrame)
     {
-        if (!texels || width <= 0 || height <= 0)
+        if (!texels || width <= 0 || height <= 0 || pitchBytes / sizeof(float) < size_t(width))
             return;
+        const float* m = viewProjection;
+        const float wLength = std::sqrt(m[3] * m[3] + m[7] * m[7] + m[11] * m[11]);
+        if (!(wLength > 0.0f) || !std::isfinite(wLength)) return;
         auto g = std::make_shared<Grid>();
         g->width[0] = width;
         g->height[0] = height;
@@ -218,8 +226,10 @@ namespace Occlusion
         for (int y = 0; y < height; ++y)
             memcpy(&g->data[0][size_t(y) * width], texels + size_t(y) * pitchBytes, size_t(width) * sizeof(float));
         uint64_t nothing = 0, sky = 0, nearby = 0;
-        for (float depth : g->data[0])
+        for (float& depth : g->data[0])
         {
+            // An invalid texel must never hide an entity at a coarser level.
+            if (!(depth > 0.0f)) depth = 1.0e9f;
             nothing += depth >= 1.0e8f;
             sky += depth < 1.0e8f && depth >= farPlane * 0.9f;
             nearby += depth < 50.0f;
@@ -257,8 +267,7 @@ namespace Occlusion
         memcpy(g->viewProjection, viewProjection, sizeof(g->viewProjection));
         memcpy(g->position, position, sizeof(g->position));
         g->nearPlane = nearPlane;
-        const float* m = viewProjection;
-        g->wLength = std::sqrt(m[3] * m[3] + m[7] * m[7] + m[11] * m[11]);
+        g->wLength = wLength;
         for (int i = 0; i < 3; ++i)
             g->forward[i] = m[3 + 4 * i] / g->wLength;
         g->turnU = 0.5f * std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]) / g->wLength;
@@ -282,22 +291,20 @@ namespace Occlusion
         if (!p.grid || GetTickCount64() - p.grid->published > StaleMs)
             return p;
         const auto& g = *p.grid;
-        if (pCamera)
-        {
-            const float dx = pCamera[0] - g.position[0], dy = pCamera[1] - g.position[1], dz = pCamera[2] - g.position[2];
-            p.move = std::sqrt(dx * dx + dy * dy + dz * dz);
-            // The camera's turn since: where it looks now, the second row of its matrix (CE 0x128e320)
-            const float* f = pCamera - 8;
-            const float length = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
-            if (length > 0.5f)
-            {
-                const float cosTurn = (f[0] * g.forward[0] + f[1] * g.forward[1] + f[2] * g.forward[2]) / length;
-                const float turn = std::acos(std::clamp(cosTurn, -1.0f, 1.0f));
-                p.bandU = turn * g.turnU + 0.002f;
-                p.bandV = turn * g.turnV + 0.002f;
-            }
-        }
-        p.usable = pCamera && p.move <= fMaxMove;
+        if (!pCamera) return p;
+        const float dx = pCamera[0] - g.position[0], dy = pCamera[1] - g.position[1], dz = pCamera[2] - g.position[2];
+        p.move = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (!(p.move <= fMaxMove)) return p;
+
+        // The camera's turn since: where it looks now, the second row of its matrix (CE 0x128e320)
+        const float* f = pCamera - 8;
+        const float length = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+        if (!(length > 0.5f) || !std::isfinite(length)) return p;
+        const float cosTurn = (f[0] * g.forward[0] + f[1] * g.forward[1] + f[2] * g.forward[2]) / length;
+        const float turn = std::acos(std::clamp(cosTurn, -1.0f, 1.0f));
+        p.bandU = turn * g.turnU + 0.002f;
+        p.bandV = turn * g.turnV + 0.002f;
+        p.usable = std::isfinite(p.bandU) && std::isfinite(p.bandV);
         return p;
     }
 
@@ -308,7 +315,7 @@ namespace Occlusion
             return NoGrid;
         if (GetTickCount64() - p.grid->published > StaleMs)
             return Stale;
-        if (p.move > fMaxMove)
+        if (!p.usable || p.move > fMaxMove)
             return Moved;
         return Visible;
     }
@@ -426,6 +433,7 @@ namespace Occlusion
 
     Probe Take()
     {
+        if (!Enabled()) return {};
         std::shared_ptr<const Grid> g;
         {
             std::lock_guard lock(latestMutex);
@@ -436,7 +444,7 @@ namespace Occlusion
 
     bool SphereHidden(const Probe& probe, const float centre[3], float radius)
     {
-        return probe.usable && Precheck(probe) == Visible && std::isfinite(radius) &&
+        return Precheck(probe) == Visible && std::isfinite(radius) &&
                std::isfinite(centre[0] + centre[1] + centre[2]) && Test(probe, centre, radius) == Hidden;
     }
 
@@ -447,7 +455,7 @@ namespace Occlusion
     uint64_t coronaPasses = 0, coronasTested = 0, coronasHidden = 0;
     bool FillCoronaPoints(const Probe& p, CoronaRender::HiZPoints& points)
     {
-        if (!p.usable || Precheck(p) != Visible || p.grid->data[0].empty())
+        if (Precheck(p) != Visible || p.grid->data[0].empty())
             return false;
         const Grid& g = *p.grid;
         points.viewProjection = g.viewProjection;
@@ -597,7 +605,7 @@ namespace Occlusion
     {
         static const CpuScopes::Id kCpuScope("Occlusion.Entities");
         CpuScopes::Scope cpuScope(kCpuScope);
-        if (!pScenePhase || !entity || !nMode)
+        if (!pScenePhase || !entity || !nMode || !nOccluderCategories)
             return phases;
         const uint32_t scene = *pScenePhase;
         if (!(phases & scene))
@@ -755,9 +763,9 @@ public:
         static auto readIni = [](CIniReader& iniReader)
         {
             const int mode = std::clamp(iniReader.ReadInteger("PERFORMANCE", "HiZOcclusion", 1), 0, 2);
-            fMaxMove = std::clamp(iniReader.ReadFloat("PERFORMANCE", "HiZOcclusionMaxMove", 4.0f), 0.0f, 50.0f);
+            fMaxMove = std::clamp(IniReload::ReadFinite(iniReader, "PERFORMANCE", "HiZOcclusionMaxMove", 4.0f), 0.0f, 50.0f);
             nFrames = std::clamp(iniReader.ReadInteger("PERFORMANCE", "HiZOcclusionFrames", 2), 1, 60);
-            fMinRadius = std::clamp(iniReader.ReadFloat("PERFORMANCE", "HiZOcclusionMinRadius", 0.0f), 0.0f, 100.0f);
+            fMinRadius = std::clamp(IniReload::ReadFinite(iniReader, "PERFORMANCE", "HiZOcclusionMinRadius", 0.0f), 0.0f, 100.0f);
             bLampShadows = iniReader.ReadInteger("PERFORMANCE", "LampShadowsOcclusion", 1) != 0;
             nCoronas = std::clamp(iniReader.ReadInteger("PERFORMANCE", "CoronasOcclusion", 1), 0, 2);
             nOccluderCategories = iniReader.ReadInteger("PERFORMANCE", "HiZOccluderCategories", 1) & 0xFF;
@@ -785,6 +793,11 @@ public:
             // The game camera, where the procedural generator measures from too (movss xmm2, [0x128e340] in CE 0xc09440)
             if (auto camera = hook::pattern("F3 0F 10 05 ? ? ? ? F3 0F 10 15 ? ? ? ? F3 0F 10 0D ? ? ? ? 56 8B 75 0C"); !camera.empty())
                 pCamera = *camera.get_first<float*>(12);
+            if (!pCamera)
+            {
+                FusionLog::Write("Occlusion", "Settings", "Game camera unavailable, disabling Hi-Z culling\n");
+                return;
+            }
             if (!nMode)
                 return;
 

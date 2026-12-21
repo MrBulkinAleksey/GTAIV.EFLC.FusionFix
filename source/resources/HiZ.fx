@@ -40,7 +40,9 @@ float4 FirstDepth(float2 vpos, bool worldOnly)
             // The default mask is one. Specialize that case at compile time so
             // all sixteen samples only need to test the low three material bits.
             bool occludes = worldOnly ? category == 0.0 : fmod(floor(fOccluders * exp2(-category)), 2.0) > 0.5;
-            farthest = max(farthest, occludes ? depth : 2.0);
+            // The game can clear sky to either end of the range. A zero
+            // must keep holes in the skyline open through every reduction.
+            farthest = max(farthest, occludes ? (depth > 0.0 ? depth : 1.0) : 2.0);
         }
     }
     return float4(farthest > 1.5 ? fNothing : exp2(fLogDepthRange * farthest) * fNearPlane, 0.0, 0.0, 0.0);
