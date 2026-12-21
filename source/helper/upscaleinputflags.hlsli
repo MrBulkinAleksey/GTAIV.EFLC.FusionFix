@@ -21,6 +21,13 @@ static INPUT_SHARED const INPUT_UINT InputReflection = 1u << 2;
 static INPUT_SHARED const INPUT_UINT OutputMasks = 1u << 3;
 static INPUT_SHARED const INPUT_UINT InputLightingHistory = 1u << 4;
 
+// Motion has already been applied in current raster units. Jitter is
+// measured on the previous active grid, so add it after scaling.
+INPUT_SHARED float LightingHistoryPixel(float position, float previousScale, float previousJitter)
+{
+    return position * previousScale + previousJitter;
+}
+
 INPUT_SHARED bool InputForeground(float candidate, float depth, float tolerance)
 {
     return candidate > 0.0f && candidate < depth-tolerance;

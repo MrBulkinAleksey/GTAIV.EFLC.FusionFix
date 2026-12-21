@@ -9,6 +9,8 @@ cbuffer Sizes : register(b0)
     uint padding;
     float2 sampleOffset; // pixel centre minus current jitter
     float2 previousJitter;
+    float2 previousScale;
+    uint2 previousSize;
 };
 Texture2D<float4> scene : register(t0);
 Texture2D<float> depth : register(t1);
@@ -158,10 +160,10 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const float delta = dot(max(litScene[p].rgb, 0.0) - rgb, luma) / (0.12 + dot(rgb, luma));
         const float light = isfinite(delta) ? clamp(delta, -1.0, 4.0) : 0.0;
         currentLighting[p] = float2(light, 1.0 - z);
-        // Lighting history is a jittered raster, unlike upscaler motion.
-        const float2 old = previousPx + previousJitter;
-        [branch] if ((features & InputLightingHistory) && validMotion && reactive < LightingMaskLimit &&
-            InsideRaster(old.x, old.y, renderSize.x, renderSize.y))
+        const float2 old = float2(LightingHistoryPixel(previousPx.x, previousScale.x, previousJitter.x),
+                                  LightingHistoryPixel(previousPx.y, previousScale.y, previousJitter.y));
+        [branch] if ((features & InputLightingHistory) && receiverInside && reactive < LightingMaskLimit &&
+            InsideRaster(old.x, old.y, previousSize.x, previousSize.y))
         {
             const float2 prior = previousLighting[int2(old)];
             const float confidence = 1.0 - smoothstep(tolerance, 2.0 * tolerance, abs(prior.y - (1.0 - z)));

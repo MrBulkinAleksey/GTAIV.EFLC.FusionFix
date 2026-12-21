@@ -902,6 +902,20 @@ TEST(upscale_thin_foreground_counts_only_visible_neighbours)
                 }
 }
 
+TEST(lighting_history_scales_motion_before_applying_previous_jitter)
+{
+    using namespace UpscaleInput;
+    CHECK(LightingHistoryPixel(127.5f, 1.f, -0.25f) == 127.25f);
+    CHECK(LightingHistoryPixel(127.5f, 0.5f, 0.375f) == 64.125f);
+    CHECK(LightingHistoryPixel(127.5f, 2.f, -0.375f) == 254.625f);
+    // The previous active rectangle can be smaller than the allocation.
+    const float x = LightingHistoryPixel(1279.5f, 853.f / 1280.f, 0.375f);
+    const float y = LightingHistoryPixel(799.5f, 533.f / 800.f, -0.375f);
+    CHECK(InsideRaster(x, y, 1280u, 800u));
+    CHECK(!InsideRaster(x, y, 853u, 533u));
+    CHECK(InsideRaster(x - 1.f, y, 853u, 533u));
+}
+
 TEST(reflection_history_rejects_partial_footprints_outside_the_active_image)
 {
     using RasterHistory::InsideRaster;

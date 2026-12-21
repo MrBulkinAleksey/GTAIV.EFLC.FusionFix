@@ -5,7 +5,7 @@
 // after the direct queue's corresponding allocator has completed.
 class UpscaleInputs
 {
-    static constexpr UINT SizeConstants = 10;
+    static constexpr UINT SizeConstants = 14;
     static constexpr UINT SrvCount = 8, Count = SrvCount + 5;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> prepare, fallback;
@@ -202,8 +202,7 @@ public:
         auto* dev = d.device.Get();
         const bool lit = !spatial && reactive && frame.litColor && EnsureLighting(dev);
         if (!lit) RetireLighting();
-        const bool reuse = lit && !frame.reset && lastLitFrame && RenderScene::ConsecutiveFrames(lastLitFrame, frame.frameId) &&
-            frame.width == lastWidth && frame.height == lastHeight;
+        const bool reuse = lit && !frame.reset && lastLitFrame && RenderScene::ConsecutiveFrames(lastLitFrame, frame.frameId);
         const UINT slot = UINT(frame.frameId & 1);
         auto* current = lit ? lighting[slot].Get() : nullptr;
         auto* previous = reuse ? lighting[slot ^ 1].Get() : nullptr;
@@ -233,9 +232,12 @@ public:
         using namespace UpscaleInput;
         const UINT features = (frame.reactive ? InputTransparency : 0u) | (lit ? InputLighting : 0u) |
             (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u) | (reuse ? InputLightingHistory : 0u);
+        const float scaleX = reuse && lastWidth != frame.width ? float(lastWidth) / frame.width : 1.f;
+        const float scaleY = reuse && lastHeight != frame.height ? float(lastHeight) / frame.height : 1.f;
         const UINT constants[] = { frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u,
             std::bit_cast<UINT>(0.5f - frame.jitterX), std::bit_cast<UINT>(0.5f - frame.jitterY),
-            std::bit_cast<UINT>(lastJitterX), std::bit_cast<UINT>(lastJitterY) };
+            std::bit_cast<UINT>(lastJitterX), std::bit_cast<UINT>(lastJitterY),
+            std::bit_cast<UINT>(scaleX), std::bit_cast<UINT>(scaleY), lastWidth, lastHeight };
         static_assert(std::size(constants) == SizeConstants);
         cmd->SetComputeRoot32BitConstants(0, std::size(constants), constants, 0);
         if (current) RenderScene::DX12::TransitionCompute(cmd, false, current);
