@@ -2074,7 +2074,7 @@ public:
         save(frame.Output, L"Output");
         FusionLog::Write("Upscaler", "Dump", "render %ux%u, output %ux%u, jitter %.4f %.4f, near %.4f far %.1f fovY %.4f, reset %d, "
             "sharpness %.2f, render scale %.4f", frame.Width, frame.Height, frame.OutputWidth, frame.OutputHeight, frame.JitterX,
-            frame.JitterY, frame.CameraNear, frame.CameraFar, frame.CameraFovY, int(frame.Reset), frame.Sharpness, RenderScale::GetScale());
+            frame.JitterY, frame.CameraNear, frame.CameraFar, frame.CameraFovY, int(frame.Reset || frame.SceneChanged), frame.Sharpness, RenderScale::GetScale());
         auto count = std::min<uint32_t>(RecentJitterCount, 32);
         for (uint32_t i = 0; i < count; ++i)
         {
@@ -2403,10 +2403,12 @@ public:
             Upscaler::Profile(device, Upscaler::ProfilePart::Upscale, false);
         if (wantRt && Upscaler::NotifyRayTracingEvaluated)
             Upscaler::NotifyRayTracingEvaluated(evaluated, SceneFrame);
+        // Preserve a reset detected while publishing the scene, even if
+        // the helper fails and this frame falls back to local TAA.
+        if (frame.SceneChanged || (evaluated && native && frame.Reset)) ColorHistory.written = 0;
         if (!evaluated)
             return false;
 
-        if (native && frame.Reset) ColorHistory.written = 0;
         RecentJitter[RecentJitterCount % 32][0] = frame.JitterX;
         RecentJitter[RecentJitterCount % 32][1] = frame.JitterY;
         ++RecentJitterCount;

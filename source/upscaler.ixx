@@ -59,7 +59,9 @@ export namespace Upscaler
     inline void (*Profile)(IDirect3DDevice9* device, ProfilePart part, bool begin) = nullptr;
 
     // Publishes the optional DXR scene on the render thread after the previous helper request completes.
-    void SetRayTracingScenePublisher(void (*publish)(uint32_t helperGeneration, bool sceneActive), bool debugSceneLog);
+    // True means the helper must retire the previous scene before processing this one.
+    using ScenePublisher = bool (*)(uint32_t helperGeneration, bool sceneActive);
+    void SetRayTracingScenePublisher(ScenePublisher publish, bool debugSceneLog);
 
     // Callbacks bridging PostFx, Temporal, and RayTracingScene without introducing module cycles.
     inline std::atomic<uint32_t> RayReflectionView{0};
@@ -1866,7 +1868,7 @@ namespace
     std::atomic<bool> dxrAvailable = false;
     std::atomic<bool> frameGenerationAvailable = false;
     std::atomic<uint32_t> generation = 0;
-    std::atomic<void (*)(uint32_t, bool)> publishRayTracingScene = nullptr;
+    std::atomic<Upscaler::ScenePublisher> publishRayTracingScene = nullptr;
     std::atomic<bool> debugRayTracingScene = false;
 
     uint32_t configuredBackend = 0;
@@ -2120,7 +2122,7 @@ namespace
 
     // The request posted last without waiting is answered before anything else is written. The answer came long
     // ago, the helper answers once its GPU work is submitted. False: nothing can be asked of the helper now.
-    bool CollectPending()
+    bool CollectPending(bool sceneReset = false)
     {
         if (configuring || draining)
             return false;
@@ -2131,7 +2133,7 @@ namespace
         constexpr DWORD recovery = 2000;
         static_assert(CpuSyncTimeout > recovery && StartupEvaluateTimeout >= CpuSyncTimeout);
         const bool evaluating = pendingCommand == Protocol::Command::Evaluate;
-        DWORD budget = evaluating && firstEvaluation ? StartupEvaluateTimeout : CpuSyncTimeout;
+        DWORD budget = evaluating && (firstEvaluation || sceneReset) ? StartupEvaluateTimeout : CpuSyncTimeout;
         auto answer = evaluating ? CollectEvaluation(budget, recovery) : helper.Collect(budget - recovery);
         if (answer == HelperProcess::Answer::Ok)
         {
@@ -2345,7 +2347,7 @@ namespace
 
 export namespace Upscaler
 {
-    void SetRayTracingScenePublisher(void (*publish)(uint32_t helperGeneration, bool sceneActive), bool debugSceneLog)
+    void SetRayTracingScenePublisher(ScenePublisher publish, bool debugSceneLog)
     {
         debugRayTracingScene.store(debugSceneLog);
         publishRayTracingScene.store(publish);
@@ -2398,6 +2400,7 @@ export namespace Upscaler
         float Sharpness = 0.0f;
         uint32_t DLSSPreset = 0;
         bool Reset = false;
+        bool SceneChanged = false;       // Output: the scene publisher detected a new world.
         // Frame generation: prepared with this frame's depth and motion vectors, Generate follows
         bool FrameGeneration = false;
         bool HighDynamicRange = false;    // the frame given to Generate is scRGB
@@ -2537,8 +2540,9 @@ export namespace Upscaler
     }
 
     // Render thread: upscales Frame.Color into Frame.Output, false leaves Output untouched
-    bool Evaluate(Backend backend, const Frame& frame)
+    bool Evaluate(Backend backend, Frame& frame)
     {
+        frame.SceneChanged = false;
         Timing::pendingPresent=0;
         Timing::exchange=0;
         const auto startCamera = Timing::enabled && Timing::profileCamera ? Timing::Now() : 0;
@@ -2693,7 +2697,6 @@ export namespace Upscaler
         shared.CameraFovY = frame.CameraFovY;
         shared.FrameTimeMs = frame.FrameTimeMs;
         shared.Sharpness = frame.Sharpness;
-        shared.Reset = frame.Reset ? 1 : 0;
         for (int i = 0; i < 3; ++i)
         {
             shared.CameraPosition[i] = frame.CameraPosition[i];
@@ -2706,14 +2709,16 @@ export namespace Upscaler
             generationFailed = false;
         const bool prepareGeneration = frame.HudLess && bridge->frameGeneration && !generationFailed;
         shared.HudLess = prepareGeneration;
-        // Prepare must see the same discontinuities as Generate. A menu,
-        // missing HUD capture or retry can interrupt FG while FSR keeps upscaling.
-        const bool resetGeneration = Protocol::NeedsGenerationReset(generatedFrameId,frameId,frame.Reset);
-        shared.GenerateReset = resetGeneration;
         const auto publishStart = logDxrEvaluate ? GetTickCount64() : 0;
         const auto sceneBegin = Timing::exchange ? Timing::Now() : 0;
-        if (publishScene)
+        const bool sceneReset = publishScene &&
             publishScene(Generation(), (shared.Flags & Protocol::ConfigureFlags::RayTracingScene) != 0);
+        // A new world can precede a detectable camera cut. Reset the
+        // upscaler, preparation and generation together, including local TAA.
+        frame.SceneChanged = sceneReset;
+        shared.Reset = frame.Reset || sceneReset;
+        const bool resetGeneration = Protocol::NeedsGenerationReset(generatedFrameId, frameId, shared.Reset != 0);
+        shared.GenerateReset = resetGeneration;
         // Reflection textures are consumed next frame. Mirror insets and
         // refractive boundaries, however, modify the current HDR scene.
         const bool sideOutputs = backend == Backend::Native && rtActive && frame.CopyReflections &&
@@ -2777,13 +2782,13 @@ export namespace Upscaler
         {
             Post(Protocol::Command::Evaluate);
             if (Timing::exchange) posted=Timing::Now();
-            // Cold driver pipeline creation can outlive a GPU queue wait.
-            // Wait for submission before queueing the dependent copy during
-            // startup, so the render thread can recover even if the helper dies.
-            const bool startup = firstDxrPending;
-            if (startup && !CollectPending()) return false;
+            // Cold pipeline creation and draining the previous scene can
+            // outlive a GPU wait. Collect the submission first so the render
+            // thread can still recover if the helper stalls or exits.
+            const bool collectFirst = firstDxrPending || sceneReset;
+            if (collectFirst && !CollectPending(sceneReset)) return false;
             if (!copyOutputs()) { ScheduleRetry(); return false; }
-            if (!startup || lastPrepared) prepare();
+            if (!collectFirst || lastPrepared) prepare();
             return true;
         }
 
@@ -2792,7 +2797,7 @@ export namespace Upscaler
         auto waitStart = Timing::Start();
         helper.Post(Protocol::Command::Evaluate);
         if (Timing::exchange) posted=Timing::Now();
-        DWORD budget = firstEvaluation ? StartupEvaluateTimeout : CpuSyncTimeout;
+        DWORD budget = firstEvaluation || sceneReset ? StartupEvaluateTimeout : CpuSyncTimeout;
         const auto answer = CollectEvaluation(budget, 0);
         bool answered = answer == HelperProcess::Answer::Ok;
         Timing::Add(TimingPart::CpuWait, waitStart);

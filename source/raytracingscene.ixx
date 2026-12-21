@@ -8001,7 +8001,9 @@ namespace
         return true;
     }
 
-    void Publish(uint32_t helperGeneration, bool sceneActive)
+    // A changed epoch makes the helper drain its previous scene. Report
+    // this before the game can queue any GPU wait for the new scene.
+    bool Publish(uint32_t helperGeneration, bool sceneActive)
     {
         Upscaler::RayGpuUs = 0;
         if (!sceneActive)
@@ -8018,12 +8020,12 @@ namespace
                 reportedTextureCount.store(0, std::memory_order_relaxed);
                 reportedTextureBytes.store(0, std::memory_order_relaxed);
             }
-            return;
+            return false;
         }
         static const CpuScopes::Id publishId("DXR.Publish");
         const CpuScopes::Scope publishScope(publishId);
         if (!link.Open())
-            return;
+            return false;
         auto& shared = *link.shared;
         if (link.generation != helperGeneration || shared.Signature != Protocol::Magic)
         {
@@ -8050,7 +8052,7 @@ namespace
                 FusionLog::Write("RayTracing", "Link", "Helper status %u. See the upscaler helper log.\n", uint32_t(shared.Result));
             }
             link.reported = true;
-            return;
+            return false;
         }
         helperReady.store(shared.Result == Protocol::Status::Ready);
 
@@ -8095,8 +8097,8 @@ namespace
         shared.Frame.SceneEpoch = epoch;
         shared.Frame.Sampling = 0;
         shared.Frame.CameraBudgetMs = 0;
-        if (snapshot && link.sent && (snapshot->includeBuildings != link.sent->includeBuildings ||
-            snapshot->swapRevision != link.sent->swapRevision))
+        if (sceneChanged || (snapshot && link.sent && (snapshot->includeBuildings != link.sent->includeBuildings ||
+            snapshot->swapRevision != link.sent->swapRevision)))
         {
             shared.Frame.Flags |= Protocol::ReflectionFlags::ResetCache;
             shared.Frame.Flags &= ~Protocol::ReflectionFlags::HistoryValid;
@@ -8188,7 +8190,7 @@ namespace
         if (!sceneChanged && link.sent && shared.Serial != shared.SeenSerial)
         {
             PublishSigns(shared,link.sent.get());
-            return;
+            return false;
         }
         // Use the camera state from this draw list. A view switch must update
         // instance visibility even if all transforms and poses are unchanged.
@@ -8214,7 +8216,7 @@ namespace
             }
             PublishSigns(shared, snapshot.get());
             link.sent = std::move(snapshot);
-            return;
+            return false;
         }
 
         if (sameProperties && snapshot && link.sent && !sceneChanged && !link.moreToSend && !costsChanged && !retryTexture &&
@@ -8224,7 +8226,7 @@ namespace
             ++shared.Serial;
             PublishSigns(shared, snapshot.get());
             link.sent = std::move(snapshot);
-            return;
+            return false;
         }
         static const CpuScopes::Id fullId("DXR.Publish.Full");
         const CpuScopes::Scope fullScope(fullId);
@@ -8840,6 +8842,7 @@ namespace
         link.fullGeneration = nextGeneration;
         reportedTextureCount.store(textureCount, std::memory_order_relaxed);
         reportedTextureBytes.store(link.textureBytes, std::memory_order_relaxed);
+        return sceneChanged;
     }
 
     struct SceneInit
