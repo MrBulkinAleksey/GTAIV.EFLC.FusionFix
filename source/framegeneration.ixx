@@ -4,6 +4,7 @@ module;
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <filesystem>
@@ -248,18 +249,23 @@ namespace
         return bDeferredFlow ? std::min(fShowGeneratedAt + fDelay, 0.98f) : fDelay;
     }
 
+    // Aim for 32 samples and leave room for a sudden increase in draw
+    // count. Always reserve the last timestamp for the frame boundary.
+    constexpr size_t MaxCheckpoints = 128;
     struct GpuFrame
     {
         IDirect3DQuery9* disjoint = nullptr;
         IDirect3DQuery9* frequency = nullptr;
         IDirect3DQuery9* presented = nullptr;       // right before the rendered frame's Present within the frame
-        std::vector<IDirect3DQuery9*> queries;      // timestamps, reused
-        std::vector<uint32_t> draws;                // the draw call of each one used, the first at 0, the last the frame's end
+        std::array<IDirect3DQuery9*, MaxCheckpoints> queries{};
+        std::array<uint32_t, MaxCheckpoints> draws{};
+        size_t count = 0;
         bool hadPresent = false;
         bool issued = false;                        // the frame is over, its results are awaited
     };
     std::array<GpuFrame, 4> GpuFrames;
     uint32_t GpuSlot = 0;
+    bool bGpuTimingActive = false;
     bool bGpuRecording = false;
     uint32_t CheckpointEvery = 64;
 
@@ -269,8 +275,17 @@ namespace
         double frameMs = 0.0, at = 0.0, atMin = 1e9, atMax = 0.0, target = 0.0;
     } GpuStats;
 
-    void ReleaseGpuTiming()
+    void ReleaseGpuTiming(bool deviceReset = false)
     {
+        if (!bGpuTimingActive) return;
+        if (bGpuRecording && !deviceReset)
+            GpuFrames[GpuSlot].disjoint->Issue(D3DISSUE_END);
+        bGpuRecording = bGpuTimingActive = false;
+        if (!deviceReset)
+        {
+            TargetDraws[0] = TargetDraws[1] = 0.0;
+            GpuStats = {};
+        }
         for (auto& f : GpuFrames)
         {
             SAFE_RELEASE(f.disjoint);
@@ -280,22 +295,17 @@ namespace
                 SAFE_RELEASE(q);
             f = {};
         }
-        bGpuRecording = false;
     }
 
-    // A timestamp at this point of the frame's commands
-    void Checkpoint(IDirect3DDevice9* device)
+    bool Checkpoint(IDirect3DDevice9* device, uint32_t draw)
     {
         auto& f = GpuFrames[GpuSlot];
-        if (f.draws.size() == f.queries.size())
-        {
-            IDirect3DQuery9* query = nullptr;
-            if (FAILED(device->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &query)) || !query)
-                return;
-            f.queries.push_back(query);
-        }
-        f.queries[f.draws.size()]->Issue(D3DISSUE_END);
-        f.draws.push_back(DrawsThisFrame);
+        if (f.count >= MaxCheckpoints) return false;
+        auto& query = f.queries[f.count];
+        if ((!query && FAILED(device->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &query))) ||
+            !query || FAILED(query->Issue(D3DISSUE_END))) return false;
+        f.draws[f.count++] = draw;
+        return true;
     }
 
     // The results of the frames that are over, once the GPU has them
@@ -309,9 +319,9 @@ namespace
             UINT64 frequency = 0;
             if (f.disjoint->GetData(&disjoint, sizeof(disjoint), 0) != S_OK || f.frequency->GetData(&frequency, sizeof(frequency), 0) != S_OK)
                 continue;
-            std::vector<UINT64> times(f.draws.size());
+            std::array<UINT64, MaxCheckpoints> times;
             bool ready = true;
-            for (size_t i = 0; i < times.size() && ready; ++i)
+            for (size_t i = 0; i < f.count && ready; ++i)
                 ready = f.queries[i]->GetData(&times[i], sizeof(UINT64), 0) == S_OK;
             UINT64 presented = 0;
             if (ready && f.hadPresent)
@@ -319,17 +329,19 @@ namespace
             if (!ready)
                 continue;
             f.issued = false;
-            if (disjoint || !frequency || times.size() < 3 || times.back() <= times.front())
+            if (disjoint || !frequency || f.count < 3 || times[f.count - 1] <= times.front() ||
+                !std::is_sorted(times.begin(), times.begin() + f.count) ||
+                !std::is_sorted(f.draws.begin(), f.draws.begin() + f.count))
                 continue;
 
             // The first draw call the GPU reaches each aim of the frame at, between two timestamps
-            double total = static_cast<double>(times.back() - times.front());
+            double total = static_cast<double>(times[f.count - 1] - times.front());
             double draw = 0.0;
             for (int which = 0; which < 2; ++which)
             {
                 double aim = Aim(which) * total;
-                draw = f.draws.back();
-                for (size_t i = 1; i < times.size(); ++i)
+                draw = f.draws[f.count - 1];
+                for (size_t i = 1; i < f.count; ++i)
                 {
                     double t = static_cast<double>(times[i] - times.front());
                     if (t < aim)
@@ -369,33 +381,45 @@ namespace
     // Render thread, where one frame ends and the next begins: closes the frame's timestamps, opens the next one's
     void NextGpuFrame(IDirect3DDevice9* device)
     {
+        if (mode != Mode::On || bEndOfFrameOnly || (nPacing != 2 && !(nDebug & Debug::PacingLog)))
+        {
+            ReleaseGpuTiming();
+            return;
+        }
+        bGpuTimingActive = true;
         if (bGpuRecording)
         {
             auto& f = GpuFrames[GpuSlot];
-            Checkpoint(device);
-            f.disjoint->Issue(D3DISSUE_END);
-            f.frequency->Issue(D3DISSUE_END);
-            f.issued = true;
+            const bool last = Checkpoint(device, DrawsThisFrame);
+            const bool ended = SUCCEEDED(f.disjoint->Issue(D3DISSUE_END));
+            f.issued = last && ended && SUCCEEDED(f.frequency->Issue(D3DISSUE_END));
             bGpuRecording = false;
         }
-        // Recorded with every pacing, which the log compares; only 2 paces by it
         ReadGpuFrames();
 
         GpuSlot = (GpuSlot + 1) % GpuFrames.size();
         auto& f = GpuFrames[GpuSlot];
         // Results that never came in four frames are dropped
         f.issued = false;
-        f.draws.clear();
+        f.count = 0;
         f.hadPresent = false;
         if ((!f.disjoint && FAILED(device->CreateQuery(D3DQUERYTYPE_TIMESTAMPDISJOINT, &f.disjoint))) ||
             (!f.frequency && FAILED(device->CreateQuery(D3DQUERYTYPE_TIMESTAMPFREQ, &f.frequency))) ||
-            (!f.presented && FAILED(device->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &f.presented))))
+            (!f.presented && FAILED(device->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &f.presented))) ||
+            !f.disjoint || !f.frequency || !f.presented || FAILED(f.disjoint->Issue(D3DISSUE_BEGIN)))
         {
+            TargetDraws[0] = TargetDraws[1] = 0.0;
             LogOnce(8, "GPU timestamps are not available: pacing by the draw calls");
             return;
         }
-        f.disjoint->Issue(D3DISSUE_BEGIN);
-        Checkpoint(device);
+        // DrawsThisFrame still holds the previous frame's total here.
+        if (!Checkpoint(device, 0))
+        {
+            f.disjoint->Issue(D3DISSUE_END);
+            TargetDraws[0] = TargetDraws[1] = 0.0;
+            LogOnce(8, "GPU timestamps are not available: pacing by the draw calls");
+            return;
+        }
         CheckpointEvery = std::max(16u, static_cast<uint32_t>(DrawsEma / 32.0));
         bGpuRecording = true;
     }
@@ -522,7 +546,7 @@ namespace
         bPending = bPendingGenerated = bSkipPresent = false;
         if (deviceReset) resetAfterDeviceLoss = true;
         else ResetPacing();
-        ReleaseGpuTiming();
+        ReleaseGpuTiming(deviceReset);
         SAFE_RELEASE(SmallRT);
         SAFE_RELEASE(SmallMemory);
         PreviousSmall.clear();
@@ -717,8 +741,7 @@ namespace
             if (bGpuRecording && !late && !generated)
             {
                 auto& f = GpuFrames[GpuSlot];
-                f.presented->Issue(D3DISSUE_END);
-                f.hadPresent = true;
+                f.hadPresent = SUCCEEDED(f.presented->Issue(D3DISSUE_END));
             }
             if (late)
                 device->EndScene();
@@ -777,16 +800,15 @@ namespace
     // Draw calls of the render thread: the waiting frames go once their time has come, the generated one first
     void CheckPending(IDirect3DDevice9* device)
     {
-        if (GetCurrentThreadId() != RenderThread)
-            return;
+        if (GetCurrentThreadId() != RenderThread || bInPresent) return;
+        // The hooks remain installed after a switch to helper presentation.
+        if (mode != Mode::On || bPresentedByHelper || bEndOfFrameOnly) return;
         ++DrawsThisFrame;
         // The targets and the queries go at the Reset
         if (rage::grcDevice::IsDeviceLost())
             return;
-        if (bGpuRecording && !bInPresent && DrawsThisFrame % CheckpointEvery == 0)
-            Checkpoint(device);
-        if (bInPresent || bEndOfFrameOnly)
-            return;
+        if (bGpuRecording && GpuFrames[GpuSlot].count < MaxCheckpoints - 1 && DrawsThisFrame % CheckpointEvery == 0)
+            Checkpoint(device, DrawsThisFrame);
 
         if (bPendingGenerated)
         {
@@ -1129,7 +1151,11 @@ namespace
     void OnBeforePresent()
     {
         ++FrameNumber;
-        if (resetAfterDeviceLoss.exchange(false)) ResetPacing();
+        if (resetAfterDeviceLoss.exchange(false))
+        {
+            ResetPacing();
+            GpuStats = {};
+        }
         UpdateMode();
         bool hudLess = bHudLessCaptured && HudLessFrame == FrameNumber && HudLessRT;
         bHudLessCaptured = false;
@@ -1172,6 +1198,7 @@ namespace
             if (bPresentedByHelper)
             {
                 wasHelper = true;
+                ReleaseGpuTiming();
                 // Sharpened by the post processing as without the frame generation (DefersSharpening)
                 if (sharpen)
                     LogOnce(11, "The frame was left unsharpened for the frame generation while the helper presents it");
@@ -1185,6 +1212,7 @@ namespace
         }
         if (mode == Mode::Off)
         {
+            ReleaseGpuTiming();
             if (sharpen)
                 SharpenBackBuffer(device, hudLess);
             return;
@@ -1204,7 +1232,8 @@ namespace
 
         if (DrawsThisFrame > 100)
             DrawsEma = DrawsEma > 0.0 ? DrawsEma + (DrawsThisFrame - DrawsEma) * 0.1 : DrawsThisFrame;
-        NextGpuFrame(device);
+        if (IsMenuActive()) ReleaseGpuTiming();
+        else NextGpuFrame(device);
         DrawsThisFrame = 0;
 
         // The game's Present after the last frame should have been left out: it went another way, and the frames would be
