@@ -48,11 +48,15 @@ float3 ShadingNormal(uint offset, uint face, float2 bary, float3x4 transform,
     [branch] if (offset)
     {
         uint3 codes = surfaceUvs.Load3(offset*4u + face*12u);
-        float3 local = UnpackOctUint(codes.x)*(1.0-bary.x-bary.y) +
-            UnpackOctUint(codes.y)*bary.x + UnpackOctUint(codes.z)*bary.y;
+        // Flat triangles still carry three corner codes. A constant
+        // normal is independent of barycentrics, including at the edges.
+        float3 local = UnpackOctUint(codes.x);
+        [branch] if (any(codes.yz != codes.xx))
+            local = local*(1.0-bary.x-bary.y) +
+                UnpackOctUint(codes.y)*bary.x + UnpackOctUint(codes.z)*bary.y;
         float3 n = TransformSurfaceNormal(transform,local);
         float n2 = dot(n,n);
-        if (n2 > 1e-20)
+        if (n2 > 1e-20 && isfinite(n2))
         {
             n *= (dot(n,incident)>0.0 ? -1.0 : 1.0)*rsqrt(n2);
             if (dot(n,geometric) > minCosine) return n;
