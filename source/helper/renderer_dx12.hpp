@@ -59,6 +59,7 @@ namespace RenderScene::DX12
         Upscaler& GetUpscaler() { return upscaler; }
         const Upscaler& GetUpscaler() const { return upscaler; }
         ID3D12Fence* SceneFence() const { return scene ? scene->Fence() : nullptr; }
+        bool NeedsReleaseBudget() const { return scene && scene->NeedsReleaseBudget(); }
         uint64_t SceneSubmittedFence() const { return scene ? scene->SubmittedFence() : 0; }
 
         // Call after draining in-flight work, before unmapping the packet.
@@ -82,7 +83,7 @@ namespace RenderScene::DX12
         }
 
         bool Update(Packet& packet, ID3D12Device* device, ID3D12CommandQueue* queue, Log log, bool warmingUp = false,
-            ID3D12Fence* waitBefore = nullptr, uint64_t waitBeforeValue = 0, uint64_t resetHeadroom = 0)
+            ID3D12Fence* waitBefore = nullptr, uint64_t waitBeforeValue = 0, uint64_t releaseHeadroom = 0)
         {
             const bool validHost = device && queue && log && (!direct || (direct == queue && adapter == device));
             if (!validHost || packet.Signature != Magic)
@@ -98,7 +99,7 @@ namespace RenderScene::DX12
             }
             adapter = device;
             direct = queue;
-            scene->Update(packet,device,queue,log,warmingUp,waitBefore,waitBeforeValue,resetHeadroom);
+            scene->Update(packet,device,queue,log,warmingUp,waitBefore,waitBeforeValue,releaseHeadroom);
             return !scene->Unavailable();
         }
 

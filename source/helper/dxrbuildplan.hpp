@@ -24,6 +24,34 @@ namespace DxrScene
         return !busy && sceneBytes && headroom >= reserve && headroom - reserve >= sceneBytes;
     }
 
+    // A large eviction can spend several milliseconds per dozen driver
+    // releases. Small batches stay inline and need no DXGI budget query.
+    struct RetiredBatch
+    {
+        static constexpr uint32_t MinAsyncCount = 16;
+        uint32_t count = 0, unknown = 0;
+        uint64_t bytes = 0;
+
+        template<class Resources>
+        static RetiredBatch Completed(const Resources& retired, uint64_t completed)
+        {
+            RetiredBatch batch;
+            for (const auto& entry : retired)
+            {
+                if (entry.readyFence > completed) break;
+                ++batch.count;
+                if (entry.bytes == UINT64_MAX) ++batch.unknown;
+                else batch.bytes += entry.bytes;
+            }
+            return batch;
+        }
+
+        bool CanDefer(uint64_t headroom, bool busy) const
+        {
+            return count >= MinAsyncCount && !unknown && CanDeferSceneRelease(headroom,bytes,busy);
+        }
+    };
+
     // BeginPacket retires the allocator fence before resetting this cursor.
     // The slot belongs to a packet, independent of the displayed frame number.
     struct SceneUploadCursor

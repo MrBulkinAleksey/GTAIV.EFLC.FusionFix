@@ -144,7 +144,7 @@ namespace DxrScene
         // The adapter retains the packet through Execute and completion feedback.
         // GPU staging owns its copies after submission.
         void Update(Protocol::Packet& packet, ID3D12Device* adapter, ID3D12CommandQueue* direct, LogFunction log, bool warmingUp,
-            ID3D12Fence* waitBefore = nullptr, uint64_t waitBeforeValue = 0, uint64_t resetHeadroom = 0)
+            ID3D12Fence* waitBefore = nullptr, uint64_t waitBeforeValue = 0, uint64_t releaseHeadroom = 0)
         {
             shared = &packet;
             freshBottoms = poseRefits = poseReuse = frameCompactCount = 0;
@@ -177,7 +177,7 @@ namespace DxrScene
                 if (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE && waitBefore && waitBeforeValue)
                     Check(queue->Wait(waitBefore, waitBeforeValue), "could not wait for scene consumers");
                 if (!firstBuild && sceneEpoch != shared->Frame.SceneEpoch)
-                    ResetSceneContents(log,resetHeadroom);
+                    ResetSceneContents(log,releaseHeadroom);
                 sceneEpoch = shared->Frame.SceneEpoch;
                 const auto buildStart = firstBuild ? GetTickCount64() : 0;
                 LARGE_INTEGER begin{}, end{};
@@ -191,7 +191,7 @@ namespace DxrScene
                 UpdateGroups changedGroups{};
                 const auto oldRefits = updatedPoses, oldReuses = reusedPoses;
                 BuildStages stages{};
-                const auto built = Build(warmingUp,stages,profileScene ? &changedGroups : nullptr);
+                const auto built = Build(warmingUp,stages,profileScene ? &changedGroups : nullptr,releaseHeadroom);
                 freshBottoms = built;
                 poseRefits = updatedPoses-oldRefits;
                 poseReuse = reusedPoses-oldReuses;
@@ -337,6 +337,10 @@ namespace DxrScene
         }
         ID3D12Fence* Fence() const { return fence.Get(); }
         uint64_t SubmittedFence() const { return fenceValue; }
+        bool NeedsReleaseBudget() const
+        {
+            return releaseJob && retired.size() >= RetiredBatch::MinAsyncCount && !ReleaseBusy();
+        }
         bool Unavailable() const
         {
             return shared && (shared->Result == Protocol::Status::Unsupported || shared->Result == Protocol::Status::Failed);
@@ -926,6 +930,14 @@ namespace DxrScene
         std::vector<RetiredResource> retired;
         uint64_t pendingReleaseBytes = 0;
         uint32_t pendingUnknown = 0;
+        uint64_t backgroundBytes = 0;
+        uint32_t backgroundBatches = 0, backgroundResources = 0, releaseFallbacks = 0;
+
+        bool ReleaseBusy() const
+        {
+            return releaseJob && releaseJob->valid() &&
+                releaseJob->wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+        }
 
         void RetireResource(ComPtr<ID3D12Resource> res, uint64_t bytes)
         {
@@ -938,21 +950,40 @@ namespace DxrScene
             else pendingReleaseBytes += bytes;
         }
 
-        uint32_t ReclaimRetired()
+        uint32_t ReclaimRetired(uint64_t headroom)
         {
-            // BeginPacket just checked the fence, including device removal.
-            // Retirements are appended in submission order, so only a prefix
-            // can be ready and no further driver query is needed.
-            auto first = retired.begin();
-            while (first != retired.end() && first->readyFence <= lastObservedCompletion)
+            // BeginPacket checked the fence, including device removal. Only
+            // detach the completed prefix, never a later build's resources.
+            const auto batch = RetiredBatch::Completed(retired,lastObservedCompletion);
+            if (!batch.count) return 0;
+            const auto end = retired.begin() + batch.count;
+            if (releaseJob && headroom && batch.CanDefer(headroom,ReleaseBusy()))
             {
-                if (first->bytes == UINT64_MAX) --pendingUnknown;
-                else pendingReleaseBytes -= first->bytes;
-                ++first;
+                try
+                {
+                    std::vector<RetiredResource> ready(std::make_move_iterator(retired.begin()),
+                        std::make_move_iterator(end));
+                    // Clear on the worker even if the future retains its callable.
+                    // Never capture scene storage, the host or a borrowed pointer.
+                    *releaseJob = std::async(std::launch::async, [ready = std::move(ready)]() mutable
+                    {
+                        ready.clear();
+                    });
+                    backgroundBytes = batch.bytes;
+                    ++backgroundBatches;
+                    backgroundResources += batch.count;
+                }
+                catch (const std::exception&)
+                {
+                    // A failed launch destroys the capture here. If allocation
+                    // failed before the move, erase releases the original prefix.
+                    ++releaseFallbacks;
+                }
             }
-            const auto count = uint32_t(first-retired.begin());
-            if (count) retired.erase(retired.begin(),first);
-            return count;
+            pendingReleaseBytes -= batch.bytes;
+            pendingUnknown -= batch.unknown;
+            retired.erase(retired.begin(),end);
+            return batch.count;
         }
         ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload;
         static constexpr UINT SubsetCapacity = 2048;
@@ -2744,10 +2775,16 @@ namespace DxrScene
                 for (const auto& r : p.staging) transient += bytes(r);
             }
             const auto texMem = bytes(texturePool) + atlasBytes + textures.allocated;
-            const auto total = residentBytes + texMem + normalCapacityBytes + scratch + tables + uploads + transient + pendingReleaseBytes;
+            if (backgroundBytes && !ReleaseBusy()) backgroundBytes = 0;
+            const auto pending = pendingReleaseBytes + backgroundBytes;
+            const auto total = residentBytes + texMem + normalCapacityBytes + scratch + tables + uploads + transient + pending;
             peakBytes = (std::max)(peakBytes, total);
             if (!sampleStart) sampleStart = now;
             if (now < nextLog) return;
+            if (backgroundBatches || releaseFallbacks)
+                log("DXR background retirements: %u batches, %u resources, %.1f MiB in flight, %u launch fallbacks",
+                    backgroundBatches,backgroundResources,backgroundBytes/1048576.,releaseFallbacks);
+            backgroundBatches = backgroundResources = releaseFallbacks = 0;
             if (textures.unknown || pendingUnknown)
                 log("DXR texture allocation size missing for %u textures, scene estimate incomplete",textures.unknown+pendingUnknown);
             if (ringGeometryUploads || stagedGeometryUploads)
@@ -2762,7 +2799,7 @@ namespace DxrScene
             const double seconds = double(now - sampleStart) * 0.001;
             log("DXR scene buffers MiB (estimated, includes uploads): %.1f peak %.1f, BLAS %.1f textures %.1f attributes %.1f TLAS/meta %.1f scratch %.1f uploads %.1f transient %.1f pending release %.1f, attribute copies %.1f MiB, repacks %u, evictions %.1f/s",
                 total/mib, peakBytes/mib, residentBytes/mib, texMem/mib, normalCapacityBytes/mib, tables/mib,
-                scratch/mib, uploads/mib, transient/mib, pendingReleaseBytes/mib, attributeUploads/mib, repacks, seconds > 0 ? evictions/seconds : 0.0);
+                scratch/mib, uploads/mib, transient/mib, pending/mib, attributeUploads/mib, repacks, seconds > 0 ? evictions/seconds : 0.0);
             LARGE_INTEGER hz{};
             if (QueryPerformanceFrequency(&hz) && buildCount)
                 log("DXR scene CPU (including previous build fence): %u builds, avg %.3f ms, max %.3f ms",
@@ -2852,13 +2889,12 @@ namespace DxrScene
         bool DeferDrainedScene(LogFunction log, uint64_t headroom)
         {
             if (!releaseJob) return false;
-            const bool busy = releaseJob->valid() &&
-                releaseJob->wait_for(std::chrono::seconds(0)) != std::future_status::ready;
             if (textures.unknown || pendingUnknown) return false;
             const auto bytes = residentBytes + textures.allocated + normalCapacityBytes + pendingReleaseBytes;
-            if (!CanDeferSceneRelease(headroom,bytes,busy)) return false;
+            if (!CanDeferSceneRelease(headroom,bytes,ReleaseBusy())) return false;
             try
             {
+                backgroundBytes = 0;
                 auto old = std::make_unique<DrainedScene>();
                 old->meshes.swap(bottoms);
                 old->uploads.swap(staging);
@@ -3027,7 +3063,7 @@ namespace DxrScene
 
         unsigned lastSubsetPaths = ~0u;
 
-        uint32_t Build(bool warmingUp, BuildStages& stages, UpdateGroups* changedGroups)
+        uint32_t Build(bool warmingUp, BuildStages& stages, UpdateGroups* changedGroups, uint64_t releaseHeadroom)
         {
             if (shared->GeometryBytes > Protocol::GeometryCapacity || shared->InstanceCount > Protocol::MaxInstances ||
                 shared->DynamicCount > shared->InstanceCount)
@@ -3133,7 +3169,7 @@ namespace DxrScene
             QueryPerformanceCounter(&stages.packet);
             // Drop borrowed pointers before either mesh pool can evict entries.
             descriptorMeshes.BeginPacket(0);
-            stages.releases = ReclaimRetired();
+            stages.releases = ReclaimRetired(releaseHeadroom);
             QueryPerformanceCounter(&stages.reclaimed);
             if (scanInstances)
             {

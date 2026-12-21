@@ -818,12 +818,12 @@ namespace
             return info;
         }
 
-        uint64_t ReportVideoMemory() const
+        uint64_t ReportVideoMemory(bool report = true) const
         {
             const auto info = LocalVideoMemory();
             if (info.Budget || info.CurrentUsage)
             {
-                Log("DX12 local memory MiB usage %.1f budget %.1f",info.CurrentUsage/1048576.,info.Budget/1048576.);
+                if (report) Log("DX12 local memory MiB usage %.1f budget %.1f",info.CurrentUsage/1048576.,info.Budget/1048576.);
                 if (info.Budget > info.CurrentUsage) return info.Budget - info.CurrentUsage;
             }
             return 0;
@@ -2584,9 +2584,12 @@ namespace
                     auto* sceneQueue = device.queue.Get();
                     auto* waitFence = device.cpuSync ? nullptr : device.FrameFence();
                     const uint64_t waitVal = device.cpuSync ? 0ull : device.direct.lastSignal;
+                    const bool reportMemory = newEpoch && renderer.SceneFence();
+                    const bool queryMemory = reportMemory ||
+                        (packet->Serial != packet->SeenSerial && renderer.NeedsReleaseBudget());
                     const bool available = renderer.Update(*packet,device.device.Get(),sceneQueue,Log,
                         dxrStartup == DxrStartup::Compiling,waitFence,waitVal,
-                        newEpoch && renderer.SceneFence() ? device.ReportVideoMemory() : 0);
+                        queryMemory ? device.ReportVideoMemory(reportMemory) : 0);
                     if (newEpoch) shared.Progress = Protocol::EvaluateStage::Scene;
                     capturedEpoch = packet->Frame.SceneEpoch;
                     if (!available) ReleaseFailedRayTracing();

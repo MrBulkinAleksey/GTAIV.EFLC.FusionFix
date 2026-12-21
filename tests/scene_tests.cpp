@@ -2422,6 +2422,38 @@ TEST(scene_release_requires_room_for_one_overlapping_epoch)
     CHECK(!CanDeferSceneRelease(2048*mib,512*mib,true));
 }
 
+TEST(scene_retirement_detaches_only_complete_fence_groups_with_known_sizes)
+{
+    using DxrScene::RetiredBatch;
+    struct Resource { uint64_t readyFence, bytes; };
+    constexpr uint64_t mib = 1ull << 20;
+    // The BLAS estimate includes both dynamic buffers. They retire with
+    // the same fence and contribute two references, but no extra bytes.
+    std::vector<Resource> resources(RetiredBatch::MinAsyncCount - 3, Resource{7, mib});
+    resources.push_back({8, 3*mib});
+    resources.push_back({8, 0});
+    resources.push_back({8, 0});
+    resources.push_back({9, UINT64_MAX});
+    resources.push_back({9, mib});
+    CHECK(RetiredBatch::Completed(resources,6).count == 0);
+    const auto small = RetiredBatch::Completed(resources,7);
+    CHECK(small.count == RetiredBatch::MinAsyncCount - 3);
+    CHECK(!small.CanDefer(1024*mib,false));
+    const auto ready = RetiredBatch::Completed(resources,8);
+    CHECK(ready.count == RetiredBatch::MinAsyncCount);
+    CHECK(ready.bytes == ready.count*mib);
+    CHECK(ready.unknown == 0);
+    const auto budget = ready.bytes + 256*mib;
+    CHECK(ready.CanDefer(budget,false));
+    CHECK(!ready.CanDefer(budget-1,false));
+    CHECK(!ready.CanDefer(budget,true));
+    const auto all = RetiredBatch::Completed(resources,9);
+    CHECK(all.count == resources.size());
+    CHECK(all.bytes == ready.bytes + mib);
+    CHECK(all.unknown == 1);
+    CHECK(!all.CanDefer(1024*mib,false));
+}
+
 TEST(smooth_reflection_fill_keeps_the_receiver_across_checker_phases)
 {
     using namespace DxrReflections;
