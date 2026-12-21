@@ -894,12 +894,57 @@ namespace
         float sharpness = 0.0f;
         bool reset = false;
         bool reactive = false;
-        // Frame generation
-        float cameraPosition[3]{};
-        float cameraUp[3]{};
-        float cameraRight[3]{};
-        float cameraForward[3]{};
         uint64_t frameId = 0;
+
+        // Both SDK passes use the same render grid and the same motion
+        // source. Keep the optional scratch pointers separate for barriers.
+        template<class Inputs>
+        void BindTemporalInputs(Device& d, Inputs& in) const
+        {
+            in.depth = d.Texture(Protocol::Texture::Depth);
+            in.motion = motion ? motion : d.Texture(Protocol::Texture::Motion);
+            in.renderWidth = width;
+            in.renderHeight = height;
+            in.jitterX = jitterX;
+            in.jitterY = jitterY;
+            in.motionScaleX = motionScaleX;
+            in.motionScaleY = motionScaleY;
+            in.frameTimeMs = frameTimeMs;
+            in.cameraNear = cameraNear;
+            in.cameraFar = cameraFar;
+            in.cameraFovY = cameraFovY;
+        }
+
+        RenderScene::DX12::UpscaleInputs ForUpscale(Device& d) const
+        {
+            RenderScene::DX12::UpscaleInputs in{};
+            BindTemporalInputs(d, in);
+            in.color = litColor ? litColor : d.Texture(Protocol::Texture::Color);
+            in.output = d.Texture(Protocol::Texture::Output);
+            in.reactive = mask ? mask : (reactive ? d.Texture(Protocol::Texture::Reactive) : nullptr);
+            in.composition = composition;
+            in.displayWidth = outputWidth;
+            in.displayHeight = outputHeight;
+            in.sharpness = sharpness;
+            in.reset = reset;
+            return in;
+        }
+
+        RenderScene::DX12::FrameGenInputs ForGeneration(Device& d, const Protocol::Shared& shared, bool restart) const
+        {
+            RenderScene::DX12::FrameGenInputs in{};
+            BindTemporalInputs(d, in);
+            in.frameId = frameId;
+            in.reset = restart;
+            for (int i = 0; i < 3; ++i)
+            {
+                in.cameraPosition[i] = shared.CameraPosition[i];
+                in.cameraUp[i] = shared.CameraUp[i];
+                in.cameraRight[i] = shared.CameraRight[i];
+                in.cameraForward[i] = shared.CameraForward[i];
+            }
+            return in;
+        }
     };
 
     // -----------------------------------------------------------------------------------------------
@@ -1022,21 +1067,7 @@ namespace
             if (!feature)
                 return false;
 
-            NVSDK_NGX_D3D12_DLSS_Eval_Params eval{};
-            eval.Feature.pInColor = frame.litColor ? frame.litColor : d.Texture(Protocol::Texture::Color);
-            eval.Feature.pInOutput = d.Texture(Protocol::Texture::Output);
-            eval.pInDepth = d.Texture(Protocol::Texture::Depth);
-            eval.pInMotionVectors = frame.motion ? frame.motion : d.Texture(Protocol::Texture::Motion);
-            eval.InJitterOffsetX = frame.jitterX;
-            eval.InJitterOffsetY = frame.jitterY;
-            eval.InRenderSubrectDimensions = { frame.width, frame.height };
-            eval.InReset = frame.reset ? 1 : 0;
-            eval.InMVScaleX = frame.motionScaleX;
-            eval.InMVScaleY = frame.motionScaleY;
-            eval.InPreExposure = 1.0f;
-            eval.InExposureScale = 1.0f;
-            eval.InFrameTimeDeltaInMsec = frame.frameTimeMs;
-
+            auto eval = RenderScene::DX12::MakeDlssEvaluation(frame.ForUpscale(d));
             auto result = NGX_D3D12_EVALUATE_DLSS_EXT(cmd, feature, parameters, &eval);
             if (NVSDK_NGX_FAILED(result))
             {
@@ -1212,31 +1243,7 @@ namespace
             if (!context)
                 return false;
 
-            ffxDispatchDescUpscale dispatch{};
-            dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
-            dispatch.commandList = cmd;
-            dispatch.color = ffxApiGetResourceDX12(frame.litColor ? frame.litColor : d.Texture(Protocol::Texture::Color), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            dispatch.depth = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Depth), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            dispatch.motionVectors = ffxApiGetResourceDX12(frame.motion ? frame.motion : d.Texture(Protocol::Texture::Motion), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            if (frame.mask || frame.reactive)
-                dispatch.reactive = ffxApiGetResourceDX12(frame.mask ? frame.mask : d.Texture(Protocol::Texture::Reactive), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            if (frame.composition)
-                dispatch.transparencyAndComposition = ffxApiGetResourceDX12(frame.composition, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            dispatch.output = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Output), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
-            dispatch.jitterOffset = { frame.jitterX, frame.jitterY };
-            dispatch.motionVectorScale = { frame.motionScaleX, frame.motionScaleY };
-            dispatch.renderSize = { frame.width, frame.height };
-            dispatch.upscaleSize = { frame.outputWidth, frame.outputHeight };
-            dispatch.enableSharpening = frame.sharpness > 0.0f;
-            dispatch.sharpness = frame.sharpness;
-            dispatch.frameTimeDelta = frame.frameTimeMs;
-            dispatch.preExposure = 1.0f;
-            dispatch.reset = frame.reset;
-            dispatch.cameraNear = frame.cameraNear;
-            dispatch.cameraFar = frame.cameraFar;
-            dispatch.cameraFovAngleVertical = frame.cameraFovY;
-            dispatch.viewSpaceToMetersFactor = 1.0f;
-
+            auto dispatch = RenderScene::DX12::MakeFsrDispatch(cmd, frame.ForUpscale(d));
             auto result = functions.Dispatch(&context, &dispatch.header);
             if (result != FFX_API_RETURN_OK)
             {
@@ -1306,7 +1313,7 @@ namespace
 
         // The configuration and the preparation of one frame, with its depth and motion vectors. Must come before
         // GenerateFrame of the same frame.
-        bool PrepareFrame(ID3D12GraphicsCommandList* cmd, Device& d, const FrameParams& frame, bool reset)
+        bool PrepareFrame(ID3D12GraphicsCommandList* cmd, Device& d, const RenderScene::DX12::FrameGenInputs& frame)
         {
             if (!frameGeneration)
                 return false;
@@ -1324,30 +1331,7 @@ namespace
                 if (!ConfigureGeneration(true, frame.frameId, hud)) return false;
             }
 
-            ffxDispatchDescFrameGenerationPrepareV2 prepare{};
-            prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
-            prepare.frameID = frame.frameId;
-            prepare.flags = FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY;
-            prepare.commandList = cmd;
-            prepare.renderSize = { frame.width, frame.height };
-            prepare.jitterOffset = { frame.jitterX, frame.jitterY };
-            prepare.motionVectorScale = { frame.motionScaleX, frame.motionScaleY };
-            prepare.frameTimeDelta = frame.frameTimeMs;
-            prepare.reset = reset;
-            prepare.cameraNear = frame.cameraNear;
-            prepare.cameraFar = frame.cameraFar;
-            prepare.cameraFovAngleVertical = frame.cameraFovY;
-            prepare.viewSpaceToMetersFactor = 1.0f;
-            prepare.depth = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Depth), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            prepare.motionVectors = ffxApiGetResourceDX12(frame.motion ? frame.motion : d.Texture(Protocol::Texture::Motion), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            for (int i = 0; i < 3; ++i)
-            {
-                prepare.cameraPosition[i] = frame.cameraPosition[i];
-                prepare.cameraUp[i] = frame.cameraUp[i];
-                prepare.cameraRight[i] = frame.cameraRight[i];
-                prepare.cameraForward[i] = frame.cameraForward[i];
-            }
-
+            auto prepare = RenderScene::DX12::MakeFrameGenPrepare(cmd, frame);
             auto result = functions.Dispatch(&frameGeneration, &prepare.header);
             if (result != FFX_API_RETURN_OK)
             {
@@ -1359,33 +1343,20 @@ namespace
             return true;
         }
 
-        // The helper's child swap chain does not inherit the game's HDR
-        // metadata. Both dispatch paths consume the same captured transfer.
-        static void SetGenerationColor(ffxDispatchDescFrameGeneration& dispatch, float peakNits)
-        {
-            dispatch.backbufferTransferFunction = peakNits > 0.0f ?
-                FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
-            dispatch.minMaxLuminance[0] = 0.0f;
-            dispatch.minMaxLuminance[1] = peakNits;
-        }
-
         // The frame between the previous Present and this one into Generated
         bool GenerateFrame(ID3D12GraphicsCommandList* cmd, Device& d, uint64_t frameId, bool reset, bool hdr, float maxLuminance)
         {
             if (!frameGeneration)
                 return false;
 
-            ffxDispatchDescFrameGeneration dispatch{};
-            dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
-            dispatch.commandList = cmd;
-            dispatch.presentColor = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Present), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            dispatch.outputs[0] = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Generated), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
-            dispatch.numGeneratedFrames = 1;
-            dispatch.reset = reset;
-            SetGenerationColor(dispatch, hdr ? maxLuminance : 0.0f);
-            dispatch.generationRect = { 0, 0, static_cast<int32_t>(displayWidth), static_cast<int32_t>(displayHeight) };
-            dispatch.frameID = frameId;
-
+            RenderScene::DX12::FrameGenInputs in{};
+            in.frameId = frameId;
+            in.presentColor = d.Texture(Protocol::Texture::Present);
+            in.generatedOutput = d.Texture(Protocol::Texture::Generated);
+            in.reset = reset;
+            in.maxLuminance = hdr ? maxLuminance : 0.0f;
+            in.hdr = in.maxLuminance > 0.0f;
+            auto dispatch = RenderScene::DX12::MakeFrameGenDispatch(cmd, in, displayWidth, displayHeight);
             auto result = functions.Dispatch(&frameGeneration, &dispatch.header);
             if (result != FFX_API_RETURN_OK)
             {
@@ -1454,7 +1425,8 @@ namespace
         static ffxReturnCode_t GenerateCallback(ffxDispatchDescFrameGeneration* params, void* user)
         {
             auto& f = *static_cast<FSR*>(user);
-            SetGenerationColor(*params, f.swapChainPeakNits);
+            // The child swap chain does not inherit the game's HDR metadata.
+            RenderScene::DX12::SetFrameGenColor(*params, f.swapChainPeakNits > 0.0f, f.swapChainPeakNits);
             params->reset = params->reset || f.swapChainReset;
             f.swapChainReset = false;
             auto cmd = static_cast<ID3D12GraphicsCommandList*>(params->commandList);
@@ -2719,13 +2691,6 @@ namespace
             frame.sharpness = shared.Sharpness;
             frame.reset = shared.Reset != 0;
             frame.reactive = shared.HasReactive != 0;
-            for (int i = 0; i < 3; ++i)
-            {
-                frame.cameraPosition[i] = shared.CameraPosition[i];
-                frame.cameraUp[i] = shared.CameraUp[i];
-                frame.cameraRight[i] = shared.CameraRight[i];
-                frame.cameraForward[i] = shared.CameraForward[i];
-            }
             frame.frameId = shared.FrameId;
 
             using T = Protocol::Texture;
@@ -2820,7 +2785,7 @@ namespace
             // Recorded into the same command list, which is not executed when the upscaler failed
             const bool prepareGeneration = evaluated && fsr.HasFrameGeneration() && shared.HudLess;
             const bool resetGeneration = frame.reset || shared.GenerateReset != 0;
-            preparedFrame = prepareGeneration && fsr.PrepareFrame(cmd,device,frame,resetGeneration);
+            preparedFrame = prepareGeneration && fsr.PrepareFrame(cmd, device, frame.ForGeneration(device, shared, resetGeneration));
             shared.Prepared = preparedFrame ? 1u : 0u;
             preparedAt = preparedFrame ? ClockMs() : 0.0;
             if (prepareGeneration)

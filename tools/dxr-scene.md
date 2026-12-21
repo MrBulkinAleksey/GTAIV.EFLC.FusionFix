@@ -2,6 +2,12 @@
 
 Use the ASI and DX12 helper from the same package. The game supplies colour, depth, camera transforms, material buffers and optional effect guides. It remains responsible for the original picture, UI and post-processing. The adapter sends geometry, textures, transforms and lights to the helper. Full-scene Hybrid and Path Tracing views are retired on this branch.
 
+## Connecting another host
+
+The reusable entry point is `RenderScene::DX12::Renderer` in `source/helper/renderer_dx12.hpp`. The host owns the device, queues, frame fences, presentation and resource lifetimes. Supply a `RenderScene::Packet` to `Update` and the matching `ScreenInputs` and `Targets` to `Render`. Translate engine material classes, units and raster offsets in the adapter. GTA IV uses `raytracing_scene_protocol.hpp` for that translation and shared memory for transport. A host with direct DX12 access can submit packets in process.
+
+For upscaling alone, `renderer_upscaler.hpp` accepts `UpscaleInputs` without a scene packet. Supply HDR colour, standard depth, motion, output, render and display sizes, jitter, camera parameters and frame time. Set the motion scale to the render dimensions for previous-minus-current UV vectors without jitter. Frame generation also needs the camera basis and matching presentation resources. Use the same frame ID for preparation and generation. Keep the HUD-less image separate when available. The IPC helper and the standalone interface share DLSS evaluation and FSR upscale, prepare and generate descriptors. The helper manages its own SDK contexts, queue handoffs and swap chain.
+
 ## How a surface is selected
 
 1. The helper classifies 8×8 tiles. It rejects reflection-only pixels with negligible specular weight or insufficient gloss before reconstructing position. Wet candidates still need a normal test. Lighting owners remain eligible on matte surfaces. It considers specular or wet pixels within 45 m where the host SSR mask leaves a gap. Surface lighting uses one rotating pixel per 2×2 block within 100 m. Budget pressure narrows that range to 60 m. Water with its own guide uses a separate pass.

@@ -175,6 +175,108 @@ namespace RenderScene::DX12
         bool hdr = true;
     };
 
+    // Shared by the standalone renderer and the IPC helper. Resource
+    // selection, command submission and presentation remain host-owned.
+    inline NVSDK_NGX_D3D12_DLSS_Eval_Params MakeDlssEvaluation(const UpscaleInputs& in)
+    {
+        NVSDK_NGX_D3D12_DLSS_Eval_Params eval{};
+        eval.Feature.pInColor = in.color;
+        eval.Feature.pInOutput = in.output;
+        eval.pInDepth = in.depth;
+        eval.pInMotionVectors = in.motion;
+        eval.InJitterOffsetX = in.jitterX;
+        eval.InJitterOffsetY = in.jitterY;
+        eval.InRenderSubrectDimensions = { in.renderWidth, in.renderHeight };
+        eval.InReset = in.reset ? 1 : 0;
+        eval.InMVScaleX = in.motionScaleX;
+        eval.InMVScaleY = in.motionScaleY;
+        eval.InPreExposure = 1.0f;
+        eval.InExposureScale = 1.0f;
+        eval.InFrameTimeDeltaInMsec = in.frameTimeMs;
+        return eval;
+    }
+
+    inline ffxDispatchDescUpscale MakeFsrDispatch(ID3D12GraphicsCommandList* cmd, const UpscaleInputs& in)
+    {
+        ffxDispatchDescUpscale dispatch{};
+        dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+        dispatch.commandList = cmd;
+        dispatch.color = ffxApiGetResourceDX12(in.color, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        dispatch.depth = ffxApiGetResourceDX12(in.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        dispatch.motionVectors = ffxApiGetResourceDX12(in.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        if (in.reactive)
+            dispatch.reactive = ffxApiGetResourceDX12(in.reactive, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        if (in.composition)
+            dispatch.transparencyAndComposition = ffxApiGetResourceDX12(in.composition, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        dispatch.output = ffxApiGetResourceDX12(in.output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        dispatch.jitterOffset = { in.jitterX, in.jitterY };
+        dispatch.motionVectorScale = { in.motionScaleX, in.motionScaleY };
+        dispatch.renderSize = { in.renderWidth, in.renderHeight };
+        dispatch.upscaleSize = { in.displayWidth, in.displayHeight };
+        dispatch.enableSharpening = in.sharpness > 0.0f;
+        dispatch.sharpness = in.sharpness;
+        dispatch.frameTimeDelta = in.frameTimeMs;
+        dispatch.preExposure = 1.0f;
+        dispatch.reset = in.reset;
+        dispatch.cameraNear = in.cameraNear;
+        dispatch.cameraFar = in.cameraFar;
+        dispatch.cameraFovAngleVertical = in.cameraFovY;
+        dispatch.viewSpaceToMetersFactor = 1.0f;
+        return dispatch;
+    }
+
+    inline ffxDispatchDescFrameGenerationPrepareV2 MakeFrameGenPrepare(ID3D12GraphicsCommandList* cmd, const FrameGenInputs& in)
+    {
+        ffxDispatchDescFrameGenerationPrepareV2 prepare{};
+        prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
+        prepare.frameID = in.frameId;
+        prepare.flags = FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY;
+        prepare.commandList = cmd;
+        prepare.renderSize = { in.renderWidth, in.renderHeight };
+        prepare.jitterOffset = { in.jitterX, in.jitterY };
+        prepare.motionVectorScale = { in.motionScaleX, in.motionScaleY };
+        prepare.frameTimeDelta = in.frameTimeMs;
+        prepare.reset = in.reset;
+        prepare.cameraNear = in.cameraNear;
+        prepare.cameraFar = in.cameraFar;
+        prepare.cameraFovAngleVertical = in.cameraFovY;
+        prepare.viewSpaceToMetersFactor = 1.0f;
+        prepare.depth = ffxApiGetResourceDX12(in.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prepare.motionVectors = ffxApiGetResourceDX12(in.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        for (int i = 0; i < 3; ++i)
+        {
+            prepare.cameraPosition[i] = in.cameraPosition[i];
+            prepare.cameraUp[i] = in.cameraUp[i];
+            prepare.cameraRight[i] = in.cameraRight[i];
+            prepare.cameraForward[i] = in.cameraForward[i];
+        }
+        return prepare;
+    }
+
+    inline void SetFrameGenColor(ffxDispatchDescFrameGeneration& dispatch, bool hdr, float peakNits)
+    {
+        dispatch.backbufferTransferFunction = hdr ?
+            FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+        dispatch.minMaxLuminance[0] = 0.0f;
+        dispatch.minMaxLuminance[1] = peakNits;
+    }
+
+    inline ffxDispatchDescFrameGeneration MakeFrameGenDispatch(ID3D12GraphicsCommandList* cmd, const FrameGenInputs& in,
+        uint32_t displayWidth, uint32_t displayHeight)
+    {
+        ffxDispatchDescFrameGeneration dispatch{};
+        dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
+        dispatch.commandList = cmd;
+        dispatch.presentColor = ffxApiGetResourceDX12(in.presentColor, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        dispatch.outputs[0] = ffxApiGetResourceDX12(in.generatedOutput, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        dispatch.numGeneratedFrames = 1;
+        dispatch.reset = in.reset;
+        SetFrameGenColor(dispatch, in.hdr, in.maxLuminance);
+        dispatch.generationRect = { 0, 0, int32_t(displayWidth), int32_t(displayHeight) };
+        dispatch.frameID = in.frameId;
+        return dispatch;
+    }
+
     // Game-agnostic DX12 Super Resolution (FSR / DLSS) and Frame Generation
     // (FSR FG) module designed for RenderScene::DX12::Renderer.
     class Upscaler
@@ -381,20 +483,7 @@ namespace RenderScene::DX12
 
             if (activeBackend == UpscalerBackend::DLSS && dlssFeature)
             {
-                NVSDK_NGX_D3D12_DLSS_Eval_Params eval{};
-                eval.Feature.pInColor = in.color;
-                eval.Feature.pInOutput = in.output;
-                eval.pInDepth = in.depth;
-                eval.pInMotionVectors = in.motion;
-                eval.InJitterOffsetX = in.jitterX;
-                eval.InJitterOffsetY = in.jitterY;
-                eval.InRenderSubrectDimensions = { in.renderWidth, in.renderHeight };
-                eval.InReset = in.reset ? 1 : 0;
-                eval.InMVScaleX = in.motionScaleX;
-                eval.InMVScaleY = in.motionScaleY;
-                eval.InPreExposure = 1.0f;
-                eval.InExposureScale = 1.0f;
-                eval.InFrameTimeDeltaInMsec = in.frameTimeMs;
+                auto eval = MakeDlssEvaluation(in);
 
                 auto result = NGX_D3D12_EVALUATE_DLSS_EXT(cmd, dlssFeature, ngxParameters, &eval);
                 if (NVSDK_NGX_FAILED(result))
@@ -407,30 +496,7 @@ namespace RenderScene::DX12
 
             if (activeBackend == UpscalerBackend::FSR && fsrContext)
             {
-                ffxDispatchDescUpscale dispatch{};
-                dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
-                dispatch.commandList = cmd;
-                dispatch.color = ffxApiGetResourceDX12(in.color, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-                dispatch.depth = ffxApiGetResourceDX12(in.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-                dispatch.motionVectors = ffxApiGetResourceDX12(in.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-                if (in.reactive)
-                    dispatch.reactive = ffxApiGetResourceDX12(in.reactive, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-                if (in.composition)
-                    dispatch.transparencyAndComposition = ffxApiGetResourceDX12(in.composition, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-                dispatch.output = ffxApiGetResourceDX12(in.output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
-                dispatch.jitterOffset = { in.jitterX, in.jitterY };
-                dispatch.motionVectorScale = { in.motionScaleX, in.motionScaleY };
-                dispatch.renderSize = { in.renderWidth, in.renderHeight };
-                dispatch.upscaleSize = { in.displayWidth, in.displayHeight };
-                dispatch.enableSharpening = in.sharpness > 0.0f;
-                dispatch.sharpness = in.sharpness;
-                dispatch.frameTimeDelta = in.frameTimeMs;
-                dispatch.preExposure = 1.0f;
-                dispatch.reset = in.reset;
-                dispatch.cameraNear = in.cameraNear;
-                dispatch.cameraFar = in.cameraFar;
-                dispatch.cameraFovAngleVertical = in.cameraFovY;
-                dispatch.viewSpaceToMetersFactor = 1.0f;
+                auto dispatch = MakeFsrDispatch(cmd, in);
 
                 auto result = ffx.Dispatch(&fsrContext, &dispatch.header);
                 if (result != FFX_API_RETURN_OK)
@@ -496,29 +562,7 @@ namespace RenderScene::DX12
             if (ffx.Configure && ffx.Configure(&fgContext, &cfg.header) != FFX_API_RETURN_OK)
                 return false;
 
-            ffxDispatchDescFrameGenerationPrepareV2 prepare{};
-            prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
-            prepare.frameID = in.frameId;
-            prepare.flags = FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY;
-            prepare.commandList = cmd;
-            prepare.renderSize = { in.renderWidth, in.renderHeight };
-            prepare.jitterOffset = { in.jitterX, in.jitterY };
-            prepare.motionVectorScale = { in.motionScaleX, in.motionScaleY };
-            prepare.frameTimeDelta = in.frameTimeMs;
-            prepare.reset = in.reset;
-            prepare.cameraNear = in.cameraNear;
-            prepare.cameraFar = in.cameraFar;
-            prepare.cameraFovAngleVertical = in.cameraFovY;
-            prepare.viewSpaceToMetersFactor = 1.0f;
-            prepare.depth = ffxApiGetResourceDX12(in.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            prepare.motionVectors = ffxApiGetResourceDX12(in.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            for (int i = 0; i < 3; ++i)
-            {
-                prepare.cameraPosition[i] = in.cameraPosition[i];
-                prepare.cameraUp[i] = in.cameraUp[i];
-                prepare.cameraRight[i] = in.cameraRight[i];
-                prepare.cameraForward[i] = in.cameraForward[i];
-            }
+            auto prepare = MakeFrameGenPrepare(cmd, in);
 
             auto result = ffx.Dispatch(&fgContext, &prepare.header);
             if (result != FFX_API_RETURN_OK)
@@ -533,19 +577,7 @@ namespace RenderScene::DX12
         {
             if (!cmd || !fgContext || !in.presentColor || !in.generatedOutput) return false;
 
-            ffxDispatchDescFrameGeneration dispatch{};
-            dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
-            dispatch.commandList = cmd;
-            dispatch.presentColor = ffxApiGetResourceDX12(in.presentColor, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            dispatch.outputs[0] = ffxApiGetResourceDX12(in.generatedOutput, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
-            dispatch.numGeneratedFrames = 1;
-            dispatch.reset = in.reset;
-            dispatch.backbufferTransferFunction = in.hdr ?
-                FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
-            dispatch.minMaxLuminance[0] = 0.0f;
-            dispatch.minMaxLuminance[1] = in.maxLuminance;
-            dispatch.generationRect = { 0, 0, int32_t(fgDisplayWidth), int32_t(fgDisplayHeight) };
-            dispatch.frameID = in.frameId;
+            auto dispatch = MakeFrameGenDispatch(cmd, in, fgDisplayWidth, fgDisplayHeight);
 
             auto result = ffx.Dispatch(&fgContext, &dispatch.header);
             if (result != FFX_API_RETURN_OK)
