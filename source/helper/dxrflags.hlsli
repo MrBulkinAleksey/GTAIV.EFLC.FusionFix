@@ -86,6 +86,13 @@ DXR_SHARED TileBorderTap ReflectionBorder(DXR_UINT index, DXR_UINT radius)
     return tap;
 }
 
+// Bits identify the left, right, top and bottom edges reached by a 5x5 filter.
+DXR_SHARED DXR_UINT FilterEdges(DXR_UINT x, DXR_UINT y, DXR_UINT upper)
+{
+    return (x < 2u ? 1u : x >= upper ? 2u : 0u) |
+           (y < 2u ? 4u : y >= upper ? 8u : 0u);
+}
+
 // RayTracingQualityDisable (qualityFlags). Gaps belong to host-only options.
 static DXR_SHARED const DXR_UINT DisableProbeReturn = 1u << 0;
 static DXR_SHARED const DXR_UINT DisableVehicleTransmission = 1u << 1;

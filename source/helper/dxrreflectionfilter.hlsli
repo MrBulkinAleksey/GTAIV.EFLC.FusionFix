@@ -429,9 +429,17 @@ groupshared float4 tileGuide[144];
 groupshared float2 tileDepthNormalZ[144];
 groupshared uint needHalo;
 
-void LoadFilterTap(uint index, int2 p)
+void LoadFilterTap(uint index, int2 q)
 {
-    const int2 q = clamp(p, int2(0,0), int2(renderSize) - 1);
+    // Reject outside taps once per tile. The same zero confidence and
+    // depth exclude them from every kernel, even on a partial last tile.
+    [branch] if (any(uint2(q) >= renderSize))
+    {
+        tileColor[index] = 0.0;
+        tileDepthNormalZ[index] = 0.0;
+        tileGuide[index] = 0.0;
+        return;
+    }
     tileColor[index] = parity == 0u ? reflectionHistoryB[q] : reflectionHistoryA[q];
     const float depth = parity == 0u ? reflectionGeometryB[q].z : reflectionGeometryA[q].z;
     float4 guide = reflectionGuide[q];
@@ -450,13 +458,6 @@ float3 FilterNormal(float2 xy, int index)
 {
     if (disabledOptimizations & DisableFilterTile) return UnpackOctNormal(xy);
     return float3(xy,tileDepthNormalZ[index].y);
-}
-
-// Bits identify the left, right, top and bottom edges reached by a 5x5 filter.
-uint FilterEdges(uint x, uint y, uint upper)
-{
-    return (x < 2u ? 1u : x >= upper ? 2u : 0u) |
-           (y < 2u ? 4u : y >= upper ? 8u : 0u);
 }
 
 // Project sky directions without translation. A finite hit follows the
@@ -599,8 +600,6 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             for (int x = -2; x <= 2; ++x)
             {
                 if (x == 0 && y == 0) continue;
-                const int2 tap = int2(coord) + int2(x, y);
-                if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
                 if (smallKernel && abs(x) > 1) continue;
                 const int k = centreIndex + y * 12 + x;
                 const float4 value = tileColor[k];

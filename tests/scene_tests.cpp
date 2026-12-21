@@ -639,6 +639,31 @@ TEST(reflection_tiles_load_each_border_texel_once_without_overwriting_centres)
     }
 }
 
+TEST(reflection_filter_loads_the_entire_kernel_for_each_spatial_lane)
+{
+    using DxrReflections::FilterEdges;
+    using DxrReflections::ReflectionBorder;
+    // Test a single active lane at a time. The combined mask can only
+    // add taps. Partial tiles also need initialized, zeroed outside taps.
+    for (unsigned y = 0; y < 8; ++y)
+        for (unsigned x = 0; x < 8; ++x)
+        {
+            const unsigned edges = FilterEdges(x,y,6u);
+            bool loaded[12][12]{};
+            for (unsigned i = 0; i < 80; ++i)
+            {
+                const auto tap = ReflectionBorder(i,2u);
+                const unsigned required = FilterEdges(tap.x,tap.y,10u);
+                if (tap.x < 12 && tap.y < 12)
+                    loaded[tap.y][tap.x] = (edges & required) == required;
+            }
+            for (unsigned row = y; row <= y + 4; ++row)
+                for (unsigned col = x; col <= x + 4; ++col)
+                    if (col < 2 || row < 2 || col >= 10 || row >= 10)
+                        CHECK(loaded[row][col]);
+        }
+}
+
 TEST(lighting_history_matches_rotating_pixel_centres_and_odd_edges)
 {
     using DxrReflections::LightingCoordinate;
