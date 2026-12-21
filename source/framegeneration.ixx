@@ -8,7 +8,7 @@ module;
 #include <array>
 #include <atomic>
 #include <filesystem>
-#include <vector>
+#include <renderer/frame_comparison.hpp>
 
 #include "FusionLog.hpp"
 
@@ -431,9 +431,8 @@ namespace
     constexpr UINT SmallWidth = 64, SmallHeight = 40;
     IDirect3DSurface9* SmallRT = nullptr;
     IDirect3DSurface9* SmallMemory = nullptr;
-    std::vector<uint8_t> PreviousSmall;     // the rendered frame before, 0 bytes while there is none
-    std::vector<uint8_t> OlderSmall;        // the one before that
-    std::vector<uint8_t> GeneratedSmall;    // the generated frame before
+    RenderScene::FrameComparison<SmallWidth, SmallHeight> comparison;
+    DWORD comparisonFailedAt = 0;
 
     struct SimilarityStats
     {
@@ -442,92 +441,57 @@ namespace
         double toOlder = 0.0, olderToPrevious = 0.0, toGenerated = 0.0;
     } Similar;
 
-    bool ReadSmall(IDirect3DDevice9* device, IDirect3DSurface9* source, std::vector<uint8_t>& pixels)
+    // Scale all three images before the single blocking readback. The
+    // generated image is only useful for consecutive, uninterrupted pairs.
+    bool CompareGenerated(IDirect3DDevice9* device, bool interpolated)
     {
-        if (!SmallRT && FAILED(device->CreateRenderTarget(SmallWidth, SmallHeight, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &SmallRT, nullptr)))
-            return false;
-        if (!SmallMemory && FAILED(device->CreateOffscreenPlainSurface(SmallWidth, SmallHeight, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &SmallMemory, nullptr)))
-            return false;
-        if (FAILED(device->StretchRect(source, nullptr, SmallRT, nullptr, D3DTEXF_LINEAR)) || FAILED(device->GetRenderTargetData(SmallRT, SmallMemory)))
-            return false;
+        constexpr UINT height = 3 * SmallHeight;
+        if (!SmallRT && (FAILED(device->CreateRenderTarget(SmallWidth, height, D3DFMT_A8R8G8B8,
+            D3DMULTISAMPLE_NONE, 0, FALSE, &SmallRT, nullptr)) || !SmallRT)) return false;
+        if (!SmallMemory && (FAILED(device->CreateOffscreenPlainSurface(SmallWidth, height, D3DFMT_A8R8G8B8,
+            D3DPOOL_SYSTEMMEM, &SmallMemory, nullptr)) || !SmallMemory)) return false;
+        const auto scale = [&](const ColorTarget& target, LONG row)
+        {
+            constexpr LONG h = SmallHeight;
+            const RECT area{ 0, row * h, SmallWidth, (row + 1) * h };
+            return SUCCEEDED(device->StretchRect(target.surface, nullptr, SmallRT, &area, D3DTEXF_LINEAR));
+        };
+        if (!scale(PresentRT, 0) || !scale(HudLessRT, 1) || (interpolated && !scale(GeneratedRT, 2)) ||
+            FAILED(device->GetRenderTargetData(SmallRT, SmallMemory))) return false;
+
         D3DLOCKED_RECT locked{};
-        if (FAILED(SmallMemory->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-            return false;
-        pixels.resize(SmallWidth * SmallHeight * 3);
-        for (UINT y = 0; y < SmallHeight; ++y)
+        if (FAILED(SmallMemory->LockRect(&locked, nullptr, D3DLOCK_READONLY))) return false;
+        const bool valid = locked.pBits && locked.Pitch >= LONG(4 * SmallWidth);
+        const auto sample = comparison.Observe(FrameNumber, static_cast<const uint8_t*>(locked.pBits),
+            valid ? size_t(locked.Pitch) : 0, interpolated);
+        if (FAILED(SmallMemory->UnlockRect()) || !valid) return false;
+
+        comparisonFailedAt = 0;
+        auto& m = Similar;
+        ++m.hudLessFrames;
+        m.hudLessDiffers += sample.hudFraction;
+        if (sample.motion <= 0.5) return true;
+        ++m.frames;
+        m.between += sample.motion;
+        m.toPrevious += sample.toPrevious;
+        m.toCurrent += sample.toCurrent;
+        m.toBlend += sample.toBlend;
+        if (sample.lagAvailable)
         {
-            auto row = reinterpret_cast<const uint8_t*>(locked.pBits) + y * locked.Pitch;
-            for (UINT x = 0; x < SmallWidth; ++x)
-                for (int c = 0; c < 3; ++c)
-                    pixels[(y * SmallWidth + x) * 3 + c] = row[x * 4 + c];
+            ++m.olderFrames;
+            m.toOlder += sample.toOlder;
+            m.olderToPrevious += sample.olderToPrevious;
+            m.toGenerated += sample.toGenerated;
         }
-        SmallMemory->UnlockRect();
+        if (m.frames < 100) return true;
+        Log("Generated frames over %u moving frames: they differ from the rendered frame before by %.2f, from the one after by %.2f and from the average of the two by %.2f of what those two differ by (%.1f on average); the frame before the HUD differs from the finished one over %.0f%% of the screen (%u frames)",
+            m.frames, m.toPrevious / m.frames, m.toCurrent / m.frames, m.toBlend / m.frames, m.between / m.frames,
+            m.hudLessFrames ? 100.0 * m.hudLessDiffers / m.hudLessFrames : 0.0, m.hudLessFrames);
+        if (m.olderFrames)
+            Log("  the same frames against the ones before: %.2f from the rendered frame two back, which is %.2f from the one before; %.2f from the generated frame before (%u frames)",
+                m.toOlder / m.olderFrames, m.olderToPrevious / m.olderFrames, m.toGenerated / m.olderFrames, m.olderFrames);
+        m = {};
         return true;
-    }
-
-    double Difference(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b)
-    {
-        double sum = 0.0;
-        for (size_t i = 0; i < a.size() && i < b.size(); ++i)
-            sum += std::abs(static_cast<int>(a[i]) - static_cast<int>(b[i]));
-        return a.empty() ? 0.0 : sum / static_cast<double>(a.size());
-    }
-
-    // After Generate: the generated frame, between the last rendered frame and this one. hudLess: the frame before the
-    // HUD the frame generation got, which should differ from the finished frame only where the HUD is.
-    void CompareGenerated(IDirect3DDevice9* device, IDirect3DSurface9* current, IDirect3DSurface9* generated, IDirect3DSurface9* hudLess)
-    {
-        std::vector<uint8_t> now, between, beforeHud;
-        if (!ReadSmall(device, current, now))
-            return;
-        if (hudLess && ReadSmall(device, hudLess, beforeHud))
-        {
-            uint32_t differs = 0;
-            for (size_t i = 0; i + 2 < now.size(); i += 3)
-                differs += std::abs(now[i] - beforeHud[i]) + std::abs(now[i + 1] - beforeHud[i + 1]) + std::abs(now[i + 2] - beforeHud[i + 2]) > 12;
-            ++Similar.hudLessFrames;
-            Similar.hudLessDiffers += static_cast<double>(differs) / (now.size() / 3);
-        }
-        bool compared = !PreviousSmall.empty() && ReadSmall(device, generated, between);
-        if (compared)
-        {
-            auto& m = Similar;
-            auto frames = Difference(PreviousSmall, now);
-            // Frames that hardly change tell nothing
-            if (frames > 0.5)
-            {
-                ++m.frames;
-                m.toPrevious += Difference(between, PreviousSmall) / frames;
-                m.toCurrent += Difference(between, now) / frames;
-                // Against the plain average of the two: a frame generation that can't follow the motion blends them
-                std::vector<uint8_t> blend(now.size());
-                for (size_t i = 0; i < blend.size(); ++i)
-                    blend[i] = static_cast<uint8_t>((now[i] + PreviousSmall[i] + 1) / 2);
-                m.toBlend += Difference(between, blend) / frames;
-                // A generated frame a frame late lies between the two rendered frames before
-                if (!OlderSmall.empty() && !GeneratedSmall.empty())
-                {
-                    ++m.olderFrames;
-                    m.toOlder += Difference(between, OlderSmall) / frames;
-                    m.olderToPrevious += Difference(OlderSmall, PreviousSmall) / frames;
-                    m.toGenerated += Difference(between, GeneratedSmall) / frames;
-                }
-                m.between += frames;
-                if (m.frames >= 100)
-                {
-                    Log("Generated frames over %u moving frames: they differ from the rendered frame before by %.2f, from the one after by %.2f and from the average of the two by %.2f of what those two differ by (%.1f on average); the frame before the HUD differs from the finished one over %.0f%% of the screen (%u frames)",
-                        m.frames, m.toPrevious / m.frames, m.toCurrent / m.frames, m.toBlend / m.frames, m.between / m.frames,
-                        m.hudLessFrames ? 100.0 * m.hudLessDiffers / m.hudLessFrames : 0.0, m.hudLessFrames);
-                    if (m.olderFrames)
-                        Log("  the same frames against the ones before: %.2f from the rendered frame two back, which is %.2f from the one before; %.2f from the generated frame before (%u frames)",
-                            m.toOlder / m.olderFrames, m.olderToPrevious / m.olderFrames, m.toGenerated / m.olderFrames, m.olderFrames);
-                    m = {};
-                }
-            }
-        }
-        GeneratedSmall = compared ? std::move(between) : std::vector<uint8_t>{};
-        OlderSmall = std::move(PreviousSmall);
-        PreviousSmall = std::move(now);
     }
 
     void ResetPacing()
@@ -538,6 +502,7 @@ namespace
         DrawsThisFrame = 0;
         bPending = bPendingGenerated = bRetryAtEnd = bSkipPresent = false;
         bGeneratedTaken = bDeferredFlow = false;
+        comparison.Reset();
         Upscaler::ResetGenerationHistory();
     }
 
@@ -552,9 +517,8 @@ namespace
     {
         SAFE_RELEASE(SmallRT);
         SAFE_RELEASE(SmallMemory);
-        PreviousSmall.clear();
-        OlderSmall.clear();
-        GeneratedSmall.clear();
+        comparison.Reset();
+        comparisonFailedAt = 0;
         Similar = {};
     }
 
@@ -572,7 +536,7 @@ namespace
     {
         const bool releasePresent = !keepPresent && PresentRT;
         const bool releaseHud = mode == Mode::Off && HudLessRT;
-        if (!releasePresent && !releaseHud && !GeneratedRT && !SavedRT && !SmallRT && !SmallMemory) return;
+        if (!releasePresent && !releaseHud && !GeneratedRT && !SavedRT && !SmallRT && !SmallMemory && !comparisonFailedAt) return;
         if (bPending || bPendingGenerated || rage::grcDevice::IsDeviceLost()) return;
 
         bool changed = SavedRT != nullptr;
@@ -584,7 +548,7 @@ namespace
             changed |= HudLessRT.Release();
             HudLessFrame = 0;
         }
-        if (SmallRT || SmallMemory) ReleaseComparison();
+        if (SmallRT || SmallMemory || comparisonFailedAt) ReleaseComparison();
         if (changed) LogTargets();
     }
 
@@ -1209,6 +1173,8 @@ namespace
             bGpuRecording = false;
             return;
         }
+        if (!(nDebug & Debug::Similarity) && (SmallRT || SmallMemory || comparisonFailedAt))
+            ReleaseComparison();
         // Finish a capture once, before choosing a presentation path. If
         // handoff fails, the same pixels may be used for local sharpening.
         if (hudLess && !ApplyFinishingPasses())
@@ -1339,7 +1305,7 @@ namespace
         }
 
         // Deferred presentation takes the generated surface in the next frame.
-        const bool compare = (nDebug & Debug::Similarity) != 0;
+        const bool compare = (nDebug & Debug::Similarity) && !PostFxPass::PassTargetCoolingDown(comparisonFailedAt);
         const bool deferred = pacing && bDeferredSetting && !bDeferredBroken && !bEndOfFrameOnly && !compare;
         Profile(device, Upscaler::ProfilePart::FrameGeneration, true);
         Profile(device, Upscaler::ProfilePart::FrameGenerationCopies, true);
@@ -1357,7 +1323,8 @@ namespace
             // so DXVK can skip a second flush.
             const bool paced = posted && pacing && !Upscaler::WasGenerateReset() && FrameMs > 0.0;
             const bool show = paced || mode == Mode::ShowGenerated;
-            const bool take = posted && !deferred && (show || compare);
+            const bool measurePair = compare && comparison.Consecutive(FrameNumber) && !Upscaler::WasGenerateReset();
+            const bool take = posted && !deferred && (show || measurePair);
             const bool taken = take && Upscaler::TakeGenerated(GeneratedRT.texture, true);
             const bool waiting = deferred && paced;
             if (!waiting && !take) Upscaler::DropGenerated();
@@ -1365,15 +1332,11 @@ namespace
 
             if (!posted || (take && !taken))
                 LogOnce(2, "Generate failed, see GTAIV.EFLC.FusionFix.Upscaler.log and GTAIV.EFLC.FusionFix.UpscalerHelper.log");
-            if (taken && compare)
+            if (posted && compare && (!take || taken) && !CompareGenerated(device, measurePair))
             {
-                if (Upscaler::WasGenerateReset())
-                {
-                    PreviousSmall.clear();
-                    OlderSmall.clear();
-                    GeneratedSmall.clear();
-                }
-                CompareGenerated(device, PresentRT.surface, GeneratedRT.surface, HudLessRT.surface);
+                comparison.Reset();
+                comparisonFailedAt = PostFxPass::PassTargetFailureTime();
+                LogOnce(17, "Frame comparison readback failed, retrying in two seconds");
             }
 
             Profile(device, Upscaler::ProfilePart::FrameGenerationShow, true);

@@ -8,6 +8,7 @@
 #include "renderer/materials.hpp"
 #include "renderer/ray_budget.hpp"
 #include "renderer/temporal_filter.hpp"
+#include "renderer/frame_comparison.hpp"
 #include "renderer/residency.hpp"
 #include "renderer/reflector.hpp"
 #include "renderer/screen_targets.hpp"
@@ -38,6 +39,38 @@
 #endif
 
 namespace RS = RenderScene;
+
+TEST(frame_comparison_ignores_alpha_and_padding_and_detects_copies_and_blends)
+{
+    RS::FrameComparison<1,1> history;
+    const auto observe = [&](uint32_t frame, uint8_t now, uint8_t generated, uint8_t hud, bool pair = true)
+    {
+        const uint8_t rows[24] = {
+            now,now,now,255,1,2,3,4,
+            hud,hud,hud,0,9,8,7,6,
+            generated,generated,generated,127,11,12,13,14
+        };
+        return history.Observe(frame,rows,8,pair);
+    };
+    CHECK(observe(8,10,0,10).motion == 0.0);
+    const auto blend = observe(9,30,20,30);
+    CHECK(blend.motion == 20.0 && blend.hudFraction == 0.0 && !blend.lagAvailable);
+    CHECK(blend.toPrevious == 0.5 && blend.toCurrent == 0.5 && blend.toBlend == 0.0);
+    const auto copy = observe(10,50,30,45);
+    CHECK(copy.lagAvailable && copy.toPrevious == 0.0 && copy.toCurrent == 1.0);
+    CHECK(copy.toOlder == 1.0 && copy.olderToPrevious == 1.0 && copy.toGenerated == 0.5);
+    CHECK(copy.hudFraction == 1.0);
+    CHECK(observe(12,80,40,80).motion == 0.0);
+    CHECK(!observe(13,100,90,100).lagAvailable);
+    CHECK(observe(14,120,110,120,false).motion == 0.0);
+    CHECK(!observe(15,140,130,140).lagAvailable);
+    history.Reset();
+    CHECK(!history.Consecutive(16));
+    CHECK(observe(UINT32_MAX,200,0,200).motion == 0.0);
+    CHECK(observe(0,201,201,201).toBlend == 0.0);
+    history.Observe(1,nullptr,0,true);
+    CHECK(!history.Consecutive(2));
+}
 
 TEST(effect_cache_checks_lengths_source_options_and_payload)
 {
