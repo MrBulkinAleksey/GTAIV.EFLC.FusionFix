@@ -7,6 +7,7 @@
 #include "renderer/half.hpp"
 #include "renderer/materials.hpp"
 #include "renderer/ray_budget.hpp"
+#include "renderer/temporal_filter.hpp"
 #include "renderer/residency.hpp"
 #include "renderer/reflector.hpp"
 #include "renderer/irradiance_grid.hpp"
@@ -1907,6 +1908,26 @@ TEST(scene_screen_handoff_bridges_only_one_unfinished_evaluation)
     CHECK(last.Select(101,52,50,requested,true) == 0);
     CHECK(last.Select(101,51,49,requested,true) == 0);
     CHECK(RS::ScreenHandoff{}.Select(101,1,0,requested,true) == 0);
+}
+
+TEST(temporal_kernel_matches_normalized_gaussian_across_pixel_phases)
+{
+    for (float j : {-1.25f, -0.5f, -0.125f, 0.f, 0.375f, 0.5f, 0.75f})
+    {
+        const auto weights = RS::TemporalWeights(j);
+        double total = 0, taps[3]{};
+        for (int i = 0; i < 3; ++i)
+        {
+            const double distance = i - 1.0 - j;
+            taps[i] = std::exp(-2.29 * distance * distance);
+            total += taps[i];
+        }
+        for (int i = 0; i < 3; ++i)
+            CHECK(std::abs(weights[i] - taps[i] / total) < 1e-6);
+    }
+    CHECK(RS::TemporalWeights(100.f)[2] == 1.f);
+    CHECK(RS::TemporalWeights(-100.f)[0] == 1.f);
+    CHECK(RS::TemporalWeights(std::numeric_limits<float>::quiet_NaN())[1] == 1.f);
 }
 
 TEST(scene_timing_window_rejects_isolated_stalls_in_any_position)

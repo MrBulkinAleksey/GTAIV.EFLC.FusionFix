@@ -168,9 +168,16 @@ float Luma(float3 c)
     return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
+float SceneLuma(float2 uv)
+{
+    // Keep an overflowing HDR highlight out of the half-float mask and
+    // the x / (1 + x) comparison below.
+    return Luma(clamp(tex2Dlod(SceneTex, float4(uv, 0.0, 0.0)).rgb, 0.0, 65000.0));
+}
+
 float4 PS_OpaqueLuma(float2 uv : TEXCOORD0) : COLOR0
 {
-    return Luma(tex2Dlod(SceneTex, float4(uv, 0.0, 0.0)).rgb).xxxx;
+    return SceneLuma(uv).xxxx;
 }
 
 float ReactiveValue(float scene, float opaque, float4 params)
@@ -185,7 +192,7 @@ float ReactiveValue(float scene, float opaque, float4 params)
 
 float4 PS_Reactive(float2 uv : TEXCOORD0) : COLOR0
 {
-    float scene = Luma(tex2Dlod(SceneTex, float4(uv, 0.0, 0.0)).rgb);
+    float scene = SceneLuma(uv);
     float opaque = tex2Dlod(OpaqueTex, float4(uv, 0.0, 0.0)).r;
     return ReactiveValue(scene, opaque, gReactive).xxxx;
 }
@@ -291,9 +298,9 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
     for (int i = 0; i < 9; ++i)
     {
         float2 tap = uv + offsets[i] * gTexel.xy;
-        float3 sampleColor = tex2Dlod(CurrentTex, float4(tap, 0.0, 0.0)).rgb;
+        float3 sampleColor = clamp(tex2Dlod(CurrentTex, float4(tap, 0.0, 0.0)).rgb, 0.0, 65000.0);
         if (i == 4) centreLuma = Luma(sampleColor);
-        float3 c = ToYCoCg(Compress(clamp(sampleColor, 0.0, 65000.0)));
+        float3 c = ToYCoCg(Compress(sampleColor));
 
         m1 += c;
         m2 += c * c;
@@ -340,7 +347,9 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
     }
 
     ResolveOut o;
-    o.Color = float4(Expand(FromYCoCg(result)), 1.0);
+    // Independent channel clipping in YCoCg can move the result outside
+    // the original RGB range. Keep the next frame's FP16 history finite.
+    o.Color = float4(clamp(Expand(FromYCoCg(result)), 0.0, 65504.0), 1.0);
     o.History = o.Color;
     return o;
 }
@@ -358,7 +367,7 @@ float4 PS_RainLayer(float2 uv : TEXCOORD0) : COLOR0
     // Clamped first: an infinite pixel of the scene would leave infinity minus infinity
     float3 rain = clamp(tex2Dlod(RainTex, float4(uv, 0.0, 0.0)).rgb, -65504.0, 65504.0);
     float3 scene = clamp(tex2Dlod(RainSceneTex, float4(uv, 0.0, 0.0)).rgb, -65504.0, 65504.0);
-    return float4(rain - scene, 0.0);
+    return float4(clamp(rain - scene, -65504.0, 65504.0), 0.0);
 }
 
 sampler2D RainLayerTex : register(s0);

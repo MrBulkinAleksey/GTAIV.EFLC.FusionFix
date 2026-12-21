@@ -5,6 +5,7 @@ module;
 #include <limits>
 #include <optional>
 #include <raytracing_scene_protocol.hpp>
+#include "renderer/temporal_filter.hpp"
 #include "FusionLog.hpp"
 
 export module temporal;
@@ -2671,20 +2672,12 @@ private:
             fReactiveScale, fReactiveMax, reactive ? 1.0f : 0.0f, 0.0f,
         };
 
-        // All pixels see the same subpixel phase. Pack one row per register (c4-c6).
-        float sum = 0.0f;
+        // Pack the separable Gaussian as one row per register (c4-c6).
+        const auto horizontal = RenderScene::TemporalWeights(CurrentCamera.JitterPixels[0]);
+        const auto vertical = RenderScene::TemporalWeights(CurrentCamera.JitterPixels[1]);
         for (int y = 0; y < 3; ++y)
             for (int x = 0; x < 3; ++x)
-            {
-                const float dx = float(x - 1) - CurrentCamera.JitterPixels[0];
-                const float dy = float(y - 1) - CurrentCamera.JitterPixels[1];
-                const float weight = std::exp(-2.29f * (dx * dx + dy * dy));
-                constants[16 + y * 4 + x] = weight;
-                sum += weight;
-            }
-        const float normalize = 1.0f / sum;
-        for (int i = 16; i < 28; ++i)
-            constants[i] *= normalize;
+                constants[16 + y * 4 + x] = horizontal[x] * vertical[y];
 
         const bool drawn = RunFullscreen(device, { output, ResolvePS, width, height, constants, 7, historySurface },
             {
