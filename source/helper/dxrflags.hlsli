@@ -47,6 +47,13 @@ DXR_SHARED float WaterConcentration(float determinant)
     return area < 1.0f ? (1.0f - area) / (1.0f + 0.6f * area) : 0.0f;
 }
 
+// A mixed water correction also carries a shadow or a bottom hit.
+// Moving reflected geometry can only follow its own virtual image.
+DXR_SHARED bool WaterFollowsReflection(DXR_UINT kind, float fresnel, float foam)
+{
+    return kind == 2u && fresnel > 0.45f && foam < 0.01f;
+}
+
 // Bit 28 doubles as a sun visibility marker for reflected caustics.
 // Only water shadowing needs this bit to invalidate its own history.
 DXR_SHARED bool WaterHistoryMatches(DXR_UINT previous, DXR_UINT current, bool shadows)

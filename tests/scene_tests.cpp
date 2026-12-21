@@ -847,6 +847,18 @@ TEST(water_focus_only_adds_light_for_compressed_footprints)
     CHECK(WaterConcentration(0.75f) > 0.f);
 }
 
+TEST(water_motion_only_follows_an_isolated_reflection)
+{
+    using DxrReflections::WaterFollowsReflection;
+    for (unsigned kind = 0; kind < 8; ++kind)
+    {
+        CHECK(WaterFollowsReflection(kind,0.8f,0.f) == (kind == 2u));
+        CHECK(!WaterFollowsReflection(kind,0.45f,0.f));
+        CHECK(!WaterFollowsReflection(kind,0.8f,0.01f));
+    }
+    CHECK(WaterFollowsReflection(2u,0.46f,0.009f));
+}
+
 TEST(water_history_ignores_only_visibility_when_water_shadows_are_off)
 {
     using DxrReflections::WaterHistoryMatches;

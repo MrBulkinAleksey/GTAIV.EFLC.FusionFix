@@ -300,6 +300,7 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
     float3 delta = 0.0;
     float3 virtualWaterHit = relativePos;
     bool moving = dot(ripple,ripple) > 0.000025;
+    bool movingReflection = false;
     uint kind = 0u;
     uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u + 1u);
     const float3 above = pos + float3(0,0,0.045);
@@ -340,26 +341,33 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
             HitInfo hit;
             CountEvent(12);
             const bool solid = TraceMaterial(ray,RAY_FLAG_NONE,budgetPressure > 0.5,hit,dist < 30.0);
-            float3 radiance = 0.0;
-            float confidence = 0.0;
-            if (solid)
-            {
-                radiance = ShadeHit(hit,ray.Origin + hit.t * ray.Direction + hit.paneOffset,EyePosition(),-ray.Direction,rough,false,confidence,1.0,true);
-                // Reflect the remote hit through the tangent plane. A moving
-                // object can reuse the previous target only with known motion.
-                virtualWaterHit += reflect(hit.t*ray.Direction + hit.paneOffset + hit.motion.xyz,n);
-                moving = moving || (hit.dynamic && (hit.motion.w<=0.0 || fresnel<=0.45));
-            }
+            const float reachHit = solid ? hit.t : ray.TMax;
             float t;
             uint dynamicEmission;
-            const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t, dynamicEmission, EmitterCoverOwner(hit),ThinPaneMask);
-            moving = moving || dynamicEmission != 0u || (solid && (hit.ticker || hit.emissionChanged));
+            const float4 emission = ReflectionEmission(ray,reachHit,t,dynamicEmission,EmitterCoverOwner(hit),ThinPaneMask);
+            moving = moving || dynamicEmission != 0u;
             // Preserve the game's sky, clouds and distant reflection layer on a miss.
             if (solid || t >= 0.0)
             {
                 kind |= 2u;
+                float3 radiance = 0.0;
+                float confidence = 0.0;
+                [branch] if (solid && emission.a > 0.0)
+                {
+                    radiance = ShadeHit(hit,ray.Origin + hit.t * ray.Direction + hit.paneOffset,
+                        EyePosition(),-ray.Direction,rough,false,confidence,1.0,true);
+                    virtualWaterHit += reflect(hit.t*ray.Direction + hit.paneOffset + hit.motion.xyz,n);
+                    movingReflection = hit.dynamic;
+                    moving = moving || (hit.dynamic && hit.motion.w <= 0.0) || hit.ticker || hit.emissionChanged;
+                }
+                else
+                {
+                    // An opaque emitter hides the surface behind it. On a
+                    // miss it is also the only finite reflection endpoint.
+                    virtualWaterHit += reflect(t*ray.Direction,n);
+                }
                 const float fill = (1.0 - g.w) * (1.0 - smoothstep(0.6,0.85,g.w));
-                const float3 reflected = LimitRadiance(CompositeThroughPanes(ray,solid ? hit.t : ray.TMax,ThinPaneMask,
+                const float3 reflected = LimitRadiance(CompositeThroughPanes(ray,reachHit,ThinPaneMask,
                     radiance,emission,t,dynamicEmission,confidence),6.0);
                 float4 air = ReflectedAir(ray, t > 0.0 ? t : hit.t);
                 delta += (reflected * air.a + air.rgb - base) * (fresnel * fill * waterIntensity);
@@ -417,7 +425,10 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
             foam = max(foam,wake * (0.25 + 0.5 * bubbles) * (1.0-smoothstep(16.0,36.0,dist)));
         }
     }
-    moving = moving || foam > 0.01 || dot(breaker,breaker) > 0.000025;
+    const bool remote = WaterFollowsReflection(kind,fresnel,foam);
+    // Refraction and foam are only known now. Never blend a moving hit
+    // using the receiver's projection when the two paths diverge.
+    moving = moving || (movingReflection && !remote) || foam > 0.01 || dot(breaker,breaker) > 0.000025;
     if (foam > 0.0)
     {
         const float3 direct = !blocked && sunDirection.z > 0.0 ? sunColor * sunIntensity * nl : 0.0;
@@ -437,9 +448,8 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
         // Project the virtual object for reflection-dominated pixels. Keep
         // receiver depth for validation, as the target stores water depth.
         const float4 receiverPrev = mul(relativeWorldToPreviousClip,float4(relativePos,1.0));
-        const bool remote = kind==2u && fresnel>0.45 && foam<0.01;
         const float4 prev = remote ? mul(relativeWorldToPreviousClip,float4(virtualWaterHit,1.0)) : receiverPrev;
-        if (prev.w > 0.01)
+        if (prev.w > 0.01 && receiverPrev.w > 0.01)
         {
             const float2 q = PreviousRaster(prev);
             const int2 tap = PreviousCell(q);
