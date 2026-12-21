@@ -9,6 +9,7 @@ module;
 #include <atomic>
 #include <filesystem>
 #include <renderer/frame_comparison.hpp>
+#include <renderer/frame_pacing.hpp>
 
 #include "FusionLog.hpp"
 
@@ -268,11 +269,14 @@ namespace
         std::array<IDirect3DQuery9*, MaxCheckpoints> queries{};
         std::array<uint32_t, MaxCheckpoints> draws{};
         size_t count = 0;
+        bool discard = false;                       // the draw counter reset during this recording
+        bool diagnostics = false;
         bool hadPresent = false;
         bool issued = false;                        // the frame is over, its results are awaited
     };
     std::array<GpuFrame, 4> GpuFrames;
     uint32_t GpuSlot = 0;
+    DWORD gpuTimingFailedAt = 0;
     bool bGpuTimingActive = false;
     bool bGpuRecording = false;
     uint32_t CheckpointEvery = 64;
@@ -283,17 +287,24 @@ namespace
         double frameMs = 0.0, at = 0.0, atMin = 1e9, atMax = 0.0, target = 0.0;
     } GpuStats;
 
+    void ResetPacingTargets()
+    {
+        TargetDraws[0] = TargetDraws[1] = 0.0;
+        Stats = {};
+        GpuStats = {};
+        // Old timelines can be sampled at a new aim, but their measured
+        // presents belong to the previous aim.
+        for (auto& f : GpuFrames) f.hadPresent = false;
+    }
+
     void ReleaseGpuTiming(bool deviceReset = false)
     {
+        if (deviceReset) gpuTimingFailedAt = 0;
         if (!bGpuTimingActive) return;
         if (bGpuRecording && !deviceReset)
             GpuFrames[GpuSlot].disjoint->Issue(D3DISSUE_END);
         bGpuRecording = bGpuTimingActive = false;
-        if (!deviceReset)
-        {
-            TargetDraws[0] = TargetDraws[1] = 0.0;
-            GpuStats = {};
-        }
+        if (!deviceReset) ResetPacingTargets();
         for (auto& f : GpuFrames)
         {
             SAFE_RELEASE(f.disjoint);
@@ -316,58 +327,63 @@ namespace
         return true;
     }
 
-    // The results of the frames that are over, once the GPU has them
-    void ReadGpuFrames()
+    void SuspendGpuTiming()
     {
-        for (auto& f : GpuFrames)
-        {
-            if (!f.issued)
-                continue;
-            BOOL disjoint = TRUE;
-            UINT64 frequency = 0;
-            if (f.disjoint->GetData(&disjoint, sizeof(disjoint), 0) != S_OK || f.frequency->GetData(&frequency, sizeof(frequency), 0) != S_OK)
-                continue;
-            std::array<UINT64, MaxCheckpoints> times;
-            bool ready = true;
-            for (size_t i = 0; i < f.count && ready; ++i)
-                ready = f.queries[i]->GetData(&times[i], sizeof(UINT64), 0) == S_OK;
-            UINT64 presented = 0;
-            if (ready && f.hadPresent)
-                ready = f.presented->GetData(&presented, sizeof(presented), 0) == S_OK;
-            if (!ready)
-                continue;
-            f.issued = false;
-            if (disjoint || !frequency || f.count < 3 || times[f.count - 1] <= times.front() ||
-                !std::is_sorted(times.begin(), times.begin() + f.count) ||
-                !std::is_sorted(f.draws.begin(), f.draws.begin() + f.count))
-                continue;
+        ReleaseGpuTiming();
+        gpuTimingFailedAt = PostFxPass::PassTargetFailureTime();
+        LogOnce(8, "GPU timestamps unavailable, pacing by draw count and retrying in two seconds");
+    }
 
-            // The first draw call the GPU reaches each aim of the frame at, between two timestamps
-            double total = static_cast<double>(times[f.count - 1] - times.front());
-            double draw = 0.0;
-            for (int which = 0; which < 2; ++which)
+    // Poll in submission order, including across a ring wrap. A pending
+    // older frame must never pull the smoothed target back after a newer one.
+    bool ReadGpuFrames()
+    {
+        for (size_t step = 1; step <= GpuFrames.size(); ++step)
+        {
+            auto& f = GpuFrames[(GpuSlot + step) % GpuFrames.size()];
+            if (!f.issued) continue;
+            BOOL disjoint = TRUE;
+            HRESULT status = f.disjoint->GetData(&disjoint, sizeof(disjoint), 0);
+            if (status != S_OK) return status == S_FALSE;
+            if (disjoint || f.count < 3)
             {
-                double aim = Aim(which) * total;
-                draw = f.draws[f.count - 1];
-                for (size_t i = 1; i < f.count; ++i)
-                {
-                    double t = static_cast<double>(times[i] - times.front());
-                    if (t < aim)
-                        continue;
-                    double t0 = static_cast<double>(times[i - 1] - times.front());
-                    double part = t > t0 ? (aim - t0) / (t - t0) : 0.0;
-                    draw = f.draws[i - 1] + part * (static_cast<double>(f.draws[i]) - f.draws[i - 1]);
-                    break;
-                }
-                auto& target = TargetDraws[which];
-                target = target > 0.0 ? target + (draw - target) * 0.25 : draw;
+                f.issued = false;
+                continue;
             }
 
+            RenderScene::FrameTimeline<MaxCheckpoints> timeline;
+            auto read = [&](size_t i, uint64_t& time)
+            {
+                status = f.queries[i]->GetData(&time, sizeof(time), 0);
+                return status == S_OK;
+            };
+            double draws[2]{};
+            const int first = bDeferredFlow ? 0 : 1;
+            bool valid = true;
+            for (int which = first; which < 2 && valid; ++which)
+                valid = timeline.DrawAt(f.draws, f.count, Aim(which), read, draws[which]);
+            if (status != S_OK) return status == S_FALSE;
+            f.issued = false;
+            if (!valid) continue;
+            for (int which = first; which < 2; ++which)
+            {
+                auto& target = TargetDraws[which];
+                target = target > 0.0 ? target + (draws[which] - target) * 0.25 : draws[which];
+            }
+
+            // Fractions need no clock frequency. Optional logging cannot
+            // delay or invalidate the pacing decision for this frame.
+            if (!f.diagnostics || !(nDebug & Debug::PacingLog)) continue;
+            UINT64 frequency = 0, presented = 0;
+            if (f.frequency->GetData(&frequency, sizeof(frequency), 0) != S_OK || !frequency) continue;
+            const auto& times = timeline.times;
+            const double total = static_cast<double>(times[f.count - 1] - times.front());
             auto& g = GpuStats;
             ++g.frames;
             g.frameMs += total * 1000.0 / static_cast<double>(frequency);
-            g.target += draw;
-            if (f.hadPresent && presented >= times.front())
+            g.target += draws[1];
+            if (f.hadPresent && f.presented->GetData(&presented, sizeof(presented), 0) == S_OK &&
+                presented >= times.front() && presented <= times[f.count - 1])
             {
                 double at = static_cast<double>(presented - times.front()) / total;
                 ++g.presents;
@@ -377,13 +393,13 @@ namespace
             }
             if (g.frames >= 300)
             {
-                if (nDebug & Debug::PacingLog)
-                    Log("GPU pacing (FrameGenerationPacing %d) over %u frames: %.2f ms of GPU work a frame, rendered frame presented at %.2f of it (%.2f..%.2f, aimed at %.2f, %u measured), draw call %.0f of %.0f",
+                Log("GPU pacing (FrameGenerationPacing %d) over %u frames: %.2f ms of GPU work a frame, rendered frame presented at %.2f of it (%.2f..%.2f, aimed at %.2f, %u measured), draw call %.0f of %.0f",
                     nPacing, g.frames, g.frameMs / g.frames, g.presents ? g.at / g.presents : 0.0, g.presents ? g.atMin : 0.0, g.presents ? g.atMax : 0.0,
                     Aim(1), g.presents, g.target / g.frames, DrawsEma);
                 g = {};
             }
         }
+        return true;
     }
 
     // Render thread, where one frame ends and the next begins: closes the frame's timestamps, opens the next one's
@@ -394,42 +410,40 @@ namespace
             ReleaseGpuTiming();
             return;
         }
+        if (PostFxPass::PassTargetCoolingDown(gpuTimingFailedAt)) return;
         bGpuTimingActive = true;
         if (bGpuRecording)
         {
             auto& f = GpuFrames[GpuSlot];
-            const bool last = Checkpoint(device, DrawsThisFrame);
+            const bool last = f.discard || Checkpoint(device, DrawsThisFrame);
             const bool ended = SUCCEEDED(f.disjoint->Issue(D3DISSUE_END));
-            f.issued = last && ended && SUCCEEDED(f.frequency->Issue(D3DISSUE_END));
             bGpuRecording = false;
+            if (!last || !ended) return SuspendGpuTiming();
+            f.issued = !f.discard;
+            if (f.issued && f.diagnostics && FAILED(f.frequency->Issue(D3DISSUE_END))) f.diagnostics = false;
         }
-        ReadGpuFrames();
+        if (!ReadGpuFrames()) return SuspendGpuTiming();
 
         GpuSlot = (GpuSlot + 1) % GpuFrames.size();
         auto& f = GpuFrames[GpuSlot];
         // Results that never came in four frames are dropped
         f.issued = false;
         f.count = 0;
+        f.discard = false;
         f.hadPresent = false;
-        if ((!f.disjoint && FAILED(device->CreateQuery(D3DQUERYTYPE_TIMESTAMPDISJOINT, &f.disjoint))) ||
-            (!f.frequency && FAILED(device->CreateQuery(D3DQUERYTYPE_TIMESTAMPFREQ, &f.frequency))) ||
-            (!f.presented && FAILED(device->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &f.presented))) ||
-            !f.disjoint || !f.frequency || !f.presented || FAILED(f.disjoint->Issue(D3DISSUE_BEGIN)))
+        const auto ensure = [&](IDirect3DQuery9*& query, D3DQUERYTYPE type)
         {
-            TargetDraws[0] = TargetDraws[1] = 0.0;
-            LogOnce(8, "GPU timestamps are not available: pacing by the draw calls");
-            return;
-        }
+            return query || (SUCCEEDED(device->CreateQuery(type, &query)) && query);
+        };
+        f.diagnostics = (nDebug & Debug::PacingLog) &&
+            ensure(f.frequency, D3DQUERYTYPE_TIMESTAMPFREQ) && ensure(f.presented, D3DQUERYTYPE_TIMESTAMP);
+        if (!ensure(f.disjoint, D3DQUERYTYPE_TIMESTAMPDISJOINT) || FAILED(f.disjoint->Issue(D3DISSUE_BEGIN)))
+            return SuspendGpuTiming();
+
         // DrawsThisFrame still holds the previous frame's total here.
-        if (!Checkpoint(device, 0))
-        {
-            f.disjoint->Issue(D3DISSUE_END);
-            TargetDraws[0] = TargetDraws[1] = 0.0;
-            LogOnce(8, "GPU timestamps are not available: pacing by the draw calls");
-            return;
-        }
-        CheckpointEvery = std::max(16u, static_cast<uint32_t>(DrawsEma / 32.0));
         bGpuRecording = true;
+        if (!Checkpoint(device, 0)) return SuspendGpuTiming();
+        CheckpointEvery = std::max(16u, static_cast<uint32_t>(DrawsEma / 32.0));
     }
     // Debug::Similarity: the generated frame and the rendered ones before and after it, read back small. A frame
     // between them differs from both; a copy of one of them doesn't differ from it.
@@ -503,7 +517,11 @@ namespace
     {
         LastFrameEnd = {};
         FrameMs = DrawsEma = 0.0;
-        TargetDraws[0] = TargetDraws[1] = 0.0;
+        ResetPacingTargets();
+        // Keep the disjoint query paired until the next boundary. Its
+        // timestamps no longer refer to one continuous draw counter.
+        for (auto& f : GpuFrames) f.issued = false;
+        if (bGpuRecording) GpuFrames[GpuSlot].discard = true;
         DrawsThisFrame = 0;
         bPending = bPendingGenerated = bRetryAtEnd = bSkipPresent = false;
         bGeneratedTaken = bDeferredFlow = false;
@@ -716,7 +734,7 @@ namespace
         {
             Mark(device, backBuffer, generated);
             presentedAt = Now();
-            if (bGpuRecording && !late && !generated && GeneratedAt.QuadPart)
+            if (bGpuRecording && GpuFrames[GpuSlot].diagnostics && !late && !generated && GeneratedAt.QuadPart)
             {
                 auto& f = GpuFrames[GpuSlot];
                 f.hadPresent = SUCCEEDED(f.presented->Issue(D3DISSUE_END));
@@ -769,7 +787,7 @@ namespace
             GeneratedAt = presentedAt;
             PendingDue = After(presentedAt, std::clamp(FrameMs * fDelay, 0.0, 50.0));
         }
-        else if (GeneratedAt.QuadPart)
+        else if ((nDebug & Debug::PacingLog) && GeneratedAt.QuadPart)
             Stats.Add(Ms(GeneratedAt, presentedAt), Ms(GeneratedAt, PendingDue), late);
         return PresentOutcome::Shown;
     }
@@ -831,8 +849,9 @@ namespace
         // The targets and the queries go at the Reset
         if (rage::grcDevice::IsDeviceLost())
             return;
-        if (bGpuRecording && GpuFrames[GpuSlot].count < MaxCheckpoints - 1 && DrawsThisFrame % CheckpointEvery == 0)
-            Checkpoint(device, DrawsThisFrame);
+        if (bGpuRecording && !GpuFrames[GpuSlot].discard && GpuFrames[GpuSlot].count < MaxCheckpoints - 1 &&
+            DrawsThisFrame % CheckpointEvery == 0 && !Checkpoint(device, DrawsThisFrame))
+            SuspendGpuTiming();
 
         // Wait until the hook has consumed the game's Present. If a
         // proxy bypasses it, the rendered image may already be visible.
@@ -979,6 +998,11 @@ namespace
     // The frame generation's settings, at startup and on Ctrl+Shift+F10 (IniReload)
     void ReadSettings(CIniReader& iniReader)
     {
+        const auto oldDelay = fDelay;
+        const auto oldShowAt = fShowGeneratedAt;
+        const auto oldPacing = nPacing;
+        const auto oldDeferred = bDeferredSetting;
+        const auto oldDebug = nDebug;
         fDelay = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "FrameGenerationDelay", 0.5f), 0.0f, 1.0f);
         Upscaler::SetTimingLog(iniReader.ReadInteger("DEBUG", "UpscalerTimingLog", 0) != 0,
             iniReader.ReadInteger("DEBUG","RayTracingRayCounters",0)!=0);
@@ -990,14 +1014,15 @@ namespace
         auto helperPresent = std::clamp(iniReader.ReadInteger("ANTIALIASING", "HelperPresent", 1), 0, 2);
         bHelperPresent = helperPresent != 0;
         bAmdPacing = helperPresent == 1;
-        // The aims may have changed
-        TargetDraws[0] = TargetDraws[1] = 0.0;
+        if (oldDelay != fDelay || oldShowAt != fShowGeneratedAt || oldPacing != nPacing || oldDeferred != bDeferredSetting)
+            ResetPacingTargets();
+        else if ((oldDebug ^ nDebug) & Debug::PacingLog)
+        {
+            Stats = {};
+            GpuStats = {};
+        }
         Log("Frame generation settings: delay %.2f, pacing %d, deferred %d (generated frame at %.2f), compute queue %d, debug %d, helper presents %d", fDelay, nPacing,
             int(bDeferredSetting), fShowGeneratedAt, int(bAsyncCompute), nDebug, bAmdPacing ? 1 : bHelperPresent ? 2 : 0);
-
-        // A fresh start for the statistics
-        Stats = {};
-        GpuStats = {};
     }
 
     // DLSS-IV, another DLSS and FSR for the game, records the D3D9 calls of the render thread and replays them on a thread
@@ -1153,11 +1178,7 @@ namespace
     void OnBeforePresent()
     {
         ++FrameNumber;
-        if (resetAfterDeviceLoss.exchange(false))
-        {
-            ResetPacing();
-            GpuStats = {};
-        }
+        if (resetAfterDeviceLoss.exchange(false)) ResetPacing();
         UpdateMode();
         bool hudLess = bHudLessCaptured && HudLessFrame == FrameNumber && HudLessRT;
         bHudLessCaptured = false;
@@ -1360,6 +1381,7 @@ namespace
                 PendingPaperWhite = HDROutput::DisplayPaperWhiteNits();
                 PendingFrame = FrameNumber;
                 bPending = true;
+                if (bDeferredFlow != waiting) ResetPacingTargets();
                 bDeferredFlow = waiting;
                 LogFlow(waiting);
                 FusionFix::bFrameGenerationPresenting = true;

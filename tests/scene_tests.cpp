@@ -10,6 +10,7 @@
 #include "renderer/resolution_budget.hpp"
 #include "renderer/temporal_filter.hpp"
 #include "renderer/frame_comparison.hpp"
+#include "renderer/frame_pacing.hpp"
 #include "renderer/display_transfer.hpp"
 #include "renderer/residency.hpp"
 #include "renderer/reflector.hpp"
@@ -42,6 +43,56 @@
 #endif
 
 namespace RS = RenderScene;
+
+TEST(frame_pacing_matches_linear_interpolation_with_sparse_queries)
+{
+    constexpr size_t count = 128;
+    std::array<uint32_t, count> draws{};
+    std::array<uint64_t, count> times{};
+    times[0] = uint64_t(1) << 55;
+    for (size_t i = 1; i < count; ++i)
+    {
+        times[i] = times[i - 1] + (i % 5) * 400;
+        draws[i] = draws[i - 1] + (i == count - 1 ? 3u : 32u);
+    }
+    for (size_t n = 3; n <= count; ++n)
+    {
+        RS::FrameTimeline<count> timeline;
+        size_t reads = 0;
+        auto read = [&](size_t i, uint64_t& time) { ++reads; time = times[i]; return true; };
+        for (double fraction : {0.2, 0.7, 0.0, 0.5, 1.0})
+        {
+            double draw = -1;
+            CHECK(timeline.DrawAt(draws, n, fraction, read, draw));
+            if (fraction == 0.7) CHECK(reads <= 15);
+            const double aim = fraction * double(times[n - 1] - times[0]);
+            size_t end = 1;
+            while (end < n - 1 && double(times[end] - times[0]) < aim) ++end;
+            const double span = double(times[end] - times[end - 1]);
+            const double part = span > 0 ? (aim - double(times[end - 1] - times[0])) / span : 0;
+            CHECK(std::abs(draw - (draws[end - 1] + part * (draws[end] - draws[end - 1]))) < 1e-8);
+        }
+    }
+}
+
+TEST(frame_pacing_rejects_missing_or_backwards_timestamps)
+{
+    RS::FrameTimeline<5> timeline;
+    const std::array<uint32_t, 5> draws{0, 16, 32, 48, 64};
+    std::array<uint64_t, 5> ticks{10, 11, 12, 13, 14};
+    bool pending = true;
+    auto read = [&](size_t i, uint64_t& t) { t = ticks[i]; return !pending || i != 2; };
+    double draw = -1;
+    CHECK(!timeline.DrawAt(draws, 5, 0.5, read, draw));
+    CHECK(draw == -1);
+    pending = false;
+    CHECK(timeline.DrawAt(draws, 5, 0.5, read, draw) && draw == 32);
+    timeline = {};
+    ticks[2] = 15;
+    CHECK(!timeline.DrawAt(draws, 5, 0.5, read, draw));
+    CHECK(!timeline.DrawAt(draws, 2, 0.5, read, draw));
+    CHECK(!timeline.DrawAt(draws, 6, 0.5, read, draw));
+}
 
 TEST(frame_generation_tracks_only_visible_display_transfer_changes)
 {
