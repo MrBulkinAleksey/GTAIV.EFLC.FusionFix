@@ -18,11 +18,12 @@ float fOccluders;       // a bit per material category 0..7 that hides what is b
 
 float2 SourceUV(float2 base, float x, float y)
 {
-    return (min(base + float2(x, y), vec2SrcSize - 1.0) + 0.5) / vec2SrcSize;
+    // Point-clamp samplers replicate the last texel in partial edge blocks.
+    return (base + float2(x, y) + 0.5) / vec2SrcSize;
 }
 
 // VPOS is the pixel's integer corner in D3D9; + 0.25 keeps the same pixel were it its centre
-float4 First_PS(float2 vpos : VPOS) : COLOR0
+float4 FirstDepth(float2 vpos, bool worldOnly)
 {
     // The log depth grows with the view depth: the farthest is taken on it, and turned into metres once. A pixel
     // that hides nothing counts as 2, past any log depth.
@@ -34,12 +35,25 @@ float4 First_PS(float2 vpos : VPOS) : COLOR0
         {
             float2 uv = SourceUV(base, x, y);
             float depth = tex2Dlod(DepthTex, float4(uv, 0, 0)).r;
-            float category = fmod(floor(tex2Dlod(MaterialTex, float4(uv, 0, 0)).r * 255.0 + 0.4), 8.0);
-            float occludes = fmod(floor(fOccluders * exp2(-category)), 2.0);
-            farthest = max(farthest, occludes > 0.5 ? depth : 2.0);
+            float id = floor(tex2Dlod(MaterialTex, float4(uv, 0, 0)).r * 255.0 + 0.4);
+            float category = frac(id * 0.125) * 8.0;
+            // The default mask is one. Specialize that case at compile time so
+            // all sixteen samples only need to test the low three material bits.
+            bool occludes = worldOnly ? category == 0.0 : fmod(floor(fOccluders * exp2(-category)), 2.0) > 0.5;
+            farthest = max(farthest, occludes ? depth : 2.0);
         }
     }
     return float4(farthest > 1.5 ? fNothing : pow(fFarDivNear, farthest) * fNearPlane, 0.0, 0.0, 0.0);
+}
+
+float4 First_PS(float2 vpos : VPOS) : COLOR0
+{
+    return FirstDepth(vpos, false);
+}
+
+float4 FirstWorld_PS(float2 vpos : VPOS) : COLOR0
+{
+    return FirstDepth(vpos, true);
 }
 
 float4 Reduce_PS(float2 vpos : VPOS) : COLOR0
@@ -59,6 +73,14 @@ technique First
     pass P0
     {
         PixelShader = compile ps_3_0 First_PS();
+    }
+}
+
+technique FirstWorld
+{
+    pass P0
+    {
+        PixelShader = compile ps_3_0 FirstWorld_PS();
     }
 }
 

@@ -909,10 +909,17 @@ private:
             if (FAILED(pDevice->SetRenderTarget(i, nullptr))) return;
         if (FAILED(pDevice->SetDepthStencilSurface(nullptr)) || FAILED(pDevice->SetVertexShader(nullptr)) ||
             FAILED(pDevice->SetFVF(kScreenVertexFVF))) return;
+        // Custom effects predating the specialized world mask still expose First.
+        const int occluders = Occlusion::nOccluderCategories;
+        auto initial = occluders == 1 ? effect->GetTechniqueByName("FirstWorld") : nullptr;
+        if (!initial)
+        {
+            initial = effect->GetTechniqueByName("First");
+            if (FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fOccluders"), float(occluders)))) return;
+        }
         if (FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fNearPlane"), camera.Near)) ||
             FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fFarDivNear"), camera.Far / camera.Near)) ||
-            FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fNothing"), 1.0e9f)) ||
-            FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fOccluders"), float(Occlusion::nOccluderCategories))))
+            FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fNothing"), 1.0e9f)))
             return;
 
         auto srcSize = effect->GetParameterByName(nullptr, "vec2SrcSize");
@@ -928,7 +935,7 @@ private:
             if (first)
             {
                 const FixedSampler inputs[] = { { R.SceneDepthTex->mD3DTexture }, { R.mMaterialIdRT->mD3DTexture } };
-                if (!DrawFixedSamplerPass(pDevice, effect, effect->GetTechniqueByName("First"), inputs, quad)) return;
+                if (!DrawFixedSamplerPass(pDevice, effect, initial, inputs, quad)) return;
             }
             else
             {
