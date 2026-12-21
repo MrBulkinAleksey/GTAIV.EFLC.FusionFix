@@ -337,7 +337,7 @@ namespace DxrReflections
             ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* material, ID3D12Resource* water,
             ID3D12Resource* environment, const float* environmentView, ID3D12Resource* motion, ID3D12Resource* reactive,
             uint32_t width, uint32_t height, ID3D12Resource* nativeOutput, ID3D12Resource*& litColor, LogFunction log,
-            const std::array<float,4>& verticalFinish, bool exportReflectionMotion = true)
+            const std::array<float,4>& verticalFinish, bool exportReflectionMotion, bool glassHistoryAvailable)
         {
             pipelinesPending = false;
             wroteMotion = wroteReflection = false;
@@ -536,7 +536,7 @@ namespace DxrReflections
                 }
 
                 Constants cb{};
-                cb.flags = frame->Flags;
+                cb.flags = frame->Flags & ~ReuseGlass;
                 cb.lightCount = (std::min)(frame->LightCount, Protocol::MaxLights);
                 const auto localWork = lighting && wantsSurface ?
                     PlanLocalShadows(cb.flags & ~unavailable, frame->Lights, cb.lightCount) : LocalShadowWork{};
@@ -838,8 +838,10 @@ namespace DxrReflections
                     (cb.flags & F::HasEmissive) && !frame->Fx.Debug)
                     extras.guideFeedback = lastFeedback && (cb.flags & F::HistoryValid) &&
                         travel < 1.f && alignment > 0.995f ? 2u : 1u;
-                // Only the same shared glass output from the immediately preceding scene frame.
-                if (previousGlass && traceGlass && stableLighting && (cb.flags & F::HistoryValid) && !resetCache)
+                // The depth guide is local, but only the host knows whether
+                // the colour target still contains the matching frame.
+                if (glassHistoryAvailable && previousGlass && traceGlass && stableLighting &&
+                    (cb.flags & F::HistoryValid) && !resetCache)
                     cb.flags |= ReuseGlass;
                 if (!ssr)
                     cb.flags &= ~Protocol::ReflectionFlags::HasSsrMask;

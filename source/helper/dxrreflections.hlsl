@@ -797,7 +797,14 @@ bool TraceShadowAny(float3 origin, float3 dir, float maxDist)
 
 #include "dxrfog.hlsli"
 
-float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remoteDepth)
+bool SameGlassTexel(float2 previous, float2 centre, uint2 size)
+{
+    const float2 delta = previous - centre;
+    return InsidePreviousRaster(previous) &&
+        SameGlassTexelAxis(delta.x,renderSize.x,size.x) && SameGlassTexelAxis(delta.y,renderSize.y,size.y);
+}
+
+float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, uint2 size, out float remoteDepth)
 {
     remoteDepth=0.0;
     float nearest = 0.0;
@@ -851,11 +858,15 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
             const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos + viewRay.Direction * remote, 1.0));
             const float2 oldPixel = PreviousUV(prev) * float2(renderSize);
             const float2 motion = oldPixel - (samplePosition - jitter);
-            [branch] if (prev.w > 0.01 && dot(motion, motion) < 0.25 && InsidePreviousRaster(oldPixel + previousJitter))
+            [branch] if (prev.w > 0.01 && dot(motion, motion) < 0.25 &&
+                SameGlassTexel(oldPixel + previousJitter,samplePosition,size))
             {
-                const float paneDepth = dot(relativeWorldToPreviousClip[3], float4(relativePos, 1.0));
+                // A lateral move can shift the pane farther than the virtual
+                // image. The in-place colour must still cover both positions.
+                const float4 pane = mul(relativeWorldToPreviousClip,float4(relativePos,1.0));
                 const float4 last = outputGlassReflection[texel];
-                if (paneDepth > 0.01 && abs(last.w - paneDepth) < 0.08 && last.w > 0.0)
+                if (pane.w > 0.01 && abs(last.w - pane.w) < 0.08 && last.w > 0.0 &&
+                    SameGlassTexel(PreviousRaster(pane),samplePosition,size))
                 {
                     remoteDepth = remote;
                     return float4(last.rgb, depthGlass);
@@ -936,7 +947,7 @@ void TraceGlass(uint3 id : SV_DispatchThreadID)
     }
     const float2 samplePosition = (float2(id.xy) + 0.5) * float2(renderSize) / float2(size);
     float remoteDepth;
-    outputGlassReflection[id.xy] = TraceStorefrontPixel(samplePosition,id.xy,remoteDepth);
+    outputGlassReflection[id.xy] = TraceStorefrontPixel(samplePosition,id.xy,size,remoteDepth);
     glassHitDistance[id.xy]=remoteDepth;
 }
 

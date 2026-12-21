@@ -38,6 +38,9 @@ namespace RenderScene::DX12
         // Add after local lighting. Alpha carries the pane depth.
         ID3D12Resource *glass{};
         bool exportReflectionMotion = true;
+        // Set only when glass still contains the last rendered result.
+        // A rotating or cleared target needs a full refresh.
+        bool glassHistoryAvailable = false;
     };
 
     struct Result
@@ -141,7 +144,8 @@ namespace RenderScene::DX12
             result.glassWritten = pass.Execute(cmd,fog,direct,slot,*scene,
                 s.color,s.depth,s.normal,s.specular,s.ssr,output,targets.glass,s.glassColor,
                 s.diffuse,s.material,s.water,s.environment,s.environmentView,s.motion,s.reactive,
-                targets.width,targets.height,targets.hdr,result.color,log,s.verticalFinish,targets.exportReflectionMotion);
+                targets.width,targets.height,targets.hdr,result.color,log,s.verticalFinish,targets.exportReflectionMotion,
+                targets.glassHistoryAvailable);
             result.failed = pass.Failed();
             result.pending = pass.PipelinesPending();
             result.reflectionWritten = pass.ReflectionWritten();

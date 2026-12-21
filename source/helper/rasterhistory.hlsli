@@ -15,6 +15,18 @@ bool InsideRaster(float x, float y, float width, float height)
     return x >= 0.0f && x < float(width) && y >= 0.0f && y < float(height);
 }
 
+// The glass pass reuses the colour in place. Its half-resolution
+// texels can span more than two render pixels at odd resolutions.
+#ifdef __cplusplus
+inline constexpr
+#endif
+bool SameGlassTexelAxis(float delta, float renderExtent, float glassExtent)
+{
+    float offset = delta * glassExtent;
+    float radius = 0.5f * renderExtent;
+    return offset >= -radius && offset < radius;
+}
+
 // A previous sample must be visible both before and after the raster
 // offset. Intersect the two intervals in jittered pixel coordinates.
 // Both bounds are uniform across the dispatch.

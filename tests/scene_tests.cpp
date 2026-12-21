@@ -1414,6 +1414,22 @@ TEST(screen_contact_rejects_object_drift_independently_of_camera_motion)
     CHECK(!ScreenContactMatches(0.f,0.f,std::numeric_limits<float>::quiet_NaN(),0.f));
 }
 
+TEST(glass_reuse_requires_the_same_half_resolution_texel_after_jitter)
+{
+    using RasterHistory::SameGlassTexelAxis;
+    CHECK(SameGlassTexelAxis(-1.f,1280.f,640.f));
+    CHECK(!SameGlassTexelAxis(1.f,1280.f,640.f));
+    CHECK(SameGlassTexelAxis(1.f,853.f,426.f));
+    CHECK(!SameGlassTexelAxis(1.01f,853.f,426.f));
+    CHECK(SameGlassTexelAxis(-0.5f,1.f,1.f));
+    CHECK(!SameGlassTexelAxis(0.5f,1.f,1.f));
+    // Camera motion alone passes the half-pixel test, but the previous
+    // jitter puts the reflection in a different texel.
+    CHECK(SameGlassTexelAxis(0.375f,1280.f,640.f));
+    CHECK(!SameGlassTexelAxis(0.375f+0.75f,1280.f,640.f));
+    CHECK(!SameGlassTexelAxis(std::numeric_limits<float>::quiet_NaN(),1280.f,640.f));
+}
+
 TEST(previous_raster_requires_both_the_projection_and_the_jittered_lookup)
 {
     using RasterHistory::InsideHistoryAxis;

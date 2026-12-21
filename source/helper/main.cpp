@@ -2626,6 +2626,9 @@ namespace
                 screen.reactive = frame.reactive ? device.Texture(T::Reactive) : nullptr;
                 RenderScene::DX12::Targets targets{frame.width,frame.height,
                     native ? device.Texture(T::Output) : nullptr,device.Texture(T::RtReflection),glass,enhance};
+                // Configure invalidates history before replacing this
+                // persistent UAV. CopyFromUav leaves its contents intact.
+                targets.glassHistoryAvailable = glass != nullptr;
                 const auto transition = [&](bool toUse)
                 {
                     device.Transition(cmd, toUse, {
