@@ -2573,7 +2573,12 @@ export namespace Upscaler
         frame.SceneChanged = false;
         Timing::pendingPresent=0;
         Timing::exchange=0;
-        const auto startCamera = Timing::enabled && Timing::profileCamera ? Timing::Now() : 0;
+        // The manual pair can still be waiting at a draw in the next frame.
+        // Count collection, input transfers and scene publication against
+        // its lifetime even when camera profiling is disabled.
+        const bool profileCamera = Timing::enabled && Timing::profileCamera;
+        const int64_t evaluateStart = (frame.HudLess || profileCamera) ? Timing::Now() : 0;
+        const int64_t startCamera = profileCamera ? evaluateStart : 0;
         Timing::NextFrame();
         Timing::Scope timed(TimingPart::Evaluate);
         preparedFrameId = 0;
@@ -2766,9 +2771,9 @@ export namespace Upscaler
         const bool sceneReset = publication.retirePrevious;
         frame.SceneChanged = publication.resetHistory;
         shared.Reset = frame.Reset || frame.SceneChanged;
-        const int64_t generationStart = prepareGeneration ? Timing::Now() : 0;
+        // Submission continuity still needs the time after those transfers.
         shared.GenerateReset = !prepareGeneration || generationRequests.NeedsReset(frameId,
-            shared.Reset != 0 || frame.ResetGeneration,generationStart,Win32FrameClock::Frequency());
+            shared.Reset != 0 || frame.ResetGeneration, Timing::Now(), Win32FrameClock::Frequency());
         // Reflection textures are consumed next frame. Mirror insets and
         // refractive boundaries, however, modify the current HDR scene.
         const bool sideOutputs = backend == Backend::Native && rtActive && frame.CopyReflections &&
@@ -2785,7 +2790,7 @@ export namespace Upscaler
         {
             if (!prepareGeneration) return;
             preparedFrameId = frameId;
-            preparedSince = generationStart;
+            preparedSince = evaluateStart;
         };
         const auto copyOutputs = [&]()
         {
