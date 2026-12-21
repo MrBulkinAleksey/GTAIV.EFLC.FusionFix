@@ -138,10 +138,10 @@ float GuideRoughness(float w)
 
 float3 PaneSky(float3 dir)
 {
-    float3 fallback = SkyRadiance(dir);
     float3 sky;
-    if (dir.z < 0.12 || !EnvironmentSky(dir,sky)) return fallback;
-    return lerp(fallback,sky,smoothstep(0.12,0.28,dir.z));
+    if (dir.z <= 0.12 || !EnvironmentSky(dir,sky)) return SkyRadiance(dir);
+    if (dir.z >= 0.28) return sky;
+    return lerp(SkyRadiance(dir),sky,smoothstep(0.12,0.28,dir.z));
 }
 
 // One specular bounce at a nearby windscreen or side window. Stop at
@@ -722,23 +722,30 @@ void FinishReflection(ReflectionJob job)
             float3 sourceTint;
             // The history depth follows the foreground on a sky miss. Glass
             // beyond a translucent source must still filter the visible sky.
-            float reach = hitDist > 0.0 ? hitDist : min(ray.TMax,5.0);
+            float reach = hitDist > 0.0 ? hitDist : min(ray.TMax,PaneBounceLimit);
             if (emissionDistance > 0.0 && emission.a > 0.001) reach = backgroundDistance;
             bool separate = emissionDistance > 0.0 && emissionDistance < reach;
+            const float motionThreshold = dynamicEmission ? 1.0 : (hitDist < 0.0 ? PaneBounceMin : PaneMotionMin);
             float3 through = TracePaneLayers(ray,reach,
-                8u,paint,pane,false,separate ? emissionDistance : 0.0,sourceTint,true);
+                8u,paint,pane,false,separate ? emissionDistance : 0.0,sourceTint,true,motionThreshold);
             foregroundEmission *= separate ? sourceTint : through;
             foregroundEmission += PaneDiffuseLight(pane.diffuse,pane.t,emissionDistance,emission.a);
             sharp = sharp*through + max(0.0,foregroundEmission);
-            if (pane.t > 0.0 && pane.t < 5.0 && pane.weight > 0.002)
+            if (pane.t > 0.0 && pane.t < PaneBounceLimit && pane.weight > PaneBounceMin)
             {
                 if (hitDist < 0.0) radiance = PaneSky(ray.Direction);
                 float visibility = emissionDistance > 0.0 && emissionDistance < pane.t ? emission.a : 1.0;
-                const float weight = visibility * pane.weight * (1.0 - smoothstep(3.0, 5.0, pane.t));
-                const float3 reflected = VehiclePaneRadiance(ray, pane, eye);
-                radiance = radiance * through + reflected * weight;
-                sharp += reflected * weight;
-                if (hitDist < 0.0 || weight > 0.5)
+                const float weight = visibility * pane.weight * (1.0 - smoothstep(3.0, PaneBounceLimit, pane.t));
+                // Keep the transmitted sky and its depth guide even where
+                // the distance fade makes a second trace negligible.
+                radiance *= through;
+                [branch] if (weight > PaneBounceMin)
+                {
+                    float3 reflected = VehiclePaneRadiance(ray, pane, eye) * weight;
+                    radiance += reflected;
+                    sharp += reflected;
+                }
+                if (hitDist < 0.0 || weight > PaneMotionMin)
                 {
                     if (!dynamicEmission) motion = pane.motion;
                     hitDist = pane.t;

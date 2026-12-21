@@ -10,6 +10,11 @@ struct VehiclePane
     float4 motion;
 };
 
+// Only a reflected pane that owns the depth guide needs previous geometry.
+static const float PaneBounceLimit = 5.0;
+static const float PaneBounceMin = 0.002;
+static const float PaneMotionMin = 0.5;
+
 float3 PanePigment(uint address, uint primitiveId, float2 bary, float3 colour)
 {
     uint colorBase = instanceMeta.Load(address+MetaColorOffset);
@@ -33,7 +38,8 @@ float3 PaneDiffuseLight(float3 diffuse, float paneT, float sourceT, float source
 // Gather transmission to the endpoint and an optional nearer emitter in
 // one traversal. A far pane can arrive before any of the near candidates.
 float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle, out VehiclePane pane,
-    bool captureAll, float sourceLimit, out float3 sourceTint, bool captureDiffuse = false)
+    bool captureAll, float sourceLimit, out float3 sourceTint, bool captureDiffuse = false,
+    float motionThreshold = 1.0)
 {
     pane = (VehiclePane)0;
     sourceTint = 1.0;
@@ -101,19 +107,24 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
             pane.instanceId = q.CandidateInstanceID();
             pane.t = q.CandidateTriangleRayT();
             pane.normal = normal;
-            pane.motion = 0;
-            uint2 stamp = instanceMeta.Load2(address + MetaMotionFrame);
-            if (eligiblePane && stamp.x == frame && (stamp.y & 1u))
-            {
-                float3 world = ray.Origin + pane.t * ray.Direction;
-                float3 objectPoint = mul(q.CandidateWorldToObject3x4(), float4(world,1));
-                float4 local = float4(PreviousPose(objectPoint,instanceMeta.Load(address+MetaPoseDeltaOffset),
-                    q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics()),1);
-                float3 prev = float3(dot(asfloat(instanceMeta.Load4(address+MetaPrevious)),local),
-                    dot(asfloat(instanceMeta.Load4(address+MetaPrevious+16u)),local), dot(asfloat(instanceMeta.Load4(address+MetaPrevious+32u)),local));
-                if (length(prev-world) < 8.0) pane.motion = float4(prev-world,1);
-            }
             pane.weight = eligiblePane ? (pigmented ? lerp(sheetReflection,fresnel,coverage) : coverage*sheetReflection) : 0.0;
+            pane.motion = 0;
+            // Opacity and the distance fade can only reduce the final weight.
+            [branch] if (pane.t < PaneBounceLimit && pane.weight > motionThreshold)
+            {
+                uint2 stamp = instanceMeta.Load2(address + MetaMotionFrame);
+                if (stamp.x == frame && (stamp.y & 1u))
+                {
+                    float3 world = ray.Origin + pane.t * ray.Direction;
+                    float3 objectPoint = mul(q.CandidateWorldToObject3x4(), float4(world,1));
+                    float4 local = float4(PreviousPose(objectPoint,instanceMeta.Load(address+MetaPoseDeltaOffset),
+                        q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics()),1);
+                    float3 prev = float3(dot(asfloat(instanceMeta.Load4(address+MetaPrevious)),local),
+                        dot(asfloat(instanceMeta.Load4(address+MetaPrevious+16u)),local), dot(asfloat(instanceMeta.Load4(address+MetaPrevious+32u)),local));
+                    float3 delta = prev - world;
+                    if (dot(delta,delta) < 64.0) pane.motion = float4(delta,1);
+                }
+            }
             pane.diffuse = 0.0;
             if (pigmented)
                 pane.diffuse = PanePigment(address,q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),
