@@ -259,6 +259,16 @@ namespace UpscalerProtocol
             (texture == Texture::Reactive && MayOmitReactive(backend, flags));
     }
 
+    // A reset still runs the SDK and signals completion. The generated
+    // image is only consumed by hosts that explicitly display it or by
+    // older hosts that zero the whole v40 mapping at startup.
+    enum class GenerationOutput : uint32_t { Always = 0, InterpolatedOnly = 1 };
+
+    constexpr bool NeedsGeneratedOutput(GenerationOutput output, bool reset)
+    {
+        return !reset || output != GenerationOutput::InterpolatedOnly;
+    }
+
 #pragma pack(push, 8)
     struct Shared
     {
@@ -326,7 +336,8 @@ namespace UpscalerProtocol
 
         // Generate (WaitValue and SignalValue as for Evaluate)
         float MaxLuminance;           // nits, HDR output
-        uint32_t GenerateReset;      // Evaluate and Generate return their effective resets, including late cuts.
+        uint32_t GenerateReset;       // Evaluate and Generate return their effective resets, including late cuts.
+        GenerationOutput GenerateOutput; // Generate only, in the v40 padding before PresentWindow
 
         // Presentation by the helper. Configure: the game's window; answer: the helper's child window over it and its
         // present fence, duplicated into the game.
@@ -392,6 +403,8 @@ namespace UpscalerProtocol
     static_assert(offsetof(Shared, ResponseSerial) % std::atomic_ref<uint32_t>::required_alignment == 0);
     static_assert(sizeof(wchar_t) == 2);
     static_assert(offsetof(Shared, WaitValue) % 8 == 0);
+    static_assert(offsetof(Shared, GenerateOutput) == 3852);
+    static_assert(offsetof(Shared, PresentWindow) == 3856);
     static_assert(offsetof(Shared, TextureHandles) % 8 == 0);
     static_assert(offsetof(Shared, Progress) == 4212);
     static_assert(offsetof(Shared, TimingFrameId) == 4248);

@@ -617,6 +617,18 @@ TEST(half_rate_environment_reuses_only_an_uploaded_capture_on_the_same_configura
     CHECK(!ReuseEnvironment(0, 0, 2.f, false));
 }
 
+TEST(generation_output_skips_only_opted_in_reset_copies)
+{
+    using Output = UpscalerProtocol::GenerationOutput;
+    using UpscalerProtocol::NeedsGeneratedOutput;
+    CHECK(NeedsGeneratedOutput(Output{}, true));
+    CHECK(NeedsGeneratedOutput(Output::Always, true));
+    CHECK(NeedsGeneratedOutput(Output::Always, false));
+    CHECK(NeedsGeneratedOutput(Output::InterpolatedOnly, false));
+    CHECK(!NeedsGeneratedOutput(Output::InterpolatedOnly, true));
+    CHECK(NeedsGeneratedOutput(static_cast<Output>(2), true));
+}
+
 TEST(reactive_handle_requires_host_opt_in_and_dlss_without_ray_targets_to_be_optional)
 {
     using T = UpscalerProtocol::Texture;

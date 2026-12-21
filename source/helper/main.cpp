@@ -2811,10 +2811,10 @@ namespace
             // submitted a fresh request. Seed the SDK instead of blending
             // across that wait, including on the manual presentation path.
             if (preparation.ExpireBeforeDispatch(preparedAt,FrameQpc(),Win32FrameClock::Frequency()))
-            {
                 device.current->trace[device.current->frame].reset = true;
-                shared.GenerateReset = 1;
-            }
+            // Publish the exact reset used to decide whether the shared
+            // generated texture will be written.
+            shared.GenerateReset = preparation.reset;
             using T = Protocol::Texture;
             device.Transition(cmd, true, { T::Present, T::Generated, T::HudLess });
             device.Stamp(cmd);
@@ -2836,7 +2836,8 @@ namespace
             // Even a rejected request must advance the shared output fence.
             auto cmd = device.BeginFrame(Device::Work::Generate, shared.TimingFrameId, preparation.reset);
             const bool generated = prepared && RecordGenerationCommands(cmd);
-            if (generated && device.wine) device.CopyFromUav(cmd, Protocol::Texture::Generated);
+            if (generated && device.wine && Protocol::NeedsGeneratedOutput(shared.GenerateOutput, preparation.reset))
+                device.CopyFromUav(cmd, Protocol::Texture::Generated);
             RecordGeneration("Generate", prepared, generated);
 
             if (device.cpuSync)

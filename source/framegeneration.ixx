@@ -1358,16 +1358,17 @@ namespace
         if (copied)
         {
             Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, true);
+            const bool showReset = mode == Mode::ShowGenerated;
             const bool posted = Upscaler::PostGenerate(PresentRT.texture, HudLessRT.texture,
-                HDROutput::CapturePeakNits());
+                HDROutput::CapturePeakNits(), showReset);
             // Seed the helper after a cut, but only fetch a frame we can
             // show or compare. Keep the immediate copy adjacent to the post
             // so DXVK can skip a second flush.
             const bool paced = posted && pacing && !Upscaler::WasGenerateReset() && Cadence.milliseconds > 0.0;
-            const bool show = paced || mode == Mode::ShowGenerated;
+            const bool show = paced || showReset;
             const bool measurePair = compare && comparison.Consecutive(FrameNumber) && !Upscaler::WasGenerateReset();
             const bool take = posted && !deferred && (show || measurePair);
-            const auto result = take ? Upscaler::TakeGenerated(GeneratedRT.texture, true, mode == Mode::ShowGenerated)
+            const auto result = take ? Upscaler::TakeGenerated(GeneratedRT.texture, true)
                                      : Upscaler::GeneratedResult::Skipped;
             const bool taken = result == Upscaler::GeneratedResult::Copied;
             bool fresh = !paced || !ExpirePair(Cadence.last);

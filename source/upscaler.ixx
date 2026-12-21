@@ -2899,7 +2899,7 @@ export namespace Upscaler
     // or scRGB, or A8R8G8B8 with IsFrameGenerationEightBit), hudLess the same before the HUD, when Evaluate was told it
     // comes. The helper generates the frame between the previous one and it, which TakeGenerated copies out later: the
     // game's GPU work goes on meanwhile. False: nothing to take.
-    bool PostGenerate(IDirect3DTexture9* present, IDirect3DTexture9* hudLess, float maxLuminance)
+    bool PostGenerate(IDirect3DTexture9* present, IDirect3DTexture9* hudLess, float maxLuminance, bool showReset)
     {
         generatedValue = 0;
         if (!IsFrameGenerationReady() || !present || !hudLess)
@@ -2934,6 +2934,7 @@ export namespace Upscaler
         shared.WaitValue = inputValue;
         shared.SignalValue = outputValue;
         SetGenerationRequest(shared,id,maxLuminance);
+        shared.GenerateOutput = showReset ? Protocol::GenerationOutput::Always : Protocol::GenerationOutput::InterpolatedOnly;
 
         if (!bridge->WaitOnCpu())
         {
@@ -2974,7 +2975,7 @@ export namespace Upscaler
     // Render thread, any time before the next PostGenerate: the frame it posted into generated, once the helper is done
     // with it. A reset discovered after posting needs no copy or retry.
     // Only the explicit generated-frame view displays the reset output.
-    GeneratedResult TakeGenerated(IDirect3DTexture9* generated, bool afterPost = false, bool showReset = false)
+    GeneratedResult TakeGenerated(IDirect3DTexture9* generated, bool afterPost = false)
     {
         auto value = generatedValue;
         generatedValue = 0;
@@ -2982,7 +2983,9 @@ export namespace Upscaler
             return GeneratedResult::Failed;
         if (!CollectPending() || generationFailed)
             return GeneratedResult::Failed;
-        if (generatedReset && !showReset) return GeneratedResult::Skipped;
+        // Only PostGenerate sets the output policy. An intervening Evaluate
+        // can replace GenerateReset, so use the collected reset for this pair.
+        if (!Protocol::NeedsGeneratedOutput(helper.shared->GenerateOutput, generatedReset)) return GeneratedResult::Skipped;
         Textures outputs{};
         outputs[size_t(Protocol::Texture::Generated)] = generated;
         if (bridge->SubmitOutputs(outputs, value, afterPost)) return GeneratedResult::Copied;
