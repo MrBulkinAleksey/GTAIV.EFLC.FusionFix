@@ -112,11 +112,11 @@ namespace PostFxPass
 
         work.failedAt = 0;
         using Format = PostFxResource::ScreenFormat;
-        for (int i = 0; i < Layout::Count; ++i)
+        auto ensure = [&](int i)
         {
             const auto size = plan.size[i];
             auto& target = work.targets[i];
-            if (!size.width || target.surface) continue;
+            if (target.surface) return true;
             const auto format = size.format == Format::L8 ? D3DFMT_L8 :
                                 size.format == Format::R16F ? D3DFMT_R16F :
                                 size.format == Format::R32F ? D3DFMT_R32F : D3DFMT_A16B16G16R16F;
@@ -129,9 +129,29 @@ namespace PostFxPass
                     if (FAILED(target.texture->GetSurfaceLevel(level, &mip)) || !mip) break;
                     target.mips.push_back(mip);
                 }
-                if (level == size.levels) continue;
+                if (level == size.levels) return true;
                 target.Release();
             }
+            return false;
+        };
+
+        static_assert(Layout::History1 == Layout::History0 + 1);
+        for (int i = 0; i < Layout::Count; ++i)
+        {
+            if (!plan.size[i].width || i == Layout::History1) continue;
+            if (i == Layout::History0)
+            {
+                // A single history cannot be read and written in one draw.
+                // SSR additionally needs the ray distances for reprojection.
+                bool ready = true;
+                if constexpr (std::is_same_v<Layout, PostFxResource::ReflectionLayout>)
+                    ready = work.targets[Layout::Distance].surface != nullptr;
+                if (ready && ensure(Layout::History0) && ensure(Layout::History1)) continue;
+                work.targets[Layout::History0].Release();
+                work.targets[Layout::History1].Release();
+                work.historyFrame = 0;
+            }
+            else if (ensure(i)) continue;
             work.failedAt = PassTargetFailureTime();
             if (plan.Required(i)) return false;
         }
