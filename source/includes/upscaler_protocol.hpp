@@ -95,6 +95,15 @@ namespace UpscalerProtocol
     }
 
     constexpr uint32_t EnvironmentSide = 256;
+
+    // Host-only state for a read-only shared map. A new capture always
+    // replaces the contents, even if a frame number was recycled.
+    constexpr bool ReuseEnvironment(uint32_t uploaded, uint32_t capture, float agePlusOne, bool reset)
+    {
+        return !reset && capture && capture == uploaded &&
+            agePlusOne > 1.f && agePlusOne <= float(RenderScene::ScreenGuides::MaxEnvironmentAge + 1u);
+    }
+
     constexpr uint32_t PathLength = 520;
 
     constexpr const wchar_t* ArgumentName = L"--upscaler";

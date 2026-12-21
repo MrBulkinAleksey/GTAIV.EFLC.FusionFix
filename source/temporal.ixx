@@ -2378,6 +2378,7 @@ public:
             frame.RtGlassReflection = rtTargets.GlassReflection;
             frame.RtSsr = rtTargets.Ssr;
             frame.RtEnvironment = rtTargets.Environment;
+            frame.EnvironmentFrame = rtTargets.EnvironmentFrame;
             std::memcpy(frame.EnvironmentView, rtTargets.EnvironmentView, sizeof(frame.EnvironmentView));
         }
         else

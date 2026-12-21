@@ -604,6 +604,19 @@ TEST(shared_texture_dimensions_distinguish_dynamic_inputs_and_display_outputs)
         CHECK(TextureDimension(texture,799,1080) == 1080);
 }
 
+TEST(half_rate_environment_reuses_only_an_uploaded_capture_on_the_same_configuration)
+{
+    using UpscalerProtocol::ReuseEnvironment;
+    CHECK(ReuseEnvironment(54, 54, 2.f, false));
+    CHECK(ReuseEnvironment(54, 54, 3.f, false));
+    CHECK(!ReuseEnvironment(54, 54, 1.f, false));
+    CHECK(!ReuseEnvironment(54, 54, 4.f, false));
+    CHECK(!ReuseEnvironment(54, 54, 2.f, true));
+    CHECK(!ReuseEnvironment(54, 55, 2.f, false));
+    CHECK(!ReuseEnvironment(0, 54, 2.f, false));
+    CHECK(!ReuseEnvironment(0, 0, 2.f, false));
+}
+
 TEST(reactive_handle_requires_host_opt_in_and_dlss_without_ray_targets_to_be_optional)
 {
     using T = UpscalerProtocol::Texture;

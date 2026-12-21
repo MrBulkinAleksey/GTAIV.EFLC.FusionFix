@@ -88,6 +88,7 @@ export namespace Upscaler
         IDirect3DTexture9* GlassSceneColor = nullptr;
         IDirect3DTexture9* Ssr = nullptr;
         IDirect3DTexture9* Environment = nullptr;
+        uint32_t EnvironmentFrame = 0;
         float EnvironmentView[8]{};
         float SunDirection[3]{ 0.0f, 0.0f, 1.0f };
         float SunIntensity = 0.0f;
@@ -1886,6 +1887,7 @@ namespace
     // Wine without the game's semaphores: the helper answers once its GPU work is done, which it waits up to 2 s for
     constexpr DWORD CpuSyncTimeout = 2500;
     uint64_t fenceValue = 0;
+    uint32_t uploadedEnvironmentFrame = 0;
     Protocol::Command pendingCommand = Protocol::Command::None;
 
     // Frame generation: FrameId of the frames the helper prepared, Generate is asked once for the last one
@@ -2206,6 +2208,7 @@ namespace
     {
         if (!bridge->ReleaseImports()) return false;
         fenceValue = presentedValue = 0;
+        uploadedEnvironmentFrame = 0;
         generationRequests = {};
         preparedFrameId = generatedValue = 0;
         presentWindow = nullptr;
@@ -2360,6 +2363,7 @@ export namespace Upscaler
         uint32_t RtFeatures = 0, RtWaterModes = 0; // configuration, independent of this frame's guide textures
         IDirect3DTexture9* RtWater = nullptr;
         IDirect3DTexture9* RtEnvironment = nullptr;
+        uint32_t EnvironmentFrame = 0;
         float EnvironmentView[8]{};
         IDirect3DTexture9* RtMaterial = nullptr;
         IDirect3DTexture9* RtDiffuse = nullptr;
@@ -2650,14 +2654,17 @@ export namespace Upscaler
         if (helper.shared->TextureSizes[reactiveIndex])
             inputs[reactiveIndex] = frame.Reactive;
         const bool rtActive = wantRt && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections);
+        bool hasEnvironment = false;
         if (rtActive)
         {
             constexpr auto materialIndex = static_cast<size_t>(Protocol::Texture::RtMaterial);
             constexpr auto environmentIndex = static_cast<size_t>(Protocol::Texture::RtEnvironment);
             if (helper.shared->TextureSizes[materialIndex])
                 inputs[materialIndex] = frame.RtMaterial;
-            if (helper.shared->TextureSizes[environmentIndex] &&
-                RenderScene::ScreenGuides::UseEnvironment(frame.RtFeatures, inputs[materialIndex] != nullptr, frame.EnvironmentView[3]))
+            hasEnvironment = frame.RtEnvironment && helper.shared->TextureSizes[environmentIndex] &&
+                RenderScene::ScreenGuides::UseEnvironment(frame.RtFeatures, inputs[materialIndex] != nullptr, frame.EnvironmentView[3]);
+            if (hasEnvironment && !Protocol::ReuseEnvironment(uploadedEnvironmentFrame, frame.EnvironmentFrame,
+                frame.EnvironmentView[3], frame.Reset))
                 inputs[environmentIndex] = frame.RtEnvironment;
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtWater)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtWater)] = frame.RtWater;
@@ -2679,6 +2686,9 @@ export namespace Upscaler
         const bool submittedInputs = bridge->SubmitInputs(inputs, inputValue, 0, frame.Width, frame.Height);
         const auto inputEnd = Timing::exchange ? Timing::Now() : 0;
         Timing::Add(TimingPart::InputCopies, inputStart);
+        // The helper only reads this texture. On a skipped capture still
+        // publish the current age and view, while bypassing both copy paths.
+        uploadedEnvironmentFrame = submittedInputs && hasEnvironment ? frame.EnvironmentFrame : 0;
         if (!submittedInputs)
         {
             if (rtActive) dxrRetry.Failed(GetTickCount64());
@@ -2694,7 +2704,7 @@ export namespace Upscaler
         shared.SignalValue = outputValue;
         shared.HasReactive = inputs[reactiveIndex] != nullptr;
         std::memcpy(shared.Environment, frame.EnvironmentView, sizeof(shared.Environment));
-        if (!inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)]) shared.Environment[3] = 0.f;
+        if (!hasEnvironment) shared.Environment[3] = 0.f;
         shared.HasRtMaterial = inputs[static_cast<size_t>(Protocol::Texture::RtMaterial)] != nullptr;
         shared.TimingFrameId = Timing::exchange;
         shared.Prepared = 0;

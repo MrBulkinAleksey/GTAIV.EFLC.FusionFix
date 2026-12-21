@@ -519,10 +519,11 @@ private:
                 out.MaterialId = guides.material && R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr;
                 out.Diffuse = guides.diffuse && R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
                 const uint32_t age = FrameHistory::Frame() - R.environmentFrame;
-                if (R.bRTEnvironment && !R.bInteriorScene && R.environmentFrame && age <= 2 &&
+                if (R.bRTEnvironment && !R.bInteriorScene && R.environmentFrame && age <= RenderScene::ScreenGuides::MaxEnvironmentAge &&
                     R.RTEnvironmentTex && (reflections && R.fGameReflectionScale > 0.f))
                 {
                     out.Environment = R.RTEnvironmentTex->mD3DTexture;
+                    out.EnvironmentFrame = R.environmentFrame;
                     std::memcpy(out.EnvironmentView, R.environmentView, sizeof(out.EnvironmentView));
                     out.EnvironmentView[3] = float(age + 1);
                 }
