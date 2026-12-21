@@ -7,6 +7,7 @@
 #include "renderer/half.hpp"
 #include "renderer/materials.hpp"
 #include "renderer/ray_budget.hpp"
+#include "renderer/resolution_budget.hpp"
 #include "renderer/temporal_filter.hpp"
 #include "renderer/frame_comparison.hpp"
 #include "renderer/display_transfer.hpp"
@@ -2376,6 +2377,46 @@ TEST(scene_timing_window_rejects_isolated_stalls_in_any_position)
     CHECK(sustained.Trimmed() == 0);
     for (int i = 0; i < 28; ++i) sustained.Add(24);
     CHECK(sustained.Trimmed() == 24);
+}
+
+TEST(dynamic_inputs_follow_the_live_render_targets_during_mode_changes)
+{
+    using Budget = RS::ResolutionBudget;
+    // The first frame after enabling dynamic resolution can still be full size.
+    CHECK(Budget::NeedsDynamicInputs(true, 853, 533, 853, 533));
+    CHECK(Budget::NeedsDynamicInputs(true, 640, 400, 853, 533));
+    // A pending copy or failed resize can delay restoration by several frames.
+    CHECK(Budget::NeedsDynamicInputs(false, 640, 400, 853, 533));
+    CHECK(Budget::NeedsDynamicInputs(false, 852, 533, 853, 533));
+    CHECK(Budget::NeedsDynamicInputs(false, 853, 532, 853, 533));
+    CHECK(!Budget::NeedsDynamicInputs(false, 853, 533, 853, 533));
+}
+
+TEST(resolution_budget_preserves_quality_on_reload_and_waits_for_retirement)
+{
+    RS::ResolutionBudget budget;
+    budget.Configure(0.7f, 1.f, false);
+    for (int i = 0; i < 4; ++i) budget.Update(1.2, true, true, true);
+    CHECK(budget.effectPressure == 1.f && budget.scale == 1.f);
+    budget.Update(1.2, true, true, false);
+    CHECK(budget.scale == 1.f);
+    budget.Update(1.2, true, true, true);
+    CHECK(budget.scale == 0.95f);
+    budget.Configure(0.7f, 1.f, true);
+    budget.Update(0.75, true, true, false);
+    CHECK(budget.effectPressure == 1.f && budget.scale == 0.95f);
+    budget.Update(0.75, true, true, true);
+    CHECK(budget.effectPressure == 1.f && budget.scale == 1.f);
+    budget.Update(0.75, true, true, true);
+    CHECK(budget.effectPressure == 0.75f && budget.scale == 1.f);
+    budget.Configure(0.7f, 0.85f, true);
+    CHECK(budget.effectPressure == 0.f && budget.scale == 0.85f);
+    for (int i = 0; i < 10; ++i) budget.Update(1.2, false, true, true);
+    CHECK(budget.scale == 0.7f);
+    budget.Configure(0.7f, 0.85f, false);
+    CHECK(budget.scale == 0.85f);
+    budget.Configure(0.9f, 0.2f, true);
+    CHECK(budget.minimum == 0.5f && budget.scale == 0.5f);
 }
 
 TEST(scene_ray_budget_tracks_sustained_dxr_cost_and_stops_raising_pressure_when_stable)

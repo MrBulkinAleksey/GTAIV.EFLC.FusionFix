@@ -11,6 +11,7 @@ module;
 
 #include "FusionLog.hpp"
 #include "renderer/ray_budget.hpp"
+#include "renderer/resolution_budget.hpp"
 
 export module renderscale;
 
@@ -72,14 +73,12 @@ namespace
     bool bDynamic = false;             // [ANTIALIASING] DynamicResolution
     uint32_t MaxRenderWidth = 0;
     uint32_t MaxRenderHeight = 0;
-    float fDynamicScale = 1.0f;        // of the max, [ANTIALIASING] DynamicResolutionScale (1 = the max)
-    float dynamicLimit = 1.0f, dynamicFloor = 0.7f;
+    RenderScene::ResolutionBudget resolution;
     int targetFps = 0;
     bool adaptiveEffects = false;
     bool rayTimingRequested = false;
     float configuredRayMs = 3.f;
     RenderScene::RayBudget rayBudget;
-    float effectPressure = 0.0f;
     uint64_t resizeAfter = 0;
     RenderScene::TimingWindow sceneWindow;
     struct Timer
@@ -519,28 +518,32 @@ namespace
     {
         const float limit = IniReload::ReadFinite(iniReader, "ANTIALIASING", "DynamicResolutionScale", 1.0f);
         const float minimum = IniReload::ReadFinite(iniReader, "ANTIALIASING", "DynamicResolutionMinimum", 0.7f);
-        dynamicLimit = std::clamp(limit, 0.5f, 1.0f);
-        dynamicFloor = std::clamp(minimum, 0.5f, dynamicLimit);
         const int previousFps = targetFps;
         const float previousMs = configuredRayMs;
         targetFps = std::clamp(iniReader.ReadInteger("ANTIALIASING", "DynamicResolutionTargetFPS", 60), 0, 240);
         const float ms = iniReader.ReadFloat("REFLECTIONS", "RayTracedTargetMs", 0.f);
         configuredRayMs = ms == 0.f ? 0.f : std::isfinite(ms) ? std::clamp(ms, 0.25f, 30.f) : 3.f;
-        fDynamicScale = dynamicLimit;
+        // Reloading an unrelated option must not immediately increase the
+        // render size or undo the effect budget learned on a busy scene.
+        resolution.Configure(minimum, limit, targetFps > 0 && previousFps == targetFps);
         if (previousFps != targetFps || previousMs != configuredRayMs)
             rayBudget.Reset(targetFps);
         else
             rayBudget.ClearWindow();
         rayTimingRequested = false;
-        effectPressure = 0;
         DiscardTimings();
-        resizeAfter = 0;
+    }
+
+    bool DynamicRequested()
+    {
+        static auto pref = FusionFixSettings.GetRef("PREF_DYNAMIC_RESOLUTION");
+        return pref && pref->get() != 0;
     }
 
     void DisableTimers()
     {
         timerUnsupported = true;
-        fDynamicScale = dynamicLimit;
+        resolution.scale = resolution.limit;
         DiscardTimings();
         LogOnce(11, "GPU timestamps unavailable, disabling automatic budgets until device reset");
     }
@@ -695,7 +698,7 @@ namespace
         timerUnsupported = timing = bDynamic = false;
         rayBudget.Reset(targetFps);
         rayTimingRequested = false;
-        effectPressure = 0;
+        resolution.effectPressure = 0;
         sceneWindow = {};
         resizeAfter = 0;
         {
@@ -776,8 +779,13 @@ export namespace RenderScale
 
     // Dynamic resolution: on, and the largest render size of the session (the quality's), which the upscaler's inputs
     // are shared at while the frame renders at GetRenderWidth/Height
-    bool IsDynamic() { return bActive && bDynamic; }
-    float EffectPressure() { return effectPressure; }
+    bool IsDynamic()
+    {
+        // Evaluate can precede the first end-of-frame controller update.
+        return bActive && RenderScene::ResolutionBudget::NeedsDynamicInputs(DynamicRequested(),
+            RenderWidth, RenderHeight, MaxRenderWidth, MaxRenderHeight);
+    }
+    float EffectPressure() { return resolution.effectPressure; }
     float RayTargetMs(bool enabled)
     {
         rayTimingRequested = enabled && !configuredRayMs && targetFps && !timerUnsupported;
@@ -788,7 +796,7 @@ export namespace RenderScale
 
     // Render thread, between frames: the scene's targets to the dynamic render size when it changed. Only with FSR
     // (DLSS is created for one size); without it, or turned off, the targets go back to the max.
-    void UpdateDynamic()
+    void UpdateDynamic(bool scaleChanging)
     {
         if (bInPost || rage::grcDevice::IsDeviceLost())
             return;
@@ -811,19 +819,21 @@ export namespace RenderScale
             else if (FAILED(result))
                 HoldRetiredUntilReset();
         }
+        // A device reset will recreate the entire scene at the new quality.
+        // Do not resize the old scene first, even when leaving dynamic FSR.
+        if (scaleChanging) return;
         static auto adaptive = FusionFixSettings.GetRef("PREF_EFFECT_BUDGET");
         adaptiveEffects = adaptive && adaptive->get() && targetFps && !timerUnsupported;
-        if (!adaptiveEffects) effectPressure = 0;
+        if (!adaptiveEffects) resolution.effectPressure = 0;
         const bool adjustRays = rayTimingRequested && !timerUnsupported;
         if (!adjustRays)
             rayBudget.ClearWindow();
         if (!bActive && !adaptiveEffects && !adjustRays) { DiscardTimings(); return; }
-        static auto dynamicPref = FusionFixSettings.GetRef("PREF_DYNAMIC_RESOLUTION");
         if (GetTickCount64() < resizeAfter) return;
         static auto antialiasing = FusionFixSettings.GetRef("PREF_ANTIALIASING");
         bool fsr = antialiasing && antialiasing->get() == FusionFixSettings.AntialiasingText.eFSR &&
             Upscaler::MayBeAvailable(Upscaler::Backend::FSR);
-        bDynamic = bActive && fsr && dynamicPref && dynamicPref->get() != 0;
+        bDynamic = bActive && fsr && DynamicRequested();
         if (!bDynamic && !adaptiveEffects && !adjustRays) DiscardTimings();
         if (targetFps && sceneWindow.samples >= 30)
         {
@@ -833,19 +843,13 @@ export namespace RenderScale
             if (adjustRays)
             {
                 const auto dxr = rayBudget.gpu;
-                rayBudget.Update(targetFps, sceneMs, !effectPressure && (!bDynamic || retirementFailed || fDynamicScale >= dynamicLimit));
+                rayBudget.Update(targetFps, sceneMs, !resolution.effectPressure && (!bDynamic || retirementFailed || resolution.scale >= resolution.limit));
                 static unsigned windows = 0;
                 if (++windows % 10 == 1)
                     Log("DXR auto scene %.2f ms, DXR %.2f ms (%u/%u samples), target %.2f ms at %d FPS",
                         sceneMs, dxr.Trimmed(), dxr.samples, sceneWindow.samples, rayBudget.targetMs, targetFps);
             }
-            const bool over = ratio > 1.08, spare = ratio < 0.82;
-            if (adaptiveEffects && over && effectPressure < 1.0f)
-                effectPressure += 0.25f;
-            else if (bDynamic && !retiredFence && (over || (spare && fDynamicScale < dynamicLimit)))
-                fDynamicScale = std::clamp(fDynamicScale + (over ? -0.05f : 0.05f), dynamicFloor, dynamicLimit);
-            else if (adaptiveEffects && spare && effectPressure > 0.0f)
-                effectPressure -= 0.25f;
+            resolution.Update(ratio, adaptiveEffects, bDynamic && !retirementFailed, !retiredFence);
             sceneWindow = {};
         }
         if (!bActive || retiredFence) return;
@@ -853,8 +857,8 @@ export namespace RenderScale
         if (!w || !h) return;
         if (bDynamic)
         {
-            w = std::max(1u, static_cast<uint32_t>(std::lround(static_cast<double>(MaxRenderWidth) * fDynamicScale)));
-            h = std::max(1u, static_cast<uint32_t>(std::lround(static_cast<double>(MaxRenderHeight) * fDynamicScale)));
+            w = std::max(1u, static_cast<uint32_t>(std::lround(static_cast<double>(MaxRenderWidth) * resolution.scale)));
+            h = std::max(1u, static_cast<uint32_t>(std::lround(static_cast<double>(MaxRenderHeight) * resolution.scale)));
         }
         if (w == RenderWidth && h == RenderHeight)
             return;
@@ -1022,18 +1026,14 @@ public:
             {
                 InstallHooks();
                 EndFrame();
-                RenderScale::UpdateDynamic();
-
-                // The menu or the upscaler's availability changed the scale: once for each scale asked for
-                if (bScaleDecided)
+                const float desired = bScaleDecided ? DesiredScale() : fScale;
+                const bool scaleChanging = desired != fScale;
+                RenderScale::UpdateDynamic(scaleChanging);
+                if (scaleChanging && desired != fRequestedScale)
                 {
-                    auto desired = DesiredScale();
-                    if (desired != fScale && desired != fRequestedScale)
-                    {
-                        Log("render scale %.3f -> %.3f: resetting the device", fScale, desired);
-                        fRequestedScale = desired;
-                        DisplayMode::RequestReset();
-                    }
+                    Log("render scale %.3f -> %.3f: resetting the device", fScale, desired);
+                    fRequestedScale = desired;
+                    DisplayMode::RequestReset();
                 }
             };
 
