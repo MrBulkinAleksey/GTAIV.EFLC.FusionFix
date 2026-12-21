@@ -1342,13 +1342,12 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss)
     float coveredWeight = 0.0;
     float confidence = 1.0;
     float2 invSize = vec2RayReflectionInvSize;
-    float2 maxTexel = (1.0 / invSize) - 1.0;
 
     {
         float2 oldQ = max(0.0, source / invSize - 0.5);
         float2 oldBase = floor(oldQ);
         float2 oldF = frac(oldQ);
-        float tol = max(0.08, old.w * 0.025);
+        float invTol = rcp(max(0.08, old.w * 0.025));
         static const float2 corners[4] =
         {
             float2(0.0, 0.0), float2(1.0, 0.0), float2(0.0, 1.0), float2(1.0, 1.0)
@@ -1357,11 +1356,11 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss)
         for (int j = 0; j < 4; ++j)
         {
             float2 corner = corners[j];
-            float2 tap = min(oldBase + corner, maxTexel);
-            float4 s = tex2Dlod(RayReflectionsTex, float4((tap + 0.5) * invSize, 0, 0));
+            // The point-clamp sampler replicates the last row and column.
+            float4 s = tex2Dlod(RayReflectionsTex, float4((oldBase + corner + 0.5) * invSize, 0, 0));
             float sDepth = abs(s.a);
             float2 w = lerp(1.0 - oldF, oldF, corner);
-            float dw = checkDepth ? saturate(1.0 - abs(sDepth - old.w) / tol) : 1.0;
+            float dw = checkDepth ? saturate(1.0 - abs(sDepth - old.w) * invTol) : 1.0;
             float weight = sDepth > 0.0 ? w.x * w.y * dw : 0.0;
             if (s.a > 0.0)
             {
@@ -1385,7 +1384,7 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss)
         [loop]
         for (int ring = 1; ring <= 5 && coveredWeight <= 0.0; ++ring)
         {
-            float tol = max(0.15, old.w * (0.02 + 0.005 * (float)ring));
+            float invTol = rcp(max(0.15, old.w * (0.02 + 0.005 * (float)ring)));
             // Visit opposite halves in two passes to leave ps_3_0 instruction slots for the sky lookup.
             [loop]
             for (int side = 0; side < 2; ++side)
@@ -1401,7 +1400,7 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss)
                     float sDepth = abs(s.a);
                     if (sDepth <= 0.0)
                         continue;
-                    float w = saturate(1.0 - abs(sDepth - old.w) / tol);
+                    float w = saturate(1.0 - abs(sDepth - old.w) * invTol);
                     if (s.a > 0.0)
                     {
                         raySum += s.rgb * w;
