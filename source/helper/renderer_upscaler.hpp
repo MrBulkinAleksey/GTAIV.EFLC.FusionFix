@@ -272,6 +272,14 @@ namespace RenderScene::DX12
         return ffx.CreateContext(&fsrContext, &create.header, nullptr);
     }
 
+    // Older DLLs can reject the API version in an otherwise compatible
+    // descriptor. Never retry a device, allocation or execution failure.
+    inline bool CanRetryFidelityFxVersion(ffxReturnCode_t result)
+    {
+        return result == FFX_API_RETURN_ERROR_PARAMETER || result == FFX_API_RETURN_NO_PROVIDER ||
+            result == FFX_API_RETURN_PROVIDER_NO_SUPPORT_NEW_DESCTYPE;
+    }
+
     inline auto CreateFsrFrameGenContext(const ffxFunctions& ffx, ID3D12Device* device, ffxContext& fgContext,
         uint32_t maxRenderW, uint32_t maxRenderH, uint32_t displayW, uint32_t displayH, bool hdr, bool eightBit, bool async)
     {
@@ -293,7 +301,14 @@ namespace RenderScene::DX12
         create.maxRenderSize = { maxRenderW, maxRenderH };
         create.backBufferFormat = eightBit ? FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM : FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
 
-        return ffx.CreateContext(&fgContext, &create.header, nullptr);
+        auto result = ffx.CreateContext(&fgContext, &create.header, nullptr);
+        if (!fgContext && CanRetryFidelityFxVersion(result))
+        {
+            // SDK 2.3 used the same PrepareV2 and dispatch layouts.
+            version.version = FFX_FRAMEGENERATION_MAKE_VERSION(4, 0, 1);
+            result = ffx.CreateContext(&fgContext, &create.header, nullptr);
+        }
+        return result;
     }
 
     // Shared by the standalone renderer and the IPC helper. Resource

@@ -1,17 +1,17 @@
 # Vendored SDK subsets
 
 Only the files needed to build `GTAIV.EFLC.FusionFix.exe` (the 64-bit DLSS/FSR helper) are kept here,
-copied unmodified from the official repositories. The full repositories are 250 MB (FidelityFX SDK)
+copied from the official repositories with only trailing whitespace normalized. The full repositories are 250 MB (FidelityFX SDK)
 and 1.4 GB (DLSS SDK) per checkout, almost entirely prebuilt libraries for other platforms.
 
 | Folder | Source | Version | Commit |
 |---|---|---|---|
 | `dlss` | https://github.com/NVIDIA/DLSS | v310.9.1 | 374959484e79a640feaba44c93ac8cfb0a03f5b5 |
-| `fidelityfx` | https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (`Kits/FidelityFX`) | v2.3.0 | 60f4ea81909200d8542eca14dccb2628b763a9a3 |
+| `fidelityfx` | https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (`Kits/FidelityFX`) | v2.4.0 | 7539ae8b6568ad29ed78a753404351daf3b5cca7 |
 
 - `dlss`: the NGX headers used for D3D12 and `lib/Windows_x86_64/x64/nvsdk_ngx_s.lib`, NVIDIA's static
   loader for the NGX runtime installed with the driver. License: `dlss/LICENSE.txt`.
-- `fidelityfx`: the FidelityFX API headers for D3D12, the upscaler and the frame generation. License: `fidelityfx/license.md`.
+- `fidelityfx`: the FidelityFX API headers for D3D12, the upscaler and the frame generation. License: `fidelityfx/license.md` (upstream `docs/license.md`).
 
 The runtimes are not kept here. `before_packaging.bat` downloads them into `data`, the game folder next to
 `vulkan.dll` in the release package, from the same versions: `nvngx_dlss.dll` (DLSS `lib/Windows_x86_64/rel`)

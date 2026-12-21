@@ -24,6 +24,8 @@ The first successful generation seeds history. A repeated or skipped frame ID, m
 
 Keep each active render rectangle within the maximum specified for its context. The standalone interface rejects empty or oversized inputs before recording SDK work. Both display dimensions may be zero to use the configured size. FSR also accepts a smaller output rectangle. DLSS writes the full configured output. Recreate the affected contexts when increasing the allocation.
 
+The SDK 2.4 package requests the DX12 swap chain API 4.0.0, with 3.1.7 through 3.1.5 as compatibility options. A requested API version does not identify the provider selected by the loader. On Windows check helper presentation with both the packaged libraries and the previous SDK 2.3 set. Check the generation provider and callback counts even on adapters without driver-assisted pacing. Under Wine check manual D3D9 presentation separately.
+
 For a split FidelityFX runtime, place the effect DLLs beside the loader. The embedded renderer opens these providers by absolute path and holds them through SDK shutdown. The dedicated helper owns its own process search path for delayed loading. Check startup with only the upscaler, only interpolation alongside DLSS, and both providers. In each case verify the menu choices and the provider logs, then restart the renderer with a different directory and confirm the original modules have been released.
 
 ## How a surface is selected

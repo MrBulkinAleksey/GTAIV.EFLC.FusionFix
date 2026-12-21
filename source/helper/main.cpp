@@ -1339,28 +1339,37 @@ namespace
             create.fullscreenDesc = nullptr;
             create.dxgiFactory = factory;
             create.gameQueue = queue;
-            // A runtime refuses an API version newer than its own (3.1.6 ships with SDK 2.1 and 2.2): down to 3.1.5, the
-            // first with a stable ABI
+            // SDK 2.4 starts a new major version at patch zero. Keep the
+            // supported 3.1 descriptors explicit for older providers.
+            constexpr uint32_t versions[] = {
+                FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION,
+                FFX_FRAMEGENERATION_SWAPCHAIN_DX12_MAKE_VERSION(3, 1, 7),
+                FFX_FRAMEGENERATION_SWAPCHAIN_DX12_MAKE_VERSION(3, 1, 6),
+                FFX_FRAMEGENERATION_SWAPCHAIN_DX12_MAKE_VERSION(3, 1, 5)
+            };
             ffxReturnCode_t result = FFX_API_RETURN_ERROR_PARAMETER;
-            for (uint32_t patch = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION_PATCH; patch >= 5; --patch)
+            for (const auto candidate : versions)
             {
-                version.version = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_MAKE_VERSION(3, 1, patch);
-                created = nullptr;
-                swapChainContext = nullptr;
+                version.version = candidate;
                 result = runtime.api.CreateContext(&swapChainContext, &create.header, nullptr);
-                if (result == FFX_API_RETURN_OK && created)
+                if (result == FFX_API_RETURN_OK && created && swapChainContext)
                 {
-                    Log("AMD's frame generation swap chain, API version 3.1.%u", patch);
+                    Log("AMD's frame generation swap chain, requested API %u.%u.%u",
+                        candidate >> 22, (candidate >> 12) & 0x3ffu, candidate & 0xfffu);
                     break;
                 }
-                // Only a refused version is worth another try
-                if (result != FFX_API_RETURN_ERROR_PARAMETER)
+                if (created || swapChainContext || !RenderScene::DX12::CanRetryFidelityFxVersion(result))
                     break;
             }
             ComPtr<IDXGISwapChain4> swapChain;
-            if (result != FFX_API_RETURN_OK || !created)
+            if (result != FFX_API_RETURN_OK || !created || !swapChainContext)
             {
                 Log("AMD's frame generation swap chain could not be made: %u", result);
+                if (result == FFX_API_RETURN_OK)
+                {
+                    if (created) created->Release();
+                    DestroySwapChain();
+                }
                 swapChainContext = nullptr;
                 return swapChain;
             }
