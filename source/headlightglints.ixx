@@ -138,15 +138,7 @@ export void RenderHeadlightGlints(IDirect3DDevice9* pDevice)
     effect->SetVectorArray(effect->GetParameterByName(nullptr, "vec4LightRight"), right, kLights);
     effect->SetVectorArray(effect->GetParameterByName(nullptr, "vec4LightColour"), colour, kLights);
 
-    static constexpr RenderStateValue kStates[] =
-    {
-        { D3DRS_ZENABLE, FALSE }, { D3DRS_ZWRITEENABLE, FALSE }, { D3DRS_ALPHATESTENABLE, FALSE }, { D3DRS_STENCILENABLE, FALSE },
-        { D3DRS_CULLMODE, D3DCULL_NONE }, { D3DRS_COLORWRITEENABLE, 0x07 }, { D3DRS_SCISSORTESTENABLE, FALSE },
-        { D3DRS_SRGBWRITEENABLE, FALSE }, { D3DRS_FILLMODE, D3DFILL_SOLID }, { D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_FOGENABLE, FALSE },
-        { D3DRS_ALPHABLENDENABLE, TRUE }, { D3DRS_SEPARATEALPHABLENDENABLE, FALSE }, { D3DRS_BLENDOP, D3DBLENDOP_ADD },
-        { D3DRS_SRCBLEND, D3DBLEND_ONE }, { D3DRS_DESTBLEND, D3DBLEND_ONE },
-    };
-    ScreenSpacePass state(pDevice, kStates, 0x07u);
+    ScreenSpacePass state(pDevice, kAdditiveRGBStates, 0x07u);
     D3DVIEWPORT9 viewport = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
     if (!state || FAILED(pDevice->SetViewport(&viewport)) || FAILED(pDevice->SetVertexShader(nullptr)))
         return skip("quad setup failed");

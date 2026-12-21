@@ -1251,31 +1251,6 @@ public:
     };
 
     using StateBackup = SavedState<true>;
-    using FullscreenBackup = SavedState<false>;
-
-    // A sampler's texture and states, put back when it goes out of scope (StateBackup keeps sampler 0 only)
-    struct SamplerBackup
-    {
-        IDirect3DDevice9* device = nullptr;
-        DWORD sampler = 0;
-        IDirect3DBaseTexture9* texture = nullptr;
-        DWORD states[std::size(StateBackup::SamplerStates)]{};
-
-        SamplerBackup(IDirect3DDevice9* dev, DWORD s) : device(dev), sampler(s)
-        {
-            device->GetTexture(sampler, &texture);
-            for (size_t i = 0; i < std::size(states); ++i)
-                device->GetSamplerState(sampler, StateBackup::SamplerStates[i], &states[i]);
-        }
-
-        ~SamplerBackup()
-        {
-            device->SetTexture(sampler, texture);
-            for (size_t i = 0; i < std::size(states); ++i)
-                device->SetSamplerState(sampler, StateBackup::SamplerStates[i], states[i]);
-            SAFE_RELEASE(texture);
-        }
-    };
 
     static bool BindSampler(IDirect3DDevice9* device, DWORD sampler, IDirect3DBaseTexture9* texture, D3DTEXTUREFILTERTYPE filter)
     {
@@ -1330,37 +1305,50 @@ public:
     };
 
     // Only publish a history stamp after the draw actually wrote its target.
+    template<UINT First = 0>
     static bool RunFullscreen(IDirect3DDevice9* device, const FullscreenPass& pass, std::initializer_list<PassInput> inputs)
     {
-        FullscreenBackup backup(device);
-        std::optional<SamplerBackup> extra[4];
-        if (FAILED(device->SetDepthStencilSurface(nullptr)) ||
-            FAILED(device->SetRenderTarget(2, nullptr)) || FAILED(device->SetRenderTarget(3, nullptr)) ||
-            FAILED(device->SetRenderTarget(0, pass.target)) || FAILED(device->SetRenderTarget(1, pass.history)))
-            return false;
-        if (!SetFullscreenStates(device, pass.additive ? 0x07 : 0x0F)) return false;
-        if (pass.history && FAILED(device->SetRenderState(D3DRS_COLORWRITEENABLE1, 0x0F)))
-            return false;
-        if (pass.additive && (FAILED(device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE)) ||
-            FAILED(device->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE)) ||
-            FAILED(device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE)) ||
-            FAILED(device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE)) ||
-            FAILED(device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD))))
-            return false;
+        if (!device || !pass.target || !pass.shader || (pass.registers && !pass.constants)) return false;
+        constexpr DWORD slots = 5;
+        DWORD mask = 0;
         for (const auto& input : inputs)
         {
-            if (input.sampler > std::size(extra)) return false;
-            if (input.sampler) extra[input.sampler - 1].emplace(device, input.sampler);
-            if (!BindSampler(device, input.sampler, input.texture, input.filter)) return false;
+            if (input.sampler >= slots) return false;
+            mask |= 1u << input.sampler;
         }
-        if (FAILED(device->SetPixelShader(pass.shader)) ||
-            (pass.registers && FAILED(device->SetPixelShaderConstantF(0, pass.constants, pass.registers))))
+
+        // Resolve can arrive through the game's caching wrapper. Read and restore
+        // runtime state on the same interface used for the entire temporary draw.
+        device = RageDirect3DDevice9::RealDevice(device);
+        SavedVertexInput vertices(device);
+        PostFxPass::SavedShaders shaders(device);
+        PostFxPass::SavedPixelConstants<First, 7> constants(device, pass.registers);
+        PostFxPass::SavedSamplerRange<0, slots> samplers(device, mask);
+        if (!vertices || !shaders.saved || !constants.saved || !samplers.saved) return false;
+        SavedFrameTargets targets(device);
+        if (!targets.DetachSecondary() || FAILED(device->SetRenderTarget(0, pass.target))) return false;
+
+        static constexpr PostFxPass::RenderStateValue historyWrites[] = { { D3DRS_COLORWRITEENABLE1, 0x0F } };
+        std::optional<PostFxPass::AppliedRenderStates<1>> history;
+        if (pass.history && (!history.emplace(device, historyWrites) || FAILED(device->SetRenderTarget(1, pass.history))))
             return false;
-        const bool previous = bInternalDraw;
-        bInternalDraw = true;
-        const bool drawn = DrawFullscreen(device, pass.width, pass.height);
-        bInternalDraw = previous;
-        return drawn;
+        for (const auto& input : inputs)
+            if (!BindSampler(device, input.sampler, input.texture, input.filter)) return false;
+        if (FAILED(device->SetPixelShader(pass.shader)) ||
+            (pass.registers && FAILED(device->SetPixelShaderConstantF(First, pass.constants, pass.registers))))
+            return false;
+
+        const auto draw = [&](const auto& states)
+        {
+            PostFxPass::AppliedRenderStates applied(device, states);
+            if (!applied) return false;
+            const bool previous = bInternalDraw;
+            bInternalDraw = true;
+            const bool drawn = DrawFullscreen(device, pass.width, pass.height);
+            bInternalDraw = previous;
+            return drawn;
+        };
+        return pass.additive ? draw(PostFxPass::kAdditiveRGBStates) : draw(PostFxPass::kSSRRenderStates);
     }
 
     static void OnSceneEnd()
@@ -2058,35 +2046,16 @@ public:
         if (!device || !gbuffer2 || !gbuffer2->mD3DTexture)
             return nullptr;
 
-        IDirect3DSurface9* sceneSurface = nullptr;
         D3DSURFACE_DESC desc{};
-        if (FAILED(scene->GetSurfaceLevel(0, &sceneSurface)) || !sceneSurface || FAILED(sceneSurface->GetDesc(&desc)))
-        {
-            SAFE_RELEASE(sceneSurface);
-            return nullptr;
-        }
+        if (FAILED(scene->GetLevelDesc(0, &desc))) return nullptr;
         auto copy = GetSceneCopy(device, desc);
-        if (!copy)
-        {
-            sceneSurface->Release();
-            return nullptr;
-        }
+        if (!copy) return nullptr;
 
-        auto width = static_cast<float>(desc.Width);
-        auto height = static_cast<float>(desc.Height);
-        float texelSize[4] = { 1.0f / width, 1.0f / height, width, height };   // TexelSize, c76
-        float oldTexelSize[4]{};
+        const float width = float(desc.Width), height = float(desc.Height);
+        const float texelSize[4] = { 1.0f / width, 1.0f / height, width, height };
         // The filter reads its neighbours half a texel off, two texels at once.
-        bool drawn = false;
-        if (SUCCEEDED(device->GetPixelShaderConstantF(76, oldTexelSize, 1)) &&
-            SUCCEEDED(device->SetPixelShaderConstantF(76, texelSize, 1)))
-        {
-            drawn = RunFullscreen(device, { copy, filter, width, height },
-                { { 0, gbuffer2->mD3DTexture }, { 2, scene, D3DTEXF_LINEAR } });
-            device->SetPixelShaderConstantF(76, oldTexelSize, 1);
-        }
-        sceneSurface->Release();
-        if (!drawn) return nullptr;
+        if (!RunFullscreen<76>(device, { copy, filter, width, height, texelSize, 1 },
+            { { 0, gbuffer2->mD3DTexture }, { 2, scene, D3DTEXF_LINEAR } })) return nullptr;
         StippleFrame = SceneFrame;
         return SceneCopyTexture;
     }

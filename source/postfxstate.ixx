@@ -126,6 +126,15 @@ namespace PostFxPass
         { D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA },
     };
 
+    export constexpr RenderStateValue kAdditiveRGBStates[] =
+    {
+        { D3DRS_ZENABLE, FALSE }, { D3DRS_ZWRITEENABLE, FALSE }, { D3DRS_ALPHATESTENABLE, FALSE }, { D3DRS_STENCILENABLE, FALSE },
+        { D3DRS_CULLMODE, D3DCULL_NONE }, { D3DRS_COLORWRITEENABLE, 0x07 }, { D3DRS_SCISSORTESTENABLE, FALSE },
+        { D3DRS_SRGBWRITEENABLE, FALSE }, { D3DRS_FILLMODE, D3DFILL_SOLID }, { D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_FOGENABLE, FALSE },
+        { D3DRS_ALPHABLENDENABLE, TRUE }, { D3DRS_SEPARATEALPHABLENDENABLE, FALSE }, { D3DRS_BLENDOP, D3DBLENDOP_ADD },
+        { D3DRS_SRCBLEND, D3DBLEND_ONE }, { D3DRS_DESTBLEND, D3DBLEND_ONE },
+    };
+
     export constexpr SamplerStateValue kSSRSamplerStates[] =
     {
         { D3DSAMP_ADDRESSU,  D3DTADDRESS_CLAMP },
@@ -233,18 +242,20 @@ namespace PostFxPass
     struct SavedPixelConstants
     {
         IDirect3DDevice9* device;
+        static_assert(First + Count <= kPSConstCount);
         std::array<float, Count * 4> ps;
-        bool saved;
+        const UINT count;
+        const bool saved;
 
-        explicit SavedPixelConstants(IDirect3DDevice9* pDevice) : device(pDevice),
-            saved(SUCCEEDED(RealDevice(device)->GetPixelShaderConstantF(First, ps.data(), Count))) {}
+        explicit SavedPixelConstants(IDirect3DDevice9* pDevice, UINT registers = Count) : device(pDevice), count(registers),
+            saved(!count || (count <= Count && SUCCEEDED(RealDevice(device)->GetPixelShaderConstantF(First, ps.data(), count)))) {}
 
         ~SavedPixelConstants()
         {
-            if (!saved) return;
-            device->SetPixelShaderConstantF(First, ps.data(), Count);
+            if (!saved || !count) return;
+            device->SetPixelShaderConstantF(First, ps.data(), count);
             if (auto* real = RealDevice(device); real != device)
-                real->SetPixelShaderConstantF(First, ps.data(), Count);
+                real->SetPixelShaderConstantF(First, ps.data(), count);
         }
 
         SavedPixelConstants(const SavedPixelConstants&) = delete;
