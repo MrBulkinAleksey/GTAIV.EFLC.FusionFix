@@ -123,10 +123,12 @@ namespace
         }
         D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bc{};
         const auto breadcrumbStatus = dred->GetAutoBreadcrumbsOutput(&bc);
-        unsigned lists = 0, nodes = 0;
+        unsigned lists = 0, nodes = 0, started = 0, queued = 0;
         if (SUCCEEDED(breadcrumbStatus))
         {
-            for (auto* node = bc.pHeadAutoBreadcrumbNode; node && nodes < 12; node = node->pNext)
+            // Many presentation lists may still be queued ahead of the
+            // first partially executed list in DRED enumeration order.
+            for (auto* node = bc.pHeadAutoBreadcrumbNode; node; node = node->pNext)
             {
                 ++lists;
                 if (!node->pLastBreadcrumbValue || !node->pCommandHistory || !node->BreadcrumbCount)
@@ -134,6 +136,16 @@ namespace
                 const UINT32 done = *node->pLastBreadcrumbValue;
                 if (done >= node->BreadcrumbCount) continue;
                 ++nodes;
+                if (done)
+                {
+                    if (started >= 12) continue;
+                    ++started;
+                }
+                else
+                {
+                    if (queued >= 12) continue;
+                    ++queued;
+                }
                 char ops[256]{};
                 size_t pos = 0;
                 const UINT32 start = done > 6 ? done - 6 : 0;
@@ -145,8 +157,9 @@ namespace
                     done, node->BreadcrumbCount, ops);
             }
         }
-        Log("DRED page fault query 0x%08X (VA reported %u), breadcrumbs 0x%08X (%u lists inspected, %u incomplete)",
-            unsigned(pageStatus), unsigned(pf.PageFaultVA != 0), unsigned(breadcrumbStatus), lists, nodes);
+        Log("DRED page fault query 0x%08X (VA reported %u), breadcrumbs 0x%08X (%u lists inspected, %u incomplete, "
+            "%u started and %u queued shown)", unsigned(pageStatus), unsigned(pf.PageFaultVA != 0),
+            unsigned(breadcrumbStatus), lists, nodes, started, queued);
     }
 
     // -----------------------------------------------------------------------------------------------
@@ -155,6 +168,10 @@ namespace
     void RequireGpu(bool ok, const char* operation)
     {
         if (ok) return;
+        // The display and render threads may observe the same removal.
+        // Let the first observer finish its report before terminating.
+        static std::mutex failureMutex;
+        std::lock_guard lock(failureMutex);
         LogDredDiagnostics();
         Log("Retiring helper after GPU failure in %s", operation);
         TerminateProcess(GetCurrentProcess(), ERROR_DEVICE_NOT_AVAILABLE);

@@ -18,6 +18,7 @@
 #include <future>
 #include <memory>
 #include <cstdio>
+#include <cwchar>
 #include <map>
 #include <iterator>
 #include <cstring>
@@ -1517,7 +1518,8 @@ namespace DxrScene
                 throw std::runtime_error(message);
         }
 
-        ComPtr<ID3D12Resource> Buffer(UINT64 bytes, bool upload, D3D12_RESOURCE_STATES state, bool allowUav = true, const wchar_t* debugName = nullptr)
+        ComPtr<ID3D12Resource> Buffer(UINT64 bytes, bool upload, D3D12_RESOURCE_STATES state, bool allowUav = true,
+            const wchar_t* debugName = nullptr, const Protocol::Geometry* owner = nullptr)
         {
             const D3D12_HEAP_PROPERTIES heap{ upload ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT,
                 D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
@@ -1540,6 +1542,14 @@ namespace DxrScene
                     name, desc.Width, unsigned(heap.Type), unsigned(state), unsigned(hr));
                 throw std::runtime_error(error);
             }
+            // DRED can report a recently freed allocation at the fault VA.
+            // Include the logical range and build identity so adjacent pages
+            // and repeated uses of the same mesh ID can be distinguished.
+            wchar_t label[160];
+            if (owner && std::swprintf(label, std::size(label), L"%ls mesh %016llX frame %u VA %016llX bytes %llu",
+                name, static_cast<unsigned long long>(owner->Id), shared->Frame.FrameIndex,
+                static_cast<unsigned long long>(result->GetGPUVirtualAddress()), static_cast<unsigned long long>(bytes)) > 0)
+                name = label;
             result->SetName(name);
             return result;
         }
@@ -2347,10 +2357,8 @@ namespace DxrScene
             auto vertexState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             if (dynamic)
             {
-                persistentVb = Buffer(posedBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                if (persistentVb) persistentVb->SetName(L"DxrDynVb");
-                persistentIb = Buffer(bindBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false);
-                if (persistentIb) persistentIb->SetName(L"DxrDynBindIb");
+                persistentVb = Buffer(posedBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true, L"DxrDynVb", &mesh);
+                persistentIb = Buffer(bindBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false, L"DxrDynBindIb", &mesh);
                 list->CopyBufferRegion(persistentIb.Get(), 0, upload.buffer, upload.offset, bindBytes);
                 Transition(persistentIb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 inputs->VertexBuffer.StartAddress = persistentVb->GetGPUVirtualAddress();
@@ -2376,8 +2384,8 @@ namespace DxrScene
                 bottomScratch = Buffer((std::max)(sizes.ScratchDataSizeInBytes, (std::max)(scratchCapacity * 2, uint64_t(8ull << 20))),
                     false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
-            auto result = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
-            if (result) result->SetName(dynamic ? L"DxrBlasDynamic" : L"DxrBlasStatic");
+            auto result = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                true, dynamic ? L"DxrBlasDynamic" : L"DxrBlasStatic", dynamic ? &mesh : nullptr);
             build.DestAccelerationStructureData = result->GetGPUVirtualAddress();
             build.ScratchAccelerationStructureData = (detailPage ? pageScratch.Get() : bottomScratch.Get())->GetGPUVirtualAddress();
             if (detailPage)
