@@ -121,8 +121,9 @@ class UpscaleInputs
     }
 
 public:
-    bool Init(Device& d, UINT w, UINT h, bool enhance, bool masks)
+    bool Init(Device& d, UINT w, UINT h, bool enhance, bool masks, bool mayResize)
     {
+        if (!enhance && !mayResize) return true;
         auto dev = d.device.Get();
         stride = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
@@ -148,7 +149,7 @@ public:
         D3D12_COMPUTE_PIPELINE_STATE_DESC ps{};
         ps.pRootSignature = root.Get();
         ps.CS = { SpatialFallbackShader, sizeof(SpatialFallbackShader) };
-        if (FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&fallback)))) return false;
+        if (mayResize && FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&fallback)))) return false;
         if (!enhance)
         {
             InitViews(d);
@@ -187,6 +188,7 @@ public:
     }
 
     bool Available() const { return prepare != nullptr; }
+    void DiscardHistory() { lastLitFrame = 0; }
 
     void Dispatch(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame, ID3D12Resource* reflected, bool spatial)
     {

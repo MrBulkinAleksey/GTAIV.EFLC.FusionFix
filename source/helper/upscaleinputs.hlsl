@@ -178,16 +178,11 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     }
 }
 
-// Preserve the scene for queued copies when an SDK fails or native DXR has no lighting output.
+// Only a failed SDK frame with different render and display sizes needs scaling.
 [numthreads(8,8,1)]
 void SpatialFallback(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= displaySize)) return;
-    if (all(renderSize == displaySize))
-    {
-        colorOut[id.xy] = scene[id.xy];
-        return;
-    }
     const float2 pos = (float2(id.xy) + 0.5) * float2(renderSize) / float2(displaySize) - 0.5;
     const int2 last = int2(renderSize) - 1;
     const int2 lo = int2(floor(pos));

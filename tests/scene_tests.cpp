@@ -516,6 +516,18 @@ TEST(screen_reflection_fill_uses_distance_without_temporal_and_shares_filter_sto
 }
 
 #ifdef _WIN32
+TEST(spatial_fallback_only_scales_different_active_extents)
+{
+    using UpscalerProtocol::NeedsSpatialFallback;
+    CHECK(!NeedsSpatialFallback(1280,800,1280,800));
+    CHECK(!NeedsSpatialFallback(1919,1079,1919,1079));
+    CHECK(NeedsSpatialFallback(1919,1080,1920,1080));
+    CHECK(NeedsSpatialFallback(1920,1079,1920,1080));
+    // Dynamic resolution can move between scaling and an exact copy.
+    CHECK(NeedsSpatialFallback(853,533,1280,800));
+    CHECK(NeedsSpatialFallback(1280,800,1280,800,true));
+}
+
 TEST(shared_texture_dimensions_distinguish_dynamic_inputs_and_display_outputs)
 {
     using T = UpscalerProtocol::Texture;

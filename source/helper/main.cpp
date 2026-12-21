@@ -772,13 +772,12 @@ namespace
             return device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
         }
 
-        // Wine: what the upscaler or the frame generation wrote into the shared texture, both in the common state
-        // before and after
-        void CopyFromUav(ID3D12GraphicsCommandList* cmd, Protocol::Texture index,
+        // Both endpoints enter and leave in COMMON. A native-size fallback
+        // copies directly from Color, bypassing Wine's private output UAV.
+        void CopyToShared(ID3D12GraphicsCommandList* cmd, Protocol::Texture index, ID3D12Resource* source,
             UINT activeWidth = 0, UINT activeHeight = 0)
         {
             auto shared = textures[static_cast<size_t>(index)].resource.Get();
-            auto uav = uavs[static_cast<size_t>(index)].Get();
             D3D12_RESOURCE_BARRIER barriers[2]{};
             for (auto& barrier : barriers)
             {
@@ -786,22 +785,28 @@ namespace
                 barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                 barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
             }
-            barriers[0].Transition.pResource = uav;
+            barriers[0].Transition.pResource = source;
             barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
             barriers[1].Transition.pResource = shared;
             barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
             cmd->ResourceBarrier(2, barriers);
             if (activeWidth && activeHeight && !Protocol::IsOutputSize(index))
-                Protocol::CopyActiveRegion(cmd,shared,uav,Protocol::TextureDimension(index,activeWidth,0),
+                Protocol::CopyActiveRegion(cmd,shared,source,Protocol::TextureDimension(index,activeWidth,0),
                     Protocol::TextureDimension(index,activeHeight,0));
             else
-                cmd->CopyResource(shared,uav);
+                cmd->CopyResource(shared,source);
             for (auto& barrier : barriers)
             {
                 barrier.Transition.StateBefore = barrier.Transition.StateAfter;
                 barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
             }
             cmd->ResourceBarrier(2, barriers);
+        }
+
+        void CopyFromUav(ID3D12GraphicsCommandList* cmd, Protocol::Texture index,
+            UINT activeWidth = 0, UINT activeHeight = 0)
+        {
+            CopyToShared(cmd,index,uavs[static_cast<size_t>(index)].Get(),activeWidth,activeHeight);
         }
 
         bool CreateSharedFence(ComPtr<ID3D12Fence>& fence, HANDLE& handle)
@@ -2346,10 +2351,11 @@ namespace
 
             // Reserve the SDK contexts and shared presentation textures
             // before allocating optional motion refinement and FSR masks.
+            const bool mayResize = Protocol::NeedsSpatialFallback(width,height,outputWidth,outputHeight,dynamicResolution);
             if (!inputs.Init(device, maxWidth, maxHeight, !native && (flags & Protocol::ConfigureFlags::EnhancedInputs) != 0,
-                shared.ConfigureBackend == Protocol::Backend::FSR))
+                shared.ConfigureBackend == Protocol::Backend::FSR, mayResize))
             {
-                connection.Message("Could not create the spatial fallback pipeline");
+                connection.Message("Could not create the upscaler input or fallback pipeline");
                 return false;
             }
 
@@ -2527,6 +2533,9 @@ namespace
             // Async fog can replace cmd between these two transitions.
             const auto transitionFrame = [&](bool toUse)
             {
+                // No SDK or trace reads these inputs during native startup.
+                // The direct color copy below starts in COMMON.
+                if (native && !dxrFrame && !shared.HudLess) return;
                 device.Transition(cmd, toUse, { T::Color, T::Depth, T::Motion, T::Output,
                     { T::Reactive, frame.reactive || enhance }, { T::RtSpecular, dxrFrame } });
             };
@@ -2581,14 +2590,7 @@ namespace
             shared.Progress = Protocol::EvaluateStage::Backend;
             const auto upscalerStart = GetTickCount64();
             bool evaluated = true;
-            if (native)
-            {
-                // ResolveLighting writes the shared output directly. With no TLAS or
-                // no lighting this frame, preserve the current HDR scene exactly.
-                if (!frame.litColor && !sideOutputs)
-                    inputs.Dispatch(device, cmd, frame, nullptr, true);
-            }
-            else
+            if (!native)
                 evaluated = backend == Protocol::Backend::DLSS ?
                     dlss.Evaluate(cmd, frame.ForUpscale(device), Log) : fsr.Evaluate(cmd, device, frame);
             device.Stamp(cmd);
@@ -2612,6 +2614,9 @@ namespace
                 native ? nullptr : frame.litColor);
             transitionFrame(false);
 
+            // Native is configured at exactly the display extent. A failed
+            // SDK recording can also preserve the scene without scaling.
+            bool copyScene = native && !frame.litColor && !sideOutputs;
             if (!evaluated)
             {
                 renderer.InvalidateHistory();
@@ -2621,13 +2626,19 @@ namespace
                 cmd = device.BeginFrame(Device::Work::Evaluate);
                 frame.litColor = nullptr;
                 frame.motion = nullptr;
-                device.Transition(cmd, true, { T::Color, T::Output });
-                inputs.Dispatch(device, cmd, frame, nullptr, true);
-                device.Transition(cmd, false, { T::Color, T::Output });
+                inputs.DiscardHistory();
+                copyScene = !Protocol::NeedsSpatialFallback(frame.width,frame.height,outputWidth,outputHeight);
+                if (!copyScene)
+                {
+                    device.Transition(cmd, true, { T::Color, T::Output });
+                    inputs.Dispatch(device, cmd, frame, nullptr, true);
+                    device.Transition(cmd, false, { T::Color, T::Output });
+                }
             }
+            if (copyScene) device.CopyToShared(cmd,T::Output,device.Texture(T::Color));
             if (device.wine)
             {
-                if (!sideOutputs) device.CopyFromUav(cmd, T::Output);
+                if (!sideOutputs && !copyScene) device.CopyFromUav(cmd, T::Output);
                 // Only the active render rectangle will be copied back by DXVK.
                 const bool partial = frame.width != maxWidth || frame.height != maxHeight;
                 const UINT w = partial ? frame.width : 0, h = partial ? frame.height : 0;
