@@ -2117,7 +2117,8 @@ public:
         // The camera in world space: rows of the inverse view, which looks along -z
         frame.FrameGeneration = !native && FrameGeneration::IsEnabled();
         frame.HighDynamicRange = HDROutput::IsActive();
-        frame.HudLess = FrameGeneration::UsesHudLess();
+        frame.HudLess = frame.FrameGeneration && FrameGeneration::UsesHudLess();
+        frame.ResetGeneration = frame.HudLess && HDROutput::BeginCaptureNeedsReset();
         frame.AsyncGeneration = FrameGeneration::UsesAsyncCompute();
         frame.PresentWindow = native ? nullptr : FrameGeneration::HelperPresentWindow();
         frame.HelperPresent = frame.PresentWindow != nullptr;

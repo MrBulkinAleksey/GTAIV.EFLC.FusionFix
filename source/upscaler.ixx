@@ -2389,6 +2389,7 @@ export namespace Upscaler
         bool SceneChanged = false;       // Output: the scene publisher detected a new world.
         // Frame generation: prepared with this frame's depth and motion vectors, Generate follows
         bool FrameGeneration = false;
+        bool ResetGeneration = false;     // the display transfer changed after the last frame
         bool HighDynamicRange = false;    // the frame given to Generate is scRGB
         bool HudLess = false;             // Generate of this frame comes with the frame before the HUD
         bool AsyncGeneration = false;     // Generate on the helper's compute queue
@@ -2711,7 +2712,7 @@ export namespace Upscaler
         // upscaler, preparation and generation together, including local TAA.
         frame.SceneChanged = sceneReset;
         shared.Reset = frame.Reset || sceneReset;
-        const bool resetGeneration = Protocol::NeedsGenerationReset(generatedFrameId, frameId, shared.Reset != 0);
+        const bool resetGeneration = Protocol::NeedsGenerationReset(generatedFrameId, frameId, shared.Reset != 0 || frame.ResetGeneration);
         shared.GenerateReset = resetGeneration;
         // Reflection textures are consumed next frame. Mirror insets and
         // refractive boundaries, however, modify the current HDR scene.

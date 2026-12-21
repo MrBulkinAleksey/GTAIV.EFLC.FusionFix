@@ -9,6 +9,7 @@
 #include "renderer/ray_budget.hpp"
 #include "renderer/temporal_filter.hpp"
 #include "renderer/frame_comparison.hpp"
+#include "renderer/display_transfer.hpp"
 #include "renderer/residency.hpp"
 #include "renderer/reflector.hpp"
 #include "renderer/screen_targets.hpp"
@@ -40,6 +41,25 @@
 #endif
 
 namespace RS = RenderScene;
+
+TEST(frame_generation_tracks_only_visible_display_transfer_changes)
+{
+    using Transfer = RS::DisplayTransfer;
+    const auto sdr = Transfer::FromSettings(false,0,200.f,1000.f,0.8f);
+    CHECK(!sdr.NeedsShader() && sdr.peak == 0.f && sdr.paperWhite == 0.f);
+    CHECK(sdr == Transfer::FromSettings(false,0,250.f,800.f,0.4f));
+    const auto gamma = Transfer::FromSettings(false,1,200.f,1000.f,0.8f);
+    CHECK(gamma.NeedsShader() && gamma != sdr);
+    const auto hdr = Transfer::FromSettings(true,1,200.f,1000.f,0.8f);
+    CHECK(hdr != gamma && hdr.peak == 1000.f && hdr.rollOffStart == 1.f);
+    CHECK(hdr == Transfer::FromSettings(true,1,200.f,1000.f,1.f));
+    CHECK(hdr != Transfer::FromSettings(true,1,200.f,1000.f,0.1f));
+    CHECK(hdr != Transfer::FromSettings(true,1,250.f,1000.f,0.8f));
+    CHECK(hdr != Transfer::FromSettings(true,1,200.f,800.f,0.8f));
+    CHECK(hdr != Transfer::FromSettings(true,2,200.f,1000.f,0.8f));
+    const auto low = Transfer::FromSettings(true,0,300.f,100.f,0.5f);
+    CHECK(low.NeedsShader() && low.peak == 300.f && low.rollOffStart == 0.5f);
+}
 
 TEST(frame_comparison_ignores_alpha_and_padding_and_detects_copies_and_blends)
 {

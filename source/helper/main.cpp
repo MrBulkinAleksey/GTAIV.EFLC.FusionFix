@@ -1077,6 +1077,7 @@ namespace
         IDXGISwapChain4* amdSwapChain = nullptr;    // the reference is the Display's
         ID3D12Resource* swapChainHudLess = nullptr; // configured for the frame it generates, moved into the read state there
         bool swapChainReset = false;
+        float swapChainPeakNits = 0.0f;
         bool swapChainEnabled = false;              // generating, as configured last
         std::atomic<uint32_t> callbackOk{0}, callbackReset{0}, callbackFailed{0};
         std::atomic<bool> callbackRejected{false};
@@ -1349,6 +1350,16 @@ namespace
             return true;
         }
 
+        // The helper's child swap chain does not inherit the game's HDR
+        // metadata. Both dispatch paths consume the same captured transfer.
+        static void SetGenerationColor(ffxDispatchDescFrameGeneration& dispatch, float peakNits)
+        {
+            dispatch.backbufferTransferFunction = peakNits > 0.0f ?
+                FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+            dispatch.minMaxLuminance[0] = 0.0f;
+            dispatch.minMaxLuminance[1] = peakNits;
+        }
+
         // The frame between the previous Present and this one into Generated
         bool GenerateFrame(ID3D12GraphicsCommandList* cmd, Device& d, uint64_t frameId, bool reset, bool hdr, float maxLuminance)
         {
@@ -1362,9 +1373,7 @@ namespace
             dispatch.outputs[0] = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Generated), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
             dispatch.numGeneratedFrames = 1;
             dispatch.reset = reset;
-            dispatch.backbufferTransferFunction = hdr ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
-            dispatch.minMaxLuminance[0] = 0.0f;
-            dispatch.minMaxLuminance[1] = maxLuminance;
+            SetGenerationColor(dispatch, hdr ? maxLuminance : 0.0f);
             dispatch.generationRect = { 0, 0, static_cast<int32_t>(displayWidth), static_cast<int32_t>(displayHeight) };
             dispatch.frameID = frameId;
 
@@ -1436,6 +1445,7 @@ namespace
         static ffxReturnCode_t GenerateCallback(ffxDispatchDescFrameGeneration* params, void* user)
         {
             auto& f = *static_cast<FSR*>(user);
+            SetGenerationColor(*params, f.swapChainPeakNits);
             params->reset = params->reset || f.swapChainReset;
             f.swapChainReset = false;
             auto cmd = static_cast<ID3D12GraphicsCommandList*>(params->commandList);
@@ -1513,10 +1523,10 @@ namespace
             return swapChain;
         }
 
-        // The next frame it generates has nothing before it to interpolate from
-        void SetSwapChainReset(bool reset)
+        void SetSwapChainFrame(bool reset, float peakNits)
         {
             swapChainReset = reset;
+            swapChainPeakNits = peakNits;
         }
 
         // Detach the callback before its generation context goes away.
@@ -1546,6 +1556,7 @@ namespace
             }
             swapChainHudLess = nullptr;
             swapChainEnabled = swapChainReset = false;
+            swapChainPeakNits = 0.0f;
             callbackRejected = false;
             return detached;
         }
@@ -1559,6 +1570,7 @@ namespace
             amdSwapChain = nullptr;
             swapChainHudLess = nullptr;
             swapChainEnabled = swapChainReset = false;
+            swapChainPeakNits = 0.0f;
             callbackRejected = false;
             TakeCallbackCounts();
         }
@@ -3056,7 +3068,8 @@ namespace
         {
             auto& shared = *connection.shared;
             bool generate = shared.PresentGenerate && prepared;
-            fsr.SetSwapChainReset(shared.GenerateReset != 0);
+            const bool hdr = (flags & Protocol::ConfigureFlags::HighDynamicRange) != 0;
+            fsr.SetSwapChainFrame(job.reset, generate && hdr ? shared.MaxLuminance : 0.0f);
             using T = Protocol::Texture;
             auto* hud = generate ? device.Texture(T::HudLess) : nullptr;
             bool configured = fsr.ConfigureGeneration(generate, shared.FrameId, hud);

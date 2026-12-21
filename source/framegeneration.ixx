@@ -1104,7 +1104,7 @@ namespace
         {
             auto* hud = generate && HudLessRT && HudLessFrame == FrameNumber ? HudLessRT.texture : nullptr;
             return Upscaler::PostPresent(frame, hud, GameSyncInterval,
-                HDROutput::IsActive() ? HDROutput::GetPeakNits() : 0.0f, fDelay, requested);
+                hud ? HDROutput::CapturePeakNits() : 0.0f, fDelay, requested);
         };
         auto result = (nDebug & Debug::StagePresent) || desc.MultiSampleType != D3DMULTISAMPLE_NONE
             ? Result::NeedsCopy : post(backBuffer);
@@ -1294,14 +1294,13 @@ namespace
         Profile(device, Upscaler::ProfilePart::FrameGeneration, true);
         Profile(device, Upscaler::ProfilePart::FrameGenerationCopies, true);
         const bool copied = CopySurface(device, backBuffer, PresentRT.surface);
-        auto hdr = HDROutput::IsActive();
         Profile(device, Upscaler::ProfilePart::FrameGenerationCopies, false);
 
         if (copied)
         {
             Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, true);
             const bool posted = Upscaler::PostGenerate(PresentRT.texture, HudLessRT.texture,
-                hdr ? HDROutput::GetPeakNits() : 0.0f);
+                HDROutput::CapturePeakNits());
             // Seed the helper after a cut, but only fetch a frame we can
             // show or compare. Keep the immediate copy adjacent to the post
             // so DXVK can skip a second flush.

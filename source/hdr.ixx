@@ -2,6 +2,7 @@ module;
 
 #include <common.hxx>
 #include <dxvk_interop.hpp>
+#include <renderer/display_transfer.hpp>
 
 export module hdr;
 
@@ -53,14 +54,7 @@ public:
     static inline bool bBackBufferFloat = false;
     static inline bool bOutputActive = false;         // swap chain is in the extended sRGB color space
     static inline bool frameSucceeded = false;
-    struct OutputSettings
-    {
-        bool hdr;
-        int gamma;
-        float paperWhite, peak, rollOffStart;
-        bool operator==(const OutputSettings&) const = default;
-        bool NeedsShader() const { return hdr || gamma != 0; }
-    };
+    using OutputSettings = RenderScene::DisplayTransfer;
     static inline OutputSettings captureSettings{}, displaySettings{};
     static inline bool colorSpaceDirty = true;
     static inline float fPeak = HDRBrightness::PeakDefault;
@@ -262,9 +256,9 @@ public:
                 metadata.displayPrimaryGreen = { 0.300f, 0.600f };
                 metadata.displayPrimaryBlue = { 0.150f, 0.060f };
                 metadata.whitePoint = { 0.3127f, 0.3290f };
-                metadata.maxLuminance = GetPeak();
+                metadata.maxLuminance = std::max(GetPeak(), GetPaperWhite());
                 metadata.minLuminance = 0.0f;
-                metadata.maxContentLightLevel = GetPeak();
+                metadata.maxContentLightLevel = metadata.maxLuminance;
                 metadata.maxFrameAverageLightLevel = GetPaperWhite();
                 ext->SetHDRMetaData(&metadata);
                 bOutputActive = true;
@@ -317,8 +311,8 @@ public:
     static OutputSettings CurrentSettings()
     {
         static auto gamma = FusionFixSettings.GetRef("PREF_CONSOLE_GAMMA");
-        return { bOutputActive, gamma ? std::clamp(gamma->get(), 0, 2) : 0,
-            GetPaperWhite(), GetPeak(), fRollOffStart };
+        return OutputSettings::FromSettings(bOutputActive, gamma ? std::clamp(gamma->get(), 0, 2) : 0,
+            GetPaperWhite(), GetPeak(), fRollOffStart);
     }
 
     // Stage once in the swap chain format. The display writes back into
@@ -354,8 +348,8 @@ public:
         if (settings.hdr)
         {
             constants[0] = settings.paperWhite / 80.0f;
-            constants[1] = std::max(settings.peak, settings.paperWhite) / settings.paperWhite;
-            constants[2] = std::min(settings.rollOffStart * constants[1], 1.0f);
+            constants[1] = settings.peak / settings.paperWhite;
+            constants[2] = settings.rollOffStart;
         }
 
         D3DVIEWPORT9 viewport = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
@@ -506,10 +500,17 @@ export namespace HDROutput
         return HDR::bBackBufferFloat;
     }
 
-    // Peak brightness of the HDR output, in nits
-    float GetPeakNits()
+    // Prepare and Generate use the same reset even on a live gamma change.
+    // Leave the upscaler's pre-transfer history intact.
+    bool BeginCaptureNeedsReset()
     {
-        return HDR::GetPeak();
+        HDR::captureSettings = HDR::CurrentSettings();
+        return !HDR::frameSucceeded || HDR::captureSettings != HDR::displaySettings;
+    }
+
+    float CapturePeakNits()
+    {
+        return HDR::captureSettings.peak;
     }
 
     // Paper white of the HDR output, in nits
@@ -526,7 +527,6 @@ export namespace HDROutput
     bool CaptureBeforeHud(IDirect3DDevice9* device, IDirect3DSurface9* source, const PostFxPass::ColorTarget& destination)
     {
         if (!device || !source || !destination || !CaptureReady()) return false;
-        HDR::captureSettings = HDR::CurrentSettings();
         if (!HDR::captureSettings.NeedsShader())
             return SUCCEEDED(device->StretchRect(source, nullptr, destination.surface, nullptr, D3DTEXF_POINT));
         // The caller has sized the capture to the source. HDR also needs
