@@ -53,7 +53,15 @@ public:
     static inline bool bBackBufferFloat = false;
     static inline bool bOutputActive = false;         // swap chain is in the extended sRGB color space
     static inline bool frameSucceeded = false;
-    static inline int frameGamma = 0;
+    struct OutputSettings
+    {
+        bool hdr;
+        int gamma;
+        float paperWhite, peak, rollOffStart;
+        bool operator==(const OutputSettings&) const = default;
+        bool NeedsShader() const { return hdr || gamma != 0; }
+    };
+    static inline OutputSettings captureSettings{}, displaySettings{};
     static inline bool colorSpaceDirty = true;
     static inline float fPeak = HDRBrightness::PeakDefault;
     static inline float fPaperWhite = HDRBrightness::PaperWhiteDefault;
@@ -306,42 +314,33 @@ public:
         return true;
     }
 
-    static bool RenderOutput(bool replay)
+    static OutputSettings CurrentSettings()
     {
-        if (!replay)
-        {
-            static auto gamma = FusionFixSettings.GetRef("PREF_CONSOLE_GAMMA");
-            frameGamma = gamma ? std::clamp(gamma->get(), 0, 2) : 0;
-        }
-        auto device = rage::grcDevice::GetD3DDevice();
-        if (!replay && colorSpaceDirty && (!device || !ApplyColorSpace(device))) return false;
-        if (!frameGamma && !bOutputActive)
-        {
-            if (composite || failedAt) ReleaseComposite();
-            return true;
-        }
-        if (!device) return false;
-
-        if (HDROutput::ProfileOutput)
-            HDROutput::ProfileOutput(device, true);
-        const bool ok = RenderOutputPass(device);
-        if (HDROutput::ProfileOutput)
-            HDROutput::ProfileOutput(device, false);
-        return ok;
+        static auto gamma = FusionFixSettings.GetRef("PREF_CONSOLE_GAMMA");
+        return { bOutputActive, gamma ? std::clamp(gamma->get(), 0, 2) : 0,
+            GetPaperWhite(), GetPeak(), fRollOffStart };
     }
 
-    static bool RenderOutputPass(IDirect3DDevice9* device)
+    // Stage once in the swap chain format. The display writes back into
+    // the source, while the pre-HUD draw writes directly to the FG input.
+    static bool RenderOutputPass(IDirect3DDevice9* device, const OutputSettings& settings,
+        IDirect3DSurface9* source, IDirect3DSurface9* destination)
     {
-        auto& shader = bOutputActive ? hdrPS : sdrPS;
+        auto& shader = settings.hdr ? hdrPS : sdrPS;
         if (!CreateResources(device, shader)) return false;
-        IDirect3DSurface9* target = nullptr;
-        if (FAILED(device->GetRenderTarget(0, &target)) || !target) return false;
+        SavedFrameTargets targets(device);
+        if (!source) source = targets.Primary();
         D3DSURFACE_DESC desc{};
-        const bool copied = SUCCEEDED(target->GetDesc(&desc)) && desc.Width == outputDesc.Width &&
-            desc.Height == outputDesc.Height && (!bOutputActive || desc.Format == D3DFMT_A16B16G16R16F) &&
-            SUCCEEDED(device->StretchRect(target, nullptr, composite.surface, nullptr, D3DTEXF_POINT));
-        target->Release();
-        if (!copied) return false;
+        if (!targets || !source || FAILED(source->GetDesc(&desc)) ||
+            desc.Width != outputDesc.Width || desc.Height != outputDesc.Height ||
+            (settings.hdr && desc.Format != D3DFMT_A16B16G16R16F) ||
+            FAILED(device->StretchRect(source, nullptr, composite.surface, nullptr, D3DTEXF_POINT)))
+        {
+            targets.Discard();
+            return false;
+        }
+        if (!targets.DetachSecondary() || (destination && FAILED(device->SetRenderTarget(0, destination))))
+            return false;
 
         using namespace PostFxPass;
         SavedVertexInput input(device);
@@ -349,28 +348,45 @@ public:
         SavedPixelConstants<0, 1> savedConstants(device);
         SavedSamplerRange<0, 1> sampler(device);
         AppliedRenderStates states(device, kSSRRenderStates);
-        D3DVIEWPORT9 oldViewport{};
-        if (!input || !shaders.saved || !savedConstants.saved || !sampler.saved || !states ||
-            FAILED(device->GetViewport(&oldViewport))) return false;
-        for (const auto& [state, value] : kSSRSamplerStates)
-            if (!RageDirect3DDevice9::SetSamplerStateBoth(device, 0, state, value)) return false;
+        if (!input || !shaders.saved || !savedConstants.saved || !sampler.saved || !states) return false;
 
-        float constants[4] = { float(desc.Width), float(desc.Height), 0.f, float(frameGamma) };
-        if (bOutputActive)
+        float constants[4] = { float(desc.Width), float(desc.Height), 0.f, float(settings.gamma) };
+        if (settings.hdr)
         {
-            const float paperWhite = GetPaperWhite();
-            constants[0] = paperWhite / 80.0f;
-            constants[1] = std::max(GetPeak(), paperWhite) / paperWhite;
-            constants[2] = std::min(fRollOffStart * constants[1], 1.0f);
+            constants[0] = settings.paperWhite / 80.0f;
+            constants[1] = std::max(settings.peak, settings.paperWhite) / settings.paperWhite;
+            constants[2] = std::min(settings.rollOffStart * constants[1], 1.0f);
         }
 
         D3DVIEWPORT9 viewport = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
         const bool drawn = SUCCEEDED(device->SetViewport(&viewport)) &&
-            RageDirect3DDevice9::SetTextureBoth(device, 0, composite.texture) &&
-            SUCCEEDED(device->SetPixelShader(shader)) && SUCCEEDED(device->SetPixelShaderConstantF(0, constants, 1)) &&
+            BindDataSampler(device, 0, composite.texture, D3DTEXF_POINT) &&
+            SUCCEEDED(device->SetPixelShader(shader)) && RageDirect3DDevice9::SetPixelConstantsBoth(device, 0, constants, 1) &&
             SUCCEEDED(device->SetVertexShader(nullptr)) && SUCCEEDED(device->SetFVF(kScreenVertexFVF)) &&
             SUCCEEDED(ScreenQuad::Full(float(desc.Width), float(desc.Height)).Draw(device));
-        return SUCCEEDED(device->SetViewport(&oldViewport)) && drawn;
+        return targets.Restore() && drawn;
+    }
+
+    static bool RenderOutput(IDirect3DDevice9* device, const OutputSettings& settings,
+        IDirect3DSurface9* source, IDirect3DSurface9* destination)
+    {
+        if (HDROutput::ProfileOutput) HDROutput::ProfileOutput(device, true);
+        const bool ok = RenderOutputPass(device, settings, source, destination);
+        if (HDROutput::ProfileOutput) HDROutput::ProfileOutput(device, false);
+        return ok;
+    }
+
+    static bool RenderDisplay()
+    {
+        auto* device = rage::grcDevice::GetD3DDevice();
+        if (!device || (colorSpaceDirty && !ApplyColorSpace(device))) return false;
+        displaySettings = CurrentSettings();
+        if (!displaySettings.NeedsShader())
+        {
+            if (composite || failedAt) ReleaseComposite();
+            return true;
+        }
+        return RenderOutput(device, displaySettings, nullptr, nullptr);
     }
 
 public:
@@ -461,7 +477,7 @@ public:
 
             FusionFix::onAfterEndScene() += []()
             {
-                frameSucceeded = RenderOutput(false);
+                frameSucceeded = RenderDisplay();
             };
         };
     }
@@ -502,14 +518,27 @@ export namespace HDROutput
         return HDR::GetPaperWhite();
     }
 
-    bool HasOutputPass()
+    bool CaptureReady()
     {
-        return IsActive() || HDR::frameGamma != 0;
+        return !HDR::colorSpaceDirty;
     }
 
-    // Repeat the exact mode used for the finished frame.
-    bool ApplyToRenderTarget()
+    bool CaptureBeforeHud(IDirect3DDevice9* device, IDirect3DSurface9* source, IDirect3DSurface9* destination)
     {
-        return HDR::frameSucceeded && HDR::RenderOutput(true);
+        if (!device || !source || !destination || !CaptureReady()) return false;
+        HDR::captureSettings = HDR::CurrentSettings();
+        if (!HDR::captureSettings.NeedsShader())
+            return SUCCEEDED(device->StretchRect(source, nullptr, destination, nullptr, D3DTEXF_POINT));
+        D3DSURFACE_DESC desc{};
+        if (FAILED(destination->GetDesc(&desc)) || desc.Width != HDR::outputDesc.Width || desc.Height != HDR::outputDesc.Height ||
+            (HDR::captureSettings.hdr && desc.Format != D3DFMT_A16B16G16R16F)) return false;
+        return HDR::RenderOutput(device, HDR::captureSettings, source, destination);
+    }
+
+    // A settings change between the two draws would make the entire
+    // frame look like HUD to interpolation and masked sharpening.
+    bool CaptureMatchesDisplay()
+    {
+        return HDR::frameSucceeded && HDR::captureSettings == HDR::displaySettings;
     }
 }

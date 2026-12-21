@@ -1013,20 +1013,6 @@ namespace
         return CMenuManager::m_MenuActive && *CMenuManager::m_MenuActive;
     }
 
-    // Whatever is drawn over the whole frame after the HUD is part of the finished frame, and so has to be of the copy
-    // before the HUD too: the frame generation takes what differs for the HUD, the whole frame otherwise. Drawn here,
-    // after the game has finished drawing, using the same output shader and scratch format as the displayed frame.
-    bool ApplyFinishingPasses()
-    {
-        if (!HDROutput::HasOutputPass()) return true;
-        auto device = rage::grcDevice::GetD3DDevice();
-        if (!device || !HudLessRT) return false;
-        SavedFrameTargets targets(device);
-        const bool ok = targets.DetachSecondary() && SUCCEEDED(device->SetRenderTarget(0, HudLessRT.surface)) &&
-            HDROutput::ApplyToRenderTarget();
-        return targets.Restore() && ok;
-    }
-
     // The frame in a target sharpened into target. The HUD is where PresentRT differs from HudLessRT, which has had the
     // finishing passes; without the frame before the HUD all of it is sharpened.
     bool SharpenFrame(IDirect3DDevice9* device, const ColorTarget& frame, IDirect3DSurface9* target, bool hudLess)
@@ -1175,9 +1161,7 @@ namespace
         }
         if (!(nDebug & Debug::Similarity) && (SmallRT || SmallMemory || comparisonFailedAt))
             ReleaseComparison();
-        // Finish a capture once, before choosing a presentation path. If
-        // handoff fails, the same pixels may be used for local sharpening.
-        if (hudLess && !ApplyFinishingPasses())
+        if (hudLess && !HDROutput::CaptureMatchesDisplay())
         {
             hudLess = false;
             LogOnce(14, "Could not match pre-HUD color processing, skipping frame generation");
@@ -1427,7 +1411,7 @@ export namespace FrameGeneration
     {
         // Keep the SDK context across menus, but skip Prepare and the
         // full-size colour copy when this frame cannot be interpolated.
-        return mode != Mode::Off && !IsMenuActive() && !WaitingForTargets();
+        return mode != Mode::Off && !IsMenuActive() && !WaitingForTargets() && HDROutput::CaptureReady();
     }
 
     // HelperPresent: the window the helper presents over, null while it does not
@@ -1469,6 +1453,7 @@ export namespace FrameGeneration
     void OnPostProcessing()
     {
         bBackBufferDrawn = true;
+        bHudLessCaptured = false;
     }
 
     // Render thread, right after the post processing: the back buffer holds the scene without the HUD
@@ -1480,12 +1465,14 @@ export namespace FrameGeneration
         D3DSURFACE_DESC desc{};
         if (FAILED(backBuffer->GetDesc(&desc)) || !CreateTargets(device, desc, Targets::Capture))
             return;
-        // Apply the same output shader as the finished frame once its mode is known.
-        bHudLessCaptured = CopySurface(device, backBuffer, HudLessRT.surface);
-        // Of the frame that ends next
-        HudLessFrame = bHudLessCaptured ? FrameNumber + 1 : 0;
-        if (!bHudLessCaptured)
-            LogOnce(4, "The frame before the HUD could not be copied");
+        // The output pass samples a copy in back-buffer format. Write the
+        // result straight into the pre-HUD target, without a second copy.
+        // The output draw itself may trigger presentation of a waiting pair.
+        // Its sharpening must not sample a mask being overwritten.
+        HudLessFrame = 0;
+        bHudLessCaptured = HDROutput::CaptureBeforeHud(device, backBuffer, HudLessRT.surface);
+        if (bHudLessCaptured) HudLessFrame = FrameNumber + 1;
+        else LogOnce(4, "The frame before the HUD could not be captured");
     }
 }
 
