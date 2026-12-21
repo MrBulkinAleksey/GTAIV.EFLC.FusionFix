@@ -24,6 +24,7 @@
 #include "renderer/irradiance_grid.hpp"
 #include "renderer/water_wake.hpp"
 #include "helper/effectstudy.hpp"
+#include "helper/renderer_screen.hpp"
 #include "helper/lightingstudy.hpp"
 #include "helper/dxrflags.hlsli"
 #include "helper/upscaleinputflags.hlsli"
@@ -782,6 +783,43 @@ TEST(shared_ray_targets_reserve_only_enabled_consumers_across_visibility_changes
     CHECK(C::RayTargetsFor(F::DiffuseGI, 0) == (world | C::OmitWorldReflections | C::RayTracingDiffuse));
     const auto keep = C::RayTracingSceneDebug | C::FrameGeneration | C::DynamicResolution;
     CHECK(((fog | shadows | keep) & ~C::RayTargets) == keep);
+}
+
+TEST(renderer_screen_inputs_require_matching_guides_and_distinct_active_outputs)
+{
+    using namespace RenderScene::DX12;
+    // Only pointer identity is inspected. No device or descriptors are needed.
+    uintptr_t slots[8]{};
+    auto resource = [&](int slot) { return reinterpret_cast<ID3D12Resource*>(&slots[slot]); };
+    ScreenInputs inputs{};
+    inputs.color = resource(0);
+    inputs.depth = resource(1);
+    inputs.normal = resource(2);
+    CHECK(!inputs.Valid());
+    inputs.specular = resource(3);
+    CHECK(inputs.Valid());
+    inputs.environment = resource(4);
+    CHECK(!inputs.Valid());
+    float view[8]{};
+    inputs.environmentView = view;
+    CHECK(inputs.Valid());
+
+    Targets targets{1280,800,resource(5)};
+    CHECK(targets.Valid(false));
+    CHECK(!targets.Valid(true));
+    targets.reflection = targets.hdr;
+    CHECK(targets.Valid(false));
+    CHECK(!targets.Valid(true));
+    targets.reflection = resource(6);
+    CHECK(targets.Valid(true));
+    targets.glass = targets.reflection;
+    CHECK(!targets.Valid(true));
+    targets.glass = targets.hdr;
+    CHECK(!targets.Valid(true));
+    targets.glass = resource(7);
+    CHECK(targets.Valid(true));
+    targets.height = 0;
+    CHECK(!targets.Valid(false));
 }
 
 TEST(partial_object_motion_keeps_filtering_but_cannot_validate_a_static_receiver)

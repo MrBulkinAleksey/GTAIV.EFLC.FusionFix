@@ -16,6 +16,7 @@
 #include "renderer/reflector.hpp"
 #include "renderer/frame_pacing.hpp"
 #include "renderer_barriers.hpp"
+#include "renderer_screen.hpp"
 #include "dxrflags.hlsli"
 #include "dxrlightbudget.hpp"
 #include "dxrpipelines.hpp"
@@ -332,22 +333,21 @@ namespace DxrReflections
 
         // True when this list wrote the optional storefront texture.
         bool Execute(ID3D12GraphicsCommandList*& cmd, AsyncFog<FrameSlots>* asyncFog, ID3D12CommandQueue* queue, UINT frameSlot, const DxrScene::Scene& scene,
-            ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* normal,
-            ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
-            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* material, ID3D12Resource* water,
-            ID3D12Resource* environment, const float* environmentView, ID3D12Resource* motion, ID3D12Resource* reactive,
-            uint32_t width, uint32_t height, ID3D12Resource* nativeOutput, ID3D12Resource*& litColor, LogFunction log,
-            const std::array<float,4>& verticalFinish, bool exportReflectionMotion, bool glassHistoryAvailable, bool partialMotion)
+            const RenderScene::DX12::ScreenInputs& inputs, const RenderScene::DX12::Targets& targets,
+            ID3D12Resource*& litColor, LogFunction log)
         {
             pipelinesPending = false;
             wroteMotion = wroteReflection = false;
-            if (failed || !scene.HasTop() || !color || !depth || !normal || !specular || !width || !height)
-                return false;
+            if (failed || !scene.HasTop() || !inputs.Valid()) return false;
             const auto* frame = scene.Frame();
             if (!frame || (frame->Flags & Protocol::ReflectionFlags::Enabled) == 0)
                 return false;
             const bool reflections = (frame->Flags & Protocol::ReflectionFlags::Reflections) != 0;
-            if (!output && (reflections || glass)) return false;
+            if (!targets.Valid(reflections)) return false;
+            const UINT width = targets.width, height = targets.height;
+            auto* const output = targets.reflection;
+            auto* const glass = targets.glass;
+            auto* const nativeOutput = targets.hdr;
 
             try
             {
@@ -391,7 +391,7 @@ namespace DxrReflections
                     (frame->Flags & Protocol::ReflectionFlags::HistoryValid);
                 // Lighting-only configurations share the same maximum render
                 // extent through the normal buffer, including dynamic resolution.
-                const auto capacity = (output ? output : normal)->GetDesc();
+                const auto capacity = (output ? output : inputs.normal)->GetDesc();
                 if (width != activeWidth || height != activeHeight)
                 {
                     hasHistory = false;
@@ -444,7 +444,7 @@ namespace DxrReflections
                     }
                 }
                 const bool traceGlass = glass && psoGlass;
-                if (traceGlass && glassHistoryAvailable && !glassHitDistance && !glassHistoryFailed)
+                if (traceGlass && targets.glassHistoryAvailable && !glassHitDistance && !glassHistoryFailed)
                 {
                     try
                     {
@@ -458,9 +458,9 @@ namespace DxrReflections
                         log("DXR glass tracing every frame without history: %s",ex.what());
                     }
                 }
-                const bool storeGlass = traceGlass && glassHistoryAvailable && glassHitDistance;
+                const bool storeGlass = traceGlass && targets.glassHistoryAvailable && glassHitDistance;
                 namespace F = Protocol::ReflectionFlags;
-                bool traceWater = water && frame->Water && frame->Water != Protocol::WaterFlags::GuideOnly &&
+                bool traceWater = inputs.water && frame->Water && frame->Water != Protocol::WaterFlags::GuideOnly &&
                     !waterFailed && !lightingFailed;
                 bool waterTiles = traceWater && workList && !waterTilesFailed;
                 if (waterTiles)
@@ -633,9 +633,9 @@ namespace DxrReflections
                 cb.renderSize[0] = width;
                 cb.renderSize[1] = height;
                 cb.frame = frame->FrameIndex;
-                if (environment && environmentView &&
-                    Protocol::ScreenGuides::UseEnvironment(frame->Flags, material != nullptr, environmentView[3]))
-                    std::memcpy(cb.environment, environmentView, sizeof(cb.environment));
+                if (inputs.environment && Protocol::ScreenGuides::UseEnvironment(
+                    frame->Flags, inputs.material != nullptr, inputs.environmentView[3]))
+                    std::memcpy(cb.environment, inputs.environmentView, sizeof(cb.environment));
                 if (frame->Tickers.Count) cb.tickers = frame->Tickers;
                 else cb.tickers.LensReplayMask = frame->Tickers.LensReplayMask;
                 cb.waterFlags = lighting && traceWater ? frame->Water : 0u;
@@ -820,11 +820,11 @@ namespace DxrReflections
                 }
                 if (cb.qualityFlags != lastQualityFlags || useMaterials != lastReceiverMaterials)
                     cb.flags &= ~F::HistoryValid;
-                if (!glassColor) cb.flags &= ~F::HasGlassSceneColor;
+                if (!inputs.glassColor) cb.flags &= ~F::HasGlassSceneColor;
                 cb.cacheEpoch = LightingEpoch(*frame, cb.flags, cb.qualityFlags);
                 const bool stableLighting = reuse && cb.cacheEpoch == lastLightingEpoch;
                 if (stableLighting) cb.flags |= 1u << 31;
-                if (!diffuse) cb.flags &= ~Protocol::ReflectionFlags::HasDiffuse;
+                if (!inputs.diffuse) cb.flags &= ~Protocol::ReflectionFlags::HasDiffuse;
                 if (scene.HasEmissive())
                 {
                     cb.flags |= Protocol::ReflectionFlags::HasEmissive;
@@ -848,7 +848,7 @@ namespace DxrReflections
                     extras.changedCoverage, oldGiReservoirs.Get() != nullptr);
                 // Temporal and Filter reuse the ray metadata UAV for motion.
                 // On cuts and in diagnostic views there is no useful motion to export.
-                if (!exportReflectionMotion || frame->Fx.Debug || !(cb.flags & F::HistoryValid))
+                if (!targets.exportReflectionMotion || frame->Fx.Debug || !(cb.flags & F::HistoryValid))
                     cb.flags &= ~F::EnhancedInputs;
                 if (tiled && surfaceLighting && (cb.flags & F::Adaptive) && (cb.flags & F::Emissive) &&
                     (cb.flags & F::HasEmissive) && !frame->Fx.Debug)
@@ -858,7 +858,7 @@ namespace DxrReflections
                 // the colour target still contains the matching frame.
                 if (storeGlass && previousGlass && stableLighting && (cb.flags & F::HistoryValid) && !resetCache)
                     cb.flags |= ReuseGlass;
-                if (!ssr)
+                if (!inputs.ssr)
                     cb.flags &= ~Protocol::ReflectionFlags::HasSsrMask;
                 cb.storefrontRange = Protocol::StorefrontRange;
                 cb.nightEmission = frame->NightEmission;
@@ -1086,8 +1086,8 @@ namespace DxrReflections
                 }
                 // b0 fills 64 KiB. Reserve the top bit for one-frame reuse,
                 // comparing the full hashes before packing the shader keys.
-                const uint32_t receiverGuides = (motion ? HasReceiverMotion : 0u) |
-                    (partialMotion ? PartialReceiverMotion : 0u) | (material ? HasMaterialGuide : 0u);
+                const uint32_t receiverGuides = (inputs.motion ? HasReceiverMotion : 0u) |
+                    (inputs.partialMotion ? PartialReceiverMotion : 0u) | (inputs.material ? HasMaterialGuide : 0u);
                 const bool trackCells = useShortHistory && reuse && (cb.flags & F::DiffuseGI)
                     && CanReuseReceiverLighting(receiverGuides) && !(cb.qualityFlags & DisableLightingReuse);
                 const bool compareCells = trackCells && haveCellKeys && !resetCache && (cb.flags & F::HistoryValid)
@@ -1184,7 +1184,7 @@ namespace DxrReflections
                     }
                 }
                 std::memcpy(frameBytes + WaterBounceOffset, waterBounce, sizeof(waterBounce));
-                std::memcpy(frameBytes + VerticalFinishOffset, verticalFinish.data(), 4 * sizeof(float));
+                std::memcpy(frameBytes + VerticalFinishOffset, inputs.verticalFinish.data(), 4 * sizeof(float));
                 const bool layers = lighting && hasMirrors;
                 if (layers && !layerHistory && !layerHistoryFailed)
                 {
@@ -1340,12 +1340,7 @@ namespace DxrReflections
                     }
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TickerOffset, cells, sizeof(cells));
                 }
-                // Choose one HDR source for all secondary taps. The flag still
-                // distinguishes a real pre-fog capture for panes and lens replay.
-                auto* secondaryColor = (cb.flags & F::HasGlassSceneColor) ? glassColor : color;
-                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr,
-                    secondaryColor, diffuse, material, water, environment, motion, reactive, nativeOutput);
-
+                WriteDescriptors(scene,inputs,targets,cb.flags,traceGlass);
                 if (glass && !traceGlass) ClearOutput(cmd, glass, 7);
                 const auto address = constantBuffer->GetGPUVirtualAddress() + slot * ConstantStride;
                 auto bind = [&](ID3D12GraphicsCommandList* target)
@@ -2650,11 +2645,12 @@ namespace DxrReflections
             }
         }
 
-        void WriteDescriptors(const DxrScene::Scene& scene, ID3D12Resource* color, ID3D12Resource* depth,
-            ID3D12Resource* normal, ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
-            ID3D12Resource* glass, ID3D12Resource* secondaryColor, ID3D12Resource* diffuse, ID3D12Resource* material, ID3D12Resource* water, ID3D12Resource* environment, ID3D12Resource* motion, ID3D12Resource* reactive,
-            ID3D12Resource* nativeOutput)
+        void WriteDescriptors(const DxrScene::Scene& scene, const RenderScene::DX12::ScreenInputs& inputs,
+            const RenderScene::DX12::Targets& targets, uint32_t flags, bool traceGlass)
         {
+            // Use one HDR source for all secondary taps. The flag still
+            // distinguishes a real pre-fog capture for panes and lens replay.
+            auto* secondaryColor = (flags & Protocol::ReflectionFlags::HasGlassSceneColor) ? inputs.glassColor : inputs.color;
             // t0: TLAS
             D3D12_SHADER_RESOURCE_VIEW_DESC tlasSrv{};
             tlasSrv.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
@@ -2699,10 +2695,10 @@ namespace DxrReflections
                 device->CreateShaderResourceView(bt, &bd, CpuHandle(BindlessBase + bi));
             });
             bindlessInitialized[slot] = true;
-            makeTexSrv(1, depth, DXGI_FORMAT_R32_FLOAT);
-            makeTexSrv(2, color, DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexSrv(3, normal, DXGI_FORMAT_B8G8R8A8_UNORM);
-            makeTexSrv(4, specular, DXGI_FORMAT_B8G8R8A8_UNORM);
+            makeTexSrv(1, inputs.depth, DXGI_FORMAT_R32_FLOAT);
+            makeTexSrv(2, inputs.color, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexSrv(3, inputs.normal, DXGI_FORMAT_B8G8R8A8_UNORM);
+            makeTexSrv(4, inputs.specular, DXGI_FORMAT_B8G8R8A8_UNORM);
 
             auto makeRawSrv = [&](UINT slot, ID3D12Resource* res, UINT words)
             {
@@ -2725,14 +2721,14 @@ namespace DxrReflections
             atlas.Texture2DArray.ArraySize = SurfaceAtlas::Count;
             atlas.Texture2DArray.MipLevels = SurfaceAtlas::Levels;
             device->CreateShaderResourceView(scene.SurfaceDetails(),&atlas,CpuHandle(21));
-            makeTexSrv(9, ssr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexSrv(9, inputs.ssr, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(10, secondaryColor, DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexSrv(11, diffuse, DXGI_FORMAT_B8G8R8A8_UNORM);
-            makeTexSrv(12, motion, DXGI_FORMAT_R16G16_FLOAT);
-            makeTexSrv(13, reactive, DXGI_FORMAT_R16_FLOAT);
-            makeTexSrv(14, water, DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexSrv(15, material, DXGI_FORMAT_R16_FLOAT);
-            makeTexSrv(16, environment, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexSrv(11, inputs.diffuse, DXGI_FORMAT_B8G8R8A8_UNORM);
+            makeTexSrv(12, inputs.motion, DXGI_FORMAT_R16G16_FLOAT);
+            makeTexSrv(13, inputs.reactive, DXGI_FORMAT_R16_FLOAT);
+            makeTexSrv(14, inputs.water, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexSrv(15, inputs.material, DXGI_FORMAT_R16_FLOAT);
+            makeTexSrv(16, inputs.environment, DXGI_FORMAT_R16G16B16A16_FLOAT);
 
             auto makeTexUav = [&](UINT slot, ID3D12Resource* res, DXGI_FORMAT fmt)
             {
@@ -2741,7 +2737,7 @@ namespace DxrReflections
                 desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 device->CreateUnorderedAccessView(res, nullptr, &desc, CpuHandle(slot));
             };
-            makeTexUav(UavBase + 0, output == nativeOutput ? nullptr : output, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 0, targets.reflection == targets.hdr ? nullptr : targets.reflection, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 1, reflectionGuide.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             // Resolve parity once for this descriptor page. Classify and
             // Temporal write the destination that Filter reads in this frame.
@@ -2756,10 +2752,10 @@ namespace DxrReflections
             makeTexUav(UavBase + 29, oldFastLighting.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 27, mirrorLayer.Get(), DXGI_FORMAT_R32_UINT);
             makeTexUav(UavBase + 26, glassHitDistance.Get(), DXGI_FORMAT_R32_FLOAT);
-            makeTexUav(UavBase + 7, glass, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 7, traceGlass ? targets.glass : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 8, reflectionMotion.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 9, lightingDelta.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexUav(UavBase + 10, nativeOutput ? nativeOutput : litComposite.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 10, targets.hdr ? targets.hdr : litComposite.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             auto bufferView = [&](UINT index, ID3D12Resource* resource, UINT stride = 4)
             {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
