@@ -734,6 +734,16 @@ DXR_SHARED bool KeepLodSample(DXR_UINT surface, DXR_UINT draw)
     return (surface & 512u) ? !detail : detail;
 }
 
+static DXR_SHARED const float ShadowRayMin = 0.04f;
+
+// Only interior hits can replace a hardware visibility query. Keep the
+// existing near guard for short secondary biases and honor longer ones.
+DXR_SHARED bool InsideShadowSegment(float t, float minT, float limit)
+{
+    float start = minT < ShadowRayMin ? ShadowRayMin : minT;
+    return t > start + 0.015f && t < limit - 0.015f;
+}
+
 // Each hint is one plus a two-bit face index and a 15-bit instance
 // index. The final face of instance 32767 therefore needs bit 17 too.
 // Keep the low halves of both local keys in word zero, the sun and the

@@ -6,12 +6,12 @@ bool FogShadow(float3 p, float3 dir, float limit, inout uint hint)
 {
     if (disabledOptimizations & DisableFogBlockers) return TraceShadowAny(p,dir,limit);
     CountEvent(42);
-    if (OccludesSegment(hint,p,dir,limit))
+    bool building;
+    if (OccludesSegment(hint,p,dir,limit,ShadowRayMin,building))
     {
         CountEvent(43);
         return true;
     }
-    bool building;
     return QueryBlocker(p,dir,limit,building,hint);
 }
 

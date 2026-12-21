@@ -22,26 +22,26 @@ float BlockedPower(float3 origin, float3 target, float power)
 // the sun hint and both high pairs.
 RWTexture2D<uint> shadowBlockers : register(u30);
 
-bool InsideShadowFace(float3 s, float3 e1, float3 e2, float3 q, float3 dir, float det, float limit, out float t)
+bool InsideShadowFace(float3 s, float3 e1, float3 e2, float3 q, float3 dir, float det, float limit, float minT)
 {
     float3 h = cross(s,e1);
     float3 uvT = float3(dot(s,q),dot(h,dir),dot(h,e2))/det;
-    t = uvT.z;
     // Leave grazing rays, shared edges and endpoints to hardware.
-    return all(uvT.xy > 0.01) && uvT.x+uvT.y < 0.99 && uvT.z > 0.055 && uvT.z < limit-0.015;
+    return all(uvT.xy > 0.01) && uvT.x+uvT.y < 0.99 && InsideShadowSegment(uvT.z,minT,limit);
 }
 
 // The key is only a hint. Test a real, currently opaque triangle against
 // this frame's finite segment. Even a reused instance index is safe because
 // both geometry and transform come from the current TLAS metadata.
 bool OccludesSpan(uint key, float3 origin, float3 dir, float limit,
-    bool checkEnd, float3 endOrigin, out bool coversSpan, out float distanceHit)
+    float minT, bool checkEnd, float3 endOrigin, out bool coversSpan, out bool building)
 {
-    distanceHit = limit;
+    building = false;
     coversSpan = false;
     if (!key || (key-1u)/4u >= sceneInstanceCount) return false;
     uint address = ((key-1u)/4u) * MetaStride;
-    uint offset = instanceMeta.Load(address+MetaBlockerInfo) >> 1u;
+    uint info = instanceMeta.Load(address+MetaBlockerInfo);
+    uint offset = info >> 1u;
     if (!offset) return false;
     uint p = (offset + ((key-1u)&3u)*9u) * 4u;
     float3 a = asfloat(surfaceUvs.Load3(p));
@@ -54,18 +54,16 @@ bool OccludesSpan(uint key, float3 origin, float3 dir, float limit,
     float det = dot(e1,q);
     if (det*det < max(1e-10,0.000225*dot(e1,e1)*dot(e2,e2))) return false;
     float3 vertex = mul(m,float4(a,1));
-    if (!InsideShadowFace(origin-vertex,e1,e2,q,dir,det,limit,distanceHit)) return false;
-    float unused;
-    TrackBlocker((key-1u)/4u);
-    if (checkEnd) coversSpan = InsideShadowFace(endOrigin-vertex,e1,e2,q,dir,det,limit,unused);
+    if (!InsideShadowFace(origin-vertex,e1,e2,q,dir,det,limit,minT)) return false;
+    building = (info & 1u) != 0u;
+    if (checkEnd) coversSpan = InsideShadowFace(endOrigin-vertex,e1,e2,q,dir,det,limit,minT);
     return true;
 }
 
-bool OccludesSegment(uint key, float3 origin, float3 dir, float limit)
+bool OccludesSegment(uint key, float3 origin, float3 dir, float limit, float minT, out bool building)
 {
     bool unused;
-    float t;
-    return OccludesSpan(key,origin,dir,limit,false,origin,unused,t);
+    return OccludesSpan(key,origin,dir,limit,minT,false,origin,unused,building);
 }
 
 // The sun has a fixed direction and reach throughout this column. The
@@ -82,6 +80,7 @@ bool FogSunBlocked(float3 p, float3 view, float limit, uint k, uint slices,
         CountEvent(43);
         return true;
     }
+    bool building;
     if (hint)
     {
         uint last = min(k + 3u,slices);
@@ -89,31 +88,29 @@ bool FogSunBlocked(float3 p, float3 view, float limit, uint k, uint slices,
         float endDistance = 96.0 * float(last*last) / float(slices*slices);
         float3 endOrigin = EyePosition() + view * (0.5 * (start + endDistance));
         bool covered;
-        float spanDistance;
-        if (OccludesSpan(hint,p,sunDirection,limit,last > k,endOrigin,covered,spanDistance))
+        if (OccludesSpan(hint,p,sunDirection,limit,ShadowRayMin,last > k,endOrigin,covered,building))
         {
             if (covered) coveredThrough = last;
             CountEvent(43);
             return true;
         }
     }
-    bool building;
     return QueryBlocker(p,sunDirection,limit,building,hint);
 }
 
 bool LocalShadowSegment(inout uint key, float3 origin, float3 dir, float limit, bool allowHint = true)
 {
+    bool building;
     if (allowHint && blockerCount)
     {
         CountEvent(40);
-        if (OccludesSegment(key,origin,dir,limit))
+        if (OccludesSegment(key,origin,dir,limit,ShadowRayMin,building))
         {
             CountEvent(41);
             return true;
         }
     }
     // Share one inline ray query across both modes.
-    bool building;
     return QueryBlocker(origin,dir,limit,building,key);
 }
 
@@ -122,14 +119,10 @@ bool SunShadowSegment(inout uint hint, float3 origin, float3 dir, float limit, o
     // Previous visibility alone never proves a hit here. The jittered sun
     // segment must cross a current opaque face, even after camera motion.
     CountEvent(44);
-    if (hint)
+    if (OccludesSegment(hint,origin,dir,limit,ShadowRayMin,building))
     {
-        if (OccludesSegment(hint, origin, dir, limit))
-        {
-            CountEvent(45);
-            building = (instanceMeta.Load(((hint - 1u) / 4u) * MetaStride + MetaBlockerInfo) & 1u) != 0u;
-            return true;
-        }
+        CountEvent(45);
+        return true;
     }
     // A disoccluded receiver can borrow a wall from the reflection pass.
     // Revalidate against current geometry even for a retained static cluster.
@@ -138,10 +131,12 @@ bool SunShadowSegment(inout uint hint, float3 origin, float3 dir, float limit, o
     if (cluster)
     {
         InterlockedOr(sharedLightGrid[cluster+7u],0u,sharedKey);
-        if (sharedKey != hint && OccludesSegment(sharedKey,origin,dir,limit))
+        // A zero key exits before the metadata and vertex loads even on
+        // shader variants that evaluate both operands of a logical AND.
+        uint candidate = sharedKey != hint ? sharedKey : 0u;
+        if (OccludesSegment(candidate,origin,dir,limit,ShadowRayMin,building))
         {
             CountEvent(45);
-            building = (instanceMeta.Load(((sharedKey-1u)/4u)*MetaStride+MetaBlockerInfo) & 1u) != 0u;
             hint = sharedKey;
             return true;
         }
@@ -152,9 +147,9 @@ bool SunShadowSegment(inout uint hint, float3 origin, float3 dir, float limit, o
     if (useWorld)
     {
         InterlockedOr(sharedLightGrid[worldSlot], 0u, cached);
-        if (cached != hint && cached != sharedKey && OccludesSegment(cached, origin, dir, limit))
+        uint candidate = cached != hint && cached != sharedKey ? cached : 0u;
+        if (OccludesSegment(candidate,origin,dir,limit,ShadowRayMin,building))
         {
-            building = (instanceMeta.Load(((cached-1u)/4u)*MetaStride+MetaBlockerInfo) & 1u) != 0u;
             hint = cached;
             CountEvent(45);
             CountEvent(61);

@@ -693,33 +693,7 @@ float3 InspectHit(HitInfo hit, float3 shaded)
     return shaded;
 }
 
-// Only track the direct lighting of the current primary receiver. Do not
-// propagate a change seen by a probe, fog ray or distant reflection.
-static bool gTrackBlockers = false, gMovingBlocker = false;
-void TrackBlocker(uint id, uint primitiveId = 0u, float2 bary = float2(0,0), bool queryHit = false)
-{
-    if (!gTrackBlockers || gMovingBlocker) return;
-    uint address = id*MetaStride;
-    if (CurrentInstanceMotion(passOptions.w,instanceMeta.Load(address+MetaMotionKind)) != MotionReproject) return;
-    if (queryHit)
-    {
-        uint pose = instanceMeta.Load(address+MetaPoseDeltaOffset);
-        if (pose && !(pose & 0x80000000u))
-        {
-            float3 delta = PreviousPose(float3(0,0,0),pose,primitiveId,bary);
-            if (dot(delta,delta)>1e-8) { gMovingBlocker = true; return; }
-        }
-    }
-    [unroll] for (uint row=0u;row<3u;++row)
-    {
-        float4 old = asfloat(instanceMeta.Load4(address+MetaPrevious+16u*row));
-        float4 current = asfloat(instanceMeta.Load4(address+MetaCurrent+16u*row));
-        float4 delta = old-current;
-        if (dot(delta,delta)>1e-8) gMovingBlocker = true;
-    }
-}
-
-bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, out uint key, float minT = 0.04)
+bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, out uint key, float minT = ShadowRayMin)
 {
     key = 0u;
     building = false;
@@ -757,23 +731,17 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     }
     if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     uint instanceId = masked.CommittedInstanceID();
-    TrackBlocker(instanceId,masked.CommittedPrimitiveIndex(),masked.CommittedTriangleBarycentrics(),true);
     uint info = instanceMeta.Load(instanceId * MetaStride + MetaBlockerInfo);
     building = (info & 1u) != 0u;
     if (info >> 1u) key = 1u + 4u*instanceId + (masked.CommittedPrimitiveIndex() & 3u);
     return true;
 }
 
-bool TraceShadowCaster(float3 origin, float3 dir, float maxDist, out bool building)
-{
-    uint key;
-    return QueryBlocker(origin,dir,maxDist,building,key);
-}
-
 bool TraceShadowAny(float3 origin, float3 dir, float maxDist)
 {
-    bool unused;
-    return TraceShadowCaster(origin, dir, maxDist, unused);
+    bool building;
+    uint key;
+    return QueryBlocker(origin,dir,maxDist,building,key);
 }
 
 #include "dxrradiance.hlsli"

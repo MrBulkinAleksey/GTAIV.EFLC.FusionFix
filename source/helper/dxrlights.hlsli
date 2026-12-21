@@ -308,9 +308,9 @@ uint ClusterOffset(float3 pos)
     return ClusterBase(uint3(cell))+1u;
 }
 
-bool OccludesSegment(uint key, float3 origin, float3 dir, float limit);
+bool OccludesSegment(uint key, float3 origin, float3 dir, float limit, float minT, out bool building);
 
-bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool probePass, float minT = 0.04)
+bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool probePass, float minT = ShadowRayMin)
 {
     if (limit <= minT) return false;
     // Probes may run before the direct queue has populated sharedLightGrid.
@@ -329,7 +329,7 @@ bool SecondaryShadow(float3 origin, float3 dir, float limit, uint kind, bool pro
         InterlockedOr(sharedLightGrid[slot],0u,key);
         // Hints may come from another pass or frame. Test the current
         // transform, opaque face and both endpoints before accepting one.
-        if (OccludesSegment(key,origin,dir,limit))
+        if (OccludesSegment(key,origin,dir,limit,minT,unusedBuilding))
         {
             CountEvent(51);
             return true;
@@ -749,7 +749,7 @@ float3 LightTransmission(float3 origin, float3 direction, float minT, float limi
 // Uniform point on a rectangle, ellipse or lateral cylinder. Colour is
 // the authored total strength, so the uniform area PDF cancels with the
 // reciprocal area in the normalized source. These lights have no hit mesh.
-float3 EditedLight(float3 pos, float3 n, inout uint seed, float minT = 0.04)
+float3 EditedLight(float3 pos, float3 n, inout uint seed, float minT = ShadowRayMin)
 {
     float3 result = 0.0;
     [loop] for (uint j = 0; j < areaCount; ++j)
@@ -903,8 +903,6 @@ float3 SurfaceSkySpecular(float3 normal, float3 viewDir, float hitRoughness, flo
 }
 
 uint CurrentLightIndex(uint oldIndex);
-bool OccludesSpan(uint key, float3 origin, float3 dir, float limit,
-    bool checkEnd, float3 endOrigin, out bool coversSpan, out float distanceHit);
 
 // Clear disc half-angle. The wider overcast lobe approximates diffuse cloud light.
 float SunTangent() { return lerp(0.00465,0.036,saturate(gridOrigin.z)); }

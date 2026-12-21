@@ -2846,6 +2846,19 @@ TEST(scene_cutout_mips_keep_close_details_and_limit_minification)
     CHECK(CutoutLod(std::numeric_limits<float>::quiet_NaN()) == 0.f);
 }
 
+TEST(scene_shadow_hints_stay_inside_the_current_ray_segment)
+{
+    using namespace DxrReflections;
+    CHECK(!InsideShadowSegment(0.054f,0.001f,2.f));
+    CHECK(InsideShadowSegment(0.056f,ShadowRayMin,2.f));
+    CHECK(!InsideShadowSegment(0.08f,0.1f,2.f));
+    CHECK(!InsideShadowSegment(0.114f,0.1f,2.f));
+    CHECK(InsideShadowSegment(0.116f,0.1f,2.f));
+    CHECK(!InsideShadowSegment(1.99f,0.1f,2.f));
+    CHECK(!InsideShadowSegment(0.06f,ShadowRayMin,0.07f));
+    CHECK(!InsideShadowSegment(std::numeric_limits<float>::quiet_NaN(),ShadowRayMin,2.f));
+}
+
 TEST(scene_shadow_hints_retain_all_faces_and_independent_sun_key)
 {
     using namespace DxrReflections;
