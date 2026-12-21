@@ -5015,7 +5015,6 @@ namespace
         namespace Sprites = RenderScene::ReflectionSprites;
         auto& fx = out.Fx;
         const auto frame = FrameHistory::Frame();
-        std::erase_if(spriteDraws,[frame](const auto& d){ return frame-d.frame > 1u; });
         const auto distance2 = [](const float* a, const float* b) {
             float x = a[0]-b[0], y = a[1]-b[1], z = a[2]-b[2];
             return x*x + y*y + z*z;
@@ -5041,45 +5040,57 @@ namespace
             if (Protocol::EmergencySprite(emitter.xyz,lights,{fx.Particle,fx.Particles},flash))
                 Sprites::Add(out,flash,0.f,0.f,0.12f);
         }
-        std::sort(spriteDraws.begin(),spriteDraws.end(),[&](const auto& a, const auto& b) {
-            const auto weight=[&](const auto& s) {
-                return std::abs(s.Opacity)*s.Radius*s.Radius/(1.f+distance2(s.Position,out.EyePosition));
-            };
-            return weight(a.effect)<weight(b.effect);
-        });
-        uint32_t billboardCount = 0;
-        for (auto it = spriteDraws.rbegin(); it != spriteDraws.rend(); ++it)
+        // Keep captured draws and their texture owners in submission order
+        // until Publish finishes. Rank only eligible indices, once per frame.
+        struct RankedSprite { float weight, distanceSquared; size_t index; };
+        static std::vector<RankedSprite> ranked;
+        ranked.clear();
+        ranked.reserve(spriteDraws.capacity());
+        for (size_t i = 0; i < spriteDraws.size(); ++i)
         {
-            const auto& s = it->effect;
-            if (distance2(s.Position,out.EyePosition) > 85.f*85.f) continue;
+            const auto& draw = spriteDraws[i];
+            if (frame - draw.frame > 1u) continue;
+            const auto& s = draw.effect;
+            const float d2 = distance2(s.Position,out.EyePosition);
+            if (!(d2 <= 85.f*85.f)) continue;
+            ranked.push_back({std::abs(s.Opacity)*s.Radius*s.Radius/(1.f+d2),d2,i});
+        }
+        std::sort(ranked.begin(),ranked.end(),[](const RankedSprite& a, const RankedSprite& b) {
+            return a.weight != b.weight ? a.weight > b.weight : a.index < b.index;
+        });
+        const auto covered = [&](const float* position, float radiusSquared, uint32_t count) {
+            for (uint32_t j = 0; j < count; ++j)
+                if (distance2(position,fx.Particle[j].Position) < radiusSquared) return true;
+            return false;
+        };
+        uint32_t billboardCount = 0;
+        for (const auto& entry : ranked)
+        {
+            const auto& draw = spriteDraws[entry.index];
+            const auto& s = draw.effect;
             uint32_t billboard = 0;
             if (link.shared && billboardCount < Protocol::MaxBillboards)
             {
                 const uint32_t idx = billboardCount++;
                 auto& b = link.shared->Billboards[idx];
                 b = s;
-                BindEffectTexture(idx,it->texture);
+                BindEffectTexture(idx,draw.texture);
                 // An RGB-only or one-bit mask would turn soft smoke
                 // into a solid quad. Keep the analytic profile for those.
-                const auto format = it->texture.format;
-                if (it->hasSpriteUV && s.Opacity < 0.f && !(s.Flags & Protocol::BillboardFlags::Multiply) &&
+                const auto format = draw.texture.format;
+                if (draw.hasSpriteUV && s.Opacity < 0.f && !(s.Flags & Protocol::BillboardFlags::Multiply) &&
                     (format == FmtDxt3 || format == FmtDxt5 || format == FmtA8R8G8B8))
                     billboard = idx + 1u;
             }
-            if ((s.Flags & Protocol::BillboardFlags::Triangle) || fx.Particles >= 56 || distance2(s.Position,out.EyePosition) > 60.f*60.f) continue;
-            bool duplicate = false;
-            for (uint32_t j = 0; j < fx.Particles; ++j)
-                duplicate |= distance2(s.Position,fx.Particle[j].Position) < 0.01f*s.Radius*s.Radius;
-            if (!duplicate)
-            {
-                Protocol::Sprite particle{};
-                std::copy_n(s.Position,3,particle.Position);
-                std::copy_n(s.Color,3,particle.Color);
-                particle.Radius = s.Radius;
-                particle.Opacity = s.Opacity;
-                if (Sprites::Add(out,particle,s.Size[0],s.Size[1]))
-                    fx.ParticleShape[fx.Particles-1][3] = float(billboard);
-            }
+            if ((s.Flags & Protocol::BillboardFlags::Triangle) || fx.Particles >= 56 || entry.distanceSquared > 60.f*60.f ||
+                covered(s.Position,0.01f*s.Radius*s.Radius,fx.Particles)) continue;
+            Protocol::Sprite particle{};
+            std::copy_n(s.Position,3,particle.Position);
+            std::copy_n(s.Color,3,particle.Color);
+            particle.Radius = s.Radius;
+            particle.Opacity = s.Opacity;
+            if (Sprites::Add(out,particle,s.Size[0],s.Size[1]))
+                fx.ParticleShape[fx.Particles-1][3] = float(billboard);
         }
         if (link.shared) link.shared->BillboardCount = billboardCount;
         const auto captured = fx.Particles;
@@ -5104,10 +5115,7 @@ namespace
             if (particle)
             {
                 s.Radius = std::clamp(source.mRadius * 0.085f,0.12f,2.4f);
-                bool covered = false;
-                for (uint32_t j = 0; j < captured; ++j)
-                    covered |= distance2(s.Position,fx.Particle[j].Position) < s.Radius*s.Radius;
-                if (covered) continue;
+                if (covered(s.Position,s.Radius*s.Radius,captured)) continue;
                 s.Opacity = 0.42f;
                 Sprites::Add(out,s);
             }
