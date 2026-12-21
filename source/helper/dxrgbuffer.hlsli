@@ -478,10 +478,14 @@ bool ScreenContact(float3 start, float3 dir, float reach, out ScreenHit hit, uin
         float2 uv = clip.xy / clip.w * float2(0.5,-0.5) + 0.5;
         int2 q = int2(floor(uv * float2(renderSize) + jitter));
         if (any(q < 1) || any(q+1 >= int2(renderSize))) return false;
-        bool valid;
-        float3 seen = RelativeWorldAt(q,valid);
-        if (!valid) return false;
-        float gap = dot(worldToClip[3].xyz,seen) - clip.w;
+        // The inverse of the translation-free projection gives 1 / view
+        // depth in W. Only a confirmed crossing needs the other three rows.
+        const float z = depthTex[q];
+        if (!ValidSceneDepth(z)) return false;
+        const float4 tapClip = RasterClip(float2(q) + 0.5,z);
+        const float invDepth = dot(clipToRelativeWorld[3],tapClip);
+        if (!(invDepth > 1e-8) || !isfinite(invDepth)) return false;
+        float gap = rcp(invDepth) - clip.w;
         if (gap <= 0.0)
         {
             float thickness = clamp(0.003*clip.w,0.018,0.065);
@@ -494,7 +498,10 @@ bool ScreenContact(float3 start, float3 dir, float reach, out ScreenHit hit, uin
                 continue;
             }
             if (waterFlags && waterGuide[q].z > 0.0) return false;
-            const float3 n = FacingGBufferNormal(q,seen);
+            // Positive W preserves the sign of the facing test.
+            const float3 incident = mul(clipToRelativeWorld,tapClip).xyz;
+            if (!all(isfinite(incident))) return false;
+            const float3 n = FacingGBufferNormal(q,incident);
             const float facing = -dot(n,dir);
             if (!(facing > 0.15)) return false;
             hit.pixel = uint2(q);

@@ -58,6 +58,30 @@ TEST(perspective_sky_rays_keep_unit_depth_and_ignore_camera_translation)
         }
 }
 
+TEST(screen_contacts_recover_view_depth_from_inverse_projection_w)
+{
+    RS::FrameData frame{};
+    RS::ViewSequence camera;
+    CHECK(camera.Perspective(frame,73,1279.f/799.f,0.05f,800,1308,-902,29,38,-17));
+    const auto& inv = frame.ClipToRelativeWorld;
+    const auto& forward = frame.WorldToClip[3];
+    for (float x : {-0.999f,0.f,0.87f})
+        for (float y : {-0.78f,0.f,0.998f})
+            for (float z : {0.01f,0.5f,0.98f,0.9999f})
+            {
+                auto unproject = [&](int row)
+                {
+                    return inv[row][0]*x + inv[row][1]*y + inv[row][2]*z + inv[row][3];
+                };
+                const float w = unproject(3);
+                CHECK(w > 0.f);
+                const float depth = 1.f / w;
+                float projected = 0.f;
+                for (int i = 0; i < 3; ++i) projected += forward[i] * (unproject(i) / w);
+                CHECK(std::abs(projected - depth) < depth * 1e-5f);
+            }
+}
+
 TEST(distant_sprite_masks_wrap_and_follow_camera_translation)
 {
     RS::FrameData frame{};

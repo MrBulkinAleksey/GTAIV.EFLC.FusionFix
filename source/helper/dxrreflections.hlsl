@@ -464,13 +464,23 @@ float3 ViewRay(float2 uv, out bool valid)
     return valid ? ray : 0.0;
 }
 
+float4 RasterClip(float2 samplePosition, float z)
+{
+    const float2 shifted = samplePosition - jitter;
+    const float2 ndc = float2(shifted.x * (2.0 / float(renderSize.x)) - 1.0, 1.0 - shifted.y * (2.0 / float(renderSize.y)));
+    return float4(ndc, z, 1.0);
+}
+
 // World axes, origin at the current eye. Adding and subtracting the eye before
 // normalizing a near-plane vector quantizes the direction of distant glass rays.
 float4 UnprojectHomogeneous(float2 samplePosition, float z)
 {
-    const float2 shifted = samplePosition - jitter;
-    const float2 ndc = float2(shifted.x * (2.0 / float(renderSize.x)) - 1.0, 1.0 - shifted.y * (2.0 / float(renderSize.y)));
-    return mul(clipToRelativeWorld, float4(ndc, z, 1.0));
+    return mul(clipToRelativeWorld, RasterClip(samplePosition,z));
+}
+
+bool ValidSceneDepth(float z)
+{
+    return z > 0.0 && z < 0.99999;
 }
 
 float3 RelativePosition(float4 relative, out bool valid)
@@ -483,7 +493,7 @@ float3 RelativeWorldAt(int2 pixel, out bool valid)
 {
     pixel = clamp(pixel, int2(0, 0), int2(renderSize) - 1);
     const float z = depthTex[pixel];
-    valid = z > 0.0 && z < 0.99999;
+    valid = ValidSceneDepth(z);
     if (!valid) return 0.0;
     return RelativePosition(UnprojectHomogeneous(float2(pixel) + 0.5, z), valid);
 }
@@ -810,7 +820,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     viewRay.TMax = storefrontRange;
 
     const float depth = depthTex[int2(samplePosition)];
-    if (depth > 0.0 && depth < 0.99999)
+    if (ValidSceneDepth(depth))
     {
         // The near and opaque points share XY and W in clip space.
         const float4 delta = mul(clipToRelativeWorld, float4(0.0,0.0,depth,0.0));
