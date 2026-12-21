@@ -10,10 +10,11 @@ struct ReflectionHistoryTap
 ReflectionHistoryTap ProjectReflectionReceiver(float3 relativePos)
 {
     ReflectionHistoryTap tap = (ReflectionHistoryTap)0;
+    if (!(flags & FlagHistoryValid)) return tap;
     float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
     if (!(prev.w > 0.01)) return tap;
     tap.pixel = PreviousRaster(prev);
-    if ((flags & FlagHistoryValid) && InsidePreviousRaster(tap.pixel))
+    if (InsidePreviousRaster(tap.pixel))
     {
         tap.depth = prev.w;
         int2 p = int2(tap.pixel);
@@ -415,7 +416,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         {
             const float4 old = history.geometry;
             const bool sameSurface = abs(old.z - history.depth) < max(0.08, history.depth * 0.02) && dot(normal, UnpackOctNormal(old.xy)) > 0.94;
-            followEmitter = sameSurface && old.w <= TransientEmission;
+            followEmitter = sameSurface && EmissionHistory(old.w);
             contact = !(qualityFlags & DisableCloseReflection) && sameSurface && old.w > 0.0 && old.w < 1.2 && rough < 0.42;
             stable = sameSurface && !followEmitter && needsVariance;
             [branch] if (stable)
@@ -480,10 +481,10 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     }
     else if (skip != 0 && (flags & FlagHistoryValid))
     {
-        // Fixed checkerboard has no receiver reprojection. Give a known
-        // lens a fresh sample instead of filling it from adjacent bodywork.
+        // Fixed checkerboard has no receiver reprojection. Refresh smoke
+        // and mixed glows as well as lenses before filling from bodywork.
         const float4 old = previousReflectionGeometry[id.xy];
-        followEmitter = old.w < TransientEmission && abs(old.z - viewDepth) < max(0.08, viewDepth * 0.02) &&
+        followEmitter = EmissionHistory(old.w) && abs(old.z - viewDepth) < max(0.08, viewDepth * 0.02) &&
             dot(normal, UnpackOctNormal(old.xy)) > 0.94;
         if (followEmitter) skip = 0;
     }

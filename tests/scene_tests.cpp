@@ -1562,6 +1562,17 @@ TEST(reflection_fill_follows_the_closest_contributing_rigid_hit)
     CHECK(FillMotionDonor(20.f,19.f,21.f,0.f,0.f) == -1);
 }
 
+TEST(reflection_sampling_retraces_untagged_emission_as_well_as_identified_lenses)
+{
+    using namespace DxrReflections;
+    CHECK(EmissionHistory(-2.f)); // mixed layers, particles and reconstructed glow
+    CHECK(EmissionHistory(-3.f));
+    CHECK(EmissionHistory(-1024.f));
+    CHECK(!EmissionHistory(-1.f)); // sky
+    CHECK(!EmissionHistory(0.f));
+    CHECK(!EmissionHistory(0.01f));
+}
+
 TEST(adaptive_reflection_contrast_uses_a_distinct_neighbour_at_the_border)
 {
     using DxrReflections::ContrastNeighbour;

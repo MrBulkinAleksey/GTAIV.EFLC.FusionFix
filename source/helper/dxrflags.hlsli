@@ -347,6 +347,16 @@ DXR_SHARED bool SupportsSharpLayer(float roughness)
     return roughness < 50.5f / 255.0f;
 }
 
+// History W stores distance, -1 for sky, -2 for untagged emission
+// or -(tag+1). Both kinds of emission require a fresh ray. Only a
+// matched source tag can additionally authorize temporal blending.
+static DXR_SHARED const float TransientEmission = -2.0f;
+
+DXR_SHARED bool EmissionHistory(float historyW)
+{
+    return historyW <= TransientEmission;
+}
+
 // Both history and the upscaler follow this virtual point. An emission
 // tag carries source information in place of a rigid displacement.
 DXR_SHARED bool ProjectsMirrorImage(float travel, float roughness, bool emission)

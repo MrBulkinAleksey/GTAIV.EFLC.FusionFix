@@ -329,7 +329,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     const float weight = weights.x * weights.y;
                     if (weight <= 0.0) continue;
                     const float4 old = previousReflectionGeometry[tap];
-                    if ((transientHit ? old.w != expectedTag : old.w <= TransientEmission) || old.z <= 0.0 ||
+                    if ((transientHit ? old.w != expectedTag : EmissionHistory(old.w)) || old.z <= 0.0 ||
                         (!virtualImage && abs(old.z - expectedDepth) > max(0.08,expectedDepth * 0.02)) ||
                         dot(receiverNormal, UnpackOctNormal(old.xy)) < 0.94) continue;
                     if ((old.w > 0.0) != distanceHistory) continue;

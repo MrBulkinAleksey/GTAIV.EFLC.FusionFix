@@ -228,8 +228,6 @@ static const uint FlagAdaptive = 8192u;
 static const uint FlagRoughRays = 16384u;
 static const uint FlagHasDiffuse = 32768u;
 static const uint LightFlagVehicle = 4u;
-// Geometry history W stores distance, -1 for sky, -2 for mixed emission or -(tag+1).
-static const float TransientEmission = -2.0;
 static const uint LightFlagFixedSource = 512u;
 static const uint LightFlagOccludeFill = 1024u;
 static const uint LightFlagAsymmetricBeam = 4096u;
