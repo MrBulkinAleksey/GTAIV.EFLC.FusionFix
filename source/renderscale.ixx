@@ -5,9 +5,9 @@ module;
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <iterator>
 #include <mutex>
 #include <string_view>
-#include <vector>
 
 #include "FusionLog.hpp"
 #include "renderer/ray_budget.hpp"
@@ -79,7 +79,9 @@ namespace
     bool rayTimingRequested = false;
     float configuredRayMs = 3.f;
     RenderScene::RayBudget rayBudget;
-    uint64_t resizeAfter = 0;
+    uint64_t resumeTimingsAt = 0;
+    uint64_t retryResizeAt = 0;
+    uint64_t nextResizeWarning = 0;
     RenderScene::TimingWindow sceneWindow;
     struct Timer
     {
@@ -97,20 +99,28 @@ namespace
     Timer timers[6]{};
     unsigned timerSlot = 0;
     bool timing = false, timerUnsupported = false;
+
+    constexpr std::string_view ScaledTargets[] =
+    {
+        "_DEFERRED_GBUFFER_0_", "_DEFERRED_GBUFFER_1_", "_DEFERRED_GBUFFER_2_", "_DEFERRED_GBUFFER_3_", "_DEFERRED_GBUFFER_1_COPY",
+        "_STENCIL_BUFFER_", "_BACK_ZBUFFER_", "FullScreenCopy",
+    };
+
+    // A resize retires one owning resource per unique target. A texture's
+    // level-zero surface is a borrowed alias, never a second owner.
+    IDirect3DResource9* retiredTargets[std::size(ScaledTargets)]{};
+    size_t retiredCount = 0;
     IDirect3DQuery9* retiredFence = nullptr;
     bool retirementFailed = false;
-    std::vector<IDirect3DTexture9*> RetiredTextures;
-    std::vector<IDirect3DSurface9*> RetiredSurfaces;
 
     void ReleaseRetired()
     {
-        for (auto tex : RetiredTextures) tex->Release();
-        for (auto surf : RetiredSurfaces) surf->Release();
-        RetiredTextures.clear();
-        RetiredSurfaces.clear();
-        if (retiredFence) retiredFence->Release();
-        retiredFence = nullptr;
-        retirementFailed = false;
+        while (retiredCount)
+        {
+            auto& target = retiredTargets[--retiredCount];
+            target->Release();
+            target = nullptr;
+        }
     }
 
     // FullScreenCopy at the screen size, and the targets FullScreenCopy had at the render size. The game
@@ -148,12 +158,6 @@ namespace
     // thread draws too, and both made a full size depth buffer at once; the one written over had no owner left and
     // failed every device reset after it with D3DERR_INVALIDCALL (DD3D80), when the game started at a render scale
     std::mutex FullDepthMutex;
-
-    constexpr std::string_view ScaledTargets[] =
-    {
-        "_DEFERRED_GBUFFER_0_", "_DEFERRED_GBUFFER_1_", "_DEFERRED_GBUFFER_2_", "_DEFERRED_GBUFFER_3_", "_DEFERRED_GBUFFER_1_COPY",
-        "_STENCIL_BUFFER_", "_BACK_ZBUFFER_", "FullScreenCopy",
-    };
 
     // Upscaler Quality: native (DLAA), quality, balanced, performance, ultra performance
     constexpr float QualityScales[] = { 1.0f, 0.667f, 0.58f, 0.5f, 0.333f };
@@ -584,7 +588,7 @@ namespace
     void StartTimer()
     {
         if ((!bDynamic && !adaptiveEffects && !rayTimingRequested) || !targetFps || timerUnsupported || timing ||
-            GetTickCount64() < resizeAfter) return;
+            GetTickCount64() < resumeTimingsAt) return;
         auto device = RageDirect3DDevice9::GetRuntimeDevice();
         if (!device) return;
         timerSlot = (timerSlot + 1) % std::size(timers);
@@ -633,12 +637,24 @@ namespace
     void ResizeSceneTargets(uint32_t w, uint32_t h)
     {
         auto device = RageDirect3DDevice9::GetRuntimeDevice();
-        if (!device || !RenderScale::OnDynamicResize || retiredFence) return;
-        resizeAfter = GetTickCount64() + 1500;
-        DiscardTimings();
+        if (!device || !RenderScale::OnDynamicResize || retiredCount || rage::grcDevice::IsDeviceLost()) return;
+        const auto now = GetTickCount64();
+        auto failed = [&](const char* stage, std::string_view name, HRESULT hr)
+        {
+            // The live scene is unchanged. Keep measuring it for the effect
+            // and ray budgets even if a resize repeatedly fails.
+            retryResizeAt = now + 1500;
+            if (now < nextResizeWarning) return;
+            nextResizeWarning = now + 10000;
+            Log("dynamic: keeping %ux%u, resize to %ux%u failed at %s (%.*s, 0x%08lX)",
+                RenderWidth, RenderHeight, w, h, stage, static_cast<int>(name.size()), name.data(), static_cast<unsigned long>(hr));
+        };
         struct Replacement
         {
+            std::string_view name;
             rage::grcRenderTargetPC* rt{};
+            D3DSURFACE_DESC desc{};
+            bool replacesDepth{};
             IDirect3DTexture9* texture{};
             IDirect3DSurface9* surface{};
             ~Replacement()
@@ -649,47 +665,83 @@ namespace
         };
         Replacement batch[std::size(ScaledTargets)]{};
         size_t count = 0;
+        // Check the entire set before spending VRAM on any replacements.
         for (auto name : ScaledTargets)
         {
             auto rt = rage::grcTextureFactoryPC::GetRTByName(name);
             if (!rt && name == "_DEFERRED_GBUFFER_1_COPY") continue;
-            if (!rt || rt->mWidth != RenderWidth || rt->mHeight != RenderHeight) return;
+            if (!rt || (!rt->mD3DTexture && !rt->mD3DSurface))
+                return failed("target lookup", name, D3DERR_NOTFOUND);
+            if (!IsRenderSize(rt->mWidth, rt->mHeight))
+                return failed("target size", name, D3DERR_INVALIDCALL);
             bool duplicate = false;
             for (size_t j = 0; j < count; ++j) duplicate |= batch[j].rt == rt;
             if (duplicate) continue;
             auto& item = batch[count++];
+            item.name = name;
             item.rt = rt;
-            D3DSURFACE_DESC d{};
-            if (rt->mD3DTexture)
+            auto& d = item.desc;
+            const HRESULT hr = rt->mD3DTexture ? rt->mD3DTexture->GetLevelDesc(0, &d) : rt->mD3DSurface->GetDesc(&d);
+            if (FAILED(hr)) return failed("descriptor", name, hr);
+            if (!IsRenderSize(d.Width, d.Height) || (!rt->mD3DTexture && !(d.Usage & D3DUSAGE_DEPTHSTENCIL)))
+                return failed("descriptor mismatch", name, D3DERR_INVALIDCALL);
+            item.replacesDepth = SceneDepth && rt->mD3DSurface == SceneDepth;
+            if (SceneDepth && rt->mD3DTexture && !rt->mD3DSurface && (d.Usage & D3DUSAGE_DEPTHSTENCIL))
             {
-                if (FAILED(rt->mD3DTexture->GetLevelDesc(0, &d)) ||
-                    FAILED(device->CreateTexture(w, h, 1, d.Usage, d.Format, D3DPOOL_DEFAULT, &item.texture, nullptr)) ||
-                    FAILED(item.texture->GetSurfaceLevel(0, &item.surface))) return;
+                IDirect3DSurface9* level = nullptr;
+                const HRESULT levelHr = rt->mD3DTexture->GetSurfaceLevel(0, &level);
+                if (FAILED(levelHr) || !level) return failed("depth alias", name, FAILED(levelHr) ? levelHr : E_FAIL);
+                item.replacesDepth = level == SceneDepth;
+                level->Release();
             }
-            else if (!rt->mD3DSurface || FAILED(rt->mD3DSurface->GetDesc(&d)) ||
-                FAILED(device->CreateDepthStencilSurface(w, h, d.Format, d.MultiSampleType, d.MultiSampleQuality,
-                    FALSE, &item.surface, nullptr))) return;
         }
-        if (rage::grcDevice::IsDeviceLost() || FAILED(device->CreateQuery(D3DQUERYTYPE_EVENT, &retiredFence))) return;
-        RetiredTextures.reserve(count);
-        RetiredSurfaces.reserve(count);
+        // Reissue the same query only after its previous batch completed.
+        if (!retiredFence)
+        {
+            const HRESULT hr = device->CreateQuery(D3DQUERYTYPE_EVENT, &retiredFence);
+            if (FAILED(hr) || !retiredFence)
+            {
+                retiredFence = nullptr;
+                return failed("CreateQuery", "event", FAILED(hr) ? hr : E_FAIL);
+            }
+        }
+        for (size_t j = 0; j < count; ++j)
+        {
+            auto& item = batch[j];
+            const auto& d = item.desc;
+            HRESULT hr;
+            if (item.rt->mD3DTexture)
+            {
+                hr = device->CreateTexture(w, h, 1, d.Usage, d.Format, D3DPOOL_DEFAULT, &item.texture, nullptr);
+                if (FAILED(hr) || !item.texture) return failed("CreateTexture", item.name, FAILED(hr) ? hr : E_FAIL);
+                hr = item.texture->GetSurfaceLevel(0, &item.surface);
+            }
+            else
+                hr = device->CreateDepthStencilSurface(w, h, d.Format, d.MultiSampleType, d.MultiSampleQuality,
+                    FALSE, &item.surface, nullptr);
+            if (FAILED(hr) || !item.surface) return failed("surface", item.name, FAILED(hr) ? hr : E_FAIL);
+        }
+        if (rage::grcDevice::IsDeviceLost()) return;
+        retryResizeAt = 0;
+        resumeTimingsAt = GetTickCount64() + 1500;
+        DiscardTimings();
         IDirect3DSurface9* resizedDepth = nullptr;
         for (size_t j = 0; j < count; ++j)
         {
             auto& item = batch[j];
             auto rt = item.rt;
-            if (SceneDepth && rt->mD3DSurface == SceneDepth)
+            if (item.replacesDepth)
                 resizedDepth = item.surface;
             if (item.texture)
             {
-                RetiredTextures.push_back(rt->mD3DTexture);
+                retiredTargets[retiredCount++] = rt->mD3DTexture;
                 rt->mD3DTexture = item.texture;
                 item.texture = nullptr;
                 if (rt->mD3DSurface) rt->mD3DSurface = item.surface;
             }
             else
             {
-                RetiredSurfaces.push_back(rt->mD3DSurface);
+                retiredTargets[retiredCount++] = rt->mD3DSurface;
                 rt->mD3DSurface = item.surface;
                 item.surface = nullptr;
             }
@@ -730,13 +782,16 @@ namespace
         RestoreScene();
         PostOutput.Release();
         ReleaseRetired();
+        if (retiredFence) retiredFence->Release();
+        retiredFence = nullptr;
+        retirementFailed = false;
         for (auto& t : timers) t.Release();
         timerUnsupported = timing = bDynamic = false;
         rayBudget.Reset(targetFps);
         rayTimingRequested = false;
         resolution.effectPressure = 0;
         sceneWindow = {};
-        resizeAfter = 0;
+        resumeTimingsAt = retryResizeAt = nextResizeWarning = 0;
         {
             std::lock_guard lock(FullDepthMutex);
             if (FullDepth)
@@ -848,7 +903,7 @@ export namespace RenderScale
         }
         // The 1.5 s delay limits resolution changes, not GPU reclamation.
         // Never poll an unissued query, even after reloading the settings.
-        if (retiredFence && !retirementFailed)
+        if (retiredCount && !retirementFailed)
         {
             const HRESULT result = retiredFence->GetData(nullptr, 0, 0);
             if (result == S_OK)
@@ -866,7 +921,9 @@ export namespace RenderScale
         if (!adjustRays)
             rayBudget.ClearWindow();
         if (!bActive && !adaptiveEffects && !adjustRays) { DiscardTimings(); return; }
-        if (GetTickCount64() < resizeAfter) return;
+        const auto now = GetTickCount64();
+        if (now < resumeTimingsAt) return;
+        const bool canResize = !retiredCount && now >= retryResizeAt;
         static auto antialiasing = FusionFixSettings.GetRef("PREF_ANTIALIASING");
         bool fsr = antialiasing && antialiasing->get() == FusionFixSettings.AntialiasingText.eFSR &&
             Upscaler::MayBeAvailable(Upscaler::Backend::FSR);
@@ -886,10 +943,10 @@ export namespace RenderScale
                     Log("DXR auto scene %.2f ms, DXR %.2f ms (%u/%u samples), target %.2f ms at %d FPS",
                         sceneMs, dxr.Trimmed(), dxr.samples, sceneWindow.samples, rayBudget.targetMs, targetFps);
             }
-            resolution.Update(ratio, adaptiveEffects, bDynamic && !retirementFailed, !retiredFence);
+            resolution.Update(ratio, adaptiveEffects, bDynamic && !retirementFailed, canResize);
             sceneWindow = {};
         }
-        if (!bActive || retiredFence) return;
+        if (!bActive || !canResize) return;
         uint32_t w = MaxRenderWidth, h = MaxRenderHeight;
         if (!w || !h) return;
         if (bDynamic)
