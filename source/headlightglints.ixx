@@ -40,13 +40,6 @@ import screenquad;
 import ssrtrace;
 import postfxpass;
 
-#ifndef SAFE_RELEASE
-#define SAFE_RELEASE(p) { if (p) { (p)->Release(); (p)=NULL; } }
-#endif
-
-using RageDirect3DDevice9::RealDevice;
-using RageDirect3DDevice9::SetTextureBoth;
-using RageDirect3DDevice9::SetSamplerStateBoth;
 using namespace PostFxProfiler;
 using namespace PostFxPass;
 
@@ -145,28 +138,7 @@ export void RenderHeadlightGlints(IDirect3DDevice9* pDevice)
     effect->SetVectorArray(effect->GetParameterByName(nullptr, "vec4LightRight"), right, kLights);
     effect->SetVectorArray(effect->GetParameterByName(nullptr, "vec4LightColour"), colour, kLights);
 
-    // Saved: the textures, sampler states, constants, shaders, render states and geometry the pass sets.
-    static constexpr DWORD kSlots = 3;
-    static constexpr D3DSAMPLERSTATETYPE kSamplerStates[] = { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MAGFILTER,
-                                                               D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER, D3DSAMP_SRGBTEXTURE };
-    IDirect3DBaseTexture9* oldTextures[kSlots] = {};
-    DWORD savedSamplerStates[kSlots][std::size(kSamplerStates)] = {};
-    for (DWORD slot = 0; slot < kSlots; ++slot)
-    {
-        pDevice->GetTexture(slot, &oldTextures[slot]);
-        for (size_t i = 0; i < std::size(kSamplerStates); ++i)
-            pDevice->GetSamplerState(slot, kSamplerStates[i], &savedSamplerStates[slot][i]);
-    }
-    pDevice->GetPixelShaderConstantF(0, savedPSConsts, kPSConstCount);
-    IDirect3DPixelShader9* oldPS = nullptr;
-    IDirect3DVertexShader9* oldVS = nullptr;
-    D3DVIEWPORT9 oldViewport = {};
-    pDevice->GetPixelShader(&oldPS);
-    pDevice->GetVertexShader(&oldVS);
-    SavedVertexInput savedVertexInput(pDevice);
-    pDevice->GetViewport(&oldViewport);
-
-    static constexpr struct { D3DRENDERSTATETYPE state; DWORD value; } kStates[] =
+    static constexpr RenderStateValue kStates[] =
     {
         { D3DRS_ZENABLE, FALSE }, { D3DRS_ZWRITEENABLE, FALSE }, { D3DRS_ALPHATESTENABLE, FALSE }, { D3DRS_STENCILENABLE, FALSE },
         { D3DRS_CULLMODE, D3DCULL_NONE }, { D3DRS_COLORWRITEENABLE, 0x07 }, { D3DRS_SCISSORTESTENABLE, FALSE },
@@ -174,54 +146,14 @@ export void RenderHeadlightGlints(IDirect3DDevice9* pDevice)
         { D3DRS_ALPHABLENDENABLE, TRUE }, { D3DRS_SEPARATEALPHABLENDENABLE, FALSE }, { D3DRS_BLENDOP, D3DBLENDOP_ADD },
         { D3DRS_SRCBLEND, D3DBLEND_ONE }, { D3DRS_DESTBLEND, D3DBLEND_ONE },
     };
-    DWORD savedStates[std::size(kStates)] = {};
-    for (size_t i = 0; i < std::size(kStates); ++i)
-    {
-        pDevice->GetRenderState(kStates[i].state, &savedStates[i]);
-        pDevice->SetRenderState(kStates[i].state, kStates[i].value);
-    }
+    ScreenSpacePass state(pDevice, kStates, 0x07u);
     D3DVIEWPORT9 viewport = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
-    pDevice->SetViewport(&viewport);
-    pDevice->SetVertexShader(nullptr);
-    pDevice->SetFVF(kScreenVertexFVF);
+    if (!state || FAILED(pDevice->SetViewport(&viewport)) || FAILED(pDevice->SetVertexShader(nullptr)))
+        return skip("quad setup failed");
 
-    UINT passes = 0;
-    effect->SetTechnique(effect->GetTechniqueByName("Glints"));
-    effect->Begin(&passes, D3DXFX_DONOTSAVESTATE);
-    effect->BeginPass(0);
-    effect->CommitChanges();
-    IDirect3DBaseTexture9* textures[kSlots] = { depth, R.mNormalRT->mD3DTexture, R.mSpecularRT->mD3DTexture };
-    for (DWORD slot = 0; slot < kSlots; ++slot)
-    {
-        SetTextureBoth(pDevice, slot, textures[slot]);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_SRGBTEXTURE, FALSE);
-    }
-    BindEffectConstantsOnly(pDevice, effect);
-    const ScreenQuad quad = ScreenQuad::Full(width, height);
-    quad.Draw(pDevice);
-    effect->EndPass();
-    effect->End();
+    const FixedSampler inputs[] = { { depth }, { R.mNormalRT->mD3DTexture }, { R.mSpecularRT->mD3DTexture } };
+    if (!DrawFixedSamplerPass(pDevice, effect, effect->GetTechniqueByName("Glints"), inputs, ScreenQuad::Full(width, height)))
+        return skip("draw failed");
     R.szGlintsStatus = "drawn";
     R.nGlintsLastLights = count;
-
-    for (DWORD slot = 0; slot < kSlots; ++slot)
-    {
-        SetTextureBoth(pDevice, slot, oldTextures[slot]);
-        SAFE_RELEASE(oldTextures[slot]);
-        for (size_t i = 0; i < std::size(kSamplerStates); ++i)
-            SetSamplerStateBoth(pDevice, slot, kSamplerStates[i], savedSamplerStates[slot][i]);
-    }
-    pDevice->SetPixelShaderConstantF(0, savedPSConsts, kPSConstCount);
-    for (size_t i = 0; i < std::size(kStates); ++i)
-        pDevice->SetRenderState(kStates[i].state, savedStates[i]);
-    pDevice->SetViewport(&oldViewport);
-    pDevice->SetPixelShader(oldPS);
-    pDevice->SetVertexShader(oldVS);
-    SAFE_RELEASE(oldPS);
-    SAFE_RELEASE(oldVS);
 }

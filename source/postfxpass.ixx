@@ -145,8 +145,6 @@ namespace PostFxPass
             R.sceneHeight == RenderScale::ToRenderHeight(uint32_t(vp->mHeight));
     }
 
-    export float savedPSConsts[kPSConstCount * 4];
-
     // A chain of fullscreen passes shares one snapshot. BindEffectSamplers
     // applies the declared states (including defaults) to the registers
     // used by each shader, so no blanket sampler setup is needed.
