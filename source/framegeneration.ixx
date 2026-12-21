@@ -199,11 +199,17 @@ namespace
         PendingWindow.Schedule(from.QuadPart, static_cast<int64_t>(ms * static_cast<double>(Win32FrameClock::Frequency()) / 1000.0));
     }
 
+    double ScheduledGapMs()
+    {
+        return Win32FrameClock::Milliseconds(PendingWindow.target - GeneratedAt.QuadPart);
+    }
+
     // Statistics of the pacing, logged every few seconds
     struct PacingStats
     {
         uint32_t pairs = 0, late = 0, singles = 0, lateSingles = 0;
-        double frameMs = 0.0, gapMs = 0.0, gapMin = 1e9, gapMax = 0.0, delayMs = 0.0;
+        double frameMs = 0.0, gapMs = 0.0, gapMin = 1e9, gapMax = 0.0;
+        RenderScene::PresentationError error;
 
         int64_t lastRendered = 0;
         uint32_t lastFrame = 0, reverseSamples = 0;
@@ -226,7 +232,6 @@ namespace
         void AddPair(LARGE_INTEGER rendered, bool wasLate)
         {
             const double gap = Ms(GeneratedAt, rendered);
-            const double delay = Win32FrameClock::Milliseconds(PendingWindow.target - GeneratedAt.QuadPart);
             // Both timestamps come from successful Present calls only in
             // deferred mode. Do not join across skipped pairs or cuts.
             if (bDeferredFlow && RenderScene::ConsecutiveFrames(lastFrame, PendingFrame))
@@ -243,7 +248,7 @@ namespace
             late += wasLate;
             frameMs += Cadence.milliseconds;
             gapMs += gap;
-            delayMs += delay;
+            error.Record(gap,ScheduledGapMs());
             gapMin = std::min(gapMin, gap);
             gapMax = std::max(gapMax, gap);
         }
@@ -251,8 +256,9 @@ namespace
         void Report()
         {
             if (pairs)
-                Log("Pacing over %u pairs: frame %.2f ms, rendered frame %.2f ms after the generated one (%.2f..%.2f, aimed at %.2f), %u late",
-                    pairs, frameMs / pairs, gapMs / pairs, gapMin, gapMax, delayMs / pairs, late);
+                Log("Pacing over %u pairs: frame %.2f ms, rendered frame %.2f ms after the generated one (%.2f..%.2f, aimed at %.2f), %u late, absolute error %.2f ms (peak %.2f)",
+                    pairs, frameMs / pairs, gapMs / pairs, gapMin, gapMax, error.targetMs / pairs, late,
+                    error.absoluteMs / pairs, error.peakMs);
             if (singles)
                 Log("Rendered alone in %u waiting frames (%u at frame end)", singles, lateSingles);
             if (reverseSamples)
@@ -317,6 +323,7 @@ namespace
         bool hadGenerated = false;
         bool hadPresent = false;
         bool latePresent = false;
+        double gapTargetMs = 0.0;
         bool issued = false;                        // the frame is over, its results are awaited
     };
     std::array<GpuFrame, 4> GpuFrames;
@@ -460,7 +467,7 @@ namespace
                 g.atMax = std::max(g.atMax, at);
                 UINT64 generated = 0;
                 if (f.hadGenerated && f.generated->GetData(&generated, sizeof(generated), 0) == S_OK)
-                    g.gaps.Record(times.front(),generated,presented,times[f.count-1],frequency,f.latePresent);
+                    g.gaps.Record(times.front(),generated,presented,times[f.count-1],frequency,f.latePresent,f.gapTargetMs);
             }
             if (g.frames >= 300)
             {
@@ -469,8 +476,9 @@ namespace
                     Aim(1), g.presents, g.target / g.frames, DrawsEma);
                 const auto& gaps = g.gaps;
                 if (gaps.samples)
-                    Log("GPU generated to rendered Present: %.2f ms (%.2f..%.2f, %u measured, %u late)",
-                        gaps.totalMs / gaps.samples, gaps.minimumMs, gaps.maximumMs, gaps.samples, gaps.late);
+                    Log("GPU generated to rendered Present: %.2f ms (%.2f..%.2f, %u measured, %u late), aimed at %.2f ms, absolute error %.2f ms (peak %.2f)",
+                        gaps.totalMs / gaps.samples, gaps.minimumMs, gaps.maximumMs, gaps.samples, gaps.late,
+                        gaps.error.targetMs / gaps.samples, gaps.error.absoluteMs / gaps.samples, gaps.error.peakMs);
                 if (gaps.late)
                     Log("GPU generated to late rendered Present: %.2f ms (%u measured)", gaps.lateMs / gaps.late, gaps.late);
                 if (g.exchanges)
@@ -852,6 +860,7 @@ namespace
                 {
                     f.hadPresent = SUCCEEDED(f.presented->Issue(D3DISSUE_END));
                     f.latePresent = late;
+                    if (f.hadGenerated) f.gapTargetMs = ScheduledGapMs();
                 }
             }
             // EndScene can release streams that the game still needs. Only
@@ -1649,13 +1658,15 @@ export namespace FrameGeneration
     // may intervene between input submission and the DXVK output copy.
     void BeforeEvaluate()
     {
-        if (!bGpuRecording || nPacing != 2 || !bDeferredFlow || bInPresent ||
-            GetCurrentThreadId() != RenderThread || DeviceUnavailable()) return;
+        if (!bGpuRecording || !bDeferredFlow || bInPresent || GetCurrentThreadId() != RenderThread) return;
         auto& f = GpuFrames[GpuSlot];
-        if (f.discard || f.evaluate || f.count > MaxCheckpoints - 3) return;
+        // Collect the same exchange timings for logging in every deferred
+        // mode. Only GPU pacing can move a Present to an exchange boundary.
+        if (nPacing != 2 && !(f.diagnostics && (nDebug & Debug::PacingLog))) return;
+        if (f.discard || f.evaluate || f.count > MaxCheckpoints - 3 || DeviceUnavailable()) return;
         auto* device = RageDirect3DDevice9::GetRuntimeDevice();
         if (!device) return;
-        const bool split = Pending && !bSkipPresent && !bRetryAtEnd && !bEndOfFrameOnly &&
+        const bool split = nPacing == 2 && Pending && !bSkipPresent && !bRetryAtEnd && !bEndOfFrameOnly &&
             EvaluateInterval.Separates(Aim(0), Aim(1));
         if (split && Pending.Generated()) PresentWaiting(device, false);
         if (!bGpuRecording || f.discard || DeviceUnavailable()) return;

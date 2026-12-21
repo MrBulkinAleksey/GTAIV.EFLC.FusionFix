@@ -154,15 +154,31 @@ namespace RenderScene
         PresentationIntervals NextReport() const { return {last,visibility}; }
     };
 
+    // Opposite errors cancel in the mean gap. Compare every pair with
+    // its own scheduled interval before aggregating CPU or GPU samples.
+    struct PresentationError
+    {
+        double targetMs = 0.0, absoluteMs = 0.0, peakMs = 0.0;
+
+        void Record(double gap, double target)
+        {
+            const double error = gap < target ? target - gap : gap - target;
+            targetMs += target;
+            absoluteMs += error;
+            if (error > peakMs) peakMs = error;
+        }
+    };
+
     // Both markers must belong to one non-disjoint GPU recording. Keep
     // delayed pairs in the overall mean and expose their contribution.
     struct GpuPresentationGaps
     {
         uint32_t samples = 0, late = 0;
         double totalMs = 0.0, minimumMs = 0.0, maximumMs = 0.0, lateMs = 0.0;
+        PresentationError error;
 
         void Record(uint64_t first, uint64_t generated, uint64_t rendered, uint64_t last,
-            uint64_t frequency, bool atEnd)
+            uint64_t frequency, bool atEnd, double targetMs)
         {
             if (!frequency || first > generated || generated > rendered || rendered > last || first == last) return;
             const double gap = double(rendered - generated) * 1000.0 / double(frequency);
@@ -170,6 +186,7 @@ namespace RenderScene
             if (!samples || gap > maximumMs) maximumMs = gap;
             ++samples;
             totalMs += gap;
+            error.Record(gap,targetMs);
             if (atEnd)
             {
                 ++late;
