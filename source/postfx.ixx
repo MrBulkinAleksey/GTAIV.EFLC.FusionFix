@@ -437,8 +437,10 @@ private:
                 kProfFrameGenerationGenerate, kProfFrameGenerationShow, kProfFrameGenerationPresent,
             };
             const auto i = static_cast<size_t>(part);
+            // Close CPU scopes even if the transfer invalidated DXVK.
+            // ProfilerMark skips GPU queries with a null device.
             if (i < std::size(kSections))
-                ProfilerMark(device, kSections[i], begin);
+                ProfilerMark(Upscaler::IsDxvkDeviceLost() ? nullptr : device, kSections[i], begin);
         };
         DrawCapture::AddObserver(&CaptureDirectionalLight);
         RenderSkip::pBeforeEnvironmentUnlock = &CaptureRayEnvironment;

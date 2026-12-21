@@ -2117,7 +2117,9 @@ namespace
     // ago, the helper answers once its GPU work is submitted. False: nothing can be asked of the helper now.
     bool CollectPending(bool sceneReset = false)
     {
-        if (configuring || draining)
+        // A failed DXVK copy can leave an outstanding Evaluate when
+        // PresentedByGame tries to hide the helper. Update owns shutdown.
+        if (configuring || draining || dxvkBridge.deviceLost)
             return false;
         if (!helper.pending)
             return true;
@@ -2692,10 +2694,12 @@ export namespace Upscaler
         uploadedEnvironmentFrame = submittedInputs && hasEnvironment ? frame.EnvironmentFrame : 0;
         if (!submittedInputs)
         {
-            if (rtActive) dxrRetry.Failed(GetTickCount64());
+            const bool lost = IsDxvkDeviceLost();
+            if (rtActive && !lost) dxrRetry.Failed(GetTickCount64());
             static uint32_t reported = 0;
-            if (Report(reported))
-                Log("The inputs could not be submitted%s", rtActive ? ", retrying without DXR" : "");
+            if (lost || Report(reported))
+                Log("Evaluate frame %llu: input submission failed, signal value %llu%s", frameId + 1, inputValue,
+                    lost ? ", DXVK device lost, retries disabled" : "");
             ScheduleRetry();
             return false;
         }
@@ -2782,8 +2786,10 @@ export namespace Upscaler
             if (!submitted)
             {
                 static uint32_t reported = 0;
-                if (Report(reported))
-                    Log("Evaluate frame %llu: output copy failed, wait value %llu", frameId, outputValue);
+                const bool lost = IsDxvkDeviceLost();
+                if (lost || Report(reported))
+                    Log("Evaluate frame %llu: output copy failed, wait value %llu%s", frameId, outputValue,
+                        lost ? ", DXVK device lost, retries disabled" : "");
             }
             if (Timing::exchange)
             {

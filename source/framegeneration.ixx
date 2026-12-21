@@ -525,6 +525,22 @@ namespace
 
     std::atomic<bool> resetAfterDeviceLoss{ false };
 
+    bool DeviceUnavailable()
+    {
+        return rage::grcDevice::IsDeviceLost() || Upscaler::IsDxvkDeviceLost();
+    }
+
+    // A bridge transfer can detect a lost Vulkan device before the game
+    // starts a D3D9 reset. Drop the whole pair before any fallback draws.
+    bool AbortLostFrame()
+    {
+        if (!DeviceUnavailable()) return false;
+        ResetPacing();
+        bGpuRecording = false;
+        FusionFix::bFrameGenerationPresenting = false;
+        return true;
+    }
+
     bool TargetIdle(const ColorTarget& target)
     {
         return Upscaler::TargetCopiesComplete(target.texture);
@@ -554,7 +570,7 @@ namespace
         const bool releasePresent = !keepPresent && PresentRT;
         const bool releaseHud = mode == Mode::Off && HudLessRT;
         if (!releasePresent && !releaseHud && !GeneratedRT && !SavedRT && !SmallRT && !SmallMemory && !comparisonFailedAt) return;
-        if (bPending || bPendingGenerated || rage::grcDevice::IsDeviceLost()) return;
+        if (bPending || bPendingGenerated || DeviceUnavailable()) return;
 
         bool changed = SavedRT != nullptr;
         SAFE_RELEASE(SavedRT);
@@ -604,7 +620,7 @@ namespace
         const bool save = full && mode == Mode::On;
         // The game resets the device on the main thread while this thread draws: a target made now would be alive at the
         // Reset (DD3D80), and the ones there may be released under it
-        if (!width || !height || rage::grcDevice::IsDeviceLost())
+        if (!width || !height || DeviceUnavailable())
             return false;
         bool eightBit = Upscaler::IsPresentEightBit();
         const bool same = TargetWidth == width && TargetHeight == height && bTargetsEightBit == eightBit;
@@ -845,6 +861,7 @@ namespace
             // A retry uses the same copy. TakeGenerated consumes the fence value.
             const auto result = Upscaler::TakeGenerated(GeneratedRT.texture, pendingSince, false);
             bGeneratedTaken = result == Upscaler::GeneratedResult::Copied;
+            if (!bGeneratedTaken && AbortLostFrame()) return;
             if (ExpirePair(pendingSince)) return;
             if (!bGeneratedTaken)
             {
@@ -896,7 +913,7 @@ namespace
         if (!Cadence.last && !bPending) return;
         ++DrawsThisFrame;
         // The targets and the queries go at the Reset
-        if (rage::grcDevice::IsDeviceLost())
+        if (DeviceUnavailable())
             return;
         if (bGpuRecording && !GpuFrames[GpuSlot].discard && GpuFrames[GpuSlot].count < MaxCheckpoints - 1 &&
             DrawsThisFrame % CheckpointEvery == 0 && !Checkpoint(device, DrawsThisFrame))
@@ -1244,12 +1261,7 @@ namespace
             return;
         // While the device is reset the targets go (onBeforeReset) and none may be made: the frame goes as it is, and the
         // waiting frames, which were in the targets, with them
-        if (rage::grcDevice::IsDeviceLost())
-        {
-            ResetPacing();
-            bGpuRecording = false;
-            return;
-        }
+        if (AbortLostFrame()) return;
         if (!(nDebug & Debug::Similarity) && (SmallRT || SmallMemory || comparisonFailedAt))
             ReleaseComparison();
         if (hudLess && !HDROutput::CaptureMatchesDisplay())
@@ -1264,6 +1276,7 @@ namespace
         {
             bool generate = mode != Mode::Off && hudLess && Upscaler::IsFrameGenerationReady() && !IsMenuActive();
             bPresentedByHelper = PresentThroughHelper(device, generate, !wasHelper);
+            if (!bPresentedByHelper && AbortLostFrame()) return;
             if (bPresentedByHelper)
             {
                 wasHelper = true;
@@ -1325,7 +1338,10 @@ namespace
         // This frame ended before the last one's frames went: they go first, in their order
         bRetryAtEnd = false;
         if (bPendingGenerated || bPending)
+        {
             PresentWaiting(device, true);
+            if (AbortLostFrame()) return;
+        }
         bBackBufferDrawn = false;
 
         // Finish the previous pair before invalidating its generated texture.
@@ -1409,7 +1425,15 @@ namespace
             Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, false);
 
             if (!posted || result == Upscaler::GeneratedResult::Failed)
+            {
+                if (AbortLostFrame())
+                {
+                    Profile(device, Upscaler::ProfilePart::FrameGeneration, false);
+                    backBuffer->Release();
+                    return;
+                }
                 LogOnce(2, "Generate failed, see GTAIV.EFLC.FusionFix.Upscaler.log and GTAIV.EFLC.FusionFix.UpscalerHelper.log");
+            }
             if (fresh && posted && compare && result != Upscaler::GeneratedResult::Failed)
             {
                 if (!CompareGenerated(device, measurePair && taken && !Upscaler::WasGenerateReset()))
@@ -1571,7 +1595,7 @@ export namespace FrameGeneration
     // Render thread, right after the post processing: the back buffer holds the scene without the HUD
     void CaptureHudLess(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer, const D3DSURFACE_DESC& desc)
     {
-        if (!UsesHudLess() || !Upscaler::IsFrameGenerationReady() || !device || !backBuffer || rage::grcDevice::IsDeviceLost())
+        if (!UsesHudLess() || !Upscaler::IsFrameGenerationReady() || !device || !backBuffer || DeviceUnavailable())
             return;
 
         if (!CreateTargets(device, desc, Targets::Capture))
