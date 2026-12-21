@@ -837,7 +837,7 @@ namespace
         // The textures of one pass from the common state to their use, or back
         void Transition(ID3D12GraphicsCommandList* cmd, bool toUse, std::initializer_list<TextureUse> indices)
         {
-            D3D12_RESOURCE_BARRIER barriers[static_cast<size_t>(Protocol::Texture::Count)]{};
+            D3D12_RESOURCE_BARRIER barriers[static_cast<size_t>(Protocol::Texture::Count)];
             UINT count = 0;
             for (auto [index, active] : indices)
             {
@@ -850,6 +850,7 @@ namespace
                 auto use = written ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 auto& barrier = barriers[count++];
                 barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
                 barrier.Transition.pResource = resource;
                 barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                 barrier.Transition.StateBefore = toUse ? D3D12_RESOURCE_STATE_COMMON : use;
@@ -2725,8 +2726,16 @@ namespace
             device.Stamp(cmd);
             shared.Progress = Protocol::EvaluateStage::Lighting;
             const auto reflectionsStart = GetTickCount64();
-            device.Transition(cmd, true, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
-            if (runRtReflections)
+            // Specular stays readable through reflection motion refinement.
+            // PrepareInputs binds the transparency SRV even on a frame without a mask.
+            // Async fog can replace cmd between these two transitions.
+            const auto transitionFrame = [&](bool toUse)
+            {
+                device.Transition(cmd, toUse, { T::Color, T::Depth, T::Motion, T::Output,
+                    { T::Reactive, frame.reactive || inputs.Available() }, { T::RtSpecular, dxrFrame } });
+            };
+            transitionFrame(true);
+            if (dxrFrame)
             {
                 namespace F = RayTracingSceneProtocol::ReflectionFlags;
                 const auto features = rtFrame->Flags;
@@ -2747,12 +2756,10 @@ namespace
                 screen.reactive = frame.reactive ? device.Texture(T::Reactive) : nullptr;
                 RenderScene::DX12::Targets targets{frame.width,frame.height,
                     native ? device.Texture(T::Output) : nullptr,device.Texture(T::RtReflection),glass};
-                // Keep specular readable for motion refinement after Render.
-                // The command list can change during async fog recording.
                 const auto transition = [&](bool toUse)
                 {
                     device.Transition(cmd, toUse, {
-                        T::RtNormal, T::RtReflection, { T::RtSpecular, toUse },
+                        T::RtNormal, T::RtReflection,
                         { T::RtSsr, screen.ssr != nullptr }, { T::RtGlassReflection, glass != nullptr },
                         { T::RtGlassSceneColor, screen.glassColor != nullptr }, { T::RtDiffuse, screen.diffuse != nullptr },
                         { T::RtMaterial, screen.material != nullptr }, { T::RtWater, screen.water != nullptr },
@@ -2772,7 +2779,6 @@ namespace
                 inputs.Dispatch(device, cmd, frame, reflected, false);
                 if (reflected) RenderScene::DX12::TransitionCompute(cmd, false, reflected);
             }
-            if (runRtReflections) device.Transition(cmd, false, { T::RtSpecular });
             device.Stamp(cmd);
             if (logDxrEvaluate) Log("DXR first Evaluate: inputs recorded, starting backend dispatch");
             shared.Progress = Protocol::EvaluateStage::Backend;
@@ -2806,7 +2812,7 @@ namespace
             }
             RenderScene::DX12::TransitionCompute(cmd, false, frame.motion, frame.mask, frame.composition,
                 native ? nullptr : frame.litColor);
-            device.Transition(cmd, false, { T::Color, T::Depth, T::Motion, T::Reactive, T::Output });
+            transitionFrame(false);
 
             if (!evaluated)
             {
