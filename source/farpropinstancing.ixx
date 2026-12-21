@@ -382,10 +382,9 @@ class FarPropInstancing
         {
             cameraFrame = FrameHistory::Frame();
             const auto& camera = FrameHistory::Current();
-            D3DXMATRIX inverse;
-            cameraKnown = camera.Valid && D3DXMatrixInverse(&inverse, nullptr, &camera.View) != nullptr;
+            cameraKnown = camera.Valid;
             if (cameraKnown)
-                cameraPos[0] = inverse._41, cameraPos[1] = inverse._42, cameraPos[2] = inverse._43;
+                std::memcpy(cameraPos, &camera.InverseView._41, sizeof(cameraPos));
         }
         if (!cameraKnown)
             return false;
@@ -1006,9 +1005,9 @@ class FarPropInstancing
     static bool SamplePoint(float distance, float point[3])
     {
         const auto& camera = FrameHistory::Current();
-        D3DXMATRIX inverse;
-        if (!camera.Valid || !D3DXMatrixInverse(&inverse, nullptr, &camera.View))
+        if (!camera.Valid)
             return false;
+        const auto& inverse = camera.InverseView;
         for (float side : { 1.0f, -1.0f })
         {
             const D3DXVECTOR3 p(inverse._41 + side * distance * inverse._31, inverse._42 + side * distance * inverse._32,

@@ -26,6 +26,7 @@ export namespace FrameHistory
         D3DXMATRIX Projection;              // as rendered, jittered with temporal AA
         D3DXMATRIX ViewProjection;          // View * Projection
         D3DXMATRIX ViewProjectionNoJitter;
+        D3DXMATRIX InverseView;
         float JitterPixels[2]{};            // how far the rendered content moved, in pixels (y down)
         float Near = 0.0f;
         float Far = 0.0f;
@@ -44,6 +45,7 @@ namespace FrameHistoryDetail
         from.Projection.To(&to.Projection._11);
         (from.View * from.Projection).To(&to.ViewProjection._11);
         from.ViewProjectionNoJitter.To(&to.ViewProjectionNoJitter._11);
+        from.InverseView.To(&to.InverseView._11);
         to.JitterPixels[0] = from.JitterPixels[0];
         to.JitterPixels[1] = from.JitterPixels[1];
         to.Near = from.Near;
