@@ -671,6 +671,17 @@ namespace
             Sharpen(device, frame.texture, PresentRT.texture, beforeHud.texture, target, paperWhite);
     }
 
+    bool FillFrameBuffer(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer, bool generated,
+                         bool sharpen, const ColorTarget& mask, float paperWhite)
+    {
+        const auto& frame = generated ? GeneratedRT : PresentRT;
+        const bool filled = (sharpen && SharpenFrame(device, frame, backBuffer, mask, paperWhite)) ||
+            CopySurface(device, frame.surface, backBuffer);
+        if (!filled) return false;
+        Mark(device, backBuffer, generated);
+        return true;
+    }
+
     void PresentFrame(IDirect3DDevice9* device, bool late, bool generated);
 
     // Presents a waiting frame, the rendered or the generated one, the game's back buffer kept as it was. late: the next
@@ -695,8 +706,8 @@ namespace
         const auto now = GetTickCount64();
         if (now < reportAfter) return;
         reportAfter = now + 10000;
-        const char* stage = !filled ? "fill" : FAILED(endScene) ? "EndScene" : present != D3D_OK ? "Present" :
-            FAILED(beginScene) ? "BeginScene" : !restored ? "back buffer restore" : "target restore";
+        const char* stage = !filled ? "fill" : FAILED(endScene) ? "EndScene" : FAILED(present) ? "Present" :
+            FAILED(beginScene) ? "BeginScene" : !restored ? "back buffer restore" : !rebound ? "target restore" : "Present";
         Log("Waiting %s frame %u failed at %s (%s), EndScene 0x%08lX, Present 0x%08lX, BeginScene 0x%08lX, restored %d, rebound %d",
             generated ? "generated" : "rendered", PendingFrame, stage, late ? "frame end" : "draw",
             static_cast<unsigned long>(endScene), static_cast<unsigned long>(present), static_cast<unsigned long>(beginScene),
@@ -716,24 +727,18 @@ namespace
             return PresentOutcome::RetryAtEnd;
         }
 
-        const auto& frame = generated ? GeneratedRT : PresentRT;
         const auto& mask = bMaskInGenerated ? GeneratedRT : (HudLessFrame == PendingFrame ? HudLessRT : PresentRT);
-        const bool filled = (bPendingSharpen && SharpenFrame(device, frame, backBuffer, mask, PendingPaperWhite)) ||
-            CopySurface(device, frame.surface, backBuffer);
+        const bool filled = FillFrameBuffer(device, backBuffer, generated, bPendingSharpen, mask, PendingPaperWhite);
         // S_FALSE denotes a skipped call in the diagnostic. Only a
         // successful Present can rotate the game's back buffer.
         HRESULT endScene = S_FALSE, hr = S_FALSE, beginScene = S_FALSE;
         LARGE_INTEGER presentedAt{};
-        if (filled)
-        {
-            Mark(device, backBuffer, generated);
-            presentedAt = Now();
-        }
+        if (filled) presentedAt = Now();
         else LogOnce(5, "A waiting frame could not be put into the back buffer");
 
         // Saving the current scene or filling the back buffer can stall.
         // On expiry restore the game targets without rotating the chain.
-        const bool expired = filled && RenderScene::FrameExpired(pendingSince, presentedAt.QuadPart, Win32FrameClock::Frequency());
+        bool expired = filled && RenderScene::FrameExpired(pendingSince, presentedAt.QuadPart, Win32FrameClock::Frequency());
         if (filled && !expired)
         {
             if (bGpuRecording && GpuFrames[GpuSlot].diagnostics && !late && !generated && GeneratedAt.QuadPart)
@@ -746,7 +751,14 @@ namespace
             if (late) endScene = device->EndScene();
             if (SUCCEEDED(endScene))
             {
-                hr = device->Present(nullptr, nullptr, nullptr, nullptr);
+                // EndScene may flush a backlog. Pair it with BeginScene even
+                // when the wait made this image too old to present.
+                if (late)
+                {
+                    presentedAt = Now();
+                    expired = RenderScene::FrameExpired(pendingSince, presentedAt.QuadPart, Win32FrameClock::Frequency());
+                }
+                if (!expired) hr = device->Present(nullptr, nullptr, nullptr, nullptr);
                 if (late) beginScene = device->BeginScene();
             }
             if (hr != D3D_OK && bGpuRecording && !late && !generated)
@@ -1391,15 +1403,25 @@ namespace
             }
 
             Profile(device, Upscaler::ProfilePart::FrameGenerationShow, true);
+            const auto paperWhite = HDROutput::DisplayPaperWhiteNits();
             bool shown = false;
             if (taken && show && fresh)
             {
-                shown = (sharpen && SharpenFrame(device, GeneratedRT, backBuffer, HudLessRT, HDROutput::DisplayPaperWhiteNits())) ||
-                    CopySurface(device, GeneratedRT.surface, backBuffer);
-                if (shown) Mark(device, backBuffer, true);
-                else LogOnce(12, "Generated frame copy failed, showing the rendered frame once");
+                shown = FillFrameBuffer(device, backBuffer, true, sharpen, HudLessRT, paperWhite);
+                if (!shown) LogOnce(12, "Generated frame copy failed, showing the rendered frame once");
             }
-            if (!waiting && !shown && sharpen)
+            // An immediate copy can stall too. The game will present
+            // this buffer, so put the saved real frame back on expiry.
+            if (shown && paced && ExpirePair(Cadence.last))
+            {
+                shown = false;
+                if (!FillFrameBuffer(device, backBuffer, false, sharpen, HudLessRT, paperWhite))
+                {
+                    retryTargetsAfter = GetTickCount64() + 2000;
+                    LogOnce(18, "Could not restore the rendered frame after a stalled interpolation");
+                }
+            }
+            else if (!waiting && !shown && sharpen)
                 SharpenRendered(device, backBuffer, hudLess);
 
             // The rendered frame waits only if its partner was put in the
@@ -1408,7 +1430,7 @@ namespace
             {
                 bPendingSharpen = sharpen;
                 bMaskInGenerated = false;
-                PendingPaperWhite = HDROutput::DisplayPaperWhiteNits();
+                PendingPaperWhite = paperWhite;
                 PendingFrame = FrameNumber;
                 pendingSince = Cadence.last;
                 bPending = true;
