@@ -328,9 +328,14 @@ uniform float fUseRayReflections; // 1 when RayReflectionsTex holds last frame's
 uniform float3 rayFrameStamp;
 uniform float2 vec2RayReflectionInvSize; // 1 / render size of RayReflectionsTex
 
-bool HasCurrentRayFrame()
+// FXC can evaluate both operands of &&. Keep the stamp read inside
+// the branch so GI, contact shadows and SSR hits need no DXR lookup.
+bool HasCurrentRayFrame(bool needed)
 {
-    return fUseRayReflections > 0.5 && all(tex2Dlod(RayReflectionsTex, float4(0, 0, 0, 0)).rgb == rayFrameStamp);
+    [branch]
+    if (needed && fUseRayReflections > 0.5)
+        return all(tex2Dlod(RayReflectionsTex, float4(0, 0, 0, 0)).rgb == rayFrameStamp);
+    return false;
 }
 
 uniform float2 vec2NoiseOffset;   // pixels, moves where PixelJitter is read every frame while the passes accumulate (FrameHistory::NoiseOffset), 0 otherwise
@@ -1582,7 +1587,7 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     // wherever the helper could not confirm a receiver.
     float4 dxr = 0.0;
     [branch]
-    if (r.a < 0.85 && HasCurrentRayFrame())
+    if (HasCurrentRayFrame(r.a < 0.85))
     {
         float3 C = ReconstructViewPos(vPos, DecodeDepth(rawDepth));
         float nearWeight = 1.0 - smoothstep(35.0, 45.0, length(C));
@@ -1728,7 +1733,7 @@ float4 WaterSample(float2 uv, float2 vPos, bool traceSSR, out float4 guide)
     if (!traceSSR) return 0.0;
     n = (dot(n, C) > 0.0) ? -n : n;
 
-    float4 r = HitColour(TraceHit(C, n, 1.0, 0.0, HasCurrentRayFrame()), fWaterBlur);
+    float4 r = HitColour(TraceHit(C, n, 1.0, 0.0, HasCurrentRayFrame(true)), fWaterBlur);
 
     // DXR fills by SSR confidence, independent of how reflective the water is.
     // Match TraceWater's Fresnel response when replacing the original reflection.
@@ -1911,7 +1916,7 @@ float4 DenoiseSurface(float2 uv, bool unitRadius)
     // On a miss the helper already filtered the reflection. A second blur
     // dilutes narrow lamps into the surrounding vehicle paint.
     [branch]
-    if (fDenoiseSSROnly > 1.5 && confidence <= 0.0 && centre.a > 0.0 && HasCurrentRayFrame())
+    if (HasCurrentRayFrame(fDenoiseSSROnly > 1.5 && confidence <= 0.0 && centre.a > 0.0))
         return centre;
     float2 radius = fDenoiseRadius * vec2InvViewportSize;
 
@@ -2136,7 +2141,7 @@ float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     // Where SSR missed (hitDist <= 0) while DXR reflections are active, the pixel was filled by DXR, which
     // already ran mirror-image temporal reprojection and filtering in the helper: pass it straight through
     // instead of smearing it with surface-reprojected history.
-    if (fTemporalAnySurface <= 0.0 && hitFraction <= 0.0 && HasCurrentRayFrame())
+    if (HasCurrentRayFrame(fTemporalAnySurface <= 0.0 && hitFraction <= 0.0))
         return TemporalResult(current);
 
     float4 m1 = current, m2 = current * current;
