@@ -125,7 +125,10 @@ export void RenderScreenSpaceReflections()
     auto& targets = work.targets;
     work.guideFrame = 0;
     R.bGlassFrameValid = false;
+    R.vehicleGlassRequestFrame = 0;
     const bool enabled = R.SSREnabled() && R.fSSRIntensity > 0.0f;
+    if ((!enabled || !R.bGlassReflections) && (R.vehicleGlass.width || R.vehicleGlass.failedAt))
+        R.ReleaseVehicleGlass();
     if (!enabled && work.layout.size[Layout::Trace].width)
         PrepareScreenTargets<Layout>(nullptr, work, {});
 
@@ -143,6 +146,7 @@ export void RenderScreenSpaceReflections()
     {
         work.historyFrame = 0;
         work.guideFrame = 0;
+        R.vehicleGlassRequestFrame = 0;
         R.bSSRReprojValid = false;
         R.SSRResult = R.TransparentTex();
         if (!R.SSRResult && R.SSRTex && SUCCEEDED(pDevice->ColorFill(R.SSRSurf, nullptr, 0)))
@@ -367,16 +371,17 @@ export void RenderScreenSpaceReflections()
             // Before denoising, its target is free for short paint-to-window rays.
             // A missing replay, camera cut or resize must not reuse stale hits.
             bool glass = false;
-            if (passes > 5 && RenderSkip::glassReplays && vehicleUnits && R.bGlassReflections && R.vehicleGlassTex &&
-                filterSurface && filterTexture && R.vehicleGlassFrame == R.nSSRHistoryFrame &&
+            const bool canTraceGlass = passes > 5 && vehicleUnits && R.bGlassReflections &&
+                h.vehicleGlassTex && h.useVehicleGlass && filterSurface && filterTexture;
+            auto* previousGlass = R.vehicleGlass.targets[0].texture;
+            if (canTraceGlass && RenderSkip::glassReplays && previousGlass && R.vehicleGlassFrame == R.nSSRHistoryFrame &&
                 FrameHistory::CanReproject(R.vehicleGlassFrame))
             {
                 const bool accumulateGlass = temporal && FrameHistory::CanReproject(work.historyFrame);
                 effect->SetFloat(h.fTemporalBlend, accumulateGlass ? R.fSSRTemporalBlend : 0.0f);
-                effect->SetTexture(h.vehicleGlassTex, R.vehicleGlassTex);
-                glass = draw(5, filterSurface);
+                glass = SUCCEEDED(effect->SetTexture(h.vehicleGlassTex, previousGlass)) && draw(5, filterSurface);
             }
-            effect->SetTexture(h.vehicleGlassTex, glass ? filterTexture : nullptr);
+            if (FAILED(effect->SetTexture(h.vehicleGlassTex, glass ? filterTexture : nullptr))) glass = false;
             effect->SetFloat(h.useVehicleGlass, glass ? 1.f : 0.f);
 
             // The march also writes how far its rays went, for the accumulation and the fill's distance gate.
@@ -385,6 +390,7 @@ export void RenderScreenSpaceReflections()
                 distances = draw(0, targets[Layout::Trace].surface, distanceSurf);
             traceOk = distances || draw(0, targets[Layout::Trace].surface);
             temporal = temporal && distances;
+            if (traceOk && canTraceGlass) R.vehicleGlassRequestFrame = FrameHistory::Frame();
             effect->SetTexture(h.vehicleGlassTex, nullptr);
             ProfilerMark(pDevice, kProfSSRTrace, false);
             if (traceOk && rtOn && (half || (targets[Layout::HalfGuide].surface &&

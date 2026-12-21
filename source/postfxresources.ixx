@@ -364,9 +364,14 @@ public:
     IDirect3DSurface9* SSRSurf = nullptr;
     rage::grcRenderTargetPC* SSRHistoryTex = nullptr;
     IDirect3DSurface9* SSRHistorySurf = nullptr;
-    IDirect3DTexture9* vehicleGlassTex = nullptr;
-    IDirect3DSurface9* vehicleGlassSurf = nullptr;
-    uint32_t vehicleGlassFrame = 0;
+    // Only the local screen trace needs a replay of forward glass.
+    PassTargets<1> vehicleGlass;
+    uint32_t vehicleGlassRequestFrame = 0, vehicleGlassFrame = 0;
+    void ReleaseVehicleGlass()
+    {
+        vehicleGlass.Release();
+        vehicleGlassRequestFrame = vehicleGlassFrame = 0;
+    }
     rage::grcRenderTargetPC* RTEnvironmentTex = nullptr;
     IDirect3DSurface9* RTEnvironmentSurf = nullptr;
     uint32_t environmentFrame = 0;

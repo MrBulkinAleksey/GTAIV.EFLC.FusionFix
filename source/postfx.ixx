@@ -241,7 +241,7 @@ private:
     static void ReleaseScreenSpaceTargets()
     {
         auto& R = PostFxResources;
-        if (R.bRTGlassBound)
+        if (R.bGlassBound || R.bRTGlassBound)
             UnbindGlassReflections();
         for (auto* effect : { R.SSREffect, R.AOEffect })
         {
@@ -267,9 +267,7 @@ private:
             SetTextureBoth(pDevice, 11, nullptr);
         }
         R.bGIBound = R.bContactBound = R.bMaterialIdBound = false;
-        SAFE_RELEASE(R.vehicleGlassSurf);
-        SAFE_RELEASE(R.vehicleGlassTex);
-        R.vehicleGlassFrame = 0;
+        R.ReleaseVehicleGlass();
         // Reset must release the default pool. During a render-scale
         // change, keep a busy output until EnsureRayTarget can replace it.
         if (bDeviceLost || Upscaler::TargetCopiesComplete(R.RayWorldTexture())) R.rayWorld.Release();
@@ -527,25 +525,16 @@ private:
         RenderSkip::pVehicleGlassHistory = [](IDirect3DDevice9* real) -> IDirect3DSurface9*
         {
             auto& R = PostFxResources;
-            if (!R.bGlassBound || !R.SSRHistorySurf || !R.SSREffectHandles.vehicleGlassTex) return nullptr;
             const auto frame = FrameHistory::Frame();
-            if (R.vehicleGlassFrame == frame) return R.vehicleGlassSurf;
-            // Allocate only when a marked forward glass draw actually appears.
-            if (!R.vehicleGlassSurf)
-            {
-                D3DSURFACE_DESC desc{};
-                if (FAILED(R.SSRHistorySurf->GetDesc(&desc)) ||
-                    FAILED(real->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,
-                        D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &R.vehicleGlassTex, nullptr))) return nullptr;
-                if (FAILED(R.vehicleGlassTex->GetSurfaceLevel(0, &R.vehicleGlassSurf)))
-                {
-                    SAFE_RELEASE(R.vehicleGlassTex);
-                    return nullptr;
-                }
-            }
-            if (FAILED(real->ColorFill(R.vehicleGlassSurf, nullptr, 0))) return nullptr;
+            if (!frame || R.vehicleGlassRequestFrame != frame || !R.bGlassBound || !R.SSRHistorySurf) return nullptr;
+            auto& target = R.vehicleGlass.targets[0];
+            if (R.vehicleGlassFrame == frame) return target.surface;
+            // Allocate only on the first marked draw, with the same retry
+            // interval as the other screen targets under memory pressure.
+            if (!EnsurePassTargets(real, R.vehicleGlass, R.sceneWidth, R.sceneHeight) ||
+                FAILED(real->ColorFill(target.surface, nullptr, 0))) return nullptr;
             R.vehicleGlassFrame = frame;
-            return R.vehicleGlassSurf;
+            return target.surface;
         };
         RenderSkip::pReflectionHistory = [](bool lens) -> IDirect3DSurface9*
         {
@@ -1850,6 +1839,9 @@ private:
                 const auto grid = work.layout.size[PostFxResource::ReflectionLayout::Trace];
                 log.Printf("SSR intermediates %ux%u, %.2f MiB allocated, retry %d, history frame %u, DXR guide frame %u\n",
                     grid.width, grid.height, double(work.Bytes()) / (1024 * 1024), int(work.failedAt != 0), work.historyFrame, work.guideFrame);
+                log.Printf("Vehicle glass replay %ux%u, %.2f MiB allocated, retry %d, requested frame %u, captured frame %u, draws %u\n",
+                    R.vehicleGlass.width, R.vehicleGlass.height, double(R.vehicleGlass.Bytes()) / (1024 * 1024),
+                    int(R.vehicleGlass.failedAt != 0), R.vehicleGlassRequestFrame, R.vehicleGlassFrame, RenderSkip::glassReplays);
                 auto lightingTargets = [&](const char* name, const auto& group) {
                     const auto grid = group.layout.size[PostFxResource::LightingLayout::Raw];
                     log.Printf("%s %ux%u %s, %.2f MiB allocated, retry %d, history frame %u\n", name, grid.width, grid.height,

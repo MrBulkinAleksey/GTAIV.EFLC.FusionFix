@@ -1070,9 +1070,10 @@ namespace RenderSkip
         if (!target || std::strcmp(target, "FullScreenCopy") != 0) return;
         DWORD zwrite = 0, blend = 0, src = 0, dst = 0, stencil = 0, depthTest = 0;
         if (FAILED(device->GetRenderState(D3DRS_ZWRITEENABLE, &zwrite)) ||
-            FAILED(device->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend)) || (!glass && !blend) ||
-            FAILED(device->GetRenderState(D3DRS_SRCBLEND, &src)) ||
-            FAILED(device->GetRenderState(D3DRS_DESTBLEND, &dst))) return;
+            FAILED(device->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend))) return;
+        // Glass disables blending and stores linear depth in alpha.
+        if (!glass && (!blend || FAILED(device->GetRenderState(D3DRS_SRCBLEND, &src)) ||
+            FAILED(device->GetRenderState(D3DRS_DESTBLEND, &dst)))) return;
         DWORD colourMask = 0, alphaTest = 0, stencilMask = 0;
         float tint[4]{};
         if (glass)
