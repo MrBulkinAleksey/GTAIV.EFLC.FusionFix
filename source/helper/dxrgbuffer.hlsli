@@ -468,9 +468,23 @@ struct ScreenHit
     float facing;
 };
 
+// Project the depth texel itself. The march point can be half a pixel
+// away from its centre, even for an exact intersection. Keep homogeneous
+// coordinates to reuse the inverse depth from the crossing test.
+bool StaticContactSource(uint2 pixel, float3 incident, float invDepth, float maxReactive)
+{
+    float4 previous = mul(relativeWorldToPreviousClip,float4(incident,invDepth));
+    if (!(previous.w > 0.01 * invDepth)) return false;
+    float2 camera = PreviousRaster(previous);
+    if (!InsidePreviousRaster(camera)) return false;
+    float2 receiver = ReceiverRaster(pixel,receiverMotion[pixel]);
+    return InsidePreviousRaster(receiver) && ScreenContactMatches(camera.x,camera.y,receiver.x,receiver.y) &&
+        ReceiverReactivity(pixel) < maxReactive;
+}
+
 // A screen hit needs a continuous front-to-back crossing, a small metric
 // residual and a facing surface. Give ambiguous edges and misses to DXR.
-bool ScreenContact(float3 start, float3 dir, float reach, out ScreenHit hit, uint steps = 8u)
+bool ScreenContact(float3 start, float3 dir, float reach, out ScreenHit hit, uint steps = 8u, float maxReactive = 0.0)
 {
     hit = (ScreenHit)0;
     // A ray is linear in clip space until the perspective divide. Project
@@ -514,6 +528,8 @@ bool ScreenContact(float3 start, float3 dir, float reach, out ScreenHit hit, uin
             const float3 n = FacingGBufferNormal(q,incident);
             const float facing = -dot(n,dir);
             if (!(facing > 0.15)) return false;
+            // The sun blocker variant has no colour or motion dependency.
+            if (maxReactive > 0.0 && !StaticContactSource(uint2(q),incident,invDepth,maxReactive)) return false;
             hit.pixel = uint2(q);
             hit.travel = t;
             hit.facing = saturate(facing);
@@ -531,8 +547,6 @@ bool ScreenContact(float3 start, float3 dir, float reach, out ScreenHit hit, uin
 bool StaticScreenContact(float3 start, float3 dir, float reach, uint steps, float threshold, out ScreenHit hit)
 {
     hit = (ScreenHit)0;
-    if (!(passOptions.w & HasReceiverMotion)) return false;
-    if (!ScreenContact(start,dir,reach,hit,steps)) return false;
-    float2 motion = receiverMotion[hit.pixel] * float2(renderSize);
-    return all(isfinite(motion)) && dot(motion,motion) < 1.0 && ReceiverReactivity(hit.pixel) < threshold;
+    if (!(passOptions.w & HasReceiverMotion) || !(flags & FlagHistoryValid)) return false;
+    return ScreenContact(start,dir,reach,hit,steps,threshold);
 }

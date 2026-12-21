@@ -49,6 +49,19 @@ bool MotionWithinViewport(float x, float y)
     return x > -1.0f && x < 1.0f && y > -1.0f && y < 1.0f;
 }
 
+// Compare projections of the same contact in previous raster pixels.
+// Both include the same jitter, so only motion relative to the camera
+// counts against the one-pixel tolerance.
+#ifdef __cplusplus
+inline constexpr
+#endif
+bool ScreenContactMatches(float cameraX, float cameraY, float receiverX, float receiverY)
+{
+    float dx = receiverX - cameraX;
+    float dy = receiverY - cameraY;
+    return dx * dx + dy * dy < 1.0f;
+}
+
 // Only the glossy end of the range exports reflected motion. Positive
 // confidence is linear in receiver roughness, so the upscaler can recover
 // the finish without sampling the normal and material ID a second time.

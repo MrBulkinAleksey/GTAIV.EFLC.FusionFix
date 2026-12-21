@@ -1197,6 +1197,22 @@ TEST(dxr_motion_ignores_jitter_when_selecting_rays_and_weighting_history)
     CHECK(MotionFromRaster(2.f - shift, 0.9375f, 0.0625f) == 2.f);
 }
 
+TEST(screen_contact_rejects_object_drift_independently_of_camera_motion)
+{
+    using RasterHistory::ScreenContactMatches;
+    for (float pan : {-36.f,0.f,12.f})
+        for (float jitter : {-0.25f,0.f,0.875f})
+        {
+            const float x = 132.5f + pan + jitter, y = 80.5f - pan + jitter;
+            CHECK(ScreenContactMatches(x,y,x,y));
+            CHECK(ScreenContactMatches(x,y,x+0.5f,y-0.5f));
+            CHECK(!ScreenContactMatches(x,y,x+1.f,y));
+            CHECK(!ScreenContactMatches(x,y,x-0.75f,y+0.75f));
+            if (pan != 0.f) CHECK(!ScreenContactMatches(x,y,x-pan,y+pan));
+        }
+    CHECK(!ScreenContactMatches(0.f,0.f,std::numeric_limits<float>::quiet_NaN(),0.f));
+}
+
 TEST(previous_raster_requires_both_the_projection_and_the_jittered_lookup)
 {
     using RasterHistory::InsideHistoryAxis;
