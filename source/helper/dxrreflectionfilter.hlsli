@@ -39,44 +39,36 @@ int2 FillTap(int2 pixel, int2 base, int stride, int i)
     return base + int2(i & 1, i >> 1) * stride;
 }
 
-[numthreads(8, 8, 1)]
-void FillReflection(uint3 id : SV_DispatchThreadID)
+bool FillFromLattice(uint2 coord, int stride, float rough, float viewDepth,
+    bool preserve, float2 normal, out bool sparseNeighbour)
 {
-    if (!RemapTile(id)) return;
-    if (any(id.xy >= renderSize)) return;
-    const float4 request = reflectionMotion[id.xy];
-    const int stride = -int(request.w);
-    if (stride <= 0) return;
-    const float rough = request.x / 255.0;
-    const float viewDepth = request.y;
+    sparseNeighbour = false;
     const float tolerance = max(0.08, 0.02 * viewDepth);
 
     // A checker hole has four equal axial taps. A sparse lattice uses
     // bilinear weights at its four corners. Both read traced pixels only.
-    const int2 base = int2(id.xy) & ~(stride - 1);
-    const float2 f = float2(int2(id.xy) - base) / float(stride);
+    const int2 base = int2(coord) & ~(stride - 1);
+    const float2 f = float2(int2(coord) - base) / float(stride);
     float3 sum = 0.0, sharpSum = 0.0;
     float total = 0.0, hitSum = 0.0, hitWeight = 0.0, best = 0.0;
-    const bool preserve = PreserveFillNormal(rough,qualityFlags);
-    float2 normal = 0.0;
     float3 receiver = 0.0;
-    [branch] if (preserve)
-    {
-        normal = reflectionGuide[id.xy].xy;
-        receiver = UnpackOctNormal(normal);
-    }
+    if (preserve) receiver = UnpackOctNormal(normal);
     bool dynamicTap = false, transientTap = false;
     float4 motionDepth = 0.0;
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
         const int2 corner = int2(i & 1, i >> 1);
-        const int2 tap = FillTap(int2(id.xy),base,stride,i);
+        const int2 tap = FillTap(int2(coord),base,stride,i);
         const float2 weights = lerp(1.0 - f, f, float2(corner));
         const float weight = stride == 1 ? 1.0 : weights.x * weights.y;
         if (weight <= 0.0 || any(tap < 0) || any(tap >= int2(renderSize))) continue;
         const float motionTag = reflectionMotion[tap].w;
-        if (motionTag < 0.0) continue;
+        if (motionTag < 0.0)
+        {
+            sparseNeighbour = sparseNeighbour || motionTag <= -2.0;
+            continue;
+        }
         const float4 value = outputReflection[tap];
         const float4 guide = reflectionGuide[tap];
         const float tapRoughness = GuideRoughness(guide.w);
@@ -99,7 +91,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
             hitWeight += weight;
         }
     }
-    if (total <= 0.0) return;
+    if (total <= 0.0) return false;
     const bool hit = hitWeight * 2.0 >= total;
     // Keep reflectionMotion read-only during Fill. Temporal consumes the
     // selected displacement before replacing this pixel with its geometry.
@@ -108,10 +100,34 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
         const int donor = FillMotionDonor(hitSum / hitWeight,motionDepth.x,motionDepth.y,motionDepth.z,motionDepth.w);
         float4 displacement = 0.0;
         [branch] if (donor >= 0)
-            displacement = reflectionMotion[FillTap(int2(id.xy),base,stride,donor)];
-        currentReflectionGeometry[id.xy] = displacement;
+            displacement = reflectionMotion[FillTap(int2(coord),base,stride,donor)];
+        currentReflectionGeometry[coord] = displacement;
     }
-    StoreFilledReflection(id.xy, rough, viewDepth, normal, hit, hitWeight, hitSum, sum, sharpSum, dynamicTap, transientTap);
+    StoreFilledReflection(coord, rough, viewDepth, normal, hit, hitWeight, hitSum, sum, sharpSum, dynamicTap, transientTap);
+    return true;
+}
+
+[numthreads(8, 8, 1)]
+void FillReflection(uint3 id : SV_DispatchThreadID)
+{
+    if (!RemapTile(id)) return;
+    if (any(id.xy >= renderSize)) return;
+    const float4 request = reflectionMotion[id.xy];
+    const int stride = -int(request.w);
+    if (stride <= 0) return;
+    const float rough = request.x / 255.0;
+    const bool preserve = PreserveFillNormal(rough,qualityFlags);
+    float2 normal = 0.0;
+    [branch] if (preserve) normal = reflectionGuide[id.xy].xy;
+    bool sparseNeighbour;
+    if (FillFromLattice(id.xy,stride,rough,request.y,preserve,normal,sparseNeighbour)) return;
+    // At a rate boundary all four axial rays can be holes themselves.
+    // Retry once with traced diagonals, never with another lane's fill.
+    [branch] if (RetryCheckerFill(id.x,id.y,stride,preserve,sparseNeighbour))
+    {
+        bool ignored;
+        FillFromLattice(id.xy,2,rough,request.y,true,normal,ignored);
+    }
 }
 
 // Only current-frame inputs share a footprint. Reprojected history

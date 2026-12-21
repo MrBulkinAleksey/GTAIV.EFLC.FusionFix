@@ -2156,6 +2156,26 @@ TEST(scene_checker_axial_taps_use_the_opposite_phase)
         }
 }
 
+TEST(checker_recovery_only_uses_diagonal_anchors_at_mixed_rates)
+{
+    using namespace DxrReflections;
+    for (unsigned y = 1; y < 9; ++y)
+        for (unsigned x = 1; x < 9; ++x)
+        {
+            const bool diagonal = RetryCheckerFill(x,y,1,true,true);
+            CHECK(diagonal == (x % 2u == 1u && y % 2u == 1u));
+            CHECK(!RetryCheckerFill(x,y,1,false,true));
+            CHECK(!RetryCheckerFill(x,y,1,true,false));
+            CHECK(!RetryCheckerFill(x,y,2,true,true));
+            CHECK(!RetryCheckerFill(x,y,4,true,true));
+            if (!diagonal) continue;
+            CHECK(CheckerHole(x,y,1u));
+            for (unsigned u : {x-1u,x+1u})
+                for (unsigned v : {y-1u,y+1u})
+                    CHECK((u % 2u == 0u) && (v % 2u == 0u));
+        }
+}
+
 TEST(scene_radiance_rejects_mismatched_colour_and_stamp)
 {
     using namespace DxrReflections;

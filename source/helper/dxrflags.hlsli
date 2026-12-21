@@ -557,6 +557,13 @@ DXR_SHARED bool CheckerHole(DXR_UINT x, DXR_UINT y, DXR_UINT frameId)
     return ((x ^ y ^ frameId) & 1u) != 0u;
 }
 
+// Only odd/odd checker holes have four diagonal 2x2 anchors. Restrict
+// the fallback to mixed sampling rates and a known receiver normal.
+DXR_SHARED bool RetryCheckerFill(DXR_UINT x, DXR_UINT y, int stride, bool preserve, bool sparseNeighbour)
+{
+    return stride == 1 && (x & y & 1u) != 0u && preserve && sparseNeighbour;
+}
+
 // Two words per rotating lighting owner. Never compare TLAS indices
 // across frames. The material slot is the resident base texture, if any.
 DXR_SHARED DXR_UINT ReceiverCells(DXR_UINT width, DXR_UINT height)
