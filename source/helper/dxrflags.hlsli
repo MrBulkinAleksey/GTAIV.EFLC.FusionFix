@@ -193,6 +193,15 @@ static DXR_SHARED const float GiBounceLimit = GiIncidentLimit * GiBounceGain;
 static DXR_SHARED const float GiPeakWeight = 0.5f;
 static DXR_SHARED const float MaxGiBouncePeak = GiBounceLimit / GiPeakWeight;
 
+static DXR_SHARED const float GiTailConfidence = 0.8f;
+
+// Subtracting a nonnegative probe estimate cannot raise the peak.
+// Keep the exact threshold for both the upper bound and the final detail.
+DXR_SHARED bool GiTailContributes(float peak, float gain)
+{
+    return peak * gain >= 0.0005f;
+}
+
 // Squared RGB cosine preserves exposure changes within one material.
 // Near black the colour direction is unreliable. Blend back to depth-only
 // filtering when either squared length falls below the noise floor.

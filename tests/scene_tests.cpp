@@ -1755,6 +1755,21 @@ TEST(reflection_filter_loads_the_entire_kernel_for_each_spatial_lane)
         }
 }
 
+TEST(gi_tail_can_skip_probe_reads_below_the_detail_threshold)
+{
+    using DxrReflections::GiTailContributes;
+    CHECK(GiTailContributes(0.0005f,1.f));
+    CHECK(!GiTailContributes(0.00049f,1.f));
+    for (float gain : {0.001f,0.01f,0.05f})
+        for (float local : {0.f,0.001f,0.01f,0.02f,0.1f,1.5f})
+            for (float estimate : {0.f,0.001f,0.1f,2.f})
+            {
+                const float detail = local > estimate ? local - estimate : 0.f;
+                const bool accepted = GiTailContributes(local,gain) && GiTailContributes(detail,gain);
+                CHECK(accepted == (detail * gain >= 0.0005f));
+            }
+}
+
 TEST(gi_screen_filter_preserves_colour_boundaries_and_accepts_changes_in_brightness)
 {
     using DxrReflections::GiChromaWeight;

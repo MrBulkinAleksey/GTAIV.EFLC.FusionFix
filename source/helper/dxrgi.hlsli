@@ -99,8 +99,9 @@ void ExtendGi(inout GiPath path, HitInfo hit, uint seed, inout uint tailStamp)
     float3 pos = ray.Origin + ray.Direction*d;
     float3 light;
     float confidence;
-    bool seen = ScreenLightAt(pos,EyePosition(),0.05,false,false,light,confidence,ScreenFilterDiffuse);
-    if (!seen || confidence < 0.8)
+    bool seen = ScreenLightAt(pos,EyePosition(),0.05,false,false,light,confidence,
+        ScreenFilterDiffuse,useProbes ? 0.0 : GiTailConfidence);
+    if (!seen || confidence < GiTailConfidence)
     {
         if (!useProbes) return;
         // A hidden second wall can return light from the last completed
@@ -112,11 +113,13 @@ void ExtendGi(inout GiPath path, HitInfo hit, uint seed, inout uint tailStamp)
     }
     // Add only local detail above the probe estimate. Clamp it before
     // adding it to the reservoir's proposal energy.
-    float3 local = LimitGiRadiance(light,GiIncidentLimit)*saturate(hit.albedo);
-    float3 estimate = CachedBounce(path.position,hit.worldNormal)*saturate(hit.albedo);
-    float gain = 0.16 * GiBounceGain / ((1.0+0.08*hit.t*hit.t)*(1.0+0.1*d*d));
-    float3 detail = max(0.0,local-estimate);
-    if (RadiancePeak(detail)*gain < 0.0005) return;
+    const float3 albedo = saturate(hit.albedo);
+    const float3 local = LimitGiRadiance(light,GiIncidentLimit)*albedo;
+    const float gain = 0.16 * GiBounceGain / ((1.0+0.08*hit.t*hit.t)*(1.0+0.1*d*d));
+    [branch] if (!GiTailContributes(RadiancePeak(local),gain)) return;
+    const float3 estimate = CachedBounce(path.position,hit.worldNormal)*albedo;
+    const float3 detail = max(0.0,local-estimate);
+    if (!GiTailContributes(RadiancePeak(detail),gain)) return;
     path.radiance = LimitGiRadiance(max(0.0,path.radiance + gain*detail),GiBounceLimit);
     path.tail = index | (uint(round(d*32.0)) << 8u);
     tailStamp = GiTailStamp(ray,path.tail);

@@ -10,7 +10,7 @@ static const uint ScreenFilterPaint = 1u;
 static const uint ScreenFilterDiffuse = 2u;
 
 bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker,
-    out float3 light, out float confidence, uint filterMode = ScreenFilterDefault)
+    out float3 light, out float confidence, uint filterMode = ScreenFilterDefault, float minimumConfidence = 0.0)
 {
     const bool paintHit = filterMode == ScreenFilterPaint;
     light = 0.0;
@@ -40,6 +40,9 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
 
     const float edge = 1.0 - max(abs(ndc.x), abs(ndc.y));
     confidence = (1.0 - smoothstep(tolerance * 0.5, tolerance, mismatch)) * smoothstep(0.0, storefront ? 0.06 : 0.04, edge);
+    // A diffuse extension without a probe fallback discards unreliable
+    // hits. Reject them before loading and filtering the HDR neighbourhood.
+    [branch] if (minimumConfidence > 0.0 && confidence < minimumConfidence) return false;
     // History may lack the late ticker replay. Use the current HDR
     // image only on the depth-tested backing. Do not cache moving letters or
     // smear their one-pixel strokes with the normal rough-surface prefilter.
