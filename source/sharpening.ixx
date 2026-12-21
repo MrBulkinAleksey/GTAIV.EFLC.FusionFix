@@ -149,7 +149,7 @@ export bool SharpenShownFrame(IDirect3DDevice9* device, IDirect3DTexture9* frame
     }
     device->SetPixelShaderConstantF(200, peak, 1);
     device->SetPixelShaderConstantF(201, masked, 1);
-    device->SetPixelShader(R.CASMasked_PS);
+    device->SetPixelShader(frame == present && R.CASRendered_PS ? R.CASRendered_PS : R.CASMasked_PS);
     device->SetVertexShader(nullptr);
     device->SetFVF(kScreenVertexFVF);
     const ScreenQuad quad = ScreenQuad::Full(w, h);

@@ -81,6 +81,7 @@ import postfxprofiler;
 #define IDR_SMAA_NeighborhoodBlendingVS_compiled 2107
 #define IDR_CAS_PS_compiled                      2137
 #define IDR_CASMasked_PS_compiled                2138
+#define IDR_CASRendered_PS_compiled              2139
 
 #ifndef SAFE_RELEASE
 #define SAFE_RELEASE(p) { if (p) { (p)->Release(); (p)=NULL; } }
@@ -250,6 +251,7 @@ public:
     IDirect3DPixelShader9* FxaaPS = nullptr;
     IDirect3DPixelShader9* CAS_PS = nullptr; // Sharpening
     IDirect3DPixelShader9* CASMasked_PS = nullptr; // Sharpening of the shown frames with frame generation
+    IDirect3DPixelShader9* CASRendered_PS = nullptr; // Scene and Present share a texture
 
     IDirect3DPixelShader9* SSDraw_PS = nullptr;
     IDirect3DPixelShader9* SSAdd_PS = nullptr;
@@ -1639,29 +1641,22 @@ public:
             SAFE_RELEASE(ppConstantTable);
         }
 
-        if (!CAS_PS && !loadCompiledShader(IDR_CAS_PS_compiled, CAS_PS))
+        auto loadCas = [&](int id, const char* entry, IDirect3DPixelShader9*& shader)
         {
-            if (D3DXCompileShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_CAS), NULL, NULL, "ApplyCAS", "ps_3_0", 0, &bf1, &bf2, &ppConstantTable) == S_OK)
+            if (shader || loadCompiledShader(id, shader)) return;
+            if (D3DXCompileShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_CAS), NULL, NULL, entry, "ps_3_0", 0,
+                &bf1, &bf2, &ppConstantTable) == S_OK)
             {
-                if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &CAS_PS) != S_OK || !CAS_PS)
-                    SAFE_RELEASE(CAS_PS);
+                if (FAILED(pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &shader)))
+                    SAFE_RELEASE(shader);
             }
             SAFE_RELEASE(bf1);
             SAFE_RELEASE(bf2);
             SAFE_RELEASE(ppConstantTable);
-        }
-
-        if (!CASMasked_PS && !loadCompiledShader(IDR_CASMasked_PS_compiled, CASMasked_PS))
-        {
-            if (D3DXCompileShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_CAS), NULL, NULL, "ApplyCASMasked", "ps_3_0", 0, &bf1, &bf2, &ppConstantTable) == S_OK)
-            {
-                if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &CASMasked_PS) != S_OK || !CASMasked_PS)
-                    SAFE_RELEASE(CASMasked_PS);
-            }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-            SAFE_RELEASE(ppConstantTable);
-        }
+        };
+        loadCas(IDR_CAS_PS_compiled, "ApplyCAS", CAS_PS);
+        loadCas(IDR_CASMasked_PS_compiled, "ApplyCASMasked", CASMasked_PS);
+        loadCas(IDR_CASRendered_PS_compiled, "ApplyCASRendered", CASRendered_PS);
 
         if (!SMAA_EdgeDetection && !loadCompiledShader(IDR_SMAA_EdgeDetection_compiled, SMAA_EdgeDetection))
         {
