@@ -18,10 +18,15 @@ module;
 #include <filesystem>
 #include <vector>
 #include <type_traits>
+#include <memory>
+#include <new>
+#include <io.h>
+#include <cwchar>
 #include <string_view>
 #include <unordered_map>
 #include "FusionLog.hpp"
 #include "renderer/screen_targets.hpp"
+#include "renderer/effect_cache.hpp"
 
 export module postfxresources;
 
@@ -1455,62 +1460,57 @@ public:
         if (!source || !sourceSize)
             return D3DXCreateEffectFromResourceW(pDevice, hm, MAKEINTRESOURCEW(resource), defines, nullptr, flags | createFlags, nullptr, effect, errors);
 
-        auto fnv = [](uint64_t h, const void* data, size_t size)
-        {
-            for (size_t i = 0; i < size; ++i)
-                h = (h ^ static_cast<const uint8_t*>(data)[i]) * 0x100000001B3ull;
-            return h;
-        };
-        const uint64_t sourceHash = fnv(0xCBF29CE484222325ull, source, sourceSize);
-        uint64_t defineHash = fnv(0xCBF29CE484222325ull, &flags, sizeof(flags));
+        namespace Cache = RenderScene::EffectCache;
+        const uint64_t sourceHash = Cache::Hash(source, sourceSize);
+        uint64_t defineHash = Cache::Hash(&flags, sizeof(flags));
         for (auto d = defines; d && d->Name; ++d)
         {
             const char* value = d->Definition ? d->Definition : "";
-            defineHash = fnv(defineHash, d->Name, strlen(d->Name) + 1);
-            defineHash = fnv(defineHash, value, strlen(value) + 1);
+            defineHash = Cache::Hash(d->Name, strlen(d->Name) + 1, defineHash);
+            defineHash = Cache::Hash(value, strlen(value) + 1, defineHash);
         }
 
         std::error_code ec;
         const auto directory = FusionLog::Directory() / L"FusionFixShaderCache";
-        char sourceTag[24];
-        sprintf_s(sourceTag, "%016llX", sourceHash);
-        char fileName[128];
-        sprintf_s(fileName, "%s_%s_%016llX.fxo", name, sourceTag, defineHash);
-        const auto path = directory / fileName;
+        const std::wstring prefix = std::filesystem::path(name).wstring() + L"_";
+        wchar_t sourceTag[17], variant[17];
+        std::swprintf(sourceTag, std::size(sourceTag), L"%016llX", sourceHash);
+        std::swprintf(variant, std::size(variant), L"%016llX", defineHash);
+        const auto path = directory / (prefix + sourceTag + L"_" + variant + L".fxcache");
 
         if (FILE* file = nullptr; !_wfopen_s(&file, path.c_str(), L"rb") && file)
         {
-            std::vector<uint8_t> compiled;
-            fseek(file, 0, SEEK_END);
-            const long size = ftell(file);
-            fseek(file, 0, SEEK_SET);
-            if (size > 0)
-            {
-                compiled.resize(size_t(size));
-                if (fread(compiled.data(), 1, compiled.size(), file) != compiled.size())
-                    compiled.clear();
-            }
+            Cache::Header header{};
+            std::unique_ptr<uint8_t[]> bytes;
+            const auto length = _filelengthi64(_fileno(file));
+            if (length > 0 && fread(&header, sizeof(header), 1, file) == 1 &&
+                header.Matches(sourceHash, defineHash, uint64_t(length)))
+                bytes.reset(new (std::nothrow) uint8_t[header.bytes]);
+            const bool valid = bytes && fread(bytes.get(), 1, header.bytes, file) == header.bytes &&
+                               Cache::Hash(bytes.get(), header.bytes) == header.checksum;
             fclose(file);
-            if (!compiled.empty() &&
-                D3DXCreateEffect(pDevice, compiled.data(), UINT(compiled.size()), nullptr, nullptr, createFlags, nullptr, effect, nullptr) == S_OK)
+            if (valid && D3DXCreateEffect(pDevice, bytes.get(), header.bytes, nullptr, nullptr, createFlags,
+                                          nullptr, effect, nullptr) == S_OK && *effect)
             {
                 FusionLog::Write("PostFx", "Shaders", "%s: from the cache in %.0f ms", name, elapsedMs());
                 return S_OK;
             }
-            FusionLog::Write("PostFx", "Shaders", "%s: the cached file did not load, compiling again", name);
-            std::filesystem::remove(path, ec);
+            SAFE_RELEASE(*effect);
+            FusionLog::Write("PostFx", "Shaders", "%s cache %s, recompiling", name,
+                             valid ? "rejected by D3DX" : "incomplete or invalid");
         }
 
+        FusionLog::Write("PostFx", "Shaders", "Compiling %s (%lu bytes)", name, sourceSize);
         ID3DXEffectCompiler* compiler = nullptr;
         ID3DXBuffer* compiled = nullptr;
         HRESULT hr = D3DXCreateEffectCompiler(static_cast<LPCSTR>(source), UINT(sourceSize), defines, nullptr, flags, &compiler, errors);
-        if (hr == S_OK)
+        if (hr == S_OK && compiler)
         {
             if (errors)
                 SAFE_RELEASE(*errors);
             hr = compiler->CompileEffect(flags, &compiled, errors);
-            compiler->Release();
         }
+        SAFE_RELEASE(compiler);
         if (hr != S_OK || !compiled)
         {
             SAFE_RELEASE(compiled);
@@ -1520,27 +1520,34 @@ public:
         const double compileMs = elapsedMs();
 
         hr = D3DXCreateEffect(pDevice, compiled->GetBufferPointer(), compiled->GetBufferSize(), nullptr, nullptr, createFlags, nullptr, effect, nullptr);
+        if (hr == S_OK && !*effect) hr = E_FAIL;
         if (hr == S_OK)
         {
-            const std::string prefix = std::string(name) + "_";
-            for (auto& entry : std::filesystem::directory_iterator(directory, ec))
-            {
-                const auto other = entry.path().filename().string();
-                if (other.starts_with(prefix) && other.compare(prefix.size(), 16, sourceTag) != 0)
-                    std::filesystem::remove(entry.path(), ec);
-            }
             std::filesystem::create_directories(directory, ec);
             auto temp = path;
-            temp += L".tmp";
+            temp += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+            const auto size = compiled->GetBufferSize();
+            const auto* data = compiled->GetBufferPointer();
             bool written = false;
-            if (FILE* file = nullptr; !_wfopen_s(&file, temp.c_str(), L"wb") && file)
+            if (FILE* file = nullptr; size && size <= Cache::MaxBytes && !_wfopen_s(&file, temp.c_str(), L"wb") && file)
             {
-                written = fwrite(compiled->GetBufferPointer(), 1, compiled->GetBufferSize(), file) == compiled->GetBufferSize();
+                const Cache::Header header{ 1, uint32_t(size), sourceHash, defineHash, Cache::Hash(data, size) };
+                written = fwrite(&header, sizeof(header), 1, file) == 1 && fwrite(data, 1, size, file) == size;
                 written = fclose(file) == 0 && written;
+                written = written && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+                if (!written) std::filesystem::remove(temp, ec);
             }
-            written = written && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
-            if (!written)
-                std::filesystem::remove(temp, ec);
+            if (written)
+            {
+                std::filesystem::directory_iterator it(directory, ec), end;
+                for (; !ec && it != end; it.increment(ec))
+                {
+                    if (!Cache::Obsolete(it->path().filename().native(), prefix, sourceTag)) continue;
+                    std::error_code ignored;
+                    if (std::filesystem::is_regular_file(it->symlink_status(ignored)))
+                        std::filesystem::remove(it->path(), ignored);
+                }
+            }
             FusionLog::Write("PostFx", "Shaders", "%s: compiled in %.0f ms, %s", name, compileMs, written ? "cached" : "NOT cached, writing failed");
         }
         else

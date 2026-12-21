@@ -11,6 +11,7 @@
 #include "renderer/residency.hpp"
 #include "renderer/reflector.hpp"
 #include "renderer/screen_targets.hpp"
+#include "renderer/effect_cache.hpp"
 #include "renderer/irradiance_grid.hpp"
 #include "helper/effectstudy.hpp"
 #include "helper/lightingstudy.hpp"
@@ -37,6 +38,41 @@
 #endif
 
 namespace RS = RenderScene;
+
+TEST(effect_cache_checks_lengths_source_options_and_payload)
+{
+    namespace Cache = RS::EffectCache;
+    const char data[] = "bytecode";
+    Cache::Header header{ 1, sizeof(data), 42, 17, Cache::Hash(data, sizeof(data)) };
+    constexpr auto bytes = sizeof(header) + sizeof(data);
+    CHECK(header.Matches(42, 17, bytes));
+    CHECK(!header.Matches(41, 17, bytes));
+    CHECK(!header.Matches(42, 16, bytes));
+    CHECK(!header.Matches(42, 17, bytes - 1));
+    CHECK(!header.Matches(42, 17, bytes + 1));
+    CHECK(header.checksum != Cache::Hash("bytec0de", sizeof(data)));
+    header.version = 2;
+    CHECK(!header.Matches(42, 17, bytes));
+    header.version = 1;
+    header.bytes = 0;
+    CHECK(!header.Matches(42, 17, sizeof(header)));
+    header.bytes = Cache::MaxBytes + 1;
+    CHECK(!header.Matches(42, 17, sizeof(header) + header.bytes));
+}
+
+TEST(effect_cache_preserves_other_variants_and_unrelated_files)
+{
+    auto stale = [](std::wstring_view file) {
+        return RS::EffectCache::Obsolete(file, L"SSR_", L"0123456789ABCDEF");
+    };
+    CHECK(stale(L"SSR_1111111111111111_0000000000000000.fxcache"));
+    CHECK(stale(L"SSR_1111111111111111_0000000000000000.fxo"));
+    CHECK(!stale(L"SSR_0123456789ABCDEF_1111111111111111.fxcache"));
+    CHECK(!stale(L"AO_1111111111111111_0000000000000000.fxcache"));
+    CHECK(!stale(L"SSR_1111111111111111_0000000000000000.fxcache.4.tmp"));
+    CHECK(!stale(L"SSR_1111111111111111_000000000000000X.fxcache"));
+    CHECK(!stale(L"SSR_notes.txt"));
+}
 
 TEST(occlusion_targets_limit_depth_mips_and_only_accumulate_gtao)
 {
