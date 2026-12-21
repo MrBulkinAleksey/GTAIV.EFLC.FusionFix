@@ -477,11 +477,10 @@ export void RenderScreenSpaceReflections()
     {
         effect->SetTexture(h.SSRResultTex2D, ssrTex);
         // The radius is in full size pixels, so the blur covers the same part of the screen.
-        effect->SetFloat(h.fDenoiseRadius, half ? R.fSSRDenoiseRadius * 0.5f : R.fSSRDenoiseRadius);
         effect->SetTexture(h.SSRFallbackTex2D, trace);
-        effect->SetFloat(h.fDenoiseSSROnly, rtOn ? 2.0f : 1.0f);
+        const auto denoise = BindSurfaceDenoise(effect, half, rtOn ? 2.0f : 1.0f);
         SSRTrace::Contents(pDevice, "denoise input", ssrTex);
-        denoised = DrawEffectPass(pDevice, effect, h.techSSRDenoise, filterSurface, passWidth, passHeight, kProfSSRDenoise);
+        denoised = DrawEffectPass(pDevice, effect, denoise, filterSurface, passWidth, passHeight, kProfSSRDenoise);
         effect->SetTexture(h.SSRFallbackTex2D, nullptr);
         if (denoised) SSRTrace::Contents(pDevice, "denoise output", filterTexture);
     }

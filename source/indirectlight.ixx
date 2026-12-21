@@ -281,9 +281,8 @@ export void RenderIndirectLight(IDirect3DDevice9* pDevice)
     if (filter.surface && R.fSSRDenoiseRadius > 0.0f && h.techSSRDenoise)
     {
         effect->SetTexture(h.SSRResultTex2D, gathered);
-        effect->SetFloat(h.fDenoiseRadius, R.fSSRDenoiseRadius * 0.5f);
-        effect->SetFloat(h.fDenoiseSSROnly, 0.0f);
-        if (DrawEffectPass(pDevice, effect, h.techSSRDenoise, filter.surface, width, height, kProfGIDenoise))
+        const auto denoise = BindSurfaceDenoise(effect, true, 0.0f);
+        if (DrawEffectPass(pDevice, effect, denoise, filter.surface, width, height, kProfGIDenoise))
             gathered = filter.texture;
     }
 

@@ -76,9 +76,8 @@ static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, I
     if (filter.surface)
     {
         effect->SetTexture(h.SSRResultTex2D, result);
-        effect->SetFloat(h.fDenoiseRadius, half ? R.fSSRDenoiseRadius * 0.5f : R.fSSRDenoiseRadius);
-        effect->SetFloat(h.fDenoiseSSROnly, 0.0f);
-        if (DrawEffectPass(pDevice, effect, h.techSSRDenoise, filter.surface, passWidth, passHeight, kProfContactDenoise))
+        const auto denoise = BindSurfaceDenoise(effect, half, 0.0f);
+        if (DrawEffectPass(pDevice, effect, denoise, filter.surface, passWidth, passHeight, kProfContactDenoise))
             result = filter.texture;
     }
 

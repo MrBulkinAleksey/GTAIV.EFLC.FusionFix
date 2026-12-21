@@ -1852,13 +1852,36 @@ float DenoiseWeight(float2 tap, float2 offset, float centreZ)
     return w * saturate(1.0 - abs(LinearDepth(tap) - centreZ) / (centreZ * 0.02));
 }
 
+// At radius one the point-sampled colour taps land on the centre and
+// these four neighbours. The full-size depth grid still needs all twelve
+// positions, including on odd grids. Share this kernel with GI and contacts.
+static const float2 DenoiseAxis[4] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1) };
+
+float4 UnitCrossWeights(float2 uv, out float centreWeight)
+{
+    float centreZ = LinearDepth(uv);
+    centreWeight = 1.0;
+    float4 weights = 0.0;
+    [unroll]
+    for (int j = 0; j < 12; ++j)
+    {
+        float2 offset = DenoiseOffsets[j];
+        float w = DenoiseWeight(uv + offset * vec2InvViewportSize, offset, centreZ);
+        // Constant after unrolling. No offset rounds to a diagonal.
+        float2 pixel = round(offset);
+        if (all(pixel == 0.0)) centreWeight += w;
+        else weights += w * saturate(float4(-pixel.x, pixel.x, -pixel.y, pixel.y));
+    }
+    return weights;
+}
+
 // Each pixel decides on its own whether its ray hit and where, so neighbours on a car panel
 // pick slightly different points and the reflection looks grainy. A small depth aware blur,
 // in premultiplied form so misses (alpha 0) neither darken the colour nor bleed a halo, and
 // weighted by depth so a bonnet does not pick up the road behind it. Contact shadows and
 // indirect light (fDenoiseSSROnly 0) are plain values, alpha included: indirect light keeps
 // the share of the ambient it replaces there.
-float4 SSRDenoise_PS(float2 uv : TEXCOORD0) : COLOR0
+float4 DenoiseSurface(float2 uv, bool unitRadius)
 {
     // The point sampler holds the original trace for both SSR modes.
     // The non-receiver sentinel already encodes the depth, gloss and wetness test.
@@ -1885,28 +1908,35 @@ float4 SSRDenoise_PS(float2 uv : TEXCOORD0) : COLOR0
     // Where every tap reads what the centre does, the blur gives the centre back, whatever the
     // weights: for contact shadows most of the screen, lit through. Telling that takes the
     // colour taps alone, not the depth of every tap, which is most of what the pass costs.
+    // The two entry points specialize the loop bounds at compile time.
+    const int count = unitRadius ? 4 : 12;
     float4 s[12];
     bool same = true;
     [unroll]
-    for (int i = 0; i < 12; ++i)
+    for (int i = 0; i < count; ++i)
     {
-        s[i] = tex2Dlod(SSRResultTex, float4(uv + DenoiseOffsets[i] * radius, 0, 0));
+        float2 delta = unitRadius ? DenoiseAxis[i & 3] * vec2InvViewportSize : DenoiseOffsets[i] * radius;
+        s[i] = tex2Dlod(SSRResultTex, float4(uv + delta, 0, 0));
         same = same && all(s[i] == centre);
     }
     [branch]
     if (same)
         return centre;
 
-    float centreZ = LinearDepth(uv);
-    float colourWeight = fDenoiseSSROnly > 0.0 ? centre.a : 1.0;
+    float centreZ = 0.0, weightSum = 1.0;
+    float4 weights = 0.0;
+    if (unitRadius) weights = UnitCrossWeights(uv, weightSum);
+    else centreZ = LinearDepth(uv);
+    float colourWeight = weightSum * (fDenoiseSSROnly > 0.0 ? centre.a : 1.0);
     float4 sum = float4(centre.rgb * colourWeight, colourWeight);
-    float alphaSum = centre.a;
-    float weightSum = 1.0;
+    float alphaSum = weightSum * centre.a;
 
     [unroll]
-    for (int j = 0; j < 12; ++j)
+    for (int j = 0; j < count; ++j)
     {
-        float w = DenoiseWeight(uv + DenoiseOffsets[j] * radius, DenoiseOffsets[j], centreZ);
+        float w = weights[j & 3];
+        if (!unitRadius)
+            w = DenoiseWeight(uv + DenoiseOffsets[j] * radius, DenoiseOffsets[j], centreZ);
         colourWeight = w * (fDenoiseSSROnly > 0.0 ? s[j].a : 1.0);
         sum += float4(s[j].rgb * colourWeight, colourWeight);
         alphaSum += w * s[j].a;
@@ -1916,6 +1946,16 @@ float4 SSRDenoise_PS(float2 uv : TEXCOORD0) : COLOR0
     float a = alphaSum / weightSum;
     float3 colour = sum.a > 1e-4 ? sum.rgb / sum.a : centre.rgb;
     return float4(colour, a);
+}
+
+float4 SSRDenoise_PS(float2 uv : TEXCOORD0) : COLOR0
+{
+    return DenoiseSurface(uv, false);
+}
+
+float4 SSRDenoiseUnit_PS(float2 uv : TEXCOORD0) : COLOR0
+{
+    return DenoiseSurface(uv, true);
 }
 
 // Contact shadows: a short ray from each pixel towards the sun through the depth buffer. The
@@ -2338,13 +2378,12 @@ struct GIContactOutput
 // weight, even when the scene dimensions are odd.
 GIContactOutput DenoiseUnitCross(float2 uv, GIContactOutput centre)
 {
-    static const float2 axis[4] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1) };
     float4 gi[4], contact;
     bool giSame = true;
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
-        float4 tap = float4(uv + axis[i] * vec2InvViewportSize, 0, 0);
+        float4 tap = float4(uv + DenoiseAxis[i] * vec2InvViewportSize, 0, 0);
         gi[i] = tex2Dlod(SSRResultTex, tap);
         contact[i] = tex2Dlod(ContactInTex, tap).r;
         giSame = giSame && all(gi[i] == centre.gi);
@@ -2354,19 +2393,8 @@ GIContactOutput DenoiseUnitCross(float2 uv, GIContactOutput centre)
     if (giSame && contactSame)
         return centre;
 
-    float centreZ = LinearDepth(uv);
-    float centreWeight = 1.0;
-    float4 weights = 0.0;
-    [unroll]
-    for (int j = 0; j < 12; ++j)
-    {
-        float2 offset = DenoiseOffsets[j];
-        float w = DenoiseWeight(uv + offset * vec2InvViewportSize, offset, centreZ);
-        // Constant after unrolling. No offset rounds to a diagonal.
-        float2 pixel = round(offset);
-        if (all(pixel == 0.0)) centreWeight += w;
-        else weights += w * saturate(float4(-pixel.x, pixel.x, -pixel.y, pixel.y));
-    }
+    float centreWeight;
+    float4 weights = UnitCrossWeights(uv, centreWeight);
     float total = centreWeight + dot(weights, float4(1, 1, 1, 1));
     float4 sum = centre.gi * centreWeight;
     [unroll]
@@ -2818,6 +2846,15 @@ technique SSRDenoise
     {
         VertexShader = compile vs_3_0 FullscreenQuadVS();
         PixelShader = compile ps_3_0 SSRDenoise_PS();
+    }
+}
+
+technique SSRDenoiseUnit
+{
+    pass P0
+    {
+        VertexShader = compile vs_3_0 FullscreenQuadVS();
+        PixelShader = compile ps_3_0 SSRDenoiseUnit_PS();
     }
 }
 

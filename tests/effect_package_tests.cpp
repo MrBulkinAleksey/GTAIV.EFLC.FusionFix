@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <string>
+#include <string_view>
 
 static DWORD RegisterType(DWORD token)
 {
@@ -71,18 +72,32 @@ struct MarchBounds
     }
 };
 
-static bool CheckMarchBounds(const std::string& effect, const char* name)
+static bool CountTextureRead(DWORD op, const DWORD* args, DWORD count, DWORD (&samples)[16])
+{
+    if (op != D3DSIO_TEX && op != D3DSIO_TEXLDD && op != D3DSIO_TEXLDL) return true;
+    // Destination, coordinates, sampler, then optional gradients.
+    if (count < 3 || RegisterType(args[2]) != D3DSPR_SAMPLER) return false;
+    const DWORD sampler = args[2] & D3DSP_REGNUM_MASK;
+    if (sampler >= 16) return false;
+    ++samples[sampler];
+    return true;
+}
+
+static bool CheckEffectShaders(const std::string& effect, const char* name)
 {
     if (effect.empty() || effect.size() % sizeof(DWORD)) return false;
     std::vector<DWORD> words(effect.size() / sizeof(DWORD));
     std::memcpy(words.data(), effect.data(), effect.size());
     unsigned checked = 0;
+    bool generalFilter = false, unitFilter = false;
     for (size_t start = 0; start + 2 < words.size(); ++start)
     {
         // The CTAB comment contains a second copy of the shader version.
         if (words[start] != D3DPS_VERSION(3, 0) || (words[start + 1] & D3DSI_OPCODE_MASK) != D3DSIO_COMMENT)
             continue;
         MarchBounds bounds;
+        DWORD samples[16]{};
+        bool denoise = false;
         size_t i = start + 1;
         for (;;)
         {
@@ -91,6 +106,13 @@ static bool CheckMarchBounds(const std::string& effect, const char* name)
             if ((token & D3DSI_OPCODE_MASK) == D3DSIO_END) break;
             const DWORD count = OperandCount(token);
             if (count > words.size() - i) return false;
+            const DWORD op = token & D3DSI_OPCODE_MASK;
+            if (op == D3DSIO_COMMENT)
+            {
+                const std::string_view table(effect.data() + i * sizeof(DWORD), count * sizeof(DWORD));
+                denoise |= table.find("fDenoiseSSROnly") != std::string_view::npos;
+            }
+            if (denoise && !CountTextureRead(op, words.data() + i, count, samples)) return false;
             if (!bounds.Observe(token, words.data() + i, count))
             {
                 std::printf("%s has a nonpositive loop limit at byte %zu\n", name, (i - 1) * sizeof(DWORD));
@@ -98,11 +120,28 @@ static bool CheckMarchBounds(const std::string& effect, const char* name)
             }
             i += count;
         }
+        if (denoise)
+        {
+            // Sampler slots can vary. Both kernels retain thirteen depth
+            // reads, but only the general one needs thirteen colour reads.
+            unsigned full = 0, cross = 0;
+            for (DWORD reads : samples)
+            {
+                full += reads == 13;
+                cross += reads == 5;
+            }
+            generalFilter |= full == 2;
+            unitFilter |= full == 1 && cross == 1;
+            std::printf("%s denoise reads per sampler", name);
+            for (DWORD reads : samples)
+                if (reads) std::printf(" %lu", reads);
+            std::printf("\n");
+        }
         checked += bounds.checked;
         start = i - 1;
     }
     std::printf("%s checked %u compiled march limits\n", name, checked);
-    return checked != 0;
+    return checked != 0 && (std::strcmp(name, "SSR") != 0 || (generalFilter && unitFilter));
 }
 
 TEST(fxc_loop_guard_follows_the_signed_scalar_consumed_by_break_ge)
@@ -175,14 +214,7 @@ static bool PixelPass(HMODULE plugin, int id, std::initializer_list<DWORD> chann
         if (op == D3DSIO_TEXKILL) return false;
         // A runtime HDR check can leave a log/exp pair for every SDR channel.
         if (!allowPower && (op == D3DSIO_POW || op == D3DSIO_LOG || op == D3DSIO_EXP)) return false;
-        if (op == D3DSIO_TEX || op == D3DSIO_TEXLDD || op == D3DSIO_TEXLDL)
-        {
-            // Destination, coordinates, sampler, then optional gradients.
-            if (count < 3 || RegisterType(shader[i + 2]) != D3DSPR_SAMPLER) return false;
-            const DWORD sampler = shader[i + 2] & D3DSP_REGNUM_MASK;
-            if (sampler >= 16) return false;
-            ++samples[sampler];
-        }
+        if (!CountTextureRead(op, shader.data() + i, count, samples)) return false;
         if (op != D3DSIO_COMMENT && op != D3DSIO_DCL && count)
         {
             const DWORD dst = shader[i];
@@ -230,7 +262,7 @@ TEST(packaged_effects_match_their_source_and_default_bytecode)
                 std::memcmp(bytes, expected.data(), expected.size()) == 0)
             {
                 if ((effect.id == 136 || effect.id == 138) && std::strcmp(extension, ".fxo") == 0)
-                    return CheckMarchBounds(expected, effect.name);
+                    return CheckEffectShaders(expected, effect.name);
                 return true;
             }
             std::printf("Missing or stale resource %d (%s)\n", effect.id, file.c_str());

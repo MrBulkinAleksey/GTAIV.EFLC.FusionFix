@@ -607,6 +607,19 @@ namespace PostFxPass
         effect->SetVector(h.vec4ProjInfo, &projInfo);
     }
 
+    // The full-size smoothing radius is measured in scene pixels.
+    // Older effects still use the general kernel at every pass size.
+    export D3DXHANDLE BindSurfaceDenoise(ID3DXEffect* effect, bool halfSize, float reflectionMode)
+    {
+        const auto& R = PostFxResources;
+        const auto& h = R.SSREffectHandles;
+        const float radius = halfSize ? R.fSSRDenoiseRadius * 0.5f : R.fSSRDenoiseRadius;
+        effect->SetFloat(h.fDenoiseSSROnly, reflectionMode);
+        if (radius == 1.0f && h.techSSRDenoiseUnit) return h.techSSRDenoiseUnit;
+        effect->SetFloat(h.fDenoiseRadius, radius);
+        return h.techSSRDenoise;
+    }
+
     // fNearPlane and fLogDepthRange, for linear depth from the depth buffer.
     export template <typename Handles>
     void SetDepthRange(ID3DXEffect* effect, const Handles& h, float nearClip, float farClip)
