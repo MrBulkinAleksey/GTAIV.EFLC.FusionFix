@@ -178,8 +178,6 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         geometry = float4(encodedNormal, current.a, guide.z);
     else if (current.a > 0.0)
     {
-        bool valid;
-        const float3 relativePos = RelativeWorldAt(int2(coord), valid);
         float3 previousColor = 0.0;
         float blend = 1.0;
         float motionFactor = 0.0;
@@ -195,7 +193,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const bool interpolated = objectMotion.w < 0.0;
         const float3 receiverNormal = CurrentNormal(guide.xy,centreIndex);
         // Fill never writes the motion UAV. Follow a matching traced neighbour for checkerboard car hits.
-        if (movingHit && !transientHit && virtualImage && objectMotion.w == -1.0)
+        if (movingHit && virtualImage && objectMotion.w == -1.0 && (flags & FlagHistoryValid))
         {
             float best = max(0.1, guide.z * 0.04);
             [unroll]
@@ -255,16 +253,17 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 }
             }
         }
-        const float3 followed = virtualImage ?
-            PreviousMirrorPoint(relativePos,guide.z,receiverNormal,objectMotion) : relativePos;
-
-        if ((flags & FlagHistoryValid) != 0u && valid && (!transientHit || expectedTag < TransientEmission))
+        [branch] if ((flags & FlagHistoryValid) && (!transientHit || expectedTag < TransientEmission))
         {
+            bool valid;
+            const float3 relativePos = RelativeWorldAt(int2(coord), valid);
+            const float3 followed = valid && virtualImage ?
+                PreviousMirrorPoint(relativePos,guide.z,receiverNormal,objectMotion) : relativePos;
             const float4 previous = mul(relativeWorldToPreviousClip, float4(followed, 1.0));
             const float2 projected = PreviousRaster(previous);
             // A partial bilinear footprint can still reach the last column
             // after the reflected point has already left the image.
-            if (previous.w > 0.01 && InsideRenderRect(projected))
+            if (valid && previous.w > 0.01 && InsideRenderRect(projected))
             {
                 const float2 pixel = projected - 0.5;
                 const int2 base = int2(floor(pixel));
@@ -277,6 +276,9 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     const int2 corner = int2(i & 1, i >> 1);
                     const int2 tap = base + corner;
                     if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
+                    const float2 weights = lerp(1.0 - f, f, float2(corner));
+                    const float weight = weights.x * weights.y;
+                    if (weight <= 0.0) continue;
                     const float4 old = parity == 0u ? reflectionGeometryA[tap] : reflectionGeometryB[tap];
                     if ((transientHit ? old.w != expectedTag : old.w <= TransientEmission) || old.z <= 0.0 || (!virtualImage && abs(old.z - previous.w) > max(0.08, previous.w * 0.02)) ||
                         dot(receiverNormal, UnpackOctNormal(old.xy)) < 0.94) continue;
@@ -288,8 +290,6 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     // A car can move across the receiver with unchanged lights.
                     if (transientHit && (oldColor.a < 0.9 ||
                         RadiancePeak(abs(oldColor.rgb - current.rgb)) > 0.02 + 0.2 * RadiancePeak(current.rgb))) continue;
-                    const float2 weights = lerp(1.0 - f, f, float2(corner));
-                    const float weight = weights.x * weights.y;
                     history += oldColor * weight;
                     total += weight;
                     if (oldHit)
@@ -587,8 +587,9 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 const float depthT = tileDepthNormalZ[k].x;
                 if (value.a <= 0.08 || depthT <= 0.0 || abs(depthT - depthC) > tolerance) continue;
                 const float4 other = tileGuide[k];
-                if (abs(GuideRoughness(other.w) - guide.w) > 0.12 || dot(normal, FilterNormal(other.xy,k)) < 0.9) continue;
+                // Only static taps survive here. Their roughness is already untagged.
                 if (other.w < 0.0 || (other.z > 0.0) != (guide.z > 0.0)) continue;
+                if (abs(other.w - guide.w) > 0.12 || dot(normal, FilterNormal(other.xy,k)) < 0.9) continue;
                 const float range = (other.z - guide.z) * inverseRange;
                 const float w = gauss[abs(x)] * gauss[abs(y)] * value.a / (1.0+range*range);
                 sum += value.rgb * w;
