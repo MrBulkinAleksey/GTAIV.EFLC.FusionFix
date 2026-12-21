@@ -966,6 +966,24 @@ TEST(gi_limits_coloured_bounces_without_brightening_neutral_sources)
         }
 }
 
+TEST(gi_contact_boost_keeps_fresh_and_resampled_bounces_under_the_same_limit)
+{
+    using namespace DxrReflections;
+    for (float attenuation : {0.f,0.12f,GiBounceGain,GiBounceGain*1.22f})
+        for (float peak : {0.f,0.25f,1.4f,3.f,16.f})
+            for (float ratio : {0.0722f,0.2126f,1.f})
+            {
+                const float luma = peak*ratio;
+                const float gain = GiLimitedGain(peak,luma,attenuation,GiFreshLimit(attenuation));
+                const float prior = GiLimitedGain(peak,luma,1.f,GiIncidentLimit)*attenuation;
+                const float expected = GiLimitedGain(peak,luma,prior,GiBounceLimit);
+                CHECK(std::abs(gain-expected) < 1e-6f);
+                CHECK(peak*gain <= MaxGiBouncePeak + 1e-6f);
+                if (peak <= 0.25f) CHECK(gain == attenuation);
+                if (attenuation <= GiBounceGain) CHECK(std::abs(gain-prior) < 1e-6f);
+            }
+}
+
 TEST(temporary_diffuse_hits_never_publish_gi_history)
 {
     using namespace DxrReflections;

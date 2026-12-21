@@ -95,6 +95,15 @@ DXR_SHARED float GiLimitedGain(float peak, float luminance, float gain, float li
     return energy * gain > limit ? limit / energy : gain;
 }
 
+// A short connection can boost the gain above GiBounceGain. Bound that
+// boost even for screen hits and dynamic surfaces that skip resampling.
+// At longer distances preserve the attenuation of the incident limit.
+DXR_SHARED float GiFreshLimit(float attenuation)
+{
+    const float limit = GiIncidentLimit * attenuation;
+    return limit < GiBounceLimit ? limit : GiBounceLimit;
+}
+
 // Only the visible fraction of the finite screen-space ray is covered.
 // All inputs are in [0,1], with relative distance measured along the ray.
 DXR_SHARED float GiResidual(float relativeDistance, float coverage, float intensity, float confidence)

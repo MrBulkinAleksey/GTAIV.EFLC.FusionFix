@@ -60,6 +60,8 @@ The four planes together cost `16 × ceil(width/2) × ceil(height/2)` bytes at a
 
 For comparison, keep `RayTracedScreenEffects = 15` and toggle **Surface Materials** after startup has completed. Check a cool headlight and warm lamp overlapping across a post, wheel contact against light pavement, bright signs and thin poles. Drive past the same surfaces and check for coloured trails, halos and flicker. Repeat with only AO enabled, then only local shadows. Compare an odd internal resolution and a resolution change. The last row and column should clear and reproject like the interior.
 
+Pan past a bright coloured surface close to a pale wall. A short screen hit, a moving source and a static traced hit share the same upper bound for diffuse transfer. Dim contacts retain the proximity boost. Repeat with host SSGI enabled to check that its share is removed after limiting the full bounce.
+
 ## Local lighting and shadows
 
 The host supplies the direct lighting in the primary HDR image. DXR estimates how much of that light the geometry blocks, with an ambient floor to protect indirect illumination. It evaluates local lighting on reconstructed reflection and bounce hits. A reflection can also reuse visible scene colour. The host still owns its existing material and contact passes unless the adapter confirms a handoff.

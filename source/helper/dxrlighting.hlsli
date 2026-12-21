@@ -275,7 +275,8 @@ bool WriteLightingSample(uint3 id)
                 float contact = (1.0-smoothstep(0.12,1.2,hit.t))*hitFacing;
                 attenuation *= 1.0 + 0.22*contact;
             }
-            indirect = LimitGiRadiance(bounce, GiIncidentLimit) * (attenuation * residual);
+            const float gain = GiRadianceGain(bounce,attenuation,GiFreshLimit(attenuation));
+            indirect = bounce * (gain * residual);
             // The glossy path subtracts light already present at the hit.
             // Keep the original incident colour for that comparison.
             if (!screenHit) glossy = GlossyTransfer(hit,at,ray.Direction,hitFacing,bounce)*attenuation;
