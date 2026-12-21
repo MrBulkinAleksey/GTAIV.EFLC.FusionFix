@@ -66,6 +66,8 @@ namespace TemporalMath
     {
         double m[4][4]{};
 
+        bool operator==(const Matrix&) const = default;
+
         static Matrix Identity()
         {
             Matrix r;
@@ -197,6 +199,14 @@ export namespace TemporalAA
         return PreviousCamera.Valid && !CurrentCamera.Cut ? PreviousCamera : CurrentCamera;
     }
 
+    // A cut also uses the current camera for both projections. Compare
+    // without jitter and without an epsilon so slow pans keep their motion.
+    bool StationaryCamera()
+    {
+        const auto& previous = MotionCamera();
+        return &previous == &CurrentCamera || previous.ViewProjectionNoJitter == CurrentCamera.ViewProjectionNoJitter;
+    }
+
     // Current and previous poses share one origin. Compose in double before uploading
     // floats so that the motion shader never subtracts large world translations.
     void MotionProjections(float* eye, float* current, float* previous, float* jittered = nullptr)
@@ -209,7 +219,8 @@ export namespace TemporalAA
             origin.m[3][i] = eye[i];
         }
         (origin * CurrentCamera.ViewProjectionNoJitter).To(current);
-        (origin * MotionCamera().ViewProjectionNoJitter).To(previous);
+        if (StationaryCamera()) std::copy_n(current,16,previous);
+        else (origin * MotionCamera().ViewProjectionNoJitter).To(previous);
         if (jittered)
             (origin * CurrentCamera.View * CurrentCamera.Projection).To(jittered);
     }
@@ -1423,26 +1434,28 @@ public:
             return false;
 
         auto& camera = CurrentCamera;
-        const auto& previous = MotionCamera();
-
-        // current view space -> previous clip space, without jitter
-        const auto reproject = camera.Cut ? camera.ProjectionNoJitter : camera.InverseView * previous.ViewProjectionNoJitter;
-        if (!reproject.FitsShader()) return false;
-
         float constants[7 * 4]{};
-        constants[0] = static_cast<float>(1.0 / camera.Projection.m[0][0]);
-        constants[1] = static_cast<float>(1.0 / camera.Projection.m[1][1]);
-        // ScreenQuad interpolates texel centres, but the geometry that wrote
-        // depth was sampled at integer D3D9 coordinates. Shift both the view
-        // ray and its current endpoint so a stationary camera stays still.
-        const GtaIV::D3D9Raster raster(camera.Width, camera.Height);
-        constants[2] = static_cast<float>(camera.Projection.m[2][0]) - raster.x;
-        constants[3] = static_cast<float>(camera.Projection.m[2][1]) - raster.y;
-        constants[4] = camera.JitterNdc[0] - raster.x;
-        constants[5] = camera.JitterNdc[1] - raster.y;
+        if (StationaryCamera())
+            constants[25] = 1.0f;
+        else
+        {
+            // Current view space to previous clip space, without jitter.
+            const auto reproject = camera.InverseView * MotionCamera().ViewProjectionNoJitter;
+            if (!reproject.FitsShader()) return false;
+            reproject.To(&constants[8]);
+            constants[0] = static_cast<float>(1.0 / camera.Projection.m[0][0]);
+            constants[1] = static_cast<float>(1.0 / camera.Projection.m[1][1]);
+            // ScreenQuad interpolates texel centres, but the geometry that wrote
+            // depth was sampled at integer D3D9 coordinates. Apply the same
+            // correction to the reconstructed ray and the current endpoint.
+            const GtaIV::D3D9Raster raster(camera.Width, camera.Height);
+            constants[2] = static_cast<float>(camera.Projection.m[2][0]) - raster.x;
+            constants[3] = static_cast<float>(camera.Projection.m[2][1]) - raster.y;
+            constants[4] = camera.JitterNdc[0] - raster.x;
+            constants[5] = camera.JitterNdc[1] - raster.y;
+        }
         constants[6] = camera.Near;
         constants[7] = camera.LogDepthRange;
-        reproject.To(&constants[8]);
         constants[24] = camera.Far / (camera.Far - camera.Near);
 
         // The same depth, as standard [0, 1] depth, for the resolve, DLAA and FSR, into the second target: both are

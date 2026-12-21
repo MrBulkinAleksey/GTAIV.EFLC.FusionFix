@@ -130,7 +130,7 @@ sampler2D SceneDepth : register(s0);
 float4 gProjection : register(c0); // 1/P00, 1/P11, corrected P20 and P21 of the jittered projection
 float4 gJitter     : register(c1); // xy: jitter in NDC, z: near, w: log2(far / near)
 row_major float4x4 gReproject : register(c2); // current view space -> previous clip space, jitter excluded
-float4 gDepthRange : register(c6); // x: far / (far - near)
+float4 gDepthRange : register(c6); // x: far / (far - near), y: stationary camera
 
 struct CameraMotionOut
 {
@@ -147,14 +147,17 @@ CameraMotionOut PS_CameraMotion(float2 uv : TEXCOORD0)
     float near = gJitter.z;
     float distance = near * exp2(z * gJitter.w);
 
-    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    float3 view = float3((ndc + gProjection.zw) * gProjection.xy, -1.0) * distance;
-
-    float4 previous = mul(float4(view, 1.0), gReproject);
-    float2 current = ndc + gJitter.xy;
-
+    // Avoid round-off in a stationary reprojection. Objects and grass
+    // still overwrite their own pixels in the subsequent motion passes.
     CameraMotionOut o;
-    o.Motion = float4(MotionUV(current, previous.xyw), 0.0, 1.0);
+    o.Motion = float4(0.0, 0.0, 0.0, 1.0);
+    [branch] if (gDepthRange.y == 0.0)
+    {
+        float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        float3 view = float3((ndc + gProjection.zw) * gProjection.xy, -1.0) * distance;
+        float4 previous = mul(float4(view, 1.0), gReproject);
+        o.Motion.xy = MotionUV(ndc + gJitter.xy, previous.xyw);
+    }
 #ifdef WRITE_SCENE_DEPTH
     o.SceneLogDepth = z;
 #endif
