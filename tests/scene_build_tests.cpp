@@ -599,6 +599,11 @@ TEST(scene_build_options_preserve_other_quality_bits)
     auto decoded = RenderScene::AccelerationOptions::Read(frame);
     CHECK(!decoded.compactWorld && !decoded.weightedPoses);
     CHECK(decoded.stableSlots && decoded.stableTop);
+    frame.Fx.Paint.DisabledQuality |= RenderScene::AccelerationOptions::StableTop;
+    decoded = RenderScene::AccelerationOptions::Read(frame);
+    CHECK(!decoded.stableTop && decoded.stableSlots);
+    CHECK(!decoded.compactWorld && !decoded.weightedPoses);
+    CHECK(DxrScene::TopPlan::Capacity(17663,decoded.stableTop) == 17663);
     RenderScene::AccelerationOptions{}.Apply(frame);
     CHECK(frame.Fx.Paint.DisabledQuality == 0x80000001u);
 }

@@ -64,6 +64,22 @@ TEST(GpuFailureRecoveryLimitsRepeatedDeviceFailuresAcrossSuccessfulFrames)
     CHECK(recovery.Failed(30769, false) == Action::Stop);
 }
 
+TEST(GpuFailureRecoveryRetainsExactCountsAcrossTheQuietInterval)
+{
+    using Recovery = RenderScene::GpuFailureRecovery;
+    using Action = Recovery::Action;
+    Recovery recovery;
+    CHECK(!recovery.UseExactCounts());
+    CHECK(recovery.Failed(0, false) == Action::Restart);
+    CHECK(!recovery.UseExactCounts());
+    CHECK(recovery.Failed(1000, true) == Action::Restart);
+    CHECK(recovery.UseExactCounts());
+    CHECK(recovery.Failed(61000, false) == Action::Restart);
+    CHECK(recovery.UseExactCounts());
+    CHECK(recovery.Failed(62000, true) == Action::Restart);
+    CHECK(recovery.Failed(62001, true) == Action::RestartWithoutDxr);
+}
+
 TEST(GpuFailureRecoveryRequiresTwoRecentRayTracingFailures)
 {
     using Recovery = RenderScene::GpuFailureRecovery;

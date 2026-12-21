@@ -7870,7 +7870,8 @@ namespace
 
     // A changed epoch makes the helper drain its previous scene. Report
     // this before the game can queue any GPU wait for the new scene.
-    RenderScene::ScenePublication Publish(uint32_t helperGeneration, bool sceneActive, uint64_t localBudgetBytes)
+    RenderScene::ScenePublication Publish(uint32_t helperGeneration, bool sceneActive,
+        uint64_t localBudgetBytes, bool exactCounts)
     {
         Upscaler::RayGpuUs = 0;
         if (!sceneActive)
@@ -7963,6 +7964,9 @@ namespace
         // Keep captured managed textures alive through all uploads and early exits.
         struct ReleaseSprites { ~ReleaseSprites() { spriteDraws.clear(); } } releaseSprites;
         FillFrameData(shared.Frame,snapshot.get());
+        // Apply the recovery override after the current debug settings.
+        // Leave the adapter policy, material flags and saved INI intact.
+        if (exactCounts) shared.Frame.Fx.Paint.DisabledQuality |= RenderScene::AccelerationOptions::StableTop;
         shared.WaterMap.eyeHeight = waterEyeHeight;
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
         shared.Frame.BlasBudgetMiB = link.blasBudgetMiB;

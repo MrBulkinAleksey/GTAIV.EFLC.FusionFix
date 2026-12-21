@@ -61,7 +61,8 @@ export namespace Upscaler
     inline void (*Profile)(IDirect3DDevice9* device, ProfilePart part, bool begin) = nullptr;
 
     // Publishes the optional DXR scene on the render thread after the previous helper request completes.
-    using ScenePublisher = RenderScene::ScenePublication (*)(uint32_t helperGeneration, bool sceneActive, uint64_t localBudgetBytes);
+    using ScenePublisher = RenderScene::ScenePublication (*)(uint32_t helperGeneration, bool sceneActive,
+        uint64_t localBudgetBytes, bool exactCounts);
     void SetRayTracingScenePublisher(ScenePublisher publish, bool debugSceneLog);
 
     // Callbacks bridging PostFx, Temporal, and RayTracingScene without introducing module cycles.
@@ -1979,6 +1980,8 @@ namespace
             }
         }
 
+        if (withDxr && !retryWithoutDxr && gpuRecovery.UseExactCounts())
+            Log("DXR recovery: requesting exact TLAS counts and motion-only refits for this session");
         firstDxrPending = false;
         Log("The helper exited, starting it again");
         // The next process truncates its log. Retain the last failed session.
@@ -2554,7 +2557,7 @@ export namespace Upscaler
         // The last Evaluate may still own a GPU wait. Keep its bounded
         // response and process-exit handling even when AA is switched off.
         if (!CollectPending() || !PrepareConfiguration()) return;
-        if (auto publish = publishRayTracingScene.load()) publish(Generation(), false, 0);
+        if (auto publish = publishRayTracingScene.load()) publish(Generation(), false, 0, false);
         auto& shared = *helper.shared;
         shared.ConfigureBackend = Protocol::Backend::None;
         shared.Width = shared.Height = shared.MaxWidth = shared.MaxHeight = 0;
@@ -2755,7 +2758,8 @@ export namespace Upscaler
         const auto publishStart = logDxrEvaluate ? GetTickCount64() : 0;
         const auto sceneBegin = Timing::exchange ? Timing::Now() : 0;
         const auto publication = publishScene ?
-            publishScene(Generation(), (shared.Flags & Protocol::ConfigureFlags::RayTracingScene) != 0, shared.LocalBudgetBytes) :
+            publishScene(Generation(), (shared.Flags & Protocol::ConfigureFlags::RayTracingScene) != 0,
+                shared.LocalBudgetBytes, gpuRecovery.UseExactCounts()) :
             RenderScene::ScenePublication{};
         // A late cut resets local TAA, upscaling and interpolation together.
         // Keep ordinary edits and view changes on the normal submission path.

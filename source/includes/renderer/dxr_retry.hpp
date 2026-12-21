@@ -10,9 +10,9 @@ namespace RenderScene
     class GpuFailureRecovery
     {
         static constexpr uint64_t QuietMs = 60000;
-        uint64_t last = 0, lastDxr = 0;
+        uint64_t last = 0, lastDxr = UINT64_MAX;
         uint32_t failures = 0;
-        bool sawDxr = false;
+        bool exactCounts = false;
 
         static constexpr bool Recent(uint64_t now, uint64_t previous)
         {
@@ -22,19 +22,23 @@ namespace RenderScene
     public:
         enum class Action { Restart, RestartWithoutDxr, Stop };
 
+        // The retry window expires, but a working fallback should survive
+        // another helper restart without reintroducing padded TLAS builds.
+        bool UseExactCounts() const { return exactCounts; }
+
         Action Failed(uint64_t now, bool withDxr)
         {
             if (!failures || !Recent(now, last))
             {
                 failures = 0;
-                sawDxr = false;
+                lastDxr = UINT64_MAX;
             }
             last = now;
             if (failures >= 3) return Action::Stop;
             ++failures;
             if (!withDxr) return Action::Restart;
-            const bool repeated = sawDxr && Recent(now, lastDxr);
-            sawDxr = true;
+            const bool repeated = lastDxr != UINT64_MAX && Recent(now, lastDxr);
+            exactCounts = true;
             lastDxr = now;
             return repeated ? Action::RestartWithoutDxr : Action::Restart;
         }
