@@ -67,14 +67,14 @@ def patch(path):
       mad r11.xyz, r10, r11.w, -{sky}
 """
     lines[j + 1] += f'''\
-      // Compress bright sky and scene reflections together, before direct sun.
+      // Square-root roll-off keeps bright sky and scene reflections distinct before direct sun.
       if_gt r26.y, c192.y
         max r11.x, {sky}.x, {sky}.y
         max r11.x, r11.x, {sky}.z
         mad r11.x, r11.x, c192.w, -c192.w
         max r11.x, r11.x, c192.y
         mad r11.x, r11.x, r26.y, c192.x
-        rcp r11.x, r11.x
+        rsq r11.x, r11.x
         mul {sky}.xyz, {sky}, r11.x
       endif
 '''

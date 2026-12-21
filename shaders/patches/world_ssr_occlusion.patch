@@ -35,14 +35,14 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS1.asm b/win32_30_
 +      max r11.w, r11.w, c155.y
 +      mad r11.xyz, r10, r11.w, -r3
        mad r3.xyz, r11, r10.w, r3
-+      // Compress bright sky and scene reflections together, before direct sun.
++      // Square-root roll-off keeps bright sky and scene reflections distinct before direct sun.
 +      if_gt r26.y, c192.y
 +        max r11.x, r3.x, r3.y
 +        max r11.x, r11.x, r3.z
 +        mad r11.x, r11.x, c192.w, -c192.w
 +        max r11.x, r11.x, c192.y
 +        mad r11.x, r11.x, r26.y, c192.x
-+        rcp r11.x, r11.x
++        rsq r11.x, r11.x
 +        mul r3.xyz, r3, r11.x
 +      endif
        // --- FusionFix SSR: the game fades reflections that point below the horizon, since its
@@ -98,14 +98,14 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS2.asm b/win32_30_
 +      max r11.w, r11.w, c155.y
 +      mad r11.xyz, r10, r11.w, -r7
        mad r7.xyz, r11, r10.w, r7
-+      // Compress bright sky and scene reflections together, before direct sun.
++      // Square-root roll-off keeps bright sky and scene reflections distinct before direct sun.
 +      if_gt r26.y, c192.y
 +        max r11.x, r7.x, r7.y
 +        max r11.x, r11.x, r7.z
 +        mad r11.x, r11.x, c192.w, -c192.w
 +        max r11.x, r11.x, c192.y
 +        mad r11.x, r11.x, r26.y, c192.x
-+        rcp r11.x, r11.x
++        rsq r11.x, r11.x
 +        mul r7.xyz, r7, r11.x
 +      endif
        // --- FusionFix SSR: the game fades reflections that point below the horizon, since its
@@ -161,14 +161,14 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS3.asm b/win32_30_
 +      max r11.w, r11.w, c155.y
 +      mad r11.xyz, r10, r11.w, -r2
        mad r2.xyz, r11, r10.w, r2
-+      // Compress bright sky and scene reflections together, before direct sun.
++      // Square-root roll-off keeps bright sky and scene reflections distinct before direct sun.
 +      if_gt r26.y, c192.y
 +        max r11.x, r2.x, r2.y
 +        max r11.x, r11.x, r2.z
 +        mad r11.x, r11.x, c192.w, -c192.w
 +        max r11.x, r11.x, c192.y
 +        mad r11.x, r11.x, r26.y, c192.x
-+        rcp r11.x, r11.x
++        rsq r11.x, r11.x
 +        mul r2.xyz, r2, r11.x
 +      endif
        // --- FusionFix SSR: the game fades reflections that point below the horizon, since its
@@ -224,14 +224,14 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS4.asm b/win32_30_
 +      max r11.w, r11.w, c155.y
 +      mad r11.xyz, r10, r11.w, -r2
        mad r2.xyz, r11, r10.w, r2
-+      // Compress bright sky and scene reflections together, before direct sun.
++      // Square-root roll-off keeps bright sky and scene reflections distinct before direct sun.
 +      if_gt r26.y, c192.y
 +        max r11.x, r2.x, r2.y
 +        max r11.x, r11.x, r2.z
 +        mad r11.x, r11.x, c192.w, -c192.w
 +        max r11.x, r11.x, c192.y
 +        mad r11.x, r11.x, r26.y, c192.x
-+        rcp r11.x, r11.x
++        rsq r11.x, r11.x
 +        mul r2.xyz, r2, r11.x
 +      endif
        // --- FusionFix SSR: the game fades reflections that point below the horizon, since its

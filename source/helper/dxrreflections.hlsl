@@ -903,7 +903,8 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
         const float cosine = saturate(-dot(viewRay.Direction, normal));
         const float fresnel = PaneFresnel(cosine, PaneOptics(address, false).y);
         light *= PaneSheetReflection(fresnel);
-        light /= 1.0 + 0.125 * max(RadiancePeak(light) - 1.0, 0.0);
+        // Preserve contrast between bright sources without a fixed HDR ceiling.
+        light *= rsqrt(1.0 + 0.125 * max(RadiancePeak(light) - 1.0, 0.0));
     }
     return float4(light, depthGlass);
 }
