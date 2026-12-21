@@ -144,6 +144,7 @@ public:
 
     IDirect3DSurface9* Primary() const { return device ? targets[0] : nullptr; }
     IDirect3DSurface9* Depth() const { return device ? depth : nullptr; }
+    const D3DVIEWPORT9& Viewport() const { return viewport; }
 
     bool DetachSecondary(bool keepDepth = false)
     {

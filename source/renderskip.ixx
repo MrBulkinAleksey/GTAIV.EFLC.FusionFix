@@ -15,6 +15,7 @@ export module renderskip;
 
 import common;
 import comvars;
+import screenquad;
 import temporal;
 import vtablepatch;
 import inireload;
@@ -365,6 +366,7 @@ namespace RenderSkip
     uint32_t passSeq = 0;       // the cascades' passes, one a scene frame by day
     bool skippedInPass[4]{};
     bool bAtlasLeftOut = false;
+    int failedQuarter = -1;
     int lastCascade = -1;       // the index of the cascade CascadeDrop decided last, -1 at night
     uint32_t cascadeSide = 2048;                // CASCADE_TARGET_R32's, texels
 
@@ -384,7 +386,7 @@ namespace RenderSkip
     rage::grcRenderTargetPC* atlasTarget = nullptr;
     IDirect3DSurface9* atlasDepth = nullptr;
     bool bFillPending = false;
-    uint32_t intoAtlas = 0, intoAtlasFailed = 0;
+    uint32_t intoAtlas = 0, intoAtlasFailed = 0, clearFailures = 0;
 
     // FarCascadesResolution: drawn into the atlas, the fourth cascade (85 to 256 m) takes 1/n of the side (1024 of 2048
     // at 2), in the corner of its quarter at its left and top edge: a quarter of the texels to fill. The third, from 30 m
@@ -431,10 +433,15 @@ namespace RenderSkip
     bool BindAtlas(IDirect3DDevice9* device, int index, uint32_t divisor)
     {
         IDirect3DSurface9* surface = nullptr;
-        if (!device || !atlasTarget || !atlasTarget->mD3DTexture || FAILED(atlasTarget->mD3DTexture->GetSurfaceLevel(0, &surface)))
+        if (!device || !RealSetViewport || !RealSetScissorRect || !atlasTarget || !atlasTarget->mD3DTexture ||
+            FAILED(atlasTarget->mD3DTexture->GetSurfaceLevel(0, &surface)) || !surface)
             return false;
         D3DSURFACE_DESC desc{}, depthDesc{};
-        surface->GetDesc(&desc);
+        if (FAILED(surface->GetDesc(&desc)) || desc.Width != cascadeSide * 4 || desc.Height != cascadeSide)
+        {
+            surface->Release();
+            return false;
+        }
         if (atlasDepth)
         {
             atlasDepth->GetDesc(&depthDesc);
@@ -446,42 +453,44 @@ namespace RenderSkip
         }
         if (!atlasDepth)
             device->CreateDepthStencilSurface(desc.Width, desc.Height, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &atlasDepth, nullptr);
-        bool fits = atlasDepth && desc.Width == cascadeSide * 4 && desc.Height == cascadeSide;
+        SavedFrameTargets previous(device);
+        if (!atlasDepth || !previous)
+        {
+            previous.Discard();
+            surface->Release();
+            return false;
+        }
         // Not while the atlas is still on a sampler (the lighting's s15 from the frame before): drawn into while bound
         // for reading, DXVK took every draw as a feedback loop and the frame lost a third of its rate. Through the game's
         // device wrapper and the device both, so the wrapper binds it again for the lighting.
-        if (fits)
-            if (auto wrapper = rage::grcDevice::GetD3DDevice())
-            {
-                static constexpr DWORD stages[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-                    D3DVERTEXTEXTURESAMPLER0, D3DVERTEXTEXTURESAMPLER1, D3DVERTEXTEXTURESAMPLER2, D3DVERTEXTEXTURESAMPLER3 };
-                for (DWORD stage : stages)
-                {
-                    IDirect3DBaseTexture9* bound = nullptr;
-                    device->GetTexture(stage, &bound);
-                    bool atlas = bound == atlasTarget->mD3DTexture ||
-                        (RageDirect3DDevice9::g_TexturesBySampler && RageDirect3DDevice9::GetTexture(stage) == atlasTarget->mD3DTexture);
-                    if (bound)
-                        bound->Release();
-                    if (atlas)
-                        RageDirect3DDevice9::SetTextureBoth(wrapper, stage, nullptr);
-                }
-            }
-        // The viewport the game's lock set for its own target (its depth range is kept)
-        D3DVIEWPORT9 viewport{};
-        device->GetViewport(&viewport);
-        bool bound = fits && SUCCEEDED(device->SetRenderTarget(0, surface)) && SUCCEEDED(device->SetDepthStencilSurface(atlasDepth));
-        surface->Release();
-        // SetRenderTarget left the viewport and the scissor on the whole atlas, and the game's device wrapper does not
-        // send again the viewport it takes as set already: the cascade was drawn over all four quarters
-        if (bound && RealSetViewport && RealSetScissorRect)
+        auto wrapper = rage::grcDevice::GetD3DDevice();
+        static constexpr DWORD stages[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            D3DVERTEXTEXTURESAMPLER0, D3DVERTEXTEXTURESAMPLER1, D3DVERTEXTEXTURESAMPLER2, D3DVERTEXTEXTURESAMPLER3 };
+        for (DWORD stage : stages)
         {
-            DWORD side = cascadeSide / divisor;
-            D3DVIEWPORT9 quarter{ DWORD(index) * cascadeSide, 0, side, side, viewport.MinZ, viewport.MaxZ };
-            RealSetViewport(device, &quarter);
-            RECT rect{ LONG(index) * LONG(cascadeSide), 0, LONG(index) * LONG(cascadeSide) + LONG(side), LONG(side) };
-            RealSetScissorRect(device, &rect);
+            IDirect3DBaseTexture9* texture = nullptr;
+            device->GetTexture(stage, &texture);
+            const bool atlas = texture == atlasTarget->mD3DTexture ||
+                (RageDirect3DDevice9::g_TexturesBySampler && RageDirect3DDevice9::GetTexture(stage) == atlasTarget->mD3DTexture);
+            if (texture) texture->Release();
+            if (atlas && !RageDirect3DDevice9::SetTextureBoth(wrapper ? wrapper : device, stage, nullptr))
+            {
+                previous.Discard();
+                surface->Release();
+                return false;
+            }
         }
+        // SetRenderTarget resets the viewport and scissor to the entire atlas.
+        // Leave the game's targets in place if any part of the switch fails.
+        const auto& viewport = previous.Viewport();
+        const DWORD side = cascadeSide / divisor;
+        D3DVIEWPORT9 quarter{ DWORD(index) * cascadeSide, 0, side, side, viewport.MinZ, viewport.MaxZ };
+        RECT rect{ LONG(quarter.X), 0, LONG(quarter.X + side), LONG(side) };
+        const bool bound = SUCCEEDED(device->SetRenderTarget(0, surface)) &&
+            SUCCEEDED(device->SetDepthStencilSurface(atlasDepth)) &&
+            SUCCEEDED(RealSetViewport(device, &quarter)) && SUCCEEDED(RealSetScissorRect(device, &rect));
+        surface->Release();
+        if (bound) previous.Discard();
         return bound;
     }
     bool bNightCascade = false;     // the cascade just locked was the night's, its draws left out
@@ -564,6 +573,7 @@ namespace RenderSkip
     Drop CascadeDrop()
     {
         bAtlasLeftOut = false;
+        failedQuarter = -1;
         lastCascade = -1;
         bCascadeAtNight = IsNight();
         bNightCascade = !bCascadesAtNight && bCascadeAtNight;
@@ -676,6 +686,23 @@ namespace RenderSkip
         drop = depth > 0 ? stack[depth - 1].drop : Drop::Nothing;
     }
 
+    // A converted caster cannot go through the game's copy pass. Suppress
+    // both writes and clear only the failed quarter on the next atlas lock.
+    void AbortAtlasCascade(bool failedBind = false)
+    {
+        stack[depth - 1].drop = Drop::Everything;
+        Refresh();
+        bAtlasLeftOut = true;
+        failedQuarter = lastCascade;
+        InvalidateCascades();
+        if (failedBind)
+        {
+            ++intoAtlasFailed;
+            bCascadesIntoAtlas = false;
+        }
+        else ++clearFailures;
+    }
+
     // The trace: one line an event, for two scene frames
     std::vector<std::string> trace;
     uint32_t traceFrom = 0, traceUntil = 0;
@@ -728,27 +755,39 @@ namespace RenderSkip
     HRESULT(__stdcall* RealStretchRect)(IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, IDirect3DSurface9*, const RECT*, D3DTEXTUREFILTERTYPE) = nullptr;
     HRESULT(__stdcall* RealColorFill)(IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, D3DCOLOR) = nullptr;
 
-    // The colour of a cascade drawn into the atlas. A clear goes no further than the viewport, so a far cascade's corner
-    // is all that is cleared each pass; the quarter around it, which the shaders' filter touches at the window's edge,
-    // is cleared whole once, or it would keep what was drawn there before
-    void ClearQuarter(IDirect3DDevice9* device, int index, uint32_t divisor, D3DCOLOR colour, float z, DWORD stencil)
+    // Clear is clipped to the current viewport. A temporary expansion must
+    // also bypass the scissor and our per-cascade viewport translation.
+    HRESULT ClearAtlasArea(IDirect3DDevice9* device, const D3DVIEWPORT9& area, DWORD flags, D3DCOLOR colour, float z, DWORD stencil)
     {
-        auto quarter = Quarter(index);
+        D3DVIEWPORT9 saved{};
+        DWORD scissor = FALSE;
+        if (!RealSetViewport || !RealClear || FAILED(device->GetViewport(&saved)) ||
+            FAILED(device->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissor))) return D3DERR_INVALIDCALL;
+        HRESULT result = RealSetViewport(device, &area);
+        if (FAILED(result)) return result;
+        if (scissor) result = device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+        if (SUCCEEDED(result))
+        {
+            result = RealClear(device, 0, nullptr, flags, colour, z, stencil);
+            if (scissor && FAILED(device->SetRenderState(D3DRS_SCISSORTESTENABLE, scissor))) result = D3DERR_INVALIDCALL;
+        }
+        if (FAILED(RealSetViewport(device, &saved))) return D3DERR_INVALIDCALL;
+        return result;
+    }
+
+    // Clear the unused border once per resolution so filtering at the
+    // corner never reads the previous full-size image.
+    HRESULT ClearQuarter(IDirect3DDevice9* device, int index, uint32_t divisor, D3DCOLOR colour, float z, DWORD stencil)
+    {
         if (wholeClears[index] == divisor)
         {
-            RealClear(device, 1, &quarter, D3DCLEAR_TARGET, colour, z, stencil);
-            return;
+            auto quarter = Quarter(index);
+            return RealClear(device, 1, &quarter, D3DCLEAR_TARGET, colour, z, stencil);
         }
-        wholeClears[index] = divisor;
-        D3DVIEWPORT9 saved{}, whole{ DWORD(index) * cascadeSide, 0, cascadeSide, cascadeSide, 0.0f, 1.0f };
-        DWORD scissor = FALSE;
-        device->GetViewport(&saved);
-        device->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissor);
-        RealSetViewport(device, &whole);
-        device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-        RealClear(device, 1, &quarter, D3DCLEAR_TARGET, colour, z, stencil);
-        device->SetRenderState(D3DRS_SCISSORTESTENABLE, scissor);
-        RealSetViewport(device, &saved);
+        const D3DVIEWPORT9 whole{ DWORD(index) * cascadeSide, 0, cascadeSide, cascadeSide, 0.0f, 1.0f };
+        const HRESULT result = ClearAtlasArea(device, whole, D3DCLEAR_TARGET, colour, z, stencil);
+        if (SUCCEEDED(result)) wholeClears[index] = divisor;
+        return result;
     }
 
     using LockFn = void(__thiscall*)(void*, uint32_t, rage::grcRenderTargetPC*, rage::grcRenderTargetPC*, uint32_t, bool, uint32_t);
@@ -811,40 +850,31 @@ namespace RenderSkip
             }
             else
             {
-                // Its casters wrote converted depths into the target, which the copy would convert again: this frame's
-                // cascade is wrong, the next ones go the game's way
-                InvalidateCascades();
-                intoAtlasFailed++;
-                bCascadesIntoAtlas = false;
+                AbortAtlasCascade(true);
             }
         }
-        // The night's quarter of the atlas, bound now: 1.0 in it, which the lighting takes as lit for any depth. The atlas
-        // holds 0.5 - 0.0005 z of the casters (cascadeConvert) and a point is lit where that is no less than its own; the
-        // cascade cleared to 1.0 and copied there as before was a caster at z 1, which shadowed everything on one side of
-        // that plane through the light's space: one long straight shadow over walls and roofs, moving with the camera
-        if (index == 0 && depth > 0 && stack[depth - 1].kind == CascadeAtlas && stack[depth - 1].drop == Drop::Everything &&
-            bNightCascade && RealClear)
+        if (index != 0 || depth <= 0 || stack[depth - 1].kind != CascadeAtlas || drop != Drop::Everything)
+            return;
+        // White in the converted atlas is lit at every receiver depth.
+        auto device = RageDirect3DDevice9::GetRuntimeDevice();
+        if (failedQuarter >= 0)
         {
-            bNightCascade = false;
-            // All of it, once a frame: a clear takes only the viewport, which may still be the cascade's
-            auto device = RageDirect3DDevice9::GetRuntimeDevice();
-            IDirect3DSurface9* surface = nullptr;
+            const int k = failedQuarter;
+            failedQuarter = -1;
+            const D3DVIEWPORT9 quarter{ DWORD(k) * cascadeSide, 0, cascadeSide, cascadeSide, 0.0f, 1.0f };
+            if (device) ClearAtlasArea(device, quarter, D3DCLEAR_TARGET, 0xFFFFFFFF, 1.0f, 0);
+        }
+        if (!bNightCascade) return;
+        bNightCascade = false;
+        IDirect3DSurface9* surface = nullptr;
+        if (device && nightAtlasFrame != TemporalAA::SceneFrame && SUCCEEDED(device->GetRenderTarget(0, &surface)) && surface)
+        {
             D3DSURFACE_DESC desc{};
-            if (device && nightAtlasFrame != TemporalAA::SceneFrame && SUCCEEDED(device->GetRenderTarget(0, &surface)) && surface)
-            {
-                surface->GetDesc(&desc);
-                surface->Release();
+            const HRESULT result = surface->GetDesc(&desc);
+            surface->Release();
+            const D3DVIEWPORT9 whole{ 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
+            if (SUCCEEDED(result) && SUCCEEDED(ClearAtlasArea(device, whole, D3DCLEAR_TARGET, 0xFFFFFFFF, 1.0f, 0)))
                 nightAtlasFrame = TemporalAA::SceneFrame;
-                D3DVIEWPORT9 saved{}, whole{ 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
-                DWORD scissor = FALSE;
-                device->GetViewport(&saved);
-                device->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissor);
-                device->SetViewport(&whole);
-                device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-                RealClear(device, 0, nullptr, D3DCLEAR_TARGET, 0xFFFFFFFF, 1.0f, 0);
-                device->SetRenderState(D3DRS_SCISSORTESTENABLE, scissor);
-                device->SetViewport(&saved);
-            }
         }
     }
 
@@ -923,7 +953,11 @@ namespace RenderSkip
             if (drop == Drop::Nothing && depth > 0 && stack[depth - 1].intoAtlas >= 0 && RealClear)
                 if (auto device = RageDirect3DDevice9::GetRuntimeDevice())
                 {
-                    ClearQuarter(device, stack[depth - 1].intoAtlas, stack[depth - 1].divisor, 0xFFFFFFFF, 1.0f, 0);
+                    if (FAILED(ClearQuarter(device, stack[depth - 1].intoAtlas, stack[depth - 1].divisor, 0xFFFFFFFF, 1.0f, 0)))
+                    {
+                        AbortAtlasCascade();
+                        return true;
+                    }
                     if (Tracing())
                         TraceEvent(std::format("fill of quarter {} cleared to 1.0", stack[depth - 1].intoAtlas));
                     return true;
@@ -1129,20 +1163,12 @@ namespace RenderSkip
             // fast one (one of a rectangle of the big buffer took the cascades about as long as the copy it saves)
             if (DWORD depthFlags = flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL))
             {
-                D3DVIEWPORT9 saved{}, whole{ 0, 0, cascadeSide * 4, cascadeSide, 0.0f, 1.0f };
-                DWORD scissor = FALSE;
-                device->GetViewport(&saved);
-                device->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissor);
-                RealSetViewport(device, &whole);
-                device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-                result = RealClear(device, 0, nullptr, depthFlags, colour, z, stencil);
-                device->SetRenderState(D3DRS_SCISSORTESTENABLE, scissor);
-                RealSetViewport(device, &saved);
+                const D3DVIEWPORT9 whole{ 0, 0, cascadeSide * 4, cascadeSide, 0.0f, 1.0f };
+                result = ClearAtlasArea(device, whole, depthFlags, colour, z, stencil);
             }
-            if (flags & D3DCLEAR_TARGET)
-            {
-                ClearQuarter(device, stack[depth - 1].intoAtlas, stack[depth - 1].divisor, colour, z, stencil);
-            }
+            if (SUCCEEDED(result) && (flags & D3DCLEAR_TARGET))
+                result = ClearQuarter(device, stack[depth - 1].intoAtlas, stack[depth - 1].divisor, colour, z, stencil);
+            if (FAILED(result)) AbortAtlasCascade();
             return result;
         }
         return RealClear(device, count, rects, flags, colour, z, stencil);
@@ -1496,6 +1522,8 @@ public:
             atlasDepth = nullptr;
             atlasTarget = nullptr;
             for (auto& pending : pendingIntoAtlas) pending = false;
+            failedQuarter = -1;
+            bFillPending = false;
             nightAtlasFrame = ~0u;
             InvalidateCascades();
             for (auto& divisor : wholeClears)
@@ -1560,10 +1588,12 @@ public:
             rejectedFits = missingFits = 0;
             if (intoAtlas || intoAtlasFailed)
                 text += std::format("cascades drawn into the atlas: {}{}; ", intoAtlas, intoAtlasFailed ? ", then could not bind it and stopped" : "");
+            if (clearFailures)
+                text += std::format("cascades dropped after a failed clear: {}; ", clearFailures);
             if (shrunk || shrinkMisses)
                 text += std::format("far cascade read in its quarter's corner: {}{}; ", shrunk,
                     shrinkMisses ? std::format(", {} with no bound at the edge (then drawn whole)", shrinkMisses) : std::string());
-            intoAtlas = shrunk = shrinkMisses = 0;
+            intoAtlas = intoAtlasFailed = clearFailures = shrunk = shrinkMisses = 0;
             for (int kind = CascadeTarget; kind < Kinds; kind++)
                 if (dropped[kind] || halfRates[kind].skipped || halfRates[kind].kept)
                     text += std::format("{}: {} calls left out, {} frames left out, {} drawn; ", KindNames[kind], dropped[kind],
