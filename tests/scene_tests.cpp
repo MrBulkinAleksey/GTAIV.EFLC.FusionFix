@@ -499,6 +499,16 @@ TEST(upscaler_packet_only_accepts_the_matching_response)
     CHECK(P::NextRequest(UINT32_MAX) == 1);
 }
 
+TEST(frame_generation_provider_accepts_either_external_upscaler)
+{
+    using UpscalerProtocol::CanOfferFrameGeneration;
+    CHECK(CanOfferFrameGeneration(true, false, true));
+    CHECK(CanOfferFrameGeneration(false, true, true));
+    CHECK(CanOfferFrameGeneration(true, true, true));
+    CHECK(!CanOfferFrameGeneration(false, false, true));
+    CHECK(!CanOfferFrameGeneration(true, true, false));
+}
+
 TEST(frame_generation_resets_preparation_after_gaps_and_late_cuts)
 {
     using UpscalerProtocol::NeedsGenerationReset;

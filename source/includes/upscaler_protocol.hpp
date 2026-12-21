@@ -49,6 +49,13 @@ namespace UpscalerProtocol
     // wake the reader, the serial publishes all fields in the packet.
     constexpr uint32_t NextRequest(uint32_t serial) { return serial == UINT32_MAX ? 1u : serial + 1u; }
 
+    // This host submits generation inputs only with an external upscaler.
+    // The FSR interpolation provider can accompany either backend.
+    constexpr bool CanOfferFrameGeneration(bool dlss, bool fsr, bool interpolation)
+    {
+        return interpolation && (dlss || fsr);
+    }
+
     constexpr bool NeedsGenerationReset(uint64_t previous, uint64_t current, bool cut)
     {
         return cut || !previous || !current || previous + 1 != current;

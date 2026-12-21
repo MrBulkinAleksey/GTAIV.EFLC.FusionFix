@@ -1079,28 +1079,6 @@ namespace
         std::atomic<uint32_t> callbackOk{0}, callbackReset{0}, callbackFailed{0};
         std::atomic<bool> callbackRejected{false};
 
-        // The versions of an effect the runtime has for this GPU, logged
-        uint64_t LogVersions(uint64_t createDescType, const char* effect)
-        {
-            uint64_t count = 0;
-            ffxQueryDescGetVersions versions{};
-            versions.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
-            versions.createDescType = createDescType;
-            versions.device = device;
-            versions.outputCount = &count;
-            if (functions.Query(nullptr, &versions.header) != FFX_API_RETURN_OK || count == 0)
-                return 0;
-
-            std::vector<uint64_t> ids(count);
-            std::vector<const char*> names(count);
-            versions.versionIds = ids.data();
-            versions.versionNames = names.data();
-            if (functions.Query(nullptr, &versions.header) == FFX_API_RETURN_OK)
-                for (uint64_t i = 0; i < count; ++i)
-                    Log("%s version available: %s", effect, names[i] ? names[i] : "?");
-            return count;
-        }
-
     public:
         bool available = false;
         bool frameGenerationAvailable = false;
@@ -1145,22 +1123,17 @@ namespace
                 return false;
             }
 
-            if (LogVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, "FSR") == 0)
-            {
-                message = "FSR is not available: the FidelityFX runtime has no upscaler for this GPU";
-                return false;
-            }
-
-            // amd_fidelityfx_framegeneration_dx12.dll next to the loader
-            frameGenerationAvailable = functions.Configure &&
-                LogVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, "Frame generation") != 0;
+            const auto support = RenderScene::DX12::QueryFidelityFxSupport(functions, device, Log);
+            available = support.upscale;
+            frameGenerationAvailable = support.generate;
             if (!frameGenerationAvailable)
                 Log("Frame generation unavailable: %s", functions.Configure ?
                     "no compatible FidelityFX provider" : "missing ffxConfigure");
 
-            available = true;
-            message = "FSR available";
-            return true;
+            message = available ? "FSR available" : "FSR is not available: the FidelityFX runtime has no upscaler for this GPU";
+            if (!available && frameGenerationAvailable)
+                Log("Frame generation remains available with a separate upscaler");
+            return available || frameGenerationAvailable;
         }
 
         bool Create(uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight, bool dynamic)
@@ -3038,7 +3011,8 @@ namespace
             Log("Native DXR 1.1 available: %u", shared.DXRAvailable);
             shared.DLSSAvailable = dlss.available;
             shared.FSRAvailable = fsr.available;
-            shared.FrameGenerationAvailable = fsr.available && fsr.frameGenerationAvailable;
+            shared.FrameGenerationAvailable = Protocol::CanOfferFrameGeneration(dlss.available, fsr.available,
+                fsr.frameGenerationAvailable);
             connection.Message("%s; %s", dlssMessage.c_str(), fsrMessage.c_str());
             connection.Respond(Protocol::Status::Ok, 0);
 

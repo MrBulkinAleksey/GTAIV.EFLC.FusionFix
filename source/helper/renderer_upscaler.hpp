@@ -227,6 +227,44 @@ namespace RenderScene::DX12
         return NGX_D3D12_CREATE_DLSS_EXT(cmd, 1, 1, &dlssFeature, ngxParameters, &create);
     }
 
+    // Upscaling and frame generation are separate providers. A host may
+    // pair NVIDIA upscaling with AMD interpolation without an FSR upscaler.
+    struct FidelityFxSupport
+    {
+        bool upscale = false;
+        bool generate = false;
+    };
+
+    inline FidelityFxSupport QueryFidelityFxSupport(const ffxFunctions& api, ID3D12Device* device,
+                                                    UpscalerLog log = nullptr)
+    {
+        if (!api.Query || !api.Dispatch || !api.CreateContext || !api.DestroyContext) return {};
+        const auto available = [&](uint64_t type, const char* effect)
+        {
+            uint64_t count = 0;
+            ffxQueryDescGetVersions query{};
+            query.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+            query.createDescType = type;
+            query.device = device;
+            query.outputCount = &count;
+            if (api.Query(nullptr, &query.header) != FFX_API_RETURN_OK || !count) return false;
+
+            // Names are diagnostic only. A failed second query cannot
+            // invalidate the provider count returned by the first one.
+            if (log)
+            {
+                std::vector<const char*> names(count);
+                query.versionNames = names.data();
+                if (api.Query(nullptr, &query.header) == FFX_API_RETURN_OK)
+                    for (size_t i = 0; i < names.size() && i < count; ++i)
+                        log("%s version available: %s", effect, names[i] ? names[i] : "?");
+            }
+            return true;
+        };
+        return { available(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, "FSR"),
+            api.Configure && available(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, "Frame generation") };
+    }
+
     // Create immediately while the chained backend and version descriptors
     // are alive. Dynamic frames use an active rectangle in the max allocation.
     inline auto CreateFsrUpscaleContext(const ffxFunctions& ffx, ID3D12Device* device, ffxContext& fsrContext,
@@ -400,19 +438,6 @@ namespace RenderScene::DX12
 
         UpscalerBackend activeBackend = UpscalerBackend::None;
 
-        uint64_t QueryFfxVersions(uint64_t createType) const
-        {
-            if (!ffx.Query) return 0;
-            ffxQueryDescGetVersions q{};
-            q.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
-            q.createDescType = createType;
-            q.device = device;
-            uint64_t count = 0;
-            q.outputCount = &count;
-            if (ffx.Query(nullptr, &q.header) != FFX_API_RETURN_OK) return 0;
-            return count;
-        }
-
         void InitFsr(const std::vector<std::wstring>& searchPaths, UpscalerLog log)
         {
             for (const auto& dir : searchPaths)
@@ -431,9 +456,9 @@ namespace RenderScene::DX12
             }
             if (!ffxModule) return;
             ffxLoadFunctions(&ffx, ffxModule);
-            if (!ffx.CreateContext || !ffx.DestroyContext || !ffx.Query || !ffx.Dispatch) return;
-            fsrAvailable = QueryFfxVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE) != 0;
-            fgAvailable = ffx.Configure && QueryFfxVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION) != 0;
+            const auto support = QueryFidelityFxSupport(ffx, device);
+            fsrAvailable = support.upscale;
+            fgAvailable = support.generate;
             if (log)
                 log("RenderScene::DX12::Upscaler FSR=%u, FSR-FG=%u", unsigned(fsrAvailable), unsigned(fgAvailable));
         }
@@ -476,7 +501,7 @@ namespace RenderScene::DX12
             device = d3d;
             InitFsr(searchPaths, log);
             InitDlss(searchPaths, dataPath, projectId, log);
-            return fsrAvailable || dlssAvailable;
+            return fsrAvailable || dlssAvailable || fgAvailable;
         }
 
         bool CreateUpscaler(ID3D12GraphicsCommandList* cmd, UpscalerBackend requested,
