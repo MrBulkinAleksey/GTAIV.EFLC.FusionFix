@@ -1909,6 +1909,29 @@ TEST(scene_screen_handoff_bridges_only_one_unfinished_evaluation)
     CHECK(RS::ScreenHandoff{}.Select(101,1,0,requested,true) == 0);
 }
 
+TEST(scene_timing_window_rejects_isolated_stalls_in_any_position)
+{
+    for (unsigned stall = 0; stall < 30; ++stall)
+    {
+        RS::TimingWindow window;
+        window.Add(0);
+        window.Add(150);
+        window.Add(std::numeric_limits<double>::quiet_NaN());
+        CHECK(window.samples == 0);
+        for (unsigned i = 0; i < 30; ++i)
+            window.Add(i == stall ? 145 : i == (stall + 1) % 30 ? 1 : 16);
+        CHECK(window.samples == 30);
+        CHECK(window.Trimmed() == 16);
+    }
+
+    RS::TimingWindow sustained;
+    sustained.Add(16);
+    sustained.Add(24);
+    CHECK(sustained.Trimmed() == 0);
+    for (int i = 0; i < 28; ++i) sustained.Add(24);
+    CHECK(sustained.Trimmed() == 24);
+}
+
 TEST(scene_ray_budget_tracks_sustained_dxr_cost_and_stops_raising_pressure_when_stable)
 {
     RS::RayBudget budget;

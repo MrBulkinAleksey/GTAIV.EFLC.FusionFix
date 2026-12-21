@@ -80,13 +80,12 @@ namespace
     RenderScene::RayBudget rayBudget;
     float effectPressure = 0.0f;
     uint64_t resizeAfter = 0;
-    double averageMs = 0.0;
     RenderScene::TimingWindow sceneWindow;
     struct Timer
     {
         IDirect3DQuery9 *start{}, *stop{}, *freq{};
         uint32_t dxrUs{};
-        bool pending{};
+        bool pending{}, discard{};
         void Release()
         {
             if (start) start->Release();
@@ -505,12 +504,23 @@ namespace
 
     // ---------------------------------------------------------------------------------------------
 
+    // Reload may happen in the post pass, between the two timestamps.
+    // Drain in-flight queries normally but keep them out of the next window.
+    void DiscardTimings()
+    {
+        sceneWindow = {};
+        for (auto& t : timers)
+            t.discard = true;
+    }
+
     // [ANTIALIASING] DynamicResolution gates it; DynamicResolutionScale is the fraction of the max render size the
     // scene renders at (1 = the max). Read at startup and on Ctrl+Shift+F10; the size itself is applied between frames.
     void ReadSettings(CIniReader& iniReader)
     {
-        dynamicLimit = std::clamp(iniReader.ReadFloat("ANTIALIASING", "DynamicResolutionScale", 1.0f), 0.5f, 1.0f);
-        dynamicFloor = std::clamp(iniReader.ReadFloat("ANTIALIASING", "DynamicResolutionMinimum", 0.7f), 0.5f, dynamicLimit);
+        const float limit = iniReader.ReadFloat("ANTIALIASING", "DynamicResolutionScale", 1.0f);
+        const float minimum = iniReader.ReadFloat("ANTIALIASING", "DynamicResolutionMinimum", 0.7f);
+        dynamicLimit = std::isfinite(limit) ? std::clamp(limit, 0.5f, 1.0f) : 1.0f;
+        dynamicFloor = std::clamp(std::isfinite(minimum) ? minimum : 0.7f, 0.5f, dynamicLimit);
         const int previousFps = targetFps;
         const float previousMs = configuredRayMs;
         targetFps = std::clamp(iniReader.ReadInteger("ANTIALIASING", "DynamicResolutionTargetFPS", 60), 0, 240);
@@ -522,16 +532,24 @@ namespace
         else
             rayBudget.ClearWindow();
         rayTimingRequested = false;
-        averageMs = 0;
         effectPressure = 0;
-        sceneWindow = {};
+        DiscardTimings();
         resizeAfter = 0;
+    }
+
+    void DisableTimers()
+    {
+        timerUnsupported = true;
+        fDynamicScale = dynamicLimit;
+        DiscardTimings();
+        LogOnce(11, "GPU timestamps unavailable, disabling automatic budgets until device reset");
     }
 
     // Sample the scene through the upscale, before presentation. Never flush to obtain a timestamp.
     void StartTimer()
     {
-        if ((!bDynamic && !adaptiveEffects && !rayTimingRequested) || !targetFps || timerUnsupported || timing) return;
+        if ((!bDynamic && !adaptiveEffects && !rayTimingRequested) || !targetFps || timerUnsupported || timing ||
+            GetTickCount64() < resizeAfter) return;
         auto device = RageDirect3DDevice9::GetRuntimeDevice();
         if (!device) return;
         timerSlot = (timerSlot + 1) % std::size(timers);
@@ -539,15 +557,22 @@ namespace
         if (t.pending)
         {
             UINT64 hz{}, begin{}, end{};
-            if (t.stop->GetData(&end, sizeof(end), 0) != S_OK) return;
+            const HRESULT stop = t.stop->GetData(&end, sizeof(end), 0);
+            if (stop == S_FALSE) return;
+            if (FAILED(stop)) return DisableTimers();
+            if (!t.discard)
+            {
+                const HRESULT start = t.start->GetData(&begin, sizeof(begin), 0);
+                const HRESULT frequency = t.freq->GetData(&hz, sizeof(hz), 0);
+                if (FAILED(start) || FAILED(frequency)) return DisableTimers();
+                if (start == S_FALSE || frequency == S_FALSE) return;
+            }
             t.pending = false;
-            if (t.start->GetData(&begin, sizeof(begin), 0) == S_OK && t.freq->GetData(&hz, sizeof(hz), 0) == S_OK &&
-                hz && end > begin && GetTickCount64() >= resizeAfter)
+            if (hz && end > begin)
             {
                 const double ms = double(end - begin) * 1000.0 / double(hz);
                 if (ms > 0.1 && ms < 150.0)
                 {
-                    averageMs = sceneWindow.samples ? averageMs * 0.9 + ms * 0.1 : ms;
                     if (!sceneWindow.samples) rayBudget.gpu = {};
                     sceneWindow.Add(ms);
                     rayBudget.gpu.Add(t.dxrUs * 0.001);
@@ -557,12 +582,10 @@ namespace
         if ((!t.start && FAILED(device->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &t.start))) ||
             (!t.stop && FAILED(device->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &t.stop))) ||
             (!t.freq && FAILED(device->CreateQuery(D3DQUERYTYPE_TIMESTAMPFREQ, &t.freq))))
-        {
-            timerUnsupported = true;
-            LogOnce(11, "GPU timestamps unavailable, using fixed resolution scale");
-            return;
-        }
+            return DisableTimers();
+        t.discard = false;
         timing = SUCCEEDED(t.freq->Issue(D3DISSUE_END)) && SUCCEEDED(t.start->Issue(D3DISSUE_END));
+        if (!timing) DisableTimers();
     }
 
     void HoldRetiredUntilReset()
@@ -577,7 +600,7 @@ namespace
         auto device = RageDirect3DDevice9::GetRuntimeDevice();
         if (!device || !RenderScale::OnDynamicResize || retiredFence) return;
         resizeAfter = GetTickCount64() + 1500;
-        sceneWindow = {};
+        DiscardTimings();
         struct Replacement
         {
             rage::grcRenderTargetPC* rt{};
@@ -675,7 +698,6 @@ namespace
         timerUnsupported = timing = bDynamic = false;
         rayBudget.Reset(targetFps);
         rayTimingRequested = false;
-        averageMs = 0;
         effectPressure = 0;
         sceneWindow = {};
         resizeAfter = 0;
@@ -769,6 +791,7 @@ export namespace RenderScale
             auto& t = timers[timerSlot];
             t.dxrUs = dxrUs;
             t.pending = SUCCEEDED(t.stop->Issue(D3DISSUE_END));
+            if (!t.pending) DisableTimers();
             timing = false;
         }
         // The 1.5 s delay limits resolution changes, not GPU reclamation.
@@ -787,21 +810,21 @@ export namespace RenderScale
         const bool adjustRays = rayTimingRequested && !timerUnsupported;
         if (!adjustRays)
             rayBudget.ClearWindow();
-        if (!bActive && !adaptiveEffects && !adjustRays) { sceneWindow = {}; return; }
+        if (!bActive && !adaptiveEffects && !adjustRays) { DiscardTimings(); return; }
         static auto dynamicPref = FusionFixSettings.GetRef("PREF_DYNAMIC_RESOLUTION");
         if (GetTickCount64() < resizeAfter) return;
         static auto antialiasing = FusionFixSettings.GetRef("PREF_ANTIALIASING");
         bool fsr = antialiasing && antialiasing->get() == FusionFixSettings.AntialiasingText.eFSR &&
             Upscaler::MayBeAvailable(Upscaler::Backend::FSR);
         bDynamic = bActive && fsr && dynamicPref && dynamicPref->get() != 0;
-        if (!bDynamic && !adaptiveEffects && !adjustRays) sceneWindow = {};
+        if (!bDynamic && !adaptiveEffects && !adjustRays) DiscardTimings();
         if (targetFps && sceneWindow.samples >= 30)
         {
             // Spend effect quality first. Restore resolution before increasing ray counts.
-            const double ratio = averageMs * targetFps / 1000.0;
+            const double sceneMs = sceneWindow.Trimmed();
+            const double ratio = sceneMs * targetFps / 1000.0;
             if (adjustRays)
             {
-                const double sceneMs = sceneWindow.Trimmed();
                 const auto dxr = rayBudget.gpu;
                 rayBudget.Update(targetFps, sceneMs, !effectPressure && (!bDynamic || retirementFailed || fDynamicScale >= dynamicLimit));
                 static unsigned windows = 0;
