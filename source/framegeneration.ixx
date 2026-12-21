@@ -296,7 +296,7 @@ namespace
         IDirect3DQuery9* disjoint = nullptr;
         IDirect3DQuery9* frequency = nullptr;
         IDirect3DQuery9* generated = nullptr;
-        IDirect3DQuery9* presented = nullptr;       // right before the rendered frame's Present within the frame
+        IDirect3DQuery9* presented = nullptr;       // rendered image ready, before Present or late EndScene
         std::array<IDirect3DQuery9*, MaxCheckpoints> queries{};
         std::array<uint32_t, MaxCheckpoints> draws{};
         size_t count = 0;
@@ -307,6 +307,7 @@ namespace
         bool diagnostics = false;
         bool hadGenerated = false;
         bool hadPresent = false;
+        bool latePresent = false;
         bool issued = false;                        // the frame is over, its results are awaited
     };
     std::array<GpuFrame, 4> GpuFrames;
@@ -320,8 +321,9 @@ namespace
 
     struct GpuPacingStats
     {
-        uint32_t frames = 0, presents = 0, measuredPairs = 0, exchanges = 0;
-        double gapMs = 0.0, gapMin = 1e9, gapMax = 0.0, exchangeMs = 0.0;
+        uint32_t frames = 0, presents = 0, exchanges = 0;
+        RenderScene::GpuPresentationGaps gaps;
+        double exchangeMs = 0.0;
         double frameMs = 0.0, at = 0.0, atMin = 1e9, atMax = 0.0, target = 0.0;
     } GpuStats;
 
@@ -446,24 +448,20 @@ namespace
                 g.atMin = std::min(g.atMin, at);
                 g.atMax = std::max(g.atMax, at);
                 UINT64 generated = 0;
-                if (f.hadGenerated && f.generated->GetData(&generated, sizeof(generated), 0) == S_OK &&
-                    generated >= times.front() && generated <= presented)
-                {
-                    const double gap = static_cast<double>(presented - generated) * 1000.0 / static_cast<double>(frequency);
-                    ++g.measuredPairs;
-                    g.gapMs += gap;
-                    g.gapMin = std::min(g.gapMin, gap);
-                    g.gapMax = std::max(g.gapMax, gap);
-                }
+                if (f.hadGenerated && f.generated->GetData(&generated, sizeof(generated), 0) == S_OK)
+                    g.gaps.Record(times.front(),generated,presented,times[f.count-1],frequency,f.latePresent);
             }
             if (g.frames >= 300)
             {
                 Log("GPU pacing (FrameGenerationPacing %d) over %u frames: %.2f ms of GPU work a frame, rendered frame presented at %.2f of it (%.2f..%.2f, aimed at %.2f, %u measured), draw call %.0f of %.0f",
                     nPacing, g.frames, g.frameMs / g.frames, g.presents ? g.at / g.presents : 0.0, g.presents ? g.atMin : 0.0, g.presents ? g.atMax : 0.0,
                     Aim(1), g.presents, g.target / g.frames, DrawsEma);
-                if (g.measuredPairs)
-                    Log("GPU generated to rendered Present: %.2f ms (%.2f..%.2f, %u measured)",
-                        g.gapMs / g.measuredPairs, g.gapMin, g.gapMax, g.measuredPairs);
+                const auto& gaps = g.gaps;
+                if (gaps.samples)
+                    Log("GPU generated to rendered Present: %.2f ms (%.2f..%.2f, %u measured, %u late)",
+                        gaps.totalMs / gaps.samples, gaps.minimumMs, gaps.maximumMs, gaps.samples, gaps.late);
+                if (gaps.late)
+                    Log("GPU generated to late rendered Present: %.2f ms (%u measured)", gaps.lateMs / gaps.late, gaps.late);
                 if (g.exchanges)
                     Log("GPU Evaluate including copies and wait: %.2f ms (%u measured)", g.exchangeMs / g.exchanges, g.exchanges);
                 g = {};
@@ -828,13 +826,16 @@ namespace
         bool expired = RenderScene::FrameExpired(pendingSince, presentedAt.QuadPart, Win32FrameClock::Frequency());
         if (!expired)
         {
-            if (bGpuRecording && GpuFrames[GpuSlot].diagnostics && !late)
+            if (bGpuRecording && GpuFrames[GpuSlot].diagnostics)
             {
                 auto& f = GpuFrames[GpuSlot];
                 if (generated)
                     f.hadGenerated = f.generated && SUCCEEDED(f.generated->Issue(D3DISSUE_END));
                 else if (GeneratedAt.QuadPart)
+                {
                     f.hadPresent = SUCCEEDED(f.presented->Issue(D3DISSUE_END));
+                    f.latePresent = late;
+                }
             }
             // EndScene can release streams that the game still needs. Only
             // bracket a late Present, after the last draw of the frame.
@@ -851,7 +852,7 @@ namespace
                 if (!expired) hr = device->Present(nullptr, nullptr, nullptr, nullptr);
                 if (late) beginScene = device->BeginScene();
             }
-            if (hr != D3D_OK && bGpuRecording && !late)
+            if (hr != D3D_OK && bGpuRecording)
             {
                 auto& f = GpuFrames[GpuSlot];
                 if (generated) f.hadGenerated = false;
@@ -1014,13 +1015,13 @@ namespace
         // Skip the device checks on draws that cannot issue any work.
         auto& f = GpuFrames[GpuSlot];
         if (bGpuRecording && f.evaluate && !f.evaluated) return;
-        const bool stamp = bGpuRecording && !f.discard && DrawsThisFrame == NextCheckpoint &&
+        const bool stamp = bGpuRecording && !f.discard && DrawsThisFrame >= NextCheckpoint &&
             f.count < MaxCheckpoints - (f.evaluated ? 1u : 3u);
         if (!stamp && !Pending) return;
         if (DeviceUnavailable()) return;
         if (stamp)
         {
-            NextCheckpoint += CheckpointEvery;
+            NextCheckpoint = DrawsThisFrame + CheckpointEvery;
             if (!Checkpoint(device, DrawsThisFrame)) SuspendGpuTiming();
         }
 
@@ -1418,14 +1419,9 @@ namespace
             // first returning frame is the menu itself.
             if (running && Cadence.milliseconds == 0.0) ResetPacing(eligible ? now.QuadPart : 0);
         }
-        if (eligible)
-        {
-            if (Cadence.milliseconds > 0.0 && DrawsThisFrame > 100)
-                DrawsEma = DrawsEma > 0.0 ? DrawsEma + (DrawsThisFrame - DrawsEma) * 0.1 : DrawsThisFrame;
-            NextGpuFrame(device);
-        }
-        else ReleaseGpuTiming();
-        DrawsThisFrame = 0;
+        if (eligible && Cadence.milliseconds > 0.0 && DrawsThisFrame > 100)
+            DrawsEma = DrawsEma > 0.0 ? DrawsEma + (DrawsThisFrame - DrawsEma) * 0.1 : DrawsThisFrame;
+        if (!eligible) ReleaseGpuTiming();
 
         // The game's Present after the last frame should have been left out: it went another way, and the frames would be
         // shown out of order
@@ -1443,9 +1439,16 @@ namespace
         bRetryAtEnd = false;
         if (Pending)
         {
+            // The late copy and flip belong to this pair. Bound their cost
+            // by two stamps at the same draw so it cannot bias earlier draws.
+            const auto& f = GpuFrames[GpuSlot];
+            if (bGpuRecording && !f.discard && f.count < MaxCheckpoints - 1 &&
+                !Checkpoint(device, DrawsThisFrame)) SuspendGpuTiming();
             PresentWaiting(device, true);
             if (AbortLostFrame()) return;
         }
+        if (eligible) NextGpuFrame(device);
+        DrawsThisFrame = 0;
         bBackBufferDrawn = false;
 
         // Finish the previous pair before invalidating its generated texture.

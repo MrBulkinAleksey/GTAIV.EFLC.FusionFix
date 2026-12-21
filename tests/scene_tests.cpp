@@ -609,6 +609,32 @@ TEST(frame_pacing_uses_the_edges_of_a_long_draw_free_exchange)
     CHECK(!gap.Separates(0.2,0.7));
 }
 
+TEST(frame_pacing_includes_late_pairs_without_spreading_flip_cost_over_draws)
+{
+    const uint64_t base = uint64_t(1) << 55;
+    const std::array<uint64_t,4> ticks{base,base+5,base+15,base+20};
+    const std::array<uint32_t,4> draws{0,100,300,300};
+    auto read = [&](size_t i, uint64_t& time) { time = ticks[i]; return true; };
+    RS::FrameTimeline<4> timeline;
+    double draw = 0.0;
+    CHECK(timeline.DrawAt(draws,4,0.5,read,draw) && draw == 200.0);
+    CHECK(timeline.DrawAt(draws,4,0.9,read,draw) && draw == 300.0);
+
+    RS::GpuPresentationGaps gaps;
+    gaps.Record(base,base+5,base+10,base+20,1000,false);
+    gaps.Record(base,base+5,base+20,base+20,1000,true);
+    CHECK(gaps.samples == 2 && gaps.late == 1 && gaps.lateMs == 15.0);
+    CHECK(gaps.minimumMs == 5.0 && gaps.maximumMs == 15.0 && gaps.totalMs == 20.0);
+    gaps.Record(base,base-1,base+10,base+20,1000,true);
+    gaps.Record(base,base+8,base+7,base+20,1000,true);
+    gaps.Record(base,base+8,base+21,base+20,1000,true);
+    gaps.Record(base,base+8,base+9,base+20,0,true);
+    CHECK(gaps.samples == 2 && gaps.late == 1 && gaps.totalMs == 20.0);
+    // A real zero-length gap is a useful bunching measurement.
+    gaps.Record(base,base+10,base+10,base+20,1000,false);
+    CHECK(gaps.samples == 3 && gaps.minimumMs == 0.0);
+}
+
 TEST(frame_pacing_rejects_missing_or_backwards_timestamps)
 {
     RS::FrameTimeline<5> timeline;

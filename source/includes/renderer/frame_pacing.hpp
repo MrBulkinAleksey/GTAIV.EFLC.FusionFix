@@ -142,6 +142,30 @@ namespace RenderScene
         PresentationIntervals NextReport() const { return {last,visibility}; }
     };
 
+    // Both markers must belong to one non-disjoint GPU recording. Keep
+    // delayed pairs in the overall mean and expose their contribution.
+    struct GpuPresentationGaps
+    {
+        uint32_t samples = 0, late = 0;
+        double totalMs = 0.0, minimumMs = 0.0, maximumMs = 0.0, lateMs = 0.0;
+
+        void Record(uint64_t first, uint64_t generated, uint64_t rendered, uint64_t last,
+            uint64_t frequency, bool atEnd)
+        {
+            if (!frequency || first > generated || generated > rendered || rendered > last || first == last) return;
+            const double gap = double(rendered - generated) * 1000.0 / double(frequency);
+            if (!samples || gap < minimumMs) minimumMs = gap;
+            if (!samples || gap > maximumMs) maximumMs = gap;
+            ++samples;
+            totalMs += gap;
+            if (atEnd)
+            {
+                ++late;
+                lateMs += gap;
+            }
+        }
+    };
+
     enum class PresentOutcome { Shown, Expired, RetryAtEnd, Failed };
 
     // A deferred pair has one slot per draw. At the final boundary only
