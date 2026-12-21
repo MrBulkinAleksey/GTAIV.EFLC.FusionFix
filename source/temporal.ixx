@@ -524,19 +524,6 @@ public:
     static inline std::atomic<uint32_t> ResolvePresent = 0; // PresentFrame of the last resolve
     static inline uint32_t JitterCounter = 0;
 
-    static float Halton(uint32_t index, uint32_t base)
-    {
-        float f = 1.0f;
-        float r = 0.0f;
-        while (index > 0)
-        {
-            f /= static_cast<float>(base);
-            r += f * static_cast<float>(index % base);
-            index /= base;
-        }
-        return r;
-    }
-
     static bool IsJitterActive()
     {
         if (TemporalAA::GetMode() == TemporalAA::Mode::Off)
@@ -630,9 +617,7 @@ public:
         // viewports): every frame got an odd index, and Halton(odd, 2) >= 0.5, so all samples were in the same half
         // of the pixel horizontally.
         auto frame = CTimer::m_frameCount ? *CTimer::m_frameCount : JitterCounter++;
-        auto index = (frame % phases) + 1;
-        auto jitterX = Halton(index, 2) - 0.5f;
-        auto jitterY = Halton(index, 3) - 0.5f;
+        const auto [jitterX, jitterY] = RenderScene::TemporalJitter(frame, phases);
 
         // Perspective() copies these projection offsets into P[2][0] and P[2][1]. With P[2][3] = -1 the
         // rendered content moves by -offset in NDC, so this shifts the image right/down by jitterX/jitterY pixels,

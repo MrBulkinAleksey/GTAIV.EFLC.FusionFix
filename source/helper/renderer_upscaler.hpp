@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "renderer/frame_pacing.hpp"
+#include "renderer/temporal_filter.hpp"
 
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers.h>
@@ -61,11 +62,8 @@ namespace RenderScene::DX12
         uint32_t height = 0;
     };
 
-    struct JitterSample
-    {
-        float x = 0.0f;
-        float y = 0.0f;
-    };
+    using RenderScene::JitterSample;
+    using RenderScene::HaltonSequence;
 
     inline float QualityScaleFactor(QualityPreset preset)
     {
@@ -98,27 +96,13 @@ namespace RenderScene::DX12
     {
         if (!renderWidth || !displayWidth) return 8u;
         const float ratio = float(displayWidth) / float(renderWidth);
-        return (std::max)(8u, static_cast<uint32_t>(std::ceil(8.0f * ratio * ratio)));
-    }
-
-    inline float HaltonSequence(uint32_t index, uint32_t base)
-    {
-        float f = 1.0f;
-        float r = 0.0f;
-        while (index > 0u)
-        {
-            f /= float(base);
-            r += f * float(index % base);
-            index /= base;
-        }
-        return r;
+        const float phases = std::ceil(8.0f * ratio * ratio);
+        return phases >= float(UINT32_MAX) ? UINT32_MAX : (std::max)(8u, static_cast<uint32_t>(phases));
     }
 
     inline JitterSample HaltonJitter(uint32_t frameIndex, uint32_t renderWidth, uint32_t displayWidth)
     {
-        const uint32_t phases = JitterPhaseCount(renderWidth, displayWidth);
-        const uint32_t sample = (frameIndex % phases) + 1u;
-        return { HaltonSequence(sample, 2u) - 0.5f, HaltonSequence(sample, 3u) - 0.5f };
+        return TemporalJitter(frameIndex, JitterPhaseCount(renderWidth, displayWidth));
     }
 
     struct UpscaleInputs

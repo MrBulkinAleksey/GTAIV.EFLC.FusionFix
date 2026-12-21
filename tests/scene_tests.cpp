@@ -2753,6 +2753,25 @@ TEST(light_volume_depth_handles_cones_crossing_the_camera)
     CHECK(!RS::LightDepthExtent(std::numeric_limits<float>::quiet_NaN(), 1.f).CanInterpolate(nearClip, farClip));
 }
 
+TEST(temporal_jitter_cycles_from_one_and_preserves_long_sequences)
+{
+    CHECK(RS::HaltonSequence(1,0) == 0.f);
+    CHECK(RS::HaltonSequence(1,1) == 0.f);
+    CHECK(RS::TemporalJitter(10,0).x == 0.f);
+    CHECK(RS::TemporalJitter(0,8).x == 0.f);
+    CHECK(RS::TemporalJitter(1,8).x == -0.25f);
+    CHECK(RS::TemporalJitter(2,8).x == 0.25f);
+    CHECK(std::abs(RS::TemporalJitter(0,8).y + 1.f/6.f) < 1e-6f);
+    for (unsigned phases : {2u, 8u, 16u, 32u, 72u, 128u, 137u})
+        for (unsigned i = 0; i < 2 * phases; ++i)
+        {
+            const auto offset = RS::TemporalJitter(i, phases);
+            const auto expected = RS::HaltonOffset(i % phases + 1u);
+            CHECK(std::abs(offset.x - expected.x) < 1e-6f);
+            CHECK(std::abs(offset.y - expected.y) < 1e-6f);
+        }
+}
+
 TEST(temporal_kernel_matches_normalized_gaussian_across_pixel_phases)
 {
     for (float j : {-1.25f, -0.5f, -0.125f, 0.f, 0.375f, 0.5f, 0.75f})

@@ -3,9 +3,51 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 
 namespace RenderScene
 {
+    struct JitterSample
+    {
+        float x = 0.f;
+        float y = 0.f;
+    };
+
+    constexpr float HaltonSequence(uint32_t index, uint32_t base)
+    {
+        if (base < 2u) return 0.f;
+        float factor = 1.f, value = 0.f;
+        while (index)
+        {
+            factor /= float(base);
+            value += factor * float(index % base);
+            index /= base;
+        }
+        return value;
+    }
+
+    constexpr JitterSample HaltonOffset(uint32_t index)
+    {
+        return { HaltonSequence(index, 2u) - 0.5f, HaltonSequence(index, 3u) - 0.5f };
+    }
+
+    // Index zero is the corner of the pixel. Start each cycle at one.
+    // Keep host phase counts independent of the common precomputed range.
+    inline constexpr auto JitterOffsets = []
+    {
+        std::array<JitterSample, 128> offsets{};
+        for (uint32_t i = 0; i < offsets.size(); ++i)
+            offsets[i] = HaltonOffset(i + 1u);
+        return offsets;
+    }();
+
+    constexpr JitterSample TemporalJitter(uint32_t frame, uint32_t phases)
+    {
+        if (!phases) return {};
+        const auto phase = frame % phases;
+        return phase < JitterOffsets.size() ? JitterOffsets[phase] : HaltonOffset(phase + 1u);
+    }
+
     // Shaders decode raw depth with nearClip * exp2(raw * range).
     inline float ComputeLogDepthRange(float nearClip, float farClip)
     {
