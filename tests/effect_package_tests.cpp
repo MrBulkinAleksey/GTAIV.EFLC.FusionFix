@@ -3,6 +3,7 @@
 #include <Windows.h>
 #include <d3d9.h>
 #include "resources/temporal/TemporalIds.h"
+#include "resources/CASIds.h"
 #include <cstring>
 #include <fstream>
 #include <initializer_list>
@@ -11,7 +12,8 @@
 
 // Read the SM3 resources used by the game. Count static texture instructions
 // per sampler, including those guarded by runtime branches.
-static bool TemporalPass(HMODULE plugin, int id, std::initializer_list<DWORD> channels, std::initializer_list<DWORD> reads)
+static bool PixelPass(HMODULE plugin, int id, std::initializer_list<DWORD> channels,
+    std::initializer_list<DWORD> reads, bool allowPower = true)
 {
     auto info = FindResourceW(plugin, MAKEINTRESOURCEW(id), RT_RCDATA);
     auto loaded = info ? LoadResource(plugin, info) : nullptr;
@@ -48,6 +50,8 @@ static bool TemporalPass(HMODULE plugin, int id, std::initializer_list<DWORD> ch
             ? (token & D3DSI_COMMENTSIZE_MASK) >> D3DSI_COMMENTSIZE_SHIFT
             : (token & D3DSI_INSTLENGTH_MASK) >> D3DSI_INSTLENGTH_SHIFT;
         if (count > shader.size() - i) return false;
+        // A runtime HDR check can leave a log/exp pair for every SDR channel.
+        if (!allowPower && (op == D3DSIO_POW || op == D3DSIO_LOG || op == D3DSIO_EXP)) return false;
         if (op == D3DSIO_TEX || op == D3DSIO_TEXLDD || op == D3DSIO_TEXLDL)
         {
             // Destination, coordinates, sampler, then optional gradients.
@@ -110,15 +114,21 @@ TEST(packaged_effects_match_their_source_and_default_bytecode)
     constexpr DWORD red = D3DSP_WRITEMASK_0;
     constexpr DWORD rg = red | D3DSP_WRITEMASK_1;
     constexpr DWORD rgb = rg | D3DSP_WRITEMASK_2;
-    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_CAMERA, {rg, red}, {1}));
-    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_CAMERA_DEPTH, {rg, red, red}, {1}));
-    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_RESOLVE, {rgb, rgb}, {9, 5, 1, 9, 1}));
-    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_IN_PLACE, {rgb}, {9, 5, 1, 9, 1}));
-    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_STEADY_DEPTH, {red}, {9, 1, 1}));
-    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_OPAQUE_LUMA, {red}, {1}));
-    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_REACTIVE, {red}, {1, 1}));
-    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_RAIN_LAYER, {rgb}, {1, 1}));
-    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_RAIN_COMPOSITE, {rgb}, {1}));
+    CHECK(PixelPass(plugin, IDR_CAS_PS_compiled, {rgb}, {0, 0, 9}, false));
+    CHECK(PixelPass(plugin, IDR_CASMasked_PS_compiled, {rgb}, {0, 0, 9, 9, 9}));
+    CHECK(PixelPass(plugin, IDR_CASRendered_PS_compiled, {rgb}, {0, 0, 9, 0, 9}));
+    CHECK(PixelPass(plugin, IDR_CASMaskedSDR_PS_compiled, {rgb}, {0, 0, 9, 9, 9}, false));
+    CHECK(PixelPass(plugin, IDR_CASRenderedSDR_PS_compiled, {rgb}, {0, 0, 9, 0, 9}, false));
+    CHECK(PixelPass(plugin, IDR_CASUnmasked_PS_compiled, {rgb}, {0, 0, 9}));
+    CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_CAMERA, {rg, red}, {1}));
+    CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_CAMERA_DEPTH, {rg, red, red}, {1}));
+    CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_RESOLVE, {rgb, rgb}, {9, 5, 1, 9, 1}));
+    CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_IN_PLACE, {rgb}, {9, 5, 1, 9, 1}));
+    CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_STEADY_DEPTH, {red}, {9, 1, 1}));
+    CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_OPAQUE_LUMA, {red}, {1}));
+    CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_REACTIVE, {red}, {1, 1}));
+    CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_RAIN_LAYER, {rgb}, {1, 1}));
+    CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_RAIN_COMPOSITE, {rgb}, {1}));
     FreeLibrary(plugin);
 }
 #endif

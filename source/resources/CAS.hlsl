@@ -65,64 +65,93 @@ float4 ApplyCAS(PS_IN i) : COLOR
 // generated frame are sharpened afterwards. The HUD is in them by then: where the finished frame (Present) differs from
 // the frame before the HUD (HudLess) is HUD, left as it is and kept out of its neighbours' sharpening. The generated
 // frame takes the HUD from the rendered one, so the same comparison tells where it is in both.
-uniform float4 CASMaskedParams  : register(c201);   // x: 1 / paper white with HDR output (scRGB), 0 without; zw: one pixel
+uniform float4 CASMaskedParams  : register(c201);   // xy: scale from scRGB to paper white and back, (0,1) in SDR; zw: one pixel
 sampler2D Present               : register(s3);
 sampler2D HudLess               : register(s4);
 
-// On rendered frames Scene already is Present. Specialize at compile time.
-bool IsHud(float2 uv, float3 shown, bool rendered)
+// These switches are constants in the masked SDR variants. With no
+// matching capture the mask is identically zero for either shown frame.
+struct CasMode
 {
-    float3 p = rendered ? shown : tex2Dlod(Present, float4(uv, 0.0f, 0.0f)).rgb;
+    bool rendered;
+    bool masked;
+    bool hdr;
+};
+
+bool IsHud(float2 uv, float3 shown, CasMode mode)
+{
+    if (!mode.masked) return false;
+    float3 p = mode.rendered ? shown : tex2Dlod(Present, float4(uv, 0.0f, 0.0f)).rgb;
     float3 h = tex2Dlod(HudLess, float4(uv, 0.0f, 0.0f)).rgb;
     // Loose enough for the console gamma, which the game draws on the 8-bit back buffer and the copy gets in 16-bit float
     return any(abs(p - h) > 0.01f + 0.01f * max(p, h));
 }
 
 // scRGB is linear and paper white is above 1: brought to about the gamma of the frame CAS ran on before the HUD
-float3 ToCas(float3 c)
+float3 ToCas(float3 c, CasMode mode)
 {
-    return CASMaskedParams.x > 0.0f ? pow(max(c * CASMaskedParams.x, 0.0f), 1.0f / 2.2f) : c;
+    return mode.hdr ? pow(max(c * CASMaskedParams.x, 0.0f), 1.0f / 2.2f) : c;
 }
 
-float3 FromCas(float3 c)
+float3 FromCas(float3 c, CasMode mode)
 {
-    return CASMaskedParams.x > 0.0f ? pow(max(c, 0.0f), 2.2f) / CASMaskedParams.x : c;
+    return mode.hdr ? pow(max(c, 0.0f), 2.2f) * CASMaskedParams.y : c;
 }
 
-float3 MaskedTap(float2 uv, float2 offset, float3 centre, bool rendered)
+float3 MaskedTap(float2 uv, float2 offset, float3 centre, CasMode mode)
 {
     float2 at = uv + offset * CASMaskedParams.zw;
     float3 shown = tex2Dlod(Scene, float4(at, 0.0f, 0.0f)).rgb;
-    return IsHud(at, shown, rendered) ? centre : ToCas(shown);
+    return IsHud(at, shown, mode) ? centre : ToCas(shown,mode);
 }
 
-float4 SharpenWithHud(PS_IN i, bool rendered)
+float4 SharpenShown(PS_IN i, CasMode mode)
 {
     float2 uv = i.texcoord;
     float4 centre = tex2Dlod(Scene, float4(uv, 0.0f, 0.0f));
     [branch]
-    if (IsHud(uv, centre.rgb, rendered))
+    if (IsHud(uv, centre.rgb, mode))
         return centre;
 
-    float3 e = ToCas(centre.rgb);
-    float3 a = MaskedTap(uv, float2(-1.0f, -1.0f), e, rendered);
-    float3 b = MaskedTap(uv, float2( 0.0f, -1.0f), e, rendered);
-    float3 c = MaskedTap(uv, float2( 1.0f, -1.0f), e, rendered);
-    float3 d = MaskedTap(uv, float2(-1.0f,  0.0f), e, rendered);
-    float3 f = MaskedTap(uv, float2( 1.0f,  0.0f), e, rendered);
-    float3 g = MaskedTap(uv, float2(-1.0f,  1.0f), e, rendered);
-    float3 h = MaskedTap(uv, float2( 0.0f,  1.0f), e, rendered);
-    float3 k = MaskedTap(uv, float2( 1.0f,  1.0f), e, rendered);
+    float3 e = ToCas(centre.rgb,mode);
+    float3 a = MaskedTap(uv, float2(-1.0f, -1.0f), e, mode);
+    float3 b = MaskedTap(uv, float2( 0.0f, -1.0f), e, mode);
+    float3 c = MaskedTap(uv, float2( 1.0f, -1.0f), e, mode);
+    float3 d = MaskedTap(uv, float2(-1.0f,  0.0f), e, mode);
+    float3 f = MaskedTap(uv, float2( 1.0f,  0.0f), e, mode);
+    float3 g = MaskedTap(uv, float2(-1.0f,  1.0f), e, mode);
+    float3 h = MaskedTap(uv, float2( 0.0f,  1.0f), e, mode);
+    float3 k = MaskedTap(uv, float2( 1.0f,  1.0f), e, mode);
 
-    return float4(FromCas(CasColour(a,b,c,d,e,f,g,h,k)), centre.a);
+    return float4(FromCas(CasColour(a,b,c,d,e,f,g,h,k),mode), centre.a);
 }
 
 float4 ApplyCASMasked(PS_IN i) : COLOR
 {
-    return SharpenWithHud(i, false);
+    CasMode mode = { false, true, CASMaskedParams.x > 0.0f };
+    return SharpenShown(i,mode);
 }
 
 float4 ApplyCASRendered(PS_IN i) : COLOR
 {
-    return SharpenWithHud(i, true);
+    CasMode mode = { true, true, CASMaskedParams.x > 0.0f };
+    return SharpenShown(i,mode);
+}
+
+float4 ApplyCASMaskedSDR(PS_IN i) : COLOR
+{
+    CasMode mode = { false, true, false };
+    return SharpenShown(i,mode);
+}
+
+float4 ApplyCASRenderedSDR(PS_IN i) : COLOR
+{
+    CasMode mode = { true, true, false };
+    return SharpenShown(i,mode);
+}
+
+float4 ApplyCASUnmasked(PS_IN i) : COLOR
+{
+    CasMode mode = { false, false, CASMaskedParams.x > 0.0f };
+    return SharpenShown(i,mode);
 }

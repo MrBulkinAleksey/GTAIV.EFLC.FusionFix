@@ -59,8 +59,18 @@ export bool SharpenShownFrame(IDirect3DDevice9* device, IDirect3DTexture9* frame
     SavedVertexInput input(device);
     SavedShaders shaders(device);
     SavedPixelConstants<200, 2> constants(device);
-    const bool rendered = frame == present && R.CASRendered_PS;
-    SavedSamplerRange<2, 3> samplers(device, rendered ? (1u << 2) | (1u << 4) : ~0u);
+    // When the pre-HUD capture is unavailable the caller passes Present
+    // twice. Never compare the same texture to itself across all nine taps.
+    const bool sdr = paperWhite <= 0.0f;
+    const bool unmasked = present == hudLess && R.CASUnmasked_PS;
+    const bool rendered = frame == present && (R.CASRendered_PS || (sdr && R.CASRenderedSDR_PS));
+    auto* shader = sdr && R.CASMaskedSDR_PS ? R.CASMaskedSDR_PS : R.CASMasked_PS;
+    if (unmasked) shader = R.CASUnmasked_PS;
+    else if (rendered) shader = sdr && R.CASRenderedSDR_PS ? R.CASRenderedSDR_PS : R.CASRendered_PS;
+    DWORD slots = 1u << 2;
+    if (!unmasked) slots |= 1u << 4;
+    if (!unmasked && !rendered) slots |= 1u << 3;
+    SavedSamplerRange<2, 3> samplers(device, slots);
     AppliedRenderStates renderStates(device, states);
     SavedFrameTargets targets(device);
     const D3DVIEWPORT9 viewport{ 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
@@ -70,20 +80,19 @@ export bool SharpenShownFrame(IDirect3DDevice9* device, IDirect3DTexture9* frame
     IDirect3DTexture9* textures[] = { frame, present, hudLess };
     for (DWORD i = 0; i < std::size(textures); ++i)
     {
-        if (rendered && i == 1) continue;
-        if (FAILED(device->SetTexture(2 + i, textures[i]))) return false;
-        for (const auto& [state, value] : kSSRSamplerStates)
-            if (FAILED(device->SetSamplerState(2 + i, state, value))) return false;
+        const DWORD slot = 2 + i;
+        if (!(slots & (1u << slot))) continue;
+        if (!BindDataSampler(device, slot, textures[i], D3DTEXF_POINT)) return false;
     }
 
     // scRGB uses 80 nits per unit. Set both CAS registers in one call.
     const float w = float(desc.Width), h = float(desc.Height);
     const float params[8] = {
         SharpeningPeak(), 0.0f, 0.0f, 0.0f,
-        paperWhite > 0.0f ? 80.0f / paperWhite : 0.0f, 0.0f, 1.0f / w, 1.0f / h
+        sdr ? 0.0f : 80.0f / paperWhite, sdr ? 1.0f : paperWhite / 80.0f, 1.0f / w, 1.0f / h
     };
     return SUCCEEDED(device->SetPixelShaderConstantF(200, params, 2)) &&
-        SUCCEEDED(device->SetPixelShader(rendered ? R.CASRendered_PS : R.CASMasked_PS)) &&
+        SUCCEEDED(device->SetPixelShader(shader)) &&
         SUCCEEDED(device->SetVertexShader(nullptr)) && SUCCEEDED(device->SetFVF(kScreenVertexFVF)) &&
         SUCCEEDED(ScreenQuad::Full(w, h).Draw(device));
 }

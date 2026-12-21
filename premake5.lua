@@ -175,6 +175,9 @@ project "GTAIV.EFLC.FusionFix"
       compileShader("CAS.hlsl", "ps_3_0", "ApplyCAS", "CAS_PS.pso"),
       compileShader("CAS.hlsl", "ps_3_0", "ApplyCASMasked", "CASMasked_PS.pso"),
       compileShader("CAS.hlsl", "ps_3_0", "ApplyCASRendered", "CASRendered_PS.pso"),
+      compileShader("CAS.hlsl", "ps_3_0", "ApplyCASMaskedSDR", "CASMaskedSDR_PS.pso"),
+      compileShader("CAS.hlsl", "ps_3_0", "ApplyCASRenderedSDR", "CASRenderedSDR_PS.pso"),
+      compileShader("CAS.hlsl", "ps_3_0", "ApplyCASUnmasked", "CASUnmasked_PS.pso"),
 
       -- Temporal anti-aliasing
       compileShader("temporal/Temporal.hlsl", "vs_3_0", "VS_VelocityRigid", "temporal/VelocityRigid.vso"),

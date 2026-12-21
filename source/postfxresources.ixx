@@ -26,6 +26,7 @@ module;
 #include <string_view>
 #include <unordered_map>
 #include "FusionLog.hpp"
+#include "resources/CASIds.h"
 #include "renderer/screen_targets.hpp"
 #include "renderer/effect_cache.hpp"
 
@@ -73,7 +74,6 @@ import postfxstate;
 
 #define IDR_AO_FX                                133
 #define IDR_SSR_FX                               136
-#define IDR_CAS                                  137
 #define IDR_CLOUDS_FX                            138
 #define IDR_WETGROUND_FX                         139
 #define IDR_HEADLIGHTGLINTS_FX                   140
@@ -91,9 +91,6 @@ import postfxstate;
 #define IDR_SMAA_EdgeDetectionVS_compiled        2105
 #define IDR_SMAA_BlendingWeightsCalculationVS_compiled 2106
 #define IDR_SMAA_NeighborhoodBlendingVS_compiled 2107
-#define IDR_CAS_PS_compiled                      2137
-#define IDR_CASMasked_PS_compiled                2138
-#define IDR_CASRendered_PS_compiled              2139
 
 #ifndef SAFE_RELEASE
 #define SAFE_RELEASE(p) { if (p) { (p)->Release(); (p)=NULL; } }
@@ -258,6 +255,9 @@ public:
     IDirect3DPixelShader9* CAS_PS = nullptr; // Sharpening
     IDirect3DPixelShader9* CASMasked_PS = nullptr; // Sharpening of the shown frames with frame generation
     IDirect3DPixelShader9* CASRendered_PS = nullptr; // Scene and Present share a texture
+    IDirect3DPixelShader9* CASMaskedSDR_PS = nullptr;
+    IDirect3DPixelShader9* CASRenderedSDR_PS = nullptr;
+    IDirect3DPixelShader9* CASUnmasked_PS = nullptr;
 
     IDirect3DPixelShader9* SSDraw_PS = nullptr;
     IDirect3DPixelShader9* SSAdd_PS = nullptr;
@@ -1592,6 +1592,9 @@ public:
         loadShader(CAS_PS, IDR_CAS, "ApplyCAS", IDR_CAS_PS_compiled);
         loadShader(CASMasked_PS, IDR_CAS, "ApplyCASMasked", IDR_CASMasked_PS_compiled);
         loadShader(CASRendered_PS, IDR_CAS, "ApplyCASRendered", IDR_CASRendered_PS_compiled);
+        loadShader(CASMaskedSDR_PS, IDR_CAS, "ApplyCASMaskedSDR", IDR_CASMaskedSDR_PS_compiled);
+        loadShader(CASRenderedSDR_PS, IDR_CAS, "ApplyCASRenderedSDR", IDR_CASRenderedSDR_PS_compiled);
+        loadShader(CASUnmasked_PS, IDR_CAS, "ApplyCASUnmasked", IDR_CASUnmasked_PS_compiled);
         loadShader(SMAA_EdgeDetection, IDR_SMAA, "DX9_SMAALumaEdgeDetectionPS", IDR_SMAA_EdgeDetection_compiled);
         loadShader(SMAA_BlendingWeightsCalculation, IDR_SMAA, "DX9_SMAABlendingWeightCalculationPS", IDR_SMAA_BlendingWeightsCalculation_compiled);
         loadShader(SMAA_NeighborhoodBlending, IDR_SMAA, "DX9_SMAANeighborhoodBlendingPS", IDR_SMAA_NeighborhoodBlending_compiled);
