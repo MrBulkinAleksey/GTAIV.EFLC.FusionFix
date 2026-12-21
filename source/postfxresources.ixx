@@ -2633,6 +2633,23 @@ static constexpr PostFxResource::CloudLayer kWeatherClouds[8] =
     { 0.95f,  300.0f, 1200.0f, 0.80f, 0.5f, 1.00f, 2.2f, 0.5f, 0.35f, 2.0f, 0.25f, 1.4f, 0.08f, 1.00f, 0.0f }, // LIGHTNING
 };
 
+// A forced weather change can keep the camera perfectly still. Reusing the
+// old tiles then leaves two different cloud layers on a car for up to eight
+// frames. Compare the interpolated layer so a normal change of preset IDs
+// at the end of a blend does not trigger a full march.
+static constexpr bool CloudLayerJumped(const PostFxResource::CloudLayer& a, const PostFxResource::CloudLayer& b)
+{
+    // One near-field march step in Clouds.fx or five percentage points of cover.
+    const float step = (std::min)(a.thickness, b.thickness) / 24.0f;
+    auto distance = [](float x, float y) { return x < y ? y - x : x - y; };
+    return distance(a.base, b.base) >= step ||
+        distance(a.base + a.thickness, b.base + b.thickness) >= step ||
+        distance(a.coverage, b.coverage) >= 0.05f;
+}
+
+static_assert(CloudLayerJumped(kWeatherClouds[4], kWeatherClouds[7])); // Same cover and base, different tops.
+static_assert(!CloudLayerJumped(kWeatherClouds[1], kWeatherClouds[1]));
+
 void PostFxResource::UpdateCloudLayer(double seconds)
 {
     // Each game starts the clouds somewhere else: how far the wind has carried them, how far the
@@ -2650,6 +2667,7 @@ void PostFxResource::UpdateCloudLayer(double seconds)
         // A tiled update would leave most of the previous sky on the car.
         nCloudAccumFrame = nRayCloudFrame = 0;
     }
+    const auto previous = Cloud;
     if (bVolumetricCloudsWeather && CWeather::OldWeatherType && CWeather::NewWeatherType && CWeather::InterpolationValue)
     {
         const auto from = static_cast<uint32_t>(*CWeather::OldWeatherType);
@@ -2666,6 +2684,9 @@ void PostFxResource::UpdateCloudLayer(double seconds)
     }
     else
         Cloud = { fVolumetricCloudsCoverage, fVolumetricCloudsBase, fVolumetricCloudsThickness, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 6.0f, 0.5f, 1.0f, 0.5f, 1.0f, 0.0f };
+
+    if (CloudLayerJumped(previous, Cloud))
+        nCloudAccumFrame = nCloudSkyRefFrame = nRayCloudFrame = 0;
 
     // The drift moves on by this frame's time at this frame's wind; across a jump of the clock (a
     // load, a cutscene) it stays where it was.
