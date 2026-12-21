@@ -287,7 +287,9 @@ namespace
         static TrackedCopies From(const Textures& outputs)
         {
             using T = Protocol::Texture;
-            return { { outputs[size_t(T::Generated)], outputs[size_t(T::RtReflection)], outputs[size_t(T::RtGlassReflection)] } };
+            // Native lighting can also write back to the filtered scene before local TAA.
+            return { { outputs[size_t(T::Output)], outputs[size_t(T::Generated)],
+                       outputs[size_t(T::RtReflection)], outputs[size_t(T::RtGlassReflection)] } };
         }
 
         bool Uses(IDirect3DResource9* texture) const

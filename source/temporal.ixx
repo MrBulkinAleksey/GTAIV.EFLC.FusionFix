@@ -256,6 +256,47 @@ export namespace TemporalAA
     void OnPostFXDrawn();
 }
 
+// Bridge copies can outlive a D3D9 frame outside the device's own
+// queue. A resize or idle eviction must not release an in-flight copy.
+class TemporalTarget
+{
+public:
+    enum class Usage { Local, Bridge };
+    explicit TemporalTarget(Usage kind = Usage::Local) : usage(kind) {}
+
+    bool Ensure(IDirect3DDevice9* device, UINT width, UINT height, D3DFORMAT format)
+    {
+        if (!device || !width || !height || rage::grcDevice::IsDeviceLost() || Upscaler::IsDxvkDeviceLost()) return false;
+        if (!image.Matches(width, height, format) && (!CanRelease() || !image.Ensure(device, width, height, format)))
+            return false;
+        lastUsed = TemporalAA::SceneFrame;
+        return true;
+    }
+
+    bool Current() const { return image && lastUsed == TemporalAA::SceneFrame; }
+    IDirect3DTexture9* Texture() const { return image.texture; }
+    IDirect3DSurface9* Surface() const { return image.surface; }
+
+    bool RetireIfIdle()
+    {
+        return image && TemporalAA::SceneFrame - lastUsed >= 60 && Release(true);
+    }
+
+    bool Release(bool deferBusy = false)
+    {
+        if (deferBusy && !CanRelease()) return false;
+        lastUsed = 0;
+        return image.Release();
+    }
+
+private:
+    bool CanRelease() const { return usage == Usage::Local || Upscaler::TargetCopiesComplete(image.texture); }
+
+    PostFxPass::ColorTarget image;
+    Usage usage;
+    uint32_t lastUsed = 0;
+};
+
 // Render-thread histories are private to the local passes. Only publish
 // a pair once both surfaces exist, and advance only after a successful draw.
 class TemporalHistory
@@ -333,15 +374,15 @@ public:
     // ---------------------------------------------------------------------------------------------
     // Resources, owned by PostFX device callbacks
 
-    static inline rage::grcRenderTargetPC* MotionRT = nullptr;
     static inline TemporalHistory ColorHistory, DepthHistory;
-    static inline rage::grcRenderTargetPC* BoneRT = nullptr;
-    static inline rage::grcRenderTargetPC* DepthRT = nullptr;       // standard [0, 1] depth before transparent geometry
-    static inline rage::grcRenderTargetPC* OpaqueRT = nullptr;      // scene luminance before transparent geometry
-    static inline rage::grcRenderTargetPC* ReactiveRT = nullptr;    // reactive mask for FSR
+    static inline TemporalTarget MotionRT{ TemporalTarget::Usage::Bridge };
+    static inline TemporalTarget DepthRT{ TemporalTarget::Usage::Bridge };
+    static inline TemporalTarget ReactiveRT{ TemporalTarget::Usage::Bridge };
+    static inline TemporalTarget SceneCopy{ TemporalTarget::Usage::Bridge }; // rain and stipple filter
+    static inline TemporalTarget BoneRT, OpaqueRT, RainLayer;
     static inline uint32_t OpaqueFrame = 0;                          // SceneFrame OpaqueRT was written in
-    static inline int32_t HistoryWidth = 0;
-    static inline int32_t HistoryHeight = 0;
+    static inline UINT HistoryWidth = 0;
+    static inline UINT HistoryHeight = 0;
     static inline bool bVertexTextureSupported = false;
 
     static constexpr int32_t BoneTexels = 144;        // 48 bones, 3 rows each
@@ -421,25 +462,6 @@ public:
 public:
     static void CreateResources(uint32_t width, uint32_t height)
     {
-        auto desc = rage::OwnRenderTargetDesc(rage::GRCFMT_G16R16F);
-        MotionRT = rage::CreateEmptyRenderTarget("TemporalMotion", width, height, 32, desc);
-
-        if (!BoneRT && bVertexTextureSupported && bSkinnedMotionVectors)
-        {
-            desc.mFormat = rage::GRCFMT_A32B32G32R32F;
-            BoneRT = rage::CreateEmptyRenderTarget("TemporalBones", BoneTexels, BoneRows, 128, desc);
-        }
-
-        desc.mFormat = rage::GRCFMT_R32F;
-        DepthRT = rage::CreateEmptyRenderTarget("TemporalDepth", width, height, 32, desc);
-
-        if (bReactiveMask)
-        {
-            desc.mFormat = rage::GRCFMT_R16F;
-            OpaqueRT = rage::CreateEmptyRenderTarget("TemporalOpaque", width, height, 16, desc);
-            ReactiveRT = rage::CreateEmptyRenderTarget("TemporalReactive", width, height, 16, desc);
-        }
-
         HistoryWidth = width;
         HistoryHeight = height;
         ColorHistory.written = 0;
@@ -447,22 +469,17 @@ public:
 
     static void ReleaseResources(bool resizing = false)
     {
-        auto destroy = [](rage::grcRenderTargetPC*& rt)
-        {
-            if (rt)
-            {
-                rt->Destroy();
-                rt = nullptr;
-            }
-        };
-        destroy(MotionRT);
+        MotionRT.Release(resizing);
+        DepthRT.Release(resizing);
+        ReactiveRT.Release(resizing);
+        SceneCopy.Release(resizing);
+        OpaqueRT.Release();
+        RainLayer.Release();
         ColorHistory.Release();
-        destroy(DepthRT);
-        destroy(OpaqueRT);
-        destroy(ReactiveRT);
         DepthHistory.Release();
         ClearPlayerShadowCaptures();
-        ReleaseSceneTargets(resizing);
+        RainFrame = 0;
+        StippleFrame = 0;
         MotionFrame = 0;
         OpaqueFrame = 0;
         HistoryWidth = HistoryHeight = 0;
@@ -470,7 +487,7 @@ public:
         // A dynamic resize preserves the helper context, jitter sequence,
         // bone texture and player shadow atlas. None uses the render grid.
         if (resizing) return;
-        destroy(BoneRT);
+        BoneRT.Release();
         SAFE_RELEASE(BoneUpload);
         SAFE_RELEASE(PlayerShadowTex);
         SAFE_RELEASE(PlayerShadowDS);
@@ -485,7 +502,7 @@ public:
 
     static bool MotionReady()
     {
-        return MotionRT && MotionRT->mD3DTexture && DepthRT && DepthRT->mD3DTexture && CameraMotionPS;
+        return MotionRT.Current() && DepthRT.Current() && CameraMotionPS;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -755,8 +772,6 @@ public:
 
         Upscaler::Update();
         RetireSceneTargets();
-        ColorHistory.RetireIfIdle();
-        DepthHistory.RetireIfIdle();
         const auto mode = GetMode();
         const bool local = mode == Mode::Off || mode == Mode::TAA;
         NativeRayTracing = camera.Valid && local && !RenderScale::IsActive() && Upscaler::IsAvailable(Upscaler::Backend::Native) &&
@@ -771,6 +786,12 @@ public:
         }
         if ((!camera.Valid || (local && !NativeRayTracing)) && PublishedRT)
             ClearRayTracing();
+        if (camera.Valid && (mode != Mode::Off || NativeRayTracing) && CameraMotionPS)
+        {
+            auto device = RealDevice();
+            if (MotionRT.Ensure(device, HistoryWidth, HistoryHeight, D3DFMT_G16R16F))
+                DepthRT.Ensure(device, HistoryWidth, HistoryHeight, D3DFMT_R32F);
+        }
         BeginCapture();
     }
 
@@ -1080,7 +1101,7 @@ public:
         }
 
         const bool worldMoved = previous && std::memcmp(previous->World, draw.World, sizeof(draw.World)) != 0;
-        const float* prior = previous && declInfo.Skinned && bSkinnedMotionVectors && BoneRT && BoneRT->mD3DTexture
+        const float* prior = previous && declInfo.Skinned && bSkinnedMotionVectors && bVertexTextureSupported
             ? PreviousBones(*previous) : nullptr;
         const bool poseMoved = prior && std::memcmp(prior, &BonesCurrent[draw.Bones], BoneFloats * sizeof(float)) != 0;
         const bool moved = worldMoved || poseMoved;
@@ -1394,21 +1415,12 @@ public:
         if (!depthRT || !depthRT->mD3DTexture)
             return false;
 
-        IDirect3DSurface9* motionSurface = nullptr;
-        MotionRT->mD3DTexture->GetSurfaceLevel(0, &motionSurface);
-        if (!motionSurface)
-            return false;
-
         auto& camera = CurrentCamera;
         const auto& previous = MotionCamera();
 
         // current view space -> previous clip space, without jitter
         const auto reproject = camera.Cut ? camera.ProjectionNoJitter : camera.InverseView * previous.ViewProjectionNoJitter;
-        if (!reproject.FitsShader())
-        {
-            motionSurface->Release();
-            return false;
-        }
+        if (!reproject.FitsShader()) return false;
 
         float constants[7 * 4]{};
         constants[0] = static_cast<float>(1.0 / camera.Projection.m[0][0]);
@@ -1424,16 +1436,8 @@ public:
 
         // The same depth, as standard [0, 1] depth, for the resolve, DLAA and FSR, into the second target: both are
         // the render size and 32 bits a pixel
-        IDirect3DSurface9* depthSurface = nullptr;
-        if (FAILED(DepthRT->mD3DTexture->GetSurfaceLevel(0, &depthSurface)) || !depthSurface ||
-            FAILED(device->SetRenderTarget(0, motionSurface)) || FAILED(device->SetRenderTarget(1, depthSurface)))
-        {
-            motionSurface->Release();
-            SAFE_RELEASE(depthSurface);
+        if (FAILED(device->SetRenderTarget(0, MotionRT.Surface())) || FAILED(device->SetRenderTarget(1, DepthRT.Surface())))
             return false;
-        }
-        motionSurface->Release();
-        depthSurface->Release();
         const bool ready = SetFullscreenStates(device, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN) &&
             SUCCEEDED(device->SetRenderState(D3DRS_COLORWRITEENABLE1, 0x0F)) &&
             BindSampler(device, 0, depthRT->mD3DTexture, D3DTEXF_POINT) &&
@@ -1441,7 +1445,7 @@ public:
         const auto draw = [&](IDirect3DPixelShader9* shader)
         {
             return SUCCEEDED(device->SetPixelShader(shader)) &&
-                DrawFullscreen(device, static_cast<float>(MotionRT->mWidth), static_cast<float>(MotionRT->mHeight));
+                DrawFullscreen(device, static_cast<float>(HistoryWidth), static_cast<float>(HistoryHeight));
         };
 
         // Preserve the original log depth for screen-space effects from the same point sample.
@@ -1449,7 +1453,7 @@ public:
         bool combined = false;
         D3DSURFACE_DESC desc{};
         if (ready && CameraMotionDepthPS && sceneDepth && SUCCEEDED(sceneDepth->GetDesc(&desc)) &&
-            desc.Width == MotionRT->mWidth && desc.Height == MotionRT->mHeight &&
+            desc.Width == HistoryWidth && desc.Height == HistoryHeight &&
             desc.Format == D3DFMT_R32F && desc.MultiSampleType == D3DMULTISAMPLE_NONE)
         {
             static constexpr PostFxPass::RenderStateValue writeDepth[] = { { D3DRS_COLORWRITEENABLE2, 0x0F } };
@@ -1474,7 +1478,7 @@ public:
 
     static bool UploadPreviousBones(IDirect3DDevice9* device)
     {
-        if (!BoneRT || !BoneRT->mD3DTexture || !bVertexTextureSupported || BonesPrevious.empty())
+        if (!bVertexTextureSupported || BonesPrevious.empty())
             return false;
 
         static std::vector<int32_t> rowByPose;
@@ -1490,6 +1494,7 @@ public:
                 if (rows >= BoneRows) continue;
                 if (!rows)
                 {
+                    if (!BoneRT.Ensure(device, BoneTexels, BoneRows, D3DFMT_A32B32G32R32F)) return false;
                     if (!BoneUpload && FAILED(device->CreateOffscreenPlainSurface(BoneTexels, BoneRows,
                         D3DFMT_A32B32G32R32F, D3DPOOL_SYSTEMMEM, &BoneUpload, nullptr)))
                         return false;
@@ -1504,14 +1509,10 @@ public:
         if (!rows || FAILED(BoneUpload->UnlockRect()))
             return false;
 
-        IDirect3DSurface9* boneSurface = nullptr;
-        if (FAILED(BoneRT->mD3DTexture->GetSurfaceLevel(0, &boneSurface)) || !boneSurface)
-            return false;
         const RECT rect = { 0, 0, BoneTexels, rows };
         const POINT origin = { 0, 0 };
-        const HRESULT uploaded = device->UpdateSurface(BoneUpload, &rect, boneSurface, &origin);
-        boneSurface->Release();
-        return SUCCEEDED(uploaded) && BindSampler(device, D3DVERTEXTEXTURESAMPLER0, BoneRT->mD3DTexture, D3DTEXF_POINT);
+        const HRESULT uploaded = device->UpdateSurface(BoneUpload, &rect, BoneRT.Surface(), &origin);
+        return SUCCEEDED(uploaded) && BindSampler(device, D3DVERTEXTEXTURESAMPLER0, BoneRT.Texture(), D3DTEXF_POINT);
     }
 
     // Rigid draws and the head proxy leave c64 and above untouched.
@@ -1766,7 +1767,7 @@ public:
         if (GetMode() == Mode::DLAA && !(Upscaler::IsAvailable(Upscaler::Backend::Native) &&
             Upscaler::RayTracingRequested && Upscaler::RayTracingRequested()))
             return;
-        if (!OpaqueRT || !OpaqueRT->mD3DTexture || !OpaqueLumaPS)
+        if (!OpaqueLumaPS)
             return;
 
         auto device = RageDirect3DDevice9::GetRuntimeDevice();
@@ -1776,94 +1777,56 @@ public:
         // The fog was drawn into the scene target
         IDirect3DSurface9* sceneSurface = nullptr;
         IDirect3DTexture9* sceneTexture = nullptr;
-        IDirect3DSurface9* opaqueSurface = nullptr;
         D3DSURFACE_DESC sceneDesc{};
-        device->GetRenderTarget(0, &sceneSurface);
-        if (sceneSurface && SUCCEEDED(sceneSurface->GetDesc(&sceneDesc)) &&
-            sceneDesc.Width == static_cast<UINT>(OpaqueRT->mWidth) && sceneDesc.Height == static_cast<UINT>(OpaqueRT->mHeight))
-        {
-            sceneSurface->GetContainer(__uuidof(IDirect3DTexture9), reinterpret_cast<void**>(&sceneTexture));
-        }
-        OpaqueRT->mD3DTexture->GetSurfaceLevel(0, &opaqueSurface);
-
-        if (sceneTexture && opaqueSurface && RunFullscreen(device,
-            { opaqueSurface, OpaqueLumaPS, float(OpaqueRT->mWidth), float(OpaqueRT->mHeight) }, { { 0, sceneTexture } }))
+        if (SUCCEEDED(device->GetRenderTarget(0, &sceneSurface)) && sceneSurface &&
+            SUCCEEDED(sceneSurface->GetDesc(&sceneDesc)) &&
+            sceneDesc.Width == HistoryWidth && sceneDesc.Height == HistoryHeight &&
+            SUCCEEDED(sceneSurface->GetContainer(__uuidof(IDirect3DTexture9), reinterpret_cast<void**>(&sceneTexture))) &&
+            sceneTexture && OpaqueRT.Ensure(device, HistoryWidth, HistoryHeight, D3DFMT_R16F) &&
+            RunFullscreen(device, { OpaqueRT.Surface(), OpaqueLumaPS, float(HistoryWidth), float(HistoryHeight) }, { { 0, sceneTexture } }))
             OpaqueFrame = SceneFrame;
 
-        SAFE_RELEASE(opaqueSurface);
         SAFE_RELEASE(sceneTexture);
         SAFE_RELEASE(sceneSurface);
     }
 
     static bool IsOpaqueReady()
     {
-        return bReactiveMask && OpaqueRT && OpaqueRT->mD3DTexture && OpaqueFrame && OpaqueFrame == TemporalAA::SceneFrame;
+        return bReactiveMask && OpaqueRT.Current() && OpaqueFrame && OpaqueFrame == TemporalAA::SceneFrame;
     }
 
     // Reactive mask for FSR and DXR, on the post-processing device
     static IDirect3DTexture9* RenderReactive(IDirect3DDevice9* device, IDirect3DTexture9* scene)
     {
-        if (!IsOpaqueReady() || !ReactiveRT || !ReactiveRT->mD3DTexture || !ReactivePS)
-            return nullptr;
-
-        IDirect3DSurface9* reactiveSurface = nullptr;
-        ReactiveRT->mD3DTexture->GetSurfaceLevel(0, &reactiveSurface);
-        if (!reactiveSurface)
+        if (!IsOpaqueReady() || !ReactivePS || !ReactiveRT.Ensure(device, HistoryWidth, HistoryHeight, D3DFMT_R16F))
             return nullptr;
 
         const float constants[4] = { fReactiveScale, fReactiveMax, 0.0f, 0.0f };
         const bool drawn = RunFullscreen(device,
-            { reactiveSurface, ReactivePS, float(ReactiveRT->mWidth), float(ReactiveRT->mHeight), constants, 1 },
-            { { 0, scene }, { 1, OpaqueRT->mD3DTexture } });
-        reactiveSurface->Release();
-        return drawn ? ReactiveRT->mD3DTexture : nullptr;
+            { ReactiveRT.Surface(), ReactivePS, float(HistoryWidth), float(HistoryHeight), constants, 1 },
+            { { 0, scene }, { 1, OpaqueRT.Texture() } });
+        return drawn ? ReactiveRT.Texture() : nullptr;
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Targets of the scene's size, render thread: made on first use, given back at a device reset
-
-    static inline PostFxPass::ColorTarget SceneCopy; // shared by rain and the stipple filter
-    static inline PostFxPass::ColorTarget RainLayer;
-    static inline uint32_t LastSceneCopy = 0, LastRainLayer = 0;
+    // Render-thread resources. Keep short weather and menu transitions cheap.
 
     static IDirect3DDevice9* RealDevice()
     {
         return RageDirect3DDevice9::GetRuntimeDevice();
     }
 
-    // The stipple result can still be a source of an asynchronous bridge
-    // copy at a render scale change. Only a device reset forces release.
-    static bool EnsureInput(PostFxPass::ColorTarget& target, IDirect3DDevice9* device, UINT width, UINT height, D3DFORMAT format)
-    {
-        if (!device || !width || !height || rage::grcDevice::IsDeviceLost() || Upscaler::IsDxvkDeviceLost()) return false;
-        if (target.Matches(width, height, format)) return true;
-        return Upscaler::TargetCopiesComplete(target.texture) && target.Ensure(device, width, height, format);
-    }
-
-    static void ReleaseSceneTargets(bool resizing = false)
-    {
-        if (!resizing || Upscaler::TargetCopiesComplete(SceneCopy.texture))
-            SceneCopy.Release();
-        RainLayer.Release();
-        LastSceneCopy = LastRainLayer = 0;
-        RainFrame = 0;
-        StippleFrame = 0;
-    }
-
     static void RetireSceneTargets()
     {
-        // Keep short lulls in the rain and temporary menu transitions cheap.
-        const auto frame = TemporalAA::SceneFrame;
-        if (RainLayer && frame - LastRainLayer >= 60) RainLayer.Release();
-        if (SceneCopy && frame - LastSceneCopy >= 60 && Upscaler::TargetCopiesComplete(SceneCopy.texture))
-            SceneCopy.Release();
-    }
-
-    static IDirect3DSurface9* GetSceneCopy(IDirect3DDevice9* device, const D3DSURFACE_DESC& scene)
-    {
-        if (!EnsureInput(SceneCopy, device, scene.Width, scene.Height, scene.Format)) return nullptr;
-        LastSceneCopy = TemporalAA::SceneFrame;
-        return SceneCopy.surface;
+        MotionRT.RetireIfIdle();
+        DepthRT.RetireIfIdle();
+        ReactiveRT.RetireIfIdle();
+        SceneCopy.RetireIfIdle();
+        RainLayer.RetireIfIdle();
+        OpaqueRT.RetireIfIdle();
+        ColorHistory.RetireIfIdle();
+        DepthHistory.RetireIfIdle();
+        if (BoneRT.RetireIfIdle()) SAFE_RELEASE(BoneUpload);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1896,31 +1859,31 @@ public:
         SavedFrameTargets targets(device);
         auto* scene = targets.Primary();
         D3DSURFACE_DESC desc{};
-        if (!targets || FAILED(scene->GetDesc(&desc)) || desc.Width != UINT(HistoryWidth) || desc.Height != UINT(HistoryHeight) ||
-            desc.MultiSampleType != D3DMULTISAMPLE_NONE || !GetSceneCopy(device, desc) || scene == SceneCopy.surface ||
+        if (!targets || FAILED(scene->GetDesc(&desc)) || desc.Width != HistoryWidth || desc.Height != HistoryHeight ||
+            desc.MultiSampleType != D3DMULTISAMPLE_NONE ||
+            !SceneCopy.Ensure(device, desc.Width, desc.Height, desc.Format) || scene == SceneCopy.Surface() ||
             !RainLayer.Ensure(device, desc.Width, desc.Height, D3DFMT_A16B16G16R16F) ||
-            FAILED(device->StretchRect(scene, nullptr, SceneCopy.surface, nullptr, D3DTEXF_POINT)))
+            FAILED(device->StretchRect(scene, nullptr, SceneCopy.Surface(), nullptr, D3DTEXF_POINT)))
         {
             targets.Discard();
             return false;
         }
-        LastRainLayer = SceneFrame;
-        if (!targets.RedirectPrimary(SceneCopy.surface)) return false;
+        if (!targets.RedirectPrimary(SceneCopy.Surface())) return false;
 
         scene->AddRef();
         shRenderRain.unsafe_thiscall(rain);
         const bool restored = targets.Restore();
         IDirect3DTexture9* sceneTexture = nullptr;
-        const bool drawn = restored && RainLayer && SceneCopy && LastRainLayer == SceneFrame &&
+        const bool drawn = restored && RainLayer.Current() && SceneCopy.Current() &&
             !rage::grcDevice::IsDeviceLost() && !Upscaler::IsDxvkDeviceLost() &&
             SUCCEEDED(scene->GetContainer(__uuidof(IDirect3DTexture9), reinterpret_cast<void**>(&sceneTexture))) &&
-            sceneTexture && RunFullscreen(device, { RainLayer.surface, RainLayerPS, float(desc.Width), float(desc.Height) },
-                { { 0, SceneCopy.texture }, { 1, sceneTexture } });
+            sceneTexture && RunFullscreen(device, { RainLayer.Surface(), RainLayerPS, float(desc.Width), float(desc.Height) },
+                { { 0, SceneCopy.Texture() }, { 1, sceneTexture } });
         SAFE_RELEASE(sceneTexture);
         if (drawn)
             RainFrame = SceneFrame;
-        else if (SceneCopy && LastRainLayer == SceneFrame && !rage::grcDevice::IsDeviceLost() && !Upscaler::IsDxvkDeviceLost())
-            device->StretchRect(SceneCopy.surface, nullptr, scene, nullptr, D3DTEXF_POINT);
+        else if (SceneCopy.Current() && !rage::grcDevice::IsDeviceLost() && !Upscaler::IsDxvkDeviceLost())
+            device->StretchRect(SceneCopy.Surface(), nullptr, scene, nullptr, D3DTEXF_POINT);
         scene->Release();
         return true;
     }
@@ -1930,7 +1893,7 @@ public:
     {
         using namespace TemporalAA;
 
-        if (!RainFrame || RainFrame != SceneFrame || !RainLayer || !target)
+        if (!RainFrame || RainFrame != SceneFrame || !RainLayer.Current() || !target)
             return;
         auto device = RealDevice();
         D3DSURFACE_DESC desc{};
@@ -1946,7 +1909,7 @@ public:
         };
 
         if (RunFullscreen(device, { target, RainCompositePS, float(desc.Width), float(desc.Height), offset, 1, nullptr, true },
-            { { 0, RainLayer.texture, resolved ? D3DTEXF_LINEAR : D3DTEXF_POINT } }))
+            { { 0, RainLayer.Texture(), resolved ? D3DTEXF_LINEAR : D3DTEXF_POINT } }))
             RainFrame = 0;
     }
 
@@ -1964,7 +1927,7 @@ public:
     {
         using namespace TemporalAA;
 
-        if (!scene || scene == SceneCopy.texture || !filter || StippleFrame == SceneFrame)
+        if (!scene || scene == SceneCopy.Texture() || !filter || StippleFrame == SceneFrame)
             return nullptr;
         auto device = RealDevice();
         // GBUFFER_2.w marks the stippled pixels, which the filter keeps to with Definition on (c223.z)
@@ -1974,16 +1937,15 @@ public:
 
         D3DSURFACE_DESC desc{};
         if (FAILED(scene->GetLevelDesc(0, &desc))) return nullptr;
-        auto copy = GetSceneCopy(device, desc);
-        if (!copy) return nullptr;
+        if (!SceneCopy.Ensure(device, desc.Width, desc.Height, desc.Format)) return nullptr;
 
         const float width = float(desc.Width), height = float(desc.Height);
         const float texelSize[4] = { 1.0f / width, 1.0f / height, width, height };
         // The filter reads its neighbours half a texel off, two texels at once.
-        if (!RunFullscreen<76>(device, { copy, filter, width, height, texelSize, 1 },
+        if (!RunFullscreen<76>(device, { SceneCopy.Surface(), filter, width, height, texelSize, 1 },
             { { 0, gbuffer2->mD3DTexture }, { 2, scene, D3DTEXF_LINEAR } })) return nullptr;
         StippleFrame = SceneFrame;
-        return SceneCopy.texture;
+        return SceneCopy.Texture();
     }
 
     // The filtered copy into the scene, for a scene nothing resolved
@@ -1991,9 +1953,11 @@ public:
     {
         auto device = RealDevice();
         IDirect3DSurface9* sceneSurface = nullptr;
-        if (!device || !scene || !SceneCopy.surface || FAILED(scene->GetSurfaceLevel(0, &sceneSurface)) || !sceneSurface)
+        if (!device || !scene || !SceneCopy.Current() || scene == SceneCopy.Texture() ||
+            FAILED(scene->GetSurfaceLevel(0, &sceneSurface)) || !sceneSurface)
             return;
-        device->StretchRect(SceneCopy.surface, nullptr, sceneSurface, nullptr, D3DTEXF_POINT);
+        if (FAILED(device->StretchRect(SceneCopy.Surface(), nullptr, sceneSurface, nullptr, D3DTEXF_POINT)))
+            StippleFrame = 0;
         sceneSurface->Release();
     }
 
@@ -2013,7 +1977,7 @@ public:
 
         if (!bSteadyDepth || !SteadyDepthPS || !IsJitterActive() || DepthHistory.written == SceneFrame || MotionFrame != SceneFrame || !CurrentCamera.Valid)
             return;
-        if (!MotionRT || !MotionRT->mD3DTexture) return;
+        if (!MotionRT.Current()) return;
         auto device = RealDevice();
         auto depthRT = rage::grcTextureFactoryPC::GetRTByName("_DEFERRED_GBUFFER_3_");
         if (!depthRT || !depthRT->mD3DTexture || !DepthHistory.Ensure(device, HistoryWidth, HistoryHeight, D3DFMT_R32F))
@@ -2032,7 +1996,7 @@ public:
         };
 
         const bool drawn = RunFullscreen(device, { DepthHistory.Next(), SteadyDepthPS, width, height, constants, 3 },
-            { { 0, depthRT->mD3DTexture }, { 1, DepthHistory.Previous() }, { 2, MotionRT->mD3DTexture } });
+            { { 0, depthRT->mD3DTexture }, { 1, DepthHistory.Previous() }, { 2, MotionRT.Texture() } });
         if (drawn) DepthHistory.Commit();
     }
 
@@ -2126,8 +2090,8 @@ public:
         const bool native = backend == Upscaler::Backend::Native;
         Upscaler::Frame frame;
         frame.Color = scene;
-        frame.Depth = DepthRT->mD3DTexture;
-        frame.Motion = MotionRT->mD3DTexture;
+        frame.Depth = DepthRT.Texture();
+        frame.Motion = MotionRT.Texture();
         frame.Output = output;
         frame.Width = static_cast<uint32_t>(HistoryWidth);
         frame.Height = static_cast<uint32_t>(HistoryHeight);
@@ -2504,7 +2468,7 @@ private:
     {
         using namespace TemporalAA;
 
-        if (!scene || !output || !CurrentCamera.Valid || !GetMotionVectors() || !DepthRT || !DepthRT->mD3DTexture)
+        if (!scene || !output || !CurrentCamera.Valid || !GetMotionVectors() || !DepthRT.Current())
             return false;
 
         // Once a scene: a second call after a failed one, into a target of the caller's, goes to temporal AA
@@ -2577,9 +2541,9 @@ private:
             {
                 { 0, scene },
                 { 1, ColorHistory.Previous(), D3DTEXF_LINEAR },
-                { 2, MotionRT->mD3DTexture },
-                { 3, DepthRT->mD3DTexture },
-                { 4, reactive ? OpaqueRT->mD3DTexture : nullptr },
+                { 2, MotionRT.Texture() },
+                { 3, DepthRT.Texture() },
+                { 4, reactive ? OpaqueRT.Texture() : nullptr },
             });
         if (!drawn) return false;
 
@@ -2970,8 +2934,8 @@ export namespace TemporalAA
 
     IDirect3DTexture9* GetMotionVectors()
     {
-        return SceneFrame && Temporal::MotionFrame == SceneFrame && Temporal::MotionRT
-            ? Temporal::MotionRT->mD3DTexture : nullptr;
+        return SceneFrame && Temporal::MotionFrame == SceneFrame && Temporal::MotionRT.Current()
+            ? Temporal::MotionRT.Texture() : nullptr;
     }
 
     bool HistoryValid()
@@ -3023,7 +2987,7 @@ export namespace TemporalAA
     // change can skip Resolve altogether while a rain layer is pending.
     IDirect3DSurface9* UnresolvedSurface(IDirect3DTexture9* source, IDirect3DSurface9* original)
     {
-        auto* surface = source == Temporal::SceneCopy.texture ? Temporal::SceneCopy.surface : original;
+        auto* surface = source == Temporal::SceneCopy.Texture() ? Temporal::SceneCopy.Surface() : original;
         Temporal::AddRain(surface, false);
         return surface;
     }
