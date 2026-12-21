@@ -1215,6 +1215,40 @@ TEST(scene_closed_room_requires_all_exits_hidden_behind_the_first_door)
     CHECK(!IV::Enclosed(eye,1,3,multiple));
 }
 
+TEST(scene_mirror_visibility_matches_covered_tiles_for_native_color_copies)
+{
+    const float eye[3]{1000.f,80.f,10.f};
+    const float clip[4][4]{{1,0,0,0},{0,0,1,0},{},{0,1,0,0}};
+    float m[3][4]{{0.1f,0,0,1000},{0,0,-1,81},{0,0.04f,0,10}};
+    const auto check = [&](bool visible)
+    {
+        RS::ReflectorTiles tiles{};
+        CHECK(RS::ProjectReflector(m,eye,clip) == visible);
+        CHECK(RS::ProjectReflector(m,eye,clip,&tiles) == visible);
+        CHECK(std::any_of(tiles.begin(),tiles.end(),[](uint32_t mask) { return mask != 0; }) == visible);
+    };
+    check(true);
+    for (int axis : {0,2})
+    {
+        for (float sign : {-1.f,1.f})
+        {
+            m[axis][3] = eye[axis]+sign;
+            check(true);
+            m[axis][3] = eye[axis]+sign*2.f;
+            check(false);
+        }
+        m[axis][3] = eye[axis];
+    }
+    m[1][2] = 1.f;
+    check(false); // back face
+    m[1][3] = 79.f;
+    check(false); // behind the eye
+    m[1][2] = -1.f;
+    m[1][3] = 80.05f;
+    m[1][0] = 0.1f;
+    check(true); // two corners behind the eye
+}
+
 TEST(scene_driver_mirror_aims_from_the_rendered_eye_without_moving_the_outline)
 {
     const float target[3]{0.f,-1.f,0.f};

@@ -622,6 +622,8 @@ namespace
         uint32_t newMeshLimit = StartupMeshBatchStep;
         std::shared_ptr<const Snapshot> sent;
         std::vector<uint32_t> dynamicSlots, remappedSlots;
+        // Slot IDs survive motion packets, including actor reordering.
+        std::vector<uint32_t> opticalSlots;
         RenderScene::PublishedPoses<SkinMatrix> publishedPoses, previousPoses;
         uint64_t motionPoses = 0, skippedPoses = 0, savedPoseBytes = 0;
         DxrScene::InstanceIndex motionIndex, poseIndex;
@@ -674,6 +676,7 @@ namespace
             newMeshLimit = StartupMeshBatchStep;
             sent.reset();
             dynamicSlots.clear();
+            opticalSlots.clear();
             packedWorld.clear();
             publishedPoses.Reset(0);
             previousPoses.Reset(0);
@@ -8274,6 +8277,13 @@ namespace
         size_t bytes = 0;
         size_t texBytes = 0;
         uint32_t instances = 0;
+        link.opticalSlots.clear();
+        const auto recordOptics = [&](uint32_t slot)
+        {
+            const auto& item = shared.Instances[slot];
+            if (item.CameraVisible() && (item.PlanarReflector() || Protocol::ClosedMedium(item)))
+                link.opticalSlots.push_back(slot);
+        };
         uint32_t newMeshes = 0;
         uint32_t freeWorldBytes = (shared.Frame.BlasBudgetMiB << 20) - Protocol::StorefrontBlasBudgetBytes;
         uint32_t freeStorefrontBytes = Protocol::StorefrontBlasBudgetBytes;
@@ -8557,6 +8567,7 @@ namespace
                     if (row.Id && row.Id == meshId && row.DiffuseTextureSlot == diffuseSlot)
                     {
                         if (std::memcmp(&destination,&row,sizeof(row))) destination = row;
+                        recordOptics(instances-1);
                         ++link.worldHits;
                         continue;
                     }
@@ -8728,6 +8739,7 @@ namespace
                 // Membership can change for a single actor while most of the
                 // acknowledged world remains byte-identical.
                 if (std::memcmp(&destination,&out,sizeof(out))) destination = out;
+                recordOptics(instances-1);
             }
         admissions.clear();
         publishPhase.emplace(commitId);
@@ -8792,7 +8804,14 @@ namespace
                 return (item.Flags & (Protocol::InstanceFlags::Ped | Protocol::InstanceFlags::Vehicle)) != 0;
             });
             std::rotate(shared.Instances+shared.DynamicCount,start,end);
-            shared.DynamicCount += uint32_t(end-start);
+            // The rotation shifts the static suffix. Only inspect the
+            // newly retained rows, including mirrors from an older car.
+            const uint32_t inserted = uint32_t(end-start);
+            for (auto& slot : link.opticalSlots)
+                if (slot >= shared.DynamicCount) slot += inserted;
+            for (uint32_t i = 0; i < inserted; ++i) recordOptics(shared.DynamicCount+i);
+            for (uint32_t i = firstRetained+inserted; i < instances; ++i) recordOptics(i);
+            shared.DynamicCount += inserted;
         }
         shared.SkippedByBudget = skippedByBudget;
         const uint32_t bbCount = (std::min)(shared.BillboardCount, Protocol::MaxBillboards);
@@ -9066,6 +9085,20 @@ namespace
 
                     if (sceneRadius >= 25.0f && sceneRadius <= 2000.0f)
                         activeRadius.store(sceneRadius);
+                };
+                Upscaler::RayTracingOpticsVisible = []()
+                {
+                    if (!link.shared) return true;
+                    const auto& frame = link.shared->Frame;
+                    for (auto slot : link.opticalSlots)
+                    {
+                        const auto& item = link.shared->Instances[slot];
+                        if (item.ResidencyOnly()) continue;
+                        if (Protocol::ClosedMedium(item) ||
+                            RenderScene::ProjectReflector(item.Transform,frame.EyePosition,frame.WorldToClip))
+                            return true;
+                    }
+                    return false;
                 };
                 Upscaler::ConfirmedScreenEffects = [](uint32_t frame) -> uint32_t
                 {

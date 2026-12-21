@@ -101,8 +101,9 @@ export namespace Upscaler
     };
     inline bool (*QueryRayTracingTargets)(RayTracingTargets& out) = nullptr;
     inline bool (*ObserveRayTracingLight)(const rage::CLightSource&, float twinSpacing) = nullptr;
-    // Returns true when the camera needs only scene data for the current frame.
     inline void (*SetRayTracingFrame)(const RayTracingSceneProtocol::FrameData& frame, float sceneRadius, bool waterGuide) = nullptr;
+    // Inspect the packet after publication, including motion-only updates.
+    inline bool (*RayTracingOpticsVisible)() = nullptr;
     inline uint32_t (*ConfirmedScreenEffects)(uint32_t frame) = nullptr;
     inline bool (*IsRayTracingReady)() = nullptr;
     inline bool (*RayTracingRequested)() = nullptr;
@@ -2676,11 +2677,6 @@ export namespace Upscaler
         if (!inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)]) shared.Environment[3] = 0.f;
         shared.HasRtMaterial = inputs[static_cast<size_t>(Protocol::Texture::RtMaterial)] != nullptr;
         shared.TimingFrameId = Timing::exchange;
-        // Reflections are consumed next frame. In-place native passes can leave
-        // the HDR scene untouched when only the reflection textures change.
-        const bool sideOutputs = backend == Backend::Native && rtActive && frame.CopyReflections &&
-            !frame.RtChangesColor && frame.Color == frame.Output;
-        shared.NativeSideOutputs = sideOutputs;
         shared.Prepared = 0;
         lastPrepared = false;
         shared.RenderWidth = frame.Width;
@@ -2715,6 +2711,12 @@ export namespace Upscaler
         const auto sceneBegin = Timing::exchange ? Timing::Now() : 0;
         if (publishScene)
             publishScene(Generation(), (shared.Flags & Protocol::ConfigureFlags::RayTracingScene) != 0);
+        // Reflection textures are consumed next frame. Mirror insets and
+        // refractive boundaries, however, modify the current HDR scene.
+        const bool sideOutputs = backend == Backend::Native && rtActive && frame.CopyReflections &&
+            !frame.RtChangesColor && frame.Color == frame.Output &&
+            RayTracingOpticsVisible && !RayTracingOpticsVisible();
+        shared.NativeSideOutputs = sideOutputs;
         const auto sceneEnd = Timing::exchange ? Timing::Now() : 0;
         int64_t posted=0;
         if (logDxrEvaluate)

@@ -13,6 +13,7 @@
 #include <string_view>
 #include <iterator>
 #include "dxrscene.hpp"
+#include "renderer/reflector.hpp"
 #include "renderer_barriers.hpp"
 #include "dxrflags.hlsli"
 #include "dxrlightbudget.hpp"
@@ -454,11 +455,11 @@ namespace DxrReflections
                 // wait for its result or allocate history for an empty mask.
                 const bool detectWater = waterTiles && counters && !waterDetected && !psoWater;
                 ReflectorTiles mirrorTiles{};
-                ProjectReflectors(scene,*frame,mirrorTiles);
-                // A reflection-only session still needs colour resolve when
-                // a front-facing inset projects into the current viewport.
+                bool hasMirrors = false;
+                for (const auto& group : scene.Reflectors())
+                    for (const auto& pane : group)
+                        hasMirrors |= RenderScene::ProjectReflector(pane.Transform,frame->EyePosition,frame->WorldToClip,&mirrorTiles);
                 const bool hasMedia = scene.HasMedia();
-                const bool hasMirrors = std::any_of(mirrorTiles.begin(),mirrorTiles.end(),[](uint32_t bits) { return bits != 0; });
                 const bool resolveColour = hasMedia || hasMirrors || (frame->Flags & F::Lighting);
                 const bool wantsSurface = (frame->Flags & (F::Lighting & ~F::Fog)) != 0;
                 if (detectWater) traceWater = false;
@@ -1595,7 +1596,7 @@ namespace DxrReflections
         static_assert(Protocol::MaxEmissionBands == 16 && Protocol::MaxNormalLayouts == 4);
         static constexpr UINT64 SpriteGroupsOffset = MaterialsOffset + sizeof(Protocol::MaterialInputs);
         static constexpr UINT64 ReflectorOffset = SpriteGroupsOffset + sizeof(SpriteGroups);
-        using ReflectorTiles = std::array<uint32_t,72>; // 64 x 36 bits
+        using ReflectorTiles = RenderScene::ReflectorTiles;
         static constexpr UINT64 SecondaryDistantOffset = ReflectorOffset + sizeof(ReflectorTiles);
         static constexpr UINT MirrorStride = 24;
         static constexpr UINT64 ShadowMasksOffset = SecondaryDistantOffset + sizeof(Protocol::FrameData::SecondaryDistant);
@@ -1605,60 +1606,6 @@ namespace DxrReflections
         static_assert(SpriteGroupsOffset - NeeOffset == 30336);
         static_assert(ReflectorOffset - NeeOffset == 30528);
 
-        static void ProjectReflectors(const DxrScene::Scene& scene, const Protocol::FrameData& frame, ReflectorTiles& tiles)
-        {
-            for (const auto& group : scene.Reflectors())
-            for (const auto& inst : group)
-            {
-                float facing = 0.f;
-                for (int k=0; k<3; ++k)
-                    facing += (frame.EyePosition[k]-inst.Transform[k][3])*inst.Transform[k][2];
-                if (!(facing > 0.f)) continue;
-                float x0=64, x1=-1, y0=36, y1=-1;
-                struct Clip { float x, y, w; } corners[4];
-                for (int i=0; i<4; ++i)
-                {
-                    float p[3];
-                    for (int k=0; k<3; ++k)
-                    {
-                        const auto& m = inst.Transform[k];
-                        p[k] = (m[3]-frame.EyePosition[k]) + ((i&1) ? m[0] : -m[0]) + ((i&2) ? m[1] : -m[1]);
-                    }
-                    const auto project = [&](int row) {
-                        // Project relative directions as in RelativeWorldAt.
-                        const auto& r = frame.WorldToClip[row];
-                        return r[0]*p[0]+r[1]*p[1]+r[2]*p[2];
-                    };
-                    corners[i] = {project(0),project(1),project(3)};
-                }
-                // Clip edges before division. A side mirror passing behind
-                // the eye should not enable queries across the whole screen.
-                const auto include = [&](Clip p) {
-                    const float x = 32.f*(1.f+p.x/p.w);
-                    const float y = 18.f*(1.f-p.y/p.w);
-                    x0=std::min(x0,x); x1=std::max(x1,x);
-                    y0=std::min(y0,y); y1=std::max(y1,y);
-                };
-                constexpr float front = 0.001f;
-                for (int i=0; i<4; ++i)
-                {
-                    const auto a = corners[i];
-                    if (!(a.w >= front)) continue;
-                    include(a);
-                    for (int axis : {1,2})
-                    {
-                        const auto b = corners[i^axis];
-                        if (!(b.w < front)) continue;
-                        const float t = (a.w-front)/(a.w-b.w);
-                        include({a.x+t*(b.x-a.x),a.y+t*(b.y-a.y),front});
-                    }
-                }
-                if (x1 < x0 || y1 < y0) continue;
-                for (int y=int(std::max(0.f,y0-0.1f)); y<=int(std::min(35.f,y1+0.1f)); ++y)
-                    for (int x=int(std::max(0.f,x0-0.1f)); x<=int(std::min(63.f,x1+0.1f)); ++x)
-                        tiles[2*y+x/32] |= 1u << (x&31);
-            }
-        }
         // Each light-grid cell indexes up to 96 live LED runs in b2.
         using TickerCells = uint32_t[256][4];
         static_assert(Protocol::MaxTickerRuns == 96);
