@@ -244,38 +244,6 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     if (exposure <= 0.0f)
         return status("HDRExposure of the sky reads zero");
     if (reflection) exposure *= R.fVolumetricCloudsReflectionBrightness;
-    // The sky's SunDirection is y up; the world is z up.
-    D3DXVECTOR4 sun(sunDirection[0], -sunDirection[2], sunDirection[1], 0.0f);
-    const float sunLength = std::sqrt(sun.x * sun.x + sun.y * sun.y + sun.z * sun.z);
-    if (sunLength <= 0.0f)
-        return status("SunDirection of the sky reads zero");
-    sun /= sunLength;
-    const D3DXVECTOR4 skySun = sun;
-    // Below the horizon the sun hands the clouds over to the moon. The sun still lights their
-    // bellies a little way below it, at dusk; then its light fades out, and the moon's fades in
-    // from the same zero, so the light never jumps from one to the other at full strength.
-    // MoonPosition is the direction to the moon, y up like SunDirection.
-    float lightStrength = 1.0f;
-    bool moonlit = false;
-    {
-        auto smoothstep = [](float a, float b, float x) { const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f); return t * t * (3.0f - 2.0f * t); };
-        const float day = smoothstep(-0.15f, -0.05f, sun.z);
-        const auto& moonPosition = rage::grmShaderInfo::getShaderParamData(R.CloudMoonPositionIdx);
-        D3DXVECTOR4 moon(moonPosition[0], -moonPosition[2], moonPosition[1], 0.0f);
-        const float moonLength = std::sqrt(moon.x * moon.x + moon.y * moon.y + moon.z * moon.z);
-        moon.x *= R.CloudSkyAxisSign[0];
-        moon.y *= R.CloudSkyAxisSign[1];
-        if (day >= 0.5f || moonLength <= 0.0f)
-            lightStrength = day >= 0.5f ? day * 2.0f - 1.0f : 0.0f;
-        else
-        {
-            moon /= moonLength;
-            sun = moon;
-            moonlit = true;
-            lightStrength = (1.0f - day * 2.0f) * smoothstep(0.0f, 0.1f, moon.z) * R.fVolumetricCloudsMoonlight;
-        }
-    }
-
     auto coverage = R.CloudNoiseTex();
     if (!coverage)
         return status("no coverage texture");
@@ -326,21 +294,92 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     status("draw failed");
 
     ID3DXEffect* effect = R.CloudsEffect;
-    const D3DMATRIX& proj = *(const D3DMATRIX*)vp->mProjectionMatrix;
-    const float invViewportSize[] = { 1.0f / width, 1.0f / height };
-    effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec2InvViewportSize"), invViewportSize, 2);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fNearPlane"), vp->mNearClip);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fLogDepthRange"), FrameHistory::LogDepthRange(vp->mNearClip, vp->mFarClip));
-
     const D3DXMATRIX& viewInv = *(const D3DXMATRIX*)vp->mViewInverseMatrix;
     GtaIV::ExteriorHemisphere hemisphere;
     const bool paraboloid = reflection && reflectionSection == kProfCloudReflectionMap &&
         !R.bInteriorScene && width == height && hemisphere.Read(viewInv.m);
+
+    // Exterior maps use RayClouds (coverage, detail and sky brightness).
+    // Planar maps also need a null scene depth, and the half-size pass uses s4.
+    const bool halfReflection = paraboloid ? R.bCarCloudReflectionsHalfRes : R.bVolumetricCloudsReflectionsHalfRes;
+    constexpr DWORD cloudInputs = (1u << 1) | (1u << 2) | (1u << 7);
+    const bool reuse = paraboloid && desc.Format == D3DFMT_A16B16G16R16F && R.fineReflections && R.RTReflectionsEnabled() &&
+        R.RayCloudTex && R.nRayCloudFrame && R.nRayCloudFrame == R.nCloudAccumFrame &&
+        (R.nRayCloudFrame == FrameHistory::Frame() || FrameHistory::CanReproject(R.nRayCloudFrame)) &&
+        hemisphere.NearEye(R.cloudHistoryEye);
+    const DWORD slots = reflection ? cloudInputs | (paraboloid ? 0u : 1u) | (halfReflection || reuse ? 1u << 4 : 0u) : ~0u;
+    SavedVertexInput savedVertexInput(pDevice);
+    SavedShaders shaders(pDevice);
+    SavedFullscreenConstants constants(pDevice);
+    SavedSamplerRange<0, 11> samplers(pDevice, slots, 1u << 2);
+    SavedFrameTargets targets(real);
+    AppliedRenderStates states(real, kCloudRenderStates);
+    // Keep the reflection depth test so the quad only draws over sky.
+    if (!savedVertexInput || !samplers.saved || !shaders.saved || !constants.saved || !states || !targets.DetachSecondary(reflection) ||
+        (reflection && FAILED(real->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE))) ||
+        FAILED(pDevice->SetFVF(kScreenVertexFVF)))
+        return fail("cloud state setup failed");
+    const float quadZ = reflection ? 1.0f : 0.0f;
+    if (reuse)
+    {
+        // The game already bound the exterior viewport and depth buffer.
+        // Rotate the quad into the DXR map instead of marching this sky again.
+        auto quad = ScreenQuad::Rect(originX, originY, width, height, quadZ);
+        for (auto& vertex : quad.vertices)
+            hemisphere.WorldUV(vertex.u, vertex.v);
+        const FixedSampler inputs[] = { {R.RayCloudTex, D3DTEXF_LINEAR} };
+        if (SUCCEEDED(effect->SetFloat(effect->GetParameterByName(nullptr, "fRayCloudBrightness"),
+                R.fVolumetricCloudsReflectionBrightness)) &&
+            DrawFixedSamplerPass<4>(pDevice, effect, effect->GetTechniqueByName("RayCloudComposite"), inputs, quad))
+        {
+            R.carCloudSize = 0;
+            status("reused DXR hemisphere");
+            SAFE_RELEASE(sceneSurface);
+            return;
+        }
+    }
+
+    const D3DMATRIX& proj = *(const D3DMATRIX*)vp->mProjectionMatrix;
+    effect->SetFloat(effect->GetParameterByName(nullptr, "fNearPlane"), vp->mNearClip);
+    effect->SetFloat(effect->GetParameterByName(nullptr, "fLogDepthRange"), FrameHistory::LogDepthRange(vp->mNearClip, vp->mFarClip));
+
     // The floating-point exterior sky already carries HDR exposure. Keep
     // the original timecycle units on the other reflection map targets.
     if (reflection && reflectionSection == kProfCloudReflectionMap &&
         !(paraboloid && desc.Format == D3DFMT_A16B16G16R16F))
         exposure = R.fVolumetricCloudsBrightness * R.fVolumetricCloudsReflectionBrightness;
+
+    // The sky's SunDirection is y up; the world is z up.
+    D3DXVECTOR4 sun(sunDirection[0], -sunDirection[2], sunDirection[1], 0.0f);
+    const float sunLength = std::sqrt(sun.x * sun.x + sun.y * sun.y + sun.z * sun.z);
+    if (sunLength <= 0.0f)
+        return fail("SunDirection of the sky reads zero");
+    sun /= sunLength;
+    const D3DXVECTOR4 skySun = sun;
+    // Below the horizon the sun hands the clouds over to the moon. The sun still lights their
+    // bellies a little way below it, at dusk; then its light fades out, and the moon's fades in
+    // from the same zero, so the light never jumps from one to the other at full strength.
+    // MoonPosition is the direction to the moon, y up like SunDirection.
+    float lightStrength = 1.0f;
+    bool moonlit = false;
+    {
+        auto smoothstep = [](float a, float b, float x) { const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f); return t * t * (3.0f - 2.0f * t); };
+        const float day = smoothstep(-0.15f, -0.05f, sun.z);
+        const auto& moonPosition = rage::grmShaderInfo::getShaderParamData(R.CloudMoonPositionIdx);
+        D3DXVECTOR4 moon(moonPosition[0], -moonPosition[2], moonPosition[1], 0.0f);
+        const float moonLength = std::sqrt(moon.x * moon.x + moon.y * moon.y + moon.z * moon.z);
+        moon.x *= R.CloudSkyAxisSign[0];
+        moon.y *= R.CloudSkyAxisSign[1];
+        if (day >= 0.5f || moonLength <= 0.0f)
+            lightStrength = day >= 0.5f ? day * 2.0f - 1.0f : 0.0f;
+        else
+        {
+            moon /= moonLength;
+            sun = moon;
+            moonlit = true;
+            lightStrength = (1.0f - day * 2.0f) * smoothstep(0.0f, 0.1f, moon.z) * R.fVolumetricCloudsMoonlight;
+        }
+    }
 
     const auto* eye = paraboloid ? hemisphere.origin : viewInv.m[3];
     D3DXVECTOR4 toView[3];
@@ -591,11 +630,13 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         const float shear[2] = { 0.9293f * lean, 0.3697f * lean };
         effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec2Shear"), shear, 2);
     }
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fDebug"), float(R.VolumetricCloudsDebug()));
-    // The golden ratio's fraction per frame: each frame's march noise falls between the last
-    // ones', and temporal anti-aliasing averages it away.
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fFrameJitter"), static_cast<float>(std::fmod(FrameHistory::Frame() * 0.6180339887, 1.0)));
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fFrameShift"), 5.588238f * float(FrameHistory::Frame() % 64));
+    if (multiPass)
+    {
+        effect->SetFloat(effect->GetParameterByName(nullptr, "fDebug"), float(R.VolumetricCloudsDebug()));
+        // The golden ratio shifts the scene march between temporal samples.
+        effect->SetFloat(effect->GetParameterByName(nullptr, "fFrameJitter"), static_cast<float>(std::fmod(FrameHistory::Frame() * 0.6180339887, 1.0)));
+        effect->SetFloat(effect->GetParameterByName(nullptr, "fFrameShift"), 5.588238f * float(FrameHistory::Frame() % 64));
+    }
     // The outline wanders by up to 150 metres.
     effect->SetFloat(effect->GetParameterByName(nullptr, "fWarp"), 150.0f / R.fCloudShadowsScale);
     // The outline's bulges by billows, VolumetricCloudsLumps either way.
@@ -604,46 +645,6 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     effect->SetVector(effect->GetParameterByName(nullptr, "vec4Morph"), &morph);
     effect->SetFloat(effect->GetParameterByName(nullptr, "fEffectPressure"), RenderScale::EffectPressure());
     effect->SetFloat(effect->GetParameterByName(nullptr, "fMaxDistance"), R.fVolumetricCloudsMaxDistance);
-
-    // Exterior maps use RayClouds (coverage, detail and sky brightness).
-    // Planar maps also need a null scene depth, and the half-size pass uses s4.
-    const bool halfReflection = paraboloid ? R.bCarCloudReflectionsHalfRes : R.bVolumetricCloudsReflectionsHalfRes;
-    constexpr DWORD cloudInputs = (1u << 1) | (1u << 2) | (1u << 7);
-    const bool reuse = paraboloid && desc.Format == D3DFMT_A16B16G16R16F && R.fineReflections && R.RTReflectionsEnabled() &&
-        R.RayCloudTex && R.nRayCloudFrame && R.nRayCloudFrame == R.nCloudAccumFrame &&
-        (R.nRayCloudFrame == FrameHistory::Frame() || FrameHistory::CanReproject(R.nRayCloudFrame)) &&
-        hemisphere.NearEye(R.cloudHistoryEye);
-    const DWORD slots = reflection ? cloudInputs | (paraboloid ? 0u : 1u) | (halfReflection || reuse ? 1u << 4 : 0u) : ~0u;
-    SavedVertexInput savedVertexInput(pDevice);
-    SavedShaders shaders(pDevice);
-    SavedFullscreenConstants constants(pDevice);
-    SavedSamplerRange<0, 11> samplers(pDevice, slots, 1u << 2);
-    SavedFrameTargets targets(real);
-    AppliedRenderStates states(real, kCloudRenderStates);
-    // Keep the reflection depth test so the quad only draws over sky.
-    if (!savedVertexInput || !samplers.saved || !shaders.saved || !constants.saved || !states || !targets.DetachSecondary(reflection) ||
-        (reflection && FAILED(real->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE))) ||
-        FAILED(pDevice->SetFVF(kScreenVertexFVF)))
-        return fail("cloud state setup failed");
-    const float quadZ = reflection ? 1.0f : 0.0f;
-    if (reuse)
-    {
-        // The game already bound the exterior viewport and depth buffer.
-        // Rotate the quad into the DXR map instead of marching this sky again.
-        auto quad = ScreenQuad::Rect(originX, originY, width, height, quadZ);
-        for (auto& vertex : quad.vertices)
-            hemisphere.WorldUV(vertex.u, vertex.v);
-        const FixedSampler inputs[] = { {R.RayCloudTex, D3DTEXF_LINEAR} };
-        if (SUCCEEDED(effect->SetFloat(effect->GetParameterByName(nullptr, "fRayCloudBrightness"),
-                R.fVolumetricCloudsReflectionBrightness)) &&
-            DrawFixedSamplerPass<4>(pDevice, effect, effect->GetTechniqueByName("RayCloudComposite"), inputs, quad))
-        {
-            R.carCloudSize = 0;
-            status("reused DXR hemisphere");
-            SAFE_RELEASE(sceneSurface);
-            return;
-        }
-    }
 
     const float halfWidth = multiPass ? float(clouds.width) : width;
     const float halfHeight = multiPass ? float(clouds.height) : height;
@@ -686,7 +687,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     auto& [previousClouds, sums, geometry, lit] = clouds.targets;
     auto& output = history ? sums : lit;
     GtaIV::RayCloudUpdate update{};
-    auto bindTextures = [&](IDirect3DSurface9* target, bool marching)
+    auto bindTextures = [&](IDirect3DSurface9* target, bool marching, bool rayMarch)
     {
         // Bind just the inputs read by this entry point in Clouds.fx. Each
         // intermediate is written before its first read in this sequence.
@@ -710,7 +711,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
                 SetTextureBoth(pDevice, 8, sums.texture) && SetTextureBoth(pDevice, 9, geometry.texture);
         }
         if (marching)
-            return depth() && noise();
+            return (rayMarch || depth()) && noise();
         if (target == lit.surface)
             return SetTextureBoth(pDevice, 2, detail) && SetTextureBoth(pDevice, 6, sceneBase) && brightness() &&
                 SetTextureBoth(pDevice, 8, sums.texture) && SetTextureBoth(pDevice, 9, geometry.texture) && sky();
@@ -721,7 +722,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     };
     // The passes are timed apart only in the scene's clouds, not in the reflection map's.
     auto drawPass = [&](const char* techniqueName, IDirect3DSurface9* target, float w, float h, bool blend, int profile,
-                        bool projectHemisphere = false, IDirect3DSurface9* second = nullptr)
+                        bool projectHemisphere = false, IDirect3DSurface9* second = nullptr, bool rayMarch = false)
     {
         const bool rayTarget = target && target == R.RayCloudSurf;
         const float x0 = target == sceneSurface ? originX : rayTarget ? float(update.x) : 0.f;
@@ -738,12 +739,16 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         if (FAILED(real->SetRenderState(D3DRS_ALPHABLENDENABLE, blend ? TRUE : FALSE)) ||
             FAILED(real->SetRenderState(D3DRS_COLORWRITEENABLE, blend ? 0x7 : 0xF)))
             return false;
-        // VPOS counts from the target's corner: the rays start from the viewport's.
-        D3DXVECTOR4 info = ProjInfo(proj, w, h);
-        info.z -= x0 * info.x;
-        info.w -= y0 * info.y;
-        if (FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4ProjInfo"), &info)))
-            return false;
+        // Only screen-space marches, lighting, resolve and composite reconstruct
+        // a view ray from VPOS. The sky reference has its own projection.
+        if (!projectHemisphere && !rayTarget && !rayMarch && !reflectionHalf && target != R.CloudSkyRefSurf)
+        {
+            D3DXVECTOR4 info = ProjInfo(proj, w, h);
+            info.z -= x0 * info.x;
+            info.w -= y0 * info.y;
+            if (FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4ProjInfo"), &info)))
+                return false;
+        }
         ScreenQuad screenQuad = ScreenQuad::Rect(x0, y0, w, h, quadZ);
         // Transform only the cloud march. CloudsUpscale samples the resulting
         // texture in its original target coordinates, with the sky depth test.
@@ -770,7 +775,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         bool drawn = false;
         if (passes && SUCCEEDED(effect->BeginPass(0)))
         {
-            if (SUCCEEDED(effect->CommitChanges()) && bindTextures(target, second != nullptr) &&
+            if (SUCCEEDED(effect->CommitChanges()) && bindTextures(target, second != nullptr, rayMarch) &&
                 BindEffectConstantsOnly(pDevice, effect))
             {
                 ProfilerScope timedPass(pDevice, reflection ? -1 : profile);
@@ -822,7 +827,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
                     FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4RaySums"), &scratch)))
                     return false;
                 const bool marched = drawPass("RayCloudMarch", sums.surface, float(update.width), float(update.height),
-                    false, -1, false, geometry.surface);
+                    false, -1, false, geometry.surface, true);
                 if (FAILED(real->SetRenderTarget(1, nullptr)) || !marched) return false;
                 auto filter = [&](D3DTEXTUREFILTERTYPE mode) {
                     return !update.Upscale() || (SetDataSamplerStates(pDevice, 8, mode) &&

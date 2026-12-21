@@ -59,7 +59,6 @@ sampler2D MarchTex0 : register(s8);    // the march's sums: transmittance, sun, 
 sampler2D MarchTex1 : register(s9);    // and glow, first hit
 sampler2D SkyViewTex : register(s10);  // the physical sky's view of the sky (pbrsky.ixx, SkyAtmosphere.fx), while vec4SkyTable.x > 0
 
-float2 vec2InvViewportSize;
 float4 vec4ProjInfo;
 float fNearPlane;
 float fLogDepthRange;
