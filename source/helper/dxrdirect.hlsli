@@ -44,10 +44,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     {
         float3 bounce;
         if (reflection && hit.t < 10.0 && budgetPressure < 0.5)
-        {
-            bool tetra = false;
-            bounce = ProbeLight(worldPos,normal,tetra);
-        }
+            bounce = ProbeLight(worldPos,normal);
         else
             bounce = CachedBounce(worldPos,normal);
         diffuse += ProbeBounceWeight * (1.0-hit.metallic) * saturate(albedo) * bounce;

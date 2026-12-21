@@ -680,8 +680,13 @@ namespace DxrReflections
                         cb.flags &= ~F::Probes;
                         return;
                     }
-                    if (!probes) probes = CreateUavTexture(16 * 9, 16 * 8 * 4, DXGI_FORMAT_R16G16B16A16_FLOAT);
-                    if (!nextProbes) nextProbes = CreateUavTexture(16 * 9, 16 * 8 * 4, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                    if (!probes)
+                    {
+                        // Release the first atlas if the second allocation throws.
+                        auto previous = CreateUavTexture(ProbeAtlasWidth, ProbeAtlasHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                        nextProbes = CreateUavTexture(ProbeAtlasWidth, ProbeAtlasHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                        probes.Swap(previous);
+                    }
                 });
                 prepare(F::Fog, [&]
                 {

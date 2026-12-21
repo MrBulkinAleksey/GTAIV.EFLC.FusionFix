@@ -1683,6 +1683,23 @@ TEST(scene_lighting_drops_only_diffuse_gi_when_unavailable)
     CHECK(SurfaceLightingFlags(gi,false,true) == 0u);
 }
 
+TEST(compact_probe_atlas_preserves_wrapping_and_ray_sequence)
+{
+    using namespace DxrReflections;
+    static_assert(ProbeAtlasWidth == 144 && ProbeAtlasHeight == 128 && ProbeSpacing == 4.f);
+    CHECK(ProbeColumn(~0u) + 8u == ProbeAtlasWidth - 1u);
+    CHECK(ProbeRow(~0u, ~0u) == ProbeAtlasHeight - 1u);
+    CHECK(ProbeColumn(16u) == 0u && ProbeRow(16u, 8u) == 0u);
+    for (unsigned z = 0; z < 8; ++z)
+        for (unsigned y = 0; y < 16; ++y)
+            for (unsigned x = 0; x < 16; ++x)
+            {
+                const auto col = ProbeColumn(x), row = ProbeRow(y,z);
+                CHECK(col + 8u < ProbeAtlasWidth && row < ProbeAtlasHeight);
+                CHECK(ProbeSampleIndex(col,row) == x*9u + (128u + 16u*z + y)*144u);
+            }
+}
+
 TEST(short_lighting_history_only_follows_active_indirect_passes)
 {
     using namespace DxrReflections;

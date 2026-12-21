@@ -318,7 +318,7 @@ bool WriteLightingSample(uint3 id)
         indirect += EditedLight(origin,n,state);
     if (flags & FlagProbes)
     {
-        const float3 probes = ProbeLight(eye + relativePos, n, false);
+        const float3 probes = ProbeLight(eye + relativePos, n);
         // Keep short-range path detail when the per-pixel integrator is also enabled.
         const float screenWeight = (flags & FlagScreenGI) ? saturate(gridOrigin.w) : 0.0;
         const float gain = (flags & FlagDiffuseGI) ? 0.08 : lerp(0.24, 0.08, screenWeight);

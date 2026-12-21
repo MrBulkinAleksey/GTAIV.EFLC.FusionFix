@@ -824,22 +824,16 @@ float PaintSunHighlight(float3 n, float3 view, float roughness, float specular)
 RWTexture2D<float4> probeAtlas : register(u16);
 RWTexture2D<float4> nextProbeAtlas : register(u34);
 
-// Six directional radiance/depth lobes, two packed second-moment texels and a tag.
-float ProbeSpacing(uint level) { return level == 3u ? 0.5 : float(1u << (2u*level)); }
-uint ProbeLevel(float3 p)
+int3 ProbeBase() { return int3(floor(EyePosition()/ProbeSpacing)) - int3(8,8,4); }
+uint2 ProbeAddress(int3 cell)
 {
-    return 1u;
-}
-int3 ProbeBase(uint level) { return int3(floor(EyePosition()/ProbeSpacing(level))) - int3(8,8,4); }
-uint2 ProbeAddress(int3 cell, uint level)
-{
-    const uint3 p = uint3(cell) & uint3(15,15,7);
-    return uint2(p.x*9u, p.y + p.z*16u + level*128u);
+    const uint3 p = uint3(cell);
+    return uint2(ProbeColumn(p.x), ProbeRow(p.y,p.z));
 }
 
-float4 ProbeTag(int3 cell, uint level)
+float4 ProbeTag(int3 cell)
 {
-    int2 tile = int2(floor((float2(cell.xy)*ProbeSpacing(level)-gridOrigin.xy)/24.0));
+    int2 tile = int2(floor((float2(cell.xy)*ProbeSpacing-gridOrigin.xy)/24.0));
     uint i = uint(clamp(tile.y,0,15)*16 + clamp(tile.x,0,15));
     uint salt = probeGeometry[i>>2u][i&3u];
     // All four integers are exactly representable even far from the origin.
@@ -847,12 +841,27 @@ float4 ProbeTag(int3 cell, uint level)
     return float4(float3(uint3(cell)&2047u),float(key&2047u));
 }
 
-float ProbeVisibility(uint2 base, uint face, float d, float spacing)
+uint ProbeFace(float3 delta)
+{
+    const float3 a = abs(delta);
+    return a.x > max(a.y,a.z) ? (delta.x > 0 ? 2u : 1u) :
+        (a.y > a.z ? (delta.y > 0 ? 4u : 3u) : (delta.z > 0 ? 6u : 5u));
+}
+
+float3 ProbeRadiance(uint2 base, float3 n)
+{
+    const float3 w = n*n;
+    return w.x * probeAtlas[base + uint2(n.x < 0 ? 2 : 1,0)].rgb +
+           w.y * probeAtlas[base + uint2(n.y < 0 ? 4 : 3,0)].rgb +
+           w.z * probeAtlas[base + uint2(n.z < 0 ? 6 : 5,0)].rgb;
+}
+
+float ProbeVisibility(uint2 base, uint face, float d)
 {
     float mean = probeAtlas[base+uint2(face,0)].w;
     float m2 = probeAtlas[base+uint2(7u+(face-1u)/3u,0)][(face-1u)%3u];
     float variance = max(0.01,m2-mean*mean);
-    float excess = max(0.0,d-mean-min(0.35,0.12*spacing));
+    float excess = max(0.0,d-mean-min(0.35,0.12*ProbeSpacing));
     float p = variance/(variance+excess*excess);
     return p*p*p;
 }
@@ -862,29 +871,21 @@ static const float ProbeBounceWeight = 0.22;
 
 // Read the last completed world grid. Never sample the atlas being updated.
 // The tag rejects wrapped cells and the stored distance rejects walls.
-float3 CachedBounce(float3 pos, float3 n, bool endpoint = false)
+float3 CachedBounce(float3 pos, float3 n)
 {
     if (!probeHistory || (qualityFlags & DisableProbeReturn)) return 0.0;
-    uint level = ProbeLevel(pos);
-    float spacing = ProbeSpacing(level);
+    const float spacing = ProbeSpacing;
     int3 cell = int3(round((pos + n * min(0.35,0.35*spacing)) / spacing));
-    uint2 base = ProbeAddress(cell,level);
-    if (any(probeAtlas[base] != ProbeTag(cell,level))) return 0.0;
+    uint2 base = ProbeAddress(cell);
+    if (any(probeAtlas[base] != ProbeTag(cell))) return 0.0;
     float3 delta = float3(cell) * spacing - pos;
     float d = max(length(delta),0.01);
-    float3 a = abs(delta);
-    uint face = a.x > max(a.y,a.z) ? (delta.x > 0 ? 2u : 1u) :
-        (a.y > a.z ? (delta.y > 0 ? 4u : 3u) : (delta.z > 0 ? 6u : 5u));
-    float visibility = ProbeVisibility(base,face,d,spacing) * saturate(0.65 + dot(n,delta) / d);
+    float visibility = ProbeVisibility(base,ProbeFace(delta),d) * saturate(0.65 + dot(n,delta) / d);
     if (visibility <= 0.0) return 0.0;
-    // The address and visibility are valid even for a black probe.
-    float3 w = n*n;
-    return visibility * (w.x * probeAtlas[base + uint2(n.x < 0 ? 2 : 1,0)].rgb +
-        w.y * probeAtlas[base + uint2(n.y < 0 ? 4 : 3,0)].rgb +
-        w.z * probeAtlas[base + uint2(n.z < 0 ? 6 : 5,0)].rgb);
+    return visibility * ProbeRadiance(base,n);
 }
 
-float3 ProbeLight(float3 position, float3 normal, bool tetra);
+float3 ProbeLight(float3 position, float3 normal);
 
 float3 SurfaceSkySpecular(float3 normal, float3 viewDir, float hitRoughness, float3 f0)
 {

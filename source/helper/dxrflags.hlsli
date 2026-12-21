@@ -60,6 +60,21 @@ static DXR_SHARED const DXR_UINT FlagDiffuseGI = 1u << 11;
 static DXR_SHARED const DXR_UINT FlagEmissive = 1u << 12;
 static DXR_SHARED const DXR_UINT FlagProbes = 1u << 28;
 
+// One wrapped 16 x 16 x 8 grid. Each cell stores a tag, six
+// directional lobes and two texels of depth moments.
+static DXR_SHARED const DXR_UINT ProbeAtlasWidth = 16u * 9u;
+static DXR_SHARED const DXR_UINT ProbeAtlasHeight = 16u * 8u;
+static DXR_SHARED const float ProbeSpacing = 4.0f;
+
+DXR_SHARED DXR_UINT ProbeColumn(DXR_UINT x) { return (x & 15u) * 9u; }
+DXR_SHARED DXR_UINT ProbeRow(DXR_UINT y, DXR_UINT z) { return (y & 15u) + (z & 7u) * 16u; }
+
+DXR_SHARED DXR_UINT ProbeSampleIndex(DXR_UINT column, DXR_UINT row)
+{
+    // Preserve the ray sequence from the former second atlas slice.
+    return column + (row + 128u) * ProbeAtlasWidth;
+}
+
 DXR_SHARED bool UsesIndirectLighting(DXR_UINT flags)
 {
     return (flags & (FlagDiffuseGI | FlagEmissive | FlagProbes)) != 0u;
