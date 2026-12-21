@@ -15,6 +15,7 @@ import comvars;
 import coronas;
 import d3dx9_43;
 import screenquad;
+import postfxstate;
 import framegeneration;
 import hdr;
 import renderscale;
@@ -28,6 +29,7 @@ import inireload;
 #define IDR_TEMPORAL_VS_SKINNED         3002
 #define IDR_TEMPORAL_PS_VELOCITY        3003
 #define IDR_TEMPORAL_PS_CAMERA          3006
+#define IDR_TEMPORAL_PS_CAMERA_DEPTH    3017
 #define IDR_TEMPORAL_PS_RESOLVE         3007
 #define IDR_TEMPORAL_PS_OPAQUE_LUMA     3009
 #define IDR_TEMPORAL_PS_REACTIVE        3010
@@ -166,11 +168,12 @@ export namespace TemporalAA
     // around it: the depth there reads as the G-buffer pass wrote it, which it does not in the lighting phase.
     // The same, before the motion vectors are made from the depth: what is drawn into the G-buffer there (GPU grass)
     // gets the camera's motion, and its depth reaches the resolve, DLAA and FSR. OnGBufferEnd follows, after them.
-    inline void (*OnGBufferBeforeMotion)(IDirect3DDevice9* device) = nullptr;
+    // The returned surface is borrowed for this call to OnSceneEnd only. Report it back only after a successful write.
+    inline IDirect3DSurface9* (*OnGBufferBeforeMotion)(IDirect3DDevice9* device) = nullptr;
     // Game thread, as the camera scene's G-buffer list is closed: commands appended here run in the pass, after its
     // entities and before the end above (Far Prop Instancing draws its batches there, so they reach the depth and motion)
     inline void (*AppendBeforeSceneEnd)() = nullptr;
-    inline void (*OnGBufferEnd)(IDirect3DDevice9* device) = nullptr;
+    inline void (*OnGBufferEnd)(IDirect3DDevice9* device, IDirect3DSurface9* writtenDepth) = nullptr;
     // Marks the motion vectors' passes for the PostFx profiler (begin, then end), when it is set.
     inline void (*ProfileMotion)(IDirect3DDevice9* device, bool begin) = nullptr;
 
@@ -317,6 +320,7 @@ public:
     static inline IDirect3DVertexShader9* VelocitySkinnedVS = nullptr;
     static inline IDirect3DPixelShader9* VelocityPS = nullptr;
     static inline IDirect3DPixelShader9* CameraMotionPS = nullptr;
+    static inline IDirect3DPixelShader9* CameraMotionDepthPS = nullptr;
     static inline IDirect3DPixelShader9* ResolvePS = nullptr;
     static inline IDirect3DPixelShader9* OpaqueLumaPS = nullptr;
     static inline IDirect3DPixelShader9* ReactivePS = nullptr;
@@ -358,6 +362,7 @@ public:
         loadCompiledShader(IDR_TEMPORAL_VS_SKINNED, VelocitySkinnedVS);
         loadCompiledShader(IDR_TEMPORAL_PS_VELOCITY, VelocityPS);
         loadCompiledShader(IDR_TEMPORAL_PS_CAMERA, CameraMotionPS);
+        loadCompiledShader(IDR_TEMPORAL_PS_CAMERA_DEPTH, CameraMotionDepthPS);
         loadCompiledShader(IDR_TEMPORAL_PS_RESOLVE, ResolvePS);
         loadCompiledShader(IDR_TEMPORAL_PS_OPAQUE_LUMA, OpaqueLumaPS);
         loadCompiledShader(IDR_TEMPORAL_PS_REACTIVE, ReactivePS);
@@ -1179,7 +1184,7 @@ public:
             D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE,
             D3DRS_STENCILENABLE, D3DRS_TWOSIDEDSTENCILMODE, D3DRS_CULLMODE, D3DRS_COLORWRITEENABLE, D3DRS_COLORWRITEENABLE1,
             D3DRS_SCISSORTESTENABLE, D3DRS_SRGBWRITEENABLE, D3DRS_FILLMODE, D3DRS_CLIPPLANEENABLE,
-            D3DRS_POINTSIZE, D3DRS_POINTSCALEENABLE, D3DRS_POINTSPRITEENABLE, D3DRS_DEPTHBIAS,
+            D3DRS_CLIPPING, D3DRS_POINTSIZE, D3DRS_POINTSCALEENABLE, D3DRS_POINTSPRITEENABLE, D3DRS_DEPTHBIAS,
             D3DRS_SLOPESCALEDEPTHBIAS, D3DRS_FOGENABLE, D3DRS_MULTISAMPLEANTIALIAS, D3DRS_SEPARATEALPHABLENDENABLE,
             D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP,
         };
@@ -1383,12 +1388,14 @@ public:
         // Skip GPU work (including grass buffer locks) but retire captured draws.
         auto device = rage::grcDevice::IsDeviceLost() || Upscaler::IsDxvkDeviceLost()
             ? nullptr : RageDirect3DDevice9::GetRuntimeDevice();
+        IDirect3DSurface9* sceneDepth = nullptr;
+        IDirect3DSurface9* writtenDepth = nullptr;
         if (device && OnGBufferBeforeMotion)
         {
             bInternalDraw = true;
             {
                 StateBackup backup(device);
-                OnGBufferBeforeMotion(device);
+                sceneDepth = OnGBufferBeforeMotion(device);
             }
             bInternalDraw = false;
         }
@@ -1399,7 +1406,7 @@ public:
                 StateBackup backup(device);
                 if (ProfileMotion)
                     ProfileMotion(device, true);
-                if (RenderCameraMotion(device))
+                if (backup.targets.DetachSecondary() && RenderCameraMotion(device, sceneDepth, writtenDepth))
                 {
                     if (capturing && !Captures.empty())
                         RenderObjectMotion(device);
@@ -1416,7 +1423,7 @@ public:
             bInternalDraw = true;
             {
                 StateBackup backup(device);
-                OnGBufferEnd(device);
+                OnGBufferEnd(device, writtenDepth);
             }
             bInternalDraw = false;
         }
@@ -1444,7 +1451,7 @@ public:
 
     static inline uint32_t MotionFrame = 0;
 
-    static bool RenderCameraMotion(IDirect3DDevice9* device)
+    static bool RenderCameraMotion(IDirect3DDevice9* device, IDirect3DSurface9* sceneDepth, IDirect3DSurface9*& writtenDepth)
     {
         using namespace TemporalAA;
 
@@ -1490,19 +1497,40 @@ public:
             SAFE_RELEASE(depthSurface);
             return false;
         }
-        const bool drawn = SUCCEEDED(device->SetRenderTarget(2, nullptr)) && SUCCEEDED(device->SetRenderTarget(3, nullptr)) &&
-            SUCCEEDED(device->SetDepthStencilSurface(nullptr)) &&
-            SetFullscreenStates(device, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN) &&
+        motionSurface->Release();
+        depthSurface->Release();
+        const bool ready = SetFullscreenStates(device, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN) &&
             SUCCEEDED(device->SetRenderState(D3DRS_COLORWRITEENABLE1, 0x0F)) &&
             BindSampler(device, 0, depthRT->mD3DTexture, D3DTEXF_POINT) &&
-            SUCCEEDED(device->SetPixelShader(CameraMotionPS)) &&
-            SUCCEEDED(device->SetPixelShaderConstantF(0, constants, 7)) &&
-            DrawFullscreen(device, static_cast<float>(MotionRT->mWidth), static_cast<float>(MotionRT->mHeight));
-        motionSurface->Release();
-        SAFE_RELEASE(depthSurface);
+            SUCCEEDED(device->SetPixelShaderConstantF(0, constants, 7));
+        const auto draw = [&](IDirect3DPixelShader9* shader)
+        {
+            return SUCCEEDED(device->SetPixelShader(shader)) &&
+                DrawFullscreen(device, static_cast<float>(MotionRT->mWidth), static_cast<float>(MotionRT->mHeight));
+        };
+
+        // Preserve the original log depth for screen-space effects from the same point sample.
+        // Leave the two-output path available during resizes and on devices that refuse the extra MRT.
+        bool combined = false;
+        D3DSURFACE_DESC desc{};
+        if (ready && CameraMotionDepthPS && sceneDepth && SUCCEEDED(sceneDepth->GetDesc(&desc)) &&
+            desc.Width == MotionRT->mWidth && desc.Height == MotionRT->mHeight &&
+            desc.Format == D3DFMT_R32F && desc.MultiSampleType == D3DMULTISAMPLE_NONE)
+        {
+            static constexpr PostFxPass::RenderStateValue writeDepth[] = { { D3DRS_COLORWRITEENABLE2, 0x0F } };
+            PostFxPass::AppliedRenderStates writes(device, writeDepth);
+            if (writes && SUCCEEDED(device->SetRenderTarget(2, sceneDepth)))
+            {
+                combined = draw(CameraMotionDepthPS);
+                if (FAILED(device->SetRenderTarget(2, nullptr))) return false;
+            }
+        }
+        const bool drawn = combined || (ready && draw(CameraMotionPS));
         const HRESULT detach = device->SetRenderTarget(1, nullptr);
         const HRESULT unbind = device->SetTexture(0, nullptr);
-        return drawn && SUCCEEDED(detach) && SUCCEEDED(unbind);
+        if (!drawn || FAILED(detach) || FAILED(unbind)) return false;
+        if (combined) writtenDepth = sceneDepth;
+        return true;
     }
 
     // A row per distinct previous palette used by moving parts. Submeshes

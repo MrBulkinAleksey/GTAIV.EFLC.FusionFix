@@ -133,6 +133,9 @@ struct CameraMotionOut
 {
     float4 Motion : COLOR0;
     float4 Depth  : COLOR1;
+#ifdef WRITE_SCENE_DEPTH
+    float4 SceneLogDepth : COLOR2;
+#endif
 };
 
 CameraMotionOut PS_CameraMotion(float2 uv : TEXCOORD0)
@@ -149,6 +152,9 @@ CameraMotionOut PS_CameraMotion(float2 uv : TEXCOORD0)
 
     CameraMotionOut o;
     o.Motion = float4(MotionUV(current, previous.xyw), 0.0, 1.0);
+#ifdef WRITE_SCENE_DEPTH
+    o.SceneLogDepth = z;
+#endif
     o.Depth = z >= 1.0 ? 1.0 : saturate(gDepthRange.x * ((distance - near) / distance));
     return o;
 }

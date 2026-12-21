@@ -743,11 +743,12 @@ private:
         TemporalAA::OnGBufferBeforeMotion = [](IDirect3DDevice9* device)
         {
             GpuGrass::Render(device, false);
+            return PostFxResources.SceneDepthSurf;
         };
-        TemporalAA::OnGBufferEnd = [](IDirect3DDevice9* device)
+        TemporalAA::OnGBufferEnd = [](IDirect3DDevice9* device, IDirect3DSurface9* writtenDepth)
         {
             GpuGrass::RenderMotion(device);
-            CopySceneDepth(device);
+            PublishSceneDepth(device, writtenDepth);
             BuildHiZ(device);
             RenderWetGround(device);
         };
@@ -769,50 +770,46 @@ private:
         initialized = true;
     }
 
-    // At the end of the G-buffer pass (TemporalAA::OnGBufferEnd, the device state saved around it): this frame's
-    // depth into SceneDepthTex. With FSR's render scale, _DEFERRED_GBUFFER_3_ read in the lighting phase, where the
-    // game keeps it bound as its depth buffer, came out in whole steps of 1/255 or as another depth altogether (15 m,
-    // 983 m and 0.35 m in a room 3 to 6 m deep), while temporal AA's motion vectors, read from it here, and the fog
-    // pass's copy, made after lighting, held the right depths. SSR, SSGI, contact shadows and SSAO marched and tested
-    // their histories against that.
-    static void CopySceneDepth(IDirect3DDevice9* pDevice)
+    // With no motion pass or an unavailable third MRT, copy the G-buffer's log depth independently.
+    static bool CopySceneDepth(IDirect3DDevice9* pDevice)
+    {
+        auto& R = PostFxResources;
+        if (!R.Blit_PS || !R.mDepthRT || !R.mDepthRT->mD3DTexture)
+            return false;
+        ProfilerScope timed(pDevice, kProfDepthCopy);
+        for (DWORD i = 1; i < 4; ++i)
+            if (FAILED(pDevice->SetRenderTarget(i, nullptr))) return false;
+        if (FAILED(pDevice->SetDepthStencilSurface(nullptr)) || FAILED(pDevice->SetRenderTarget(0, R.SceneDepthSurf)))
+            return false;
+        for (auto [state, value] : kSSRRenderStates)
+            if (FAILED(pDevice->SetRenderState(state, value))) return false;
+        if (!SetTextureBoth(pDevice, 0, R.mDepthRT->mD3DTexture)) return false;
+        for (auto [state, value] : kSSRSamplerStates)
+            if (FAILED(pDevice->SetSamplerState(0, state, value))) return false;
+        return BlitToTarget(pDevice, R.SceneDepthSurf);
+    }
+
+    // Capture at G-buffer end. Sampling _DEFERRED_GBUFFER_3_ during lighting gave quantized or unrelated
+    // depths under FSR when the game had it bound for depth testing. Refresh even on the combined path
+    // because changing render scale replaces the other G-buffer textures too.
+    static void PublishSceneDepth(IDirect3DDevice9* pDevice, IDirect3DSurface9* writtenDepth)
     {
         auto& R = PostFxResources;
         RefreshGBufferTargets();
-        if (!pDevice || !R.SceneDepthSurf || !R.Blit_PS || !R.mDepthRT || !R.mDepthRT->mD3DTexture)
-            return;
-        ProfilerScope timed(pDevice, kProfDepthCopy);
         R.nSceneDepthFrame = 0;
-        if (FAILED(pDevice->SetRenderTarget(0, R.SceneDepthSurf))) return;
-        for (DWORD i = 1; i < 4; ++i)
-            pDevice->SetRenderTarget(i, nullptr);
-        pDevice->SetDepthStencilSurface(nullptr);
-        static constexpr struct { D3DRENDERSTATETYPE state; DWORD value; } kStates[] =
-        {
-            { D3DRS_ZENABLE, FALSE }, { D3DRS_ZWRITEENABLE, FALSE }, { D3DRS_ALPHABLENDENABLE, FALSE }, { D3DRS_ALPHATESTENABLE, FALSE },
-            { D3DRS_STENCILENABLE, FALSE }, { D3DRS_CULLMODE, D3DCULL_NONE }, { D3DRS_COLORWRITEENABLE, 0x0F },
-            { D3DRS_SCISSORTESTENABLE, FALSE }, { D3DRS_SRGBWRITEENABLE, FALSE }, { D3DRS_FILLMODE, D3DFILL_SOLID },
-            { D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_FOGENABLE, FALSE },
-        };
-        for (auto [state, value] : kStates)
-            pDevice->SetRenderState(state, value);
-        SetTextureBoth(pDevice, 0, R.mDepthRT->mD3DTexture);
-        pDevice->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-        pDevice->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-        pDevice->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-        pDevice->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-        pDevice->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-        pDevice->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
-        if (!BlitToTarget(pDevice, R.SceneDepthSurf)) return;
+        if (!R.SceneDepthSurf || !R.SceneDepthTex || !R.SceneDepthTex->mD3DTexture) return;
+        const bool combined = writtenDepth == R.SceneDepthSurf;
+        if (!combined && !CopySceneDepth(pDevice)) return;
         R.nSceneDepthFrame = FrameHistory::Frame();
         if (SSRTrace::Active())
         {
             const auto& camera = FrameHistory::Current();
-            SSRTrace::DepthProbe(pDevice, "G-buffer end depth copy", R.SceneDepthTex->mD3DTexture, camera.Near, camera.Far);
+            SSRTrace::DepthProbe(pDevice, combined ? "G-buffer end depth from motion" : "G-buffer end depth copy",
+                R.SceneDepthTex->mD3DTexture, camera.Near, camera.Far);
         }
     }
 
-    // Hi-Z for occlusion culling (occlusion.ixx), right after CopySceneDepth: the farthest depth of every 4 x 4 pixels of
+    // Hi-Z for occlusion culling (occlusion.ixx), right after PublishSceneDepth: the farthest depth of every 4 x 4 pixels of
     // the world into HiZTex[0], of every 4 x 4 of those into the next, until it's no wider than kHiZMaxWidth; the last
     // copied to system memory with an event query after it. A copy the GPU is done with goes to Occlusion::Publish,
     // oldest first. Nothing is waited for: with every copy still in flight, this frame has no grid.

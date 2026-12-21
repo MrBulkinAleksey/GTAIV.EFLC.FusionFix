@@ -438,6 +438,8 @@ Switch from FSR or DLAA to local TAA with all RT effects off. Resume gameplay an
 
 Toggle RT off and back on while FSR and frame generation stay enabled. Check `Configure teardown` for presentation, GPU queues, contexts and DXR time. `DXR scene shutdown` isolates removal of the scene itself. Expect synchronous release when a previous job is still running, the adapter budget is unknown or the headroom is below the old geometry, texture, attribute and pending release sizes plus 256 MiB. Compare peak local memory usage and the first few frames of the next scene as well as the reset duration.
 
+For G-buffer depth, compare the same view at native resolution with temporal AA enabled and disabled. Look for `G-buffer end depth from motion` and `G-buffer end depth copy` in the SSR trace. Check depth on a flat wall away from jittered edges, then switch FSR scales and inspect wet roads and occlusion during camera cuts. In the profiler compare the sum of motion vectors and depth copy. The combined path should have no separate G-buffer depth copy.
+
 For the shader changes, compare `classify` and `shading and history` on the same camera path with ray counters off. Inspect thin moving objects, reactive paint, camera cuts and partial tiles at odd resolutions. In a separate run with counters enabled, compare the number of confirmed camera hits, planar reuses and accepted GI links.
 
 ## Shader source map
