@@ -46,6 +46,32 @@ DXR_SHARED DXR_UINT TileListIndex(DXR_UINT groupX, DXR_UINT groupY)
     return groupY * TileRowPitch + groupX;
 }
 
+// Enumerate only the border of an 8x8 tile. Full rows above and below
+// the tile precede the left and right strips alongside its eight rows.
+struct TileBorderTap
+{
+    DXR_UINT x, y;
+};
+
+DXR_SHARED TileBorderTap ReflectionBorder(DXR_UINT index, DXR_UINT radius)
+{
+    DXR_UINT width = 8u + 2u * radius;
+    DXR_UINT rows = 2u * radius * width;
+    TileBorderTap tap = { 0u, 0u };
+    if (index < rows)
+    {
+        tap.x = index % width;
+        tap.y = index / width + (index >= radius * width ? 8u : 0u);
+    }
+    else
+    {
+        DXR_UINT column = (index - rows) % (2u * radius);
+        tap.x = column + (column >= radius ? 8u : 0u);
+        tap.y = radius + (index - rows) / (2u * radius);
+    }
+    return tap;
+}
+
 // RayTracingQualityDisable (qualityFlags). Gaps belong to host-only options.
 static DXR_SHARED const DXR_UINT DisableProbeReturn = 1u << 0;
 static DXR_SHARED const DXR_UINT DisableVehicleTransmission = 1u << 1;

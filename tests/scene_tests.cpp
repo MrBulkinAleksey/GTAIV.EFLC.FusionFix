@@ -348,6 +348,27 @@ TEST(indirect_tiles_cover_the_list_without_padding_small_dispatches)
     }
 }
 
+TEST(reflection_tiles_load_each_border_texel_once_without_overwriting_centres)
+{
+    for (unsigned radius : {1u,2u})
+    {
+        const unsigned width = 8u + 2u * radius;
+        unsigned visits[12][12]{};
+        for (unsigned i = 0; i < width * width - 64u; ++i)
+        {
+            const auto tap = DxrReflections::ReflectionBorder(i,radius);
+            CHECK(tap.x < width && tap.y < width);
+            if (tap.x < width && tap.y < width) ++visits[tap.y][tap.x];
+        }
+        for (unsigned y = 0; y < width; ++y)
+            for (unsigned x = 0; x < width; ++x)
+            {
+                const bool centre = x >= radius && x < radius + 8u && y >= radius && y < radius + 8u;
+                CHECK(visits[y][x] == (centre ? 0u : 1u));
+            }
+    }
+}
+
 TEST(lighting_history_matches_rotating_pixel_centres_and_odd_edges)
 {
     using DxrReflections::LightingCoordinate;

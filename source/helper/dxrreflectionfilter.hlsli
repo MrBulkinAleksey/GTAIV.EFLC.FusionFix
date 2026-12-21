@@ -87,7 +87,19 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
 // and per-object displacement stay in their original coordinate systems.
 groupshared float4 temporalColor[100];
 groupshared float4 temporalGuide[100];
-groupshared float3 temporalNormal[100];
+groupshared float temporalNormalZ[100];
+
+// History stores the original octahedral pair. Neighbours only use the
+// decoded normal, so reuse the guide's first two components for it.
+float4 CacheTemporalTap(int index, float4 color, float4 guide)
+{
+    const float3 normal = UnpackOctNormal(guide.xy);
+    guide.xy = normal.xy;
+    temporalColor[index] = color;
+    temporalGuide[index] = guide;
+    temporalNormalZ[index] = normal.z;
+    return guide;
+}
 
 float4 CurrentTap(int2 pixel, int index)
 {
@@ -103,10 +115,10 @@ float4 CurrentGuide(int2 pixel, int index)
     return temporalGuide[index];
 }
 
-float3 CurrentNormal(float2 encoded, int index)
+float3 CurrentNormal(float2 xy, int index)
 {
-    if (disabledOptimizations & DisableTemporalTile) return UnpackOctNormal(encoded);
-    return temporalNormal[index];
+    if (disabledOptimizations & DisableTemporalTile) return UnpackOctNormal(xy);
+    return float3(xy,temporalNormalZ[index]);
 }
 
 // Temporal and the upscaler must follow the same virtual point. A zero
@@ -123,24 +135,28 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const bool dispatched = RemapTile(id);
     const int centreIndex = int(lane / 8u + 1u) * 10 + int(lane % 8u + 1u);
     const bool tiled = !(disabledOptimizations & DisableTemporalTile);
+    const uint2 coord = id.xy;
+    const bool inside = dispatched && all(coord < renderSize);
+    float4 current = 0.0, guide = 0.0;
+    if (inside)
+    {
+        current = outputReflection[coord];
+        guide = reflectionGuide[coord];
+    }
+    const float2 encodedNormal = guide.xy;
     if (tiled)
     {
-        const int2 origin = int2(id.xy & ~7u) - 1;
-        for (uint j = lane; j < 100u; j += 64u)
+        if (inside) guide = CacheTemporalTap(centreIndex,current,guide);
+        if (dispatched && lane < 36u)
         {
-            const int2 p = origin + int2(j % 10u,j / 10u);
-            if (!dispatched || any(p < 0) || any(p >= int2(renderSize))) continue;
-            const float4 g = reflectionGuide[p];
-            temporalColor[j] = outputReflection[p];
-            temporalGuide[j] = g;
-            temporalNormal[j] = UnpackOctNormal(g.xy);
+            const TileBorderTap tap = ReflectionBorder(lane,1u);
+            const int2 p = int2(coord & ~7u) - 1 + int2(tap.x,tap.y);
+            if (all(p >= 0) && all(p < int2(renderSize)))
+                CacheTemporalTap(int(tap.y * 10u + tap.x),outputReflection[p],reflectionGuide[p]);
         }
         GroupMemoryBarrierWithGroupSync();
     }
-    if (!dispatched || any(id.xy >= renderSize)) return;
-    const uint2 coord = id.xy;
-    const float4 current = CurrentTap(int2(coord),centreIndex);
-    float4 guide = CurrentGuide(int2(coord),centreIndex);
+    if (!inside) return;
     const bool transientHit = guide.w < -1.0;
     const bool movingHit = guide.w < 0.0;
     guide.w = GuideRoughness(guide.w);
@@ -151,7 +167,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // A traced miss has no surface radiance to accumulate. Preserve its
     // signed guide for environment validation and resolve the sky in game.
     if (current.a > 0.0 && guide.z < 0.0 && !transientHit)
-        geometry = float4(guide.xy, current.a, guide.z);
+        geometry = float4(encodedNormal, current.a, guide.z);
     else if (current.a > 0.0)
     {
         bool valid;
@@ -160,7 +176,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         float blend = 1.0;
         float motionFactor = 0.0;
         color.a = guide.z > 0.0 ? 1.0 : 0.0;
-        geometry = float4(guide.xy, current.a, guide.z);
+        geometry = float4(encodedNormal, current.a, guide.z);
 
         // Mirror-image reprojection for smooth receivers, surface reprojection for rough receivers (FEAR ResolveReflection)
         const bool virtualImage = !transientHit && guide.z > 0.0 && guide.w < 0.2;
@@ -447,13 +463,12 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         // Four full rows and two columns on each side of the eight interior rows.
         for (uint j = lane; j < 80u; j += 64u)
         {
-            const uint x = j < 48u ? j % 12u : (j % 4u) + ((j & 2u) ? 8u : 0u);
-            const uint y = j < 48u ? j / 12u + (j >= 24u ? 8u : 0u) : 2u + (j - 48u) / 4u;
+            const TileBorderTap tap = ReflectionBorder(j,2u);
             // Corner samples require both adjacent edges. The union can
             // overfetch corners but never drops a tap requested by a lane.
-            const uint required = FilterEdges(x,y,10u);
+            const uint required = FilterEdges(tap.x,tap.y,10u);
             if ((needHalo & required) == required)
-                LoadFilterTap(y * 12u + x, origin + int2(x, y));
+                LoadFilterTap(tap.y * 12u + tap.x, origin + int2(tap.x,tap.y));
         }
     }
     GroupMemoryBarrierWithGroupSync();
