@@ -24,7 +24,7 @@ class UpscaleInputs
     ComPtr<ID3D12Resource> motion, reactive, composition;
     ComPtr<ID3D12Resource> lighting[2];
     uint64_t lastFrame = 0;
-    bool lastLit = false;
+    bool lastLit = false, lastSun = false;
     UINT unlitFrames = 0;
     struct ScratchRetry
     {
@@ -307,8 +307,7 @@ public:
         const bool shadowOnly = !spatial && !prepare;
         // Interpolation can run with either upscaler. Give pending FSR
         // mask allocations priority over the optional lighting history.
-        const bool track = generating && shadowMotion && view && (reactive || maskRetry.disabled) &&
-            RenderScene::CanTrackSunShadow(*view,frame.partialMotion);
+        const bool track = generating && shadowMotion && frame.sunShadow.moving && (reactive || maskRetry.disabled);
         const bool lit = !spatial && (reactive || shadowOnly || track) && frame.litColor;
         const auto depth = lit && view ? RenderScene::LightingDepthProjection::From(*view,frame.width,frame.height) :
             RenderScene::LightingDepthProjection{};
@@ -325,11 +324,15 @@ public:
         // The motion window also applies to DLSS and motion-only FSR.
         const bool adjacent = !spatial && !frame.reset && lastFrame && RenderScene::ConsecutiveFrames(lastFrame, frame.frameId);
         const bool reuse = adjacent && lastLit && store && view && (view->Flags & RenderScene::ReflectionFlags::HistoryValid);
-        const UINT lightingFeatures = UpscaleInput::LightingFeatures(lit, reactive && frame.reactive, store, reuse);
+        // FSR masks can compare any two lit frames. A shadow match also
+        // needs sunlight in both fields and continuous DXR history.
+        const bool shadowReuse = reuse && frame.sunShadow.CanReuse(lastSun);
+        const bool sampleHistory = reactive ? reuse : shadowReuse;
+        const UINT lightingFeatures = UpscaleInput::LightingFeatures(lit, reactive && frame.reactive, store, sampleHistory);
         const bool bindLit = (lightingFeatures & UpscaleInput::InputLighting) != 0;
         const UINT slot = UINT(frame.frameId & 1);
         auto* current = store ? lighting[slot].Get() : nullptr;
-        auto* previous = reuse ? lighting[slot ^ 1].Get() : nullptr;
+        auto* previous = sampleHistory ? lighting[slot ^ 1].Get() : nullptr;
         // DXR owns t4 and t5 and can recreate them between frames. The
         // local history pair and the host specular input have known lifetimes.
         auto& views = pages[page];
@@ -350,12 +353,12 @@ public:
             WriteView(dev,cpu,4,bindLit ? frame.litColor : nullptr);
         views.litScene = bindLit;
         const UINT output = store ? slot : PageViews::Empty;
-        if (views.output != output || views.history != reuse)
+        if (views.output != output || views.history != sampleHistory)
         {
             WriteView(dev,cpu,7,previous);
             WriteView(dev,cpu,SrvCount+4,current);
             views.output = output;
-            views.history = reuse;
+            views.history = sampleHistory;
         }
         if (reflected || views.reflection)
             WriteView(dev,cpu,5,reflected);
@@ -375,7 +378,7 @@ public:
             PreviousMotionWindow(frame.width, frame.height, scaleX, scaleY,
                 adjacent ? lastRasterOffsetX : 0.f, adjacent ? lastRasterOffsetY : 0.f)};
         shadowInputs = {};
-        if (reuse && track)
+        if (shadowReuse && track)
             shadowInputs = constants;
         if (current) RenderScene::DX12::TransitionCompute(cmd, false, current);
         auto* pipeline = spatial ? fallback.Get() : (shadowOnly ? shadowMotion.Get() : prepare.Get());
@@ -384,6 +387,7 @@ public:
         // The fallback replaces a discarded recording. Never reuse that frame.
         lastFrame = spatial ? 0 : frame.frameId;
         lastLit = store;
+        lastSun = store && frame.sunShadow.present;
         if (!spatial)
         {
             lastWidth = frame.width;
@@ -412,7 +416,7 @@ public:
         if (!shadowMotion) return;
         if (!prepare)
         {
-            if (!frame.litColor || !view || !RenderScene::CanTrackSunShadow(*view,frame.partialMotion))
+            if (!frame.litColor || !view || !frame.sunShadow.moving)
             {
                 SkipShadowMotion();
                 return;

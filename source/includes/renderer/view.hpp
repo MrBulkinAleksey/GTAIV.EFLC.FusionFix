@@ -7,15 +7,31 @@
 
 namespace RenderScene
 {
-    // Camera-only velocity cannot distinguish a moving object from a
-    // static shadow receiver. Pure pans have no translation to track.
+    // A successful resolve can contain only GI or local lights even when
+    // the host requested sun shadows. A stationary sunlit frame is still
+    // a valid source of lighting history when the camera starts moving.
+    struct SunShadowInput
+    {
+        bool present = false, moving = false, continuous = false;
+
+        static SunShadowInput From(const FrameData& frame, uint32_t activeEffects, bool partialMotion)
+        {
+            if (!(frame.Flags & activeEffects & ReflectionFlags::SunShadows) ||
+                !(frame.SunIntensity > 0.f) || frame.Fx.Debug) return {};
+            // Camera-only velocity cannot distinguish a moving object from a
+            // static receiver. Pure pans have no translation to track.
+            const auto& m = frame.RelativeWorldToPreviousClip;
+            const float shift = std::abs(m[0][3]) + std::abs(m[1][3]) + std::abs(m[3][3]);
+            return {true, !partialMotion && std::isfinite(shift) && shift > 0.005f,
+                (frame.Flags & activeEffects & ReflectionFlags::HistoryValid) != 0};
+        }
+
+        bool CanReuse(bool previousSun) const { return previousSun && moving && continuous; }
+    };
+
     inline bool CanTrackSunShadow(const FrameData& frame, bool partialMotion)
     {
-        if (partialMotion || !(frame.Flags & ReflectionFlags::SunShadows) || !(frame.SunIntensity > 0.f))
-            return false;
-        const auto& m = frame.RelativeWorldToPreviousClip;
-        const float shift = std::abs(m[0][3]) + std::abs(m[1][3]) + std::abs(m[3][3]);
-        return std::isfinite(shift) && shift > 0.005f;
+        return SunShadowInput::From(frame,frame.Flags,partialMotion).moving;
     }
 
     // Convert (unjittered pixel XY, 1-z, 1) to the previous homogeneous

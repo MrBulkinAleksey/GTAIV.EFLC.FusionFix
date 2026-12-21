@@ -987,6 +987,7 @@ namespace
         bool reset = false;
         bool reactive = false;
         bool partialMotion = false;
+        RenderScene::SunShadowInput sunShadow{};
         uint64_t frameId = 0;
 
         // Both SDK passes use the same grid. The motion scratch can be
@@ -2734,6 +2735,8 @@ namespace
                 rendered = renderer.Render(cmd,device.direct.frame,targets,Log,
                     screen,device.compute.queue ? &device.fog : nullptr,&screenSubmission);
                 frame.litColor = rendered.color;
+                if (frame.litColor)
+                    frame.sunShadow = RenderScene::SunShadowInput::From(*rtFrame,screenSubmission.activeFlags,frame.partialMotion);
                 transition(false);
             }
             if (enhance)

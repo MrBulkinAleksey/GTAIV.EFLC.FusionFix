@@ -2133,6 +2133,31 @@ TEST(shadow_interpolation_requires_complete_motion_and_camera_translation)
     CHECK(!RS::CanTrackSunShadow(frame,false));
 }
 
+TEST(shadow_motion_requires_two_sunlit_fields_and_continuous_dxr_history)
+{
+    namespace F = RS::ReflectionFlags;
+    RS::FrameData frame{};
+    frame.Flags = F::SunShadows | F::DiffuseGI | F::HistoryValid;
+    frame.SunIntensity = 1.f;
+    const auto stationary = RS::SunShadowInput::From(frame,frame.Flags,false);
+    CHECK(stationary.present && !stationary.moving);
+    frame.RelativeWorldToPreviousClip[0][3] = 0.25f;
+    const auto enabled = RS::SunShadowInput::From(frame,frame.Flags,false);
+    const auto missing = RS::SunShadowInput::From(frame,frame.Flags & ~F::SunShadows,false);
+    CHECK(!missing.present && !missing.moving);
+    CHECK(!enabled.CanReuse(missing.present));
+    CHECK(enabled.CanReuse(stationary.present));
+    const auto cut = RS::SunShadowInput::From(frame,frame.Flags & ~F::HistoryValid,false);
+    CHECK(cut.present && cut.moving && !cut.CanReuse(true));
+    CHECK(enabled.CanReuse(cut.present));
+    CHECK(!RS::SunShadowInput::From(frame,frame.Flags,true).CanReuse(true));
+    frame.Fx.Debug = 8;
+    CHECK(!RS::SunShadowInput::From(frame,frame.Flags,false).present);
+    frame.Fx.Debug = 0;
+    frame.SunIntensity = 0.f;
+    CHECK(!RS::SunShadowInput::From(frame,frame.Flags,false).present);
+}
+
 TEST(shadow_match_rejection_keeps_every_edge_with_positive_weight)
 {
     using namespace UpscaleInput;
