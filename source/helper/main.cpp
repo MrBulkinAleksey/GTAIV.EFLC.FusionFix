@@ -2133,13 +2133,13 @@ namespace
             {
                 if (!(flags & Protocol::ConfigureFlags::RayTracingScene))
                 {
-                    renderer.Release(Log,renderer.SceneFence() ? device.ReportVideoMemory() : 0);
+                    renderer.ReleaseRayTracing(Log,renderer.SceneFence() ? device.ReportVideoMemory() : 0);
                     gameScene.Reset();
                     capturedEpoch = 0;
                     rayTracingFailed = false;
                 }
                 else if (!(flags & Protocol::ConfigureFlags::RayTracingReflections))
-                    renderer.ReleasePasses();
+                    renderer.ReleaseRayTracingPasses();
             };
             releaseUnusedRayTracing();
             const auto releaseDone = GetTickCount64();
@@ -2421,7 +2421,7 @@ namespace
             if (gDredDevice && gDredDevice->GetDeviceRemovedReason() != S_OK)
                 RequireGpu(false, "retire ray tracing");
             RequireGpu(device.Flush(), "retire ray tracing");
-            renderer.Release();
+            renderer.ReleaseRayTracing();
             gameScene.Reset();
         }
 
@@ -2672,7 +2672,7 @@ namespace
             else if (!evaluated && runDxr)
             {
                 RequireGpu(device.Flush(), "discarded reflection history");
-                renderer.ReleasePasses();
+                renderer.ReleaseRayTracingPasses();
             }
             return evaluated;
         }

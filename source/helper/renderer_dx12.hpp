@@ -66,7 +66,10 @@ namespace RenderScene::DX12
         const FrameData* Frame() const { return scene ? scene->Frame() : nullptr; }
         void InvalidateHistory() { pass.InvalidateHistory(); }
         void TrimTargets(UINT width, UINT height, bool reflections) { pass.TrimTargets(width, height, reflections); }
-        void ReleasePasses() { upscaler.ReleaseContexts(); pass.Release(); }
+        // Drain in-flight work first. RT-only changes keep temporal SDK
+        // contexts alive, including a frame prepared for presentation.
+        void ReleaseRayTracingPasses() { pass.Release(); }
+        void ReleasePasses() { upscaler.ReleaseContexts(); ReleaseRayTracingPasses(); }
 
         Upscaler& GetUpscaler() { return upscaler; }
         const Upscaler& GetUpscaler() const { return upscaler; }
@@ -74,10 +77,9 @@ namespace RenderScene::DX12
         uint64_t SceneSubmittedFence() const { return scene ? scene->SubmittedFence() : 0; }
 
         // Call after draining in-flight work, before unmapping the packet.
-        void Release(Log log = nullptr, uint64_t headroom = 0)
+        void ReleaseRayTracing(Log log = nullptr, uint64_t headroom = 0)
         {
-            upscaler.Shutdown();
-            ReleasePasses();
+            ReleaseRayTracingPasses();
             const bool report = scene && log;
             const auto start = GetTickCount64();
             const bool deferred = report && scene->RetireAfterDrain(log,headroom);
@@ -85,6 +87,13 @@ namespace RenderScene::DX12
             if (report) log("DXR scene shutdown %llu ms (deferred %u)", GetTickCount64()-start, unsigned(deferred));
             direct = nullptr;
             adapter = nullptr;
+        }
+
+        // Full teardown before replacing the device or unloading the host.
+        void Release(Log log = nullptr, uint64_t headroom = 0)
+        {
+            upscaler.Shutdown();
+            ReleaseRayTracing(log, headroom);
         }
 
         bool Update(Packet& packet, ID3D12Device* device, ID3D12CommandQueue* queue, Log log, bool warmingUp = false,
