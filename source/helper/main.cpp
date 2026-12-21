@@ -735,12 +735,20 @@ namespace
             uavs[static_cast<size_t>(index)].Reset();
         }
 
-        uint64_t ReportVideoMemory() const
+        DXGI_QUERY_VIDEO_MEMORY_INFO LocalVideoMemory() const
         {
             ComPtr<IDXGIAdapter3> memory;
             DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-            if (adapter && SUCCEEDED(adapter.As(&memory)) &&
-                SUCCEEDED(memory->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))
+            if (!adapter || FAILED(adapter.As(&memory)) ||
+                FAILED(memory->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))
+                return {};
+            return info;
+        }
+
+        uint64_t ReportVideoMemory() const
+        {
+            const auto info = LocalVideoMemory();
+            if (info.Budget || info.CurrentUsage)
             {
                 Log("DX12 local memory MiB usage %.1f budget %.1f",info.CurrentUsage/1048576.,info.Budget/1048576.);
                 if (info.Budget > info.CurrentUsage) return info.Budget - info.CurrentUsage;
@@ -3113,7 +3121,8 @@ namespace
 
             DXGI_ADAPTER_DESC1 adapterDesc{};
             device.adapter->GetDesc1(&adapterDesc);
-            Log("Adapter: %ls", adapterDesc.Description);
+            shared.LocalBudgetBytes = device.LocalVideoMemory().Budget;
+            Log("Adapter: %ls, startup local budget %.1f MiB", adapterDesc.Description, shared.LocalBudgetBytes / 1048576.0);
             const bool radv = RenderScene::DX12::IsRadv(adapterDesc);
             renderer.SetAdapter(adapterDesc.VendorId, adapterDesc.DeviceId, radv, L"FusionFix", &shared.Trace);
             if (shared.Trace.compact) Log("DXR recovery: using compact reflection shading for this session");

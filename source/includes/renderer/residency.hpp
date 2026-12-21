@@ -13,6 +13,20 @@
 
 namespace RenderScene
 {
+    // Pick once when the renderer connects. Changing tier capacities in
+    // flight would invalidate texture slots retained across motion packets.
+    constexpr uint32_t SelectBlasBudgetMiB(int configured, uint64_t localBudgetBytes)
+    {
+        if (configured > 0)
+            return std::clamp(uint32_t(configured), MinBlasBudgetMiB, MaxBlasBudgetMiB);
+        if (!localBudgetBytes) return DefaultBlasBudgetMiB;
+        const uint64_t mib = localBudgetBytes >> 20;
+        if (mib >= 14000) return 1536;
+        if (mib >= 10000) return 1024;
+        if (mib >= 6500) return 768;
+        return 512;
+    }
+
     // Slots belong to the shared instance table. Sorting the input snapshot
     // remaps indices to slots without changing the last payload for each slot.
     template<class Matrix>

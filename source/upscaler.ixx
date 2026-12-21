@@ -61,7 +61,7 @@ export namespace Upscaler
 
     // Publishes the optional DXR scene on the render thread after the previous helper request completes.
     // True means the helper must retire the previous scene before processing this one.
-    using ScenePublisher = bool (*)(uint32_t helperGeneration, bool sceneActive);
+    using ScenePublisher = bool (*)(uint32_t helperGeneration, bool sceneActive, uint64_t localBudgetBytes);
     void SetRayTracingScenePublisher(ScenePublisher publish, bool debugSceneLog);
 
     // Callbacks bridging PostFx, Temporal, and RayTracingScene without introducing module cycles.
@@ -2524,7 +2524,7 @@ export namespace Upscaler
         // The last Evaluate may still own a GPU wait. Keep its bounded
         // response and process-exit handling even when AA is switched off.
         if (!CollectPending() || !PrepareConfiguration()) return;
-        if (auto publish = publishRayTracingScene.load()) publish(Generation(), false);
+        if (auto publish = publishRayTracingScene.load()) publish(Generation(), false, 0);
         auto& shared = *helper.shared;
         shared.ConfigureBackend = Protocol::Backend::None;
         shared.Width = shared.Height = shared.MaxWidth = shared.MaxHeight = 0;
@@ -2707,7 +2707,7 @@ export namespace Upscaler
         const auto publishStart = logDxrEvaluate ? GetTickCount64() : 0;
         const auto sceneBegin = Timing::exchange ? Timing::Now() : 0;
         const bool sceneReset = publishScene &&
-            publishScene(Generation(), (shared.Flags & Protocol::ConfigureFlags::RayTracingScene) != 0);
+            publishScene(Generation(), (shared.Flags & Protocol::ConfigureFlags::RayTracingScene) != 0, shared.LocalBudgetBytes);
         // A new world can precede a detectable camera cut. Reset the
         // upscaler, preparation and generation together, including local TAA.
         frame.SceneChanged = sceneReset;

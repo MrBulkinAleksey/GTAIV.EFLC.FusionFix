@@ -345,6 +345,7 @@ TEST(upscaler_packet_only_accepts_the_matching_response)
     P::Shared packet{};
     packet.ResponseSerial = UINT32_MAX;
     CHECK(packet.ResponseFor(0) == P::Status::Pending);
+    packet.LocalBudgetBytes = 8192ull << 20;
     packet.PublishResponse(P::Status::Ok, 0);
     CHECK(packet.ResponseFor(0) == P::Status::Ok);
 
@@ -360,6 +361,7 @@ TEST(upscaler_packet_only_accepts_the_matching_response)
     CHECK(packet.ResponseFor(evaluate) == P::Status::Pending);
     packet.PublishResponse(P::Status::Ok, evaluate);
     CHECK(packet.ResponseFor(evaluate) == P::Status::Ok);
+    CHECK(RS::SelectBlasBudgetMiB(0, packet.LocalBudgetBytes) == 768);
     CHECK(packet.ResponseFor(configure) == P::Status::Pending);
     CHECK(P::NextRequest(UINT32_MAX) == 1);
 }
@@ -644,6 +646,23 @@ TEST(scene_geometry_records_validate_streams_before_advancing)
     CHECK(RS::ValidGeometry(mesh));
     mesh.Flags |= F::HasNormals;
     CHECK(!RS::ValidGeometry(mesh));
+}
+
+TEST(scene_blas_budget_uses_the_render_adapter_and_preserves_overrides)
+{
+    constexpr uint64_t mib = 1ull << 20;
+    CHECK(RS::SelectBlasBudgetMiB(0, 0) == RS::DefaultBlasBudgetMiB);
+    CHECK(RS::SelectBlasBudgetMiB(0, 6500 * mib - 1) == 512);
+    CHECK(RS::SelectBlasBudgetMiB(0, 6500 * mib) == 768);
+    CHECK(RS::SelectBlasBudgetMiB(0, 8192 * mib) == 768);
+    CHECK(RS::SelectBlasBudgetMiB(0, 10000 * mib - 1) == 768);
+    CHECK(RS::SelectBlasBudgetMiB(0, 10000 * mib) == 1024);
+    CHECK(RS::SelectBlasBudgetMiB(0, 14000 * mib - 1) == 1024);
+    CHECK(RS::SelectBlasBudgetMiB(0, 14000 * mib) == 1536);
+    CHECK(RS::SelectBlasBudgetMiB(-1, 18378 * mib) == 1536);
+    CHECK(RS::SelectBlasBudgetMiB(1, 0) == RS::MinBlasBudgetMiB);
+    CHECK(RS::SelectBlasBudgetMiB(384, 18378 * mib) == 384);
+    CHECK(RS::SelectBlasBudgetMiB(4096, 4096 * mib) == RS::MaxBlasBudgetMiB);
 }
 
 TEST(scene_texture_uploads_validate_the_whole_chain_before_advancing)

@@ -13,7 +13,6 @@ module;
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
-#include <dxgi1_4.h>
 #include <format>
 #include <functional>
 #include <intrin.h>
@@ -294,7 +293,7 @@ namespace
     std::atomic<uint32_t> disabledOptimizations{ 0 }, disabledQuality{ 0 };
     std::atomic<bool> stagedStaticScan{ true };
     std::atomic<bool> legacyFog{ false };
-    std::atomic<uint32_t> blasBudgetMiB{ Protocol::DefaultBlasBudgetMiB };
+    int configuredBlasBudgetMiB = 0;
     bool debugSceneLog = false;
     bool vertexNormals = true, dynamicNormals = true;
     uint64_t nextCollection = 0;
@@ -617,6 +616,7 @@ namespace
         HANDLE mapping = nullptr;
         Protocol::Shared* shared = nullptr;
         uint32_t generation = 0;
+        uint32_t blasBudgetMiB = Protocol::DefaultBlasBudgetMiB;
         uint32_t acknowledged = 0;
         uint32_t sceneEpoch = 0;
         uint32_t newMeshLimit = StartupMeshBatchStep;
@@ -1229,7 +1229,7 @@ namespace
         uint32_t serial, uint64_t now, TextureDecodeBudget& budget, size_t& bytes, bool refreshOnly = false)
     {
         auto& tier = link.textures[uint32_t(level)];
-        const uint32_t maxSlots = Protocol::TextureSlots(blasBudgetMiB.load(std::memory_order_relaxed), level);
+        const uint32_t maxSlots = Protocol::TextureSlots(link.blasBudgetMiB, level);
         const uint32_t maxSide = Protocol::TextureSide(level);
 
         auto recycle = tier.slots.end();
@@ -8003,7 +8003,7 @@ namespace
 
     // A changed epoch makes the helper drain its previous scene. Report
     // this before the game can queue any GPU wait for the new scene.
-    bool Publish(uint32_t helperGeneration, bool sceneActive)
+    bool Publish(uint32_t helperGeneration, bool sceneActive, uint64_t localBudgetBytes)
     {
         Upscaler::RayGpuUs = 0;
         if (!sceneActive)
@@ -8030,6 +8030,10 @@ namespace
         if (link.generation != helperGeneration || shared.Signature != Protocol::Magic)
         {
             link.generation = helperGeneration;
+            link.blasBudgetMiB = RenderScene::SelectBlasBudgetMiB(configuredBlasBudgetMiB, localBudgetBytes);
+            FusionLog::Write("RayTracing", "Budget", "%s BLAS budget %u MiB (helper adapter local budget %llu MiB)\n",
+                configuredBlasBudgetMiB > 0 ? "configured" : (localBudgetBytes ? "auto" : "fallback"),
+                link.blasBudgetMiB, static_cast<unsigned long long>(localBudgetBytes >> 20));
             link.acknowledged = 0;
             link.sceneEpoch = 0;
             link.ResetTransfers();
@@ -8093,7 +8097,7 @@ namespace
         struct ReleaseSprites { ~ReleaseSprites() { spriteDraws.clear(); } } releaseSprites;
         FillFrameData(shared.Frame,snapshot.get());
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
-        shared.Frame.BlasBudgetMiB = blasBudgetMiB.load(std::memory_order_relaxed);
+        shared.Frame.BlasBudgetMiB = link.blasBudgetMiB;
         shared.Frame.SceneEpoch = epoch;
         shared.Frame.Sampling = 0;
         shared.Frame.CameraBudgetMs = 0;
@@ -8888,57 +8892,7 @@ namespace
                 };
                 readBuildingSetting(ini);
                 IniReload::Add(readBuildingSetting);
-                const int configuredBudget = ini.ReadInteger("REFLECTIONS", "RayTracedReflectionsBlasBudget", 0);
-                uint32_t chosenBudget = Protocol::DefaultBlasBudgetMiB;
-                if (configuredBudget > 0)
-                {
-                    chosenBudget = static_cast<uint32_t>(std::clamp(configuredBudget,
-                        int(Protocol::MinBlasBudgetMiB), int(Protocol::MaxBlasBudgetMiB)));
-                }
-                else
-                {
-                    // Query 64-bit DXGI_QUERY_VIDEO_MEMORY_INFO::Budget (safe in 32-bit processes where SIZE_T clamps at 4 GiB).
-                    uint64_t bestVramBudget = 0;
-                    if (HMODULE dxgi = LoadLibraryA("dxgi.dll"))
-                    {
-                        using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
-                        if (auto createFactory = reinterpret_cast<CreateFactoryFn>(GetProcAddress(dxgi, "CreateDXGIFactory1")))
-                        {
-                            IDXGIFactory1* factory = nullptr;
-                            if (SUCCEEDED(createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory)
-                            {
-                                IDXGIAdapter1* adapter1 = nullptr;
-                                for (UINT ai = 0; factory->EnumAdapters1(ai, &adapter1) != DXGI_ERROR_NOT_FOUND; ++ai)
-                                {
-                                    if (!adapter1) continue;
-                                    DXGI_ADAPTER_DESC1 desc{};
-                                    if (SUCCEEDED(adapter1->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
-                                    {
-                                        IDXGIAdapter3* adapter3 = nullptr;
-                                        if (SUCCEEDED(adapter1->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3))) && adapter3)
-                                        {
-                                            DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-                                            if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
-                                                bestVramBudget = (std::max)(bestVramBudget, info.Budget);
-                                            adapter3->Release();
-                                        }
-                                    }
-                                    adapter1->Release();
-                                }
-                                factory->Release();
-                            }
-                        }
-                        FreeLibrary(dxgi);
-                    }
-                    const uint64_t vramMiB = bestVramBudget >> 20;
-                    if (vramMiB >= 14000) chosenBudget = 1536;
-                    else if (vramMiB >= 10000) chosenBudget = 1024;
-                    else if (vramMiB >= 6500) chosenBudget = 768;
-                    else if (vramMiB > 0) chosenBudget = 512;
-                    FusionLog::Write("RayTracing", "Budget", "auto BLAS budget %u MiB (GPU local VRAM budget %llu MiB)\n",
-                        chosenBudget, static_cast<unsigned long long>(vramMiB));
-                }
-                blasBudgetMiB.store(chosenBudget, std::memory_order_relaxed);
+                configuredBlasBudgetMiB = ini.ReadInteger("REFLECTIONS", "RayTracedReflectionsBlasBudget", 0);
                 const float configured = ini.ReadFloat("REFLECTIONS", "RayTracedReflectionsRadius",
                     ini.ReadFloat("DEBUG", "RayTracingSceneRadius", 200.0f));
                 if (std::isfinite(configured))

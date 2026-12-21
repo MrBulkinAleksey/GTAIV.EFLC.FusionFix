@@ -42,7 +42,7 @@
 
 namespace UpscalerProtocol
 {
-    constexpr uint32_t Version = 39;
+    constexpr uint32_t Version = 40;
 
     // Serial zero belongs to the implicit startup request. Events only
     // wake the reader, the serial publishes all fields in the packet.
@@ -272,6 +272,8 @@ namespace UpscalerProtocol
         float Environment[8]; // capture centre + age in frames plus one (zero absent), projected XY basis
         uint64_t TimingFrameId; // Evaluate only. Zero skips the diagnostic queue marker.
         RenderScene::TraceStartup Trace;
+        // Startup response for the adapter opened by LUID. Zero if unavailable.
+        uint64_t LocalBudgetBytes;
 
         void PublishRequest(Command command, uint32_t serial)
         {
@@ -312,7 +314,8 @@ namespace UpscalerProtocol
     static_assert(offsetof(Shared, Progress) == 4212);
     static_assert(offsetof(Shared, TimingFrameId) == 4248);
     static_assert(offsetof(Shared, Trace) == 4256);
-    static_assert(sizeof(Shared) == 4264, "The layout must be identical in the x86 and x64 builds");
+    static_assert(offsetof(Shared, LocalBudgetBytes) == 4264);
+    static_assert(sizeof(Shared) == 4272, "The layout must be identical in the x86 and x64 builds");
 
     inline const wchar_t* MappingSuffix = L".Mapping";
     inline const wchar_t* RequestSuffix = L".Request";
