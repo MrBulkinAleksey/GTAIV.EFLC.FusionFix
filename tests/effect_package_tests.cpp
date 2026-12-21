@@ -113,6 +113,7 @@ TEST(packaged_effects_match_their_source_and_default_bytecode)
     CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_CAMERA, {rg, red}, {1}));
     CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_CAMERA_DEPTH, {rg, red, red}, {1}));
     CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_RESOLVE, {rgb, rgb}, {9, 5, 1, 9, 1}));
+    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_IN_PLACE, {rgb}, {9, 5, 1, 9, 1}));
     CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_STEADY_DEPTH, {red}, {9, 1, 1}));
     CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_OPAQUE_LUMA, {red}, {1}));
     CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_REACTIVE, {red}, {1, 1}));

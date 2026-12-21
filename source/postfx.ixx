@@ -1116,8 +1116,9 @@ private:
             if (TemporalAA::Resolve(device, source, output->texture, output->surface))
                 std::swap(scene, output);
             else if (source != scene->texture)
-                TemporalAA::KeepStipple(scene->texture);
+                TemporalAA::KeepStipple(scene->surface);
         }
+        TemporalAA::FinishRain(scene->surface);
 
         if (R.useStippleFilter && R.stipple_filter_ps && !TemporalAA::IsStippleFiltered())
         {
@@ -1214,9 +1215,14 @@ private:
         ProfilerNextFrame(device);
         auto& R = PostFxResources;
         PostSurface scene(R.mFullScreenRT), scratch(R.FullScreenTex_temp1);
+        const auto fallback = [&]
+        {
+            TemporalAA::FinishRain(scene.surface);
+            hbDrawPrimitivePostFX.fun();
+        };
         if (!scene || !scratch)
         {
-            hbDrawPrimitivePostFX.fun();
+            fallback();
             return;
         }
 
@@ -1225,7 +1231,7 @@ private:
         if (!targets || FAILED(targets.Primary()->GetDesc(&display)))
         {
             targets.Discard();
-            hbDrawPrimitivePostFX.fun();
+            fallback();
             return;
         }
 
@@ -1251,12 +1257,12 @@ private:
         if (!shaders.saved || !samplers.saved)
         {
             targets.Discard();
-            hbDrawPrimitivePostFX.fun();
+            fallback();
             return;
         }
         if (!targets.DetachSecondary())
         {
-            if (targets.Restore()) hbDrawPrimitivePostFX.fun();
+            if (targets.Restore()) fallback();
             return;
         }
         auto* backBuffer = targets.Primary();
@@ -1628,7 +1634,7 @@ private:
     // or FSR, or stretched when neither runs
     static void UpscaleScene()
     {
-        if (!RenderScale::IsActive() || !PostFxResources.FullScreenTex_temp1 || !PostFxResources.FullScreenTex_temp1->mD3DTexture)
+        if (!RenderScale::IsActive())
             return;
 
         auto pDevice = rage::grcDevice::GetD3DDevice();
@@ -1646,9 +1652,12 @@ private:
         if (!surface || FAILED(pDevice->StretchRect(surface, nullptr, targets.outputSurface, nullptr, D3DTEXF_LINEAR)))
         {
             if (source != targets.scene)
-                TemporalAA::KeepStipple(targets.scene);
+                TemporalAA::KeepStipple(targets.sceneSurface);
+            TemporalAA::FinishRain(targets.sceneSurface);
             RenderScale::AbortPost();
         }
+        else
+            TemporalAA::FinishRain(targets.outputSurface);
     }
 
     // Temporal anti-aliasing resolves the scene before the game computes bloom from it, which would otherwise
@@ -1658,35 +1667,14 @@ private:
         // With the render scale UpscaleScene did it, on the scene at the render size
         if (!TemporalAA::NeedsSceneResolve() || TemporalAA::IsSceneResolved() || RenderScale::IsActive())
             return;
-        if (!PostFxResources.mFullScreenRT || !PostFxResources.mFullScreenRT->mD3DTexture ||
-            !PostFxResources.FullScreenTex_temp1 || !PostFxResources.FullScreenTex_temp1->mD3DTexture)
-            return;
+        PostSurface scene(PostFxResources.mFullScreenRT);
+        if (!scene) return;
 
         auto pDevice = rage::grcDevice::GetD3DDevice();
         ProfilerScope timed(pDevice, kProfResolve);
-        auto scene = PostFxResources.mFullScreenRT->mD3DTexture;
-        IDirect3DSurface9* sceneSurface = nullptr;
-        if (FAILED(scene->GetSurfaceLevel(0, &sceneSurface)) || !sceneSurface) return;
-        auto source = FilterStippleBeforeResolve(scene);
-        // The helper copies inputs before writing outputs. Only the local TAA pass
-        // needs a separate target when its input is the scene itself.
-        auto mode = TemporalAA::GetMode();
-        const bool directOutput = mode != TemporalAA::Mode::TAA;
-        const bool direct = (source != scene || directOutput) && TemporalAA::Resolve(pDevice, source, scene, sceneSurface);
-        if (!direct && source != scene)
-            TemporalAA::KeepStipple(scene);
-        else if (!direct)
-        {
-            auto resolved = PostFxResources.FullScreenTex_temp1->mD3DTexture;
-            IDirect3DSurface9* resolvedSurface = nullptr;
-            if (SUCCEEDED(resolved->GetSurfaceLevel(0, &resolvedSurface)) && resolvedSurface &&
-                TemporalAA::Resolve(pDevice, scene, resolved, resolvedSurface))
-                pDevice->StretchRect(resolvedSurface, nullptr, sceneSurface, nullptr, D3DTEXF_POINT);
-            else
-                TemporalAA::UnresolvedSurface(scene, sceneSurface);
-            SAFE_RELEASE(resolvedSurface);
-        }
-        SAFE_RELEASE(sceneSurface);
+        auto* source = FilterStippleBeforeResolve(scene.texture);
+        if (!TemporalAA::Resolve(pDevice, source, scene.texture, scene.surface) && source != scene.texture)
+            TemporalAA::KeepStipple(scene.surface);
     }
 
     static inline injector::hook_back<void(__stdcall*)()> hbDrawPrimitivePostFX;

@@ -279,7 +279,9 @@ float3 ClipTowardsCenter(float3 boxMin, float3 boxMax, float3 history)
 struct ResolveOut
 {
     float4 Color   : COLOR0;
+#ifndef RESOLVE_IN_PLACE
     float4 History : COLOR1;
+#endif
 };
 
 ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
@@ -361,7 +363,9 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
     // Independent channel clipping in YCoCg can move the result outside
     // the original RGB range. Keep the next frame's FP16 history finite.
     o.Color = float4(clamp(Expand(FromYCoCg(result)), 0.0, 65504.0), 1.0);
+#ifndef RESOLVE_IN_PLACE
     o.History = o.Color;
+#endif
     return o;
 }
 

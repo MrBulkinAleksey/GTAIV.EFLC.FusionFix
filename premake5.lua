@@ -183,6 +183,7 @@ project "GTAIV.EFLC.FusionFix"
       compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_CameraMotion", "temporal/CameraMotion.pso"),
       compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_CameraMotion", "temporal/CameraMotionDepth.pso", "/D WRITE_SCENE_DEPTH=1"),
       compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_TemporalResolve", "temporal/TemporalResolve.pso"),
+      compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_TemporalResolve", "temporal/TemporalInPlace.pso", "/D RESOLVE_IN_PLACE=1"),
       compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_OpaqueLuma", "temporal/OpaqueLuma.pso"),
       compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_Reactive", "temporal/Reactive.pso"),
       compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_RainLayer", "temporal/RainLayer.pso"),

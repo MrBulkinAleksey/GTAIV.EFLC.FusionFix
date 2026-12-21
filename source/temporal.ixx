@@ -397,6 +397,7 @@ public:
     static inline IDirect3DPixelShader9* CameraMotionPS = nullptr;
     static inline IDirect3DPixelShader9* CameraMotionDepthPS = nullptr;
     static inline IDirect3DPixelShader9* ResolvePS = nullptr;
+    static inline IDirect3DPixelShader9* ResolveInPlacePS = nullptr;
     static inline IDirect3DPixelShader9* OpaqueLumaPS = nullptr;
     static inline IDirect3DPixelShader9* ReactivePS = nullptr;
     static inline IDirect3DPixelShader9* RainLayerPS = nullptr;
@@ -439,6 +440,7 @@ public:
         loadCompiledShader(IDR_TEMPORAL_PS_CAMERA, CameraMotionPS);
         loadCompiledShader(IDR_TEMPORAL_PS_CAMERA_DEPTH, CameraMotionDepthPS);
         loadCompiledShader(IDR_TEMPORAL_PS_RESOLVE, ResolvePS);
+        loadCompiledShader(IDR_TEMPORAL_PS_IN_PLACE, ResolveInPlacePS);
         loadCompiledShader(IDR_TEMPORAL_PS_OPAQUE_LUMA, OpaqueLumaPS);
         loadCompiledShader(IDR_TEMPORAL_PS_REACTIVE, ReactivePS);
         loadCompiledShader(IDR_TEMPORAL_PS_RAIN_LAYER, RainLayerPS);
@@ -1910,8 +1912,9 @@ public:
             0.0f, 0.0f,
         };
 
+        const bool resample = resolved || desc.Width != HistoryWidth || desc.Height != HistoryHeight;
         if (RunFullscreen(device, { target, RainCompositePS, float(desc.Width), float(desc.Height), offset, 1, nullptr, true },
-            { { 0, RainLayer.Texture(), resolved ? D3DTEXF_LINEAR : D3DTEXF_POINT } }))
+            { { 0, RainLayer.Texture(), resample ? D3DTEXF_LINEAR : D3DTEXF_POINT } }))
             RainFrame = 0;
     }
 
@@ -1951,16 +1954,12 @@ public:
     }
 
     // The filtered copy into the scene, for a scene nothing resolved
-    static void KeepStipple(IDirect3DTexture9* scene)
+    static void KeepStipple(IDirect3DSurface9* scene)
     {
         auto device = RealDevice();
-        IDirect3DSurface9* sceneSurface = nullptr;
-        if (!device || !scene || !SceneCopy.Current() || scene == SceneCopy.Texture() ||
-            FAILED(scene->GetSurfaceLevel(0, &sceneSurface)) || !sceneSurface)
-            return;
-        if (FAILED(device->StretchRect(SceneCopy.Surface(), nullptr, sceneSurface, nullptr, D3DTEXF_POINT)))
+        if (!device || !scene || !SceneCopy.Current() || StippleFrame != TemporalAA::SceneFrame ||
+            (scene != SceneCopy.Surface() && FAILED(device->StretchRect(SceneCopy.Surface(), nullptr, scene, nullptr, D3DTEXF_NONE))))
             StippleFrame = 0;
-        sceneSurface->Release();
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -2445,37 +2444,17 @@ public:
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Resolve, called by PostFX on the HDR scene before any other post processing. Writes the result
-    // into output (texture and its surface) and returns true, or leaves it untouched. The rain goes into whichever
-    // the caller shows.
+    // Resolve the HDR scene before bloom. Success publishes the output for this frame.
+    // On failure PostFX can retry local TAA with a separate target.
 
     static bool Resolve(IDirect3DDevice9* device, IDirect3DTexture9* scene, IDirect3DTexture9* outputTexture, IDirect3DSurface9* output)
-    {
-        if (ResolveScene(device, scene, outputTexture, output))
-        {
-            AddRain(output, true);
-            return true;
-        }
-        // With an in-place request the caller can retry with a separate target.
-        if (outputTexture == scene)
-            return false;
-
-        IDirect3DSurface9* sceneSurface = nullptr;
-        if (RainFrame == TemporalAA::SceneFrame && scene && SUCCEEDED(scene->GetSurfaceLevel(0, &sceneSurface)))
-            AddRain(sceneSurface, false);
-        SAFE_RELEASE(sceneSurface);
-        return false;
-    }
-
-private:
-    static bool ResolveScene(IDirect3DDevice9* device, IDirect3DTexture9* scene, IDirect3DTexture9* outputTexture, IDirect3DSurface9* output)
     {
         using namespace TemporalAA;
 
         if (!scene || !output || !CurrentCamera.Valid || !GetMotionVectors() || !DepthRT.Current())
             return false;
 
-        // Once a scene: a second call after a failed one, into a target of the caller's, goes to temporal AA
+        // A late retry can run local TAA but must not submit the helper twice.
         auto mode = GetMode();
         if ((mode == Mode::DLAA || mode == Mode::FSR) && UpscaleTried != SceneFrame)
         {
@@ -2493,8 +2472,6 @@ private:
         if (NativeRayTracing && (mode == Mode::Off || mode == Mode::TAA) && UpscaleTried != SceneFrame)
         {
             // TAA consumes the lit scene and writes its own output and history.
-            // Avoid submitting DXR twice if the caller retries with a separate target.
-            if (mode == Mode::TAA && outputTexture == scene) return false;
             UpscaleTried = SceneFrame;
             auto destination = mode == Mode::TAA ? scene : outputTexture;
             const bool previouslyLit = UpscalerFrame != 0 && UpscalerFrame + 1 == SceneFrame;
@@ -2511,13 +2488,15 @@ private:
                 return ready;
             }
         }
-        else
+        else if (UpscalerFrame != SceneFrame)
             UpscalerFrame = 0;
         if (mode == Mode::Off) return false;
 
-        // TAA resolves at the render size only, the post processing stretches the scene instead; nor into the scene
-        // it reads, which the helper can write after copying its inputs
-        if (!ResolvePS || RenderScale::IsActive() || outputTexture == scene ||
+        // Local TAA only runs at native size. When the scene is also the destination,
+        // render once into history and publish that unmodified image before adding rain.
+        const bool inPlace = outputTexture == scene;
+        auto* shader = inPlace ? ResolveInPlacePS : ResolvePS;
+        if (!shader || RenderScale::IsActive() ||
             !ColorHistory.Ensure(device, HistoryWidth, HistoryHeight, D3DFMT_A16B16G16R16F))
             return false;
 
@@ -2541,7 +2520,8 @@ private:
             for (int x = 0; x < 3; ++x)
                 constants[16 + y * 4 + x] = horizontal[x] * vertical[y];
 
-        const bool drawn = RunFullscreen(device, { output, ResolvePS, width, height, constants, 7, ColorHistory.Next() },
+        auto* next = ColorHistory.Next();
+        const bool drawn = RunFullscreen(device, { inPlace ? next : output, shader, width, height, constants, 7, inPlace ? nullptr : next },
             {
                 { 0, scene },
                 { 1, ColorHistory.Previous(), D3DTEXF_LINEAR },
@@ -2550,6 +2530,11 @@ private:
                 { 4, reactive ? OpaqueRT.Texture() : nullptr },
             });
         if (!drawn) return false;
+        if (inPlace)
+        {
+            auto* runtime = RageDirect3DDevice9::RealDevice(device);
+            if (FAILED(runtime->StretchRect(next, nullptr, output, nullptr, D3DTEXF_NONE))) return false;
+        }
 
         ColorHistory.Commit();
         ResolveFrame = SceneFrame;
@@ -2557,7 +2542,6 @@ private:
         return true;
     }
 
-public:
     static bool IsCameraCut()
     {
         using namespace TemporalAA;
@@ -2971,7 +2955,9 @@ export namespace TemporalAA
 
     bool Resolve(IDirect3DDevice9* device, IDirect3DTexture9* scene, IDirect3DTexture9* outputTexture, IDirect3DSurface9* output)
     {
-        return Temporal::Resolve(device, scene, outputTexture, output);
+        if (!Temporal::Resolve(device, scene, outputTexture, output)) return false;
+        Temporal::AddRain(output, true);
+        return true;
     }
 
     // The scene of this frame went through the local resolve or the helper
@@ -2980,24 +2966,27 @@ export namespace TemporalAA
         return SceneFrame != 0 && Temporal::ResolveFrame == SceneFrame;
     }
 
-    // PostFX's stipple filter on the scene at the render size, right before the resolve; false if it did not run
     // The filtered scene for the resolve to read, or null if the filter did not run
     IDirect3DTexture9* FilterStipple(IDirect3DTexture9* scene, IDirect3DPixelShader9* filter)
     {
         return Temporal::FilterStipple(scene, filter);
     }
 
-    // Borrow the matching surface for the render-scale fallback. A mode
-    // change can skip Resolve altogether while a rain layer is pending.
-    IDirect3DSurface9* UnresolvedSurface(IDirect3DTexture9* source, IDirect3DSurface9* original)
+    // A failed early resolve can still be retried during PostFX. Leave rain out
+    // of the TAA input until we know which surface will be displayed.
+    void FinishRain(IDirect3DSurface9* surface)
     {
-        auto* surface = source == Temporal::SceneCopy.Texture() ? Temporal::SceneCopy.Surface() : original;
-        Temporal::AddRain(surface, false);
-        return surface;
+        Temporal::AddRain(surface, IsSceneResolved());
     }
 
-    // When nothing resolved the scene: the filtered copy goes into it
-    void KeepStipple(IDirect3DTexture9* scene)
+    IDirect3DSurface9* UnresolvedSurface(IDirect3DTexture9* source, IDirect3DSurface9* original)
+    {
+        if (source != Temporal::SceneCopy.Texture()) return original;
+        return SceneFrame && Temporal::StippleFrame == SceneFrame && Temporal::SceneCopy.Current()
+            ? Temporal::SceneCopy.Surface() : nullptr;
+    }
+
+    void KeepStipple(IDirect3DSurface9* scene)
     {
         Temporal::KeepStipple(scene);
     }
