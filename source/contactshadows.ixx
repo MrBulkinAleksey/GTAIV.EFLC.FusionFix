@@ -16,6 +16,7 @@ module;
 #include <chrono>
 #include <filesystem>
 #include <vector>
+#include <utility>
 #include <unordered_map>
 #include "FusionLog.hpp"
 
@@ -102,25 +103,29 @@ static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, I
 
     if (work.HasHistoryPair())
     {
-        // Without a history to reproject the blend is 0, any camera does
-        D3DXMATRIX prevViewProj;
-        if (accumWasValid)
-            prevViewProj = FrameHistory::Previous().ViewProjection;
-        else
-            MatrixMultiply(prevViewProj, *(const D3DXMATRIX*)vp->mViewMatrix, *(const D3DXMATRIX*)vp->mProjectionMatrix);
-        D3DXVECTOR4 reprojRows[4];
-        ViewToClipRows(vp, prevViewProj, reprojRows);
-
         const int prev = work.historyIndex, next = prev ^ 1;
-        effect->SetTexture(h.SSRResultTex2D, result);
-        effect->SetTexture(h.SSRAccumTex2D, work.History(prev).texture);
-        BindHistoryDepth(effect, h);
-        effect->SetVectorArray(h.vec4ViewToPrevClip, reprojRows, 4);
-        BindMotionVectors(effect, accumWasValid);
-        effect->SetFloat(h.fTemporalBlend, accumWasValid ? R.fContactTemporalBlend : 0.0f);
-        if (DrawEffectPass(pDevice, effect, h.techContactTemporal, work.History(next).surface, passWidth, passHeight, kProfContactTemporal))
+        if (!accumWasValid)
         {
-            result = work.History(next).texture;
+            // ContactTemporal_PS would only copy red. The raw, filtered
+            // and history targets all have the same size and format.
+            auto& current = work.targets[result == raw ? Layout::Raw : Layout::Filter];
+            std::swap(current, work.targets[Layout::History0 + next]);
+        }
+        else
+        {
+            D3DXVECTOR4 reprojRows[4];
+            ViewToClipRows(vp, FrameHistory::Previous().ViewProjection, reprojRows);
+            effect->SetTexture(h.SSRResultTex2D, result);
+            effect->SetTexture(h.SSRAccumTex2D, work.History(prev).texture);
+            BindHistoryDepth(effect, h);
+            effect->SetVectorArray(h.vec4ViewToPrevClip, reprojRows, 4);
+            BindMotionVectors(effect, true);
+            effect->SetFloat(h.fTemporalBlend, R.fContactTemporalBlend);
+            if (DrawEffectPass(pDevice, effect, h.techContactTemporal, work.History(next).surface, passWidth, passHeight, kProfContactTemporal))
+                result = work.History(next).texture;
+        }
+        if (result == work.History(next).texture)
+        {
             work.historyIndex = next;
             work.historyFrame = FrameHistory::Frame();
         }
