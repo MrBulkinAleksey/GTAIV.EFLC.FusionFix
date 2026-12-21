@@ -1,7 +1,19 @@
 #pragma once
 
+#include <cfloat>
+
 namespace RenderScene
 {
+    inline constexpr float DefaultGenerationPeakNits = 1000.f;
+
+    // The generation context fixes the transfer function. Missing per-frame
+    // metadata must never turn a linear scRGB frame into an sRGB frame.
+    constexpr float GenerationPeakNits(bool hdr, float peak)
+    {
+        if (!hdr) return 0.f;
+        return peak > 0.f && peak <= FLT_MAX ? peak : DefaultGenerationPeakNits;
+    }
+
     // One snapshot from generation preparation through the pre-HUD draw.
     // Only parameters that affect the output shader enter the comparison.
     struct DisplayTransfer

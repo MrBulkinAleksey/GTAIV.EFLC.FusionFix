@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "renderer/display_transfer.hpp"
 #include "renderer/frame_pacing.hpp"
 #include "renderer/temporal_filter.hpp"
 
@@ -150,9 +151,8 @@ namespace RenderScene::DX12
         float cameraUp[3]{ 0.0f, 0.0f, 1.0f };
         float cameraRight[3]{ 1.0f, 0.0f, 0.0f };
         float cameraForward[3]{ 0.0f, 1.0f, 0.0f };
-        float maxLuminance = 1000.0f;
+        float maxLuminance = DefaultGenerationPeakNits;
         bool reset = false;
-        bool hdr = true;
     };
 
     inline constexpr char DefaultNgxProjectId[] = "1b4f6c2e-9a3d-4e57-8c21-6f0d3b7a9e14";
@@ -389,11 +389,11 @@ namespace RenderScene::DX12
         dispatch.backbufferTransferFunction = hdr ?
             FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
         dispatch.minMaxLuminance[0] = 0.0f;
-        dispatch.minMaxLuminance[1] = peakNits;
+        dispatch.minMaxLuminance[1] = GenerationPeakNits(hdr, peakNits);
     }
 
     inline ffxDispatchDescFrameGeneration MakeFrameGenDispatch(ID3D12GraphicsCommandList* cmd, const FrameGenInputs& in,
-        uint32_t displayWidth, uint32_t displayHeight)
+        uint32_t displayWidth, uint32_t displayHeight, bool hdr)
     {
         ffxDispatchDescFrameGeneration dispatch{};
         dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
@@ -402,7 +402,7 @@ namespace RenderScene::DX12
         dispatch.outputs[0] = ffxApiGetResourceDX12(in.generatedOutput, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
         dispatch.numGeneratedFrames = 1;
         dispatch.reset = in.reset;
-        SetFrameGenColor(dispatch, in.hdr, in.maxLuminance);
+        SetFrameGenColor(dispatch, hdr, in.maxLuminance);
         dispatch.generationRect = { 0, 0, int32_t(displayWidth), int32_t(displayHeight) };
         dispatch.frameID = in.frameId;
         return dispatch;
@@ -536,6 +536,7 @@ namespace RenderScene::DX12
         ffxContext fgContext = nullptr;
         bool fsrAvailable = false;
         bool fgAvailable = false;
+        bool generationHdr = false;
         FramePreparation preparation;
         RenderDimensions maxUpscaleInput;
         RenderDimensions maxUpscaleOutput;
@@ -659,7 +660,8 @@ namespace RenderScene::DX12
                             bool hdr = true, bool eightBit = false, UpscalerLog log = nullptr)
         {
             ReleaseFrameGen();
-            if (!device || !fgAvailable || !maxRenderW || !maxRenderH || !displayW || !displayH) return false;
+            if (!device || !fgAvailable || !maxRenderW || !maxRenderH || !displayW || !displayH || (hdr && eightBit))
+                return false;
 
             auto result = CreateFsrFrameGenContext(runtime.api, device, fgContext, maxRenderW, maxRenderH,
                 displayW, displayH, hdr, eightBit, false);
@@ -669,6 +671,7 @@ namespace RenderScene::DX12
                 if (log) log("RenderScene::DX12::Upscaler FSR-FG create failed: %u", result);
                 return false;
             }
+            generationHdr = hdr;
             maxGenerationInput = { maxRenderW, maxRenderH };
             generationOutput = { displayW, displayH };
             return true;
@@ -713,7 +716,7 @@ namespace RenderScene::DX12
             if (!preparation.Consume(in.frameId, in.reset) || !cmd || !fgContext || !in.presentColor || !in.generatedOutput)
                 return false;
 
-            auto dispatch = MakeFrameGenDispatch(cmd, in, generationOutput.width, generationOutput.height);
+            auto dispatch = MakeFrameGenDispatch(cmd, in, generationOutput.width, generationOutput.height, generationHdr);
             dispatch.reset = preparation.reset;
 
             auto result = runtime.api.Dispatch(&fgContext, &dispatch.header);

@@ -381,6 +381,18 @@ TEST(frame_pacing_rejects_missing_or_backwards_timestamps)
     CHECK(!timeline.DrawAt(draws, 6, 0.5, read, draw));
 }
 
+TEST(frame_generation_keeps_context_transfer_when_peak_metadata_is_missing)
+{
+    CHECK(RS::GenerationPeakNits(false,1000.f) == 0.f);
+    CHECK(RS::GenerationPeakNits(true,750.f) == 750.f);
+    for (float peak : {0.f, -1.f, std::numeric_limits<float>::infinity(),
+                       std::numeric_limits<float>::quiet_NaN()})
+    {
+        CHECK(RS::GenerationPeakNits(false,peak) == 0.f);
+        CHECK(RS::GenerationPeakNits(true,peak) == 1000.f);
+    }
+}
+
 TEST(frame_generation_tracks_only_visible_display_transfer_changes)
 {
     using Transfer = RS::DisplayTransfer;

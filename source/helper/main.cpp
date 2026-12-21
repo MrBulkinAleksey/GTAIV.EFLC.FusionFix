@@ -1020,6 +1020,7 @@ namespace
         ID3D12Resource* swapChainHudLess = nullptr; // configured for the frame it generates, moved into the read state there
         bool swapChainReset = false;
         int64_t swapChainPreparedAt = 0;
+        bool generationHdr = false;
         float swapChainPeakNits = 0.0f;
         bool swapChainEnabled = false;              // generating, as configured last
         std::atomic<uint32_t> callbackOk{0}, callbackReset{0}, callbackFailed{0};
@@ -1123,6 +1124,7 @@ namespace
                 frameGeneration = nullptr;
                 return false;
             }
+            generationHdr = hdr;
             displayWidth = outputWidth;
             displayHeight = outputHeight;
 
@@ -1171,7 +1173,7 @@ namespace
         }
 
         // The frame between the previous Present and this one into Generated
-        bool GenerateFrame(ID3D12GraphicsCommandList* cmd, Device& d, uint64_t frameId, bool reset, bool hdr, float maxLuminance)
+        bool GenerateFrame(ID3D12GraphicsCommandList* cmd, Device& d, uint64_t frameId, bool reset, float maxLuminance)
         {
             if (!frameGeneration)
                 return false;
@@ -1181,9 +1183,8 @@ namespace
             in.presentColor = d.Texture(Protocol::Texture::Present);
             in.generatedOutput = d.Texture(Protocol::Texture::Generated);
             in.reset = reset;
-            in.maxLuminance = hdr ? maxLuminance : 0.0f;
-            in.hdr = in.maxLuminance > 0.0f;
-            auto dispatch = RenderScene::DX12::MakeFrameGenDispatch(cmd, in, displayWidth, displayHeight);
+            in.maxLuminance = maxLuminance;
+            auto dispatch = RenderScene::DX12::MakeFrameGenDispatch(cmd, in, displayWidth, displayHeight, generationHdr);
             auto result = runtime.api.Dispatch(&frameGeneration, &dispatch.header);
             if (result != FFX_API_RETURN_OK)
             {
@@ -1253,7 +1254,7 @@ namespace
         {
             auto& f = *static_cast<FSR*>(user);
             // The child swap chain does not inherit the game's HDR metadata.
-            RenderScene::DX12::SetFrameGenColor(*params, f.swapChainPeakNits > 0.0f, f.swapChainPeakNits);
+            RenderScene::DX12::SetFrameGenColor(*params, f.generationHdr, f.swapChainPeakNits);
             // The swap chain can block on latency or an allocator after the
             // game submits. Make the final decision when recording the SDK work.
             params->reset = params->reset || f.swapChainReset || PreparationExpired(f.swapChainPreparedAt);
@@ -2832,8 +2833,7 @@ namespace
             using T = Protocol::Texture;
             device.Transition(cmd, true, { T::Present, T::Generated, T::HudLess });
             device.Stamp(cmd);
-            const bool generated = fsr.GenerateFrame(cmd, device, shared.FrameId, preparation.reset,
-                (flags & Protocol::ConfigureFlags::HighDynamicRange) != 0, shared.MaxLuminance);
+            const bool generated = fsr.GenerateFrame(cmd, device, shared.FrameId, preparation.reset, shared.MaxLuminance);
             device.Stamp(cmd);
             device.Transition(cmd, false, { T::Present, T::Generated, T::HudLess });
             return generated;
@@ -2935,8 +2935,7 @@ namespace
         {
             auto& shared = *connection.shared;
             bool generate = shared.PresentGenerate && prepared;
-            const bool hdr = (flags & Protocol::ConfigureFlags::HighDynamicRange) != 0;
-            fsr.SetSwapChainFrame(job.reset, generate && hdr ? shared.MaxLuminance : 0.0f, job.preparedAt);
+            fsr.SetSwapChainFrame(job.reset, generate ? shared.MaxLuminance : 0.0f, job.preparedAt);
             using T = Protocol::Texture;
             auto* hud = generate ? device.Texture(T::HudLess) : nullptr;
             bool configured = fsr.ConfigureGeneration(generate, shared.FrameId, hud);
