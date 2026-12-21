@@ -239,11 +239,36 @@ DXR_SHARED bool SupportsSharpLayer(float roughness)
     return roughness < 50.5f / 255.0f;
 }
 
-// Only static mirror hits may replace their motion tag in Temporal.
-// Checker holes still read displacement from moving neighbours.
-DXR_SHARED bool TemporalExportsMotion(float travel, float roughness, bool moving)
+// Both history and the upscaler follow this virtual point. An emission
+// tag carries source information in place of a rigid displacement.
+DXR_SHARED bool ProjectsMirrorImage(float travel, float roughness, bool emission)
 {
-    return !moving && travel > 0.0f && SupportsSharpLayer(roughness);
+    return !emission && travel > 0.0f && SupportsSharpLayer(roughness);
+}
+
+// Only traced, rigid donors that contributed to the reconstructed colour
+// have a positive distance. Select the nearest match, never average across
+// two independently moving objects. Keep the first tap on an exact tie.
+DXR_SHARED int FillMotionDonor(float travel, float a, float b, float c, float d)
+{
+    const float depths[4] = { a, b, c, d };
+    float best = travel * 0.04f;
+    if (best < 0.1f) best = 0.1f;
+    int donor = -1;
+#ifndef __cplusplus
+    [unroll]
+#endif
+    for (int i = 0; i < 4; ++i)
+    {
+        float difference = depths[i] - travel;
+        if (difference < 0.0f) difference = -difference;
+        if (depths[i] > 0.0f && difference < best)
+        {
+            donor = i;
+            best = difference;
+        }
+    }
+    return donor;
 }
 
 // The adaptive contrast estimate needs a distinct sample at the far

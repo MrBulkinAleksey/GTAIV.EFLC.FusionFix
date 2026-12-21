@@ -987,9 +987,9 @@ TEST(sharp_layer_eligibility_survives_signed_half_guide_encoding)
     }
 }
 
-TEST(temporal_motion_reuses_only_static_mirror_projections)
+TEST(temporal_motion_reuses_rigid_mirror_projections_but_not_emitter_tags)
 {
-    using DxrReflections::TemporalExportsMotion;
+    using DxrReflections::ProjectsMirrorImage;
     for (unsigned code = 1; code < 255; ++code)
     {
         const float rough = float(code) / 255.f;
@@ -997,11 +997,24 @@ TEST(temporal_motion_reuses_only_static_mirror_projections)
         {
             const float stored = RS::DecodeHalf(RS::PackHalfUV(tag));
             const float decoded = std::abs(stored) - std::floor(std::abs(stored));
-            CHECK(TemporalExportsMotion(5.f,decoded,stored < 0.f) == (tag > 0.f && code < 51));
-            CHECK(!TemporalExportsMotion(-1.f,decoded,stored < 0.f));
-            CHECK(!TemporalExportsMotion(0.f,decoded,stored < 0.f));
+            CHECK((decoded < RasterHistory::ReflectionMotionRange) == (code < 64));
+            CHECK(ProjectsMirrorImage(5.f,decoded,stored < -1.f) == (tag > -1.f && code < 51));
+            CHECK(!ProjectsMirrorImage(-1.f,decoded,stored < -1.f));
+            CHECK(!ProjectsMirrorImage(0.f,decoded,stored < -1.f));
         }
     }
+}
+
+TEST(reflection_fill_follows_the_closest_contributing_rigid_hit)
+{
+    using DxrReflections::FillMotionDonor;
+    CHECK(FillMotionDonor(0.05f,0.f,0.f,0.f,0.f) == -1);
+    CHECK(FillMotionDonor(1.f,0.f,0.92f,0.f,0.f) == 1);
+    CHECK(FillMotionDonor(1.f,0.88f,1.12f,0.f,0.f) == -1);
+    CHECK(FillMotionDonor(20.f,19.5f,20.5f,0.f,0.f) == 0);
+    CHECK(FillMotionDonor(20.f,19.5f,20.5f,20.25f,22.f) == 2);
+    CHECK(FillMotionDonor(20.f,0.f,0.f,0.f,19.25f) == 3);
+    CHECK(FillMotionDonor(20.f,19.f,21.f,0.f,0.f) == -1);
 }
 
 TEST(adaptive_reflection_contrast_uses_a_distinct_neighbour_at_the_border)
@@ -1991,7 +2004,7 @@ TEST(smooth_reflection_fill_keeps_the_receiver_across_checker_phases)
     CHECK(!CompatibleFillNormal(-1.0f));
 }
 
-TEST(scene_checker_motion_sources_never_write_in_the_same_phase)
+TEST(scene_checker_axial_taps_use_the_opposite_phase)
 {
     using namespace DxrReflections;
     for (unsigned y = 1; y < 9; ++y)

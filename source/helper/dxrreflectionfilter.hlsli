@@ -24,9 +24,19 @@ void StoreFilledReflection(uint2 texel, float rough, float viewDepth, float2 nor
         PackGuideRoughness(rough, dynamicTap, hit && transientTap));
 }
 
-int2 CheckerOffset(int i)
+// Fill and Temporal must agree on every scratch read, including the
+// gloss interval where only the upscaler follows the virtual image.
+bool NeedsFilledMotion(float roughness, bool moving, bool emission)
 {
-    return i < 2 ? int2(i * 2 - 1, 0) : int2(0, i * 2 - 5);
+    return moving && !emission && (flags & FlagHistoryValid) &&
+        (SupportsSharpLayer(roughness) || ((flags & FlagEnhancedInputs) && roughness < ReflectionMotionRange));
+}
+
+int2 FillTap(int2 pixel, int2 base, int stride, int i)
+{
+    if (stride == 1)
+        return pixel + (i < 2 ? int2(i * 2 - 1, 0) : int2(0, i * 2 - 5));
+    return base + int2(i & 1, i >> 1) * stride;
 }
 
 [numthreads(8, 8, 1)]
@@ -56,15 +66,17 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
         receiver = UnpackOctNormal(normal);
     }
     bool dynamicTap = false, transientTap = false;
+    float4 motionDepth = 0.0;
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
         const int2 corner = int2(i & 1, i >> 1);
-        const int2 tap = stride == 1 ? int2(id.xy) + CheckerOffset(i) : base + corner * stride;
+        const int2 tap = FillTap(int2(id.xy),base,stride,i);
         const float2 weights = lerp(1.0 - f, f, float2(corner));
         const float weight = stride == 1 ? 1.0 : weights.x * weights.y;
         if (weight <= 0.0 || any(tap < 0) || any(tap >= int2(renderSize))) continue;
-        if (reflectionMotion[tap].w < 0.0) continue;
+        const float motionTag = reflectionMotion[tap].w;
+        if (motionTag < 0.0) continue;
         const float4 value = outputReflection[tap];
         const float4 guide = reflectionGuide[tap];
         const float tapRoughness = GuideRoughness(guide.w);
@@ -78,6 +90,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
         }
         if (guide.z > 0.0)
         {
+            if (guide.w < 0.0 && motionTag > 0.0) motionDepth[i] = guide.z;
             dynamicTap = dynamicTap || guide.w < 0.0;
             transientTap = transientTap || guide.w < -1.0;
             sum += value.rgb * weight;
@@ -88,6 +101,16 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
     }
     if (total <= 0.0) return;
     const bool hit = hitWeight * 2.0 >= total;
+    // Keep reflectionMotion read-only during Fill. Temporal consumes the
+    // selected displacement before replacing this pixel with its geometry.
+    [branch] if (hit && NeedsFilledMotion(rough,dynamicTap,transientTap))
+    {
+        const int donor = FillMotionDonor(hitSum / hitWeight,motionDepth.x,motionDepth.y,motionDepth.z,motionDepth.w);
+        float4 displacement = 0.0;
+        [branch] if (donor >= 0)
+            displacement = reflectionMotion[FillTap(int2(id.xy),base,stride,donor)];
+        currentReflectionGeometry[id.xy] = displacement;
+    }
     StoreFilledReflection(id.xy, rough, viewDepth, normal, hit, hitWeight, hitSum, sum, sharpSum, dynamicTap, transientTap);
 }
 
@@ -196,37 +219,16 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         // Roughness byte 51 can round to either side of 0.2 depending on
         // the motion tag packed into the same half. Match the trace pass.
         const bool smoothReceiver = SupportsSharpLayer(guide.w);
-        const bool virtualImage = !transientHit && guide.z > 0.0 && smoothReceiver;
+        const bool virtualImage = ProjectsMirrorImage(guide.z,guide.w,transientHit);
         float4 objectMotion = reflectionMotion[coord];
         const bool interpolated = objectMotion.w < 0.0;
         const float3 receiverNormal = CurrentNormal(guide.xy,centreIndex);
-        // Fill never writes the motion UAV. Follow a matching traced neighbour for checkerboard car hits.
-        if (movingHit && virtualImage && objectMotion.w == -1.0 && (flags & FlagHistoryValid))
+        [branch] if (interpolated && NeedsFilledMotion(guide.w,movingHit,transientHit))
         {
-            float best = max(0.1, guide.z * 0.04);
-            [unroll]
-            for (int j = 0; j < 4; ++j)
-            {
-                const int2 side = CheckerOffset(j);
-                const int2 tap = int2(coord) + side;
-                const int slot = centreIndex + side.y * 10 + side.x;
-                if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
-                const float4 other = CurrentGuide(tap,slot);
-                const float difference = abs(other.z - guide.z);
-                if (!(other.w < 0.0 && difference < best &&
-                    abs(CurrentTap(tap,slot).a - current.a) < max(0.08, current.a * 0.02))) continue;
-                if (PreserveFillNormal(guide.w,qualityFlags) &&
-                    (abs(GuideRoughness(other.w) - guide.w) > 0.12 ||
-                     !CompatibleFillNormal(dot(receiverNormal,CurrentNormal(other.xy,slot))))) continue;
-                const float4 motion = reflectionMotion[tap];
-                if (!(motion.w > 0.0)) continue;
-                best = difference;
-                objectMotion = motion;
-            }
-            // Only -1 holes update a moving tag. The moving donors on
-            // the opposite checker phase remain read-only until Filter.
-            if ((flags & FlagEnhancedInputs) && !debugView && objectMotion.w > 0.0)
-                reflectionMotion[coord] = objectMotion;
+            objectMotion = currentReflectionGeometry[coord];
+            // Rougher receivers reproject the surface here. Filter still
+            // needs the object's displacement for its separate projection.
+            if (!virtualImage) reflectionMotion[coord] = objectMotion;
         }
         // A negative hit distance stores the source tag instead of depth.
         // Mixed layers, checker fills and debug colours have no unique source.
@@ -269,12 +271,12 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 PreviousMirrorPoint(relativePos,guide.z,receiverNormal,objectMotion) : relativePos;
             const float4 previous = mul(relativeWorldToPreviousClip, float4(followed, 1.0));
             const float2 oldUv = PreviousUV(previous);
-            // This projection already follows the virtual image. Only
-            // negative guide tags are read as donors by other lanes.
-            [branch] if ((flags & FlagEnhancedInputs) && TemporalExportsMotion(guide.z,guide.w,movingHit))
+            // Fill has finished reading all donors. Reuse this projection
+            // for both static and rigid hits, including reconstructed pixels.
+            [branch] if ((flags & FlagEnhancedInputs) && virtualImage)
             {
                 const float2 nowUv = UnjitteredUV(float2(coord) + 0.5);
-                reflectionMotion[coord] = valid && previous.w > 0.01 ?
+                reflectionMotion[coord] = valid && previous.w > 0.01 && (!movingHit || objectMotion.w > 0.0) ?
                     ProjectedReflectionMotion(nowUv,oldUv,guide.w) : 0.0;
             }
             const float2 projected = PreviousRasterFromUV(oldUv);
@@ -516,7 +518,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     guide.w = GuideRoughness(guide.w);
     const float3 normal = FilterNormal(guide.xy,centreIndex);
     const bool miss = !(centre.a > 0.08);
-    const bool exported = !miss && (flags & FlagHistoryValid) && TemporalExportsMotion(guide.z,guide.w,movingHit);
+    const bool exported = !miss && (flags & FlagHistoryValid) && ProjectsMirrorImage(guide.z,guide.w,overlay);
     const bool project = enhanced && !exported && (flags & FlagHistoryValid) && guide.w < ReflectionMotionRange &&
         (miss ? guide.z < 0.0 : guide.z > 0.0);
     // Temporal has consumed the displacement. Read it only for surface
