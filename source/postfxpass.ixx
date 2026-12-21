@@ -77,6 +77,32 @@ namespace PostFxPass
         return failedAt && GetTickCount() - failedAt < 2000u;
     }
 
+    // Zero denotes a complete set, including when GetTickCount wraps.
+    export DWORD PassTargetFailureTime()
+    {
+        const DWORD now = GetTickCount();
+        return now ? now : MAXDWORD;
+    }
+
+    export template<size_t N>
+    bool EnsurePassTargets(IDirect3DDevice9* device, PostFxResource::PassTargets<N>& group, UINT width, UINT height)
+    {
+        if (!width || !height) return false;
+        if (group.width == width && group.height == height) return true;
+        if (PassTargetCoolingDown(group.failedAt)) return false;
+        group.Release();
+        for (auto& target : group.targets)
+        {
+            if (CreatePassTarget(device, width, height, target.texture, target.surface)) continue;
+            group.Release();
+            group.failedAt = PassTargetFailureTime();
+            return false;
+        }
+        group.width = width;
+        group.height = height;
+        return true;
+    }
+
     export struct RenderStateValue { D3DRENDERSTATETYPE state; DWORD value; };
     export struct SamplerStateValue { D3DSAMPLERSTATETYPE state; DWORD value; };
 

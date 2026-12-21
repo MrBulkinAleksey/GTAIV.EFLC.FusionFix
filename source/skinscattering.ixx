@@ -60,27 +60,34 @@ export IDirect3DBaseTexture9* RenderSkinScattering(IDirect3DDevice9* pDevice, ID
     auto& R = PostFxResources;
     auto& h = R.SSREffectHandles;
     ID3DXEffect* effect = R.SSREffect;
-    const bool scatter = R.SkinScatteringEnabled() && R.fSkinScatteringStrength > 0.0f;
+    auto& light = R.skinLight;
+    const bool enabled = R.SkinScatteringEnabled() && R.fSkinScatteringStrength > 0.0f &&
+        effect && h.techSkinLight && h.techSkinScatter && h.techSkinScatterFinal;
+    if (!enabled && (light.width || light.failedAt))
+    {
+        if (effect && h.SkinLightTex2D) effect->SetTexture(h.SkinLightTex2D, nullptr);
+        light.Release();
+    }
     const bool debug = R.SSRDebugMode() == R.kSkinDebugMode && R.SSRDebugSurf && h.techSkinDebug;
-    if ((!scatter && !debug) || !pDevice || !effect || !scene || scene->GetType() != D3DRTYPE_TEXTURE ||
-        !h.techSkinLight || !h.techSkinScatter || !h.techSkinScatterFinal || !R.mMaterialIdRT || !R.mMaterialIdRT->mD3DTexture ||
-        !R.mDiffuseRT || !R.mDiffuseRT->mD3DTexture || !R.mDepthRT || !R.mDepthRT->mD3DTexture ||
-        !R.SkinLightSurf[0] || !R.SkinLightSurf[1] || R.SkinCamera[2] <= 0.0f)
+    if ((!enabled && !debug) || !pDevice || !effect || !scene || scene->GetType() != D3DRTYPE_TEXTURE ||
+        !R.mMaterialIdRT || !R.mMaterialIdRT->mD3DTexture)
         return nullptr;
 
-    D3DSURFACE_DESC sceneDesc = {}, lightDesc = {};
-    if (FAILED(static_cast<IDirect3DTexture9*>(scene)->GetLevelDesc(0, &sceneDesc)) || FAILED(R.SkinLightSurf[0]->GetDesc(&lightDesc)) ||
-        sceneDesc.Width != lightDesc.Width || sceneDesc.Height != lightDesc.Height)
+    D3DSURFACE_DESC sceneDesc{};
+    if (FAILED(static_cast<IDirect3DTexture9*>(scene)->GetLevelDesc(0, &sceneDesc)) ||
+        sceneDesc.Width != R.sceneWidth || sceneDesc.Height != R.sceneHeight)
         return nullptr;
-    const float width = float(lightDesc.Width);
-    const float height = float(lightDesc.Height);
+    const float width = float(sceneDesc.Width);
+    const float height = float(sceneDesc.Height);
+    // Debug 9 can still display the mask over the original scene without a blur.
+    auto* depth = enabled ? LightingDepth() : nullptr;
+    const bool scatter = depth && R.mDiffuseRT && R.mDiffuseRT->mD3DTexture && R.SkinCamera[2] > 0.0f &&
+        EnsurePassTargets(pDevice, light, sceneDesc.Width, sceneDesc.Height);
+    if (!scatter && !debug) return nullptr;
 
-    effect->SetTexture(h.SceneTex2D, scene);
-    effect->SetTexture(h.SkinIDTex2D, R.mMaterialIdRT->mD3DTexture);
-    effect->SetTexture(h.AlbedoTex2D, R.mDiffuseRT->mD3DTexture);
-    effect->SetTexture(h.DepthTex2D, LightingDepth());
-    SetDepthRange(effect, h, R.SkinCamera[2], R.SkinCamera[3]);
-    effect->SetFloat(h.fSkinStrength, R.fSkinScatteringStrength);
+    if (FAILED(effect->SetTexture(h.SceneTex2D, scene)) ||
+        FAILED(effect->SetTexture(h.SkinIDTex2D, R.mMaterialIdRT->mD3DTexture)))
+        return nullptr;
 
     ScreenSpacePass pass(pDevice, kSSRRenderStates);
     if (!pass) return nullptr;
@@ -88,29 +95,34 @@ export IDirect3DBaseTexture9* RenderSkinScattering(IDirect3DDevice9* pDevice, ID
     IDirect3DBaseTexture9* result = nullptr;
     if (scatter)
     {
-        if (!DrawEffectPass(pDevice, effect, h.techSkinLight, R.SkinLightSurf[0], width, height, kProfSkinLight))
+        if (FAILED(effect->SetTexture(h.AlbedoTex2D, R.mDiffuseRT->mD3DTexture)) ||
+            FAILED(effect->SetTexture(h.DepthTex2D, depth)) ||
+            FAILED(effect->SetFloat(h.fSkinStrength, R.fSkinScatteringStrength)))
+            return nullptr;
+        SetDepthRange(effect, h, R.SkinCamera[2], R.SkinCamera[3]);
+        if (!DrawEffectPass(pDevice, effect, h.techSkinLight, light.targets[0].surface, width, height, kProfSkinLight))
             return nullptr;
         // A kernel unit is half SkinScatteringWidth, and a metre at view depth 1 spans _11 / 2
         // of the screen across and _22 / 2 down.
         const float unit = R.fSkinScatteringWidth * 0.25f;
         D3DXVECTOR4 step(R.SkinCamera[0] * unit, 0.0f, 0.0f, R.fSkinScatteringWidth * 0.5f);
-        effect->SetVector(h.vec4SkinStep, &step);
-        effect->SetTexture(h.SkinLightTex2D, R.SkinLightTex[0]->mD3DTexture);
-        if (!DrawEffectPass(pDevice, effect, h.techSkinScatter, R.SkinLightSurf[1], width, height, kProfSkinScatter))
+        if (FAILED(effect->SetVector(h.vec4SkinStep, &step)) ||
+            FAILED(effect->SetTexture(h.SkinLightTex2D, light.targets[0].texture)) ||
+            !DrawEffectPass(pDevice, effect, h.techSkinScatter, light.targets[1].surface, width, height, kProfSkinScatter))
             return nullptr;
         step = D3DXVECTOR4(0.0f, R.SkinCamera[1] * unit, 0.0f, R.fSkinScatteringWidth * 0.5f);
-        effect->SetVector(h.vec4SkinStep, &step);
-        effect->SetTexture(h.SkinLightTex2D, R.SkinLightTex[1]->mD3DTexture);
-        if (!DrawEffectPass(pDevice, effect, h.techSkinScatterFinal, R.SkinLightSurf[0], width, height, kProfSkinFinal))
+        if (FAILED(effect->SetVector(h.vec4SkinStep, &step)) ||
+            FAILED(effect->SetTexture(h.SkinLightTex2D, light.targets[1].texture)) ||
+            !DrawEffectPass(pDevice, effect, h.techSkinScatterFinal, light.targets[0].surface, width, height, kProfSkinFinal))
             return nullptr;
-        result = R.SkinLightTex[0]->mD3DTexture;
+        result = light.targets[0].texture;
     }
     SSRTrace::Line("skin: scatter %d, near %.4f far %.1f", int(scatter), R.SkinCamera[2], R.SkinCamera[3]);
 
     if (debug)
     {
-        effect->SetTexture(h.SkinLightTex2D, result ? result : scene);
-        R.bSSRDebugValid = DrawEffectPass(pDevice, effect, h.techSkinDebug, R.SSRDebugSurf, width, height);
+        R.bSSRDebugValid = SUCCEEDED(effect->SetTexture(h.SkinLightTex2D, result ? result : scene)) &&
+            DrawEffectPass(pDevice, effect, h.techSkinDebug, R.SSRDebugSurf, width, height);
     }
 
     return result;

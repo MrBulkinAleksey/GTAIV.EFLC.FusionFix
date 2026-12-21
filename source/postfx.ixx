@@ -199,7 +199,7 @@ private:
         if (CreatePassTarget(device, desc.Width, desc.Height, R.SSRDebugTex, R.SSRDebugSurf))
             R.debugTargetRetryStart = 0;
         else
-            R.debugTargetRetryStart = GetTickCount();
+            R.debugTargetRetryStart = PassTargetFailureTime();
     }
 
     // D3DX holds references to its texture parameters after End. Both
@@ -262,7 +262,8 @@ private:
         ReleaseTarget(R.ContactRawTex, R.ContactRawSurf);
         ReleaseTarget(R.ContactRawHalfTex, R.ContactRawHalfSurf);
         ReleaseTarget(R.ContactTex, R.ContactSurf);
-        R.ContactResult = nullptr;
+        R.ContactResult = R.ContactPending = nullptr;
+        R.bContactPendingHistory = false;
         R.nContactAccumFrame = 0;
         R.bContactValid = false;
         ReleaseTarget(R.GIRawTex, R.GIRawSurf);
@@ -277,8 +278,10 @@ private:
             ReleaseTarget(R.ContactAccumTex[i], R.ContactAccumSurf[i]);
             ReleaseTarget(R.GIAccumTex[i], R.GIAccumSurf[i]);
             ReleaseTarget(R.CloudMarchTex[i], R.CloudMarchSurf[i]);
-            ReleaseTarget(R.SkinLightTex[i], R.SkinLightSurf[i]);
         }
+        R.skinLight.Release();
+        R.sceneWidth = R.sceneHeight = 0;
+        R.SkinCamera[2] = 0.0f;
         for (size_t i = 0; i < std::size(R.CloudTex); ++i)
             ReleaseTarget(R.CloudTex[i], R.CloudSurf[i]);
         R.nCloudAccumFrame = 0;
@@ -436,6 +439,9 @@ private:
     static void CreateScreenSpaceTargets(int32_t width, int32_t height)
     {
         ReleaseScreenSpaceTargets();
+        if (width <= 0 || height <= 0) return;
+        PostFxResources.sceneWidth = UINT(width);
+        PostFxResources.sceneHeight = UINT(height);
 
         auto pDevice = rage::grcDevice::GetD3DDevice();
 
@@ -524,11 +530,6 @@ private:
                 create(PostFxResources.GIAccumTex[0], PostFxResources.GIAccumSurf[0], "GIAccumTex0");
                 create(PostFxResources.GIAccumTex[1], PostFxResources.GIAccumSurf[1], "GIAccumTex1");
                 PostFxResources.GIFullTex = rage::CreateEmptyRenderTarget("GIFullTex", width, height, 64, aoDesc, PostFxResources.GIFullSurf);
-            }
-
-            for (int i = 0; i < 2; ++i)
-            {
-                PostFxResources.SkinLightTex[i] = rage::CreateEmptyRenderTarget(i ? "SkinLightTex1" : "SkinLightTex0", width, height, 64, aoDesc, PostFxResources.SkinLightSurf[i]);
             }
 
             // Clear only the new surfaces. A device Clear would also hit
@@ -1952,6 +1953,8 @@ private:
                 const auto grid = work.layout.size[PostFxResource::ReflectionLayout::Trace];
                 log.Printf("SSR intermediates %ux%u, %.2f MiB allocated, retry %d, history frame %u, DXR guide frame %u\n",
                     grid.width, grid.height, double(work.Bytes()) / (1024 * 1024), int(work.failedAt != 0), work.historyFrame, work.guideFrame);
+                log.Printf("Skin scattering %ux%u, %.2f MiB allocated, retry %d\n", R.skinLight.width, R.skinLight.height,
+                    double(R.skinLight.Bytes()) / (1024 * 1024), int(R.skinLight.failedAt != 0));
                 log.Printf("headlight glints: %s; effect %s (hr 0x%08lX); %u headlights drawn; their intensity %.3f to %.3f, outer cone %.3f to %.3f\n",
                         R.szGlintsStatus, R.HeadlightGlintsEffect ? "built" : "missing", static_cast<unsigned long>(R.hrHeadlightGlintsEffect),
                         R.nGlintsLastLights, R.GlintsLastIntensity[0], R.GlintsLastIntensity[1], R.GlintsLastCone[0], R.GlintsLastCone[1]);
@@ -2463,9 +2466,10 @@ private:
             const D3DMATRIX& proj = *(const D3DMATRIX*)vp->mProjectionMatrix;
             const float camera[4] = { fabsf(proj._11), fabsf(proj._22), vp->mNearClip, vp->mFarClip };
             memcpy(PostFxResources.SkinCamera, camera, sizeof(camera));
-        }
-        if (auto vp = rage::GetCurrentViewport())
             SSRTrace::Line("lighting phase: vp %p %dx%d", static_cast<void*>(vp), int(vp->mWidth), int(vp->mHeight));
+        }
+        else
+            PostFxResources.SkinCamera[2] = 0.0f;
         UpdateDebugTarget(pDevice);
         ProfilerMark(pDevice, kProfAO, true);
         RenderAmbientOcclusion();

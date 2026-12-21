@@ -140,7 +140,7 @@ static bool PrepareSSRTargets(IDirect3DDevice9* device, const Layout& plan)
         const auto format = i == Layout::MarchDepth ? D3DFMT_R32F : D3DFMT_A16B16G16R16F;
         if (CreatePassTarget(device, size.width, size.height, target.texture, target.surface, format))
             continue;
-        work.failedAt = GetTickCount();
+        work.failedAt = PassTargetFailureTime();
         // Keep DXR available when the trace or the half-size resolve fails.
         // Missing optional outputs disable only their respective passes.
         if (i == Layout::Trace || i == Layout::HalfResolve) return false;

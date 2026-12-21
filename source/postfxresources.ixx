@@ -149,6 +149,34 @@ export class PostFxResource
 {
 public:
 
+    struct PassTarget
+    {
+        IDirect3DTexture9* texture = nullptr;
+        IDirect3DSurface9* surface = nullptr;
+        void Release()
+        {
+            SAFE_RELEASE(surface);
+            SAFE_RELEASE(texture);
+        }
+    };
+
+    // Equal-size FP16 targets whose pass needs the entire set.
+    template<size_t N> struct PassTargets
+    {
+        PassTarget targets[N]{};
+        UINT width = 0, height = 0;
+        DWORD failedAt = 0;
+
+        void Release()
+        {
+            for (auto& target : targets) target.Release();
+            width = height = failedAt = 0;
+        }
+
+        uint64_t Bytes() const { return uint64_t(width) * height * N * 8; }
+    };
+    UINT sceneWidth = 0, sceneHeight = 0;
+
     ID3DXEffect* AOEffect = nullptr;
 
     // --------- load --------- 
@@ -445,7 +473,7 @@ public:
     bool bSpecularBound = false;
 
     // Light scattering under the skin (SkinScatter_PS in SSR.fx), as the fog pass begins: the
-    // light on skin with its view depth into SkinLightTex[0], blurred along x into [1], and along
+    // light on skin with its view depth into target [0], blurred along x into [1], and along
     // y, with the rest of the scene, back into [0], which the fog pass reads instead of the scene.
     // Skin is where shaders/patches/ped_skin_scattering_mask.patch puts a quarter step on the
     // material ID the G-buffer pass writes to _STENCIL_BUFFER_: the skin shaders always, gta_ped
@@ -948,8 +976,7 @@ public:
     }
     static constexpr int kSkinDebugMode = 9;
     rage::grcRenderTargetPC* mMaterialIdRT = nullptr;
-    rage::grcRenderTargetPC* SkinLightTex[2] = {};
-    IDirect3DSurface9* SkinLightSurf[2] = {};
+    PassTargets<2> skinLight;
     // The lighting phase's camera, which the fog pass has not: |_11| and |_22| of the projection,
     // near and far clip; all 0 until the lighting phase has run.
     float SkinCamera[4] = {};
@@ -1235,18 +1262,8 @@ public:
     using ReflectionLayout = RenderScene::ReflectionTargets;
     struct ReflectionWork
     {
-        struct Target
-        {
-            IDirect3DTexture9* texture = nullptr;
-            IDirect3DSurface9* surface = nullptr;
-            void Release()
-            {
-                SAFE_RELEASE(surface);
-                SAFE_RELEASE(texture);
-            }
-        };
         ReflectionLayout layout;
-        Target targets[ReflectionLayout::Count]{};
+        PassTarget targets[ReflectionLayout::Count]{};
         DWORD failedAt = 0;
         uint32_t guideFrame = 0;
         uint32_t historyFrame = 0;

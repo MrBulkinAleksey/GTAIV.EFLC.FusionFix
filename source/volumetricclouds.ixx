@@ -105,7 +105,7 @@ static PostFxResource::CloudReflectionHalfTarget* ReflectionHalfTarget(IDirect3D
     *slot = {};
     if (!CreatePassTarget(device, w, h, slot->tex, slot->surf))
     {
-        R.cloudHalfRetryStart = GetTickCount();
+        R.cloudHalfRetryStart = PassTargetFailureTime();
         return nullptr;
     }
     R.cloudHalfRetryStart = 0;
@@ -159,7 +159,7 @@ static bool EnsureRayCloudMap(IDirect3DDevice9* device)
             return true;
         }
     }
-    R.rayCloudRetryStart = GetTickCount();
+    R.rayCloudRetryStart = PassTargetFailureTime();
     return false;
 }
 
