@@ -129,6 +129,21 @@ INPUT_SHARED bool AllowReflectionMotion(int nearCount, bool thin, float alpha, b
     return ReflectionMotionCandidate(nearCount, thin, receiverInside) && alpha < 0.1f;
 }
 
+// The local edge can only lower this bound. Reject a bad tracked
+// sample before fetching another pixel of depth and lighting.
+static INPUT_SHARED const float ShadowMinEvidence = 0.035f;
+
+INPUT_SHARED float ShadowMismatch(float current, float tracked)
+{
+    return 2.f * (tracked > current ? tracked - current : current - tracked);
+}
+
+INPUT_SHARED bool ShadowMatchPossible(float current, float prior, float tracked)
+{
+    float contrast = prior > current ? prior - current : current - prior;
+    return contrast - ShadowMismatch(current,tracked) > ShadowMinEvidence;
+}
+
 // A moving shadow changes the signed lighting contribution on the same
 // receiver. Require a nearby edge with the same polarity and a better
 // match along the tracked motion than along the receiver motion.
@@ -139,11 +154,10 @@ INPUT_SHARED float ShadowEdgeWeight(float current, float neighbour, float prior,
     if (!(change * edge > 0.f && (current < -0.06f || prior < -0.06f))) return 0.f;
     float contrast = change < 0.f ? -change : change;
     float local = edge < 0.f ? -edge : edge;
-    float error = tracked > current ? tracked - current : current - tracked;
-    float evidence = (contrast < local ? contrast : local) - 2.f * error;
-    if (!(evidence > 0.035f)) return 0.f;
+    float evidence = (contrast < local ? contrast : local) - ShadowMismatch(current,tracked);
+    if (!(evidence > ShadowMinEvidence)) return 0.f;
     // Leave some weight on the underlying surface even at hard edges.
-    return evidence >= 0.135f ? 0.8f : (evidence - 0.035f) * 8.f;
+    return evidence >= 0.135f ? 0.8f : (evidence - ShadowMinEvidence) * 8.f;
 }
 
 #undef INPUT_SHARED

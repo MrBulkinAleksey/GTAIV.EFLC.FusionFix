@@ -7,6 +7,17 @@
 
 namespace RenderScene
 {
+    // Camera-only velocity cannot distinguish a moving object from a
+    // static shadow receiver. Pure pans have no translation to track.
+    inline bool CanTrackSunShadow(const FrameData& frame, bool partialMotion)
+    {
+        if (partialMotion || !(frame.Flags & ReflectionFlags::SunShadows) || !(frame.SunIntensity > 0.f))
+            return false;
+        const auto& m = frame.RelativeWorldToPreviousClip;
+        const float shift = std::abs(m[0][3]) + std::abs(m[1][3]) + std::abs(m[3][3]);
+        return std::isfinite(shift) && shift > 0.005f;
+    }
+
     // Convert (unjittered pixel XY, 1-z, 1) to the previous homogeneous
     // pixel XYW, keeping both images in current render pixels. W is the
     // ratio of previous to current view depth for a static receiver.

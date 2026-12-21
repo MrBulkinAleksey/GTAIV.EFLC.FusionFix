@@ -1895,6 +1895,41 @@ TEST(upscale_lighting_distinguishes_object_motion_sky_and_invalid_projection)
     CHECK(LightingDepthError(0.25f,0.25f,-1.f,4.f,0.f,limit) >= 2.f*limit);
 }
 
+TEST(shadow_interpolation_requires_complete_motion_and_camera_translation)
+{
+    RS::FrameData frame{};
+    frame.Flags = RS::ReflectionFlags::SunShadows;
+    frame.SunIntensity = 1.f;
+    CHECK(!RS::CanTrackSunShadow(frame,false));
+    auto& m = frame.RelativeWorldToPreviousClip;
+    m[2][3] = 0.1f; // clip Z alone does not displace a receiver
+    CHECK(!RS::CanTrackSunShadow(frame,false));
+    m[3][3] = -0.5f;
+    CHECK(RS::CanTrackSunShadow(frame,false));
+    CHECK(!RS::CanTrackSunShadow(frame,true));
+    m[0][3] = std::numeric_limits<float>::infinity();
+    CHECK(!RS::CanTrackSunShadow(frame,false));
+    m[0][3] = 0.f;
+    frame.SunIntensity = 0.f;
+    CHECK(!RS::CanTrackSunShadow(frame,false));
+    frame.SunIntensity = 1.f;
+    frame.Flags = 0;
+    CHECK(!RS::CanTrackSunShadow(frame,false));
+}
+
+TEST(shadow_match_rejection_keeps_every_edge_with_positive_weight)
+{
+    using namespace UpscaleInput;
+    CHECK(!ShadowMatchPossible(-0.2f,0.f,0.f));
+    CHECK(ShadowMatchPossible(-0.2f,0.f,-0.2f));
+    for (float current : {-0.3f,-0.1f,0.f,0.2f})
+        for (float prior : {-0.3f,-0.1f,0.f,0.2f})
+            for (float tracked : {-0.3f,-0.1f,0.f,0.2f})
+                for (float neighbour : {-1.f,-0.2f,0.f,1.f})
+                    CHECK(ShadowMatchPossible(current,prior,tracked) ||
+                        ShadowEdgeWeight(current,neighbour,prior,tracked) == 0.f);
+}
+
 TEST(interpolation_tracks_only_matching_moving_dark_edges)
 {
     using UpscaleInput::ShadowEdgeWeight;

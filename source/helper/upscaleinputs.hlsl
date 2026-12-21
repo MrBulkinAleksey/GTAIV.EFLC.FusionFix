@@ -217,20 +217,20 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     }
 }
 
+static const float ShadowMinInverseDepth = 1.0 / 32.0;
+
 // The previous lighting field is immutable. When there is no upscaler
 // history, evaluate the neighbouring texel directly from the two colours
 // instead of reading a UAV another group could still be writing.
 float2 ShadowVelocity(int2 p, float2 now, float2 mv)
 {
-    if (!(now.y > 1.0 / 32.0)) return mv;
-
     const float2 centre = float2(p) + sampleOffset;
     const float2 old = centre + mv * float2(renderSize);
     if (!MotionWithinViewport(mv.x,mv.y) || !MotionVisible(old.x,old.y,motionWindow)) return mv;
     const float2 oldRaster = old * previousScale + previousRasterOffset;
     if (!InsideRaster(oldRaster.x,oldRaster.y,previousSize.x,previousSize.y)) return mv;
     const float2 prior = previousLighting[int2(oldRaster)];
-    if (min(now.x,prior.x) >= -0.06 || abs(now.x - prior.x) <= 0.035) return mv;
+    if (min(now.x,prior.x) >= -0.06 || abs(now.x - prior.x) <= ShadowMinEvidence) return mv;
 
     // Reject disocclusions, moving geometry, dilated silhouettes and
     // reflections that already have a different motion estimate.
@@ -239,7 +239,10 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     const float2 drift = camera.xy - camera.z * old;
     const float limit = 0.04 * now.y;
     if (!FollowsCameraProjection(drift.x,drift.y,camera.z) ||
-        abs(prior.y * camera.z - now.y) > limit || any(velocity[p] != mv)) return mv;
+        !(abs(prior.y * camera.z - now.y) <= limit)) return mv;
+#ifndef STORE_SHADOW_INPUTS
+    if (any(velocity[p] != mv)) return mv;
+#endif
     [branch] if (features & InputTransparency)
         if (InputAlpha(p) >= 0.1) return mv;
 
@@ -250,20 +253,20 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     if (!(ray.z > 0.0)) return mv;
     const float2 tracked = ray.xy / ray.z;
     const float2 shift = old - tracked;
-    const float pixels = length(shift);
-    if (!(pixels >= 1.5 && pixels <= 64.0) || !MotionVisible(tracked.x,tracked.y,motionWindow)) return mv;
+    const float pixelsSq = dot(shift,shift);
+    if (!(pixelsSq >= 2.25 && pixelsSq <= 4096.0) || !MotionVisible(tracked.x,tracked.y,motionWindow)) return mv;
     const float2 trackRaster = tracked * previousScale + previousRasterOffset;
     if (!InsideRaster(trackRaster.x,trackRaster.y,previousSize.x,previousSize.y)) return mv;
     const float2 match = previousLighting[int2(trackRaster)];
-    if (abs(match.y * ray.z - now.y) > limit) return mv;
-    const int2 tap = p + int2(round(shift * min(1.0,3.0 / pixels)));
+    [branch] if (!(abs(match.y * ray.z - now.y) <= limit) || !ShadowMatchPossible(now.x,prior.x,match.x)) return mv;
+    const int2 tap = p + int2(round(shift * min(1.0,3.0 * rsqrt(pixelsSq))));
     if (any(tap < 0) || any(tap >= int2(renderSize))) return mv;
 #ifdef STORE_SHADOW_INPUTS
     const float2 neighbour = LightingSample(tap,max(litScene[tap].rgb,0.0),depth[tap]);
 #else
     const float2 neighbour = currentLighting[tap];
 #endif
-    if (abs(neighbour.y - now.y) > limit) return mv;
+    if (!(abs(neighbour.y - now.y) <= limit)) return mv;
     const float weight = ShadowEdgeWeight(now.x,neighbour.x,prior.x,match.x);
     return mv - shift * weight / float2(renderSize);
 }
@@ -275,15 +278,23 @@ void ShadowMotion(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= renderSize)) return;
     const int2 p = int2(id.xy);
 #ifdef STORE_SHADOW_INPUTS
-    const float2 now = LightingSample(p,max(litScene[p].rgb,0.0),depth[p]);
+    const float z = depth[p];
+    // Sky has no valid reciprocal depth, even as a future history tap.
+    float2 now = 0.0;
+    [branch] if (z < 1.0) now = LightingSample(p,max(litScene[p].rgb,0.0),z);
     currentLighting[p] = now;
     const float2 mv = velocity[p];
     float2 corrected = mv;
-    [branch] if (features & InputLightingHistory) corrected = ShadowVelocity(p,now,mv);
-    motionOut[p] = corrected;
+    [branch] if ((features & InputLightingHistory) && now.y > ShadowMinInverseDepth)
+        corrected = ShadowVelocity(p,now,mv);
+    motionOut[p] = all(isfinite(corrected)) ? clamp(corrected,-1.0,1.0) : 0.0;
 #else
+    const float2 now = currentLighting[p];
+    // The upscaler already left a valid vector here. Avoid a typed UAV
+    // load for distant receivers and sky when no correction is possible.
+    [branch] if (!(now.y > ShadowMinInverseDepth)) return;
     const float2 mv = motionOut[p];
-    const float2 corrected = ShadowVelocity(p,currentLighting[p],mv);
+    const float2 corrected = ShadowVelocity(p,now,mv);
     if (any(corrected != mv)) motionOut[p] = corrected;
 #endif
 }

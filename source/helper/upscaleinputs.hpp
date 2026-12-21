@@ -371,7 +371,7 @@ public:
             PreviousMotionWindow(frame.width, frame.height, scaleX, scaleY,
                 adjacent ? lastRasterOffsetX : 0.f, adjacent ? lastRasterOffsetY : 0.f)};
         shadowInputs = {};
-        if (reuse && shadowMotion && !shadowOnly && MovingSunView(view))
+        if (reuse && shadowMotion && !shadowOnly && RenderScene::CanTrackSunShadow(*view,frame.partialMotion))
             shadowInputs = constants;
         if (current) RenderScene::DX12::TransitionCompute(cmd, false, current);
         auto* pipeline = spatial ? fallback.Get() : (shadowOnly ? shadowMotion.Get() : prepare.Get());
@@ -399,7 +399,7 @@ public:
         if (!shadowMotion) return;
         if (!prepare)
         {
-            if (!frame.litColor || !MovingSunView(view))
+            if (!frame.litColor || !view || !RenderScene::CanTrackSunShadow(*view,frame.partialMotion))
             {
                 DiscardHistory();
                 RetireLighting();
@@ -417,16 +417,6 @@ public:
     }
 
 private:
-    static bool MovingSunView(const RenderScene::FrameData* view)
-    {
-        if (!view || !(view->Flags & RenderScene::ReflectionFlags::SunShadows) || !(view->SunIntensity > 0.f))
-            return false;
-        // The previous clip translation is zero on a stationary eye,
-        // including camera pans. Avoid a full pass in that case.
-        const auto& m = view->RelativeWorldToPreviousClip;
-        return std::abs(m[0][3]) + std::abs(m[1][3]) + std::abs(m[3][3]) > 0.005f;
-    }
-
     // The SDK switches heaps and root signatures between the two passes.
     void Run(ID3D12GraphicsCommandList* cmd, UINT page, ID3D12PipelineState* pipeline,
         const Constants& constants, UINT width, UINT height)

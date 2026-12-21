@@ -975,6 +975,7 @@ namespace
         float sharpness = 0.0f;
         bool reset = false;
         bool reactive = false;
+        bool partialMotion = false;
         uint64_t frameId = 0;
 
         // Both SDK passes use the same grid. The motion scratch can be
@@ -2635,6 +2636,7 @@ namespace
             frame.reset = timing.reset;
             frame.reactive = shared.HasReactive != 0 && device.Texture(T::Reactive);
             frame.frameId = shared.FrameId;
+            frame.partialMotion = (shared.Flags & Protocol::EvaluateFlags::PartialMotion) != 0;
 
             const auto* rtFrame = renderer.Frame();
             const bool runDxr = !rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
@@ -2691,7 +2693,7 @@ namespace
                 screen.environmentView = shared.Environment;
                 if (screen.material) screen.verticalFinish = RayTracingSceneProtocol::WindowFinish;
                 screen.motion = device.Texture(T::Motion);
-                screen.partialMotion = (shared.Flags & Protocol::EvaluateFlags::PartialMotion) != 0;
+                screen.partialMotion = frame.partialMotion;
                 screen.reactive = frame.reactive ? device.Texture(T::Reactive) : nullptr;
                 RenderScene::DX12::Targets targets{frame.width,frame.height,
                     native ? device.Texture(T::Output) : nullptr,device.Texture(T::RtReflection),glass,enhance};
