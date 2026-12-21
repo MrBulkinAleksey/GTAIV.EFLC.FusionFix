@@ -855,7 +855,6 @@ namespace DxrReflections
                     cb.rippleCount = ripples.Prepare(scene, cb.eyePosition, cb.gridOrigin, frame->WaterTimeMs,
                         !(cb.waterHistory & 1u) || !(cb.flags & F::HistoryValid), frame->Fx);
                 const bool hashLighting = reuse || reflections || cb.giMode || (cb.flags & F::Probes);
-                UINT signGuides=0;
                 if (lighting && (cb.flags & F::Emissive))
                 {
                     for (unsigned j = 0; j < Protocol::MaxWindows; ++j)
@@ -886,8 +885,8 @@ namespace DxrReflections
                         const auto* draw = b.draw && b.draw <= Protocol::MaxEmissiveDraws ? &cb.emission[b.draw - 1] : nullptr;
                         return (draw && draw->Active ? draw->Strength : b.strength) * (b.night ? cb.nightEmission : 1.0f);
                     };
-                    nee.Prepare(scene, cb.gridOrigin, cb.eyePosition[2], signGain,false);
-                    std::vector<std::pair<float, size_t>> ranked;
+                    nee.Prepare(scene, cb.gridOrigin, cb.eyePosition[2], signGain);
+                    rankedSigns.clear();
                     auto visitCells = [&](const auto& b, auto visit) {
                         auto edge = [&](int a, float side) {
                             return int(std::floor((b.center[a] + side * (16.0f + b.radius) - cb.gridOrigin[a]) / 24.0f));
@@ -900,18 +899,19 @@ namespace DxrReflections
                     {
                         const auto& b = signs[j];
                         const float gain = signGain(b);
+                        if (!(gain > 0)) continue;
                         float d2 = 0;
                         for (int a = 0; a < 3; ++a)
                         {
                             const float d = b.center[a] - cb.eyePosition[a];
                             d2 += d*d;
                         }
-                        if (gain > 0 && d2 < 125.0f * 125.0f)
-                            ranked.emplace_back(-(std::min)(gain, 8.0f) * b.radius*b.radius / (1.0f + d2), j);
-                        if (!(gain > 0) || !b.draw) continue;
+                        if (d2 < 125.0f * 125.0f)
+                            rankedSigns.emplace_back(-(std::min)(gain, 8.0f) * b.radius*b.radius / (1.0f + d2), j);
+                        if (!b.draw || b.draw > Protocol::MaxEmissiveDraws) continue;
                         // Age cached indirect light locally as an animated atlas changes frames.
                         uint32_t phase = 0;
-                        if (b.draw && b.draw <= Protocol::MaxEmissiveDraws && cb.emission[b.draw - 1].Active)
+                        if (cb.emission[b.draw - 1].Active)
                         {
                             phase = b.texture;
                             const auto& draw = cb.emission[b.draw - 1];
@@ -931,12 +931,11 @@ namespace DxrReflections
                     }
                     // Preserve surface emission. Bound only explicit proposals,
                     // separately from the analytic local-light array.
-                    std::partial_sort(ranked.begin(),ranked.begin()+(std::min)(size_t(32),ranked.size()),ranked.end());
-                    for (const auto& candidate:ranked)
+                    const auto count = (std::min)(std::size(cb.signCenters), rankedSigns.size());
+                    std::partial_sort(rankedSigns.begin(), rankedSigns.begin()+count, rankedSigns.end());
+                    for (size_t j = 0; j < count; ++j)
                     {
-                        if (signGuides==32) break;
-                        const auto& b = signs[candidate.second];
-                        const UINT j=signGuides++;
+                        const auto& b = signs[rankedSigns[j].second];
                         std::memcpy(cb.signCenters[j], b.center, sizeof(b.center));
                         std::memcpy(cb.signExtents[j], b.extent, sizeof(b.extent));
                         cb.signCenters[j][3] = b.radius;
@@ -1104,11 +1103,13 @@ namespace DxrReflections
                 cb.probeHistory = lighting && probeReady && (cb.flags & F::Probes) && (cb.flags & F::HistoryValid) && !resetCache;
                 auto* frameBytes=static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride;
                 std::memcpy(frameBytes,&cb,sizeof(cb));
-                if ((disabled & Protocol::PerfDisable::NeeUploads) || uploadedNeeVersion[slot] != nee.DataVersion())
+                const bool fullNeeUpload = (disabled & Protocol::PerfDisable::NeeUploads) != 0;
+                if (fullNeeUpload || uploadedNeeVersion[slot] != nee.DataVersion())
                 {
-                    std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + NeeOffset, &nee.data, sizeof(nee.data));
-                    if (mappedNeeTriangles)
-                        std::memcpy(static_cast<uint8_t*>(mappedNeeTriangles) + slot * sizeof(nee.triangles), nee.triangles, sizeof(nee.triangles));
+                    std::memcpy(frameBytes + NeeOffset, &nee.data, sizeof(nee.data));
+                    const size_t bytes = fullNeeUpload ? sizeof(nee.triangles) : nee.TriangleBytes();
+                    if (mappedNeeTriangles && bytes)
+                        std::memcpy(static_cast<uint8_t*>(mappedNeeTriangles) + slot * sizeof(nee.triangles), nee.triangles, bytes);
                     uploadedNeeVersion[slot] = nee.DataVersion();
                 }
 
@@ -1725,6 +1726,7 @@ namespace DxrReflections
         bool counterReady[FrameSlots]{};
         LightHistory lightHistory;
         NeeCache nee;
+        std::vector<std::pair<float, size_t>> rankedSigns;
         uint64_t uploadedNeeVersion[FrameSlots]{};
         Ripples ripples;
         static_assert(WaterTileCountIndex < EventCount);

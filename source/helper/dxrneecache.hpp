@@ -26,7 +26,8 @@ namespace DxrReflections
     private:
         uint64_t revision{};
         float anchor[3]{};
-        bool valid{}, populated{}, limited{};
+        bool valid{};
+        uint32_t lastTriangle{};
         uint64_t dataVersion = 1;
         std::vector<uint16_t> gains;
         std::vector<std::pair<float, size_t>> ranked;
@@ -38,29 +39,30 @@ namespace DxrReflections
         } data{};
         static_assert(sizeof(Data) == 16384);
         Triangle triangles[Capacity]{};
-        uint32_t bands[1024]{}; // four 8-bit height masks per tile
 
         uint64_t DataVersion() const { return dataVersion; }
+        // Every nonzero cell entry is a one-based index. Keep the full
+        // per-frame stride but copy only through the last referenced row.
+        size_t TriangleBytes() const { return lastTriangle * sizeof(Triangle); }
 
         void Clear()
         {
-            if (populated)
+            if (lastTriangle)
             {
                 std::memset(data.cells, 0, sizeof(data.cells));
-                std::memset(bands,0,sizeof(bands));
-                populated = false;
+                lastTriangle = 0;
                 ++dataVersion;
             }
             valid = false;
         }
 
         template<class Gain>
-        void Prepare(const DxrScene::Scene& scene, const float* grid, float eyeZ, Gain gain, bool limit=false)
+        void Prepare(const DxrScene::Scene& scene, const float* grid, float eyeZ, Gain gain)
         {
             const auto& signs = scene.Signs();
             const auto& geometry = scene.EmitterTriangles();
             const float z = std::floor(eyeZ / 16.0f) * 16.0f + 8.0f;
-            bool dirty = !valid || limited!=limit || revision != scene.EmitterRevision() ||
+            bool dirty = !valid || revision != scene.EmitterRevision() ||
                 anchor[0] != grid[0] || anchor[1] != grid[1] || anchor[2] != z;
             gains.resize(signs.size());
             for (size_t i = 0; i < signs.size(); ++i)
@@ -74,7 +76,6 @@ namespace DxrReflections
             if (!dirty) return;
             Clear();
             revision = scene.EmitterRevision();
-            limited=limit;
             anchor[0] = grid[0];
             anchor[1] = grid[1];
             anchor[2] = z;
@@ -91,15 +92,12 @@ namespace DxrReflections
             }
             std::sort(ranked.begin(), ranked.end());
             float scores[1024][4]{};
-            uint32_t count = 0, distant = 0;
+            uint32_t count = 0;
             for (const auto& entry : ranked)
             {
                 const auto& b = signs[entry.second];
-                const bool distantGuide=limit && std::abs(b.center[2]-z)>24.f+b.radius;
                 for (size_t j = 0; j < b.triangleCount && count < Capacity; ++j)
                 {
-                    if (distantGuide && distant>=Capacity/8) break;
-                    distant+=distantGuide;
                     const auto& src = geometry[b.firstTriangle + j];
                     auto& dst = triangles[count];
                     dst = { {}, gains[entry.second] / 64.0f, {}, src.Area(), {}, 0 };
@@ -124,9 +122,6 @@ namespace DxrReflections
                         for (int a=0; a<3; ++a) center[a] = dst.p[a]+0.5f*(dst.u[a]+dst.v[a]);
                     }
                     ++count;
-                    uint32_t band=0;
-                    for (unsigned slab=0;slab<8;++slab)
-                        if (std::abs(center[2]-(z-28.f+8.f*slab))<=20.1f+std::abs(dst.radius)) band|=1u<<slab;
                     // Include receivers at the cell corners. The shader checks true 3D range.
                     const float reach = 16 + std::abs(dst.radius) + 5.657f;
                     auto edge = [&](int a, float side) {
@@ -147,8 +142,7 @@ namespace DxrReflections
                             if (score > *weakest)
                             {
                                 data.cells[cell][weakest-row] = count;
-                                const unsigned shift=8u*unsigned(weakest-row);
-                                bands[cell]=(bands[cell]&~(255u<<shift))|(band<<shift);
+                                lastTriangle = count;
                                 *weakest = score;
                             }
                         }
@@ -156,8 +150,7 @@ namespace DxrReflections
                 if (count == Capacity) break;
             }
             // An empty rebuild after an empty grid leaves every byte intact.
-            populated = count != 0;
-            if (populated) ++dataVersion;
+            if (lastTriangle) ++dataVersion;
             valid = true;
         }
     };

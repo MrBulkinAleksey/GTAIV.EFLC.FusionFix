@@ -655,7 +655,7 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 2097152 | Batched skinning, packed attribute uploads and combined vertex read states | Pose staging ranges, transitions avoided, GPU uploads and BLAS time |
 | 4194304 | Reusable mesh membership and pose checks | DXR.Publish and scene CPU time with pedestrians and repeated meshes |
 | 8388608 | Per-buffer tracking of changed instance descriptors | Instance KiB in DXR scene upload per build, including subset lists |
-| 16777216 | Reuse of emitter sampling data in each frame buffer | Helper CPU time with a steady view and during sign changes |
+| 16777216 | Reuse of emitter sampling data and partial triangle uploads | Compare full uploads with copies through the highest referenced triangle. Move from many signs to one, then none, and back across all frame slots. Check both fog and surface emission. |
 | 33554432 | Skip diffuse proposal weights on emitter misses | Surface time near illuminated signs and on open streets |
 | 67108864 | Skip initial clears of valid lighting cells | Surface time with nearby geometry filling the screen |
 | 134217728 | Reuse matching lighting history taps and skip zero weights | Surface time with motion and at rest |
