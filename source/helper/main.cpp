@@ -1455,6 +1455,7 @@ namespace
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
         bool tearing = false;
         HANDLE latency = nullptr;
+        bool latencyReady = false;
 
         // The present thread's queue (the swap chain's), command lists and fence
         ID3D12Device* device = nullptr;
@@ -1608,10 +1609,12 @@ namespace
         // stale interpolation can yield its slot to the rendered frame.
         void AcquireSlot()
         {
-            if (latency)
+            // Hide can cancel a job during either wait. Keep a successful
+            // latency wait for the next Present on this swap chain.
+            if (latency && !latencyReady)
             {
                 auto start = Now();
-                WaitForSingleObjectEx(latency, 100, TRUE);
+                latencyReady = WaitForSingleObjectEx(latency, 100, TRUE) == WAIT_OBJECT_0;
                 stats.latencyMs += Now() - start;
             }
             allocatorIndex = (allocatorIndex + 1) % Lists;
@@ -1660,6 +1663,7 @@ namespace
             auto copied = fenceValue;
 
             auto start = Now();
+            latencyReady = false;
             auto hr = swapChain->Present(job.syncInterval, job.syncInterval == 0 && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
             if (signalFence && amd)
                 RequireGpu(SUCCEEDED(q->Signal(signalFence, signalValue)), "queue submission");
@@ -1684,26 +1688,34 @@ namespace
             return copied;
         }
 
+        // A cancelled job still owns its inputs. Once the generated copy
+        // has been submitted, queue order already covers the producer.
+        bool RetireIfStale(const Job& job, ID3D12Fence* readyFence = nullptr, uint64_t readyValue = 0)
+        {
+            if (job.visibility == visibility.load() && !failed.load() && swapChain && presentTexture)
+                return false;
+
+            if (readyFence)
+                RequireGpu(SUCCEEDED(queue->Wait(readyFence, readyValue)), "wait for cancelled frame");
+            RequireGpu(SUCCEEDED(queue->Signal(presentFence, job.presentValue)), "release cancelled frame");
+            cadence = {};
+            return true;
+        }
+
         void Process(const Job& job)
         {
             // SubmitGenerated waits for this job's input even when the SDK
             // rejects generation. Its signal covers both dependencies.
             auto* readyFence = job.generatedValue ? generatedFence : inputFence;
             const auto readyValue = job.generatedValue ? job.generatedValue : job.inputValue;
-            // Stale jobs still own input textures. Release them in order,
-            // without presenting old pixels over a newly resumed game.
-            if (job.visibility != visibility.load() || failed.load() || !swapChain || !presentTexture)
-            {
-                RequireGpu(SUCCEEDED(queue->Wait(readyFence, readyValue)), "queue submission");
-                RequireGpu(SUCCEEDED(queue->Signal(presentFence, job.presentValue)), "queue submission");
-                return;
-            }
+            if (RetireIfStale(job, readyFence, readyValue)) return;
             FollowParent();
 
             cadence.Advance(job.arrived.QuadPart,Win32FrameClock::Frequency(),job.reset);
             const double frameMs = cadence.milliseconds;
             untilShow.Record("Prepare to display processing", job.preparedAt);
             AcquireSlot();
+            if (RetireIfStale(job, readyFence, readyValue)) return;
             const bool interpolate = job.showGenerated && generatedTexture && frameMs > 0.0;
             const bool expired = interpolate && PreparationExpired(job.preparedAt);
             if (expired)
@@ -1714,13 +1726,7 @@ namespace
             if (interpolate && !expired)
             {
                 const auto copied = Show(job, generatedTexture, readyFence, readyValue, nullptr, 0);
-                // Even on failure the copy has been submitted after Generate.
-                // Release the inputs in order without touching a failed chain.
-                if (failed.load() || job.visibility != visibility.load())
-                {
-                    RequireGpu(SUCCEEDED(queue->Signal(presentFence, job.presentValue)), "queue submission");
-                    return;
-                }
+                if (RetireIfStale(job)) return;
                 const auto aim = std::clamp(frameMs * job.delay, 0.0, 50.0);
                 bool cut = aim > 0.0 && interruptPacing.load(std::memory_order_relaxed);
                 if (!cut && aim > 0.0)
@@ -1747,14 +1753,9 @@ namespace
                 stats.cut += cut;
                 stats.gapMs += Now() - shownAt;
                 stats.aimMs += aim;
-                // The generated copy already waited on readyFence. Queue
-                // order covers the rendered copy even when pacing was cut.
-                if (job.visibility != visibility.load())
-                {
-                    RequireGpu(SUCCEEDED(queue->Signal(presentFence, job.presentValue)), "release hidden frame");
-                    return;
-                }
+                if (RetireIfStale(job)) return;
                 AcquireSlot();
+                if (RetireIfStale(job)) return;
                 Show(job, presentTexture, nullptr, 0, presentFence, job.presentValue);
             }
             else
@@ -1869,6 +1870,7 @@ namespace
             if (latency)
                 CloseHandle(latency);
             latency = nullptr;
+            latencyReady = false;
             swapChain.Reset();
             if (amd)
                 amd->DestroySwapChain();
