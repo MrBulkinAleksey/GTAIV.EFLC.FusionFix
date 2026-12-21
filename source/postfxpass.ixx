@@ -145,6 +145,14 @@ namespace PostFxPass
         return work.targets[0].surface != nullptr;
     }
 
+    export bool MatchesSceneGrid(const rage::grcViewport* vp)
+    {
+        const auto& R = PostFxResources;
+        return vp && R.sceneWidth && R.sceneHeight &&
+            R.sceneWidth == RenderScale::ToRenderWidth(uint32_t(vp->mWidth)) &&
+            R.sceneHeight == RenderScale::ToRenderHeight(uint32_t(vp->mHeight));
+    }
+
     export struct RenderStateValue { D3DRENDERSTATETYPE state; DWORD value; };
     export struct SamplerStateValue { D3DSAMPLERSTATETYPE state; DWORD value; };
 

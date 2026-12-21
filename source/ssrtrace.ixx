@@ -289,6 +289,13 @@ namespace SSRTrace
         static_assert(std::size(names) == PostFxResource::ReflectionLayout::Count);
         for (size_t i = 0; i < std::size(names); ++i)
             if (R.reflectionWork.targets[i].texture == texture) return names[i];
+        static constexpr const char* lighting[] = { "Raw", "Full", "Filter", "History0", "History1" };
+        static_assert(std::size(lighting) == PostFxResource::LightingLayout::Count);
+        for (size_t i = 0; i < std::size(lighting); ++i)
+        {
+            if (R.contactWork.targets[i].texture == texture) return std::string("Contact") + lighting[i];
+            if (R.giWork.targets[i].texture == texture) return std::string("GI") + lighting[i];
+        }
         // The game's own targets by the name they were created with
         for (auto& [name, rt] : rage::grcTextureFactoryPC::RTCache)
             if (rt && rt->mD3DTexture == texture)
@@ -312,8 +319,13 @@ namespace SSRTrace
         if (rt)
         {
             if (rt == R.SSRSurf && R.SSRTex) rtTexture = R.SSRTex->mD3DTexture;
-            for (const auto& target : R.reflectionWork.targets)
-                if (rt == target.surface) rtTexture = target.texture;
+            auto findTarget = [&](const auto& group) {
+                for (const auto& target : group.targets)
+                    if (rt == target.surface) rtTexture = target.texture;
+            };
+            findTarget(R.reflectionWork);
+            findTarget(R.contactWork);
+            findTarget(R.giWork);
         }
         D3DVIEWPORT9 view = {};
         pDevice->GetViewport(&view);

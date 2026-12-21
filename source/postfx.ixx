@@ -232,7 +232,7 @@ private:
             SetTextureBoth(pDevice, 9, nullptr);
             SetTextureBoth(pDevice, 11, nullptr);
         }
-        R.bGIBound = R.bMaterialIdBound = false;
+        R.bGIBound = R.bContactBound = R.bMaterialIdBound = false;
         SAFE_RELEASE(R.vehicleGlassSurf);
         SAFE_RELEASE(R.vehicleGlassTex);
         R.vehicleGlassFrame = 0;
@@ -259,24 +259,17 @@ private:
         R.nAOAccumFrame = R.nAOAppliedFrame = 0;
         R.nSceneDepthFrame = R.nPreAlphaDepthFrame = 0;
 
-        ReleaseTarget(R.ContactRawTex, R.ContactRawSurf);
-        ReleaseTarget(R.ContactRawHalfTex, R.ContactRawHalfSurf);
-        ReleaseTarget(R.ContactTex, R.ContactSurf);
+        R.contactWork.Release();
+        R.giWork.Release();
         R.ContactResult = R.ContactPending = nullptr;
         R.bContactPendingHistory = false;
-        R.nContactAccumFrame = 0;
         R.bContactValid = false;
-        ReleaseTarget(R.GIRawTex, R.GIRawSurf);
-        ReleaseTarget(R.GIDenoisedTex, R.GIDenoisedSurf);
-        ReleaseTarget(R.GIFullTex, R.GIFullSurf);
         R.GIResult = nullptr;
-        R.nGIAccumFrame = R.nGIResultFrame = 0;
+        R.nGIResultFrame = 0;
 
         for (int i = 0; i < 2; ++i)
         {
             ReleaseTarget(R.AOAccumTex[i], R.AOAccumSurf[i]);
-            ReleaseTarget(R.ContactAccumTex[i], R.ContactAccumSurf[i]);
-            ReleaseTarget(R.GIAccumTex[i], R.GIAccumSurf[i]);
         }
         R.skinLight.Release();
         R.sceneWidth = R.sceneHeight = 0;
@@ -295,6 +288,7 @@ private:
         bDeviceLost = true;
         FusionLog::Write("PostFx", "Device", "lost, thread %lu", GetCurrentThreadId());
         PostFxResources.ReleaseTextures();
+        PostFxResources.scalarContacts.reset();
         PostFxResources.ReleaseWaterMask();
         UnbindGlassReflections();
         SAFE_RELEASE(PostFxResources.GlassParamsTex);
@@ -488,34 +482,6 @@ private:
             PostFxResources.nRTReflectionFrame = 0;
             PostFxResources.RTGlassReflectionTex = rage::CreateEmptyRenderTarget("RTGlassReflectionTex",
                 (std::max)(width / 2, 1), (std::max)(height / 2, 1), 64, aoDesc);
-
-            PostFxResources.ContactRawTex = rage::CreateEmptyRenderTarget("ContactShadowRawTex", width, height, 64, aoDesc, PostFxResources.ContactRawSurf);
-            if (PostFxResources.bContactShadowsHalfRes)
-            {
-                PostFxResources.ContactRawHalfTex = rage::CreateEmptyRenderTarget("ContactShadowRawHalfTex", width / 2, height / 2, 64, aoDesc, PostFxResources.ContactRawHalfSurf);
-            }
-            // Smoothed and accumulated at the size they are marched at, brought up to full size last
-            const int contactWidth = PostFxResources.bContactShadowsHalfRes ? width / 2 : width;
-            const int contactHeight = PostFxResources.bContactShadowsHalfRes ? height / 2 : height;
-            PostFxResources.ContactTex = rage::CreateEmptyRenderTarget("ContactShadowTex", contactWidth, contactHeight, 64, aoDesc, PostFxResources.ContactSurf);
-            if (PostFxResources.fContactTemporalBlend > 0.0f)
-            {
-                static const char* names[2] = { "ContactShadowAccumTex0", "ContactShadowAccumTex1" };
-                for (int i = 0; i < 2; ++i)
-                    PostFxResources.ContactAccumTex[i] = rage::CreateEmptyRenderTarget(names[i], contactWidth, contactHeight, 64, aoDesc, PostFxResources.ContactAccumSurf[i]);
-            }
-
-            {
-                auto create = [&](rage::grcRenderTargetPC*& rt, IDirect3DSurface9*& surf, const char* name)
-                {
-                    rt = rage::CreateEmptyRenderTarget(name, width / 2, height / 2, 64, aoDesc, surf);
-                };
-                create(PostFxResources.GIRawTex, PostFxResources.GIRawSurf, "GIRawTex");
-                create(PostFxResources.GIDenoisedTex, PostFxResources.GIDenoisedSurf, "GIDenoisedTex");
-                create(PostFxResources.GIAccumTex[0], PostFxResources.GIAccumSurf[0], "GIAccumTex0");
-                create(PostFxResources.GIAccumTex[1], PostFxResources.GIAccumSurf[1], "GIAccumTex1");
-                PostFxResources.GIFullTex = rage::CreateEmptyRenderTarget("GIFullTex", width, height, 64, aoDesc, PostFxResources.GIFullSurf);
-            }
 
             // Clear only the new surfaces. A device Clear would also hit
             // any other bound colour targets and reset the game viewport.
@@ -1942,6 +1908,14 @@ private:
                 const auto grid = work.layout.size[PostFxResource::ReflectionLayout::Trace];
                 log.Printf("SSR intermediates %ux%u, %.2f MiB allocated, retry %d, history frame %u, DXR guide frame %u\n",
                     grid.width, grid.height, double(work.Bytes()) / (1024 * 1024), int(work.failedAt != 0), work.historyFrame, work.guideFrame);
+                auto lightingTargets = [&](const char* name, const auto& group) {
+                    const auto grid = group.layout.size[PostFxResource::LightingLayout::Raw];
+                    log.Printf("%s %ux%u %s, %.2f MiB allocated, retry %d, history frame %u\n", name, grid.width, grid.height,
+                        !grid.width ? "off" : grid.format == PostFxResource::ScreenFormat::R16F ? "R16F" : "RGBA16F",
+                        double(group.Bytes()) / (1024 * 1024), int(group.failedAt != 0), group.historyFrame);
+                };
+                lightingTargets("Contact shadows", R.contactWork);
+                lightingTargets("Indirect light", R.giWork);
                 log.Printf("Screen clouds %ux%u, %.2f MiB allocated, retry %d, history frame %u\n", R.screenClouds.width, R.screenClouds.height,
                     double(R.screenClouds.Bytes()) / (1024 * 1024), int(R.screenClouds.failedAt != 0), R.nCloudAccumFrame);
                 log.Printf("Skin scattering %ux%u, %.2f MiB allocated, retry %d\n", R.skinLight.width, R.skinLight.height,
@@ -2467,16 +2441,23 @@ private:
         ProfilerMark(pDevice, kProfSSR, true);
         RenderScreenSpaceReflections();
         ProfilerMark(pDevice, kProfSSR, false);
+        const auto indirect = PrepareIndirectLight(pDevice);
         ProfilerMark(pDevice, kProfContact, true);
-        RenderContactShadows();
+        RenderContactShadows(indirect == IndirectPass::Fused);
         ProfilerMark(pDevice, kProfContact, false);
-        ProfilerMark(pDevice, kProfGI, true);
-        RenderIndirectLight();
-        ProfilerMark(pDevice, kProfGI, false);
-        // FusedLightingPasses: contact shadows the indirect light's passes did not take
-        ProfilerMark(pDevice, kProfContact, true);
-        FinishContactShadows();
-        ProfilerMark(pDevice, kProfContact, false);
+        if (indirect != IndirectPass::Skip)
+        {
+            ProfilerMark(pDevice, kProfGI, true);
+            RenderIndirectLight(pDevice);
+            ProfilerMark(pDevice, kProfGI, false);
+        }
+        if (PostFxResources.ContactPending)
+        {
+            // Complete contacts separately after a failed fused draw.
+            ProfilerMark(pDevice, kProfContact, true);
+            FinishContactShadows();
+            ProfilerMark(pDevice, kProfContact, false);
+        }
         // deferred_lighting draws after this; BindSSRTexture bound last frame's results.
         if (pDevice)
         {

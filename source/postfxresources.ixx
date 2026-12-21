@@ -464,7 +464,7 @@ public:
     float fContactShadowLength = 0.3f;
     float fContactShadowThickness = 0.15f;
     // Screen space indirect light (SSGI_PS in SSR.fx), at half resolution: marched into
-    // GIRawTex, smoothed into GIDenoisedTex, accumulated over frames into one of GIAccumTex, and
+    // a raw target, smoothed, accumulated over frames and
     // bound to s8 for deferred_lighting (shaders/patches/deferred_lighting_ssgi.patch), which
     // adds it to its ambient term. While it is off s8 gets a black texture, so the sampler never
     // shows the lighting whatever another shader left there.
@@ -483,17 +483,7 @@ public:
     float fGITemporalBlend = 0.9f;
     int nGIRays = 4;
     int nGISteps = 8;
-    rage::grcRenderTargetPC* GIRawTex = nullptr;
-    IDirect3DSurface9* GIRawSurf = nullptr;
-    rage::grcRenderTargetPC* GIDenoisedTex = nullptr;
-    IDirect3DSurface9* GIDenoisedSurf = nullptr;
-    rage::grcRenderTargetPC* GIAccumTex[2] = {};
-    IDirect3DSurface9* GIAccumSurf[2] = {};
-    // The accumulation brought to full resolution with the depth in mind (GIUpsample_PS).
-    rage::grcRenderTargetPC* GIFullTex = nullptr;
-    IDirect3DSurface9* GIFullSurf = nullptr;
-    int nGIAccumIndex = 0;
-    uint32_t nGIAccumFrame = 0;     // FrameHistory::Frame() of GIAccumTex[nGIAccumIndex], 0 if none
+    ScreenTargets<LightingLayout> giWork;
     // What deferred_lighting gets this frame, null while there is none.
     IDirect3DTexture9* GIResult = nullptr;
     uint32_t nGIResultFrame = 0; // Lighting can use a fresh result without temporal accumulation.
@@ -1012,8 +1002,8 @@ public:
     bool bContactShadowsMoon = true; // ContactShadowsMoon
     float fContactShadowIntensity = 1.0f;
     bool bContactShadowStepJitter = true;
-    // ContactShadowsHalfResolution: the march runs at half size into ContactRawHalfTex and
-    // ContactUpsample_PS brings it to full size, weighing by depth, before the smoothing.
+    // ContactShadowsHalfResolution: the march runs at half size and
+    // ContactUpsample_PS brings it to full size after smoothing and accumulation.
     bool bContactShadowsHalfRes = true;
     // FusedLightingPasses: indirect light and contact shadows, both marched at half size, smoothed, accumulated and
     // brought up to full size by three passes for both (two targets each) instead of three each
@@ -1230,22 +1220,11 @@ public:
     // sending them with a step of the camera.
     bool bFillLights = false;
     float fFillLightsMinRadius = 30.0f;
-    rage::grcRenderTargetPC* ContactRawTex = nullptr;
-    IDirect3DSurface9* ContactRawSurf = nullptr;
-    rage::grcRenderTargetPC* ContactRawHalfTex = nullptr;
-    IDirect3DSurface9* ContactRawHalfSurf = nullptr;
-    rage::grcRenderTargetPC* ContactTex = nullptr;
-    IDirect3DSurface9* ContactSurf = nullptr;
-    // Accumulation over frames (ContactTemporal_PS in SSR.fx): each frame blends the smoothed
-    // contact shadows with the previous accumulation into the other target of the pair, and
-    // moves every pixel's step offset on. ContactShadowsTemporal is the share of the history
-    // kept, 0 turns it off.
-    rage::grcRenderTargetPC* ContactAccumTex[2] = {};
-    IDirect3DSurface9* ContactAccumSurf[2] = {};
-    int nContactAccumIndex = 0;
-    uint32_t nContactAccumFrame = 0;    // FrameHistory::Frame() of ContactAccumTex[nContactAccumIndex], 0 if none
+    ScreenTargets<LightingLayout> contactWork;
+    // Checked once per device. The fused pass also writes RGBA16F.
+    std::optional<bool> scalarContacts;
     float fContactTemporalBlend = 0.8f;
-    // What deferred_lighting gets on s9: ContactTex, or the accumulation.
+    // The occlusion that deferred lighting reads on s9.
     IDirect3DTexture9* ContactResult = nullptr;
     // FusedLightingPasses: contact shadows marched at half size and left for the indirect light's passes to smooth,
     // accumulate and bring up to full size along with its own (RenderIndirectLight), or FinishContactShadows when
@@ -2292,6 +2271,7 @@ public:
             IniInt("NIGHTSHADOWS", "FillerBodyShadowsMax", &PostFxResource::nFillerBodyShadowsMax, 4, 1, 64),
             IniFloat("NIGHTSHADOWS", "PlayerMeshShadowSoftness", &PostFxResource::fPlayerMeshShadowSoftness, 1.5f, 0.25f, 8.0f),
             IniFlag("NIGHTSHADOWS", "ShapeGroups", &PostFxResource::bShapeGroups, 1),
+            IniFlag("PERFORMANCE", "ContactShadowsHalfResolution", &PostFxResource::bContactShadowsHalfRes, 1),
             IniFlag("PERFORMANCE", "FusedLightingPasses", &PostFxResource::bFusedLightingPasses, 1),
             IniFlag("PERFORMANCE", "DepthBoundsLights", &PostFxResource::bDepthBoundsLights, 1),
             IniFlag("PERFORMANCE", "LightEarlyOut", &PostFxResource::bLightEarlyOut, 1),
@@ -2475,7 +2455,6 @@ public:
             IniFlag("POSTFX", "EnablePreAlphaDepth", &PostFxResource::bEnablePreAlphaDepth, 1),
             IniInt("REFLECTIONS", "SSRSteps", &PostFxResource::nSSRSteps, 32, 4, 128),
             IniInt("REFLECTIONS", "SSRRefineSteps", &PostFxResource::nSSRRefineSteps, 8, 0, 16),
-            IniFlag("PERFORMANCE", "ContactShadowsHalfResolution", &PostFxResource::bContactShadowsHalfRes, 1),
             IniInt("LIGHTING", "IndirectLightRays", &PostFxResource::nGIRays, 4, 1, 16),
             IniInt("LIGHTING", "IndirectLightSteps", &PostFxResource::nGISteps, 8, 2, 32),
             IniFlag("LIGHTING", "VolumetricLightHeadlightShadow", &PostFxResource::bVolumetricLightHeadlightShadow, 0),
