@@ -758,7 +758,6 @@ namespace DxrReflections
                 // Classify stamps every tiled frame, even at zero pressure.
                 // Starting age tracking no longer invalidates all histories.
                 const bool reuse = (cb.flags & Protocol::ReflectionFlags::Adaptive) || cb.budgetPressure > 0;
-                auto quantize = [](float x) { return std::isfinite(x) ? uint32_t(int(std::clamp(x, -10000.f, 10000.f) * 32.f)) : 0u; };
                 cb.qualityFlags = frame->Fx.Paint.DisabledQuality;
                 const bool wantMaterials = lighting && surfaceLighting &&
                     !(disabled & Protocol::PerfDisable::ReceiverMaterials);
@@ -802,11 +801,11 @@ namespace DxrReflections
                 }
                 if (cb.qualityFlags != lastQualityFlags || useMaterials != lastReceiverMaterials)
                     cb.flags &= ~F::HistoryValid;
-                cb.cacheEpoch = cb.qualityFlags * 0x9e3779b9u ^ quantize(cb.sunIntensity) ^ (quantize(cb.ambientScale) << 16);
+                cb.cacheEpoch = cb.qualityFlags * 0x9e3779b9u ^ QuantizeLighting(cb.sunIntensity) ^ (QuantizeLighting(cb.ambientScale) << 16);
                 for (int i = 0; i < 3; ++i)
-                    cb.cacheEpoch = cb.cacheEpoch * 16777619u + quantize(cb.sunDirection[i]) +
-                        257u * quantize(cb.sunColor[i]) + 65537u * quantize(cb.ambientColor[i]);
-                cb.cacheEpoch = cb.cacheEpoch * 16777619u + quantize(cb.wetness) + 257u * quantize(frame->NightEmission);
+                    cb.cacheEpoch = cb.cacheEpoch * 16777619u + QuantizeLighting(cb.sunDirection[i]) +
+                        257u * QuantizeLighting(cb.sunColor[i]) + 65537u * QuantizeLighting(cb.ambientColor[i]);
+                cb.cacheEpoch = cb.cacheEpoch * 16777619u + QuantizeLighting(cb.wetness) + 257u * QuantizeLighting(frame->NightEmission);
                 if (reuse && cb.cacheEpoch == lastLightingEpoch) cb.flags |= 1u << 31;
                 if (!diffuse) cb.flags &= ~Protocol::ReflectionFlags::HasDiffuse;
                 if (scene.HasEmissive())
@@ -866,13 +865,17 @@ namespace DxrReflections
                         // Native fill lights store the original window index.
                         if (!scene.HasTexture(w.TextureSlot)) continue;
                         cb.windows[j] = w;
+                        const uint32_t windowKey = hashLighting || traceWater ? WindowCellKey(w) : 0u;
                         auto edge = [&](int axis, float sign) {
                             const float radius = std::abs(w.Axis[axis]) + 8.0f;
                             return int(std::floor((w.Center[axis] + sign*radius - cb.gridOrigin[axis]) / 24.0f));
                         };
                         for (int y = (std::max)(0, edge(1,-1)); y <= (std::min)(15, edge(1,1)); ++y)
                             for (int x = (std::max)(0, edge(0,-1)); x <= (std::min)(15, edge(0,1)); ++x)
+                            {
                                 cb.windowMasks[y*16+x] |= 1u << j;
+                                cb.cellKeys[y*16+x] += windowKey;
+                            }
                     }
                 }
                 if ((cb.flags & F::Emissive) && scene.HasEmissive())
@@ -1019,12 +1022,7 @@ namespace DxrReflections
                     if (x1 < x0 || y1 < y0) continue;
                     const float cx = l.Position[0] - cb.gridOrigin[0] - 12.f;
                     const float cy = l.Position[1] - cb.gridOrigin[1] - 12.f;
-                    uint32_t lightKey = quantize(l.InverseRadius) ^ (l.Flags & ~Protocol::LightFlags::VolumeMask) ^ (quantize(l.HalfSpacing)*0x9e3779b9u) ^
-                        (quantize(l.InnerCos) << 8) ^ (quantize(l.OuterCos) << 16);
-                    if (hashLighting || traceWater)
-                        for (int j = 0; j < 3; ++j)
-                            lightKey = lightKey * 16777619u + quantize(l.Position[j]) + quantize(l.Color[j]) * 257u +
-                                quantize(l.Direction[j]) * 65537u;
+                    const uint32_t lightKey = hashLighting || traceWater ? LightCellKey(l) : 0u;
                     for (int y = y0; y <= y1; ++y)
                         for (int x = x0; x <= x1; ++x)
                         {
@@ -1034,7 +1032,7 @@ namespace DxrReflections
                             cb.windowMasks[index] |= fogSlabs;
                             if (l.Flags & Protocol::LightFlags::Emergency)
                                 cb.windowMasks[index] |= 1u << (16u + i / 32u);
-                            if (hashLighting || traceWater) cb.cellKeys[index] += lightKey * 0x85ebca6bu;
+                            cb.cellKeys[index] += lightKey;
                         }
                 }
                 if (lampCount > 64)

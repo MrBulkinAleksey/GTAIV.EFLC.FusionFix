@@ -3711,6 +3711,39 @@ TEST(scene_paired_spots_share_native_power_and_skip_dark_apertures)
     }
 }
 
+TEST(scene_light_cell_keys_track_shape_and_window_emission)
+{
+    using DxrReflections::LightCellKey;
+    using DxrReflections::WindowCellKey;
+    namespace F = RS::LightFlags;
+    RS::Light lamp{};
+    lamp.InverseRadius = 1.f/40.f;
+    const auto nearKey = LightCellKey(lamp);
+    lamp.InverseRadius = 1.f/80.f;
+    const auto farKey = LightCellKey(lamp);
+    CHECK(nearKey != farKey);
+    lamp.Flags |= F::Volume(0.5f,1.f);
+    lamp.Pad[1] = 3.f;
+    CHECK(LightCellKey(lamp) == farKey);
+    lamp.Flags = F::Window | F::Fill;
+    lamp.Pad[0] = 0.1f;
+    const auto low = LightCellKey(lamp);
+    lamp.Pad[0] = 0.15f;
+    CHECK(LightCellKey(lamp) != low);
+    const auto linked = LightCellKey(lamp);
+    lamp.Pad[1] = 0.f;
+    CHECK(LightCellKey(lamp) != linked);
+
+    RS::WindowEmitter pane{};
+    pane.TextureSlot = 1;
+    const auto dark = WindowCellKey(pane);
+    pane.Strength = 1.f;
+    CHECK(WindowCellKey(pane) != dark);
+    const auto lit = WindowCellKey(pane);
+    pane.AcrossUV = 0x3c00u;
+    CHECK(WindowCellKey(pane) != lit);
+}
+
 TEST(scene_light_mask_bounds_preserve_spot_pairs_and_reject_unlit_corners)
 {
     using DxrReflections::LightBounds;

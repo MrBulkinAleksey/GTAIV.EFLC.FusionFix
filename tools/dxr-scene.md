@@ -465,6 +465,8 @@ With Physical Sky active, check the horizon, sunset tint, cloud highlights and f
 
 Pan across the edge of a reflected matte facade at 20–35 m and beyond 35 m. Partial coverage in the screen irradiance cache keeps the same weight when a triangle or distant lighting entry becomes available or expires. The cached local estimate excludes the screen contribution.
 
+With a fixed camera, change a lamp radius from 40 to 80 m. Cells covered by both radii must refresh even if the light list stays identical. Changing only volumetric scattering leaves the surface key intact. Repeat with a window fill and an unpaired emissive window. Changes to pane height, emission strength or UV mapping must refresh affected cells.
+
 The triangle cache reserves 2 MiB for static matte hits. It keys samples by triangle, material, world cell, view, normal and local light state. Road entries expire after three frames and other entries after ten. The GPU can remove storefront-only and emission-only records from the main TLAS when dedicated lists cover them and at least 128 records and 1/16 of the list can be removed. The CPU still provides exact sizes. Main compaction uses an additional 1 MiB of descriptor storage. Tile coverage takes eight bytes per 8 × 8 tile.
 
 The producer sends a dynamic prefix and a static range. The helper keeps a separate physical order. When actor counts change, it first probes the shifted static index and checks the mesh, owner and position key. It fills holes from upload-only placements and missing BLAS with live descriptors from the end. The descriptor and shader metadata use the same dense ID. The next packet still matches against the original permutation. A prefix-only update requires a dense dynamic range.

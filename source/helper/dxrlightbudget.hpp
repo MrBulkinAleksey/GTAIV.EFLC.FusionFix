@@ -4,6 +4,7 @@
 #include "dxrflags.hlsli"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -98,6 +99,43 @@ namespace DxrReflections
             if (pane.TextureSlot && pane.Strength > 0.f) return true;
         }
         return false;
+    }
+
+    inline uint32_t QuantizeLighting(float value)
+    {
+        return std::isfinite(value) ? uint32_t(int(std::clamp(value,-10000.f,10000.f)*32.f)) : 0u;
+    }
+
+    // Match LightHistory for shape changes. Quantizing inverse metres at
+    // 1/32 would give every light beyond 32 m the same radius code.
+    inline uint32_t LightCellKey(const RenderScene::Light& light)
+    {
+        namespace F = RenderScene::LightFlags;
+        uint32_t key = light.Flags & ~F::VolumeMask;
+        auto mix = [&](float value) { key = (key ^ std::bit_cast<uint32_t>(value)) * 16777619u; };
+        mix(light.InverseRadius);
+        mix(light.HalfSpacing);
+        mix(light.InnerCos);
+        mix(light.OuterCos);
+        if (light.Flags & F::Window)
+        {
+            mix(light.Pad[0]); // vertical half-height
+            mix(light.Pad[1]); // associated pane, zero for shadow only
+        }
+        for (int j = 0; j < 3; ++j)
+            key = key * 16777619u + QuantizeLighting(light.Position[j]) + QuantizeLighting(light.Color[j]) * 257u +
+                QuantizeLighting(light.Direction[j]) * 65537u;
+        return (key ^ (key >> 16u)) * 0x85ebca6bu;
+    }
+
+    // A window can emit independently of any matching native fill. Include
+    // its geometry, intensity and texture mapping only in the cells it covers.
+    inline uint32_t WindowCellKey(const RenderScene::WindowEmitter& window)
+    {
+        uint32_t key = 2166136261u;
+        for (uint32_t word : std::bit_cast<std::array<uint32_t,12>>(window))
+            key = (key ^ word) * 16777619u;
+        return key ^ (key >> 16u);
     }
 
     // Spots and ordinary point fills use max(1.5 * (1 - d^2/r^2)^2 - 0.5, 0).
