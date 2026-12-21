@@ -17,6 +17,8 @@ module;
 #include <chrono>
 #include <filesystem>
 #include <vector>
+#include <type_traits>
+#include <string_view>
 #include <unordered_map>
 #include "FusionLog.hpp"
 #include "renderer/screen_targets.hpp"
@@ -1547,233 +1549,94 @@ public:
         return hr;
     }
 
-    bool loadShaders(LPDIRECT3DDEVICE9 pDevice, HMODULE hm)
+    void loadShaders(LPDIRECT3DDEVICE9 pDevice, HMODULE hm)
     {
-        ID3DXBuffer* bf1 = nullptr;
-        ID3DXBuffer* bf2 = nullptr;
-        ID3DXConstantTable* ppConstantTable = nullptr;
-
-        // Lambda helper to load compiled shader bytecode from resource
-        auto loadCompiledShader = [&](int resourceID, auto& shader) -> bool
+        // The first world frame can run behind an exclusive fullscreen
+        // window. Record diagnostics without blocking it on a modal dialog.
+        auto logFailure = [](const char* name, HRESULT hr, ID3DXBuffer* errors)
         {
-            HRSRC hRes = FindResourceW(hm, MAKEINTRESOURCEW(resourceID), RT_RCDATA);
-            if (!hRes) return false;
-            HGLOBAL hGlob = LoadResource(hm, hRes);
-            if (!hGlob) return false;
-            void* buffer = LockResource(hGlob);
-            if (!buffer) return false;
-            using ShaderType = std::remove_reference_t<decltype(shader)>;
-            if constexpr (std::is_same_v<ShaderType, IDirect3DPixelShader9*>)
-            {
-                return pDevice->CreatePixelShader((DWORD*)buffer, &shader) == S_OK && shader;
-            }
-            else if constexpr (std::is_same_v<ShaderType, IDirect3DVertexShader9*>)
-            {
-                return pDevice->CreateVertexShader((DWORD*)buffer, &shader) == S_OK && shader;
-            }
-            return false;
+            FusionLog::Write("PostFx", "Shaders", "%s unavailable (0x%08lX)", name, static_cast<unsigned long>(hr));
+            if (!errors || !errors->GetBufferPointer()) return;
+            std::string_view text(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
+            if (!text.empty() && text.back() == '\0') text.remove_suffix(1);
+            FusionLog::WriteText("PostFx", name, text);
         };
 
-        //asm
-        if (!dof_blur_ps)
+        // Prefer embedded bytecode. HLSL fallbacks and assembly resources
+        // share creation, diagnostics and cleanup. No constant table is used.
+        auto loadShader = [&](auto& shader, int sourceId, const char* name, int binaryId = 0)
         {
-            if (D3DXAssembleShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_dof_blur_ps), NULL, NULL, 0, &bf1, &bf2) == S_OK)
+            if (shader) return;
+            constexpr bool vertex = std::is_same_v<std::remove_reference_t<decltype(shader)>, IDirect3DVertexShader9*>;
+            auto create = [&](const DWORD* bytes)
             {
-                if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &dof_blur_ps) != S_OK || !dof_blur_ps)
-                    SAFE_RELEASE(dof_blur_ps);
-            }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-        }
-
-        if (!dof_coc_ps)
-        {
-            if (D3DXAssembleShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_dof_coc_ps), NULL, NULL, 0, &bf1, &bf2) == S_OK)
+                if constexpr (vertex) return pDevice->CreateVertexShader(bytes, &shader);
+                else return pDevice->CreatePixelShader(bytes, &shader);
+            };
+            if (binaryId)
             {
-                if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &dof_coc_ps) != S_OK || !dof_coc_ps)
-                    SAFE_RELEASE(dof_coc_ps);
+                HRSRC info = FindResourceW(hm, MAKEINTRESOURCEW(binaryId), RT_RCDATA);
+                HGLOBAL data = info ? LoadResource(hm, info) : nullptr;
+                const auto* bytes = data ? static_cast<const DWORD*>(LockResource(data)) : nullptr;
+                if (bytes && create(bytes) == S_OK && shader) return;
+                SAFE_RELEASE(shader);
             }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-        }
-
-        if (!depth_of_field_tent_ps)
-        {
-            if (D3DXAssembleShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_depth_of_field_tent_ps), NULL, NULL, 0, &bf1, &bf2) == S_OK)
+            ID3DXBuffer* code = nullptr;
+            ID3DXBuffer* errors = nullptr;
+            auto id = MAKEINTRESOURCEW(sourceId);
+            HRESULT hr = binaryId
+                ? D3DXCompileShaderFromResourceW(hm, id, nullptr, nullptr, name, vertex ? "vs_3_0" : "ps_3_0",
+                                                 0, &code, &errors, nullptr)
+                : D3DXAssembleShaderFromResourceW(hm, id, nullptr, nullptr, 0, &code, &errors);
+            if (hr == S_OK && code)
+                hr = create(static_cast<const DWORD*>(code->GetBufferPointer()));
+            if (hr != S_OK || !shader)
             {
-                if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &depth_of_field_tent_ps) != S_OK || !depth_of_field_tent_ps)
-                    SAFE_RELEASE(depth_of_field_tent_ps);
+                SAFE_RELEASE(shader);
+                logFailure(name, hr == S_OK ? E_FAIL : hr, errors);
             }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-        }
-
-        if (!stipple_filter_ps)
-        {
-            if (D3DXAssembleShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_stipple_filter_ps), NULL, NULL, 0, &bf1, &bf2) == S_OK)
-            {
-                if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &stipple_filter_ps) != S_OK || !stipple_filter_ps)
-                    SAFE_RELEASE(stipple_filter_ps);
-            }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-        }
-
-        //hlsl: the bytecode fxc made at build time from the same source (premake5.lua), compiled here only if it is missing
-        if (!SSDraw_PS && !loadCompiledShader(IDR_SSDraw_PS_compiled, SSDraw_PS))
-        {
-            if (D3DXCompileShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_SunShafts_PS), NULL, NULL, "SSDraw", "ps_3_0", 0, &bf1, &bf2, &ppConstantTable) == S_OK)
-            {
-                if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &SSDraw_PS) != S_OK || !SSDraw_PS)
-                    SAFE_RELEASE(SSDraw_PS);
-            }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-            SAFE_RELEASE(ppConstantTable);
-        }
-
-        if (!SSPrepass_PS && !loadCompiledShader(IDR_SSPrepass_PS_compiled, SSPrepass_PS))
-        {
-            if (D3DXCompileShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_SunShafts_PS), NULL, NULL, "SSPrepass", "ps_3_0", 0, &bf1, &bf2, &ppConstantTable) == S_OK)
-            {
-                if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &SSPrepass_PS) != S_OK || !SSPrepass_PS)
-                    SAFE_RELEASE(SSPrepass_PS);
-            }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-            SAFE_RELEASE(ppConstantTable);
-        }
-
-        if (!SSAdd_PS && !loadCompiledShader(IDR_SSAdd_PS_compiled, SSAdd_PS))
-        {
-            if (D3DXCompileShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_SunShafts_PS), NULL, NULL, "SSAdd", "ps_3_0", 0, &bf1, &bf2, &ppConstantTable) == S_OK)
-            {
-                if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &SSAdd_PS) != S_OK || !SSAdd_PS)
-                    SAFE_RELEASE(SSAdd_PS);
-            }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-            SAFE_RELEASE(ppConstantTable);
-        }
-
-        if (!FxaaPS && !loadCompiledShader(IDR_FxaaPS_compiled, FxaaPS))
-        {
-            if (D3DXCompileShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_FXAA), NULL, NULL, "ApplyFXAA", "ps_3_0", 0, &bf1, &bf2, &ppConstantTable) == S_OK)
-            {
-                if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &FxaaPS) != S_OK || !FxaaPS)
-                    SAFE_RELEASE(FxaaPS);
-            }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-            SAFE_RELEASE(ppConstantTable);
-        }
-
-        auto loadCas = [&](int id, const char* entry, IDirect3DPixelShader9*& shader)
-        {
-            if (shader || loadCompiledShader(id, shader)) return;
-            if (D3DXCompileShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_CAS), NULL, NULL, entry, "ps_3_0", 0,
-                &bf1, &bf2, &ppConstantTable) == S_OK)
-            {
-                if (FAILED(pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &shader)))
-                    SAFE_RELEASE(shader);
-            }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-            SAFE_RELEASE(ppConstantTable);
+            SAFE_RELEASE(code);
+            SAFE_RELEASE(errors);
         };
-        loadCas(IDR_CAS_PS_compiled, "ApplyCAS", CAS_PS);
-        loadCas(IDR_CASMasked_PS_compiled, "ApplyCASMasked", CASMasked_PS);
-        loadCas(IDR_CASRendered_PS_compiled, "ApplyCASRendered", CASRendered_PS);
 
-        if (!SMAA_EdgeDetection && !loadCompiledShader(IDR_SMAA_EdgeDetection_compiled, SMAA_EdgeDetection))
-        {
-            if (D3DXCompileShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_SMAA), NULL, NULL, "DX9_SMAALumaEdgeDetectionPS", "ps_3_0", 0, &bf1, &bf2, &ppConstantTable) == S_OK)
-            {
-                if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &SMAA_EdgeDetection) != S_OK || !SMAA_EdgeDetection)
-                    SAFE_RELEASE(SMAA_EdgeDetection);
-            }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-            SAFE_RELEASE(ppConstantTable);
-        }
+        loadShader(dof_blur_ps, IDR_dof_blur_ps, "dof_blur_ps");
+        loadShader(dof_coc_ps, IDR_dof_coc_ps, "dof_coc_ps");
+        loadShader(depth_of_field_tent_ps, IDR_depth_of_field_tent_ps, "depth_of_field_tent_ps");
+        loadShader(stipple_filter_ps, IDR_stipple_filter_ps, "stipple_filter_ps");
+        loadShader(SSDraw_PS, IDR_SunShafts_PS, "SSDraw", IDR_SSDraw_PS_compiled);
+        loadShader(SSPrepass_PS, IDR_SunShafts_PS, "SSPrepass", IDR_SSPrepass_PS_compiled);
+        loadShader(SSAdd_PS, IDR_SunShafts_PS, "SSAdd", IDR_SSAdd_PS_compiled);
+        loadShader(FxaaPS, IDR_FXAA, "ApplyFXAA", IDR_FxaaPS_compiled);
+        loadShader(CAS_PS, IDR_CAS, "ApplyCAS", IDR_CAS_PS_compiled);
+        loadShader(CASMasked_PS, IDR_CAS, "ApplyCASMasked", IDR_CASMasked_PS_compiled);
+        loadShader(CASRendered_PS, IDR_CAS, "ApplyCASRendered", IDR_CASRendered_PS_compiled);
+        loadShader(SMAA_EdgeDetection, IDR_SMAA, "DX9_SMAALumaEdgeDetectionPS", IDR_SMAA_EdgeDetection_compiled);
+        loadShader(SMAA_BlendingWeightsCalculation, IDR_SMAA, "DX9_SMAABlendingWeightCalculationPS", IDR_SMAA_BlendingWeightsCalculation_compiled);
+        loadShader(SMAA_NeighborhoodBlending, IDR_SMAA, "DX9_SMAANeighborhoodBlendingPS", IDR_SMAA_NeighborhoodBlending_compiled);
+        loadShader(SMAA_EdgeDetectionVS, IDR_SMAA, "DX9_SMAAEdgeDetectionVS", IDR_SMAA_EdgeDetectionVS_compiled);
+        loadShader(SMAA_BlendingWeightsCalculationVS, IDR_SMAA, "DX9_SMAABlendingWeightCalculationVS", IDR_SMAA_BlendingWeightsCalculationVS_compiled);
+        loadShader(SMAA_NeighborhoodBlendingVS, IDR_SMAA, "DX9_SMAANeighborhoodBlendingVS", IDR_SMAA_NeighborhoodBlendingVS_compiled);
+        loadShader(Blit_PS, IDR_Blit_PS, "Blit_PS");
 
-        if (!SMAA_BlendingWeightsCalculation && !loadCompiledShader(IDR_SMAA_BlendingWeightsCalculation_compiled, SMAA_BlendingWeightsCalculation))
+        auto loadEffect = [&](ID3DXEffect*& effect, int id, const char* name, const D3DXMACRO* defines = nullptr)
         {
-            if (D3DXCompileShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_SMAA), NULL, NULL, "DX9_SMAABlendingWeightCalculationPS", "ps_3_0", 0, &bf1, &bf2, &ppConstantTable) == S_OK)
+            ID3DXBuffer* errors = nullptr;
+            HRESULT hr = CreateEffectCached(pDevice, hm, id, name, defines, &effect, &errors);
+            if (hr == S_OK && !effect) hr = E_FAIL;
+            if (hr != S_OK)
             {
-                if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &SMAA_BlendingWeightsCalculation) != S_OK || !SMAA_BlendingWeightsCalculation)
-                    SAFE_RELEASE(SMAA_BlendingWeightsCalculation);
+                SAFE_RELEASE(effect);
+                logFailure(name, hr, errors);
             }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-            SAFE_RELEASE(ppConstantTable);
-        }
-
-        if (!SMAA_NeighborhoodBlending && !loadCompiledShader(IDR_SMAA_NeighborhoodBlending_compiled, SMAA_NeighborhoodBlending))
-        {
-            if (D3DXCompileShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_SMAA), NULL, NULL, "DX9_SMAANeighborhoodBlendingPS", "ps_3_0", 0, &bf1, &bf2, &ppConstantTable) == S_OK)
-            {
-                if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &SMAA_NeighborhoodBlending) != S_OK || !SMAA_NeighborhoodBlending)
-                    SAFE_RELEASE(SMAA_NeighborhoodBlending);
-            }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-            SAFE_RELEASE(ppConstantTable);
-        }
-
-        if (!SMAA_EdgeDetectionVS && !loadCompiledShader(IDR_SMAA_EdgeDetectionVS_compiled, SMAA_EdgeDetectionVS))
-        {
-            if (D3DXCompileShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_SMAA), NULL, NULL, "DX9_SMAAEdgeDetectionVS", "vs_3_0", 0, &bf1, &bf2, &ppConstantTable) == S_OK)
-            {
-                if (pDevice->CreateVertexShader((DWORD*)bf1->GetBufferPointer(), &SMAA_EdgeDetectionVS) != S_OK || !SMAA_EdgeDetectionVS)
-                    SAFE_RELEASE(SMAA_EdgeDetectionVS);
-            }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-            SAFE_RELEASE(ppConstantTable);
-        }
-
-        if (!SMAA_BlendingWeightsCalculationVS && !loadCompiledShader(IDR_SMAA_BlendingWeightsCalculationVS_compiled, SMAA_BlendingWeightsCalculationVS))
-        {
-            if (D3DXCompileShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_SMAA), NULL, NULL, "DX9_SMAABlendingWeightCalculationVS", "vs_3_0", 0, &bf1, &bf2, &ppConstantTable) == S_OK)
-            {
-                if (pDevice->CreateVertexShader((DWORD*)bf1->GetBufferPointer(), &SMAA_BlendingWeightsCalculationVS) != S_OK || !SMAA_BlendingWeightsCalculationVS)
-                    SAFE_RELEASE(SMAA_BlendingWeightsCalculationVS);
-            }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-            SAFE_RELEASE(ppConstantTable);
-        }
-
-        if (!SMAA_NeighborhoodBlendingVS && !loadCompiledShader(IDR_SMAA_NeighborhoodBlendingVS_compiled, SMAA_NeighborhoodBlendingVS))
-        {
-            if (D3DXCompileShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_SMAA), NULL, NULL, "DX9_SMAANeighborhoodBlendingVS", "vs_3_0", 0, &bf1, &bf2, &ppConstantTable) == S_OK)
-            {
-                if (pDevice->CreateVertexShader((DWORD*)bf1->GetBufferPointer(), &SMAA_NeighborhoodBlendingVS) != S_OK || !SMAA_NeighborhoodBlendingVS)
-                    SAFE_RELEASE(SMAA_NeighborhoodBlendingVS);
-            }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-            SAFE_RELEASE(ppConstantTable);
-        }
-
-        if (!Blit_PS)
-        {
-            if (D3DXAssembleShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_Blit_PS), NULL, NULL, 0, &bf1, &bf2) == S_OK)
-            {
-                if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &Blit_PS) != S_OK || !Blit_PS)
-                    SAFE_RELEASE(Blit_PS);
-            }
-            SAFE_RELEASE(bf1);
-            SAFE_RELEASE(bf2);
-        }
+            SAFE_RELEASE(errors);
+            return hr;
+        };
 
         // Tried once: one that does not build would ask again on every device reset
         static bool aoEffectTried = false;
         if (!AOEffect && !aoEffectTried)
         {
             aoEffectTried = true;
-            ID3DXBuffer* errors = nullptr;
             static std::string sampleCount = std::to_string((std::max)(1, nAmbientOcclusionSamples));
             static std::string logMaxOffset = std::to_string(nAmbientOcclusionLogMaxOffset);
             static std::string maxMipLevel = std::to_string(nAmbientOcclusionMaxMipLevel);
@@ -1789,12 +1652,7 @@ public:
                 {"FAR_CLIP", farClip.c_str()},
                 {} // last must be empty
             };
-            if (CreateEffectCached(rage::grcDevice::GetD3DDevice(), hm, IDR_AO_FX, "AO", defines, &AOEffect, &errors) != S_OK)
-            {
-                if (errors)
-                    MessageBoxA(nullptr, (LPCSTR)errors->GetBufferPointer(), "Error building shader!", MB_OK);
-            }
-            else
+            if (loadEffect(AOEffect, IDR_AO_FX, "AO", defines) == S_OK)
             {
                 AOEffectHandles.AOTexture2D = AOEffect->GetParameterByName(nullptr, "AOTexture2D");
                 AOEffectHandles.AOCamDepthTexture2D = AOEffect->GetParameterByName(nullptr, "AOCamDepthTexture2D");
@@ -1826,14 +1684,12 @@ public:
                 AOEffectHandles.vec2PrevMipTexel = AOEffect->GetParameterByName(nullptr, "vec2PrevMipTexel");
                 AOEffectHandles.iPreviousMip = AOEffect->GetParameterByName(nullptr, "iPreviousMip");
             }
-            SAFE_RELEASE(errors);
         }
 
         static bool ssrEffectTried = false;
         if (!SSREffect && !ssrEffectTried)
         {
             ssrEffectTried = true;
-            ID3DXBuffer* errors = nullptr;
             static std::string steps = std::to_string(nSSRSteps);
             static std::string refineSteps = std::to_string(nSSRRefineSteps);
             static std::string giRays = std::to_string(nGIRays);
@@ -1845,12 +1701,7 @@ public:
                 {"GI_STEPS", giSteps.c_str()},
                 {} // last must be empty
             };
-            if (CreateEffectCached(rage::grcDevice::GetD3DDevice(), hm, IDR_SSR_FX, "SSR", defines, &SSREffect, &errors) != S_OK)
-            {
-                if (errors)
-                    MessageBoxA(nullptr, (LPCSTR)errors->GetBufferPointer(), "Error building shader!", MB_OK);
-            }
-            else
+            if (loadEffect(SSREffect, IDR_SSR_FX, "SSR", defines) == S_OK)
             {
                 ReadSamplerStates(hm, IDR_SSR_FX, SSRSamplerStates);
                 auto& h = SSREffectHandles;
@@ -1972,7 +1823,6 @@ public:
                 h.techSkinScatterFinal = SSREffect->GetTechniqueByName("SkinScatterFinal");
                 h.techSkinDebug = SSREffect->GetTechniqueByName("SkinDebug");
             }
-            SAFE_RELEASE(errors);
         }
 
         // Like the clouds: without it the ground stays dry.
@@ -1980,15 +1830,7 @@ public:
         if (!WetGroundEffect && !wetGroundEffectTried)
         {
             wetGroundEffectTried = true;
-            ID3DXBuffer* errors = nullptr;
-            hrWetGroundEffect = CreateEffectCached(rage::grcDevice::GetD3DDevice(), hm, IDR_WETGROUND_FX, "WetGround", nullptr, &WetGroundEffect, &errors);
-            if (hrWetGroundEffect != S_OK)
-            {
-                WetGroundEffect = nullptr;
-                if (errors)
-                    MessageBoxA(nullptr, (LPCSTR)errors->GetBufferPointer(), "Error building shader!", MB_OK);
-            }
-            SAFE_RELEASE(errors);
+            hrWetGroundEffect = loadEffect(WetGroundEffect, IDR_WETGROUND_FX, "WetGround");
         }
 
         // Without it nothing is culled by occlusion.
@@ -1996,15 +1838,7 @@ public:
         if (!HiZEffect && !hiZEffectTried && Occlusion::Enabled())
         {
             hiZEffectTried = true;
-            ID3DXBuffer* errors = nullptr;
-            hrHiZEffect = CreateEffectCached(rage::grcDevice::GetD3DDevice(), hm, IDR_HIZ_FX, "HiZ", nullptr, &HiZEffect, &errors);
-            if (hrHiZEffect != S_OK)
-            {
-                HiZEffect = nullptr;
-                if (errors)
-                    MessageBoxA(nullptr, (LPCSTR)errors->GetBufferPointer(), "Error building shader!", MB_OK);
-            }
-            SAFE_RELEASE(errors);
+            hrHiZEffect = loadEffect(HiZEffect, IDR_HIZ_FX, "HiZ");
         }
 
         // Without it headlights glint only inside their beams, as the game has them.
@@ -2012,32 +1846,15 @@ public:
         if (!HeadlightGlintsEffect && !headlightGlintsEffectTried)
         {
             headlightGlintsEffectTried = true;
-            ID3DXBuffer* errors = nullptr;
-            hrHeadlightGlintsEffect = CreateEffectCached(rage::grcDevice::GetD3DDevice(), hm, IDR_HEADLIGHTGLINTS_FX, "HeadlightGlints", nullptr, &HeadlightGlintsEffect, &errors);
-            if (hrHeadlightGlintsEffect != S_OK)
-            {
-                HeadlightGlintsEffect = nullptr;
-                if (errors)
-                    MessageBoxA(nullptr, (LPCSTR)errors->GetBufferPointer(), "Error building shader!", MB_OK);
-            }
-            SAFE_RELEASE(errors);
+            hrHeadlightGlintsEffect = loadEffect(HeadlightGlintsEffect, IDR_HEADLIGHTGLINTS_FX, "HeadlightGlints");
         }
 
-        // Not in ShadersFinishedLoading: without it the sky keeps only the game's clouds. Tried once,
-        // so a build error shows one message, not one a frame.
+        // On failure the sky keeps the game's clouds.
         static bool cloudsEffectTried = false;
         if (!CloudsEffect && !cloudsEffectTried)
         {
             cloudsEffectTried = true;
-            ID3DXBuffer* errors = nullptr;
-            hrCloudsEffect = CreateEffectCached(rage::grcDevice::GetD3DDevice(), hm, IDR_CLOUDS_FX, "Clouds", nullptr, &CloudsEffect, &errors);
-            if (hrCloudsEffect != S_OK)
-            {
-                CloudsEffect = nullptr;
-                if (errors)
-                    MessageBoxA(nullptr, (LPCSTR)errors->GetBufferPointer(), "Error building shader!", MB_OK);
-            }
-            SAFE_RELEASE(errors);
+            hrCloudsEffect = loadEffect(CloudsEffect, IDR_CLOUDS_FX, "Clouds");
         }
 
         // Like the clouds': without it the sky keeps the timecycle's gradient.
@@ -2045,20 +1862,10 @@ public:
         if (!SkyEffect && !skyEffectTried)
         {
             skyEffectTried = true;
-            ID3DXBuffer* errors = nullptr;
-            hrSkyEffect = CreateEffectCached(rage::grcDevice::GetD3DDevice(), hm, IDR_SKYATMOSPHERE_FX, "SkyAtmosphere", nullptr, &SkyEffect, &errors);
-            if (hrSkyEffect != S_OK)
-            {
-                SkyEffect = nullptr;
-                if (errors)
-                    MessageBoxA(nullptr, (LPCSTR)errors->GetBufferPointer(), "Error building shader!", MB_OK);
-            }
-            SAFE_RELEASE(errors);
+            hrSkyEffect = loadEffect(SkyEffect, IDR_SKYATMOSPHERE_FX, "SkyAtmosphere");
         }
 
         TemporalAA::LoadShaders(pDevice);
-
-        return ShadersFinishedLoading();
     }
 
     IDirect3DBaseTexture9* prePostFx[PostfxTextureCount] = { 0 };
@@ -2155,19 +1962,6 @@ public:
         //    pShadowBlurTex2->Destroy();
         //    pShadowBlurTex2 = nullptr;
         //}
-    }
-
-    bool ShadersFinishedLoading()
-    {
-        if (FxaaPS && dof_blur_ps && dof_coc_ps && depth_of_field_tent_ps && stipple_filter_ps
-           && SSDraw_PS && SSPrepass_PS && SSAdd_PS
-           && SMAA_EdgeDetection && SMAA_BlendingWeightsCalculation && SMAA_NeighborhoodBlending
-           && SMAA_EdgeDetectionVS && SMAA_BlendingWeightsCalculationVS && SMAA_NeighborhoodBlendingVS
-           && Blit_PS && AOEffect)
-            // DeferredShadowGen_ps && deferred_lighting_PS1 && deferred_lighting_PS2 && SSAO_gen_ps && SSAO_blend_ps && DeferredShadowBlurH_ps && DeferredShadowBlurV_ps && DeferredShadowBlurCircle_ps
-            return true;
-
-        return false;
     }
 
     // A setting of the ini read straight into a field: a float or an integer clamped to [lo, hi], or a flag (not 0).
