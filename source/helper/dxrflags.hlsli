@@ -11,6 +11,16 @@ namespace DxrReflections
 #define DXR_SHARED
 #endif
 
+// Only these effects consume the second, short-term lighting history.
+static DXR_SHARED const DXR_UINT FlagDiffuseGI = 1u << 11;
+static DXR_SHARED const DXR_UINT FlagEmissive = 1u << 12;
+static DXR_SHARED const DXR_UINT FlagProbes = 1u << 28;
+
+DXR_SHARED bool UsesIndirectLighting(DXR_UINT flags)
+{
+    return (flags & (FlagDiffuseGI | FlagEmissive | FlagProbes)) != 0u;
+}
+
 static DXR_SHARED const DXR_UINT RasterGiSeed = 1u;
 static DXR_SHARED const DXR_UINT RasterGiReuse = 2u;
 // MatchLightingSurface returns a negative agreement for invalid depth.

@@ -512,16 +512,6 @@ namespace DxrReflections
                                 previousLighting = halfTarget();
                                 lightingSurface = halfTarget();
                                 previousSurface = halfTarget();
-                                try
-                                {
-                                    auto first = halfTarget();
-                                    fastLighting = halfTarget();
-                                    oldFastLighting.Swap(first);
-                                }
-                                catch (const std::exception& ex)
-                                {
-                                    log("DXR short lighting history unavailable: %s", ex.what());
-                                }
                             }
                             catch (const std::exception& ex)
                             {
@@ -531,7 +521,10 @@ namespace DxrReflections
                                 log("DXR lighting using spatial filtering only: %s", ex.what());
                             }
                         }
-                        log("DXR lighting buffers allocated, %.1f MiB", double(texWidth) * texHeight * ((litComposite ? 8 : 0) + (fastLighting ? 12 : previousLighting ? 8 : (lightingDelta ? 2 : 0))) / 1048576.0);
+                        const double fullBytes = litComposite ? double(texWidth) * texHeight * 8 : 0.0;
+                        const double halfBytes = double(ReceiverCells(texWidth,texHeight)) * 8;
+                        log("DXR lighting buffers allocated, %.1f MiB",
+                            (fullBytes + halfBytes * (previousLighting ? 4 : lightingDelta ? 1 : 0)) / 1048576.0);
                     }
                     catch (const std::exception& ex)
                     {
@@ -717,6 +710,11 @@ namespace DxrReflections
                     previousReservoirs = make();
                     reservoirs.Swap(first);
                 });
+                // Resolve optional pipelines first. Shadows and AO use the
+                // nearest visibility history alone. A sampling change below
+                // invalidates both histories before re-enabling indirect light.
+                const bool useShortHistory = surfaceLighting && UsesIndirectLighting(cb.flags) &&
+                    previousLighting && PrepareShortLightingHistory(log);
                 if (diffuseGi)
                     cb.giMode = lastGi ? RasterGiReuse : RasterGiSeed;
                 cb.eyePosition[3] = frame->FogDensity;
@@ -1056,7 +1054,7 @@ namespace DxrReflections
                 }
                 // b0 fills 64 KiB. Reserve the top bit for one-frame reuse,
                 // comparing the full hashes before packing the shader keys.
-                const bool trackCells = surfaceLighting && fastLighting && reuse && (cb.flags & F::DiffuseGI)
+                const bool trackCells = useShortHistory && reuse && (cb.flags & F::DiffuseGI)
                     && !(cb.qualityFlags & DisableLightingReuse);
                 const bool compareCells = trackCells && haveCellKeys && !resetCache && (cb.flags & F::HistoryValid)
                     && (cb.flags & 0x80000000u) && !std::memcmp(lastGridXY, cb.gridOrigin, sizeof(lastGridXY));
@@ -1137,7 +1135,7 @@ namespace DxrReflections
                 }
                 const auto shadowPasses = surfaceLighting ? SurfaceShadowPasses(cb.flags, cb.sunIntensity) : 0u;
                 const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u,
-                    surfaceLighting && fastLighting ? 1u : 0u, useTree ? 1u : 0u,
+                    useShortHistory ? 1u : 0u, useTree ? 1u : 0u,
                     (spray ? HasSpray : 0u) | (layers && layerHistory ? HasLayerHistory : 0u) |
                     (hasMedia ? HasMedia : 0u) | (hasMirrors ? HasMirrors : 0u) |
                     (scene.HasLodTransitions() ? HasLodTransitions : 0u) | (useMaterials ? HasReceiverMaterials : 0u) |
@@ -1488,7 +1486,7 @@ namespace DxrReflections
                     if (cb.flags & F::Fog) RenderScene::DX12::TransitionCompute(cmd, false, froxels.Get());
                     if (surfaceLighting && previousLighting)
                     {
-                        if (fastLighting) fastLighting.Swap(oldFastLighting);
+                        if (useShortHistory) fastLighting.Swap(oldFastLighting);
                         // GI resolve writes the cleaned centre directly to u13
                         // after the surface UAV barrier. Other modes keep
                         // the original ping-pong without a resolve write.
@@ -1802,7 +1800,7 @@ namespace DxrReflections
         uint32_t lastFrame = 0, lastSampling = 0, lastLightingEpoch = 0, lastQualityFlags = 0;
         bool lastEnvironment = false, reportedEnvironment = false;
         bool cacheCleared = false;
-        bool glassFailed = false, lightingFailed = false;
+        bool glassFailed = false, lightingFailed = false, shortHistoryFailed = false;
 
         static void Check(HRESULT hr, const char* msg)
         {
@@ -1907,6 +1905,28 @@ namespace DxrReflections
             if (passes & SunShadowPass) queue(F::SunShadows, psoSunShadows, "TraceSunShadows", DxrTraceSunShadowsShader);
             if (passes & LocalShadowPass) queue(local, psoLocalShadows, "TraceLocalShadows", DxrTraceLocalShadowsShader);
             return ready;
+        }
+
+        bool PrepareShortLightingHistory(LogFunction log)
+        {
+            if (fastLighting) return true;
+            if (shortHistoryFailed) return false;
+            const UINT w = (texWidth + 1) / 2, h = (texHeight + 1) / 2;
+            try
+            {
+                auto first = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                oldFastLighting = CreateUavTexture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                fastLighting.Swap(first);
+                log("DXR short lighting history: %.1f MiB", double(w) * h * 16 / 1048576.0);
+                return true;
+            }
+            catch (const std::exception& ex)
+            {
+                if (FAILED(device->GetDeviceRemovedReason())) throw;
+                shortHistoryFailed = true;
+                log("DXR short lighting history unavailable: %s", ex.what());
+                return false;
+            }
         }
 
         void PrepareGiHistory(LogFunction log)
@@ -2407,6 +2427,7 @@ namespace DxrReflections
             blockersValid = blockersFailed = false;
             fastLighting.Reset();
             oldFastLighting.Reset();
+            shortHistoryFailed = false;
             probes.Reset();
             nextProbes.Reset();
             probeReady = false;

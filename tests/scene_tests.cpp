@@ -1246,6 +1246,22 @@ TEST(scene_lighting_drops_only_diffuse_gi_when_unavailable)
     CHECK(SurfaceLightingFlags(gi,false,true) == 0u);
 }
 
+TEST(short_lighting_history_only_follows_active_indirect_passes)
+{
+    using namespace DxrReflections;
+    namespace F = RS::ReflectionFlags;
+    static_assert(FlagDiffuseGI == F::DiffuseGI && FlagEmissive == F::Emissive && FlagProbes == F::Probes);
+    const auto direct = F::SunShadows | F::LocalShadows | F::Reservoirs | F::AmbientOcclusion;
+    CHECK(!UsesIndirectLighting(direct));
+    CHECK(!UsesIndirectLighting(F::Fog | F::Reflections | F::ScreenGI | F::HasEmissive));
+    CHECK(UsesIndirectLighting(direct | F::DiffuseGI));
+    CHECK(UsesIndirectLighting(F::Emissive));
+    CHECK(UsesIndirectLighting(F::Probes));
+    CHECK(!UsesIndirectLighting(SurfaceLightingFlags(direct | F::DiffuseGI,false,false)));
+    CHECK(UsesIndirectLighting(SurfaceLightingFlags(direct | F::DiffuseGI | F::Emissive,true,true)));
+    CHECK(ReceiverCells(1280,800) * 16u == 4096000u);
+}
+
 TEST(scene_direct_lighting_only_reads_dispatched_shadow_passes)
 {
     using namespace DxrReflections;

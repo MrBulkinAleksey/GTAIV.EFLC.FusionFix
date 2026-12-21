@@ -158,7 +158,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
             if (separate) occlusion = FilterReceiverOcclusion(fresh,lastOcclusion,keep);
         }
     }
-    if (!(flags & (FlagDiffuseGI | FlagEmissive | FlagProbes))) return result;
+    if (!UsesIndirectLighting(flags)) return result;
 
     // Use the same grid coordinate for the nearest and bilinear history.
     const float2 coord = reprojection.grid;
