@@ -161,6 +161,52 @@ namespace DxrScene
         }
     };
 
+    // Unlike texture headers, metadata spans are filled from a complete
+    // CPU mirror. Bridge small holes and keep the largest remaining gaps
+    // when the copy budget fills. Rows arrive in increasing TLAS order.
+    struct MetadataUpdates
+    {
+        struct Span { uint32_t start, end; };
+        static constexpr uint32_t MaxCopies = 24;
+        static constexpr uint32_t MergeGap = 32;
+        Span ranges[MaxCopies]{};
+        uint32_t copies = 0, changed = 0;
+
+        void Mark(uint32_t row, bool sparse)
+        {
+            ++changed;
+            if (copies)
+            {
+                const auto gap = row - ranges[copies-1].end;
+                if (!sparse || gap <= MergeGap || (copies == MaxCopies && !MakeRoom(gap)))
+                {
+                    ranges[copies-1].end = row+1;
+                    return;
+                }
+            }
+            ranges[copies++] = {row,row+1};
+        }
+
+        const Span* begin() const { return ranges; }
+        const Span* end() const { return ranges+copies; }
+
+    private:
+        bool MakeRoom(uint32_t gap)
+        {
+            uint32_t join = copies;
+            for (uint32_t j = 1; j < copies; ++j)
+            {
+                const auto hole = ranges[j].start - ranges[j-1].end;
+                if (hole < gap) { gap = hole; join = j; }
+            }
+            if (join == copies) return false;
+            ranges[join-1].end = ranges[join].end;
+            for (uint32_t j = join+1; j < copies; ++j) ranges[j-1] = ranges[j];
+            --copies;
+            return true;
+        }
+    };
+
     // Both pinned-slot comparability and static reuse need the same byte
     // comparison. Motion packets can bypass it entirely.
     struct StaticTailMatch

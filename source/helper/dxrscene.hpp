@@ -185,10 +185,12 @@ namespace DxrScene
                 const auto oldRebuild=rebuilt, oldUpdate=updated, oldSkip=skipped;
                 QueryPerformanceCounter(&begin);
                 traceWriter=(shared->Frame.Flags & Protocol::ReflectionFlags::Profile) ? log : nullptr;
-                changedGroups={};
+                const bool profileScene = (shared->Frame.Flags & Protocol::ReflectionFlags::Profile) &&
+                    (shared->Frame.Fx.Debug==21u || shared->Frame.Fx.Debug==22u);
+                UpdateGroups changedGroups{};
                 const auto oldRefits = updatedPoses, oldReuses = reusedPoses;
                 BuildStages stages{};
-                const auto built = Build(warmingUp,stages);
+                const auto built = Build(warmingUp,stages,profileScene ? &changedGroups : nullptr);
                 freshBottoms = built;
                 poseRefits = updatedPoses-oldRefits;
                 poseReuse = reusedPoses-oldReuses;
@@ -200,8 +202,6 @@ namespace DxrScene
                     if (QueryPerformanceFrequency(&hz))
                         detail.control.buildMs=float((end.QuadPart-begin.QuadPart)*1000.0/hz.QuadPart);
                 }
-                const bool profileScene = (shared->Frame.Flags & Protocol::ReflectionFlags::Profile) &&
-                    (shared->Frame.Fx.Debug==21u || shared->Frame.Fx.Debug==22u);
                 if (profileScene)
                 {
                     LARGE_INTEGER frequency{};
@@ -221,7 +221,8 @@ namespace DxrScene
                             const auto& g=changedGroups[i];
                             const std::string key=" "+std::string(names[i]);
                             groups+=key+"_processed="+std::to_string(g.instances)+key+"_moving="+std::to_string(g.moving)+
-                                key+"_processed_triangles="+std::to_string(g.triangles)+key+"_pages="+std::to_string(g.pages);
+                                key+"_processed_triangles="+std::to_string(g.triangles)+key+"_pages="+std::to_string(g.pages)+
+                                key+"_dirty="+std::to_string(g.dirty)+key+"_stationary="+std::to_string(g.stationary);
                         }
                         log("DX12 group_frame=%u epoch=%u serial=%u build_start=%lld build_end=%lld%s",
                             shared->Frame.FrameIndex,sceneEpoch,shared->Serial,begin.QuadPart,end.QuadPart,groups.c_str());
@@ -790,8 +791,8 @@ namespace DxrScene
         mutable DxrReflections::ReceiverVolume fixedReceivers{};
         std::vector<Footprint> footprints;
         bool canonicalDetail = false;
-        struct GroupUpdates { uint32_t instances{},moving{},triangles{},pages{}; };
-        std::array<GroupUpdates,5> changedGroups{};
+        struct GroupUpdates { uint32_t instances{},moving{},triangles{},pages{},dirty{},stationary{}; };
+        using UpdateGroups = std::array<GroupUpdates,5>;
         uint32_t staticReject = 0;
         // Rebuild static metadata when a referenced texture is replaced,
         // including a failed upload or recovery of an auxiliary map.
@@ -1303,7 +1304,8 @@ namespace DxrScene
             currentRevision = revision;
         }
 
-        uint64_t metaBytes = 0, metaCopies = 0, instanceBytes = 0;
+        uint64_t metaBytes = 0, metaCopies = 0, metaChanged = 0, instanceBytes = 0;
+        uint32_t prefixPackets = 0;
         uint32_t previousDynamicCount = 0;
         uint32_t previousStaticPins = 0;
         std::vector<D3D12_RAYTRACING_INSTANCE_DESC> previousDescs;
@@ -2761,10 +2763,11 @@ namespace DxrScene
             maxAttributeTicks = maxResizeTicks = migratedBytes = attributeGrows = 0;
             log("DXR specialised TLAS instances: panes %u, emitters %u, shadows %u (0 uses scene), GPU gather %u", subsetCounts[0], subsetCounts[1], shadowCount, unsigned(gpuLists));
             if (buildCount)
-                log("DXR scene upload per build: metadata %.1f KiB in %.1f spans, instances %.1f KiB",
-                    double(metaBytes)/1024/buildCount, double(metaCopies)/buildCount, double(instanceBytes)/1024/buildCount);
-            log("DXR subset reuse: %u prefix packets, %u TLAS builds avoided, main instances %u/%u",
-                reusedIndices, reusedStructures, worldCount ? worldCount : placedInstances, placedInstances);
+                log("DXR scene upload per build: metadata %.1f KiB in %.1f spans, instances %.1f KiB, %.1f changed rows, %.1f unchanged rows copied",
+                    double(metaBytes)/1024/buildCount, double(metaCopies)/buildCount, double(instanceBytes)/1024/buildCount,
+                    double(metaChanged)/buildCount, double(metaBytes/sizeof(InstanceMeta)-metaChanged)/buildCount);
+            log("DXR subset reuse: %u prefix packets, %u TLAS builds avoided, main instances %u/%u, %u GPU offset tables reused",
+                prefixPackets, reusedStructures, worldCount ? worldCount : placedInstances, placedInstances, reusedIndices);
             log("DXR TLAS work: %u compact world updates avoided, %u GPU gathers avoided, %u shadow refits",
                 skippedWorld, skippedGathers, shadowUpdates);
             reusedIndices = reusedStructures = skippedWorld = skippedGathers = shadowUpdates = 0;
@@ -2791,7 +2794,8 @@ namespace DxrScene
             if (emitterRebuilds || emitterHits)
                 log("DXR emitter geometry: %u rebuilds, %u full packets reused", emitterRebuilds, emitterHits);
             emitterRebuilds = emitterHits = 0;
-            metaBytes = metaCopies = instanceBytes = 0;
+            metaBytes = metaCopies = metaChanged = instanceBytes = 0;
+            prefixPackets = 0;
             if (updatedPoses || reusedPoses || unweightedChanges)
                 log("DXR dynamic BLAS: %u refits, %u unchanged poses reused, %u unused bone changes skipped, %u merged, %u upload maps avoided",
                     updatedPoses, reusedPoses, unweightedChanges, mergedPoses, skippedPoseMaps);
@@ -2988,7 +2992,7 @@ namespace DxrScene
 
         unsigned lastSubsetPaths = ~0u;
 
-        uint32_t Build(bool warmingUp, BuildStages& stages)
+        uint32_t Build(bool warmingUp, BuildStages& stages, UpdateGroups* changedGroups)
         {
             if (shared->GeometryBytes > Protocol::GeometryCapacity || shared->InstanceCount > Protocol::MaxInstances ||
                 shared->DynamicCount > shared->InstanceCount)
@@ -3394,10 +3398,7 @@ namespace DxrScene
             }
             const size_t known = residentMeta.size();
             if (known < total) residentMeta.resize(total);
-            // Merge small holes. Bound the number of copies even on fragmented packets.
-            struct Span { uint32_t start, end; };
-            Span ranges[24]{};
-            unsigned rangeCount = 0;
+            MetadataUpdates updates;
             uint32_t placed = 0;
             uint32_t storefronts = 0;
             uint32_t emissives = 0;
@@ -3797,46 +3798,22 @@ namespace DxrScene
                             std::memcpy(meta.previous,previous,sizeof(meta.previous));
                     }
                 }
-                if (placed >= known || std::memcmp(&meta, &residentMeta[placed], sizeof(meta)) != 0)
+                const bool rowChanged = placed >= known || std::memcmp(&meta,&residentMeta[placed],sizeof(meta)) != 0;
+                if (rowChanged)
                 {
                     residentMeta[placed] = meta;
-                    if (!rangeCount)
-                        ranges[rangeCount++] = {placed,placed+1};
-                    else
-                    {
-                        // Keep the largest gaps instead of uploading the entire tail
-                        // once a burst of small changes exhausts the copy budget.
-                        const auto gap = placed-ranges[rangeCount-1].end;
-                        if (sparse && gap > 32 && rangeCount == std::size(ranges))
-                        {
-                            unsigned join = rangeCount;
-                            auto smallest = gap;
-                            for (unsigned j = 1; j < rangeCount; ++j)
-                            {
-                                const auto hole = ranges[j].start-ranges[j-1].end;
-                                if (hole < smallest) { smallest = hole; join = j; }
-                            }
-                            if (join < rangeCount)
-                            {
-                                ranges[join-1].end = ranges[join].end;
-                                for (unsigned j = join+1; j < rangeCount; ++j) ranges[j-1] = ranges[j];
-                                --rangeCount;
-                            }
-                        }
-                        if (sparse && gap > 32 && rangeCount < std::size(ranges))
-                            ranges[rangeCount++] = {placed,placed+1};
-                        else
-                            ranges[rangeCount-1].end = placed+1;
-                    }
+                    updates.Mark(placed,sparse);
                 }
-                if (shared->Frame.Flags & Protocol::ReflectionFlags::Profile)
+                if (changedGroups)
                 {
                     const uint32_t kind=instance.Flags&15u;
-                    auto& g=changedGroups[kind ? std::bit_width(kind)-1u : 4u];
+                    auto& g=(*changedGroups)[kind ? std::bit_width(kind)-1u : 4u];
                     ++g.instances;
                     g.triangles+=bottom.indices/3u;
                     g.moving+=i<dynamic;
                     g.pages+=page;
+                    g.dirty+=rowChanged;
+                    g.stationary += meta.motionKind == MotionStationary;
                 }
                 ++placed;
             }
@@ -3923,24 +3900,26 @@ namespace DxrScene
                 instances->Unmap(0, nullptr);
             }
             uint64_t dirtyBytes = 0;
-            if (rangeCount)
+            if (updates.copies)
             {
                 Check(metaUpload->Map(0, &noRead, &metaMapped), "could not map instance metadata upload");
                 auto* metaDst = static_cast<InstanceMeta*>(metaMapped);
-                for (unsigned j = 0; j < rangeCount; ++j)
+                for (const auto& [start,end] : updates)
                 {
-                    const auto [start,end] = ranges[j];
                     const size_t size = (end-start)*sizeof(InstanceMeta);
                     std::memcpy(metaDst+start, residentMeta.data()+start, size);
                     dirtyBytes += size;
                 }
-                const D3D12_RANGE written{ranges[0].start*sizeof(InstanceMeta),ranges[rangeCount-1].end*sizeof(InstanceMeta)};
+                const D3D12_RANGE written{updates.ranges[0].start*sizeof(InstanceMeta),
+                    updates.ranges[updates.copies-1].end*sizeof(InstanceMeta)};
                 metaUpload->Unmap(0, &written);
                 metaBytes += dirtyBytes;
-                metaCopies += rangeCount;
+                metaCopies += updates.copies;
+                metaChanged += updates.changed;
             }
             if (reuseStatic)
             {
+                ++prefixPackets;
                 placed = placedInstances;
                 storefronts += staticStorefronts;
                 emissives += staticEmissives;
@@ -3948,9 +3927,8 @@ namespace DxrScene
             if (dirtyBytes)
             {
                 Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                for (unsigned j = 0; j < rangeCount; ++j)
+                for (const auto& [start,end] : updates)
                 {
-                    const auto [start,end] = ranges[j];
                     const uint64_t offsetBytes = uint64_t(start)*sizeof(InstanceMeta);
                     list->CopyBufferRegion(metaBuffer.Get(), offsetBytes, metaUpload.Get(), offsetBytes,
                         uint64_t(end-start)*sizeof(InstanceMeta));

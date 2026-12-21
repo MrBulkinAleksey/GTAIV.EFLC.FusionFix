@@ -66,6 +66,47 @@ namespace
     constexpr auto KeepAll = [](uint64_t) { return true; };
 }
 
+TEST(scene_metadata_updates_distinguish_changed_and_bridged_rows)
+{
+    for (bool sparse : {false,true})
+    {
+        DxrScene::MetadataUpdates updates;
+        CHECK(updates.begin() == updates.end() && !updates.changed);
+        for (auto row : {4u,5u,38u,72u}) updates.Mark(row,sparse);
+        CHECK(updates.changed == 4);
+        CHECK(updates.copies == (sparse ? 2u : 1u));
+        CHECK(updates.ranges[0].start == 4);
+        CHECK(updates.ranges[0].end == (sparse ? 39u : 73u));
+        unsigned copied = 0;
+        for (const auto& range : updates) copied += range.end - range.start;
+        CHECK(copied - updates.changed == (sparse ? 32u : 65u));
+    }
+}
+
+TEST(scene_metadata_copy_budget_preserves_large_gaps_after_fragmentation)
+{
+    DxrScene::MetadataUpdates updates;
+    for (uint32_t i = 0; i < updates.MaxCopies; ++i) updates.Mark(i*50u,true);
+    const uint32_t last = (updates.MaxCopies-1)*50u;
+    updates.Mark(last+40,true); // Bridge the new, smaller hole.
+    CHECK(updates.copies == updates.MaxCopies);
+    CHECK(updates.ranges[updates.copies-1].end == last+41);
+    updates.Mark(30000,true); // Bridge an earlier hole instead.
+    CHECK(updates.copies == updates.MaxCopies);
+    CHECK(updates.changed == updates.MaxCopies+2);
+    CHECK(updates.ranges[0].end == 51);
+    CHECK(updates.ranges[updates.copies-1].start == 30000);
+    uint32_t copied = 0, end = 0;
+    for (const auto& range : updates)
+    {
+        CHECK(range.start >= end && range.end > range.start);
+        copied += range.end - range.start;
+        end = range.end;
+    }
+    CHECK(copied == updates.changed+39+49);
+    CHECK(end == 30001);
+}
+
 TEST(scene_static_tail_comparison_is_lazy_and_caches_mismatches_too)
 {
     for (bool same : {false,true})
