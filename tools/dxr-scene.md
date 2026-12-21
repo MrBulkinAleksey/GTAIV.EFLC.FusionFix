@@ -256,6 +256,8 @@ From the driver’s seat, look across the A-pillar at a patterned facade or lett
 
 In the seat view, both faces of glass within the existing 2.5 m tint radius skip the screen trace. On a dry night compare the bright strip near the left A-pillar with SSRCarWindows on and off. Check that the tint and environment remain visible, then switch to an exterior camera and check passing windows. A neighbouring vehicle close enough to enter the radius can also be affected. Turn toward low sunlight and pan across a bright sign. The seat view scales the dry pane’s premultiplied colour and coverage together by 0.4, after the game divides its specular term by alpha. Check the same view with SSRCarWindows off to separate sky and sunlight from the screen trace. Repeat in rain to check that droplets still catch the light. Check mirror visibility through the rear window as well.
 
+Dry glass uses the same angular term for the extra coverage of a screen hit and the DXR pane reflection. With IOR 1.5, F = 0.04 + 0.96 (1 − |N·V|)⁵ and the two interfaces reflect 2F/(1+F). Check about 7.7% at normal incidence and 13.1% at 60° before coverage. These are angular factors. The forward material retains its authored RGB gain, while DXR evaluates the reflected ray from the paint and applies texture absorption. Check dry windows and water drops separately.
+
 ## Vehicle glass reflected in paint
 
 Face a parked car from just above the bonnet in first person. Keep a bright building or sky above its windscreen and compare the bonnet as the viewing angle changes. Repeat with moving traffic.

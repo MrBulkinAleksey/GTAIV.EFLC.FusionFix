@@ -2,8 +2,7 @@
 # Writes vehicle_glass_reflections_wet.patch, on top of vehicle_glass_reflections.patch, for the car glass's forward
 # pixel shaders (gta_vehicle_vehglass PS2-PS4) and their vertex shaders (VS1 drawn whole, VS2 skinned):
 #  - the march's hit takes a thickness growing 2% a metre with the distance, so far windows find their hits;
-#  - what the march found covers what is behind the glass as much as the game's Fresnel shows it: the glass's
-#    alpha rises towards it, instead of the reflection being added over the full view through the glass;
+#  - the dry pane uses the DXR glass Fresnel for the extra coverage from the screen hit
 #  - rain drops on the glass (vehicle_raindrops.py, the same as on the paint): each shows the scene behind it
 #    refracted (the lit opaque scene the glass reflections copy, shifted by the drop's slope on the screen),
 #    covers the view through the glass and catches the sun or the moon, in its shadow. Its own Fresnel mixes in the
@@ -27,7 +26,7 @@ TAG = 'FusionFix vehicle_glass_reflections_wet.patch'
 PS_DEFS = DEFS + f'''\
     def c179, 0.0299999993, -0.0299999993, 0.899999976, 400 // {TAG}: refraction on the screen, a drop's cover, the glint's power
     def c198, 0.980000019, 0.0199999996, 4, 0.0799999982 // {TAG}: water's Fresnel (1 - F0, F0); the rim from 1 - n.n_glass 0.08, full by 0.33
-    def c199, 0.850000024, 0.625, -0.25, 16384 // {TAG}: how dark the rim; the game's Fresnel back from its 2 (0.8 F + 0.2)
+    def c199, 0.850000024, 0.96, 0.04, 16384 // {TAG}: rim, dry glass 1-F0 and F0 (IOR 1.5), replay marker
 '''
 
 PS_DCLS = f'''\
@@ -37,12 +36,13 @@ PS_DCLS = f'''\
 '''
 
 COVER_AND_DROPS = f'''\
-    // {TAG}: how much of the view through the glass the found reflection covers: its share times the Fresnel.
-    // The game's r1.z is 2 (0.8 F + 0.2) with F = (1 - |n.v|)^4, its reflection's strength, not a share: taken as one
-    // it covered 40% face on and all of it at a glance, and windows showed nothing of the cabin. F back from it,
-    // then 0.02 + 0.98 F.
-    mad_sat r27.w, r1.z, c199.y, c199.z
-    mad r27.w, r27.w, c198.x, c198.y
+    // {TAG} dry glass uses the two interfaces in TracePaneLayers.
+    // r26.w holds (1 - abs(N.V))^5. Leave the authored RGB gain in r1.z.
+    mad r27.w, r26.w, c199.y, c199.z
+    add r26.w, r27.w, c157.y
+    rcp r26.w, r26.w
+    add r27.w, r27.w, r27.w
+    mul r27.w, r27.w, r26.w
     mul r27.w, r27.w, r17.w
     // Rain drops: r28 takes the scene they show and how much they cover, r30 the normal they bend
     mov r28, c185.w
@@ -191,6 +191,15 @@ def patch_ps(n):
     text = insert(text, 'add r29.x, r29.x, r28.y', f'''\
           mul r29.z, r16.w, c164.w // {TAG}: thicker the further away
           mad r29.x, r28.y, r29.z, r29.x''', path)
+    angle = '''    mul r1.y, r1.y, r1.y
+    mul r1.y, r1.y, r1.y
+    mad r1.yz, r1.y, c2.xyxw, c2'''
+    if text.count(angle) != 1:
+        sys.exit(f'{path} missing the glass angle term')
+    text = text.replace(angle, '''    mul r26.x, r1.y, r1.y
+    mul r26.x, r26.x, r26.x
+    mul_sat r26.w, r26.x, r1.y
+    mad r1.yz, r26.x, c2.xyxw, c2''')
     text = insert(text, 'mov r4.xyz, r15', COVER_AND_DROPS, path)
     text = insert(text, 'lrp r1.w, r20.y, c110.y, r20.x', SHADOW, path)
     text = insert(text, 'mov_sat r0.x, r0.x', INSIDE, path, before=True)

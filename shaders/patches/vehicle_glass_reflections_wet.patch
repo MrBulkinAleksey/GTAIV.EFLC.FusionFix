@@ -29,7 +29,7 @@ index 5de051e3..f99613dd 100644
 +    def c197, 8, 6.28318548, -3.14159274, 0.00400000019 // FusionFix rain on cars: a trail's meander: turns per metre, 2 pi, -pi, its reach (m)
 +    def c179, 0.0299999993, -0.0299999993, 0.899999976, 400 // FusionFix vehicle_glass_reflections_wet.patch: refraction on the screen, a drop's cover, the glint's power
 +    def c198, 0.980000019, 0.0199999996, 4, 0.0799999982 // FusionFix vehicle_glass_reflections_wet.patch: water's Fresnel (1 - F0, F0); the rim from 1 - n.n_glass 0.08, full by 0.33
-+    def c199, 0.850000024, 0.625, -0.25, 16384 // FusionFix vehicle_glass_reflections_wet.patch: how dark the rim; the game's Fresnel back from its 2 (0.8 F + 0.2)
++    def c199, 0.850000024, 0.96, 0.04, 16384 // FusionFix vehicle_glass_reflections_wet.patch: rim, dry glass 1-F0 and F0 (IOR 1.5), replay marker
      defi i1, 6, 0, 0, 0
      dcl vPos.xy
      dcl_texcoord v0.xy
@@ -43,7 +43,19 @@ index 5de051e3..f99613dd 100644
      dcl_2d s0
      dcl_2d s1
      dcl_2d s2
-@@ -342,6 +366,8 @@
+@@ -205,7 +229,8 @@
+     dp3 r1.y, r4, r2
+     add r1.y, -r1_abs.y, c1.w
+-    mul r1.y, r1.y, r1.y
+-    mul r1.y, r1.y, r1.y
+-    mad r1.yz, r1.y, c2.xyxw, c2
++    mul r26.x, r1.y, r1.y
++    mul r26.x, r26.x, r26.x
++    mul_sat r26.w, r26.x, r1.y
++    mad r1.yz, r26.x, c2.xyxw, c2
+     add r1.z, r1.z, r1.z
+     min r3.x, r1.x, c1.w
+@@ -342,6 +367,8 @@
            add r29.x, r16.w, -r31.w
            abs r29.x, r29.x
            add r29.x, r29.x, r28.y
@@ -52,16 +64,17 @@ index 5de051e3..f99613dd 100644
            if_lt r14.y, r29.x
            if_lt c155.z, r17.x // and crossed from in front, not just still behind
              // Refine where the ray crossed the scene between the previous step and this one,
-@@ -428,6 +454,284 @@
+@@ -428,6 +455,285 @@
      // --- leaves the environment map as it is.
      lrp r15.xyz, r17.w, r17, r4
      mov r4.xyz, r15
-+    // FusionFix vehicle_glass_reflections_wet.patch: how much of the view through the glass the found reflection covers: its share times the Fresnel.
-+    // The game's r1.z is 2 (0.8 F + 0.2) with F = (1 - |n.v|)^4, its reflection's strength, not a share: taken as one
-+    // it covered 40% face on and all of it at a glance, and windows showed nothing of the cabin. F back from it,
-+    // then 0.02 + 0.98 F.
-+    mad_sat r27.w, r1.z, c199.y, c199.z
-+    mad r27.w, r27.w, c198.x, c198.y
++    // FusionFix vehicle_glass_reflections_wet.patch dry glass uses the two interfaces in TracePaneLayers.
++    // r26.w holds (1 - abs(N.V))^5. Leave the authored RGB gain in r1.z.
++    mad r27.w, r26.w, c199.y, c199.z
++    add r26.w, r27.w, c157.y
++    rcp r26.w, r26.w
++    add r27.w, r27.w, r27.w
++    mul r27.w, r27.w, r26.w
 +    mul r27.w, r27.w, r17.w
 +    // Rain drops: r28 takes the scene they show and how much they cover, r30 the normal they bend
 +    mov r28, c185.w
@@ -337,7 +350,7 @@ index 5de051e3..f99613dd 100644
      mul_sat r1.x, r5.z, c3.x
      // --- FusionFix glass reflections: the game fades reflections that point below the horizon,
      // --- since its parabolic map only holds the sky. Keep that fade only where the march missed.
-@@ -793,6 +1097,7 @@
+@@ -793,6 +1099,7 @@
      mul_sat r20.y, r20.y, r1.w
      mul r20.y, r20.y, r20.y
      lrp r1.w, r20.y, c110.y, r20.x
@@ -345,7 +358,7 @@ index 5de051e3..f99613dd 100644
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      mul r7.xyz, r6, r5.w
      mul r7.xyz, r1.w, r7
-@@ -911,12 +1216,90 @@
+@@ -911,12 +1218,90 @@
      mul r0, r0.wxyz, r2.wxyz
      mul r2.xyz, r3, r1.y
      mul r1.xyz, r1.y, r4
@@ -468,7 +481,7 @@ index 317652ff..076e2e0c 100644
 +    def c197, 8, 6.28318548, -3.14159274, 0.00400000019 // FusionFix rain on cars: a trail's meander: turns per metre, 2 pi, -pi, its reach (m)
 +    def c179, 0.0299999993, -0.0299999993, 0.899999976, 400 // FusionFix vehicle_glass_reflections_wet.patch: refraction on the screen, a drop's cover, the glint's power
 +    def c198, 0.980000019, 0.0199999996, 4, 0.0799999982 // FusionFix vehicle_glass_reflections_wet.patch: water's Fresnel (1 - F0, F0); the rim from 1 - n.n_glass 0.08, full by 0.33
-+    def c199, 0.850000024, 0.625, -0.25, 16384 // FusionFix vehicle_glass_reflections_wet.patch: how dark the rim; the game's Fresnel back from its 2 (0.8 F + 0.2)
++    def c199, 0.850000024, 0.96, 0.04, 16384 // FusionFix vehicle_glass_reflections_wet.patch: rim, dry glass 1-F0 and F0 (IOR 1.5), replay marker
      defi i1, 6, 0, 0, 0
      dcl vPos.xy
      dcl_texcoord v0.xy
@@ -482,7 +495,19 @@ index 317652ff..076e2e0c 100644
      dcl_2d s0
      dcl_2d s1
      dcl_2d s2
-@@ -292,6 +316,8 @@
+@@ -155,7 +179,8 @@
+     dp3 r1.y, r4, r2
+     add r1.y, -r1_abs.y, c1.z
+-    mul r1.y, r1.y, r1.y
+-    mul r1.y, r1.y, r1.y
+-    mad r1.yz, r1.y, c2.xyxw, c2
++    mul r26.x, r1.y, r1.y
++    mul r26.x, r26.x, r26.x
++    mul_sat r26.w, r26.x, r1.y
++    mad r1.yz, r26.x, c2.xyxw, c2
+     add r1.z, r1.z, r1.z
+     min r2.w, r1.x, c1.z
+@@ -292,6 +317,8 @@
            add r29.x, r16.w, -r31.w
            abs r29.x, r29.x
            add r29.x, r29.x, r28.y
@@ -491,16 +516,17 @@ index 317652ff..076e2e0c 100644
            if_lt r14.y, r29.x
            if_lt c155.z, r17.x // and crossed from in front, not just still behind
              // Refine where the ray crossed the scene between the previous step and this one,
-@@ -378,6 +404,284 @@
+@@ -378,6 +405,285 @@
      // --- leaves the environment map as it is.
      lrp r15.xyz, r17.w, r17, r4
      mov r4.xyz, r15
-+    // FusionFix vehicle_glass_reflections_wet.patch: how much of the view through the glass the found reflection covers: its share times the Fresnel.
-+    // The game's r1.z is 2 (0.8 F + 0.2) with F = (1 - |n.v|)^4, its reflection's strength, not a share: taken as one
-+    // it covered 40% face on and all of it at a glance, and windows showed nothing of the cabin. F back from it,
-+    // then 0.02 + 0.98 F.
-+    mad_sat r27.w, r1.z, c199.y, c199.z
-+    mad r27.w, r27.w, c198.x, c198.y
++    // FusionFix vehicle_glass_reflections_wet.patch dry glass uses the two interfaces in TracePaneLayers.
++    // r26.w holds (1 - abs(N.V))^5. Leave the authored RGB gain in r1.z.
++    mad r27.w, r26.w, c199.y, c199.z
++    add r26.w, r27.w, c157.y
++    rcp r26.w, r26.w
++    add r27.w, r27.w, r27.w
++    mul r27.w, r27.w, r26.w
 +    mul r27.w, r27.w, r17.w
 +    // Rain drops: r28 takes the scene they show and how much they cover, r30 the normal they bend
 +    mov r28, c185.w
@@ -776,7 +802,7 @@ index 317652ff..076e2e0c 100644
      mul_sat r1.x, r5.z, c3.x
      // --- FusionFix glass reflections: the game fades reflections that point below the horizon,
      // --- since its parabolic map only holds the sky. Keep that fade only where the march missed.
-@@ -743,6 +1047,7 @@
+@@ -743,6 +1049,7 @@
      mul_sat r20.y, r20.y, r1.w
      mul r20.y, r20.y, r20.y
      lrp r1.w, r20.y, c110.y, r20.x
@@ -784,7 +810,7 @@ index 317652ff..076e2e0c 100644
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      mul r2.yzw, r6.xxyz, r3.x
      mul r2.yzw, r1.w, r2
-@@ -759,12 +1064,90 @@
+@@ -759,12 +1066,90 @@
      mul r0, r0.wxyz, r3.wxyz
      mul r2.xyz, r2, r1.y
      mul r1.xyz, r1.y, r1.xzww
@@ -907,7 +933,7 @@ index 5aac5d8b..6bd28924 100644
 +    def c197, 8, 6.28318548, -3.14159274, 0.00400000019 // FusionFix rain on cars: a trail's meander: turns per metre, 2 pi, -pi, its reach (m)
 +    def c179, 0.0299999993, -0.0299999993, 0.899999976, 400 // FusionFix vehicle_glass_reflections_wet.patch: refraction on the screen, a drop's cover, the glint's power
 +    def c198, 0.980000019, 0.0199999996, 4, 0.0799999982 // FusionFix vehicle_glass_reflections_wet.patch: water's Fresnel (1 - F0, F0); the rim from 1 - n.n_glass 0.08, full by 0.33
-+    def c199, 0.850000024, 0.625, -0.25, 16384 // FusionFix vehicle_glass_reflections_wet.patch: how dark the rim; the game's Fresnel back from its 2 (0.8 F + 0.2)
++    def c199, 0.850000024, 0.96, 0.04, 16384 // FusionFix vehicle_glass_reflections_wet.patch: rim, dry glass 1-F0 and F0 (IOR 1.5), replay marker
      defi i1, 6, 0, 0, 0
      dcl vPos.xy
      dcl_texcoord v0.xy
@@ -921,7 +947,19 @@ index 5aac5d8b..6bd28924 100644
      dcl_2d s0
      dcl_2d s1
      dcl_2d s2
-@@ -318,6 +342,8 @@
+@@ -181,7 +205,8 @@
+     dp3 r1.y, r4, r2
+     add r1.y, -r1_abs.y, c0.w
+-    mul r1.y, r1.y, r1.y
+-    mul r1.y, r1.y, r1.y
+-    mad r1.yz, r1.y, c2.xyxw, c2
++    mul r26.x, r1.y, r1.y
++    mul r26.x, r26.x, r26.x
++    mul_sat r26.w, r26.x, r1.y
++    mad r1.yz, r26.x, c2.xyxw, c2
+     add r1.z, r1.z, r1.z
+     min r3.x, r1.x, c0.w
+@@ -318,6 +343,8 @@
            add r29.x, r16.w, -r31.w
            abs r29.x, r29.x
            add r29.x, r29.x, r28.y
@@ -930,16 +968,17 @@ index 5aac5d8b..6bd28924 100644
            if_lt r14.y, r29.x
            if_lt c155.z, r17.x // and crossed from in front, not just still behind
              // Refine where the ray crossed the scene between the previous step and this one,
-@@ -404,6 +430,284 @@
+@@ -404,6 +431,285 @@
      // --- leaves the environment map as it is.
      lrp r15.xyz, r17.w, r17, r4
      mov r4.xyz, r15
-+    // FusionFix vehicle_glass_reflections_wet.patch: how much of the view through the glass the found reflection covers: its share times the Fresnel.
-+    // The game's r1.z is 2 (0.8 F + 0.2) with F = (1 - |n.v|)^4, its reflection's strength, not a share: taken as one
-+    // it covered 40% face on and all of it at a glance, and windows showed nothing of the cabin. F back from it,
-+    // then 0.02 + 0.98 F.
-+    mad_sat r27.w, r1.z, c199.y, c199.z
-+    mad r27.w, r27.w, c198.x, c198.y
++    // FusionFix vehicle_glass_reflections_wet.patch dry glass uses the two interfaces in TracePaneLayers.
++    // r26.w holds (1 - abs(N.V))^5. Leave the authored RGB gain in r1.z.
++    mad r27.w, r26.w, c199.y, c199.z
++    add r26.w, r27.w, c157.y
++    rcp r26.w, r26.w
++    add r27.w, r27.w, r27.w
++    mul r27.w, r27.w, r26.w
 +    mul r27.w, r27.w, r17.w
 +    // Rain drops: r28 takes the scene they show and how much they cover, r30 the normal they bend
 +    mov r28, c185.w
@@ -1215,7 +1254,7 @@ index 5aac5d8b..6bd28924 100644
      mul_sat r1.x, r5.z, c3.x
      // --- FusionFix glass reflections: the game fades reflections that point below the horizon,
      // --- since its parabolic map only holds the sky. Keep that fade only where the march missed.
-@@ -769,6 +1073,7 @@
+@@ -769,6 +1075,7 @@
      mul_sat r20.y, r20.y, r1.w
      mul r20.y, r20.y, r20.y
      lrp r1.w, r20.y, c110.y, r20.x
@@ -1223,7 +1262,7 @@ index 5aac5d8b..6bd28924 100644
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      mul r7.xyz, r6, r5.w
      mul r7.xyz, r1.w, r7
-@@ -836,12 +1141,90 @@
+@@ -836,12 +1143,90 @@
      mul r0, r0.wxyz, r2.wxyz
      mul r2.xyz, r3, r1.y
      mul r1.xyz, r1.y, r4
