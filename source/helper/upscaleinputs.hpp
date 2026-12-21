@@ -18,8 +18,14 @@ class UpscaleInputs
     UINT lastWidth = 0, lastHeight = 0;
     float lastJitterX = 0.f, lastJitterY = 0.f;
     UINT stride = 0;
-    bool hadLighting[Device::Frames]{};
-    bool hadReflection[Device::Frames]{};
+    struct PageViews
+    {
+        static constexpr UINT Empty = 2, Retired = 3; // live lighting slots are 0 and 1
+        UINT output = Empty;
+        bool history = false;
+        bool reflection = false;
+    };
+    PageViews pages[Device::Frames]{};
 
     void WriteView(ID3D12Device* dev, D3D12_CPU_DESCRIPTOR_HANDLE cpu, UINT i, ID3D12Resource* texture) const
     {
@@ -103,11 +109,13 @@ class UpscaleInputs
     {
         // Each Dispatch follows its own direct BeginFrame, including a
         // spatial retry. A full ring has waited on every older allocator.
-        // Generate never samples these textures. Stale views on unused
-        // pages are overwritten via hadLighting before their next dispatch.
+        // Generate never samples these textures. Mark unused pages stale
+        // even if the next allocation reuses the same address and parity.
         constexpr UINT idleLimit = 60;
         static_assert(idleLimit >= Device::Frames);
         if (!lighting[0] || ++unlitFrames < idleLimit) return;
+        for (auto& page : pages)
+            if (page.output != PageViews::Empty) page.output = PageViews::Retired;
         lighting[0].Reset();
         lighting[1].Reset();
     }
@@ -192,25 +200,30 @@ public:
         auto* dev = d.device.Get();
         const bool lit = !spatial && reactive && frame.litColor && EnsureLighting(dev);
         if (!lit) RetireLighting();
-        const bool reuse = lit && !frame.reset && lastLitFrame && lastLitFrame + 1 == frame.frameId &&
+        const bool reuse = lit && !frame.reset && lastLitFrame && RenderScene::ConsecutiveFrames(lastLitFrame, frame.frameId) &&
             frame.width == lastWidth && frame.height == lastHeight;
         const UINT slot = UINT(frame.frameId & 1);
         auto* current = lit ? lighting[slot].Get() : nullptr;
         auto* previous = reuse ? lighting[slot ^ 1].Get() : nullptr;
-        // Refresh DXR resources even if their addresses happen to match after
-        // reallocation. Clear stale descriptors once when a feature turns off.
-        if (lit || hadLighting[page])
-        {
+        // DXR owns t4 and t5 and can recreate them between frames. The
+        // local history pair and the host specular input have known lifetimes.
+        auto& views = pages[page];
+        if (lit || views.output != PageViews::Empty)
             WriteView(dev,cpu,4,lit ? frame.litColor : nullptr);
+        const UINT output = lit ? slot : PageViews::Empty;
+        if (views.output != output || views.history != reuse)
+        {
             WriteView(dev,cpu,7,previous);
             WriteView(dev,cpu,SrvCount+4,current);
-            hadLighting[page] = lit;
+            views.output = output;
+            views.history = reuse;
         }
-        if (reflected || hadReflection[page])
-        {
+        if (reflected || views.reflection)
             WriteView(dev,cpu,5,reflected);
+        if (views.reflection != (reflected != nullptr))
+        {
             WriteView(dev,cpu,6,reflected ? d.Texture(T::RtSpecular) : nullptr);
-            hadReflection[page] = reflected != nullptr;
+            views.reflection = reflected != nullptr;
         }
         ID3D12DescriptorHeap* heaps[] = { heap.Get() };
         cmd->SetDescriptorHeaps(1, heaps);
