@@ -641,8 +641,11 @@ namespace
         {
             auto& r = *current;
             ResolveStamps();
-            if (FAILED((fog.pending ? fog.tail.Get() : r.list.Get())->Close()))
+            const HRESULT hr = (fog.pending ? fog.tail.Get() : r.list.Get())->Close();
+            if (FAILED(hr))
             {
+                Log("CPU sync failed to close %s command list (0x%08X)",
+                    r.stampWork[r.frame] == Work::Generate ? "Generate" : "Evaluate", unsigned(hr));
                 r.stampCounts[r.frame] = 0;
                 return false;
             }
@@ -2675,7 +2678,6 @@ namespace
                 cmd = device.BeginFrame(Device::Work::Evaluate);
                 frame.litColor = nullptr;
                 frame.motion = nullptr;
-                inputs.DiscardHistory();
                 copyScene = !Protocol::NeedsSpatialFallback(frame.width,frame.height,outputWidth,outputHeight);
                 if (!copyScene)
                 {
@@ -2838,18 +2840,18 @@ namespace
             const bool generated = prepared && RecordGenerationCommands(cmd);
             if (generated && device.wine && Protocol::NeedsGeneratedOutput(shared.GenerateOutput, preparation.reset))
                 device.CopyFromUav(cmd, Protocol::Texture::Generated);
-            RecordGeneration("Generate", prepared, generated);
-
-            if (device.cpuSync)
+            bool accepted = generated;
+            if (!device.cpuSync)
+                device.SubmitFrame(shared.WaitValue, shared.SignalValue, generated);
+            else if (generated)
+                accepted = device.SubmitFrameAndWait();
+            else
             {
-                if (generated) return device.SubmitFrameAndWait();
                 device.current->stampCounts[device.current->frame] = 0;
                 RequireGpu(SUCCEEDED(cmd->Close()), "discard generation");
-                return false;
             }
-
-            device.SubmitFrame(shared.WaitValue, shared.SignalValue, generated);
-            return generated;
+            RecordGeneration("Generate", prepared, accepted);
+            return accepted;
         }
 
         // The display thread may first observe a failed Present after we have
@@ -3034,8 +3036,13 @@ namespace
                 case Protocol::Command::Evaluate:
                 {
                     ok = Evaluate();
-                    // A failed recording or CPU submission has no usable depth or motion.
-                    if (!ok) preparation = {};
+                    // Both histories are recorded before submission. A failed
+                    // Evaluate must not publish either one to the next frame.
+                    if (!ok)
+                    {
+                        preparation = {};
+                        inputs.DiscardHistory();
+                    }
                     shared.Prepared = preparation.ready ? 1u : 0u;
                     if (preparation.ready) shared.GenerateReset = preparation.reset;
                     // The first frame, and the first failures
