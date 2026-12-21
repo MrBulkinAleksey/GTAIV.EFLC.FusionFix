@@ -118,6 +118,8 @@ static PostFxResource::CloudReflectionHalfTarget* ReflectionHalfTarget(IDirect3D
 export void ReleaseRayCloudMap()
 {
     auto& R = PostFxResources;
+    if (R.RayCloudTex && R.SSREffect && R.SSREffectHandles.RayCloudTex2D)
+        R.SSREffect->SetTexture(R.SSREffectHandles.RayCloudTex2D, nullptr);
     SAFE_RELEASE(R.RayCloudSurf);
     SAFE_RELEASE(R.RayCloudTex);
     R.nRayCloudFrame = R.rayCloudSize = R.rayCloudRequest = 0;
@@ -270,9 +272,9 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     }
 
     auto coverage = R.CloudNoiseTex();
-    auto detail = R.CloudDetailTex();
     if (!coverage)
         return status("no coverage texture");
+    auto detail = R.CloudDetailTex();
     if (!detail)
         return status("no detail texture");
 

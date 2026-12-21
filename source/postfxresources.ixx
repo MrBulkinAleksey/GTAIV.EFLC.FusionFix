@@ -689,7 +689,7 @@ public:
     bool bCarCloudReflectionsHalfRes = false;
     bool bVolumetricCloudsReflectionsHalfRes = true;
     // CloudsHalfResolution: the scene's clouds marched and lit at half size, accumulated over frames and laid over
-    // at full size; off, all of it at full size, sharper, about four times the march's cost (restart).
+    // at full size. The next fog pass resizes the set after an INI reload.
     bool bVolumetricCloudsHalfRes = true;
     // One a size: the water's reflection (1280x512) and the reflection map (1024x1024) take turns every frame, and one
     // target made again for each had the game's books of its video memory (made through the device wrapper, freed
@@ -835,6 +835,8 @@ public:
     float cloudHistoryEye[3]{}, cloudHistoryWind[2]{};
     uint32_t nCloudAccumFrame = 0; // FrameHistory::Frame() of the accumulation, 0 if none
     IDirect3DVolumeTexture9* CloudDetailTexture = nullptr;
+    bool cloudDetailDefaultPool = false;
+    ULONGLONG cloudDetailRetryAt = 0;
     IDirect3DVolumeTexture9* CloudDetailTex();
     // [WEATHER] VolumetricCloudsPerlinWorley: the detail volume as Perlin-Worley noise (Perlin lifted by the
     // Worley billows, as in Horizon Zero Dawn's clouds): billows joined by wisps and ragged plumes instead of
@@ -913,6 +915,8 @@ public:
     UINT carCloudSize = 0; // Last completed exterior cloud march since the previous log, before any upscale.
     HRESULT hrCloudsEffect = S_OK;
     IDirect3DTexture9* CloudNoiseTexture = nullptr;
+    bool cloudNoiseDefaultPool = false;
+    ULONGLONG cloudNoiseRetryAt = 0;
     IDirect3DTexture9* CloudNoiseTex();
     std::vector<uint8_t> fogNoise[9];
     void BuildFogCloud(RayTracingSceneProtocol::FrameData& frame) const;
@@ -2093,6 +2097,10 @@ public:
 
     void ReleaseTextures()
     {
+        if (cloudNoiseDefaultPool) SAFE_RELEASE(CloudNoiseTexture);
+        if (cloudDetailDefaultPool) SAFE_RELEASE(CloudDetailTexture);
+        cloudNoiseDefaultPool = cloudDetailDefaultPool = false;
+        cloudNoiseRetryAt = cloudDetailRetryAt = 0;
         SAFE_RELEASE(TransparentTexture);
         // NormalTex = nullptr;
         DiffuseTex = nullptr;
@@ -2592,6 +2600,54 @@ void PostFxResource::BuildFogCloud(RayTracingSceneProtocol::FrameData& frame) co
         }
 }
 
+// Reserve the texture before generating and ranking the noise. D3D9Ex
+// can reject the managed pool, so also support a single staged upload.
+// Keep the previous texture usable until the entire replacement is ready.
+template<class Texture>
+struct CloudUpload
+{
+    IDirect3DDevice9* device;
+    ULONGLONG& retryAt;
+    Texture* writable = nullptr;
+    Texture* gpu = nullptr;
+
+    CloudUpload(IDirect3DDevice9* device, ULONGLONG& retryAt) : device(device), retryAt(retryAt) {}
+    CloudUpload(const CloudUpload&) = delete;
+    CloudUpload& operator=(const CloudUpload&) = delete;
+    ~CloudUpload()
+    {
+        SAFE_RELEASE(writable);
+        SAFE_RELEASE(gpu);
+    }
+
+    template<class Create>
+    bool Allocate(Create create, D3DFORMAT format)
+    {
+        if (SUCCEEDED(create(format, D3DPOOL_MANAGED, &writable)) && writable) return true;
+        if (SUCCEEDED(create(format, D3DPOOL_DEFAULT, &gpu)) && gpu &&
+            SUCCEEDED(create(format, D3DPOOL_SYSTEMMEM, &writable)) && writable) return true;
+        SAFE_RELEASE(gpu);
+        SAFE_RELEASE(writable);
+        return false;
+    }
+
+    Texture* Failed(Texture* previous)
+    {
+        retryAt = GetTickCount64() + 2000;
+        return previous;
+    }
+
+    bool Publish(Texture*& texture, bool& defaultPool)
+    {
+        if (gpu && FAILED(device->UpdateTexture(writable, gpu))) return false;
+        defaultPool = gpu != nullptr;
+        if (gpu) std::swap(texture, gpu);
+        else std::swap(texture, writable);
+        retryAt = 0;
+        return true;
+    }
+};
+
 // The cloud deck's noise for the cloud shadows and the volumetric clouds: 1024 x 1024, tiling.
 // - Heaps: each of 6 x 6 cells a tile holds one heap at a random point, of a random radius, falling
 //   off from its middle; smaller heaps from 12 x 12 cells add to them. On a 16 km tile a heap is one
@@ -2605,16 +2661,24 @@ void PostFxResource::BuildFogCloud(RayTracingSceneProtocol::FrameData& frame) co
 // - Equalised: each texel is its value's rank, so a share c of the map lies above 1 - c, and the
 //   clouds' and the shadows' cover is the share of the sky they take.
 // At 256 x 256 a texel of an 8 km tile spanned 31 m, and the quintic filtering's flat texel middles
-// showed as steps along the clouds' edges. Managed, so it survives device resets.
+// showed as steps along the clouds' edges.
 IDirect3DTexture9* PostFxResource::CloudNoiseTex()
 {
-    if (CloudNoiseTexture)
+    if (CloudNoiseTexture || GetTickCount64() < cloudNoiseRetryAt)
         return CloudNoiseTexture;
-    auto pDevice = rage::grcDevice::GetD3DDevice();
-    if (!pDevice)
-        return nullptr;
+    auto* wrapper = rage::grcDevice::GetD3DDevice();
+    if (!wrapper) return nullptr;
+    auto* device = RealDevice(wrapper);
 
     constexpr int size = 1024;
+    CloudUpload<IDirect3DTexture9> upload(device, cloudNoiseRetryAt);
+    auto create = [&](D3DFORMAT format, D3DPOOL pool, IDirect3DTexture9** texture) {
+        return device->CreateTexture(size, size, 0, 0, format, pool, texture, nullptr);
+    };
+    // Eight-bit steps show up as terraces on the sides of clouds.
+    const bool wide = upload.Allocate(create, D3DFMT_L16);
+    if (!wide && !upload.Allocate(create, D3DFMT_L8)) return upload.Failed(nullptr);
+
     auto lattice = [](int x, int y, int seed) {
         uint32_t h = static_cast<uint32_t>(x) * 374761393u + static_cast<uint32_t>(y) * 668265263u + static_cast<uint32_t>(seed) * 2246822519u;
         h = (h ^ (h >> 13)) * 1274126177u;
@@ -2684,24 +2748,13 @@ IDirect3DTexture9* PostFxResource::CloudNoiseTex()
             value[order[rank]] = rank / last;
     }
 
-    // 16 bits: the volumetric clouds stretch the coverage several times over near their edges, and
-    // the 8 bit steps showed as terraces and streaks down their sides.
-    bool wide = SUCCEEDED(RealDevice(pDevice)->CreateTexture(size, size, 0, 0, D3DFMT_L16, D3DPOOL_MANAGED, &CloudNoiseTexture, nullptr));
-    if (!wide && FAILED(RealDevice(pDevice)->CreateTexture(size, size, 0, 0, D3DFMT_L8, D3DPOOL_MANAGED, &CloudNoiseTexture, nullptr)))
-    {
-        CloudNoiseTexture = nullptr;
-        return nullptr;
-    }
     // Each mip a box filter of the one above, so a wider mip gives the shadow a softer edge.
-    for (DWORD level = 0, n = size; level < CloudNoiseTexture->GetLevelCount(); ++level, n /= 2)
+    const DWORD levels = upload.writable->GetLevelCount();
+    for (DWORD level = 0, n = size; level < levels; ++level, n /= 2)
     {
         if (level < 9) fogNoise[level].resize(n*n);
         D3DLOCKED_RECT locked = {};
-        if (FAILED(CloudNoiseTexture->LockRect(level, &locked, nullptr, 0)))
-        {
-            if (level < 9) fogNoise[level].clear();
-            continue;
-        }
+        if (FAILED(upload.writable->LockRect(level, &locked, nullptr, 0))) return upload.Failed(nullptr);
         for (DWORD y = 0; y < n; ++y)
         {
             auto row = static_cast<uint8_t*>(locked.pBits) + y * locked.Pitch;
@@ -2715,7 +2768,7 @@ IDirect3DTexture9* PostFxResource::CloudNoiseTex()
                     row[x] = static_cast<uint8_t>(v * 255.0f + 0.5f);
             }
         }
-        CloudNoiseTexture->UnlockRect(level);
+        if (FAILED(upload.writable->UnlockRect(level))) return upload.Failed(nullptr);
         if (n > 1)
         {
             const DWORD half = n / 2;
@@ -2725,27 +2778,30 @@ IDirect3DTexture9* PostFxResource::CloudNoiseTex()
                                                    value[(2 * y + 1) * n + 2 * x] + value[(2 * y + 1) * n + 2 * x + 1]);
         }
     }
+    if (!upload.Publish(CloudNoiseTexture, cloudNoiseDefaultPool)) return upload.Failed(nullptr);
     return CloudNoiseTexture;
 }
 
 // The volumetric clouds' detail: 64 x 64 x 64, tiling, three octaves of inverted Worley noise
 // (4, 8 and 16 cells a tile), which reads as round billows when it erodes a cloud's edge, in two
-// channels from different points. Managed, so it survives device resets. With
+// channels from different points. With
 // VolumetricCloudsPerlinWorley, Perlin-Worley noise in its place (below).
 IDirect3DVolumeTexture9* PostFxResource::CloudDetailTex()
 {
     if (CloudDetailTexture && bCloudDetailPerlinWorley == bVolumetricCloudsPerlinWorley)
         return CloudDetailTexture;
-    auto pDevice = rage::grcDevice::GetD3DDevice();
-    if (!pDevice)
-        return CloudDetailTexture;
-    if (CloudDetailTexture)
-    {
-        CloudDetailTexture->Release();
-        CloudDetailTexture = nullptr;
-    }
+    auto* wrapper = rage::grcDevice::GetD3DDevice();
+    if (!wrapper || GetTickCount64() < cloudDetailRetryAt) return CloudDetailTexture;
+    auto* device = RealDevice(wrapper);
 
     constexpr int size = 64;
+    CloudUpload<IDirect3DVolumeTexture9> upload(device, cloudDetailRetryAt);
+    auto create = [&](D3DFORMAT format, D3DPOOL pool, IDirect3DVolumeTexture9** texture) {
+        return device->CreateVolumeTexture(size, size, size, 1, 0, format, pool, texture, nullptr);
+    };
+    const bool wide = upload.Allocate(create, D3DFMT_G16R16);
+    if (!wide && !upload.Allocate(create, D3DFMT_A8R8G8B8)) return upload.Failed(CloudDetailTexture);
+
     auto hash = [](int x, int y, int z, int seed) {
         uint32_t h = static_cast<uint32_t>(x) * 73856093u ^ static_cast<uint32_t>(y) * 19349663u ^ static_cast<uint32_t>(z) * 83492791u ^
                      static_cast<uint32_t>(seed) * 2654435761u;
@@ -2845,42 +2901,35 @@ IDirect3DVolumeTexture9* PostFxResource::CloudDetailTex()
             value[channel][order[rank]] = spread[rank];
     }
 
-    // 16 bits a channel for the same reason as the coverage; 8 where G16R16 volumes are missing.
-    bool wide = SUCCEEDED(RealDevice(pDevice)->CreateVolumeTexture(size, size, size, 1, 0, D3DFMT_G16R16, D3DPOOL_MANAGED, &CloudDetailTexture, nullptr));
-    if (!wide && FAILED(RealDevice(pDevice)->CreateVolumeTexture(size, size, size, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &CloudDetailTexture, nullptr)))
-    {
-        CloudDetailTexture = nullptr;
-        return nullptr;
-    }
     D3DLOCKED_BOX locked = {};
-    if (SUCCEEDED(CloudDetailTexture->LockBox(0, &locked, nullptr, 0)))
-    {
-        for (int z = 0; z < size; ++z)
-            for (int y = 0; y < size; ++y)
+    if (FAILED(upload.writable->LockBox(0, &locked, nullptr, 0))) return upload.Failed(CloudDetailTexture);
+    for (int z = 0; z < size; ++z)
+        for (int y = 0; y < size; ++y)
+        {
+            auto row = static_cast<uint8_t*>(locked.pBits) + z * locked.SlicePitch + y * locked.RowPitch;
+            for (int x = 0; x < size; ++x)
             {
-                auto row = static_cast<uint8_t*>(locked.pBits) + z * locked.SlicePitch + y * locked.RowPitch;
-                for (int x = 0; x < size; ++x)
+                const size_t i = (z * size + y) * size + x;
+                const float r = value[0][i], g = value[1][i];
+                if (wide)
                 {
-                    const size_t i = (z * size + y) * size + x;
-                    const float r = value[0][i], g = value[1][i];
-                    if (wide)
-                    {
-                        // G16R16: red in the low word.
-                        reinterpret_cast<uint16_t*>(row)[x * 2] = static_cast<uint16_t>(r * 65535.0f + 0.5f);
-                        reinterpret_cast<uint16_t*>(row)[x * 2 + 1] = static_cast<uint16_t>(g * 65535.0f + 0.5f);
-                    }
-                    else
-                    {
-                        // A8R8G8B8: blue, green, red, alpha in memory.
-                        row[x * 4 + 0] = 0;
-                        row[x * 4 + 1] = static_cast<uint8_t>(g * 255.0f + 0.5f);
-                        row[x * 4 + 2] = static_cast<uint8_t>(r * 255.0f + 0.5f);
-                        row[x * 4 + 3] = 255;
-                    }
+                    // G16R16: red in the low word.
+                    reinterpret_cast<uint16_t*>(row)[x * 2] = static_cast<uint16_t>(r * 65535.0f + 0.5f);
+                    reinterpret_cast<uint16_t*>(row)[x * 2 + 1] = static_cast<uint16_t>(g * 65535.0f + 0.5f);
+                }
+                else
+                {
+                    // A8R8G8B8: blue, green, red, alpha in memory.
+                    row[x * 4 + 0] = 0;
+                    row[x * 4 + 1] = static_cast<uint8_t>(g * 255.0f + 0.5f);
+                    row[x * 4 + 2] = static_cast<uint8_t>(r * 255.0f + 0.5f);
+                    row[x * 4 + 3] = 255;
                 }
             }
-        CloudDetailTexture->UnlockBox(0);
-    }
+        }
+    if (FAILED(upload.writable->UnlockBox(0)) || !upload.Publish(CloudDetailTexture, cloudDetailDefaultPool))
+        return upload.Failed(CloudDetailTexture);
+    nCloudAccumFrame = nRayCloudFrame = 0;
     bCloudDetailPerlinWorley = bVolumetricCloudsPerlinWorley;
     return CloudDetailTexture;
 }
@@ -2930,6 +2979,8 @@ void PostFxResource::UpdateCloudLayer(double seconds)
         fCloudEvolution = unit(random) * 1000.0;
         fCloudMorph = unit(random) * 31.415926535897932;
         bCloudDriftSeeded = true;
+        // A tiled update would leave most of the previous sky on the car.
+        nCloudAccumFrame = nRayCloudFrame = 0;
     }
     if (bVolumetricCloudsWeather && CWeather::OldWeatherType && CWeather::NewWeatherType && CWeather::InterpolationValue)
     {

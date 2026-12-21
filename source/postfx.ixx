@@ -1924,6 +1924,10 @@ private:
                 log.Printf("shadow constants: c197 %.3f %.3f %.1f %.6f  c198 %.3f %.3f %.3f %.3f  c199 %.3f %.3f  noise %s, %s after the lights  debug %d\n",
                         k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[8], k[9], R.CloudNoiseTexture ? "made" : "missing",
                         R.bCloudNoiseSurvived ? "still bound" : "gone", R.CloudShadowsDebug());
+                log.Printf("cloud noise coverage %s, detail %s, pending retries %d/%d\n",
+                    !R.CloudNoiseTexture ? "missing" : R.cloudNoiseDefaultPool ? "staged" : "managed",
+                    !R.CloudDetailTexture ? "missing" : R.cloudDetailDefaultPool ? "staged" : "managed",
+                    int(R.cloudNoiseRetryAt != 0), int(R.cloudDetailRetryAt != 0));
                 log.Printf("s12 before the shadows: srgb %lu  max mip %lu  min filter %lu  lod bias %.3f\n",
                         static_cast<unsigned long>(R.CloudSamplerBefore[0]), static_cast<unsigned long>(R.CloudSamplerBefore[1]),
                         static_cast<unsigned long>(R.CloudSamplerBefore[2]), std::bit_cast<float>(R.CloudSamplerBefore[3]));
@@ -2050,7 +2054,6 @@ private:
         {
             auto& R = PostFxResources;
             R.bCloudDriftSeeded = false;
-            R.nCloudAccumFrame = 0;
             MessageBeep(MB_OK);
         }
         reseedWasDown = reseed;
