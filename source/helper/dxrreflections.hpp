@@ -273,6 +273,7 @@ namespace DxrReflections
             counters.Reset();
             std::fill_n(counterReady, FrameSlots, false);
             std::fill_n(lensReady, FrameSlots, false);
+            lensSample = 0;
             std::fill_n(timingSumsMs, TimestampsPerFrame - 1, 0.0);
             std::fill_n(events, EventCount, 0ull);
             timingSamples = profiles = budgetSamples = 0;
@@ -730,8 +731,11 @@ namespace DxrReflections
                 // Texture refreshes invalidate cached radiance. Only a new
                 // scene or an explicit history cut also invalidates reprojection.
                 if (sceneChanged) cb.flags &= ~F::HistoryValid;
-                const bool captureLenses = reflections && frame->Fx.Debug == 7u && workList && counters;
-                if (captureLenses) cb.flags |= F::Profile;
+                const bool lensView = reflections && frame->Fx.Debug == 7u && workList && counters;
+                // Keep profiling and SSR classification stable throughout the view.
+                // Only collect per-channel masks and peaks for frames we will log.
+                if (lensView) cb.flags |= F::Profile;
+                const bool captureLenses = lensView && lensSample == 0;
                 if (!workList) cb.flags &= ~(Protocol::ReflectionFlags::Tiles | Protocol::ReflectionFlags::Profile);
                 if (!counters) cb.flags &= ~Protocol::ReflectionFlags::Profile;
                 if (traceGlass && (cb.flags & Protocol::ReflectionFlags::GlassCull) && !scene.ProjectGlass(cb.glassDepth))
@@ -1177,7 +1181,7 @@ namespace DxrReflections
                     (scene.HasLodTransitions() ? HasLodTransitions : 0u) | (useMaterials ? HasReceiverMaterials : 0u) |
                     (motion ? HasReceiverMotion : 0u) | (storefrontEmission ? HasStorefrontEmission : 0u) |
                     (reuseReservoirs ? HasLocalShadowHistory : 0u) | (surfaceLighting ? HasSurfaceDispatch : 0u) |
-                    shadowPasses };
+                    (captureLenses ? CaptureLensReport : 0u) | shadowPasses };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));
@@ -1604,6 +1608,7 @@ namespace DxrReflections
                 haveCellKeys = trackCells;
                 lastQualityFlags = cb.qualityFlags;
                 lastReceiverMaterials = useMaterials;
+                lensSample = lensView ? (lensSample + 1u) % 12u : 0u;
                 lastDebugView = frame->Fx.Debug;
                 lastFrame = frame->FrameIndex;
                 sceneEpoch = frame->SceneEpoch;
@@ -2142,7 +2147,7 @@ namespace DxrReflections
             waterProbeReady[slot] = counterReady[slot] = false;
             // As with timestamps, the allocator fence protects this slot until reuse.
             const auto* words = mappedCounters + slot * HeaderWords;
-            if (lensReady[slot] && lensSample++ % 12u == 0u)
+            if (lensReady[slot])
             {
                 log("DXR lenses frame %u: receivers %u SSR skips %u primary %u", lensFrames[slot], words[9], words[1], words[2]);
                 for (unsigned i = 0; i < 64; ++i)

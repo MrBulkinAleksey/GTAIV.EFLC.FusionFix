@@ -265,6 +265,7 @@ static DXR_SHARED const DXR_UINT HasReceiverMotion = 256u;
 static DXR_SHARED const DXR_UINT HasStorefrontEmission = 512u;
 static DXR_SHARED const DXR_UINT HasLocalShadowHistory = 1024u;
 static DXR_SHARED const DXR_UINT HasSurfaceDispatch = 2048u;
+static DXR_SHARED const DXR_UINT CaptureLensReport = 4096u;
 
 // Keep each structured UAV stride identical in C++ and HLSL.
 #ifdef __cplusplus

@@ -665,7 +665,7 @@ void FinishReflection(ReflectionJob job)
         float emissionDistance;
         const float backgroundDistance = hitDist > 0.0 ? hitDist : ray.TMax;
         const float4 emission = ReflectionEmission(ray,backgroundDistance,emissionDistance,dynamicEmission,EmitterCoverOwner(hit),ThinPaneMask,true);
-        if (debugView == 7u && (flags & FlagProfile) && dynamicEmission >= FirstControlTag && dynamicEmission < FirstBandTag)
+        if ((passOptions.w & CaptureLensReport) && dynamicEmission >= FirstControlTag && dynamicEmission < FirstBandTag)
         {
             const uint key = dynamicEmission - FirstControlTag;
             const float peak = RadiancePeak(emission.rgb);

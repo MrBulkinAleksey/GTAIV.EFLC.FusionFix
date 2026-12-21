@@ -57,7 +57,7 @@ void ResetTiles(uint index : SV_GroupIndex)
             workList[GUIDE_OBSERVATIONS + i] = 0u;
         }
     }
-    if (debugView == 7u && (flags & FlagProfile))
+    if (passOptions.w & CaptureLensReport)
         for (uint j = 0u; j < LensWords; ++j)
             workList[LENS_START + index + j * 64u] = 0u;
 }
