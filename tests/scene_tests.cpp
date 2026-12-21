@@ -1256,7 +1256,8 @@ TEST(upscale_mask_limits_preserve_reactivity_and_composition_independently)
                     for (float disagreement : {0.f,0.7f,1.f})
                     {
                         const float weight = confidence * gloss;
-                        const float culled = ReflectionCanRaiseMasks(confidence, reactive, coverage) ? weight : 0.f;
+                        const bool fetch = ReflectionCanRaiseMasks(1.f, reactive, coverage);
+                        const float culled = fetch && ReflectionCanRaiseMasks(confidence, reactive, coverage) ? weight : 0.f;
                         CHECK(std::max(reactive,weight*disagreement) == std::max(reactive,culled*disagreement));
                         CHECK(std::max(coverage,weight*0.5f) == std::max(coverage,culled*0.5f));
                     }

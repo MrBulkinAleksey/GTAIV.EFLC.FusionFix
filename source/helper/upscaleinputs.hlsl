@@ -64,7 +64,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     int2 source = p;
     float alpha = 0.0;
     if (gatherAlpha) alpha = tileTransparency[centre];
-    float coverage = alpha;
+    float neighbourAlpha = 0.0;
     const float tolerance = InputDepthTolerance(z);
     int nearCount = 0;
     uint farCount = 0u;
@@ -85,8 +85,10 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             }
         }
         if (candidate > z + tolerance) ++farCount;
-        if (gatherAlpha) coverage = max(coverage, 0.5 * tileTransparency[index]);
+        if (gatherAlpha) neighbourAlpha = max(neighbourAlpha, tileTransparency[index]);
     }
+    // InputAlpha clamps every tap. Apply the common weight once.
+    float coverage = max(alpha, 0.5 * neighbourAlpha);
     const float2 receiver = velocity[p];
     // Keep an off-screen vector for disocclusion, but never mix it with
     // reflection motion or spread it to adjacent background pixels.
@@ -125,12 +127,13 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // Mask generation already has the centre alpha. Motion alone only
     // needs transparency for eligible pixels with a usable reflected hit.
     float4 hit = 0.0;
-    [branch] if (reflected && (masks || ReflectionMotionCandidate(nearCount,thin,receiverInside)))
+    const bool needMasks = masks && ReflectionCanRaiseMasks(1.0, reactive, coverage);
+    bool mixReflection = AllowReflectionMotion(nearCount, thin, alpha, receiverInside);
+    [branch] if (reflected && (needMasks || mixReflection))
         hit = reflection[p];
     const bool validHit = hit.w > 0.0 && all(isfinite(hit));
     [branch] if (validHit && !masks && (features & InputTransparency))
-        alpha = InputAlpha(p);
-    const bool mixReflection = AllowReflectionMotion(nearCount,thin,alpha,receiverInside);
+        mixReflection = AllowReflectionMotion(nearCount, thin, InputAlpha(p), receiverInside);
     const float hitConfidence = saturate(hit.w);
     const bool maskReflection = masks && ReflectionCanRaiseMasks(hitConfidence, reactive, coverage);
     [branch] if (validHit && (maskReflection || mixReflection))
