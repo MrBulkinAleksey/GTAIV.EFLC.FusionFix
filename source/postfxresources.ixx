@@ -161,9 +161,10 @@ public:
         }
     };
 
-    // Equal-size FP16 targets whose pass needs the entire set.
-    template<size_t N> struct PassTargets
+    // A pass needs the entire set at the same size and format.
+    template<size_t N, D3DFORMAT Format = D3DFMT_A16B16G16R16F> struct PassTargets
     {
+        static_assert(Format == D3DFMT_A16B16G16R16F || Format == D3DFMT_A8R8G8B8);
         PassTarget targets[N]{};
         UINT width = 0, height = 0;
         DWORD failedAt = 0;
@@ -174,7 +175,7 @@ public:
             width = height = failedAt = 0;
         }
 
-        uint64_t Bytes() const { return uint64_t(width) * height * N * 8; }
+        uint64_t Bytes() const { return uint64_t(width) * height * N * (Format == D3DFMT_A8R8G8B8 ? 4 : 8); }
     };
     // A frame stamp belongs to the layout that produced it. Retain
     // allocations across camera cuts, never across incompatible grids.
@@ -218,14 +219,9 @@ public:
     //------- full screen ---------
     // postfx textures created
     rage::grcRenderTargetPC* FullScreenTex_temp1 = nullptr; // main temp texture
-    rage::grcRenderTargetPC* FullScreenTex_temp2 = nullptr; // main temp texture
-
-    //rage::grcRenderTargetPC* pShadowBlurTex1 = nullptr; // main shadow temp texture
-    //rage::grcRenderTargetPC* pShadowBlurTex2 = nullptr; // main shadow temp texture
-
-    // smaa textures
-    rage::grcRenderTargetPC* edgesTex = nullptr; // smaa gen
-    rage::grcRenderTargetPC* blendTex = nullptr; // smaa gen
+    PostFxPass::ColorTarget postColor;
+    PassTargets<2, D3DFMT_A8R8G8B8> smaaWork;
+    PassTargets<2> postBlur;
 
     ScreenTargets<OcclusionLayout> aoWork;
     bool wideOcclusion = false;
@@ -239,11 +235,6 @@ public:
     rage::grcRenderTargetPC* SceneDepthTex = nullptr;
     IDirect3DSurface9* SceneDepthSurf = nullptr;
     uint32_t nSceneDepthFrame = 0;
-
-    //-------- half resolution screen --------------
-    rage::grcRenderTargetPC* FullScreenDownsampleTex = nullptr; // main downsampled texture
-    rage::grcRenderTargetPC* FullScreenDownsampleTex2 = nullptr; // main downsampled texture
-
 
     // game render targets
     // rage::grcRenderTargetPC* mSpecularAoRT = nullptr;
@@ -1867,7 +1858,7 @@ public:
     {
         return SMAA_EdgeDetection && SMAA_BlendingWeightsCalculation && SMAA_NeighborhoodBlending &&
             SMAA_EdgeDetectionVS && SMAA_BlendingWeightsCalculationVS && SMAA_NeighborhoodBlendingVS &&
-            SMAA_areaTex && SMAA_searchTex && edgesTex && blendTex;
+            SMAA_areaTex && SMAA_searchTex;
     }
 
     void ReleaseTextures()
@@ -1883,35 +1874,9 @@ public:
             FullScreenTex_temp1 = nullptr;
         }
 
-        if (FullScreenTex_temp2)
-        {
-            FullScreenTex_temp2->Destroy();
-            FullScreenTex_temp2 = nullptr;
-        }
-
-        if (edgesTex)
-        {
-            edgesTex->Destroy();
-            edgesTex = nullptr;
-        }
-
-        if (blendTex)
-        {
-            blendTex->Destroy();
-            blendTex = nullptr;
-        }
-
-        if (FullScreenDownsampleTex)
-        {
-            FullScreenDownsampleTex->Destroy();
-            FullScreenDownsampleTex = nullptr;
-        }
-
-        if (FullScreenDownsampleTex2)
-        {
-            FullScreenDownsampleTex2->Destroy();
-            FullScreenDownsampleTex2 = nullptr;
-        }
+        postColor.Release();
+        smaaWork.Release();
+        postBlur.Release();
 
         nPreAlphaDepthFrame = 0;
         if (PreAlphaDepthCopyRT)
@@ -1919,17 +1884,6 @@ public:
             PreAlphaDepthCopyRT->Destroy();
             PreAlphaDepthCopyRT = nullptr;
         }
-        //if (pShadowBlurTex1)
-        //{
-        //    pShadowBlurTex1->Destroy();
-        //    pShadowBlurTex1 = nullptr;
-        //}
-        //
-        //if (pShadowBlurTex2)
-        //{
-        //    pShadowBlurTex2->Destroy();
-        //    pShadowBlurTex2 = nullptr;
-        //}
     }
 
     // A setting of the ini read straight into a field: a float or an integer clamped to [lo, hi], or a flag (not 0).
@@ -2247,28 +2201,6 @@ public:
 
         auto desc = rage::OwnRenderTargetDesc(rage::GRCFMT_A16B16G16R16F);
         FullScreenTex_temp1 = rage::CreateEmptyRenderTarget("FullScreenTex_temp1", Width, Height, 64, desc);
-
-        // Composited into the back buffer by FXAA and SMAA, it must not clip the highlights of an HDR back buffer
-        desc.mFormat = HDROutput::IsBackBufferFloat() ? rage::GRCFMT_A16B16G16R16F : rage::GRCFMT_A8R8G8B8;
-        FullScreenTex_temp2 = rage::CreateEmptyRenderTarget("FullScreenTex_temp2", Width, Height, HDROutput::IsBackBufferFloat() ? 64 : 32, desc);
-
-        //desc.mFormat = rage::GRCFMT_G16R16F;
-        // 
-        //pShadowBlurTex1 = rage::CreateEmptyRenderTarget("pShadowBlurTex1", Width, Height, 32, desc);
-        //pShadowBlurTex2 = rage::CreateEmptyRenderTarget("pShadowBlurTex2", Width, Height, 32, desc);
-
-        desc.mFormat = rage::GRCFMT_X8R8G8B8;
-
-        edgesTex = rage::CreateEmptyRenderTarget("edgesTex", Width, Height, 32, desc);
-
-        desc.mFormat = rage::GRCFMT_A8R8G8B8;
-
-        blendTex = rage::CreateEmptyRenderTarget("blendTex", Width, Height, 32, desc);
-
-        desc.mFormat = rage::GRCFMT_A16B16G16R16F;
-
-        FullScreenDownsampleTex = rage::CreateEmptyRenderTarget("FullScreenDownsampleTex", Width / 2, Height / 2, 64, desc);
-        FullScreenDownsampleTex2 = rage::CreateEmptyRenderTarget("FullScreenDownsampleTex2", Width / 2, Height / 2, 64, desc);
 
         // Always taken: SSR, its history check and the car glass read it. EnablePreAlphaDepth
         // decides only whether depth of field and sun shafts use it.

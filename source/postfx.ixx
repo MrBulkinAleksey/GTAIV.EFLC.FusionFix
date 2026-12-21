@@ -1069,7 +1069,7 @@ private:
     }
 
     static bool DrawSunShafts(IDirect3DDevice9* device, const PostSurface& scene, const PostSurface& output,
-        const PostSurface& crop, const PostSurface& blur)
+        const PostFxResource::PassTarget& crop, const PostFxResource::PassTarget& blur)
     {
         ProfilerScope timed(device, kProfPostSunShafts);
         auto& R = PostFxResources;
@@ -1104,7 +1104,8 @@ private:
             DrawPostPass(device, R.SSAdd_PS, output.surface, 11, crop.texture);
     }
 
-    static IDirect3DTexture9* ProcessPostScene(IDirect3DDevice9* device, PostSurface* scene, PostSurface* output)
+    static IDirect3DTexture9* ProcessPostScene(IDirect3DDevice9* device, PostSurface* scene, PostSurface* output,
+        const D3DSURFACE_DESC& display)
     {
         auto& R = PostFxResources;
         // Normally ResolveScene did this before the game computed bloom and exposure.
@@ -1140,10 +1141,16 @@ private:
         const bool flareSeen = sunFlare && sunFlare->get() && !(RenderSkip::SunElevation() < 0.0f);
         const bool shafts = sunShafts && sunShafts->get() && (CTimeCycleExt::GetSSIntensity() > 0.0f || flareSeen) &&
             R.SSPrepass_PS && R.SSDraw_PS && R.SSAdd_PS && R.mDiffuseRT && R.mDiffuseRT->mD3DTexture;
-        if (!blur && !shafts) return scene->texture;
-
-        PostSurface first(R.FullScreenDownsampleTex), second(R.FullScreenDownsampleTex2);
-        if (!first || !second) return scene->texture;
+        // Keep the pair through night and cutscene transitions while either effect is enabled.
+        if (!blur && !shafts)
+        {
+            if ((!dof || !dof->get()) && (!sunShafts || !sunShafts->get()) && (R.postBlur.width || R.postBlur.failedAt))
+                R.postBlur.Release();
+            return scene->texture;
+        }
+        if (!EnsurePassTargets(device, R.postBlur, display.Width / 2, display.Height / 2)) return scene->texture;
+        const auto& first = R.postBlur.targets[0];
+        const auto& second = R.postBlur.targets[1];
         // The game resumes with its own auxiliary inputs. Only the depth and
         // processed HDR scene on s1 and s2 carry over to the game draw.
         SavedSamplerRange<8, 6> aux(device, (blur ? 1u << 8 : 0u) | (shafts ? (1u << 11) | (1u << 13) : 0u));
@@ -1163,10 +1170,11 @@ private:
         return scene->texture;
     }
 
-    static bool DrawSMAA(IDirect3DDevice9* device, const PostSurface& color, const PostSurface& edges,
-        const PostSurface& blend, IDirect3DSurface9* backBuffer)
+    static bool DrawSMAA(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer)
     {
         auto& R = PostFxResources;
+        const auto& edges = R.smaaWork.targets[0];
+        const auto& blend = R.smaaWork.targets[1];
         static constexpr RenderStateValue states[] = { { D3DRS_SRGBWRITEENABLE, FALSE } };
         AppliedRenderStates linear(device, states);
         if (!linear || !SetDataSamplerStates(device, 0, D3DTEXF_LINEAR) ||
@@ -1174,7 +1182,7 @@ private:
             FAILED(device->SetRenderTarget(0, edges.surface)) ||
             FAILED(device->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 0, 0)) ||
             FAILED(device->SetPixelShader(R.SMAA_EdgeDetection)) ||
-            !SetTextureBoth(device, 0, color.texture) ||
+            !SetTextureBoth(device, 0, R.postColor.texture) ||
             FAILED(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2)))
             return false;
 
@@ -1209,21 +1217,35 @@ private:
             return;
         }
 
+        SavedFrameTargets targets(device);
+        D3DSURFACE_DESC display{};
+        if (!targets || FAILED(targets.Primary()->GetDesc(&display)))
+        {
+            targets.Discard();
+            hbDrawPrimitivePostFX.fun();
+            return;
+        }
+
         static auto antialiasing = FusionFixSettings.GetRef("PREF_ANTIALIASING");
         const auto mode = antialiasing ? antialiasing->get() : -1;
         const bool fxaa = mode == FusionFixSettings.AntialiasingText.eFXAA && R.FxaaPS;
         const bool smaa = mode == FusionFixSettings.AntialiasingText.eSMAA && R.SMAAReady();
-        const bool sharpen = IsSharpeningActive() && !(R.CASMasked_PS && FrameGeneration::DefersSharpening());
-        PostSurface color(fxaa || smaa || sharpen ? R.FullScreenTex_temp2 : nullptr);
-        PostSurface edges(color && smaa ? R.edgesTex : nullptr), blend(color && smaa ? R.blendTex : nullptr);
-        const bool useSMAA = smaa && edges && blend;
-        const bool aa = color && (fxaa || useSMAA);
-        const bool intermediate = color && (aa || sharpen);
+        const bool cas = IsSharpeningActive();
+        const bool sharpen = cas && !(R.CASMasked_PS && FrameGeneration::DefersSharpening());
 
-        SavedFrameTargets targets(device);
+        auto& color = R.postColor;
+        if (!smaa && (R.smaaWork.width || R.smaaWork.failedAt)) R.smaaWork.Release();
+        // FG can defer sharpening while active. Avoid allocation churn on a cut or a missed frame.
+        if (!fxaa && !smaa && !cas) color.Release();
+        const auto format = HDROutput::IsBackBufferFloat() ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8;
+        const bool haveColor = (fxaa || smaa || sharpen) && color.Ensure(device, display.Width, display.Height, format);
+        const bool useSMAA = haveColor && smaa && EnsurePassTargets(device, R.smaaWork, display.Width, display.Height);
+        const bool aa = haveColor && (fxaa || useSMAA);
+        const bool intermediate = haveColor && (aa || sharpen);
+
         SavedShaders shaders(device);
         SavedSamplerRange<0, 5> samplers(device, useSMAA ? 0x1fu : (1u << 1) | (1u << 2));
-        if (!targets || !shaders.saved || !samplers.saved)
+        if (!shaders.saved || !samplers.saved)
         {
             targets.Discard();
             hbDrawPrimitivePostFX.fun();
@@ -1238,7 +1260,7 @@ private:
         FrameGeneration::OnPostProcessing();
         ProfilerScope timed(device, kProfPost);
         SetSamplerStateBoth(device, 2, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-        auto* processed = ProcessPostScene(device, &scene, &scratch);
+        auto* processed = ProcessPostScene(device, &scene, &scratch, display);
         {
             ProfilerScope game(device, kProfPostGame);
             if (FAILED(device->SetRenderTarget(0, intermediate ? color.surface : backBuffer)) ||
@@ -1259,11 +1281,11 @@ private:
         if (aa)
         {
             ProfilerScope antiAliasing(device, kProfPostAA);
-            onBackBuffer = useSMAA ? DrawSMAA(device, color, edges, blend, backBuffer) :
+            onBackBuffer = useSMAA ? DrawSMAA(device, backBuffer) :
                 DrawPostPass(device, R.FxaaPS, backBuffer, 2, color.texture);
         }
         // AA sampled the surface that will receive the copy for sharpening.
-        if (color && sharpen && (!aa || (onBackBuffer && SetTextureBoth(device, useSMAA ? 0 : 2, nullptr))))
+        if (haveColor && sharpen && (!aa || (onBackBuffer && SetTextureBoth(device, useSMAA ? 0 : 2, nullptr))))
         {
             const bool sharpened = ApplySharpening(device, shaders.vs, color.texture, color.surface, backBuffer, !aa);
             onBackBuffer |= sharpened;
@@ -1423,6 +1445,10 @@ private:
                 const auto grid = work.layout.size[PostFxResource::ReflectionLayout::Trace];
                 log.Printf("SSR intermediates %ux%u, %.2f MiB allocated, retry %d, history frame %u, DXR guide frame %u\n",
                     grid.width, grid.height, double(work.Bytes()) / (1024 * 1024), int(work.failedAt != 0), work.historyFrame, work.guideFrame);
+                log.Printf("Post buffers color %s, SMAA %.2f MiB, half-size blur %.2f MiB, retry %d/%d\n",
+                    !R.postColor ? "off" : HDROutput::IsBackBufferFloat() ? "RGBA16F" : "RGBA8",
+                    double(R.smaaWork.Bytes()) / (1024 * 1024), double(R.postBlur.Bytes()) / (1024 * 1024),
+                    int(R.smaaWork.failedAt != 0), int(R.postBlur.failedAt != 0));
                 log.Printf("Vehicle glass replay %ux%u, %.2f MiB allocated, retry %d, requested frame %u, captured frame %u, draws %u\n",
                     R.vehicleGlass.width, R.vehicleGlass.height, double(R.vehicleGlass.Bytes()) / (1024 * 1024),
                     int(R.vehicleGlass.failedAt != 0), R.vehicleGlassRequestFrame, R.vehicleGlassFrame, RenderSkip::glassReplays);

@@ -54,8 +54,8 @@ using namespace PostFxProfiler;
 // effects' samplers and constants, the camera parameters the screen space effects take, and their depth.
 namespace PostFxPass
 {
-    export template<size_t N>
-    bool EnsurePassTargets(IDirect3DDevice9* device, PostFxResource::PassTargets<N>& group, UINT width, UINT height)
+    export template<size_t N, D3DFORMAT Format>
+    bool EnsurePassTargets(IDirect3DDevice9* device, PostFxResource::PassTargets<N, Format>& group, UINT width, UINT height)
     {
         if (!width || !height) return false;
         if (group.width == width && group.height == height) return true;
@@ -63,7 +63,7 @@ namespace PostFxPass
         group.Release();
         for (auto& target : group.targets)
         {
-            if (CreatePassTarget(device, width, height, target.texture, target.surface)) continue;
+            if (CreatePassTarget(device, width, height, target.texture, target.surface, Format)) continue;
             group.Release();
             group.failedAt = PassTargetFailureTime();
             return false;
