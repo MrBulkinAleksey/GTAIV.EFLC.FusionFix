@@ -27,6 +27,13 @@ DXR_SHARED bool SupportsSharpLayer(float roughness)
     return roughness < 50.5f / 255.0f;
 }
 
+// Only static mirror hits may replace their motion tag in Temporal.
+// Checker holes still read displacement from moving neighbours.
+DXR_SHARED bool TemporalExportsMotion(float travel, float roughness, bool moving)
+{
+    return !moving && travel > 0.0f && SupportsSharpLayer(roughness);
+}
+
 // The adaptive contrast estimate needs a distinct sample at the far
 // edge too. A one-pixel axis has no neighbour.
 DXR_SHARED DXR_UINT ContrastNeighbour(DXR_UINT coordinate, DXR_UINT extent)

@@ -137,6 +137,14 @@ float3 PreviousMirrorPoint(float3 relative, float travel, float3 normal, float4 
     return relative + normalize(relative)*travel + delta;
 }
 
+// Upscaler motion omits jitter. Validate the projected point before
+// adding the previous jitter used for sampling the reflection history.
+float4 ProjectedReflectionMotion(float2 nowUv, float2 oldUv, float roughness)
+{
+    if (!InsideRaster(oldUv.x, oldUv.y, 1u, 1u)) return 0.0;
+    return float4(oldUv - nowUv, 0.0, saturate(1.0 - roughness * 4.0));
+}
+
 [numthreads(8, 8, 1)]
 void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
@@ -215,8 +223,8 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 best = difference;
                 objectMotion = motion;
             }
-            // Only -1 checker holes write. Their four axial neighbours have
-            // opposite parity and remain read-only until the Filter dispatch.
+            // Only -1 holes update a moving tag. The moving donors on
+            // the opposite checker phase remain read-only until Filter.
             if ((flags & FlagEnhancedInputs) && !debugView && objectMotion.w > 0.0)
                 reflectionMotion[coord] = objectMotion;
         }
@@ -260,7 +268,16 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             const float3 followed = valid && virtualImage ?
                 PreviousMirrorPoint(relativePos,guide.z,receiverNormal,objectMotion) : relativePos;
             const float4 previous = mul(relativeWorldToPreviousClip, float4(followed, 1.0));
-            const float2 projected = PreviousRaster(previous);
+            const float2 oldUv = PreviousUV(previous);
+            // This projection already follows the virtual image. Only
+            // negative guide tags are read as donors by other lanes.
+            [branch] if ((flags & FlagEnhancedInputs) && TemporalExportsMotion(guide.z,guide.w,movingHit))
+            {
+                const float2 nowUv = UnjitteredUV(float2(coord) + 0.5);
+                reflectionMotion[coord] = valid && previous.w > 0.01 ?
+                    ProjectedReflectionMotion(nowUv,oldUv,guide.w) : 0.0;
+            }
+            const float2 projected = PreviousRasterFromUV(oldUv);
             // A partial bilinear footprint can still reach the last column
             // after the reflected point has already left the image.
             if (valid && previous.w > 0.01 && InsideRenderRect(projected))
@@ -458,9 +475,7 @@ float4 UpscalerReflectionMotion(uint2 coord, float travel, float roughness, floa
     if (!sky) relative = PreviousMirrorPoint(relative,travel,normal,displacement);
     const float4 clip = mul(relativeWorldToPreviousClip, float4(relative, sky ? 0.0 : 1.0));
     if (!(clip.w > 0.01)) return 0.0;
-    const float2 oldUv = PreviousUV(clip);
-    if (!InsideRaster(oldUv.x, oldUv.y, 1u, 1u)) return 0.0;
-    return float4(oldUv - nowUv, 0.0, saturate(1.0 - roughness * 4.0));
+    return ProjectedReflectionMotion(nowUv,PreviousUV(clip),roughness);
 }
 
 [numthreads(8, 8, 1)]
@@ -511,14 +526,15 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     guide.w = GuideRoughness(guide.w);
     const float3 normal = FilterNormal(guide.xy,centreIndex);
     const bool miss = !(centre.a > 0.08);
-    const bool project = enhanced && (flags & FlagHistoryValid) && guide.w < 0.25 &&
+    const bool exported = !miss && (flags & FlagHistoryValid) && TemporalExportsMotion(guide.z,guide.w,movingHit);
+    const bool project = enhanced && !exported && (flags & FlagHistoryValid) && guide.w < 0.25 &&
         (miss ? guide.z < 0.0 : guide.z > 0.0);
     // Temporal has consumed the displacement. Read it only for surface
     // motion, lens radiance or inspection, then export one final value.
     float4 displacement = 0.0;
     [branch] if ((!miss && (project || overlay)) || debugView == 6u || debugView == 7u)
         displacement = reflectionMotion[coord];
-    if (enhanced)
+    if (enhanced && !exported)
     {
         float4 motion = 0.0;
         [branch] if (project && (miss || !movingHit || displacement.w > 0.0))

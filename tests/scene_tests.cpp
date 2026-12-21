@@ -571,6 +571,23 @@ TEST(sharp_layer_eligibility_survives_signed_half_guide_encoding)
     }
 }
 
+TEST(temporal_motion_reuses_only_static_mirror_projections)
+{
+    using DxrReflections::TemporalExportsMotion;
+    for (unsigned code = 1; code < 255; ++code)
+    {
+        const float rough = float(code) / 255.f;
+        for (float tag : {rough,-rough,-1.f-rough})
+        {
+            const float stored = RS::DecodeHalf(RS::PackHalfUV(tag));
+            const float decoded = std::abs(stored) - std::floor(std::abs(stored));
+            CHECK(TemporalExportsMotion(5.f,decoded,stored < 0.f) == (tag > 0.f && code < 51));
+            CHECK(!TemporalExportsMotion(-1.f,decoded,stored < 0.f));
+            CHECK(!TemporalExportsMotion(0.f,decoded,stored < 0.f));
+        }
+    }
+}
+
 TEST(adaptive_reflection_contrast_uses_a_distinct_neighbour_at_the_border)
 {
     using DxrReflections::ContrastNeighbour;

@@ -816,7 +816,7 @@ namespace DxrReflections
                 extras.changedCoverage = (sampling ^ lastSampling) & coverage;
                 if (!hasHistory || lastFrame + 1u != frame->FrameIndex || ((sampling ^ lastSampling) & ~coverage))
                     cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
-                // The motion UAV stores ray metadata until Filter exports UVs.
+                // Temporal and Filter reuse the ray metadata UAV for motion.
                 // On cuts and in diagnostic views there is no useful motion to export.
                 if (!exportReflectionMotion || frame->Fx.Debug || !(cb.flags & F::HistoryValid))
                     cb.flags &= ~F::EnhancedInputs;

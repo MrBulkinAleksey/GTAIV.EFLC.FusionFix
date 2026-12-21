@@ -280,7 +280,8 @@ RWTexture2D<uint> radianceCache : register(u6);
 RWTexture2D<float4> outputGlassReflection : register(u7);
 RWTexture2D<uint> mirrorLayer : register(u27);
 RWTexture2D<float> glassHitDistance : register(u26);
-// xyz is previous minus current hit position. Negative w marks an untraced checker/2x2/4x4 pixel.
+// Trace writes hit displacement, with negative w for untraced samples.
+// Temporal and Filter replace it with UV motion for enhanced inputs.
 RWTexture2D<float4> reflectionMotion : register(u8);
 
 // Header: occupied tiles, SSR skips, reflection, glass, indirect, shadow rays,
@@ -431,9 +432,14 @@ float2 PreviousUV(float4 clip)
     return clip.xy / max(clip.w, 1e-5) * float2(0.5,-0.5) + 0.5;
 }
 
+float2 PreviousRasterFromUV(float2 uv)
+{
+    return uv * float2(renderSize) + previousJitter;
+}
+
 float2 PreviousRaster(float4 clip)
 {
-    return PreviousUV(clip) * float2(renderSize) + previousJitter;
+    return PreviousRasterFromUV(PreviousUV(clip));
 }
 
 bool InsideRenderRect(float2 p)
