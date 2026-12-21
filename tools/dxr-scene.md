@@ -249,6 +249,23 @@ Use normal gameplay rendering and compare the same camera, weather, time and res
 3. **Night lighting and fog.** Compare a quiet street with a dense intersection. Check fog in wet pavement, glass and water while rotating the camera. Record CPU frame time and GPU reflection and lighting times. At 64 or more lights the helper builds a tree each frame. Shaders use it outside the grid and in cells with more than 48 candidates. Reflected fog integrates one or two samples along the reflected segment. Check for changes at the grid boundary.
 4. **Water.** Start, turn and stop a speedboat, then move the camera along the wake. Check foam decay, spray occlusion against the hull, camera cuts and frame time near several boats. Compare a quay and a shallow beach with refraction and caustics on and off. Shore contact uses visible neighbours. Shallow breakers also use a bottom hit when available. Surf changes shading inside the water mask. Spray uses up to four clusters of six procedural drops per pixel. Follow a narrow reflected edge across all four sampling phases, including the last row and column at an odd render size. Traced pixels retain their own result. Other pixels interpolate along the missing axes only.
 
+### Screen-space targets at 1280 × 800
+
+Use a **render size** of 1280 × 800. Press **Ctrl+Shift+F10** after a few gameplay frames and read the allocation lines in the PostFx log. These are texture payloads before driver alignment. Shared scene colour, the final reflection, debug overlays and the helper have separate allocations.
+
+| Log entry | Configuration | Expected MiB |
+| --- | --- | ---: |
+| SSR intermediates | SSR off, DXR reflections on | 0 |
+| SSR intermediates | Half-size SSR with DXR | 14.65 |
+| SSR intermediates | Full-size SSR with DXR | 49.80 |
+| SSR intermediates | Full-size SSR alone | 47.85 |
+| Screen clouds | Off / half / full | 0 / 7.81 / 31.25 |
+| Skin scattering | Off / on | 0 / 15.625 |
+
+For the D3D9 SSR rows use `RayTracedScreenEffects = 0`, half-size march depth, temporal accumulation, neighbour fill and smoothing. The helper can otherwise take over tracing. Toggle full, half and off while looking at glass and wet paint. Check a camera cut and repeat at an odd internal size with FSR. Use **Ctrl+Shift+F11** for a separate trace of viewports, the temporal input and lighting. Its texture readbacks affect timings.
+
+Toggle skin scattering in debug view 9. The red mask should remain visible with the effect off. Approach a pedestrian under a headlight, then move away and check for abrupt changes on the face and hands. Change `CloudsHalfResolution` with **Ctrl+Shift+F10**, wait for the next fog pass and log again. Check the first clear frame and the following accumulated frames for stale clouds after a cut. With the car facing daylight, reseed with **Ctrl+Shift+F9** and verify one full DXR sky refresh before tiled updates resume. After a device reset check `cloud noise coverage` for managed or staged uploads and no pending retries.
+
 ### Shader regression checks
 
 - Drive past a painted car at grazing angles. Check the reflected normal map as its mip level changes and verify that metallic grain stays attached to the panel. The compact driver fallback retains isotropic mip selection and omits the second normal sample and paint grain.
@@ -379,7 +396,7 @@ If the process exits with code 3 while creating `TraceSorted`, `Trace` or `Direc
 
 Load a second world after driving through a dense area. Compare `DXR scene reset` with the matching `Slow Evaluate` frame. A reset with `deferred 1` transfers old geometry and textures to a background job after the queues drain. `DXR scene background release` reports its separate duration. Geometry and texture times in the reset line then measure only work left on the frame thread.
 
-Open the pause menu with frame generation enabled, then return to gameplay. The helper keeps the context and skips Prepare during the menu. The first frame after the gap resets both Prepare and generation, with no interpolation across the menu. A late cut between Evaluate and Present can still force a reset. Check both AMD pacing and manual generation.
+Open the pause menu with frame generation enabled, then return to gameplay. The helper keeps the context and skips Prepare during the menu. The first frame after the gap resets both Prepare and generation, with no interpolation across the menu. A late cut between Evaluate and Present can still force a reset. Check both AMD pacing and manual generation. The generation diagnostic counts 300 requests for interpolation. The AMD display summary counts 300 presentations including frames shown without interpolation. Their reporting windows can differ.
 
 Compare `HelperPresent = 0` with `FrameGenerationDeferred` set to 0 and 1, then `HelperPresent = 1` in a borderless window on Windows. Check HUD text, moving shadows, bright headlights in rain and the full viewport after a cut. A failed manual copy should leave a single rendered presentation. With FSR Balanced, compare sharpening with dynamic resolution off and on at the same scale.
 
