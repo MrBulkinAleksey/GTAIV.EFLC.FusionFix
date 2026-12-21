@@ -64,6 +64,7 @@
 #include "renderer_dx12.hpp"
 
 using Microsoft::WRL::ComPtr;
+using RenderScene::GenerationDispatch;
 namespace Protocol = UpscalerProtocol;
 
 namespace
@@ -1067,7 +1068,7 @@ namespace
         bool swapChainEnabled = false;              // generating, as configured last
         std::atomic<uint32_t> callbackOk{0}, callbackFailed{0};
         std::atomic<uint32_t> callbackSdkReset{0}, callbackFrameReset{0}, callbackExpired{0};
-        std::atomic<bool> callbackRejected{false};
+        std::atomic<GenerationDispatch> callbackResult{GenerationDispatch::Skipped};
 
     public:
         bool available = false;
@@ -1276,10 +1277,11 @@ namespace
             return true;
         }
 
-        // Keep delivery of a failure independent of the 300-frame statistics.
-        bool ConsumeCallbackFailure()
+        // Present records generation on the calling thread. Consume its
+        // result independently of the 300-frame statistics.
+        GenerationDispatch TakeDispatch()
         {
-            return callbackRejected.exchange(false);
+            return callbackResult.exchange(GenerationDispatch::Skipped);
         }
 
         struct CallbackCounts
@@ -1320,12 +1322,17 @@ namespace
             if (result != FFX_API_RETURN_OK)
             {
                 ++f.callbackFailed;
-                f.callbackRejected = true;
+                f.callbackResult = GenerationDispatch::Failed;
             }
-            else if (sdkReset) ++f.callbackSdkReset;
-            else if (frameReset) ++f.callbackFrameReset;
-            else if (reset) ++f.callbackExpired;
-            else ++f.callbackOk;
+            else
+            {
+                if (sdkReset) ++f.callbackSdkReset;
+                else if (frameReset) ++f.callbackFrameReset;
+                else if (reset) ++f.callbackExpired;
+                else ++f.callbackOk;
+                if (f.callbackResult != GenerationDispatch::Failed)
+                    f.callbackResult = reset ? GenerationDispatch::Reset : GenerationDispatch::Interpolated;
+            }
             std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
             if (f.swapChainHudLess)
                 cmd->ResourceBarrier(1, &barrier);
@@ -1428,7 +1435,7 @@ namespace
             swapChainEnabled = swapChainReset = false;
             swapChainPairStart = 0;
             swapChainPeakNits = 0.0f;
-            callbackRejected = false;
+            callbackResult = GenerationDispatch::Skipped;
             return detached;
         }
 
@@ -1443,7 +1450,7 @@ namespace
             swapChainEnabled = swapChainReset = false;
             swapChainPairStart = 0;
             swapChainPeakNits = 0.0f;
-            callbackRejected = false;
+            callbackResult = GenerationDispatch::Skipped;
             TakeCallbackCounts();
         }
 
@@ -3012,6 +3019,7 @@ namespace
                 RecordGeneration("Present", prepared, prepared && ok);
             }
             display.Post(job);
+            preparation.Finish(shared.GenerationAccepted != 0);
             // A failed generation still presents the rendered frame (counted above)
             static uint32_t reported = 0;
             if (!ok && reported++ < 5)
@@ -3036,10 +3044,13 @@ namespace
             }
             if (configured) display.ShowAmd(job, generate);
             else display.RejectAmd(job);
-            // Configure can succeed and the SDK dispatch inside Present still fail.
-            // Retire the inputs normally and let the game retry interpolation alone.
-            const bool accepted = generate && !fsr.ConsumeCallbackFailure();
+            // Missing callbacks break continuity without triggering the
+            // host's two-second retry delay for actual dispatch failures.
+            const auto dispatch = fsr.TakeDispatch();
+            const bool accepted = generate && dispatch != GenerationDispatch::Failed;
+            preparation.Finish(generate ? dispatch : GenerationDispatch::Skipped);
             shared.GenerationAccepted = accepted;
+            if (generate) shared.GenerateReset = preparation.reset;
             if (shared.PresentGenerate) RecordGeneration("Present", prepared, accepted);
             return CheckPresentation();
         }
@@ -3169,7 +3180,7 @@ namespace
                 {
                     shared.GenerationAccepted = 0;
                     ok = Present();
-                    preparation.Finish(ok && shared.GenerationAccepted != 0);
+                    if (!ok) preparation.Finish(false);
                     static uint32_t failed = 0;
                     if (!ok && failed++ < 5)
                         Log("Present failed");

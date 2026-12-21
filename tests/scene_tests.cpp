@@ -504,6 +504,31 @@ TEST(frame_generation_expires_after_consumption_before_sdk_dispatch)
     CHECK(frame.reset);
 }
 
+TEST(swap_chain_generation_needs_a_dispatch_to_supply_history)
+{
+    using Dispatch = RS::GenerationDispatch;
+    RS::FramePreparation frame;
+    auto present = [&](uint64_t id, bool expectReset, Dispatch dispatch)
+    {
+        frame.Begin(id, false);
+        CHECK(frame.reset == expectReset);
+        frame.ready = true;
+        CHECK(frame.Consume(id));
+        frame.Finish(dispatch);
+    };
+    present(1, true, Dispatch::Reset);
+    present(2, false, Dispatch::Skipped);
+    CHECK(!frame.generated);
+    present(3, true, Dispatch::Reset);
+    present(4, false, Dispatch::Reset); // The SDK detected a late cut.
+    CHECK(frame.reset && frame.generated && !frame.Interpolated());
+    present(5, false, Dispatch::Interpolated);
+    CHECK(frame.Interpolated());
+    present(6, false, Dispatch::Failed);
+    CHECK(!frame.generated);
+    present(7, true, Dispatch::Reset);
+}
+
 TEST(frame_generation_restarts_after_a_skipped_or_failed_pair)
 {
     RS::FramePreparation frame;

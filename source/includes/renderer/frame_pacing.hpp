@@ -205,6 +205,10 @@ namespace RenderScene
         return current != 0 && current == previous + 1;
     }
 
+    // A swap chain may accept the configuration but skip the dispatch.
+    // Only an actual SDK dispatch can supply history for the next pair.
+    enum class GenerationDispatch { Skipped, Failed, Reset, Interpolated };
+
     // A generation request consumes one preparation, including on an ID
     // mismatch. Keep the last attempted ID for gap diagnostics. Hosts can
     // start at frame zero, so an ID alone cannot indicate readiness.
@@ -245,6 +249,12 @@ namespace RenderScene
         {
             ready = false;
             generated = accepted;
+        }
+
+        void Finish(GenerationDispatch dispatch)
+        {
+            if (dispatch == GenerationDispatch::Reset) reset = true;
+            Finish(dispatch == GenerationDispatch::Reset || dispatch == GenerationDispatch::Interpolated);
         }
 
         bool Interpolated() const { return generated && !reset; }
