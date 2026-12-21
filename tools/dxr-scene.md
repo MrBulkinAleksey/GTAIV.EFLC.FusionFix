@@ -34,6 +34,8 @@ Some apartment blocks share a single deferred material between wall and glass. O
 
 The GTA IV adapter supplies `WindowFinish` to SSR and DXR. On untagged surfaces with |normal Z| below 0.15 and gloss at least 0.35, specular red from 0.25 to 0.425 raises the reflection gloss smoothly up to 0.88. The original lighting G-buffer stays intact. The helper accepts this optional profile through `ScreenInputs`. Zero leaves gloss unchanged. Other polished vertical surfaces with the same inputs can also qualify.
 
+Deferred lighting uses the same profile at c196. It applies a common RGB gain after blending the sky, SSR and DXR and before adding direct sun. Peaks up to one keep their original colour. Higher peaks use a divisor of 1 + mask × (peak − 1) / 8. This preserves hue and avoids a brightness jump on sky misses. Both reflection options off, zero intensity or missing G-buffer inputs disable the profile.
+
 Check a low window facing another building at street level with SSR alone, DXR alone and both. In source view, compare the pane with the stone border while moving sideways. Check a steep upward view separately, where a ray may genuinely miss and keep the sky. Repeat with wet pavement and car paint in view.
 
 ## Camera rays at grazing angles

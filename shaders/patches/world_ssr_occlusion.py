@@ -7,7 +7,7 @@
 # from; but where SSR found the scene in the reflection, the occluder is already in it, and the occlusion darkened it
 # twice: puddles along walls, car paint and shop windows in shaded streets reflected the street darker than it is.
 # Here the occlusion fades out by SSR's weight (r10.w): ao + (1 - ao) x weight x c155.x.
-# c155 (set as the lighting begins) = strength (0 = as the game), scene reflection floor, -, -. Def c192 (one; free there); r11.w free there.
+# c155 (set as the lighting begins) = strength (0 = as the game), scene reflection floor, -, -. c196 supplies WindowFinish.
 #
 # Usage: world_ssr_occlusion.py <FusionShaders checkout with the other patches applied>
 # Commit that state first; the patch is the diff this script leaves (git diff).
@@ -19,7 +19,7 @@ ROOT = Path(sys.argv[1]) / 'win32_30_nv8' / 'deferred_lighting'
 TAG = 'FusionFix world_ssr_occlusion.patch'
 SHADERS = [f'deferred_lightingPS{i}.asm' for i in (1, 2, 3, 4)]
 
-DEF = f'    def c192, 1, 0, 0, 0 // {TAG}: one\n'
+DEF = f'    def c192, 1, 0, 0.15, 0.125 // {TAG}: one, zero, vertical limit, highlight compression\n'
 
 
 def block(ao):
@@ -66,6 +66,36 @@ def patch(path):
       max r11.w, r11.w, c155.y
       mad r11.xyz, r10, r11.w, -{sky}
 """
+    lines[j + 1] += f'''\
+      // Compress bright sky and scene reflections together, before direct sun.
+      if_gt r26.y, c192.y
+        max r11.x, {sky}.x, {sky}.y
+        max r11.x, r11.x, {sky}.z
+        mad r11.x, r11.x, c192.w, -c192.w
+        max r11.x, r11.x, c192.y
+        mad r11.x, r11.x, r26.y, c192.x
+        rcp r11.x, r11.x
+        mul {sky}.xyz, {sky}, r11.x
+      endif
+'''
+    # r26.x holds the material tag. The other components are free until
+    # skin lighting, including across the GGX sun subroutine.
+    spec, normal = ('r4', 'r2') if sky != 'r2' else ('r3', 'r1')
+    sample = [k for k, line in enumerate(lines[:j]) if line.strip() == f'texld {spec}, v0, s2']
+    if len(sample) != 1:
+        sys.exit(f'{path.name}: expected one specular G-buffer sample')
+    lines[sample[0]] += f'''\
+      // WindowFinish in c196. Test raw gloss before the lighting pass decodes it.
+      add r26.y, {spec}.x, -c196.y
+      mul_sat r26.y, r26.y, c196.z
+      add r26.z, {spec}.y, -c196.x
+      cmp r26.y, r26.z, r26.y, c192.y
+      add r26.z, {spec}.y, -c196.w
+      add r26.w, {normal}_abs.z, -c192.z
+      max r26.z, r26.z, r26.w
+      cmp r26.y, r26.z, c192.y, r26.y
+      cmp r26.y, -r26.x, r26.y, c192.y // untagged facade only
+'''
     last_def = max(j for j, l in enumerate(lines) if l.strip().startswith('def c'))
     lines.insert(last_def + 1, DEF)
     path.write_text(''.join(lines))

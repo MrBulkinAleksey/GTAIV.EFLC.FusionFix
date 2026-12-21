@@ -1323,6 +1323,17 @@ public:
     float fSSRIntensity = 1.35f;
     float fSSRGlossBoost = 2.0f;
     float fSSRGlossCutoff = 0.5f;
+
+    // Share the material mask with deferred lighting even on frames when
+    // a camera cut leaves only the native environment to reflect.
+    std::array<float, 4> FacadeFinish() const
+    {
+        if (fSSRIntensity <= 0.f || (!SSREnabled() && !RTReflectionsEnabled()) ||
+            !mMaterialIdRT || !mMaterialIdRT->mD3DTexture || !mNormalRT || !mNormalRT->mD3DTexture ||
+            !mSpecularRT || !mSpecularRT->mD3DTexture) return {};
+        return RayTracingSceneProtocol::WindowFinish;
+    }
+
     int32_t nRTScreenEffects = 15;
     bool bRTReflectionsFast = true;
     float fRTReflectionsFullRoughness = 0.28f;

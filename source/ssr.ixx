@@ -293,8 +293,7 @@ export void RenderScreenSpaceReflections()
     effect->SetFloat(h.fUseGBufferNormals, (hasNormals && R.bSSRGBufferNormals) ? 1.0f : 0.0f);
     if (h.verticalFinish)
     {
-        constexpr std::array<float,4> disabled{};
-        const auto& finish = hasNormals && vehicleUnits ? RayTracingSceneProtocol::WindowFinish : disabled;
+        const auto finish = R.FacadeFinish();
         effect->SetFloatArray(h.verticalFinish, finish.data(), 4);
     }
     // How wet the ground is, as the wet ground pass has it (RenderWetGround, which runs at the end

@@ -5,11 +5,28 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS1.asm b/win32_30_
      def c172, 0.125, 512, 0, 100000000 // FusionFix GGX lights: the reflectance head on, the gloss scale, the sun's distance squared
      def c173, 0.00100000005, 0.00130000005, 0.000699999975, 0.5 // FusionFix GGX lights: keeps the tangent of a surface facing the light from vanishing; a half
      def c180, 12.5, -2, 3, 0.5 // FusionFix GGX lights: one over the view angle's fade, the smoothstep's terms, a half
-+    def c192, 1, 0, 0, 0 // FusionFix world_ssr_occlusion.patch: one
++    def c192, 1, 0, 0.15, 0.125 // FusionFix world_ssr_occlusion.patch: one, zero, vertical limit, highlight compression
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      dcl_texcoord v0.xy
      dcl_texcoord1 v1
-@@ -635,13 +636,21 @@
+@@ -561,6 +562,16 @@
+       dp3_sat r2.w, -c17, r1.yzww
+       add r2.w, r2.w, c2.y
+       texld r4, v0, s2
++      // WindowFinish in c196. Test raw gloss before the lighting pass decodes it.
++      add r26.y, r4.x, -c196.y
++      mul_sat r26.y, r26.y, c196.z
++      add r26.z, r4.y, -c196.x
++      cmp r26.y, r26.z, r26.y, c192.y
++      add r26.z, r4.y, -c196.w
++      add r26.w, r2_abs.z, -c192.z
++      max r26.z, r26.z, r26.w
++      cmp r26.y, r26.z, c192.y, r26.y
++      cmp r26.y, -r26.x, r26.y, c192.y // untagged facade only
+       mov r18.x, r4.y // FusionFix specular sheen: the G-buffer gloss before it is decoded
+       // --- FusionFix specular sheen (c197.x, SpecularSheen in postfx.ixx): materials with no specular map
+       // --- (gta_default and its kind write specular 0, and gloss 258 / 1023 as world_no_specular_mark.patch
+@@ -635,13 +646,31 @@
        texldl r10, r10, s3
 -      add r11.xyz, r10, -r3
 +      // --- FusionFix world_ssr_occlusion.patch: only the sky map goes dark in tunnels
@@ -18,6 +35,16 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS1.asm b/win32_30_
 +      max r11.w, r11.w, c155.y
 +      mad r11.xyz, r10, r11.w, -r3
        mad r3.xyz, r11, r10.w, r3
++      // Compress bright sky and scene reflections together, before direct sun.
++      if_gt r26.y, c192.y
++        max r11.x, r3.x, r3.y
++        max r11.x, r11.x, r3.z
++        mad r11.x, r11.x, c192.w, -c192.w
++        max r11.x, r11.x, c192.y
++        mad r11.x, r11.x, r26.y, c192.x
++        rcp r11.x, r11.x
++        mul r3.xyz, r3, r11.x
++      endif
        // --- FusionFix SSR: the game fades reflections that point below the horizon, since its
        // --- parabolic map only holds the sky. Keep that fade only where SSR found nothing.
        add r11.w, -r0.z, c2.w
@@ -41,11 +68,28 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS2.asm b/win32_30_
      def c172, 0.125, 512, 0, 100000000 // FusionFix GGX lights: the reflectance head on, the gloss scale, the sun's distance squared
      def c173, 0.00100000005, 0.00130000005, 0.000699999975, 0.5 // FusionFix GGX lights: keeps the tangent of a surface facing the light from vanishing; a half
      def c180, 12.5, -2, 3, 0.5 // FusionFix GGX lights: one over the view angle's fade, the smoothstep's terms, a half
-+    def c192, 1, 0, 0, 0 // FusionFix world_ssr_occlusion.patch: one
++    def c192, 1, 0, 0.15, 0.125 // FusionFix world_ssr_occlusion.patch: one, zero, vertical limit, highlight compression
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      dcl_texcoord v0.xy
      dcl_texcoord1 v1
-@@ -649,13 +650,21 @@
+@@ -568,6 +569,16 @@
+       add r4.x, -r4.x, c2.z
+       cmp r3.w, r4.x, r3.w, c0.x
+       texld r4, v0, s2
++      // WindowFinish in c196. Test raw gloss before the lighting pass decodes it.
++      add r26.y, r4.x, -c196.y
++      mul_sat r26.y, r26.y, c196.z
++      add r26.z, r4.y, -c196.x
++      cmp r26.y, r26.z, r26.y, c192.y
++      add r26.z, r4.y, -c196.w
++      add r26.w, r2_abs.z, -c192.z
++      max r26.z, r26.z, r26.w
++      cmp r26.y, r26.z, c192.y, r26.y
++      cmp r26.y, -r26.x, r26.y, c192.y // untagged facade only
+       mov r18.x, r4.y // FusionFix specular sheen: the G-buffer gloss before it is decoded
+       // --- FusionFix specular sheen (c197.x, SpecularSheen in postfx.ixx): materials with no specular map
+       // --- (gta_default and its kind write specular 0, and gloss 258 / 1023 as world_no_specular_mark.patch
+@@ -649,13 +660,31 @@
        texldl r10, r10, s3
 -      add r11.xyz, r10, -r7
 +      // --- FusionFix world_ssr_occlusion.patch: only the sky map goes dark in tunnels
@@ -54,6 +98,16 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS2.asm b/win32_30_
 +      max r11.w, r11.w, c155.y
 +      mad r11.xyz, r10, r11.w, -r7
        mad r7.xyz, r11, r10.w, r7
++      // Compress bright sky and scene reflections together, before direct sun.
++      if_gt r26.y, c192.y
++        max r11.x, r7.x, r7.y
++        max r11.x, r11.x, r7.z
++        mad r11.x, r11.x, c192.w, -c192.w
++        max r11.x, r11.x, c192.y
++        mad r11.x, r11.x, r26.y, c192.x
++        rcp r11.x, r11.x
++        mul r7.xyz, r7, r11.x
++      endif
        // --- FusionFix SSR: the game fades reflections that point below the horizon, since its
        // --- parabolic map only holds the sky. Keep that fade only where SSR found nothing.
        add r11.w, -r0.x, c3.z
@@ -77,11 +131,28 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS3.asm b/win32_30_
      def c176, -9.28, -1.04, 1.04, 0.25 // FusionFix GGX lights: the environment BRDF fit; the game's reflectance head on
      def c177, 2, 512, 5, 4 // FusionFix GGX lights: the gloss scale, unused, four
      def c179, 0.360000014, 11.1111107, -2, 3 // FusionFix GGX lights: where rough begins, over how much, the smoothstep's terms
-+    def c192, 1, 0, 0, 0 // FusionFix world_ssr_occlusion.patch: one
++    def c192, 1, 0, 0.15, 0.125 // FusionFix world_ssr_occlusion.patch: one, zero, vertical limit, highlight compression
      dcl_texcoord v0.xy
      dcl_texcoord1 v1
      dcl_2d s0
-@@ -138,13 +139,21 @@
+@@ -120,6 +121,16 @@
+       add r2.xy, -r0.yzzw, c0.z
+       mov r2.z, c0.w
+       texld r3, v0, s2
++      // WindowFinish in c196. Test raw gloss before the lighting pass decodes it.
++      add r26.y, r3.x, -c196.y
++      mul_sat r26.y, r26.y, c196.z
++      add r26.z, r3.y, -c196.x
++      cmp r26.y, r26.z, r26.y, c192.y
++      add r26.z, r3.y, -c196.w
++      add r26.w, r1_abs.z, -c192.z
++      max r26.z, r26.z, r26.w
++      cmp r26.y, r26.z, c192.y, r26.y
++      cmp r26.y, -r26.x, r26.y, c192.y // untagged facade only
+       mul r12.w, r3.y, r3.y
+       mul r12.w, r12.w, c177.y
+       mad r12.x, r12.w, c177.w, c177.x
+@@ -138,13 +149,31 @@
        texldl r10, r10, s3
 -      add r11.xyz, r10, -r2
 +      // --- FusionFix world_ssr_occlusion.patch: only the sky map goes dark in tunnels
@@ -90,6 +161,16 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS3.asm b/win32_30_
 +      max r11.w, r11.w, c155.y
 +      mad r11.xyz, r10, r11.w, -r2
        mad r2.xyz, r11, r10.w, r2
++      // Compress bright sky and scene reflections together, before direct sun.
++      if_gt r26.y, c192.y
++        max r11.x, r2.x, r2.y
++        max r11.x, r11.x, r2.z
++        mad r11.x, r11.x, c192.w, -c192.w
++        max r11.x, r11.x, c192.y
++        mad r11.x, r11.x, r26.y, c192.x
++        rcp r11.x, r11.x
++        mul r2.xyz, r2, r11.x
++      endif
        // --- FusionFix SSR: the game fades reflections that point below the horizon, since its
        // --- parabolic map only holds the sky. Keep that fade only where SSR found nothing.
        add r11.w, -r0.w, c0.z
@@ -113,11 +194,28 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS4.asm b/win32_30_
      def c176, -9.28, -1.04, 1.04, 0.25 // FusionFix GGX lights: the environment BRDF fit; the game's reflectance head on
      def c177, 2, 512, 5, 4 // FusionFix GGX lights: the gloss scale, unused, four
      def c179, 0.360000014, 11.1111107, -2, 3 // FusionFix GGX lights: where rough begins, over how much, the smoothstep's terms
-+    def c192, 1, 0, 0, 0 // FusionFix world_ssr_occlusion.patch: one
++    def c192, 1, 0, 0.15, 0.125 // FusionFix world_ssr_occlusion.patch: one, zero, vertical limit, highlight compression
      dcl_texcoord v0.xy
      dcl_texcoord1 v1
      dcl_2d s0
-@@ -151,13 +152,21 @@
+@@ -127,6 +128,16 @@
+       add r0.z, -r22.x, c2.z
+       cmp r0.y, r0.z, r0.y, c0.x
+       texld r3, v0, s2
++      // WindowFinish in c196. Test raw gloss before the lighting pass decodes it.
++      add r26.y, r3.x, -c196.y
++      mul_sat r26.y, r26.y, c196.z
++      add r26.z, r3.y, -c196.x
++      cmp r26.y, r26.z, r26.y, c192.y
++      add r26.z, r3.y, -c196.w
++      add r26.w, r1_abs.z, -c192.z
++      max r26.z, r26.z, r26.w
++      cmp r26.y, r26.z, c192.y, r26.y
++      cmp r26.y, -r26.x, r26.y, c192.y // untagged facade only
+       mul r0.z, r3.y, r3.y
+       mul r3.yw, r0.z, c0.xyzz
+       min r4.x, r3.w, c2.x
+@@ -151,13 +162,31 @@
        texldl r10, r10, s3
 -      add r11.xyz, r10, -r2
 +      // --- FusionFix world_ssr_occlusion.patch: only the sky map goes dark in tunnels
@@ -126,6 +224,16 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS4.asm b/win32_30_
 +      max r11.w, r11.w, c155.y
 +      mad r11.xyz, r10, r11.w, -r2
        mad r2.xyz, r11, r10.w, r2
++      // Compress bright sky and scene reflections together, before direct sun.
++      if_gt r26.y, c192.y
++        max r11.x, r2.x, r2.y
++        max r11.x, r11.x, r2.z
++        mad r11.x, r11.x, c192.w, -c192.w
++        max r11.x, r11.x, c192.y
++        mad r11.x, r11.x, r26.y, c192.x
++        rcp r11.x, r11.x
++        mul r2.xyz, r2, r11.x
++      endif
        // --- FusionFix SSR: the game fades reflections that point below the horizon, since its
        // --- parabolic map only holds the sky. Keep that fade only where SSR found nothing.
        add r11.w, -r0.w, c3.z

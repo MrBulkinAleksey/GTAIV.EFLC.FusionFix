@@ -2768,6 +2768,10 @@ public:
         BindDataSampler(pDevice, 8, R.GIResult ? static_cast<IDirect3DBaseTexture9*>(R.GIResult) : R.TransparentTex(), D3DTEXF_LINEAR);
         R.bGIBound = true;
 
+        // Match the SSR receiver mask in all four deferred reflection
+        // variants, including sky misses with no screen-space confidence.
+        const auto finish = R.FacadeFinish();
+        SetPixelConstantsBoth(pDevice, 196, finish.data(), 1);
         IDirect3DBaseTexture9* tex = R.SSRResult ? R.SSRResult : R.TransparentTex();
         BindDataSampler(pDevice, 3, tex, D3DTEXF_LINEAR);
         if (SSRTrace::Active())
