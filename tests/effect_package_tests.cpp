@@ -5,6 +5,7 @@
 #include "resources/temporal/TemporalIds.h"
 #include "resources/CASIds.h"
 #include "resources/SMAAIds.h"
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <initializer_list>
@@ -44,9 +45,16 @@ static bool PixelPass(HMODULE plugin, int id, std::initializer_list<DWORD> chann
                 if (mask ? (writes[slot] & mask) != mask : writes[slot] != 0) return false;
             }
             if (!reads.size()) return true;
+            bool matched = true;
             for (size_t slot = 0; slot < 16; ++slot)
-                if (samples[slot] != (slot < reads.size() ? reads.begin()[slot] : 0)) return false;
-            return true;
+            {
+                const DWORD expected = slot < reads.size() ? reads.begin()[slot] : 0;
+                if (samples[slot] == expected) continue;
+                std::printf("Pixel shader resource %d sampler s%zu expected %lu texture instructions, got %lu\n",
+                    id, slot, expected, samples[slot]);
+                matched = false;
+            }
+            return matched;
         }
         const DWORD count = op == D3DSIO_COMMENT
             ? (token & D3DSI_COMMENTSIZE_MASK) >> D3DSI_COMMENTSIZE_SHIFT
@@ -128,9 +136,10 @@ TEST(packaged_effects_match_their_source_and_default_bytecode)
     CHECK(PixelPass(plugin, IDR_CASUnmasked_PS_compiled, {rgb}, {0, 0, 9}));
     CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_CAMERA, {rg, red}, {1}));
     CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_CAMERA_DEPTH, {rg, red, red}, {1}));
-    CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_RESOLVE, {rgb, rgb}, {9, 5, 1, 9, 1}));
-    CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_IN_PLACE, {rgb}, {9, 5, 1, 9, 1}));
-    CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_STEADY_DEPTH, {red}, {9, 1, 1}));
+    // HistoryMotion reads s2 at the current pixel and conditionally at a foreground neighbour.
+    CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_RESOLVE, {rgb, rgb}, {9, 5, 2, 9, 1}));
+    CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_IN_PLACE, {rgb}, {9, 5, 2, 9, 1}));
+    CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_STEADY_DEPTH, {red}, {9, 1, 2}));
     CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_OPAQUE_LUMA, {red}, {1}));
     CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_REACTIVE, {red}, {1, 1}));
     CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_RAIN_LAYER, {rgb}, {1, 1}));
