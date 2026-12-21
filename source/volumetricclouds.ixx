@@ -695,6 +695,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     auto& [previousClouds, sums, geometry, lit] = clouds.targets;
     auto& output = history ? sums : lit;
     GtaIV::RayCloudUpdate update{};
+    GtaIV::RayCloudUpdate::Axis rayU{}, rayV{};
     auto bindTextures = [&](D3DXHANDLE technique)
     {
         // Bind just the inputs read by this entry point in Clouds.fx. Each
@@ -764,6 +765,14 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             for (auto& vertex : screenQuad.vertices)
                 hemisphere.WorldUV(vertex.u, vertex.v);
         }
+        else if (technique == handles.techRayCloudLight && (rayU.inset > 0.f || rayV.inset > 0.f))
+        {
+            for (auto& vertex : screenQuad.vertices)
+            {
+                vertex.u = rayU.LightUV(vertex.u);
+                vertex.v = rayV.LightUV(vertex.v);
+            }
+        }
         else if (rayTarget && !R.fineReflections)
         {
             for (auto& vertex : screenQuad.vertices)
@@ -821,8 +830,9 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
 
                 // Scene history lives in previousClouds. The scene march below
                 // overwrites both scratch targets before reading them again.
-                const float size = float(R.rayCloudSize);
-                const D3DXVECTOR4 rect(update.x / size, update.y / size, extent / size, extent / size);
+                rayU = update.MapAxis(update.x, update.width, R.rayCloudSize);
+                rayV = update.MapAxis(update.y, update.height, R.rayCloudSize);
+                const D3DXVECTOR4 rect(rayU.origin, rayV.origin, rayU.span, rayV.span);
                 const D3DXVECTOR4 scratch(update.width / halfWidth, update.height / halfHeight,
                     0.5f / halfWidth, 0.5f / halfHeight);
                 if (FAILED(effect->SetVector(handles.vec4RayRect, &rect)) ||

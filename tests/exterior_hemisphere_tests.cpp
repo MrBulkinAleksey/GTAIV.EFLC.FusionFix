@@ -29,6 +29,38 @@ TEST(ray_clouds_cover_the_whole_dome_after_a_cut_and_update_each_tile_once)
     CHECK(!Update::Plan(768,256,0,true,640,0).extent);
 }
 
+TEST(undersampled_cloud_tiles_share_boundary_rays_and_preserve_light_directions)
+{
+    using Update = GtaIV::RayCloudUpdate;
+    constexpr unsigned size = 1536, tile = 512;
+    const auto closeUV = [](float a, float b) { return std::abs(a - b) < 2e-7f; };
+    for (unsigned rows : {2u, 225u, 400u, 511u})
+    {
+        float previous = 0.f;
+        for (unsigned row = 0; row < 3; ++row)
+        {
+            const auto update = Update::Plan(size,tile,3*row,true,640,rows);
+            const auto u = update.MapAxis(update.x,update.width,size);
+            const auto v = update.MapAxis(update.y,update.height,size);
+            CHECK(u.inset == 0.f && u.LightUV(0.5f) == 0.5f);
+            const auto ray = [&](float uv) { return v.origin + uv * v.span; };
+            CHECK(closeUV(ray(0.5f / rows),previous));
+            previous = ray(1.f - 0.5f / rows);
+            for (unsigned y = 0; y < tile; ++y)
+            {
+                const float source = v.LightUV((y + 0.5f) / tile);
+                CHECK(source >= 0.5f / rows && source <= 1.f - 0.5f / rows);
+                CHECK(closeUV(ray(source),(update.y + y + 0.5f) / size));
+            }
+        }
+        CHECK(closeUV(previous,1.f));
+    }
+    const auto seed = Update::Plan(size,tile,0,false,640,400);
+    CHECK(seed.MapAxis(0,400,size).inset == 0.f);
+    const auto tiny = Update::Plan(size,tile,0,true,640,1);
+    CHECK(tiny.MapAxis(0,1,size).inset == 0.f);
+}
+
 TEST(exterior_capture_checks_depth_where_colour_filters_multiple_source_texels)
 {
     using Sky = GtaIV::ExteriorHemisphere;

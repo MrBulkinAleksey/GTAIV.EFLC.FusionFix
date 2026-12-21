@@ -11,6 +11,26 @@ namespace GtaIV
         unsigned x{}, y{}, extent{}, width{}, height{};
         bool Upscale() const { return width < extent || height < extent; }
 
+        // An undersampled tile needs its first and last rays on the shared
+        // edges. Expand the march rectangle by half a sample at each end,
+        // then inset the lighting quad to recover the original directions.
+        struct Axis
+        {
+            float origin{}, span{}, inset{};
+            float LightUV(float uv) const { return inset + uv * (1.f - 2.f * inset); }
+        };
+
+        Axis MapAxis(unsigned offset, unsigned samples, unsigned size) const
+        {
+            if (!size) return {};
+            const float scale = 1.f / float(size);
+            const float length = float(extent) * scale;
+            if (extent == size || samples >= extent || samples < 2)
+                return {float(offset) * scale, length, 0.f};
+            const float step = length / float(samples - 1);
+            return {float(offset) * scale - 0.5f * step, length + step, 0.5f / float(samples)};
+        }
+
         static RayCloudUpdate Plan(unsigned size, unsigned tile, unsigned frame, bool continuous,
             unsigned availableWidth, unsigned availableHeight)
         {
