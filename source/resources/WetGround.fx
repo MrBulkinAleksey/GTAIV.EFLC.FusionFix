@@ -92,16 +92,15 @@ Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
     float3 v = float3((vpos + 0.5) * vec4ProjInfo.xy + vec4ProjInfo.zw, 1.0);
     // Evaluate derivatives before the divergent material and sky exits.
     // Camera-relative coordinates retain precision on distant streets.
-    float3 tangentX = ddx(v * z), tangentY = ddy(v * z);
-    float3 face = cross(tangentX, tangentY);
+    float3 centre = v * z;
+    float3 tangentX = ddx(centre), tangentY = ddy(centre);
     [branch]
     if (raw <= 0.0 || raw >= 0.99999)
         return o; // sky
 
-    // The category: the ID in whole steps, less its 128 and 8 bits.
-    float id = floor(tex2D(MaterialTex, uv).r * 255.0 + 0.4);
-    id -= id >= 128.0 ? 128.0 : 0.0;
-    float category = fmod(id, 8.0);
+    // The category occupies the low three bits, independent of both flags.
+    float rawId = floor(tex2Dlod(MaterialTex, float4(uv, 0, 0)).r * 255.0 + 0.4);
+    float category = frac(rawId * 0.125) * 8.0;
     float allow = dot(vec4Allow0, float4(category == 0.0, category == 1.0, category == 2.0, category == 3.0)) +
                   dot(vec4Allow1, float4(category == 4.0, category == 5.0, category == 6.0, category == 7.0));
 
@@ -114,18 +113,12 @@ Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
         float3 c = kColours[0];
         for (int i = 1; i < 8; ++i)
             c = category == i ? kColours[i] : c;
-        float rawId = floor(tex2D(MaterialTex, uv).r * 255.0 + 0.4);
-        c *= fmod(rawId, 16.0) >= 8.0 ? 0.45 : 1.0;
+        c *= frac(rawId * 0.0625) >= 0.5 ? 0.45 : 1.0;
         c = rawId >= 128.0 ? c.bgr : c;
         o.albedo.rgb = c;
         o.specular.xy = 0.0;
         return o;
     }
-
-    float4 g = o.normal;
-    float3 f = frac(g.w * float3(0.998046875, 7.984375, 63.875));
-    f.xy -= f.yz * 0.125;
-    float3 N = normalize(g.xyz * 256.0 + f - 127.999992);
 
     float sky = smoothstep(0.25, 0.6, o.specular.z);
     float wet = vec4Wet.x * allow * sky;
@@ -140,6 +133,10 @@ Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
         return o;
     }
 
+    float4 g = o.normal;
+    float3 f = frac(g.w * float3(0.998046875, 7.984375, 63.875));
+    f.xy -= f.yz * 0.125;
+    float3 N = normalize(g.xyz * 256.0 + f - 127.999992);
 
     float3 dir = float3(dot(v, vec4WorldX.xyz), dot(v, vec4WorldY.xyz), dot(v, vec4WorldZ.xyz));
     float3 P = float3(vec4WorldX.w, vec4WorldY.w, vec4WorldZ.w) + dir * z;
@@ -147,6 +144,7 @@ Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
 
     // Texture relief must not punch holes in a pool. Use the actual slope
     // except at silhouettes and degenerate quads. Reject undersides.
+    float3 face = cross(tangentX, tangentY);
     float area2 = dot(face, face);
     float up = saturate(abs(dot(face, vec4WorldZ.xyz)) * rsqrt(max(area2, 1e-20)));
     float depthGap = max(abs(tangentX.z), abs(tangentY.z)) / max(z, 0.01);
@@ -154,16 +152,25 @@ Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
     float ground = smoothstep(0.7, 0.95, N.z);
     float flat = smoothstep(0.988, 0.9986, slope) * smoothstep(0.65, 0.88, N.z);
 
-    // Two octaves of the map, the second breaking up the first's edges.
-    float n = tex2D(NoiseTex, P.xy * vec4Shape.x).r * 0.8 + tex2D(NoiseTex, P.xy * vec4Shape.x * 3.7 + 0.31).r * 0.2;
+    // Use gradients from before the divergent exits for both octaves.
+    // Walls and film-only settings need neither noise nor basin taps.
+    float n = 0.0;
     [branch]
-    if (flat > 0.0 && distance < 35.0 && vec4TrackGrid.w < 1.0)
+    if (flat > 0.0 && vec4Wet.y > 0.0)
     {
-        float2 stepX = float2(clamp(0.4 / max(1e-4, abs(vec4ProjInfo.x) * z), 1.0, 32.0), 0.0);
-        float3 centre = v * z;
-        float basin = BasinHeight(uv, stepX, v, centre) + BasinHeight(uv, -stepX, v, centre)
-                    + BasinHeight(uv, stepX.yx, v, centre) + BasinHeight(uv, -stepX.yx, v, centre);
-        n = saturate(n + clamp(basin * 0.8, -0.10, 0.10) * (1.0 - smoothstep(20.0, 35.0, distance)) * (1.0 - vec4TrackGrid.w));
+        float2 tile = P.xy * vec4Shape.x;
+        float2 dx = float2(dot(tangentX, vec4WorldX.xyz), dot(tangentX, vec4WorldY.xyz)) * vec4Shape.x;
+        float2 dy = float2(dot(tangentY, vec4WorldX.xyz), dot(tangentY, vec4WorldY.xyz)) * vec4Shape.x;
+        n = tex2Dgrad(NoiseTex, tile, dx, dy).r * 0.8 +
+            tex2Dgrad(NoiseTex, tile * 3.7 + 0.31, dx * 3.7, dy * 3.7).r * 0.2;
+        [branch]
+        if (distance < 35.0 && vec4TrackGrid.w < 1.0)
+        {
+            float2 stepX = float2(clamp(0.4 / max(1e-4, abs(vec4ProjInfo.x) * z), 1.0, 32.0), 0.0);
+            float basin = BasinHeight(uv, stepX, v, centre) + BasinHeight(uv, -stepX, v, centre)
+                        + BasinHeight(uv, stepX.yx, v, centre) + BasinHeight(uv, -stepX.yx, v, centre);
+            n = saturate(n + clamp(basin * 0.8, -0.10, 0.10) * (1.0 - smoothstep(20.0, 35.0, distance)) * (1.0 - vec4TrackGrid.w));
+        }
     }
     // Wheel stamps reach 1, footprints stop at 0.7. Check height on stacked roads.
     [branch]
@@ -203,23 +210,28 @@ Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
     // Keep the wet film unchanged while tempering puddle reflections and specular highlights.
     o.specular.x = lerp(filmSpec, puddleMaterial.y, puddle);
 
-    // The water's surface is level, and the rain rings it.
-    float3 Nw = normalize(lerp(N, float3(0.0, 0.0, 1.0), puddle));
-    float near = saturate((vec4Shape.z - distance) / (vec4Shape.z * 0.6));
-    float ringStrength = vec4Shape.y * vec4Wet.z * puddle * near;
+    // A wet film changes the material alone. Keep the packed G-buffer
+    // normal intact unless a puddle actually changes the surface.
     float2 tilt = 0.0;
     [branch]
-    if (ringStrength > 0.0)
+    if (puddle > 0.0)
     {
-        tilt = Rings(P.xy, 0.35, 1.0, 0.0) + Rings(P.xy, 0.35 * 1.37, 0.81, 5.3) + Rings(P.xy, 0.35 * 0.83, 1.23, 11.7);
-        Nw = normalize(Nw + float3(tilt * ringStrength * 0.3, 0.0));
+        float3 Nw = normalize(lerp(N, float3(0.0, 0.0, 1.0), puddle));
+        float fade = saturate((vec4Shape.z - distance) / (vec4Shape.z * 0.6));
+        float ringStrength = vec4Shape.y * vec4Wet.z * puddle * fade;
+        [branch]
+        if (ringStrength > 0.0)
+        {
+            tilt = Rings(P.xy, 0.35, 1.0, 0.0) + Rings(P.xy, 0.35 * 1.37, 0.81, 5.3) + Rings(P.xy, 0.35 * 0.83, 1.23, 11.7);
+            Nw = normalize(Nw + float3(tilt * ringStrength * 0.3, 0.0));
+        }
+        o.normal.xyz = Nw * 0.5 + 0.5;
     }
-    o.normal.xyz = Nw * 0.5 + 0.5;
 
     [branch]
     if (fDebug == 2.0)
     {
-        o.albedo.rgb = float3(wet, puddle, saturate(abs(tilt.x) + abs(tilt.y)) * (ringStrength > 0.0));
+        o.albedo.rgb = float3(wet, puddle, saturate(abs(tilt.x) + abs(tilt.y)));
         o.specular.xy = 0.0;
     }
     return o;
