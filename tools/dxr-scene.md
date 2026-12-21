@@ -259,12 +259,28 @@ Use a **render size** of 1280 × 800. Press **Ctrl+Shift+F10** after a few gamep
 | SSR intermediates | Half-size SSR with DXR | 14.65 |
 | SSR intermediates | Full-size SSR with DXR | 49.80 |
 | SSR intermediates | Full-size SSR alone | 47.85 |
+| Contact shadows | Off / half / full, R16F | 0 / 3.91 / 7.81 |
+| Contact shadows | Half / full, RGBA16F fallback | 15.625 / 31.25 |
+| Indirect light | Off / half without history / half with history | 0 / 11.72 / 15.625 |
+| Ambient occlusion | Off / half SAO / half GTAO, L8 | 0 / 5.69 / 6.65 |
 | Screen clouds | Off / half / full | 0 / 7.81 / 31.25 |
 | Skin scattering | Off / on | 0 / 15.625 |
 
 For the D3D9 SSR rows use `RayTracedScreenEffects = 0`, half-size march depth, temporal accumulation, neighbour fill and smoothing. The helper can otherwise take over tracing. Toggle full, half and off while looking at glass and wet paint. Check a camera cut and repeat at an odd internal size with FSR. Use **Ctrl+Shift+F11** for a separate trace of viewports, the temporal input and lighting. Its texture readbacks affect timings.
 
+For D3D9 lighting and AO, set `RayTracedScreenEffects = 0` and use the default smoothing and temporal settings. Wait for scene history and a lit outdoor frame. After a reload, log again a few frames later to read the new allocation. A temporary handoff to DXR can keep previous textures available for fallback. Explicitly switching the host effect off frees its private textures.
+
+- Compare `FusedLightingPasses = 1` and `0` in gameplay with both effects at half size. At `SSRSmoothing = 2` the fused filter reads five distinct points per input. Repeat with a fractional radius and an odd internal size. Inspect thin shadows across kerbs and moving cars. Debug views 7 and 10 select separate processing, so use them to diagnose contacts and GI history after comparing the fused result. View 8 shows GI.
+- Switch `ContactShadowsHalfResolution` between 1 and 0, cut the camera and look for stale shadows. With `IndirectLightTemporal = 0` check GI memory outside debug view 10. The R16F contact path needs filtering and mixed bit depths across render targets.
+- Compare AO off, SAO and GTAO. Check for five depth levels in SAO and four in half-size GTAO. With two R16F buffers in place of L8, add 0.49 MiB to either half-size figure. Switch `AmbientOcclusionHalfResolution` and `AmbientOcclusionBlurPasses` live. Check the horizon, railings against the sky and a moving vehicle after a camera cut. GTAO should seed history directly on its first frame.
+
 Toggle skin scattering in debug view 9. The red mask should remain visible with the effect off. Approach a pedestrian under a headlight, then move away and check for abrupt changes on the face and hands. Change `CloudsHalfResolution` with **Ctrl+Shift+F10**, wait for the next fog pass and log again. Check the first clear frame and the following accumulated frames for stale clouds after a cut. With the car facing daylight, reseed with **Ctrl+Shift+F9** and verify one full DXR sky refresh before tiled updates resume. After a device reset check `cloud noise coverage` for managed or staged uploads and no pending retries.
+
+### D3D9 effect startup
+
+The plugin packages the source and stock FXO bytecode for nine effects. CI compares the built ASI resources with the input files. Check `PostFx.Shaders` on first launch for embedded bytecode timings as each effect loads. Optional effects can load later. A compiler failure should log diagnostics without opening a dialog.
+
+Change a compile-time setting such as `SSRSteps = 48` and restart twice. The first run should compile the custom variant if absent. The second should read it from `FusionFixShaderCache`. Only a matching `.fxcache` header, size and payload checksum allow a disk hit. Earlier raw `.fxo` files cannot supply a custom variant. Restore the default to check embedded loading again.
 
 ### Shader regression checks
 

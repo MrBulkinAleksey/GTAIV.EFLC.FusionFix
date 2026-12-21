@@ -43,7 +43,7 @@ permissions:
 
 jobs:
   # Fast feedback on shaders while the builds run: applies shaders/patches, assembles
-  # every game shader and compiles the HLSL effects the game compiles at runtime.
+  # every game shader and checks custom variants. The plugin builds the stock effects.
   shaders:
     runs-on: windows-2025-vs2026
 
@@ -65,9 +65,8 @@ jobs:
       shell: cmd
       run: |
         call buildshaders.bat || exit 1
-        for %%F in (source\resources\*.fx) do (
-          "source\dxsdk\lib\x86\fxc.exe" /T fx_2_0 /nologo /Fo "%TEMP%\%%~nF.fxo" "%%F" || exit 1
-        )
+        "source\dxsdk\lib\x86\fxc.exe" /T fx_2_0 /nologo /D GTAO_SLICES=3 /D NUM_SAMPLES=16 /Fo "%TEMP%\AO-custom.fxo" "source\resources\AO.fx" || exit 1
+        "source\dxsdk\lib\x86\fxc.exe" /T fx_2_0 /nologo /D NUM_STEPS=48 /D GI_RAYS=6 /Fo "%TEMP%\SSR-custom.fxo" "source\resources\SSR.fx" || exit 1
 
     - name: Upload compiled shaders
       uses: actions/upload-artifact@v7
@@ -128,7 +127,7 @@ jobs:
           old=$(cat build/.cache-sha)
           if git cat-file -e "$old^{commit}" 2>/dev/null; then
             if ! git diff --name-only "$old" HEAD | grep -qx 'premake5.lua' &&
-               ! git diff --diff-filter=ADR --name-only "$old" HEAD | grep -q '^source/'; then
+               ! git diff --diff-filter=ADR --name-only "$old" HEAD | grep -Eq '^(source|tests)/'; then
               need_premake=0
             fi
           fi
@@ -165,6 +164,8 @@ jobs:
         git rev-parse HEAD | Out-File -Encoding ascii -NoNewline build/.cache-sha
 
     - name: Run tests
+      env:
+        FUSIONFIX_TEST_ASI: bin\GTAIV.EFLC.FusionFix.asi
       run: |
         ./build/tests/Release/GTAIV.EFLC.FusionFix.Tests.exe
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

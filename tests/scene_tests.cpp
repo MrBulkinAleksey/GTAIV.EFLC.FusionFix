@@ -152,27 +152,50 @@ TEST(screen_reflection_targets_follow_the_pass_grid_and_share_the_half_trace)
     CHECK(T::Plan(0, 1, use) == T{});
 }
 
+static uint64_t ScreenBytes(const auto& plan)
+{
+    uint64_t total = 0;
+    for (const auto& grid : plan.size) total += grid.Bytes();
+    return total;
+}
+
+TEST(screen_lighting_storage_tracks_format_resolution_and_accumulation)
+{
+    using T = RS::LightingTargets;
+    CHECK(ScreenBytes(T{}) == 0);
+    T::Options use{ true, true, true, true };
+    CHECK(ScreenBytes(T::Plan(1280, 800, use)) == 4096000);
+    use.half = false;
+    CHECK(ScreenBytes(T::Plan(1280, 800, use)) == 8192000);
+    use.half = true;
+    use.scalar = false;
+    CHECK(ScreenBytes(T::Plan(1280, 800, use)) == 16384000);
+    use.temporal = false;
+    CHECK(ScreenBytes(T::Plan(1280, 800, use)) == 12288000);
+
+    using AO = RS::OcclusionTargets;
+    AO::Options ao{ true, false, true, true, false, 5, 3, 4 };
+    CHECK(ScreenBytes(AO{}) == 0);
+    CHECK(ScreenBytes(AO::Plan(1280, 800, ao)) == 5968000);
+    ao.gtao = true;
+    CHECK(ScreenBytes(AO::Plan(1280, 800, ao)) == 6976000);
+}
+
 TEST(screen_reflection_intermediate_bytes_are_bounded_by_the_selected_grid)
 {
     using T = RS::ReflectionTargets;
-    const auto bytes = [](const T& plan)
-    {
-        uint64_t total = 0;
-        for (int i = 0; i < T::Count; ++i) total += plan.Bytes(T::Slot(i));
-        return total;
-    };
     T::Options use{};
     use.half = use.guide = use.halfDepth = use.smoothing = use.glass = true;
     use.fallback = use.neighbours = use.distanceGate = use.temporal = true;
     constexpr uint64_t pixels = 1280u * 800u;
-    CHECK(bytes(T{}) == 0);
+    CHECK(ScreenBytes(T{}) == 0);
     // Seven FP16 textures and one depth texture at half resolution.
-    CHECK(bytes(T::Plan(1280, 800, use)) == pixels / 4 * (7 * 8 + 4));
+    CHECK(ScreenBytes(T::Plan(1280, 800, use)) == pixels / 4 * (7 * 8 + 4));
     use.half = false;
     // The full-size trace needs a separate half-size guide for DXR.
-    CHECK(bytes(T::Plan(1280, 800, use)) == pixels * 6 * 8 + pixels / 4 * (8 + 4));
+    CHECK(ScreenBytes(T::Plan(1280, 800, use)) == pixels * 6 * 8 + pixels / 4 * (8 + 4));
     use.guide = false;
-    CHECK(bytes(T::Plan(1280, 800, use)) == pixels * 6 * 8 + pixels / 4 * 4);
+    CHECK(ScreenBytes(T::Plan(1280, 800, use)) == pixels * 6 * 8 + pixels / 4 * 4);
 }
 
 TEST(screen_reflection_fill_uses_distance_without_temporal_and_shares_filter_storage)
