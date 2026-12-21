@@ -230,18 +230,6 @@ public:
     // --------- game textures --------- 
     IDirect3DTexture9* FullScreenTex = nullptr; // game hdr texture
     IDirect3DTexture9* HalfScreenTex = nullptr; // game half res screen texture
-    // IDirect3DTexture9* pQuarterHDRTex = nullptr; //  game 1/4 res screen texture
-    // IDirect3DTexture9* CascadeAtlasTex = nullptr;
-    // IDirect3DSurface9* CascadeAtlasSurf = nullptr;
-
-    // IDirect3DTexture9* NormalTex = nullptr;
-    IDirect3DTexture9* DiffuseTex = nullptr;
-    IDirect3DTexture9* SpecularTex = nullptr;
-    IDirect3DTexture9* DepthTex = nullptr;
-    // IDirect3DTexture9* StencilTex = nullptr;
-    // IDirect3DTexture9* BloomTex = nullptr;
-    // IDirect3DTexture9* CurrentLumTex = nullptr;
-
 
     //------- full screen ---------
     // postfx textures created
@@ -1938,15 +1926,6 @@ public:
         cloudNoiseDefaultPool = cloudDetailDefaultPool = false;
         cloudNoiseRetryAt = cloudDetailRetryAt = 0;
         SAFE_RELEASE(TransparentTexture);
-        // NormalTex = nullptr;
-        DiffuseTex = nullptr;
-        // SpecularTex = nullptr;
-        // StencilTex = nullptr;
-        // BloomTex = nullptr;
-        // CurrentLumTex = nullptr;
-        // DepthTex = nullptr;
-        // CascadeAtlasTex = nullptr;
-
         FullScreenTex = nullptr;
         HalfScreenTex = nullptr;
         // pQuarterHDRTex = nullptr;

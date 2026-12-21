@@ -78,21 +78,6 @@ using namespace PostFxPass;
 class PostFX
 {
 private:
-    struct VertexFormat
-    {
-        float Pos[3];
-        float TexCoord[2];
-    };
-
-    static inline IDirect3DVertexBuffer9* mQuadVertexBuffer;
-    static inline IDirect3DVertexDeclaration9* mQuadVertexDecl;
-
-    static inline UINT lastoffset = 0;
-    static inline UINT laststride = 0;
-
-    static inline IDirect3DVertexBuffer9* last_VertexBuffer = 0;
-    static inline IDirect3DVertexDeclaration9* last_VertexDecl = 0;
-
     static inline IDirect3DBaseTexture9* prePostFx[PostfxTextureCount] = { 0 };
     static inline DWORD Samplers[PostfxTextureCount] = { D3DTEXF_LINEAR };
     static inline HMODULE hm = NULL;
@@ -325,32 +310,14 @@ private:
         ReleaseScreenSpaceTargets();
         ReleaseSkyTargets();
         TemporalAA::ReleaseResources();
-        // PostFxResources.mSpecularAoRT    =nullptr;
         PostFxResources.mNormalRT = nullptr;
         PostFxResources.mDiffuseRT = nullptr;
         PostFxResources.mMaterialIdRT = nullptr;
-        // PostFxResources.mSpecularRT      =nullptr;
-        // PostFxResources.mDepthRT         =nullptr;
-        // PostFxResources.mStencilRT       =nullptr;
+        PostFxResources.mSpecularRT = nullptr;
+        PostFxResources.mDepthRT = nullptr;
         PostFxResources.mFullScreenRT = nullptr;
-        // PostFxResources.mFullScreenRT2   =nullptr;
         PostFxResources.mHalfScreenRT = nullptr;
-        // PostFxResources.mCascadeAtlasRT  =nullptr;
-        // PostFxResources.mQuarterScreenRT =nullptr;
-        // PostFxResources.mBloomRT         =nullptr;
-        // PostFxResources.mCurrentLum      =nullptr;
 
-        if (mQuadVertexBuffer)
-        {
-            mQuadVertexBuffer->Release();
-            mQuadVertexBuffer = nullptr;
-        }
-
-        if (mQuadVertexDecl)
-        {
-            mQuadVertexDecl->Release();
-            mQuadVertexDecl = nullptr;
-        }
         if (PostFxResources.AOEffect)
             PostFxResources.AOEffect->OnLostDevice();
         if (PostFxResources.SSREffect)
@@ -405,31 +372,6 @@ private:
         PostFxResources.createTextures(width, height, hm);
         // Motion vectors, depth and the reactive mask at the size the scene renders at
         TemporalAA::CreateResources(RenderScale::ToRenderWidth(width), RenderScale::ToRenderHeight(height));
-
-        D3DVERTEXELEMENT9 vertexDeclElements[] =
-        {
-            {0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0},
-            {0, 12, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0},
-            D3DDECL_END()
-        };
-
-        rage::grcDevice::GetD3DDevice()->CreateVertexDeclaration(vertexDeclElements, &mQuadVertexDecl);
-
-        RealDevice(rage::grcDevice::GetD3DDevice())->CreateVertexBuffer(6 * sizeof(VertexFormat), 0, 0, D3DPOOL_DEFAULT, &mQuadVertexBuffer, NULL);
-
-        VertexFormat* vertexData = 0;
-        D3DXVECTOR2 pixelSize = D3DXVECTOR2(1.0f / width, 1.0f / height);
-
-        mQuadVertexBuffer->Lock(0, 0, (void**)&vertexData, 0);
-
-        vertexData[0] = { -1.0f - pixelSize.x, -1.0f + pixelSize.y, 0.0f, 0.0f, 1.0f };
-        vertexData[1] = { -1.0f - pixelSize.x,  1.0f + pixelSize.y, 0.0f, 0.0f, 0.0f };
-        vertexData[2] = { 1.0f - pixelSize.x, -1.0f + pixelSize.y, 0.0f, 1.0f, 1.0f };
-        vertexData[3] = { -1.0f - pixelSize.x,  1.0f + pixelSize.y, 0.0f, 0.0f, 0.0f };
-        vertexData[4] = { 1.0f - pixelSize.x,  1.0f + pixelSize.y, 0.0f, 1.0f, 0.0f };
-        vertexData[5] = { 1.0f - pixelSize.x, -1.0f + pixelSize.y, 0.0f, 1.0f, 1.0f };
-
-        mQuadVertexBuffer->Unlock();
 
         // The screen space effects work on the scene, at the size it renders at
         width = static_cast<int32_t>(RenderScale::ToRenderWidth(static_cast<uint32_t>(width)));
@@ -1141,22 +1083,8 @@ private:
         IDirect3DVertexShader9* oldvs = 0;
         IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
 
-        // get textures
-        // if(PostFxResources.mNormalRT->mD3DTexture == nullptr)
-        //     return;
-        // PostFxResources.NormalTex = PostFxResources.mNormalRT->mD3DTexture;
-        PostFxResources.DiffuseTex = PostFxResources.mDiffuseRT->mD3DTexture;
-        PostFxResources.SpecularTex = PostFxResources.mSpecularRT->mD3DTexture;
-        // PostFxResources.StencilTex = PostFxResources.mStencilRT->mD3DTexture;
-        // PostFxResources.BloomTex = PostFxResources.mBloomRT->mD3DTexture;
-        // PostFxResources.CurrentLumTex = PostFxResources.mCurrentLum->mD3DTexture;
-        PostFxResources.DepthTex = PostFxResources.mDepthRT->mD3DTexture;
-        // if (PostFxResources.mCascadeAtlasRT)
-        //     PostFxResources.CascadeAtlasTex = PostFxResources.mCascadeAtlasRT->mD3DTexture;
-
         PostFxResources.FullScreenTex = PostFxResources.mFullScreenRT->mD3DTexture;
-        PostFxResources.HalfScreenTex = PostFxResources.mHalfScreenRT->mD3DTexture;
-        // PostFxResources.pQuarterHDRTex = PostFxResources.mQuarterScreenRT->mD3DTexture;
+        PostFxResources.HalfScreenTex = PostFxResources.mHalfScreenRT ? PostFxResources.mHalfScreenRT->mD3DTexture : nullptr;
 
         // get surfaces
         PostFxResources.FullScreenTex->GetSurfaceLevel(0, &PostFxResources.FullScreenSurface);
@@ -1199,9 +1127,6 @@ private:
         // release
         SAFE_RELEASE(oldps);
         SAFE_RELEASE(oldvs);
-
-        SAFE_RELEASE(last_VertexDecl);
-        SAFE_RELEASE(last_VertexBuffer);
 
         SAFE_RELEASE(PostFxResources.backBuffer);
         SAFE_RELEASE(PostFxResources.FullScreenSurface_temp1);
@@ -1314,7 +1239,7 @@ private:
                     static auto dof = FusionFixSettings.GetRef("PREF_TCYC_DOF");
                     if (dof->get() > FusionFixSettings.DofText.eCutscenesOnly || (dof->get() == FusionFixSettings.DofText.eCutscenesOnly && CCutsceneManager::IsRunning()) || shouldModifyMapMenuBackground())
                     {
-                        if (PostFxResources.dof_blur_ps && PostFxResources.depth_of_field_tent_ps && PostFxResources.dof_coc_ps)
+                        if (PostFxResources.HalfScreenTex && PostFxResources.dof_blur_ps && PostFxResources.depth_of_field_tent_ps && PostFxResources.dof_coc_ps)
                         {
                             if (PostFxResources.FullScreenDownsampleSurf && PostFxResources.FullScreenDownsampleSurf2)
                             {
@@ -1356,7 +1281,8 @@ private:
                     if (refSunShafts->get() && (CTimeCycleExt::GetSSIntensity() > 0.0f || flareSeen))
                     {
                         // 2 passes at half res
-                        if (PostFxResources.SSPrepass_PS && PostFxResources.SSDraw_PS)
+                        if (PostFxResources.SSPrepass_PS && PostFxResources.SSDraw_PS && PostFxResources.SSAdd_PS &&
+                            PostFxResources.mDiffuseRT && PostFxResources.mDiffuseRT->mD3DTexture)
                         {
                             if (PostFxResources.FullScreenDownsampleSurf && PostFxResources.FullScreenDownsampleSurf2)
                             {
@@ -1378,7 +1304,7 @@ private:
                                 if (PostFxResources.bEnablePreAlphaDepth)
                                     SetTextureBoth(pDevice, 1, PostDepth());
                                 SetTextureBoth(pDevice, 2, PostFxResources.textureRead);
-                                SetTextureBoth(pDevice, 13, PostFxResources.DiffuseTex);
+                                SetTextureBoth(pDevice, 13, PostFxResources.mDiffuseRT->mD3DTexture);
                                 pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
 
                                 // sample sunshafts from a cropped texture
@@ -2106,7 +2032,8 @@ private:
     static int DrawSkyMain(int _this, void* edx, int a2, int a3, char a4, char a5, int a6, char a7)
     {
         auto pDevice = rage::grcDevice::GetD3DDevice();
-        if (!PostFxResources.DiffuseTex)
+        auto* diffuse = PostFxResources.mDiffuseRT;
+        if (!diffuse || !diffuse->mD3DTexture)
             return hbDrawSkyHook.fun(_this, edx, a2, a3, a4, a5, a6, a7);
 
         static const bool independentBitDepths = [&]()
@@ -2119,7 +2046,7 @@ private:
 
         IDirect3DSurface9* DiffuseSurf = nullptr;
         IDirect3DSurface9* target = nullptr;
-        PostFxResources.DiffuseTex->GetSurfaceLevel(0, &DiffuseSurf);
+        diffuse->mD3DTexture->GetSurfaceLevel(0, &DiffuseSurf);
         pDevice->GetRenderTarget(0, &target);
         D3DSURFACE_DESC diffuseDesc = {}, targetDesc = {};
         const bool scene = DiffuseSurf && target && SUCCEEDED(DiffuseSurf->GetDesc(&diffuseDesc)) && SUCCEEDED(target->GetDesc(&targetDesc)) &&
