@@ -112,6 +112,7 @@ namespace
     rage::grcRenderTargetPC* HudLessRT = nullptr;
     rage::grcRenderTargetPC* SavedRT = nullptr;     // the back buffer while the rendered frame is presented
     bool bHudLessCaptured = false;  // this frame
+    uint64_t retryTargetsAfter = 0;
 
     // Sharpening: the post processing leaves it to the frames as they are shown (SharpenShownFrame in sharpening.ixx), from
     // a frame into a target, with the finished frame and the one before the HUD to tell the HUD
@@ -536,11 +537,17 @@ namespace
             }
         }
         TargetWidth = TargetHeight = 0;
+        retryTargetsAfter = 0;
         bHudLessCaptured = false;
         HudLessFrame = 0;
     }
 
     enum class Targets { Present, Capture, ManualGeneration };
+
+    bool WaitingForTargets()
+    {
+        return retryTargetsAfter && GetTickCount64() < retryTargetsAfter;
+    }
 
     // Add targets as needed without discarding a pre-HUD capture of this frame.
     bool CreateTargets(uint32_t width, uint32_t height, Targets use)
@@ -557,7 +564,14 @@ namespace
         if (same && PresentRT && (!hudLess || HudLessRT) && (!full || GeneratedRT) && (!save || SavedRT))
             return true;
         if (!same)
+        {
             ReleaseTargets();
+            TargetWidth = width;
+            TargetHeight = height;
+            bTargetsEightBit = eightBit;
+        }
+        else if (WaitingForTargets())
+            return false;
 
         auto desc = rage::OwnRenderTargetDesc(eightBit ? rage::GRCFMT_A8R8G8B8 : rage::GRCFMT_A16B16G16R16F);
         uint32_t bits = eightBit ? 32 : 64;
@@ -565,18 +579,20 @@ namespace
         {
             if (!rt)
                 rt = rage::CreateEmptyRenderTarget(name, width, height, bits, desc);
-            return rt && rt->mD3DTexture;
+            if (rt && rt->mD3DTexture) return true;
+            if (rt) rt->Destroy();
+            rt = nullptr;
+            return false;
         };
         bool made = make(PresentRT, "FrameGenerationPresent") && (!hudLess || make(HudLessRT, "FrameGenerationHudLess")) &&
             (!full || make(GeneratedRT, "FrameGenerationGenerated")) && (!save || make(SavedRT, "FrameGenerationSaved"));
         if (!made)
         {
-            ReleaseTargets();
+            // Keep the valid pre-HUD and rendered images for the fallback.
+            retryTargetsAfter = GetTickCount64() + 2000;
             return false;
         }
-        TargetWidth = width;
-        TargetHeight = height;
-        bTargetsEightBit = eightBit;
+        retryTargetsAfter = 0;
         Log("Targets: %ux%u, %s%s", width, height, eightBit ? "A8R8G8B8" : "A16B16G16R16F",
             full ? "" : HudLessRT ? ", the finished frame and the one before the HUD" : ", the finished frame");
         return true;
@@ -1008,19 +1024,22 @@ namespace
         return Sharpen && frame && PresentRT && beforeHud && Sharpen(device, frame->mD3DTexture, PresentRT->mD3DTexture, beforeHud->mD3DTexture, target);
     }
 
-    // A frame the post processing left unsharpened that goes out as it was rendered: sharpened in the back buffer
-    void SharpenBackBuffer(IDirect3DDevice9* device, bool hudLess, bool presentCopied)
+    // Use the copy already made for Generate whenever possible.
+    void SharpenRendered(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer, bool hudLess)
+    {
+        if (!SharpenFrame(device, PresentRT, backBuffer, hudLess && HudLessFrame == FrameNumber))
+            LogOnce(7, "The frame could not be sharpened");
+    }
+
+    void SharpenBackBuffer(IDirect3DDevice9* device, bool hudLess)
     {
         IDirect3DSurface9* backBuffer = nullptr;
         if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) || !backBuffer)
             return;
         D3DSURFACE_DESC desc{};
-        backBuffer->GetDesc(&desc);
-        if (presentCopied || (CreateTargets(desc.Width, desc.Height, Targets::Present) && CopyInto(device, backBuffer, PresentRT)))
-        {
-            if (!SharpenFrame(device, PresentRT, backBuffer, hudLess && HudLessFrame == FrameNumber))
-                LogOnce(7, "The frame could not be sharpened");
-        }
+        if (SUCCEEDED(backBuffer->GetDesc(&desc)) && CreateTargets(desc.Width, desc.Height, Targets::Present) &&
+            CopyInto(device, backBuffer, PresentRT))
+            SharpenRendered(device, backBuffer, hudLess);
         backBuffer->Release();
     }
 
@@ -1160,7 +1179,7 @@ namespace
         if (mode == Mode::Off)
         {
             if (sharpen)
-                SharpenBackBuffer(device, hudLess, false);
+                SharpenBackBuffer(device, hudLess);
             return;
         }
 
@@ -1204,7 +1223,7 @@ namespace
         {
             Upscaler::ResetGenerationHistory();
             if (sharpen)
-                SharpenBackBuffer(device, hudLess, false);
+                SharpenBackBuffer(device, hudLess);
             return;
         }
         bool pacing = mode == Mode::On;
@@ -1228,16 +1247,19 @@ namespace
         IDirect3DSurface9* backBuffer = nullptr;
         if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) || !backBuffer)
         {
+            Upscaler::ResetGenerationHistory();
             LogOnce(0, "The back buffer is not available");
             return;
         }
 
         D3DSURFACE_DESC desc{};
-        backBuffer->GetDesc(&desc);
-        if (!CreateTargets(desc.Width, desc.Height, Targets::ManualGeneration) || HudLessFrame != FrameNumber)
+        if (FAILED(backBuffer->GetDesc(&desc)) || !CreateTargets(desc.Width, desc.Height, Targets::ManualGeneration) ||
+            HudLessFrame != FrameNumber)
         {
             Upscaler::ResetGenerationHistory();
             LogOnce(1, "Frame generation targets unavailable or resized after HUD capture");
+            if (sharpen && CreateTargets(desc.Width, desc.Height, Targets::Present) && CopyInto(device, backBuffer, PresentRT))
+                SharpenRendered(device, backBuffer, hudLess);
             backBuffer->Release();
             return;
         }
@@ -1251,7 +1273,7 @@ namespace
 
         Profile(device, Upscaler::ProfilePart::FrameGeneration, true);
         Profile(device, Upscaler::ProfilePart::FrameGenerationCopies, true);
-        bool copied = presentSurface && (deferred || generatedSurface) && SUCCEEDED(device->StretchRect(backBuffer, nullptr, presentSurface, nullptr, D3DTEXF_POINT));
+        const bool copied = presentSurface && SUCCEEDED(device->StretchRect(backBuffer, nullptr, presentSurface, nullptr, D3DTEXF_POINT));
         auto hdr = HDROutput::IsActive();
         Profile(device, Upscaler::ProfilePart::FrameGenerationCopies, false);
 
@@ -1290,11 +1312,11 @@ namespace
                     LogOnce(2, "Generate failed, see GTAIV.EFLC.FusionFix.Upscaler.log and GTAIV.EFLC.FusionFix.UpscalerHelper.log");
                 Upscaler::DropGenerated();
                 if (sharpen)
-                    SharpenBackBuffer(device, hudLess, true);
+                    SharpenRendered(device, backBuffer, hudLess);
             }
             Profile(device, Upscaler::ProfilePart::FrameGenerationShow, false);
         }
-        else if (copied)
+        else if (copied && generatedSurface)
         {
             Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, true);
             bool generated = Upscaler::Generate(PresentRT->mD3DTexture, HudLessRT->mD3DTexture, GeneratedRT->mD3DTexture,
@@ -1325,23 +1347,21 @@ namespace
                 // without a previous one, nor before the frame time is known.
                 bool paced = pacing && !Upscaler::WasGenerateReset() && FrameMs > 0.0;
                 Profile(device, Upscaler::ProfilePart::FrameGenerationShow, true);
-                // Sharpened as it is shown, when the post processing left it
-                if (paced)
+                bool shown = false;
+                if (mode == Mode::ShowGenerated || paced)
+                {
+                    shown = (sharpen && SharpenFrame(device, GeneratedRT, backBuffer, hudLess)) ||
+                        SUCCEEDED(device->StretchRect(generatedSurface, nullptr, backBuffer, nullptr, D3DTEXF_POINT));
+                    if (shown) Mark(device, backBuffer, true);
+                    else LogOnce(12, "Generated frame copy failed, showing the rendered frame once");
+                }
+                if (!shown && sharpen)
+                    SharpenRendered(device, backBuffer, hudLess);
+                Profile(device, Upscaler::ProfilePart::FrameGenerationShow, false);
+                if (paced && shown)
                 {
                     bPendingRenderedSharpen = sharpen;
                     PendingFrame = FrameNumber;
-                }
-                if (mode == Mode::ShowGenerated || paced)
-                {
-                    if (!sharpen || !SharpenFrame(device, GeneratedRT, backBuffer, hudLess))
-                        device->StretchRect(generatedSurface, nullptr, backBuffer, nullptr, D3DTEXF_POINT);
-                    Mark(device, backBuffer, true);
-                }
-                else if (sharpen)
-                    SharpenBackBuffer(device, hudLess, true);
-                Profile(device, Upscaler::ProfilePart::FrameGenerationShow, false);
-                if (paced)
-                {
                     bDeferredFlow = false;
                     LogFlow(false);
                     FusionFix::bFrameGenerationPresenting = true;
@@ -1354,12 +1374,15 @@ namespace
             {
                 LogOnce(2, "Generate failed, see GTAIV.EFLC.FusionFix.Upscaler.log and GTAIV.EFLC.FusionFix.UpscalerHelper.log");
                 if (sharpen)
-                    SharpenBackBuffer(device, hudLess, true);
+                    SharpenRendered(device, backBuffer, hudLess);
             }
         }
         else
         {
-            LogOnce(3, "The back buffer could not be copied");
+            Upscaler::ResetGenerationHistory();
+            LogOnce(3, "Frame generation surfaces or back buffer copy unavailable");
+            if (sharpen && (copied || CopyInto(device, backBuffer, PresentRT)))
+                SharpenRendered(device, backBuffer, hudLess);
         }
         Profile(device, Upscaler::ProfilePart::FrameGeneration, false);
 
@@ -1397,7 +1420,7 @@ export namespace FrameGeneration
     {
         // Keep the SDK context across menus, but skip Prepare and the
         // full-size colour copy when this frame cannot be interpolated.
-        return mode != Mode::Off && !IsMenuActive();
+        return mode != Mode::Off && !IsMenuActive() && !WaitingForTargets();
     }
 
     // HelperPresent: the window the helper presents over, null while it does not
@@ -1431,7 +1454,7 @@ export namespace FrameGeneration
     bool DefersSharpening()
     {
         // Not while the helper presents: it shows the generated frames itself, unsharpened
-        bSharpenDeferred = Sharpen && mode != Mode::Off && Upscaler::IsFrameGenerationReady() && !IsMenuActive() && !IsHelperPresenting();
+        bSharpenDeferred = Sharpen && UsesHudLess() && Upscaler::IsFrameGenerationReady() && !IsHelperPresenting();
         return bSharpenDeferred;
     }
 
