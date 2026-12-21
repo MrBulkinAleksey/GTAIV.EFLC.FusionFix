@@ -21,6 +21,14 @@ namespace RenderScene::DX12
         // It cannot establish that the receiver is stationary.
         bool partialMotion{};
 
+        bool Reads(const ID3D12Resource* resource) const
+        {
+            return resource && (resource == color || resource == depth || resource == normal ||
+                resource == specular || resource == ssr || resource == glassColor || resource == diffuse ||
+                resource == material || resource == water || resource == environment ||
+                resource == motion || resource == reactive);
+        }
+
         bool Valid() const
         {
             return color && depth && normal && specular && (!environment || environmentView);
@@ -41,11 +49,22 @@ namespace RenderScene::DX12
 
         bool Valid(bool traceReflections) const
         {
-            if (!width || !height) return false;
-            if (!traceReflections && !glass) return true;
-            // Each active output is a separate UAV. The HDR target can
-            // only double as an unused placeholder on lighting-only frames.
-            return reflection && reflection != hdr && (!glass || (glass != reflection && glass != hdr));
+            if (!width || !height || (glass && glass == hdr)) return false;
+            return !traceReflections || (reflection && reflection != hdr && reflection != glass);
+        }
+
+        bool Compatible(const ScreenInputs& inputs, bool traceReflections) const
+        {
+            return inputs.Valid() && Valid(traceReflections) && !inputs.Reads(hdr) &&
+                !inputs.Reads(glass) && (!traceReflections || !inputs.Reads(reflection));
+        }
+
+        bool Fits(uint64_t availableWidth, uint32_t availableHeight, bool halfSize = false) const
+        {
+            // TraceGlass rounds down and reserves at least the frame stamp.
+            if (halfSize) return availableWidth && availableHeight &&
+                width / 2 <= availableWidth && height / 2 <= availableHeight;
+            return width <= availableWidth && height <= availableHeight;
         }
     };
 }

@@ -1071,12 +1071,40 @@ TEST(renderer_screen_inputs_require_matching_guides_and_distinct_active_outputs)
     CHECK(targets.Valid(true));
     targets.glass = targets.reflection;
     CHECK(!targets.Valid(true));
+    CHECK(targets.Compatible(inputs,false));
     targets.glass = targets.hdr;
     CHECK(!targets.Valid(true));
+    CHECK(!targets.Valid(false));
     targets.glass = resource(7);
-    CHECK(targets.Valid(true));
+    CHECK(targets.Compatible(inputs,true));
+    targets.reflection = nullptr;
+    CHECK(targets.Compatible(inputs,false));
+    CHECK(!targets.Compatible(inputs,true));
+    targets.reflection = inputs.color;
+    CHECK(targets.Compatible(inputs,false));
+    CHECK(!targets.Compatible(inputs,true));
+    inputs.motion = targets.glass;
+    CHECK(!targets.Compatible(inputs,false));
+    inputs.motion = nullptr;
+    inputs.reactive = targets.hdr;
+    CHECK(!targets.Compatible(inputs,false));
     targets.height = 0;
     CHECK(!targets.Valid(false));
+}
+
+TEST(renderer_active_rectangle_must_fit_full_and_half_size_targets)
+{
+    RenderScene::DX12::Targets targets{1281,801};
+    CHECK(targets.Fits(1920,1080));
+    CHECK(!targets.Fits(1280,801));
+    CHECK(!targets.Fits(1281,800));
+    CHECK(targets.Fits(640,400,true));
+    CHECK(!targets.Fits(639,400,true));
+    CHECK(!targets.Fits(640,399,true));
+    targets.width = targets.height = 1;
+    CHECK(targets.Fits(1,1,true));
+    CHECK(!targets.Fits(0,1,true));
+    CHECK(!targets.Fits(1,0,true));
 }
 
 TEST(scene_motion_reuse_advances_the_baseline_without_replaying_old_motion)

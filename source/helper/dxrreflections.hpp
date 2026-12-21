@@ -334,16 +334,15 @@ namespace DxrReflections
         // True when this list wrote the optional storefront texture.
         bool Execute(ID3D12GraphicsCommandList*& cmd, AsyncFog<FrameSlots>* asyncFog, ID3D12CommandQueue* queue, UINT frameSlot, const DxrScene::Scene& scene,
             const RenderScene::DX12::ScreenInputs& inputs, const RenderScene::DX12::Targets& targets,
-            ID3D12Resource*& litColor, LogFunction log)
+            const D3D12_RESOURCE_DESC& capacity, ID3D12Resource*& litColor, LogFunction log)
         {
             pipelinesPending = false;
             wroteMotion = wroteReflection = false;
-            if (failed || !scene.HasTop() || !inputs.Valid()) return false;
+            if (failed || !scene.HasTop()) return false;
             const auto* frame = scene.Frame();
             if (!frame || (frame->Flags & Protocol::ReflectionFlags::Enabled) == 0)
                 return false;
             const bool reflections = (frame->Flags & Protocol::ReflectionFlags::Reflections) != 0;
-            if (!targets.Valid(reflections)) return false;
             const UINT width = targets.width, height = targets.height;
             auto* const output = targets.reflection;
             auto* const glass = targets.glass;
@@ -389,9 +388,6 @@ namespace DxrReflections
                 const bool sceneChanged = sceneEpoch != frame->SceneEpoch;
                 const bool consecutive = lastFrame + 1u == frame->FrameIndex;
                 const bool keepWakes = hasHistory && !sceneChanged && consecutive && lastWater != 0;
-                // Lighting-only configurations share the same maximum render
-                // extent through the normal buffer, including dynamic resolution.
-                const auto capacity = (output ? output : inputs.normal)->GetDesc();
                 if (width != activeWidth || height != activeHeight)
                 {
                     hasHistory = false;
@@ -2740,7 +2736,7 @@ namespace DxrReflections
                 desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 device->CreateUnorderedAccessView(res, nullptr, &desc, CpuHandle(slot));
             };
-            makeTexUav(UavBase + 0, targets.reflection == targets.hdr ? nullptr : targets.reflection, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexUav(UavBase + 0, targets.reflection, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 1, reflectionGuide.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             // Resolve parity once for this descriptor page. Classify and
             // Temporal write the destination that Filter reads in this frame.

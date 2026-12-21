@@ -103,18 +103,35 @@ namespace RenderScene::DX12
             return !scene->Unavailable();
         }
 
-        Result Render(ID3D12GraphicsCommandList*& cmd, UINT slot, const Targets& targets, Log log,
+        Result Render(ID3D12GraphicsCommandList*& cmd, UINT slot, Targets targets, Log log,
                       const ScreenInputs& s, AsyncFog<Slots>* fog = nullptr)
         {
             Result result;
             if (!Ready()) return result;
             const bool reflections = (Frame()->Flags & ReflectionFlags::Reflections) != 0;
-            if (!cmd || !log || slot >= Slots || !s.Valid() || !targets.Valid(reflections))
+            const auto reject = [&]()
             {
+                InvalidateHistory();
                 result.failed = true;
                 return result;
-            }
-            result.glassWritten = pass.Execute(cmd,fog,direct,slot,*scene,s,targets,result.color,log);
+            };
+            if (!cmd || !log || slot >= Slots || !targets.Compatible(s,reflections)) return reject();
+
+            // An unused placeholder must never be queried or bound as a UAV.
+            if (!reflections) targets.reflection = nullptr;
+            const auto fits = [&](ID3D12Resource* resource, const D3D12_RESOURCE_DESC& desc)
+            {
+                return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                    desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1 &&
+                    (resource == s.normal || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) &&
+                    targets.Fits(desc.Width,desc.Height,resource == targets.glass);
+            };
+            auto* extent = reflections ? targets.reflection : s.normal;
+            const auto capacity = extent->GetDesc();
+            if (!fits(extent,capacity) || (targets.hdr && !fits(targets.hdr,targets.hdr->GetDesc())) ||
+                (targets.glass && !fits(targets.glass,targets.glass->GetDesc()))) return reject();
+
+            result.glassWritten = pass.Execute(cmd,fog,direct,slot,*scene,s,targets,capacity,result.color,log);
             result.failed = pass.Failed();
             result.pending = pass.PipelinesPending();
             result.reflectionWritten = pass.ReflectionWritten();
