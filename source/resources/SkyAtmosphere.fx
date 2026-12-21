@@ -90,20 +90,22 @@ float RaySphere(float r, float mu, float radius)
 }
 
 // Bruneton's mapping of (height, direction cosine) to the transmittance table and back.
-float2 TransmittanceUV(float r, float mu)
+float3 SampleTransmittance(float r, float b, float rho)
 {
     const float H = sqrt(TOP_RADIUS * TOP_RADIUS - GROUND_RADIUS * GROUND_RADIUS);
-    const float rho = sqrt(max(0.0, (r - GROUND_RADIUS) * (r + GROUND_RADIUS)));
     const float gap = (TOP_RADIUS - r) * (TOP_RADIUS + r);
-    const float b = r * mu;
     const float s = sqrt(max(b * b + gap, 0.0));
     const float d = max(0.0, b > 0.0 ? gap / max(s + b, 1e-6) : s - b);
     const float dMin = TOP_RADIUS - r;
     const float dMax = rho + H;
-    return float2((d - dMin) / (dMax - dMin), rho / H);
+    const float2 uv = float2((d - dMin) / (dMax - dMin), rho / H);
+    // Half a texel in from the edges: the table's corners hold its extremes.
+    const float2 texel = 1.0 / TRANSMITTANCE_SIZE;
+    return tex2Dlod(TransmittanceTex, float4(uv * (1.0 - texel) + 0.5 * texel, 0, 0)).rgb;
 }
 
-void TransmittanceParams(float2 uv, out float r, out float mu)
+// Return the ray length used to reconstruct mu so the integrator need not solve for it again.
+float TransmittanceParams(float2 uv, out float r, out float mu)
 {
     const float H = sqrt(TOP_RADIUS * TOP_RADIUS - GROUND_RADIUS * GROUND_RADIUS);
     const float rho = H * uv.y;
@@ -112,6 +114,7 @@ void TransmittanceParams(float2 uv, out float r, out float mu)
     const float dMax = rho + H;
     const float d = dMin + uv.x * (dMax - dMin);
     mu = clamp((H * H - rho * rho - d * d) / (2.0 * r * max(d, 1e-4)), -1.0, 1.0);
+    return max(0.0, d);
 }
 
 // Sunlight reaching a point r from the centre with the sun at cosine mu from its zenith: none in the planet's shadow.
@@ -123,10 +126,7 @@ float3 SunTransmittance(float r, float mu)
     const float gap = (r - GROUND_RADIUS) * (r + GROUND_RADIUS);
     if (gap < 0.0 || (b < 0.0 && b * b >= gap))
         return 0.0;
-    // Half a texel in from the edges: the table's corners hold its extremes.
-    const float2 uv = TransmittanceUV(r, mu);
-    const float2 texel = 1.0 / TRANSMITTANCE_SIZE;
-    return tex2Dlod(TransmittanceTex, float4(uv * (1.0 - texel) + 0.5 * texel, 0, 0)).rgb;
+    return SampleTransmittance(r, b, sqrt(max(gap, 0.0)));
 }
 
 float3 MultiScatter(float r, float mu)
@@ -166,8 +166,7 @@ float RayHeight(float r, float mu, float t)
 float4 Transmittance_PS(float2 uv : TEXCOORD0) : COLOR0
 {
     float r, mu;
-    TransmittanceParams(TexelToUnit(uv, TRANSMITTANCE_SIZE), r, mu);
-    const float tMax = max(RaySphere(r, mu, TOP_RADIUS), 0.0);
+    const float tMax = TransmittanceParams(saturate(TexelToUnit(uv, TRANSMITTANCE_SIZE)), r, mu);
     const float dt = tMax / TRANSMITTANCE_STEPS;
     float3 depth = 0.0;
     [loop]
@@ -190,7 +189,10 @@ float3 RingSunlight(float r, float4 sunUp)
 
 float3 GroundSunlight(float sunUp)
 {
-    return SunTransmittance(GROUND_RADIUS, sunUp) * saturate(sunUp);
+    // At ground level rho is exactly zero and only the upper hemisphere contributes.
+    if (sunUp <= 0.0)
+        return 0.0;
+    return SampleTransmittance(GROUND_RADIUS, GROUND_RADIUS * sunUp, 0.0) * saturate(sunUp);
 }
 
 // Hillaire's Psi_ms, integrated over 8 rings of 8 directions.
