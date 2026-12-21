@@ -251,7 +251,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         // the same bits for coverage, and PBR maps have their own scale.
         const uint scaleCode = ((surface.x & 1024u) || pbrMaps) ? 0u : surface.x >> 25u;
         const uint normalSlot = (emissive || scaleCode == 1u) ? 0u : material.w & 65535u;
-        const uint specSlot = emissive ? 0u : material.w >> 16;
+        const uint specSlot = emissive || (pbrMaps && !PbrMapAffectsFinish(meta.w)) ? 0u : material.w >> 16;
         if (emissive)
         {
             bool animated;

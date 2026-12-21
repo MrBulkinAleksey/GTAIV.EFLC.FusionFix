@@ -77,8 +77,9 @@ float3 ReceiverEmission(ReceiverHit hit, uint address, uint3 meta, float lod)
 
 // Ordinary receivers retain the host's full-resolution diffuse when
 // available. Emissive solids use the finish bits for the HDR estimate.
-uint2 CaptureReceiverMaterial(ReceiverHit hit)
+uint2 CaptureReceiverMaterial(ReceiverHit hit, out bool shareable)
 {
+    shareable = false;
     uint address = hit.instanceId * MetaStride;
     uint3 meta = instanceMeta.Load3(address + MetaAlbedoAndFlags);
     bool emissive = (meta.x & (32u << 24u)) != 0u;
@@ -93,15 +94,16 @@ uint2 CaptureReceiverMaterial(ReceiverHit hit)
     uint surface = instanceMeta.Load(address + MetaSurface);
     bool pbr = (surface & 16384u) != 0u;
     uint map = 0u;
-    if (HasPbrMaps(surface) && meta.y)
+    if (HasPbrMaps(surface) && meta.y && PbrMapAffectsFinish(meta.z))
         map = instanceMeta.Load(address + MetaMaterialSlots) >> 16u;
     float2 roughMetal = 1.0;
-    bool readBase = !(flags & FlagHasDiffuse) && meta.y;
-    [branch] if (readBase || map)
+    const bool hasDiffuse = (flags & FlagHasDiffuse) != 0u;
+    shareable = ShareReceiverMaterial(identity,hasDiffuse,map);
+    [branch] if (!shareable)
     {
         uint offset = instanceMeta.Load(address + MetaUvOffset);
         float2 uv = SurfaceUV(offset,hit.primitiveId,float3(1.0-hit.bary.x-hit.bary.y,hit.bary));
-        if (readBase)
+        if (!hasDiffuse && meta.y)
         {
             base = SampleTextureRGBALod(meta.y,uv,lod).rgb;
             if (surface & 64u) base *= UnpackRgba8(instanceMeta.Load(address + MetaTint)).rgb;
@@ -343,14 +345,18 @@ uint ResolveVisibility(uint2 p, uint2 nominal, bool inside, bool sharedMask, boo
             result = ConfirmReceiver(request,relative,host,distanceToEye,
                 share && anchor && all(nominal == p) && (request & LightSurface),planar,hit);
             [branch] if (capture && (result & LightSurface))
-                material = CaptureReceiverMaterial(hit);
+            {
+                bool shareable;
+                material = CaptureReceiverMaterial(hit,shareable);
+                planar = planar && shareable;
+            }
         }
         if (share && !phase && anchor)
         {
             patchNormal[patchIndex] = 0u;
-            // The emission estimate depends on this hit's UV and vertex
-            // colour. Never replicate one sign texel across a whole patch.
-            [branch] if (planar && !ReceiverHasEmission(material.x))
+            // Only a geometrically valid, UV-independent witness can
+            // replace the remaining camera queries in this patch.
+            [branch] if (planar)
             {
                 if (receiverReactive[p] < 0.02)
                 {

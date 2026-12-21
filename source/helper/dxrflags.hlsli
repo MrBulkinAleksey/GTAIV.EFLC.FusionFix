@@ -504,6 +504,22 @@ DXR_SHARED bool SameReceiverMaterial(DXR_UINT owner, DXR_UINT tap)
         (owner >> 16u) == (tap >> 16u));
 }
 
+// Match ApplyPbrCodes. Code zero keeps the default and one multiplies
+// by zero. Procedural profiles use the middle byte for a wetness limit.
+DXR_SHARED bool PbrMapAffectsFinish(DXR_UINT packed)
+{
+    const DXR_UINT profile = (packed >> 24u) & 7u;
+    return (packed & 255u) > 1u ||
+        ((profile == 0u || profile > 4u) && ((packed >> 8u) & 255u) > 1u);
+}
+
+// A planar patch can share geometry and a constant finish. Texture
+// coordinates belong to individual hits, even on a perfectly flat wall.
+DXR_SHARED bool ShareReceiverMaterial(DXR_UINT identity, bool hasDiffuse, DXR_UINT finishSlot)
+{
+    return !ReceiverHasEmission(identity) && !finishSlot && (hasDiffuse || !(identity >> 16u));
+}
+
 DXR_SHARED DXR_UINT ReceiverFinish(DXR_UINT rgb565, DXR_UINT rough, DXR_UINT metal, DXR_UINT spec)
 {
     return (rgb565 & 65535u) | ((rough & 31u) << 16u) | ((metal & 31u) << 21u) | ((spec & 63u) << 26u);

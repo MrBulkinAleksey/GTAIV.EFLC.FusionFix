@@ -1980,6 +1980,27 @@ TEST(storefront_scratch_requires_a_matching_resident_pane_and_drawn_fill)
     }
 }
 
+TEST(scene_receiver_patches_do_not_copy_uv_dependent_finishes)
+{
+    using namespace DxrReflections;
+    const unsigned textured = ReceiverIdentity(17,42,false);
+    CHECK(ShareReceiverMaterial(textured,true,0));
+    CHECK(!ShareReceiverMaterial(textured,false,0));
+    CHECK(!ShareReceiverMaterial(textured,true,18));
+    CHECK(!ShareReceiverMaterial(textured,false,18));
+    CHECK(ShareReceiverMaterial(ReceiverIdentity(17,0,false),false,0));
+    CHECK(!ShareReceiverMaterial(ReceiverIdentity(17,0,true),true,0));
+    CHECK(!ShareReceiverMaterial(ReceiverIdentity(17,42,true),false,0));
+    for (unsigned profile = 0; profile < 8; ++profile)
+    {
+        const unsigned base = (profile << 24u) | 0x00ff0000u;
+        CHECK(!PbrMapAffectsFinish(base));
+        CHECK(!PbrMapAffectsFinish(base | 0x0101u));
+        CHECK(PbrMapAffectsFinish(base | 0xffu));
+        CHECK(PbrMapAffectsFinish(base | 0xff01u) == (profile == 0 || profile > 4));
+    }
+}
+
 TEST(scene_receiver_materials_keep_identity_and_finish_separate)
 {
     using namespace DxrReflections;
