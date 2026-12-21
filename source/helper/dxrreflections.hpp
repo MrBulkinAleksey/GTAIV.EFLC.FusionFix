@@ -582,7 +582,9 @@ namespace DxrReflections
                 ID3D12DescriptorHeap* heaps[] = { srvUavHeap.Get() };
                 cmd->SetDescriptorHeaps(1, heaps);
                 const bool sceneChanged = sceneEpoch != frame->SceneEpoch;
-                if (sceneChanged)
+                // Diagnostic colours and depths are incompatible with the
+                // previous view, including the alternating storefront samples.
+                if (sceneChanged || frame->Fx.Debug != lastDebugView)
                     hasHistory = false;
                 const bool resetCache = sceneChanged || !cacheCleared ||
                     lastFrame / RadiancePeriod != frame->FrameIndex / RadiancePeriod || (frame->Flags & Protocol::ReflectionFlags::ResetCache) != 0;
@@ -1587,6 +1589,7 @@ namespace DxrReflections
                 haveCellKeys = trackCells;
                 lastQualityFlags = cb.qualityFlags;
                 lastReceiverMaterials = useMaterials;
+                lastDebugView = frame->Fx.Debug;
                 lastFrame = frame->FrameIndex;
                 sceneEpoch = frame->SceneEpoch;
                 if ((reflections || surfaceLighting) && (!wantsSurface || lighting))
@@ -1826,6 +1829,7 @@ namespace DxrReflections
         float lastGridXY[2]{};
         bool haveCellKeys = false;
         uint32_t lastFrame = 0, lastSampling = 0, lastLightingEpoch = 0, lastQualityFlags = 0;
+        uint32_t lastDebugView = 0;
         bool lastEnvironment = false, reportedEnvironment = false;
         bool cacheCleared = false;
         bool glassFailed = false, lightingFailed = false, shortHistoryFailed = false;

@@ -461,11 +461,15 @@ float3 ViewRay(float2 uv, out bool valid)
 
 // World axes, origin at the current eye. Adding and subtracting the eye before
 // normalizing a near-plane vector quantizes the direction of distant glass rays.
-float3 UnprojectRelative(float2 samplePosition, float z, out bool valid)
+float4 UnprojectHomogeneous(float2 samplePosition, float z)
 {
     const float2 shifted = samplePosition - jitter;
     const float2 ndc = float2(shifted.x * (2.0 / float(renderSize.x)) - 1.0, 1.0 - shifted.y * (2.0 / float(renderSize.y)));
-    const float4 relative = mul(clipToRelativeWorld, float4(ndc, z, 1.0));
+    return mul(clipToRelativeWorld, float4(ndc, z, 1.0));
+}
+
+float3 RelativePosition(float4 relative, out bool valid)
+{
     valid = abs(relative.w) > 1e-8 && all(isfinite(relative));
     return valid ? relative.xyz / relative.w : 0.0;
 }
@@ -476,7 +480,7 @@ float3 RelativeWorldAt(int2 pixel, out bool valid)
     const float z = depthTex[pixel];
     valid = z > 0.0 && z < 0.99999;
     if (!valid) return 0.0;
-    return UnprojectRelative(float2(pixel) + 0.5, z, valid);
+    return RelativePosition(UnprojectHomogeneous(float2(pixel) + 0.5, z), valid);
 }
 
 float ReceiverRoughness(float4 spec, float3 worldNormal, out bool reflective)
@@ -783,7 +787,8 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
         if (nearest > storefrontRange + 1.0) return 0.0;
     }
     bool valid;
-    const float3 towardNear = UnprojectRelative(samplePosition, 0.0, valid);
+    const float4 nearPoint = UnprojectHomogeneous(samplePosition, 0.0);
+    const float3 towardNear = RelativePosition(nearPoint, valid);
     if (!valid) return 0.0;
 
     const float3 eye = EyePosition();
@@ -797,7 +802,9 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     const float depth = depthTex[int2(samplePosition)];
     if (depth > 0.0 && depth < 0.99999)
     {
-        const float3 opaque = UnprojectRelative(samplePosition, depth, valid);
+        // The near and opaque points share XY and W in clip space.
+        const float4 delta = mul(clipToRelativeWorld, float4(0.0,0.0,depth,0.0));
+        const float3 opaque = RelativePosition(nearPoint + delta, valid);
         if (valid)
             viewRay.TMax = min(viewRay.TMax, length(opaque) + 0.03);
     }
@@ -847,18 +854,23 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     float confidence = 0.0;
     if (solid)
     {
-        const float3 hitPos = reflected.Origin + reflected.Direction * hit.t + hit.paneOffset;
-        light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06, true, confidence, 1.0, true);
-        light = InspectHit(hit, light);
+        // Material views replace all lighting. View 7 only reads emission.
+        if (!debugView || debugView == 6u)
+        {
+            const float3 hitPos = reflected.Origin + reflected.Direction * hit.t + hit.paneOffset;
+            light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06, true, confidence, 1.0, true);
+        }
+        else light = InspectHit(hit, light);
     }
     float emissionDistance;
     uint dynamicEmission;
     const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission, EmitterCoverOwner(hit),ThinPaneMask);
     if (debugView == 7u) return float4(emission.rgb, depthGlass);
+    // A miss keeps the native environment. No pane traversal is needed.
+    [branch] if (!solid && emissionDistance < 0.0) return 0.0;
     if (!debugView)
         light = CompositeThroughPanes(reflected,solid ? hit.t : reflected.TMax,ThinPaneMask,
             light,emission,emissionDistance,dynamicEmission,confidence);
-    if (!solid && emissionDistance < 0.0) return 0.0;
     float4 air = ReflectedAir(reflected, emissionDistance > 0.0 ? emissionDistance : hit.t);
     light = light * air.a + air.rgb;
     if (solid && !hit.dynamic && !dynamicEmission && emissionDistance<0.0) remoteDepth=hit.t;
