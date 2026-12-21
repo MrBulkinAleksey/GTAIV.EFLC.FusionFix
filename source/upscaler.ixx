@@ -2650,12 +2650,15 @@ export namespace Upscaler
         if (helper.shared->TextureSizes[reactiveIndex])
             inputs[reactiveIndex] = frame.Reactive;
         const bool rtActive = wantRt && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections);
-        if (rtActive && helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtEnvironment)])
-            inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)] = frame.RtEnvironment;
         if (rtActive)
         {
-            if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtMaterial)])
-                inputs[static_cast<size_t>(Protocol::Texture::RtMaterial)] = frame.RtMaterial;
+            constexpr auto materialIndex = static_cast<size_t>(Protocol::Texture::RtMaterial);
+            constexpr auto environmentIndex = static_cast<size_t>(Protocol::Texture::RtEnvironment);
+            if (helper.shared->TextureSizes[materialIndex])
+                inputs[materialIndex] = frame.RtMaterial;
+            if (helper.shared->TextureSizes[environmentIndex] &&
+                RenderScene::ScreenGuides::UseEnvironment(frame.RtFeatures, inputs[materialIndex] != nullptr, frame.EnvironmentView[3]))
+                inputs[environmentIndex] = frame.RtEnvironment;
             if (helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtWater)])
                 inputs[static_cast<size_t>(Protocol::Texture::RtWater)] = frame.RtWater;
             inputs[static_cast<size_t>(Protocol::Texture::RtNormal)] = frame.RtNormal;

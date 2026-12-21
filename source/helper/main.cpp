@@ -309,6 +309,8 @@ namespace
             }
         };
         RenderScene::DX12::AsyncFog<Frames> fog;
+        ComPtr<ID3D12GraphicsCommandList> inputBarriers;
+        bool stagedInputs = false;
         Ring direct;
         Ring compute;                       // its queue is empty when it could not be made
         Ring* current = &direct;            // the ring of the frame being recorded
@@ -556,7 +558,8 @@ namespace
         }
 
         // Command list of one frame
-        ID3D12GraphicsCommandList* BeginFrame(Work work, uint64_t timingFrameId = 0, bool reset = false)
+        ID3D12GraphicsCommandList* BeginFrame(Work work, uint64_t timingFrameId = 0, bool reset = false,
+            bool stageInputs = false)
         {
             fog.pending = false;
             current = work == Work::Generate && asyncGeneration && compute.queue ? &compute : &direct;
@@ -571,8 +574,32 @@ namespace
             r.stampCounts[r.frame] = 0;
             r.stampWork[r.frame] = work;
             r.trace[r.frame] = { timingFrameId, false, reset };
-            RequireGpu(SUCCEEDED(r.allocators[r.frame]->Reset()) &&
-                SUCCEEDED(r.list->Reset(r.allocators[r.frame].Get(), nullptr)), "frame allocator");
+            auto* allocator = r.allocators[r.frame].Get();
+            RequireGpu(SUCCEEDED(allocator->Reset()), "frame allocator");
+            // Discard the previous recording on an SDK retry. The input list
+            // and main list share a fenced allocator and record in sequence.
+            stagedInputs = false;
+            if (stageInputs && work == Work::Evaluate)
+            {
+                const auto hr = inputBarriers ? inputBarriers->Reset(allocator, nullptr) :
+                    device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&inputBarriers));
+                if (SUCCEEDED(hr))
+                {
+                    stagedInputs = true;
+                    return inputBarriers.Get();
+                }
+                fog.failed = true;
+                Log("DXR input barriers unavailable (0x%08X), keeping probes and fog on direct", unsigned(hr));
+            }
+            return OpenFrameList();
+        }
+
+        ID3D12GraphicsCommandList* OpenFrameList()
+        {
+            auto& r = *current;
+            if (stagedInputs)
+                RequireGpu(SUCCEEDED(inputBarriers->Close()), "DXR input barriers");
+            RequireGpu(SUCCEEDED(r.list->Reset(r.allocators[r.frame].Get(), nullptr)), "frame list");
             return r.list.Get();
         }
 
@@ -584,22 +611,25 @@ namespace
 
         void ExecuteFrameLists(Ring& r)
         {
-            ID3D12CommandList* prefix[] = { r.list.Get() };
+            ID3D12CommandList* prefix[] = { inputBarriers.Get(), r.list.Get() };
             if (!fog.pending)
             {
-                r.queue->ExecuteCommandLists(1, prefix);
+                // A pipeline may still be warming up. Keep a single submission.
+                if (stagedInputs) r.queue->ExecuteCommandLists(2, prefix);
+                else r.queue->ExecuteCommandLists(1, prefix + 1);
                 return;
             }
 
-            // The input wait and scene uploads precede ready. Only resolve
-            // and its consumers need to wait for the integrated volume.
+            // UpdateProbes can sample the shared sky map. The game fence
+            // covers its copy, but the transition to SRV must also precede ready.
+            if (stagedInputs) r.queue->ExecuteCommandLists(1, prefix);
             const auto serial = ++fog.serial;
             RequireGpu(SUCCEEDED(r.queue->Signal(fog.ready.Get(), serial)), "fog inputs");
             RequireGpu(SUCCEEDED(compute.queue->Wait(fog.ready.Get(), serial)), "fog input wait");
             ID3D12CommandList* volume[] = { fog.integrate.Get() };
             compute.queue->ExecuteCommandLists(1, volume);
             RequireGpu(SUCCEEDED(compute.queue->Signal(fog.done.Get(), serial)), "fog complete");
-            r.queue->ExecuteCommandLists(1, prefix);
+            r.queue->ExecuteCommandLists(1, prefix + 1);
             RequireGpu(SUCCEEDED(r.queue->Wait(fog.done.Get(), serial)), "fog resolve wait");
             ID3D12CommandList* tail[] = { fog.tail.Get() };
             r.queue->ExecuteCommandLists(1, tail);
@@ -2535,7 +2565,13 @@ namespace
             const bool sideOutputs = native && shared.NativeSideOutputs;
             RenderScene::DX12::Result rendered;
             const bool enhance = inputs.Available();
-            auto cmd = device.BeginFrame(Device::Work::Evaluate,shared.TimingFrameId);
+            namespace F = RayTracingSceneProtocol::ReflectionFlags;
+            auto* material = dxrFrame && shared.HasRtMaterial ? device.Texture(T::RtMaterial) : nullptr;
+            auto* environment = dxrFrame && RenderScene::ScreenGuides::UseEnvironment(
+                rtFrame->Flags, material != nullptr, shared.Environment[3]) ? device.Texture(T::RtEnvironment) : nullptr;
+            const bool stageInputs = environment && device.compute.queue && !device.fog.failed &&
+                (rtFrame->Flags & F::Probes) && !(rtFrame->Fx.DisabledOptimizations & RenderScene::PerfDisable::AsyncFog);
+            auto cmd = device.BeginFrame(Device::Work::Evaluate,shared.TimingFrameId,false,stageInputs);
             device.Stamp(cmd);
             shared.Progress = Protocol::EvaluateStage::Lighting;
             const auto reflectionsStart = GetTickCount64();
@@ -2553,7 +2589,6 @@ namespace
             transitionFrame(true);
             if (dxrFrame)
             {
-                namespace F = RayTracingSceneProtocol::ReflectionFlags;
                 const auto features = rtFrame->Flags;
                 auto glass = (features & F::Storefronts) && renderer.HasStorefronts() ? device.Texture(T::RtGlassReflection) : nullptr;
                 RenderScene::DX12::ScreenInputs screen{};
@@ -2564,9 +2599,9 @@ namespace
                 screen.ssr = (features & F::HasSsrMask) ? device.Texture(T::RtSsr) : nullptr;
                 screen.glassColor = (features & F::HasGlassSceneColor) ? device.Texture(T::RtGlassSceneColor) : nullptr;
                 screen.diffuse = (features & F::HasDiffuse) ? device.Texture(T::RtDiffuse) : nullptr;
-                screen.material = shared.HasRtMaterial ? device.Texture(T::RtMaterial) : nullptr;
+                screen.material = material;
                 screen.water = rtFrame->Water ? device.Texture(T::RtWater) : nullptr;
-                screen.environment = shared.Environment[3] > 0.f ? device.Texture(T::RtEnvironment) : nullptr;
+                screen.environment = environment;
                 screen.environmentView = shared.Environment;
                 if (screen.material) screen.verticalFinish = RayTracingSceneProtocol::WindowFinish;
                 screen.motion = device.Texture(T::Motion);
@@ -2584,6 +2619,7 @@ namespace
                     });
                 };
                 transition(true);
+                if (device.stagedInputs) cmd = device.OpenFrameList();
                 rendered = renderer.Render(cmd,device.direct.frame,targets,Log,
                     screen,device.compute.queue ? &device.fog : nullptr);
                 frame.litColor = rendered.color;

@@ -565,6 +565,13 @@ namespace RenderScene
     {
         bool material, diffuse, preFog;
 
+        // Probes can also sample this map on the compute queue. Keep host
+        // copies, barrier placement and shader availability in agreement.
+        static constexpr bool UseEnvironment(uint32_t flags, bool hasMaterial, float agePlusOne)
+        {
+            return (flags & ReflectionFlags::Reflections) && hasMaterial && agePlusOne > 0.f && agePlusOne <= 3.f;
+        }
+
         static constexpr ScreenGuides Required(uint32_t flags, uint32_t water)
         {
             namespace F = ReflectionFlags;

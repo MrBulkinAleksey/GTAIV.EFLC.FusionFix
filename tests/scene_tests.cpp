@@ -1646,6 +1646,15 @@ TEST(scene_raster_guides_follow_active_ray_consumers)
     CHECK(water.material && !water.diffuse && water.preFog);
     const auto world = RS::ScreenGuides::Required(F::Reflections, 0);
     CHECK(world.material && !world.diffuse && world.preFog);
+    constexpr auto probes = F::Reflections | F::Probes;
+    CHECK(RS::ScreenGuides::UseEnvironment(probes, true, 1.f));
+    CHECK(RS::ScreenGuides::UseEnvironment(probes, true, 3.f));
+    CHECK(RS::ScreenGuides::UseEnvironment(F::Reflections, true, 2.f));
+    CHECK(!RS::ScreenGuides::UseEnvironment(F::Probes, true, 1.f));
+    CHECK(!RS::ScreenGuides::UseEnvironment(probes, false, 1.f));
+    CHECK(!RS::ScreenGuides::UseEnvironment(probes, true, 0.f));
+    CHECK(!RS::ScreenGuides::UseEnvironment(probes, true, 4.f));
+    CHECK(!RS::ScreenGuides::UseEnvironment(probes, true, std::numeric_limits<float>::quiet_NaN()));
 }
 
 TEST(scene_lighting_drops_only_diffuse_gi_when_unavailable)

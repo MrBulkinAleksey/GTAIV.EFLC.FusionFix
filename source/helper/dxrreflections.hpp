@@ -616,8 +616,8 @@ namespace DxrReflections
                 cb.renderSize[0] = width;
                 cb.renderSize[1] = height;
                 cb.frame = frame->FrameIndex;
-                if (reflections && material && environment && environmentView &&
-                    environmentView[3] > 0.f && environmentView[3] <= 3.f)
+                if (environment && environmentView &&
+                    Protocol::ScreenGuides::UseEnvironment(frame->Flags, material != nullptr, environmentView[3]))
                     std::memcpy(cb.environment, environmentView, sizeof(cb.environment));
                 if (frame->Tickers.Count) cb.tickers = frame->Tickers;
                 else cb.tickers.LensReplayMask = frame->Tickers.LensReplayMask;
