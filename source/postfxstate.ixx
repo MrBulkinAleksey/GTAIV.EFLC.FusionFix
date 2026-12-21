@@ -205,20 +205,28 @@ namespace PostFxPass
             }
         }
 
-        ~SavedSamplerRange()
+        // Some hooks resume a game draw before the saved texture references can be released.
+        bool Restore()
         {
+            if (!saved) return false;
+            saved = false;
+            bool ok = true;
             for (DWORD i = 0; i < Count; ++i)
             {
                 const DWORD bit = 1u << (firstSlot + i);
-                if (saved && (slots & bit))
-                {
-                    if (volumeSlots & bit) SetSamplerStateBoth(device, First + i, D3DSAMP_ADDRESSW, addressW[i]);
-                    for (size_t j = 0; j < std::size(kSSRSamplerStates); ++j)
-                        SetSamplerStateBoth(device, First + i, kSSRSamplerStates[j].state, states[i][j]);
-                    SetTextureBoth(device, First + i, textures[i]);
-                }
-                SAFE_RELEASE(textures[i]);
+                if (!(slots & bit)) continue;
+                if (volumeSlots & bit) ok &= SetSamplerStateBoth(device, First + i, D3DSAMP_ADDRESSW, addressW[i]);
+                for (size_t j = 0; j < std::size(kSSRSamplerStates); ++j)
+                    ok &= SetSamplerStateBoth(device, First + i, kSSRSamplerStates[j].state, states[i][j]);
+                ok &= SetTextureBoth(device, First + i, textures[i]);
             }
+            return ok;
+        }
+
+        ~SavedSamplerRange()
+        {
+            if (saved) Restore();
+            for (auto& texture : textures) SAFE_RELEASE(texture);
         }
 
         SavedSamplerRange(const SavedSamplerRange&) = delete;
@@ -236,22 +244,27 @@ namespace PostFxPass
         IDirect3DPixelShader9* ps = nullptr;
         IDirect3DVertexShader9* vs = nullptr;
 
-        const bool saved;
+        bool saved;
         explicit SavedShaders(IDirect3DDevice9* pDevice) : device(pDevice), real(RealDevice(pDevice)),
             saved(SUCCEEDED(real->GetPixelShader(&ps)) && SUCCEEDED(real->GetVertexShader(&vs))) {}
 
+        bool Restore()
+        {
+            if (!saved) return false;
+            saved = false;
+            bool ok = SUCCEEDED(device->SetPixelShader(ps));
+            ok &= SUCCEEDED(device->SetVertexShader(vs));
+            if (real != device)
+            {
+                ok &= SUCCEEDED(real->SetPixelShader(ps));
+                ok &= SUCCEEDED(real->SetVertexShader(vs));
+            }
+            return ok;
+        }
+
         ~SavedShaders()
         {
-            if (saved)
-            {
-                device->SetPixelShader(ps);
-                device->SetVertexShader(vs);
-                if (real != device)
-                {
-                    real->SetPixelShader(ps);
-                    real->SetVertexShader(vs);
-                }
-            }
+            if (saved) Restore();
             SAFE_RELEASE(ps);
             SAFE_RELEASE(vs);
         }
