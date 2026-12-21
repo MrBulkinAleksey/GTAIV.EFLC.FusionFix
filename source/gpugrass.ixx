@@ -1360,9 +1360,24 @@ export namespace GpuGrass
         return drawn;
     }
 
-    // At the end of the G-buffer pass, before temporal AA's motion vectors (TemporalAA::OnGBufferBeforeMotion, the
-    // device state saved around it), so the camera's motion is made from depth with the grass in it: the grass into
-    // the G-buffer.
+    // D3DX may overwrite the game's cached shader constants, including the
+    // log depth parameters. Save them once, only for a visible batch.
+    struct GrassConstants
+    {
+        IDirect3DDevice9* device;
+        PostFxPass::SavedFullscreenConstants pixels;
+        float vertices[256 * 4];
+        bool saved;
+
+        explicit GrassConstants(IDirect3DDevice9* device) : device(device), pixels(device),
+            saved(pixels.saved && SUCCEEDED(device->GetVertexShaderConstantF(0, vertices, 256))) {}
+        ~GrassConstants()
+        {
+            if (saved) device->SetVertexShaderConstantF(0, vertices, 256);
+        }
+    };
+
+    // Draw before camera motion so the blades contribute to scene depth.
     void Render(IDirect3DDevice9* pDevice, bool captureCoverage)
     {
         coverageFrame = 0;
@@ -1481,6 +1496,8 @@ export namespace GpuGrass
         }
         const bool edgeTextureReady = UpdateEdgeTexture(pDevice);
 
+        PostFxPass::SavedSceneDraw backup(pDevice);
+        if (!backup) return void(status = "could not save device state");
         // The G-buffer's first three targets; its depth buffer as the pass left it, the material IDs untouched
         IDirect3DSurface9* targets[3] = { Surface("_DEFERRED_GBUFFER_0_"), Surface("_DEFERRED_GBUFFER_1_"), Surface("_DEFERRED_GBUFFER_2_") };
         IDirect3DSurface9* depth = nullptr;
@@ -1498,26 +1515,19 @@ export namespace GpuGrass
                 unsigned(dd.Format), depth && depth == gbufferDepth ? " (_DEFERRED_GBUFFER_3_)" : "", td.Width, td.Height);
             SAFE_RELEASE(gbufferDepth);
         }
-        if (!targets[0] || !targets[1] || !targets[2] || !depth)
-        {
-            for (auto& t : targets)
-                SAFE_RELEASE(t);
-            SAFE_RELEASE(depth);
-            return void(status = "no G-buffer");
-        }
+        GrassConstants constants(pDevice);
+        DWORD colourWrite2 = 0, zfunc = D3DCMP_LESSEQUAL;
         D3DSURFACE_DESC desc{};
-        targets[0]->GetDesc(&desc);
+        if (!targets[0] || !targets[1] || !targets[2] || !depth || !constants.saved ||
+            FAILED(targets[0]->GetDesc(&desc)) || FAILED(pDevice->GetRenderState(D3DRS_COLORWRITEENABLE2, &colourWrite2)) ||
+            FAILED(pDevice->GetRenderState(D3DRS_ZFUNC, &zfunc)))
+        {
+            for (auto& t : targets) SAFE_RELEASE(t);
+            SAFE_RELEASE(depth);
+            return void(status = "no G-buffer or incomplete draw state");
+        }
 
         ProfilerScope timed(pDevice, kProfGpuGrass);
-        // Kept besides what StateBackup keeps: every float constant (D3DX places the effect's from c0, over the game's
-        // and FusionFix's cached ones such as the log depth's), the third target's colour mask, the streams' frequencies
-        static float vsConstants[256 * 4], psConstants[224 * 4];
-        pDevice->GetVertexShaderConstantF(0, vsConstants, 256);
-        pDevice->GetPixelShaderConstantF(0, psConstants, 224);
-        DWORD colourWrite2 = 0, zfunc = D3DCMP_LESSEQUAL;
-        pDevice->GetRenderState(D3DRS_COLORWRITEENABLE2, &colourWrite2);
-        pDevice->GetRenderState(D3DRS_ZFUNC, &zfunc);
-
         // The ground under the grass darkened first, then its colour before the grass, which the blades take a little
         // of: into Wet Ground's copy of the first target
         if (edgeTextureReady)
@@ -1548,14 +1558,14 @@ export namespace GpuGrass
             }
             capture = coverageSurface && SUCCEEDED(pDevice->ColorFill(coverageSurface,nullptr,0));
         }
+        bool ready = true;
         for (DWORD i = 0; i < 3; ++i)
-            pDevice->SetRenderTarget(i, targets[i]);
-        capture = capture && SUCCEEDED(pDevice->SetRenderTarget(3, coverageSurface)) &&
+            if (FAILED(pDevice->SetRenderTarget(i, targets[i]))) ready = false;
+        capture = ready && capture && SUCCEEDED(pDevice->SetRenderTarget(3, coverageSurface)) &&
             SUCCEEDED(pDevice->SetRenderState(D3DRS_COLORWRITEENABLE3, 0x0F));
-        if (!capture) pDevice->SetRenderTarget(3, nullptr);
-        pDevice->SetDepthStencilSurface(depth);
+        if (!capture && FAILED(pDevice->SetRenderTarget(3, nullptr))) ready = false;
         D3DVIEWPORT9 viewport = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
-        pDevice->SetViewport(&viewport);
+        ready = ready && SUCCEEDED(pDevice->SetDepthStencilSurface(depth)) && SUCCEEDED(pDevice->SetViewport(&viewport));
         // The depth test as the G-buffer pass had it (its last draw's function)
         static constexpr struct { D3DRENDERSTATETYPE state; DWORD value; } kStates[] =
         {
@@ -1566,8 +1576,9 @@ export namespace GpuGrass
             { D3DRS_DEPTHBIAS, 0 }, { D3DRS_SLOPESCALEDEPTHBIAS, 0 },
         };
         for (auto [state, value] : kStates)
-            pDevice->SetRenderState(state, value);
-        pDevice->SetRenderState(D3DRS_ZFUNC, zfunc == D3DCMP_ALWAYS || zfunc == D3DCMP_NEVER ? D3DCMP_LESSEQUAL : zfunc);
+            if (FAILED(pDevice->SetRenderState(state, value))) ready = false;
+        if (zfunc == D3DCMP_ALWAYS || zfunc == D3DCMP_NEVER) zfunc = D3DCMP_LESSEQUAL;
+        ready = ready && SUCCEEDED(pDevice->SetRenderState(D3DRS_ZFUNC, zfunc));
 
         effect->SetMatrix(h.viewProj, &jitteredClip);
         effect->SetMatrix(h.viewProjNoJitter, &currentClip);
@@ -1642,20 +1653,18 @@ export namespace GpuGrass
         effect->SetFloat(h.farDivNear, camera.Far / camera.Near);
 
         auto* groundCopy = groundCopied ? R.wetCopies[0].texture : nullptr;
-        bool drawn = DrawBlades(pDevice, capture ? h.coverage : h.technique, groundCopy, count);
+        bool drawn = ready && DrawBlades(pDevice, capture ? h.coverage : h.technique, groundCopy, count);
         if (capture)
         {
-            pDevice->SetRenderTarget(3, nullptr);
+            const bool detached = SUCCEEDED(pDevice->SetRenderTarget(3, nullptr));
             pDevice->SetRenderState(D3DRS_COLORWRITEENABLE3, colourWrite3);
-            if (drawn) coverageFrame = FrameHistory::Frame();
-            else drawn = DrawBlades(pDevice, h.technique, groundCopy, count);
+            if (drawn && detached) coverageFrame = FrameHistory::Frame();
+            else if (!drawn && ready && detached) drawn = DrawBlades(pDevice, h.technique, groundCopy, count);
         }
         drawnFrame = FrameHistory::Frame();
         drawnCount = drawn ? count : 0;
-        drawnZFunc = zfunc == D3DCMP_ALWAYS || zfunc == D3DCMP_NEVER ? D3DCMP_LESSEQUAL : zfunc;
+        drawnZFunc = zfunc;
         pDevice->SetRenderState(D3DRS_COLORWRITEENABLE2, colourWrite2);
-        pDevice->SetVertexShaderConstantF(0, vsConstants, 256);
-        pDevice->SetPixelShaderConstantF(0, psConstants, 224);
         for (auto& t : targets)
             SAFE_RELEASE(t);
         SAFE_RELEASE(depth);
@@ -1688,15 +1697,13 @@ export namespace GpuGrass
         }
 
         ProfilerScope timed(pDevice, kProfGpuGrass);
-        static float vsConstants[256 * 4], psConstants[224 * 4];
-        pDevice->GetVertexShaderConstantF(0, vsConstants, 256);
-        pDevice->GetPixelShaderConstantF(0, psConstants, 224);
-        pDevice->SetRenderTarget(0, motion);
-        for (DWORD i = 1; i < 4; ++i)
-            pDevice->SetRenderTarget(i, nullptr);
-        pDevice->SetDepthStencilSurface(depth);
+        GrassConstants constants(pDevice);
+        bool ready = constants.saved;
+        for (DWORD i = 1; ready && i < 4; ++i)
+            ready = SUCCEEDED(pDevice->SetRenderTarget(i, nullptr));
         D3DVIEWPORT9 viewport = { 0, 0, motionDesc.Width, motionDesc.Height, 0.0f, 1.0f };
-        pDevice->SetViewport(&viewport);
+        ready = ready && SUCCEEDED(pDevice->SetRenderTarget(0, motion)) &&
+            SUCCEEDED(pDevice->SetDepthStencilSurface(depth)) && SUCCEEDED(pDevice->SetViewport(&viewport));
         static constexpr struct { D3DRENDERSTATETYPE state; DWORD value; } kStates[] =
         {
             { D3DRS_ZENABLE, TRUE }, { D3DRS_ZWRITEENABLE, FALSE }, { D3DRS_ALPHABLENDENABLE, FALSE }, { D3DRS_ALPHATESTENABLE, FALSE },
@@ -1706,16 +1713,14 @@ export namespace GpuGrass
             { D3DRS_DEPTHBIAS, 0 }, { D3DRS_SLOPESCALEDEPTHBIAS, 0 },
         };
         for (auto [state, value] : kStates)
-            pDevice->SetRenderState(state, value);
-        pDevice->SetRenderState(D3DRS_ZFUNC, drawnZFunc);
+            if (FAILED(pDevice->SetRenderState(state, value))) ready = false;
 
         // The rest of the effect's values are Render's of this frame
-        effect->SetVector(h.windPrev, &windBefore);
-        effect->SetFloat(h.depthBias, TemporalAA::ObjectDepthBias());
-        DrawBlades(pDevice, h.motion, nullptr, drawnCount);
+        if (ready && SUCCEEDED(pDevice->SetRenderState(D3DRS_ZFUNC, drawnZFunc)) &&
+            SUCCEEDED(effect->SetVector(h.windPrev, &windBefore)) &&
+            SUCCEEDED(effect->SetFloat(h.depthBias, TemporalAA::ObjectDepthBias())))
+            DrawBlades(pDevice, h.motion, nullptr, drawnCount);
 
-        pDevice->SetVertexShaderConstantF(0, vsConstants, 256);
-        pDevice->SetPixelShaderConstantF(0, psConstants, 224);
         SAFE_RELEASE(motion);
         SAFE_RELEASE(depth);
     }

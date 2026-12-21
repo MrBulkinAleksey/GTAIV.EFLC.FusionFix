@@ -150,15 +150,14 @@ export namespace TemporalAA
         Off, TAA, DLAA, FSR
     };
 
-    // Called at the end of the camera scene's G-buffer pass, whatever the antialiasing, with the device state saved
-    // around it: the depth there reads as the G-buffer pass wrote it, which it does not in the lighting phase.
-    // The same, before the motion vectors are made from the depth: what is drawn into the G-buffer there (GPU grass)
-    // gets the camera's motion, and its depth reaches the resolve, DLAA and FSR. OnGBufferEnd follows, after them.
-    // The returned surface is borrowed for this call to OnSceneEnd only. Report it back only after a successful write.
+    // The pre-motion callback saves its own device state only if it draws grass.
+    // Its depth reaches motion, DLAA and FSR. The optional target is borrowed for
+    // this OnSceneEnd only and reported back on a successful log-depth write.
     inline IDirect3DSurface9* (*OnGBufferBeforeMotion)(IDirect3DDevice9* device) = nullptr;
     // Game thread, as the camera scene's G-buffer list is closed: commands appended here run in the pass, after its
     // entities and before the end above (Far Prop Instancing draws its batches there, so they reach the depth and motion)
     inline void (*AppendBeforeSceneEnd)() = nullptr;
+    // The post-motion callback shares a snapshot of geometry, targets and sampler zero.
     inline void (*OnGBufferEnd)(IDirect3DDevice9* device, IDirect3DSurface9* writtenDepth) = nullptr;
     // Marks the motion vectors' passes for the PostFx profiler (begin, then end), when it is set.
     inline void (*ProfileMotion)(IDirect3DDevice9* device, bool begin) = nullptr;
@@ -1143,114 +1142,50 @@ public:
     // ---------------------------------------------------------------------------------------------
     // Render thread: motion vectors after the G-buffer pass
 
-    // A pretransformed quad only changes stream 0. Keep the index buffer,
-    // vertex textures and bone palette untouched outside geometry passes.
-    template<bool Geometry>
-    struct SavedState
+    // Camera motion writes only a quad. Replaying captured geometry also
+    // changes higher streams and the vertex constants used by the poses.
+    enum class DrawKind { Camera, Objects, PlayerShadow };
+
+    struct StateBackup
     {
-        static constexpr DWORD StreamCount = Geometry ? MaxStreams : 1;
-        IDirect3DDevice9* device = nullptr;
-        SavedFrameTargets targets;
-        IDirect3DVertexShader9* vs = nullptr;
-        IDirect3DPixelShader9* ps = nullptr;
-        IDirect3DVertexDeclaration9* decl = nullptr;
-        DWORD fvf = 0;
-        IDirect3DVertexBuffer9* streams[StreamCount]{};
-        UINT offsets[StreamCount]{};
-        UINT strides[StreamCount]{};
-        IDirect3DIndexBuffer9* indices = nullptr;
-        IDirect3DBaseTexture9* texture0 = nullptr;
-        IDirect3DBaseTexture9* vertexTexture0 = nullptr;
-        std::array<float, Geometry ? 22 * 4 : 0> vsConstants{};
-        std::array<float, Geometry ? BoneFloats : 0> vsBones{};
-        float psConstants[7 * 4]{};
+        IDirect3DDevice9* device;
+        const UINT vsRegisters;
+        PostFxPass::SavedSamplerRange<0, 1> scene;
+        PostFxPass::SavedSamplerRange<D3DVERTEXTEXTURESAMPLER0, 1> poses;
+        PostFxPass::SavedPixelConstants<0, 7> pixels;
+        PostFxPass::SavedSceneDraw draw;
+        IDirect3DVertexBuffer9* streams[MaxStreams]{};
+        UINT offsets[MaxStreams]{}, strides[MaxStreams]{};
+        float vsConstants[21 * 4], vsBones[BoneFloats];
+        bool saved;
 
-        static constexpr D3DRENDERSTATETYPE RenderStates[] =
+        StateBackup(IDirect3DDevice9* dev, DrawKind kind) : device(dev),
+            vsRegisters(kind == DrawKind::Objects ? 21 : kind == DrawKind::PlayerShadow ? 12 : 0),
+            scene(dev, kind == DrawKind::PlayerShadow ? 0u : 1u), poses(dev, kind == DrawKind::Objects ? 1u : 0u),
+            pixels(dev, kind == DrawKind::PlayerShadow ? 0 : 7), draw(dev, kind != DrawKind::Camera),
+            saved(draw && scene.saved && poses.saved && pixels.saved)
         {
-            D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE,
-            D3DRS_STENCILENABLE, D3DRS_TWOSIDEDSTENCILMODE, D3DRS_CULLMODE, D3DRS_COLORWRITEENABLE, D3DRS_COLORWRITEENABLE1,
-            D3DRS_SCISSORTESTENABLE, D3DRS_SRGBWRITEENABLE, D3DRS_FILLMODE, D3DRS_CLIPPLANEENABLE,
-            D3DRS_CLIPPING, D3DRS_POINTSIZE, D3DRS_POINTSCALEENABLE, D3DRS_POINTSPRITEENABLE, D3DRS_DEPTHBIAS,
-            D3DRS_SLOPESCALEDEPTHBIAS, D3DRS_FOGENABLE, D3DRS_MULTISAMPLEANTIALIAS, D3DRS_SEPARATEALPHABLENDENABLE,
-            D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP,
-        };
-        DWORD renderStates[std::size(RenderStates)]{};
-
-        static constexpr D3DSAMPLERSTATETYPE SamplerStates[] =
-        {
-            D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_SRGBTEXTURE,
-        };
-        DWORD samplerStates0[std::size(SamplerStates)]{};
-        DWORD vertexSamplerStates0[std::size(SamplerStates)]{};
-
-        explicit SavedState(IDirect3DDevice9* dev) : device(dev), targets(dev)
-        {
-            device->GetVertexShader(&vs);
-            device->GetPixelShader(&ps);
-            device->GetVertexDeclaration(&decl);
-            device->GetFVF(&fvf);
-            for (DWORD i = 0; i < StreamCount; ++i)
-                device->GetStreamSource(i, &streams[i], &offsets[i], &strides[i]);
-            if constexpr (Geometry)
-            {
-                device->GetIndices(&indices);
-                device->GetTexture(D3DVERTEXTEXTURESAMPLER0, &vertexTexture0);
-                device->GetVertexShaderConstantF(0, vsConstants.data(), 22);
-                device->GetVertexShaderConstantF(64, vsBones.data(), BoneTexels);
-            }
-            device->GetTexture(0, &texture0);
-            device->GetPixelShaderConstantF(0, psConstants, 7);
-            for (size_t i = 0; i < std::size(RenderStates); ++i)
-                device->GetRenderState(RenderStates[i], &renderStates[i]);
-            for (size_t i = 0; i < std::size(SamplerStates); ++i)
-            {
-                device->GetSamplerState(0, SamplerStates[i], &samplerStates0[i]);
-                if constexpr (Geometry)
-                    device->GetSamplerState(D3DVERTEXTEXTURESAMPLER0, SamplerStates[i], &vertexSamplerStates0[i]);
-            }
+            if (!saved || !vsRegisters) return;
+            for (DWORD i = 1; i < MaxStreams; ++i)
+                if (FAILED(device->GetStreamSource(i, &streams[i], &offsets[i], &strides[i]))) saved = false;
+            if (FAILED(device->GetVertexShaderConstantF(0, vsConstants, vsRegisters)) ||
+                FAILED(device->GetVertexShaderConstantF(64, vsBones, BoneTexels))) saved = false;
         }
 
-        ~SavedState()
+        ~StateBackup()
         {
-            targets.Restore();
-            device->SetVertexShader(vs);
-            device->SetPixelShader(ps);
-            if (decl)
-                device->SetVertexDeclaration(decl);
-            else
-                device->SetFVF(fvf);
-            for (DWORD i = 0; i < StreamCount; ++i)
-                device->SetStreamSource(i, streams[i], offsets[i], strides[i]);
-            if constexpr (Geometry)
+            if (saved && vsRegisters)
             {
-                device->SetIndices(indices);
-                device->SetTexture(D3DVERTEXTEXTURESAMPLER0, vertexTexture0);
-                device->SetVertexShaderConstantF(0, vsConstants.data(), 22);
-                device->SetVertexShaderConstantF(64, vsBones.data(), BoneTexels);
+                for (DWORD i = 1; i < MaxStreams; ++i)
+                    device->SetStreamSource(i, streams[i], offsets[i], strides[i]);
+                device->SetVertexShaderConstantF(0, vsConstants, vsRegisters);
+                device->SetVertexShaderConstantF(64, vsBones, BoneTexels);
             }
-            device->SetTexture(0, texture0);
-            device->SetPixelShaderConstantF(0, psConstants, 7);
-            for (size_t i = 0; i < std::size(RenderStates); ++i)
-                device->SetRenderState(RenderStates[i], renderStates[i]);
-            for (size_t i = 0; i < std::size(SamplerStates); ++i)
-            {
-                device->SetSamplerState(0, SamplerStates[i], samplerStates0[i]);
-                if constexpr (Geometry)
-                    device->SetSamplerState(D3DVERTEXTEXTURESAMPLER0, SamplerStates[i], vertexSamplerStates0[i]);
-            }
-
-            SAFE_RELEASE(vs);
-            SAFE_RELEASE(ps);
-            SAFE_RELEASE(decl);
-            for (auto& s : streams)
-                SAFE_RELEASE(s);
-            SAFE_RELEASE(indices);
-            SAFE_RELEASE(texture0);
-            SAFE_RELEASE(vertexTexture0);
+            for (auto& stream : streams) SAFE_RELEASE(stream);
         }
+
+        bool DetachSecondary() { return saved && draw.targets.DetachSecondary(); }
     };
-
-    using StateBackup = SavedState<true>;
 
     static bool BindSampler(IDirect3DDevice9* device, DWORD sampler, IDirect3DBaseTexture9* texture, D3DTEXTUREFILTERTYPE filter)
     {
@@ -1367,22 +1302,20 @@ public:
         if (device && OnGBufferBeforeMotion)
         {
             bInternalDraw = true;
-            {
-                StateBackup backup(device);
-                sceneDepth = OnGBufferBeforeMotion(device);
-            }
+            sceneDepth = OnGBufferBeforeMotion(device);
             bInternalDraw = false;
         }
         if (device && NeedsSceneResolve() && CurrentCamera.Valid && MotionReady())
         {
             bInternalDraw = true;
             {
-                StateBackup backup(device);
+                const bool objects = capturing && !Captures.empty();
+                StateBackup backup(device, objects ? DrawKind::Objects : DrawKind::Camera);
                 if (ProfileMotion)
                     ProfileMotion(device, true);
-                if (backup.targets.DetachSecondary() && RenderCameraMotion(device, sceneDepth, writtenDepth))
+                if (backup.DetachSecondary() && RenderCameraMotion(device, sceneDepth, writtenDepth))
                 {
-                    if (capturing && !Captures.empty())
+                    if (objects)
                         RenderObjectMotion(device);
                     MotionFrame = SceneFrame;
                 }
@@ -1396,8 +1329,9 @@ public:
         {
             bInternalDraw = true;
             {
-                StateBackup backup(device);
-                OnGBufferEnd(device, writtenDepth);
+                PostFxPass::SavedSamplerRange<0, 1> sampler(device);
+                PostFxPass::SavedSceneDraw backup(device);
+                if (sampler.saved && backup) OnGBufferEnd(device, writtenDepth);
             }
             bInternalDraw = false;
         }
@@ -1658,8 +1592,8 @@ public:
         if (FAILED(PlayerShadowTex->GetSurfaceLevel(0, &atlasSurf)) || !atlasSurf)
             return false;
 
-        StateBackup backup(device);
-        const bool bound = backup.targets.DetachSecondary() &&
+        StateBackup backup(device, DrawKind::PlayerShadow);
+        const bool bound = backup.DetachSecondary() &&
             SUCCEEDED(device->SetRenderTarget(0, atlasSurf)) && SUCCEEDED(device->SetDepthStencilSurface(PlayerShadowDS));
         atlasSurf->Release();
         D3DVIEWPORT9 fullVP{ 0, 0, AtlasW, AtlasH, 0.0f, 1.0f };

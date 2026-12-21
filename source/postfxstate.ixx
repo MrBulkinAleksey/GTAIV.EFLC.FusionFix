@@ -7,6 +7,7 @@ export module postfxstate;
 
 import common;
 import comvars;
+import screenquad;
 
 #ifndef SAFE_RELEASE
 #define SAFE_RELEASE(p) { if (p) { (p)->Release(); (p)=NULL; } }
@@ -153,12 +154,14 @@ namespace PostFxPass
     struct SavedSamplerRange
     {
         IDirect3DDevice9* device;
-        static_assert(First + Count <= 16);
+        static constexpr bool vertex = First >= D3DVERTEXTEXTURESAMPLER0;
+        static constexpr DWORD firstSlot = vertex ? First - D3DVERTEXTEXTURESAMPLER0 : First;
+        static_assert(firstSlot + Count <= (vertex ? 4 : 16));
         IDirect3DBaseTexture9* textures[Count]{};
         DWORD states[Count][std::size(kSSRSamplerStates)]{};
         bool saved = true;
 
-        // Masks use absolute sampler numbers. Only volume textures need W.
+        // Masks use slot numbers within the shader stage. Only volume textures need W.
         const DWORD slots;
         const DWORD volumeSlots;
         DWORD addressW[Count]{};
@@ -169,7 +172,7 @@ namespace PostFxPass
             auto* real = RealDevice(device);
             for (DWORD i = 0; i < Count; ++i)
             {
-                const DWORD bit = 1u << (First + i);
+                const DWORD bit = 1u << (firstSlot + i);
                 if (!(slots & bit)) continue;
                 if (FAILED(real->GetTexture(First + i, &textures[i]))) saved = false;
                 if ((volumeSlots & bit) && FAILED(real->GetSamplerState(First + i, D3DSAMP_ADDRESSW, &addressW[i]))) saved = false;
@@ -182,7 +185,7 @@ namespace PostFxPass
         {
             for (DWORD i = 0; i < Count; ++i)
             {
-                const DWORD bit = 1u << (First + i);
+                const DWORD bit = 1u << (firstSlot + i);
                 if (saved && (slots & bit))
                 {
                     if (volumeSlots & bit) SetSamplerStateBoth(device, First + i, D3DSAMP_ADDRESSW, addressW[i]);
@@ -231,6 +234,54 @@ namespace PostFxPass
 
         SavedShaders(const SavedShaders&) = delete;
         SavedShaders& operator=(const SavedShaders&) = delete;
+    };
+
+    // Geometry passes at the scene boundary share the draw state below.
+    // The caller owns higher streams, samplers and shader constants.
+    export class SavedSceneDraw
+    {
+        static constexpr D3DRENDERSTATETYPE states[] =
+        {
+            D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE,
+            D3DRS_STENCILENABLE, D3DRS_CULLMODE, D3DRS_COLORWRITEENABLE, D3DRS_COLORWRITEENABLE1,
+            D3DRS_SCISSORTESTENABLE, D3DRS_SRGBWRITEENABLE, D3DRS_FILLMODE, D3DRS_CLIPPLANEENABLE, D3DRS_CLIPPING,
+            D3DRS_DEPTHBIAS, D3DRS_SLOPESCALEDEPTHBIAS, D3DRS_FOGENABLE, D3DRS_SEPARATEALPHABLENDENABLE,
+        };
+        IDirect3DDevice9* device;
+        SavedVertexInput vertices;
+        SavedShaders shaders;
+        IDirect3DIndexBuffer9* indices = nullptr;
+        const bool indexed;
+        DWORD values[std::size(states)];
+        bool saved;
+
+    public:
+        SavedFrameTargets targets;
+
+        explicit SavedSceneDraw(IDirect3DDevice9* device, bool indexed = true) :
+            device(device), vertices(device), shaders(device), indexed(indexed),
+            saved(vertices && shaders.saved && (!indexed || SUCCEEDED(device->GetIndices(&indices)))), targets(device)
+        {
+            for (size_t i = 0; saved && i < std::size(states); ++i)
+                saved = SUCCEEDED(device->GetRenderState(states[i], &values[i]));
+            if (!targets) saved = false;
+            if (!saved) targets.Discard();
+        }
+
+        ~SavedSceneDraw()
+        {
+            if (saved)
+            {
+                if (indexed) device->SetIndices(indices);
+                for (size_t i = 0; i < std::size(states); ++i)
+                    device->SetRenderState(states[i], values[i]);
+            }
+            SAFE_RELEASE(indices);
+        }
+
+        explicit operator bool() const { return saved; }
+        SavedSceneDraw(const SavedSceneDraw&) = delete;
+        SavedSceneDraw& operator=(const SavedSceneDraw&) = delete;
     };
 
     export constexpr UINT kPSConstCount = 224;
