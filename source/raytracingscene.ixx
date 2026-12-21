@@ -5961,12 +5961,13 @@ namespace
         const float reflectedPedDistance = (std::min)(nonBuildingRadius, Protocol::StorefrontRange);
         for (auto& candidate : candidates)
         {
-            candidate.priorityDistanceSquared = candidate.distanceSquared;
-            if (candidate.distanceSquared > 20.f * 20.f && affectsLighting(candidate.bounds))
-                candidate.priorityDistanceSquared = (std::max)(400.f, candidate.distanceSquared * 0.6f);
-            // Preserve close, player and mirror priorities. When pose slots
-            // run out, favour moving and visible actors over distant idle ones.
-            if (rankPoses && (candidate.flags & (Protocol::InstanceFlags::Ped | Protocol::InstanceFlags::Vehicle)))
+            constexpr float closeDistanceSquared = 20.f * 20.f;
+            const bool ped = (candidate.flags & Protocol::InstanceFlags::Ped) != 0;
+            const bool trackPose = rankPoses && (ped || (candidate.flags & Protocol::InstanceFlags::Vehicle));
+            // Keep tracking close and priority actors so their motion is
+            // available when they leave the mirror or the close range.
+            float motion = 0.f;
+            if (trackPose)
             {
                 PosePriority state{};
                 for (int k = 0; k < 3; ++k) state.position[k] = candidate.placement.rows[k][3];
@@ -5981,20 +5982,29 @@ namespace
                     state.motion = (std::max)(0.8f * old->second.motion, (std::min)(1.f, d2 * 100.f));
                 }
                 nextPosePriority.emplace(candidate.entity,state);
-                if (candidate.distanceSquared > 400.f)
-                {
-                    const bool visible = candidate.bounds.Intersects(camera.frustum);
-                    const bool mirrored = visibleInGlass(candidate.bounds);
-                    const float weight = (mirrored ? 0.50f : visible ? 0.72f : 1.f) * (1.f - 0.20f*state.motion);
-                    candidate.priorityDistanceSquared = (std::max)(400.f, candidate.priorityDistanceSquared * weight);
-                }
+                motion = state.motion;
             }
-            if ((candidate.flags & Protocol::InstanceFlags::Ped) == 0)
+
+            const bool player = ped && candidate.entity == playerPed;
+            const bool pedInRange = ped && candidate.distanceSquared <= reflectedPedDistance * reflectedPedDistance;
+            const bool weighted = trackPose && candidate.distanceSquared > closeDistanceSquared;
+            const bool mirrored = !player && (pedInRange || weighted) && visibleInGlass(candidate.bounds);
+            if (player || (pedInRange && mirrored))
+            {
+                candidate.priorityDistanceSquared = player ? -2.f : -1.f;
                 continue;
-            if (candidate.entity == playerPed)
-                candidate.priorityDistanceSquared = -2.0f;
-            else if (candidate.distanceSquared <= reflectedPedDistance * reflectedPedDistance && visibleInGlass(candidate.bounds))
-                candidate.priorityDistanceSquared = -1.0f;
+            }
+
+            candidate.priorityDistanceSquared = candidate.distanceSquared;
+            if (candidate.distanceSquared <= closeDistanceSquared) continue;
+            if (affectsLighting(candidate.bounds))
+                candidate.priorityDistanceSquared = (std::max)(closeDistanceSquared, candidate.distanceSquared * 0.6f);
+            if (weighted)
+            {
+                const float visibility = mirrored ? 0.50f : (candidate.bounds.Intersects(camera.frustum) ? 0.72f : 1.f);
+                const float weight = visibility * (1.f - 0.20f*motion);
+                candidate.priorityDistanceSquared = (std::max)(closeDistanceSquared, candidate.priorityDistanceSquared * weight);
+            }
         }
         lastPosePriority.swap(nextPosePriority);
         std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b)
