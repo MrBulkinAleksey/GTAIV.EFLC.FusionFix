@@ -455,9 +455,17 @@ namespace DxrScene
             }
         }
 
+        // The host can rotate packets while the resident scene stays alive.
+        // Never keep a borrowed frame across a rejected or unpublished update.
+        void DetachFrame()
+        {
+            shared = nullptr;
+            sceneInput = nullptr;
+        }
+
         void MarkFailed()
         {
-            shared->Result = Protocol::Status::Failed;
+            if (shared) shared->Result = Protocol::Status::Failed;
         }
         ID3D12Device5* Device5() const { return device.Get(); }
         ID3D12Resource* Top() const { return top.Get(); }

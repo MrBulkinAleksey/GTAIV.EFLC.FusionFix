@@ -99,8 +99,13 @@ namespace RenderScene::DX12
         bool Update(Packet& packet, ID3D12Device* device, ID3D12CommandQueue* queue, Log log, bool warmingUp = false,
             ID3D12Fence* waitBefore = nullptr, uint64_t waitBeforeValue = 0, uint64_t resetHeadroom = 0)
         {
-            if (!device || !queue || !log || (direct && (direct!=queue || adapter!=device))) return false;
-            if (packet.Signature != Magic) return true; // producer has not published yet
+            const bool validHost = device && queue && log && (!direct || (direct == queue && adapter == device));
+            if (!validHost || packet.Signature != Magic)
+            {
+                if (scene) scene->DetachFrame();
+                InvalidateHistory();
+                return validHost; // No published frame is a transient condition.
+            }
             if (!scene)
             {
                 scene = std::make_unique<DxrScene::Scene>(allowStableTop,&releaseJob);
