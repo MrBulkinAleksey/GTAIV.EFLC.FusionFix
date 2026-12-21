@@ -17,7 +17,8 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
     const float3 seen = RelativeWorldAt(pixel, valid);
     if (!valid) return false;
     const float expected = length(relativeHit);
-    const float mismatch = abs(length(seen) - expected);
+    const float seenDistance = length(seen);
+    const float mismatch = abs(seenDistance - expected);
     // A pane or the far side of the door can sit inside the usual
     // tolerance. Reject a different material before borrowing its shadows.
     if (paintHit && (uint(materialId[pixel] * 255.0 + 0.5) & 7u) != 2u) return false;
@@ -50,20 +51,23 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
         const float2 offset = frac(pixelF) - 0.5;
         const int2 stepDir = int2(sign(offset));
         const float2 f = abs(offset);
+        const float layerTolerance = max(0.03, expected * 0.005);
         float weight = (1.0 - f.x) * (1.0 - f.y);
         float3 sum = light * weight;
         [unroll] for (int i = 1; i <= 3; ++i)
         {
             const int2 side = int2(i & 1, i >> 1);
+            const float2 w = lerp(1.0 - f, f, float2(side));
+            const float tapWeight = w.x * w.y;
+            if (tapWeight <= 0.0) continue;
             const int2 tap = pixel + side * stepDir;
             if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
             if (paintHit && (uint(materialId[tap] * 255.0 + 0.5) & 7u) != 2u) continue;
             bool tapValid;
             const float3 other = RelativeWorldAt(tap, tapValid);
-            if (!tapValid || abs(length(other) - length(seen)) > max(0.03, expected * 0.005)) continue;
-            const float2 w = lerp(1.0 - f, f, float2(side));
-            sum += clamp(hasPreFog ? glassSceneColor[tap].rgb : sceneColor[tap].rgb, 0.0, 8.0) * (w.x * w.y);
-            weight += w.x * w.y;
+            if (!tapValid || abs(length(other) - seenDistance) > layerTolerance) continue;
+            sum += clamp(hasPreFog ? glassSceneColor[tap].rgb : sceneColor[tap].rgb, 0.0, 8.0) * tapWeight;
+            weight += tapWeight;
         }
         light = sum / weight;
         return true;
@@ -74,15 +78,20 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
     {
         float3 sum = light * 2.0;
         float weight = 2.0;
+        const float depthTolerance = max(0.15, 0.02 * expected);
+        // Pixel centres are half-integers. Use the same containing texel as
+        // the centre tap so horizontal offsets never change the sample row.
         [unroll]
         for (int i = 0; i < 4; ++i)
         {
             const float2 axis = i < 2 ? float2(1.0, 0.0) : float2(0.0, 1.0);
-            const int2 tap = int2(round(pixelF + axis * ((i & 1) ? -radius : radius)));
+            const int2 tap = int2(floor(pixelF + axis * ((i & 1) ? -radius : radius)));
             if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
             bool tapValid;
             const float3 tapSeen = RelativeWorldAt(tap, tapValid);
-            const float w = tapValid ? saturate(1.0 - abs(length(tapSeen) - expected) / max(0.15, 0.02 * expected)) : 0.0;
+            if (!tapValid) continue;
+            const float w = saturate(1.0 - abs(length(tapSeen) - expected) / depthTolerance);
+            if (w <= 0.0) continue;
             sum += clamp(hasPreFog ? glassSceneColor[tap].rgb : sceneColor[tap].rgb, 0.0, 8.0) * w;
             weight += w;
         }
