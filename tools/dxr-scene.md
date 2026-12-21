@@ -232,6 +232,12 @@ At night, hold the camera still near two headlights and a traffic signal. Check 
 5. Check water impulses, wakes and the reflection of a moving vehicle. Inspect windows while strafing. The two targets track reflected hit depth separately from receiver depth.
 6. Check the helper's opacity map log and the scene inspector. With recent headers and DXR 1.2 the helper can use uniform triangle indices. Coverage must agree through mip level two for both the shader shortcut and hardware micromaps. Mixed coverage uses shader evaluation. Compare foliage silhouettes, frame time and mesh rejection counts with a DXR 1.1 device.
 
+## Headlight contour during camera turns
+
+At night, stand in a headlight beam facing the vehicle with a wall running alongside it. The alley near (-943, 930, 14.5) reproduces this with a vehicle near (-941, 922, 13.4). Pan across the wall. Check that the beam fades smoothly and a sharp arc never tracks the camera. Compare `[PERFORMANCE] LightVolumeDepth` on and off, then repeat with `DepthBoundsLights` off. Keep the vehicle and its lights stationary.
+
+For a capture with the camera inside the beam, check VS3 or VS6. Vertex b5 should be zero when the light reaches a clip plane, even with LightVolumeDepth on. Point the camera at a distant lamp wholly between both planes and check that b5 returns to one. Compare GPU time for the local lighting pass in both positions.
+
 ## Windshield at the screen edge
 
 From the driver’s seat, look across the A-pillar at a patterned facade or lettering. Turn the camera both ways so the same details enter and leave through the side window and the windshield. Compare a stationary view and a slow pan with FSR at 1920 × 1080. Repeat with SSRCarWindows off to isolate the forward glass reflection. SSR debug view 6 shows the view-angle weight in blue on participating panes. The car glass has its own screen-space trace even when the main SSR profiler row shows only resolve.

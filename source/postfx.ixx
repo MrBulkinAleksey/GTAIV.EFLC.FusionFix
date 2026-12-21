@@ -2,6 +2,7 @@ module;
 
 #include <common.hxx>
 #include <raytracing_scene_protocol.hpp>
+#include <renderer/light_depth.hpp>
 #include "nightshadows/ShadowLookupLayout.hpp"
 #include <d3dx9tex.h>
 #include <algorithm>
@@ -2094,34 +2095,47 @@ private:
         return nDepthBoundsSupport > 0;
     }
 
-    static void SetLightDepthBounds(IDirect3DDevice9* pDevice, const rage::CLightSource& light)
+    // Also decide whether VS3/VS6 may interpolate logarithmic depth.
+    // NVDB availability must never change this decision.
+    static bool ConfigureLightDepth(IDirect3DDevice9* pDevice, const rage::CLightSource& light)
     {
         auto& R = PostFxResources;
         auto* vp = rage::GetCurrentViewport();
         const bool sphere = light.mType == rage::LT_POINT || light.mType == rage::LT_SPOT || light.mType == rage::LT_CLAMPED;
-        if (!R.bDepthBoundsLights || !vp || !sphere || !(light.mRadius > 0.0f) || !(vp->mNearClip > 0.0f) ||
-            !(vp->mFarClip > vp->mNearClip) || !DepthBoundsSupported(pDevice))
+        if ((!R.bDepthBoundsLights && !R.bLightVolumeDepth) || !vp || !sphere ||
+            !(light.mRadius > 0.0f) || !std::isfinite(light.mRadius) ||
+            !(vp->mNearClip > 0.0f && vp->mFarClip > vp->mNearClip) || !std::isfinite(vp->mFarClip))
         {
             DepthBoundsOff(pDevice);
-            return;
+            return false;
         }
         // The light's distance along the view: the camera looks down the view inverse's -z
         const float (&inv)[4][4] = vp->mViewInverseMatrix;
         const float dx = light.mPosition.x - inv[3][0], dy = light.mPosition.y - inv[3][1], dz = light.mPosition.z - inv[3][2];
         const float along = -(dx * inv[2][0] + dy * inv[2][1] + dz * inv[2][2]);
-        // A little more than its radius: the depth is stored in 24 bits
-        const float reach = light.mRadius * 1.02f + 0.1f;
         const float nearClip = vp->mNearClip, farClip = vp->mFarClip;
-        const float scale = 1.0f / std::log2(farClip / nearClip);
-        auto depth = [&](float z) { return std::clamp(std::log2((std::max)(z, nearClip) / nearClip) * scale, 0.0f, 1.0f); };
-        const float lo = depth(along - reach), hi = depth(along + reach);
-        SetRenderStateBoth(pDevice, D3DRS_ADAPTIVETESS_Z, std::bit_cast<DWORD>(lo));
-        SetRenderStateBoth(pDevice, D3DRS_ADAPTIVETESS_W, std::bit_cast<DWORD>(hi));
+        const auto extent = RenderScene::LightDepthExtent(along, light.mRadius);
+        const bool interpolate = R.bLightVolumeDepth && extent.CanInterpolate(nearClip, farClip);
+        if (!R.bDepthBoundsLights || !std::isfinite(along) || !DepthBoundsSupported(pDevice))
+        {
+            DepthBoundsOff(pDevice);
+            return interpolate;
+        }
+        const float range = FrameHistory::LogDepthRange(nearClip, farClip);
+        if (!(range > 0.f))
+        {
+            DepthBoundsOff(pDevice);
+            return false;
+        }
+        const auto bounds = extent.Encoded(nearClip, farClip, range);
+        SetRenderStateBoth(pDevice, D3DRS_ADAPTIVETESS_Z, std::bit_cast<DWORD>(bounds.first));
+        SetRenderStateBoth(pDevice, D3DRS_ADAPTIVETESS_W, std::bit_cast<DWORD>(bounds.last));
         if (!bDepthBoundsOn)
         {
             SetRenderStateBoth(pDevice, D3DRS_ADAPTIVETESS_X, MAKEFOURCC('N', 'V', 'D', 'B'));
             bDepthBoundsOn = true;
         }
+        return interpolate;
     }
 
     // c206 for the light about to be drawn: a headlight's (a spot light of 8 m or more with the
@@ -2240,16 +2254,15 @@ private:
                 SetLightingStage(rage::grcDevice::GetD3DDevice(), 2);
             }
             const auto& light = *reinterpret_cast<const rage::CLightSource*>(regs.edi - 0x28);
-            SetLightDepthBounds(rage::grcDevice::GetD3DDevice(), light);
             // LightEarlyOut: b5 lets the light shaders leave the shadow map's filter and the GGX lobes out outside the
             // light's sphere (zz_sphere_early_out.patch); no game shader reads b5
             if (auto device = rage::grcDevice::GetD3DDevice())
             {
                 const BOOL earlyOut = R.bLightEarlyOut ? TRUE : FALSE;
                 device->SetPixelShaderConstantB(5, &earlyOut, 1);
-                // LightVolumeDepth: vs b5 has the light volume's vertex shader give the log depth, which the light shaders
-                // no longer write (zz_volume_depth.patch), so the depth test runs before them; off, every pixel passes
-                const BOOL volumeDepth = R.bLightVolumeDepth ? TRUE : FALSE;
+                // VS b5 off puts the entire volume near the far plane. The
+                // pixel shader still applies the light's cone and falloff.
+                const BOOL volumeDepth = ConfigureLightDepth(device, light) ? TRUE : FALSE;
                 device->SetVertexShaderConstantB(5, &volumeDepth, 1);
                 // LocalContactShadowsFillerPlayer 0: b6 leaves the player out of the contact shadows of the filler
                 // lights inside a room (PS11 alone reads it, zz_z_zz_filler_body_shadows.patch); no game shader reads b6

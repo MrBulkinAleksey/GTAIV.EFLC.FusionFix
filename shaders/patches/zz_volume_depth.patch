@@ -223,10 +223,10 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingVS3.asm b/win32_30_
      mad r1, r0.z, c10, r1
      add r1, r1, c11
 +    // --- FusionFix: zz_volume_depth.patch: the depth the light shaders wrote (oDepth), here per vertex: log2(w / near) /
-+    // --- log2(far / near) (c227, the z-fighting fix's constants), as the scene's depth is. Between the vertices it comes out
-+    // --- a little farther than the surface's own (log is concave), and the volume's back faces pass where they lie farther than
-+    // --- the scene (ZFUNC GREATER), so no lit pixel is lost. An orthographic view keeps its own depth, as the light shaders did.
-+    // --- b5 off (LightVolumeDepth): the volume at the far plane, every pixel the scene covers passes.
++    // --- log2(far / near). With positive w, w * log(w / near) is convex, giving a conservative depth for GREATER.
++    // --- A cone crossing the eye plane breaks that bound. ConfigureLightDepth disables b5 for volumes reaching
++    // --- either clip plane, keeping their back faces at constant projected depth. Orthographic views keep their
++    // --- own depth with b5 enabled. Disabling LightVolumeDepth forces the constant depth for every light.
 +    if b5
 +      mul r2.x, r1.w, c227.x
 +      log r2.x, r2.x
@@ -258,10 +258,10 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingVS6.asm b/win32_30_
      mad r1, r0.z, c10, r1
      add r1, r1, c11
 +    // --- FusionFix: zz_volume_depth.patch: the depth the light shaders wrote (oDepth), here per vertex: log2(w / near) /
-+    // --- log2(far / near) (c227, the z-fighting fix's constants), as the scene's depth is. Between the vertices it comes out
-+    // --- a little farther than the surface's own (log is concave), and the volume's back faces pass where they lie farther than
-+    // --- the scene (ZFUNC GREATER), so no lit pixel is lost. An orthographic view keeps its own depth, as the light shaders did.
-+    // --- b5 off (LightVolumeDepth): the volume at the far plane, every pixel the scene covers passes.
++    // --- log2(far / near). With positive w, w * log(w / near) is convex, giving a conservative depth for GREATER.
++    // --- A cone crossing the eye plane breaks that bound. ConfigureLightDepth disables b5 for volumes reaching
++    // --- either clip plane, keeping their back faces at constant projected depth. Orthographic views keep their
++    // --- own depth with b5 enabled. Disabling LightVolumeDepth forces the constant depth for every light.
 +    if b5
 +      mul r2.x, r1.w, c227.x
 +      log r2.x, r2.x

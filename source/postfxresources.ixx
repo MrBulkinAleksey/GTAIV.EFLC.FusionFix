@@ -960,13 +960,13 @@ public:
     // brought up to full size by three passes for both (two targets each) instead of three each
     bool bFusedLightingPasses = true;
     // DepthBoundsLights: each light of the main view drawn only where the scene's depth lies within its sphere
-    // (the depth bounds test, see SetLightDepthBounds in postfx.ixx)
+    // (the depth bounds test, see ConfigureLightDepth in postfx.ixx)
     bool bDepthBoundsLights = true;
     // LightEarlyOut: the light shaders leave the shadow map's filter and the GGX lobes out for pixels outside the light's
     // sphere, where the light gives nothing (zz_sphere_early_out.patch, b5); contact shadows, boxes and shapes skip them already
     bool bLightEarlyOut = true;
-    // LightVolumeDepth: the light volumes' vertex shaders give the log depth the light shaders wrote, so the depth test
-    // drops pixels behind the volume before the light shader runs (zz_volume_depth.patch, vs b5); off, none are dropped
+    // LightVolumeDepth enables early depth rejection for local lights
+    // wholly between the clip planes (zz_volume_depth.patch, VS b5).
     bool bLightVolumeDepth = true;
     // Contact shadows from street lights and headlights, marched in the light shaders
     // themselves (shaders/patches/local_light_contact_shadows.patch); they follow the Contact

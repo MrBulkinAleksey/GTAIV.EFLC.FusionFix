@@ -9,6 +9,7 @@
 #include "renderer/ray_budget.hpp"
 #include "renderer/resolution_budget.hpp"
 #include "renderer/temporal_filter.hpp"
+#include "renderer/light_depth.hpp"
 #include "renderer/frame_comparison.hpp"
 #include "renderer/frame_pacing.hpp"
 #include "renderer/display_transfer.hpp"
@@ -2405,6 +2406,38 @@ TEST(log_depth_matches_the_original_decode_across_camera_ranges)
     CHECK(RS::ComputeLogDepthRange(1.f, 0.5f) == 0.f);
     CHECK(RS::ComputeLogDepthRange(1.f, std::numeric_limits<float>::infinity()) == 0.f);
     CHECK(RS::ComputeLogDepthRange(std::numeric_limits<float>::quiet_NaN(), 10.f) == 0.f);
+}
+
+TEST(light_volume_depth_handles_cones_crossing_the_camera)
+{
+    constexpr float nearClip = 0.05f, farClip = 4500.f;
+    const float range = RS::ComputeLogDepthRange(nearClip, farClip);
+    // Headlight in the alley. Its apex is in front, the cone extends
+    // behind the eye, and the wall has nearly uniform depth around 0.396.
+    const auto beam = RS::LightDepthExtent(8.49f, 97.5f);
+    CHECK(!beam.CanInterpolate(nearClip, farClip));
+    const auto beamBounds = beam.Encoded(nearClip, farClip, range);
+    CHECK(beamBounds.first == 0.f && beamBounds.last > 0.396f);
+
+    // Reconstruct an edge from the apex to a vertex behind the eye.
+    // The true back face is behind the wall, yet its interpolated depth
+    // would fail the GREATER test when the vertex shader uses log(abs(w)).
+    const float apex = 8.49f, rear = -35.85f, wall = 0.396f, face = 5.42f;
+    const auto clipZ = [&](float w) { return w * std::log2(std::abs(w) / nearClip) / range; };
+    const float t = (face - apex) / (rear - apex);
+    CHECK(clipZ(face) / face > wall);
+    CHECK(((1.f - t) * clipZ(apex) + t * clipZ(rear)) / face < wall);
+
+    const auto lamp = RS::LightDepthExtent(40.f, 12.f);
+    CHECK(lamp.CanInterpolate(nearClip, farClip));
+    const auto lampBounds = lamp.Encoded(nearClip, farClip, range);
+    CHECK(lampBounds.first < std::log2(28.f / nearClip) / range);
+    CHECK(lampBounds.last > std::log2(52.f / nearClip) / range);
+    const auto distant = RS::LightDepthExtent(farClip - 1.f, 5.f);
+    CHECK(!distant.CanInterpolate(nearClip, farClip));
+    CHECK(distant.Encoded(nearClip, farClip, range).last == 1.f);
+    CHECK(!RS::LightDepthExtent(-5.f, 10.f).CanInterpolate(nearClip, farClip));
+    CHECK(!RS::LightDepthExtent(std::numeric_limits<float>::quiet_NaN(), 1.f).CanInterpolate(nearClip, farClip));
 }
 
 TEST(temporal_kernel_matches_normalized_gaussian_across_pixel_phases)
