@@ -25,6 +25,35 @@ bool MotionWithinViewport(float x, float y)
     return x > -1.0f && x < 1.0f && y > -1.0f && y < 1.0f;
 }
 
+// Only the glossy end of the range exports reflected motion. Positive
+// confidence is linear in receiver roughness, so the upscaler can recover
+// the finish without sampling the normal and material ID a second time.
+#ifdef __cplusplus
+inline constexpr float ReflectionMotionRange = 0.25f;
+inline constexpr
+#else
+static const float ReflectionMotionRange = 0.25f;
+#endif
+float ReflectionMotionConfidence(float roughness)
+{
+    const float weight = 1.0f - roughness / ReflectionMotionRange;
+#ifdef __cplusplus
+    return weight < 0.f ? 0.f : weight > 1.f ? 1.f : weight;
+#else
+    return saturate(weight);
+#endif
+}
+
+#ifdef __cplusplus
+inline constexpr
+#endif
+float ReflectionMotionGloss(float baseGloss, float confidence)
+{
+    // Keep the host gloss for mirrors, whose traced roughness has a floor.
+    const float finish = 1.0f - (1.0f - confidence) * ReflectionMotionRange;
+    return confidence > 0.0f && finish > baseGloss ? finish : baseGloss;
+}
+
 // Standard perspective depth, before transparent geometry. The tolerance
 // scales with reciprocal distance so an ordinary slope keeps its own motion.
 #ifdef __cplusplus

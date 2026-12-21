@@ -142,7 +142,7 @@ float3 PreviousMirrorPoint(float3 relative, float travel, float3 normal, float4 
 float4 ProjectedReflectionMotion(float2 nowUv, float2 oldUv, float roughness)
 {
     if (!InsideRaster(oldUv.x, oldUv.y, 1u, 1u)) return 0.0;
-    return float4(oldUv - nowUv, 0.0, saturate(1.0 - roughness * 4.0));
+    return float4(oldUv - nowUv, 0.0, ReflectionMotionConfidence(roughness));
 }
 
 [numthreads(8, 8, 1)]
@@ -528,7 +528,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const float3 normal = FilterNormal(guide.xy,centreIndex);
     const bool miss = !(centre.a > 0.08);
     const bool exported = !miss && (flags & FlagHistoryValid) && TemporalExportsMotion(guide.z,guide.w,movingHit);
-    const bool project = enhanced && !exported && (flags & FlagHistoryValid) && guide.w < 0.25 &&
+    const bool project = enhanced && !exported && (flags & FlagHistoryValid) && guide.w < ReflectionMotionRange &&
         (miss ? guide.z < 0.0 : guide.z > 0.0);
     // Temporal has consumed the displacement. Read it only for surface
     // motion, lens radiance or inspection, then export one final value.

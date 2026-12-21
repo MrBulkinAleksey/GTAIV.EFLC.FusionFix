@@ -134,8 +134,8 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     [branch] if (validHit && (maskReflection || mixReflection))
     {
         const float4 spec = material[p];
-        const float gloss = saturate(min(spec.r, spec.b) * spec.g * 2.0);
-        const float weight = hitConfidence * gloss;
+        const float gloss = ReflectionMotionGloss(spec.g, hitConfidence);
+        const float weight = hitConfidence * saturate(min(spec.r, spec.b) * gloss * 2.0);
         if (maskReflection)
         {
             const float disagreement = saturate(length((hit.xy - mv) * float2(renderSize)) / 6.0);

@@ -833,6 +833,23 @@ TEST(upscale_highlight_culling_preserves_the_full_reactive_mask)
                 }
 }
 
+TEST(upscale_reflection_motion_recovers_the_traced_finish)
+{
+    using namespace RasterHistory;
+    CHECK(ReflectionMotionConfidence(0.f) == 1.f);
+    CHECK(ReflectionMotionConfidence(0.25f) == 0.f);
+    CHECK(ReflectionMotionConfidence(0.5f) == 0.f);
+    CHECK(ReflectionMotionGloss(0.4f,0.f) == 0.4f);
+    CHECK(ReflectionMotionGloss(1.f,ReflectionMotionConfidence(0.04f)) == 1.f);
+    for (unsigned byte = 10; byte < 64; ++byte)
+    {
+        const float rough = byte / 255.f;
+        const float confidence = ReflectionMotionConfidence(rough);
+        CHECK(confidence > 0.f);
+        CHECK(std::abs(ReflectionMotionGloss(0.44f,confidence) - (1.f - rough)) < 1e-6f);
+    }
+}
+
 TEST(upscale_mask_limits_preserve_reactivity_and_composition_independently)
 {
     using namespace UpscaleInput;
@@ -3479,6 +3496,8 @@ TEST(scene_vertical_finish_preserves_the_facade_mask_and_existing_materials)
     CHECK(!MayReflect(100.f / 255.f, 163.f / 255.f, base, 0.5f, 0.f));
     CHECK(MayReflect(100.f / 255.f, 163.f / 255.f, pane, 0.5f, 0.f));
     CHECK(pane > 0.75f && pane < bright && bright <= 0.89f);
+    const float motion = RasterHistory::ReflectionMotionConfidence(1.f - pane);
+    CHECK(std::abs(RasterHistory::ReflectionMotionGloss(base,motion) - pane) < 1e-6f);
     CHECK(!MayReflect(0.5f, 0.f, bright, 0.5f, 0.f));
     CHECK(!MayReflect(0.5f, 1.f, bright, 0.9f, 0.f));
     CHECK(finish(0.f, base, 0.f, 0) == base);
