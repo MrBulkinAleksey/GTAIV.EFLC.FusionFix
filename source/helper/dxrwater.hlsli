@@ -92,8 +92,8 @@ static const float3 WaterExtinction = float3(0.55,0.26,0.18);
 float3 WaterRelative(uint2 pixel, float depth)
 {
     bool valid;
-    const float3 v = UnprojectRelative(float2(pixel) + 0.5, 0.0, valid);
-    return valid ? v * (depth / max(1e-6, dot(worldToClip[3].xyz, v))) : 0.0;
+    const float3 v = ViewRay(UnjitteredUV(float2(pixel) + 0.5),valid);
+    return valid ? v * depth : 0.0;
 }
 
 // Project a point on the same water plane into the full-resolution guide.

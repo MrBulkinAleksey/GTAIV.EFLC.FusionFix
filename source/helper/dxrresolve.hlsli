@@ -68,8 +68,8 @@ float4 WaterSpray(uint2 pixel, float limit)
     uint mask = sprayTiles[tile.y*4u+(tile.x>>2u)][tile.x & 3u];
     if (!mask) return 0.0;
     bool ok;
-    float3 ray = UnprojectRelative(float2(pixel)+0.5,0.0,ok);
-    if (!ok || dot(ray,ray) < 1e-12) return 0.0;
+    float3 ray = ViewRay(UnjitteredUV(float2(pixel)+0.5),ok);
+    if (!ok) return 0.0;
     ray = normalize(ray);
     float opacity = 0.0, nearest = limit;
     uint budget = 4u;
@@ -233,8 +233,8 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         bool opticalValid = valid && depth > 0.01;
         if (!valid && (passOptions.w & HasMedia))
         {
-            float3 nearPoint = UnprojectRelative(float2(pixel)+0.5,0.0,opticalValid);
-            opticalDir = normalize(nearPoint);
+            float3 ray = ViewRay(UnjitteredUV(float2(pixel)+0.5),opticalValid);
+            if (opticalValid) opticalDir = normalize(ray);
         }
         if (opticalValid)
         {

@@ -30,6 +30,34 @@ TEST(reflection_sprite_slots_reject_invalid_data_and_reset_shape)
     CHECK(fx.Particles == 0 && fx.Distant == 0);
 }
 
+TEST(perspective_sky_rays_keep_unit_depth_and_ignore_camera_translation)
+{
+    RS::FrameData frame{};
+    RS::ViewSequence camera;
+    CHECK(camera.Perspective(frame,65,1.6f,0.1f,500,1300,-900,26,38,-17));
+    frame.Flags |= RS::ReflectionFlags::HistoryValid;
+    CHECK(camera.Perspective(frame,65,1.6f,0.05f,800,1308,-902,29,38,-17));
+    const auto& inv = frame.ClipToRelativeWorld;
+    const auto& prev = frame.RelativeWorldToPreviousClip;
+    CHECK(std::abs(prev[3][3]) > 0.1f);
+    for (float x : {-0.95f, 0.f, 0.7f})
+        for (float y : {-0.8f, 0.f, 0.99f})
+        {
+            // ViewRay uses homogeneous XYZ at clip depth zero. Project the
+            // direction back with W=0, even when the eye moved several metres.
+            float ray[3]{};
+            for (int i=0; i<3; ++i)
+                ray[i] = inv[i][0]*x + inv[i][1]*y + inv[i][3];
+            const auto project = [&](int row)
+            {
+                return prev[row][0]*ray[0] + prev[row][1]*ray[1] + prev[row][2]*ray[2];
+            };
+            CHECK(std::abs(project(3) - 1.f) < 1e-5f);
+            CHECK(std::abs(project(0) - x) < 1e-5f);
+            CHECK(std::abs(project(1) - y) < 1e-5f);
+        }
+}
+
 TEST(distant_sprite_masks_wrap_and_follow_camera_translation)
 {
     RS::FrameData frame{};

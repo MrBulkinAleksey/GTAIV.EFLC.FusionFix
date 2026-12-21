@@ -446,16 +446,20 @@ uint FilterEdges(uint x, uint y, uint upper)
 // virtual point behind its receiver, including any rigid displacement.
 float4 UpscalerReflectionMotion(uint2 coord, float travel, float roughness, float3 normal, float4 displacement)
 {
-    bool valid;
-    float3 relative = RelativeWorldAt(int2(coord), valid);
-    if (!valid) return 0.0;
+    const float2 nowUv = UnjitteredUV(float2(coord) + 0.5);
     const bool sky = travel < 0.0;
-    if (!sky) relative = PreviousMirrorPoint(relative, travel, normal, displacement);
+    bool valid;
+    float3 relative;
+    [branch] if (sky)
+        relative = ViewRay(nowUv,valid);
+    else
+        relative = RelativeWorldAt(int2(coord),valid);
+    if (!valid) return 0.0;
+    if (!sky) relative = PreviousMirrorPoint(relative,travel,normal,displacement);
     const float4 clip = mul(relativeWorldToPreviousClip, float4(relative, sky ? 0.0 : 1.0));
     if (!(clip.w > 0.01)) return 0.0;
     const float2 oldUv = PreviousUV(clip);
     if (!InsideRaster(oldUv.x, oldUv.y, 1u, 1u)) return 0.0;
-    const float2 nowUv = (float2(coord) + 0.5 - jitter) / float2(renderSize);
     return float4(oldUv - nowUv, 0.0, saturate(1.0 - roughness * 4.0));
 }
 

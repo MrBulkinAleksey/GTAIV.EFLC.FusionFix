@@ -5,7 +5,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= 160u || id.y >= 90u) return;
     bool valid;
-    const float3 view = UnprojectRelative((float2(id.xy) + 0.5) * float2(renderSize) / float2(160,90) + jitter, 0.0, valid);
+    const float3 view = ViewRay((float2(id.xy) + 0.5) / float2(160,90),valid);
     const float3 dir = valid ? normalize(view) : float3(0,0,1);
     float4 integral = float4(0,0,0,1);
     fogOutput[uint3(id.xy,0u)] = integral;

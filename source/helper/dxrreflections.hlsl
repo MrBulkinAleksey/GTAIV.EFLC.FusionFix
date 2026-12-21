@@ -441,6 +441,22 @@ bool InsideRenderRect(float2 p)
     return all(isfinite(p)) && InsideRaster(p.x, p.y, renderSize.x, renderSize.y);
 }
 
+float2 UnjitteredUV(float2 samplePosition)
+{
+    return (samplePosition - jitter) / float2(renderSize);
+}
+
+// The inverse omits eye translation. For perspective rays, homogeneous
+// XYZ already points along the ray at unit view depth. The perspective
+// divide only matters for positions, including a glass ray's near limit.
+float3 ViewRay(float2 uv, out bool valid)
+{
+    const float2 ndc = uv * float2(2.0,-2.0) + float2(-1.0,1.0);
+    const float3 ray = mul(clipToRelativeWorld,float4(ndc,0.0,1.0)).xyz;
+    valid = all(isfinite(ray)) && dot(ray,ray) > 1e-12;
+    return valid ? ray : 0.0;
+}
+
 // World axes, origin at the current eye. Adding and subtracting the eye before
 // normalizing a near-plane vector quantizes the direction of distant glass rays.
 float3 UnprojectRelative(float2 samplePosition, float z, out bool valid)
