@@ -67,7 +67,7 @@ index 5de051e3..f99613dd 100644
 +    mov r28, c185.w
 +    mov r30.xyz, r2
 +    mov r30.w, r17.w // the found reflection's share, kept from the drops' frame (r30.w is free after the march)
-+    mov r19.xyz, r2 // the glass's own normal, for the drops' rims (r19 is free until the depth write)
++    mov r19.xyz, r2 // the glass's own normal, for the drops' rims (r19.w keeps the tint distance test)
 +    mov r24, c185.w
 +    mov r27.xyz, r2
 +    mov r8.x, c176.z
@@ -345,18 +345,15 @@ index 5de051e3..f99613dd 100644
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      mul r7.xyz, r6, r5.w
      mul r7.xyz, r1.w, r7
-@@ -911,12 +1216,93 @@
+@@ -911,12 +1216,90 @@
      mul r0, r0.wxyz, r2.wxyz
      mul r2.xyz, r3, r1.y
      mul r1.xyz, r1.y, r4
 +    // FusionFix vehicle_glass_reflections_wet.patch: from the driver's seat in first person (c204.x the share of the tint kept) the glass
 +    // within c204.y (a distance squared) of the camera, the car's own, keeps less of its tint, both its outer and
 +    // its inner layer: through dark windows the street was hard to see. Unset (zeros) changes nothing.
-+    add r8.xyz, -v4, c15
-+    dp3 r8.w, r8, r8
-+    add r8.w, r8.w, -c204.y
 +    mov r8.x, c204.x
-+    cmp r8.w, r8.w, c187.w, r8.x
++    cmp r8.w, r19.w, c187.w, r8.x
      mov_sat r0.x, r0.x
      add r2.w, r0.x, c6.y
      rcp r3.x, r0.x
@@ -509,7 +506,7 @@ index 317652ff..076e2e0c 100644
 +    mov r28, c185.w
 +    mov r30.xyz, r2
 +    mov r30.w, r17.w // the found reflection's share, kept from the drops' frame (r30.w is free after the march)
-+    mov r19.xyz, r2 // the glass's own normal, for the drops' rims (r19 is free until the depth write)
++    mov r19.xyz, r2 // the glass's own normal, for the drops' rims (r19.w keeps the tint distance test)
 +    mov r24, c185.w
 +    mov r27.xyz, r2
 +    mov r8.x, c176.z
@@ -787,18 +784,15 @@ index 317652ff..076e2e0c 100644
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      mul r2.yzw, r6.xxyz, r3.x
      mul r2.yzw, r1.w, r2
-@@ -759,12 +1064,93 @@
+@@ -759,12 +1064,90 @@
      mul r0, r0.wxyz, r3.wxyz
      mul r2.xyz, r2, r1.y
      mul r1.xyz, r1.y, r1.xzww
 +    // FusionFix vehicle_glass_reflections_wet.patch: from the driver's seat in first person (c204.x the share of the tint kept) the glass
 +    // within c204.y (a distance squared) of the camera, the car's own, keeps less of its tint, both its outer and
 +    // its inner layer: through dark windows the street was hard to see. Unset (zeros) changes nothing.
-+    add r8.xyz, -v4, c15
-+    dp3 r8.w, r8, r8
-+    add r8.w, r8.w, -c204.y
 +    mov r8.x, c204.x
-+    cmp r8.w, r8.w, c187.w, r8.x
++    cmp r8.w, r19.w, c187.w, r8.x
      mov_sat r0.x, r0.x
      add r1.w, r0.x, c5.z
      rcp r2.w, r0.x
@@ -951,7 +945,7 @@ index 5aac5d8b..6bd28924 100644
 +    mov r28, c185.w
 +    mov r30.xyz, r2
 +    mov r30.w, r17.w // the found reflection's share, kept from the drops' frame (r30.w is free after the march)
-+    mov r19.xyz, r2 // the glass's own normal, for the drops' rims (r19 is free until the depth write)
++    mov r19.xyz, r2 // the glass's own normal, for the drops' rims (r19.w keeps the tint distance test)
 +    mov r24, c185.w
 +    mov r27.xyz, r2
 +    mov r8.x, c176.z
@@ -1229,18 +1223,15 @@ index 5aac5d8b..6bd28924 100644
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      mul r7.xyz, r6, r5.w
      mul r7.xyz, r1.w, r7
-@@ -836,12 +1141,93 @@
+@@ -836,12 +1141,90 @@
      mul r0, r0.wxyz, r2.wxyz
      mul r2.xyz, r3, r1.y
      mul r1.xyz, r1.y, r4
 +    // FusionFix vehicle_glass_reflections_wet.patch: from the driver's seat in first person (c204.x the share of the tint kept) the glass
 +    // within c204.y (a distance squared) of the camera, the car's own, keeps less of its tint, both its outer and
 +    // its inner layer: through dark windows the street was hard to see. Unset (zeros) changes nothing.
-+    add r8.xyz, -v4, c15
-+    dp3 r8.w, r8, r8
-+    add r8.w, r8.w, -c204.y
 +    mov r8.x, c204.x
-+    cmp r8.w, r8.w, c187.w, r8.x
++    cmp r8.w, r19.w, c187.w, r8.x
      mov_sat r0.x, r0.x
      add r2.w, r0.x, c6.y
      rcp r3.x, r0.x

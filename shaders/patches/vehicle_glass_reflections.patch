@@ -48,9 +48,9 @@ index 366992fd..5de051e3 100644
 +    // street back onto it. Use the existing seat tint radius for both
 +    // faces. Keep the opaque copy bound for rain refraction.
 +    add r15.xyz, v4, -c15
-+    dp3 r13.y, r15, r15
-+    add r13.y, r13.y, -c204.y
-+    cmp r29.x, r13.y, r29.x, c157.y
++    dp3 r19.w, r15, r15
++    add r19.w, r19.w, -c204.y // also used for tint after lighting
++    cmp r29.x, r19.w, r29.x, c157.y
 +    mov r17, c155.z // no hit unless the march below finds one
 +    if_lt r29.x, c157.y
 +      mov r27, c155
@@ -297,9 +297,9 @@ index 2847833c..317652ff 100644
 +    // street back onto it. Use the existing seat tint radius for both
 +    // faces. Keep the opaque copy bound for rain refraction.
 +    add r15.xyz, v4, -c15
-+    dp3 r13.y, r15, r15
-+    add r13.y, r13.y, -c204.y
-+    cmp r29.x, r13.y, r29.x, c157.y
++    dp3 r19.w, r15, r15
++    add r19.w, r19.w, -c204.y // also used for tint after lighting
++    cmp r29.x, r19.w, r29.x, c157.y
 +    mov r17, c155.z // no hit unless the march below finds one
 +    if_lt r29.x, c157.y
 +      mov r27, c155
@@ -546,9 +546,9 @@ index 1d5cecf5..5aac5d8b 100644
 +    // street back onto it. Use the existing seat tint radius for both
 +    // faces. Keep the opaque copy bound for rain refraction.
 +    add r15.xyz, v4, -c15
-+    dp3 r13.y, r15, r15
-+    add r13.y, r13.y, -c204.y
-+    cmp r29.x, r13.y, r29.x, c157.y
++    dp3 r19.w, r15, r15
++    add r19.w, r19.w, -c204.y // also used for tint after lighting
++    cmp r29.x, r19.w, r29.x, c157.y
 +    mov r17, c155.z // no hit unless the march below finds one
 +    if_lt r29.x, c157.y
 +      mov r27, c155

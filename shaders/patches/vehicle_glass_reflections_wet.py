@@ -48,7 +48,7 @@ COVER_AND_DROPS = f'''\
     mov r28, c185.w
     mov r30.xyz, r2
     mov r30.w, r17.w // the found reflection's share, kept from the drops' frame (r30.w is free after the march)
-    mov r19.xyz, r2 // the glass's own normal, for the drops' rims (r19 is free until the depth write)
+    mov r19.xyz, r2 // the glass's own normal, for the drops' rims (r19.w keeps the tint distance test)
     mov r24, c185.w
     mov r27.xyz, r2
     mov r8.x, c176.z
@@ -95,11 +95,8 @@ INSIDE = f'''\
     // {TAG}: from the driver's seat in first person (c204.x the share of the tint kept) the glass
     // within c204.y (a distance squared) of the camera, the car's own, keeps less of its tint, both its outer and
     // its inner layer: through dark windows the street was hard to see. Unset (zeros) changes nothing.
-    add r8.xyz, -v4, c15
-    dp3 r8.w, r8, r8
-    add r8.w, r8.w, -c204.y
     mov r8.x, c204.x
-    cmp r8.w, r8.w, c187.w, r8.x
+    cmp r8.w, r19.w, c187.w, r8.x
 '''
 
 COMPOSE = f'''\
