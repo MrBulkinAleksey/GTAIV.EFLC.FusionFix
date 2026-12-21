@@ -1658,15 +1658,15 @@ export namespace FrameGeneration
     // may intervene between input submission and the DXVK output copy.
     void BeforeEvaluate()
     {
-        if (!bGpuRecording || !bDeferredFlow || bInPresent || GetCurrentThreadId() != RenderThread) return;
+        if (!bGpuRecording || bInPresent || GetCurrentThreadId() != RenderThread) return;
         auto& f = GpuFrames[GpuSlot];
-        // Collect the same exchange timings for logging in every deferred
-        // mode. Only GPU pacing can move a Present to an exchange boundary.
+        // Both flows have a rendered draw to predict across the exchange.
+        // Only deferred GPU pacing can split a pair around it.
         if (nPacing != 2 && !(f.diagnostics && (nDebug & Debug::PacingLog))) return;
         if (f.discard || f.evaluate || f.count > MaxCheckpoints - 3 || DeviceUnavailable()) return;
         auto* device = RageDirect3DDevice9::GetRuntimeDevice();
         if (!device) return;
-        const bool split = nPacing == 2 && Pending && !bSkipPresent && !bRetryAtEnd && !bEndOfFrameOnly &&
+        const bool split = bDeferredFlow && nPacing == 2 && Pending && !bSkipPresent && !bRetryAtEnd && !bEndOfFrameOnly &&
             EvaluateInterval.CanSplitPair(fShowGeneratedAt, fDelay);
         if (split && Pending.Generated()) PresentWaiting(device, false);
         if (!bGpuRecording || f.discard || DeviceUnavailable()) return;

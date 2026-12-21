@@ -402,7 +402,13 @@ namespace RenderScene
             const double start = static_cast<double>(times[lo] - times[0]);
             const double span = static_cast<double>(times[hi] - times[lo]);
             const double part = span > 0.0 ? (aim - start) / span : 0.0;
-            draw = draws[lo] + part * (draws[hi] - draws[lo]);
+            // Both sides of a draw-free exchange have the same count N.
+            // Hook N runs before the exchange. Its far edge is reachable
+            // on N+1, unless this is the final flip with no more draws.
+            if (draws[lo] == draws[hi] && draws[hi] < draws[count - 1])
+                draw = draws[hi] + (part > 0.5 ? 1.0 : 0.0);
+            else
+                draw = draws[lo] + part * (draws[hi] - draws[lo]);
             return true;
         }
     };

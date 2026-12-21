@@ -740,11 +740,11 @@ TEST(frame_pacing_uses_the_edges_of_a_long_draw_free_exchange)
     auto read = [&](size_t i, uint64_t& time) { ++reads[i]; time = ticks[i]; return true; };
     RS::FrameTimeline<6> timeline;
     double draw = 0.0;
-    for (double fraction : {0.2,0.7})
-    {
-        CHECK(timeline.DrawAt(draws, 6, fraction, read, draw));
-        CHECK(draw == 318.0);
-    }
+    CHECK(timeline.DrawAt(draws, 6, 0.2, read, draw) && draw == 318.0);
+    CHECK(timeline.DrawAt(draws, 6, 0.5, read, draw) && draw == 318.0);
+    CHECK(timeline.DrawAt(draws, 6, 0.7, read, draw) && draw == 319.0);
+    CHECK(timeline.DrawAt(draws, 6, 0.85, read, draw) && draw == 319.0);
+    CHECK(timeline.DrawAt(draws, 6, 0.9, read, draw) && draw == 333.0);
     CHECK(timeline.Fetch(2, read) && timeline.Fetch(3, read));
     CHECK(reads[2] == 1 && reads[3] == 1 && !timeline.Fetch(6, read));
     RS::DrawFreeInterval gap;
