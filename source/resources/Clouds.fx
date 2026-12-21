@@ -64,6 +64,7 @@ float4 vec4ProjInfo;
 float fNearPlane;
 float fLogDepthRange;
 
+float fRayCloudBrightness;
 float4 vec4RayRect;       // origin and extent of this update in hemisphere UVs
 float4 vec4RaySums;       // used extent and half texel in the scene march targets
 // View axes in world space and camera position in w.
@@ -1149,6 +1150,25 @@ technique CloudsSkyRef
 float4 CloudsUpscale_PS(float2 uv : TEXCOORD0) : COLOR0
 {
     return tex2Dlod(HistoryTex, float4(uv, 0, 0));
+}
+
+// The exterior reflection draw is depth tested against its own geometry.
+// The map holds scene-exposed light and transmittance in world orientation.
+float4 RayCloudComposite_PS(float2 uv : TEXCOORD0) : COLOR0
+{
+    float2 p = uv - 0.5;
+    float4 cloud = CloudsUpscale_PS(uv);
+    cloud.rgb *= fRayCloudBrightness;
+    return dot(p,p) <= 0.25 ? cloud : float4(0,0,0,1);
+}
+
+technique RayCloudComposite
+{
+    pass Composite
+    {
+        VertexShader = compile vs_3_0 FullscreenQuadVS();
+        PixelShader = compile ps_3_0 RayCloudComposite_PS();
+    }
 }
 
 technique CloudsUpscale

@@ -57,6 +57,13 @@ namespace GtaIV
             return true;
         }
 
+        // A sky from another camera can have a visibly displaced cloud base.
+        bool NearEye(const float (&eye)[3]) const
+        {
+            const float dx = eye[0] - origin[0], dy = eye[1] - origin[1], dz = eye[2] - origin[2];
+            return dx*dx + dy*dy + dz*dz <= 16.f * 16.f;
+        }
+
         // Invert the orthonormal basis used by EnvironmentSky. Rotating
         // the quad UVs leaves the inverse stereographic lift to RayClouds_PS.
         void WorldUV(float& u, float& v) const

@@ -609,7 +609,11 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     // Planar maps also need a null scene depth, and the half-size pass uses s4.
     const bool halfReflection = paraboloid ? R.bCarCloudReflectionsHalfRes : R.bVolumetricCloudsReflectionsHalfRes;
     constexpr DWORD cloudInputs = (1u << 1) | (1u << 2) | (1u << 7);
-    const DWORD slots = reflection ? cloudInputs | (paraboloid ? 0u : 1u) | (halfReflection ? 1u << 4 : 0u) : ~0u;
+    const bool reuse = paraboloid && desc.Format == D3DFMT_A16B16G16R16F && R.fineReflections && R.RTReflectionsEnabled() &&
+        R.RayCloudTex && R.nRayCloudFrame && R.nRayCloudFrame == R.nCloudAccumFrame &&
+        (R.nRayCloudFrame == FrameHistory::Frame() || FrameHistory::CanReproject(R.nRayCloudFrame)) &&
+        hemisphere.NearEye(R.cloudHistoryEye);
+    const DWORD slots = reflection ? cloudInputs | (paraboloid ? 0u : 1u) | (halfReflection || reuse ? 1u << 4 : 0u) : ~0u;
     SavedVertexInput savedVertexInput(pDevice);
     SavedShaders shaders(pDevice);
     SavedFullscreenConstants constants(pDevice);
@@ -622,6 +626,24 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         FAILED(pDevice->SetFVF(kScreenVertexFVF)))
         return fail("cloud state setup failed");
     const float quadZ = reflection ? 1.0f : 0.0f;
+    if (reuse)
+    {
+        // The game already bound the exterior viewport and depth buffer.
+        // Rotate the quad into the DXR map instead of marching this sky again.
+        auto quad = ScreenQuad::Rect(originX, originY, width, height, quadZ);
+        for (auto& vertex : quad.vertices)
+            hemisphere.WorldUV(vertex.u, vertex.v);
+        const FixedSampler inputs[] = { {R.RayCloudTex, D3DTEXF_LINEAR} };
+        if (SUCCEEDED(effect->SetFloat(effect->GetParameterByName(nullptr, "fRayCloudBrightness"),
+                R.fVolumetricCloudsReflectionBrightness)) &&
+            DrawFixedSamplerPass<4>(pDevice, effect, effect->GetTechniqueByName("RayCloudComposite"), inputs, quad))
+        {
+            R.carCloudSize = 0;
+            status("reused DXR hemisphere");
+            SAFE_RELEASE(sceneSurface);
+            return;
+        }
+    }
 
     const float halfWidth = multiPass ? float(clouds.width) : width;
     const float halfHeight = multiPass ? float(clouds.height) : height;

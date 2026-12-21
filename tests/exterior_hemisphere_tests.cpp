@@ -59,6 +59,9 @@ TEST(exterior_hemisphere_recovers_the_camera_and_orients_clouds)
     CHECK(sky.Read(view));
     CHECK(sky.origin[0]==view[3][0] && sky.origin[1]==view[3][1]);
     CHECK(std::abs(sky.origin[2]-14.994f)<0.0001f);
+    const float nearby[]{-961,900,15}, remote[]{-961,900,65};
+    CHECK(sky.NearEye(nearby));
+    CHECK(!sky.NearEye(remote));
     float u=0.5f, v=0.5f;
     sky.WorldUV(u,v);
     CHECK(u==0.5f && v==0.5f);
