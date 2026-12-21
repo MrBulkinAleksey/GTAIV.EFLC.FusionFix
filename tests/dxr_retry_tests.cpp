@@ -50,3 +50,29 @@ TEST(DxrRetryBacksOffAndRecovers)
     for (int i = 0; i < 59; ++i) CHECK(!retry.Evaluated(12000, false));
     CHECK(retry.Evaluated(12000, false));
 }
+
+TEST(GpuFailureRecoveryLimitsRepeatedDeviceFailuresAcrossSuccessfulFrames)
+{
+    using Recovery = RenderScene::GpuFailureRecovery;
+    using Action = Recovery::Action;
+    Recovery recovery;
+    // Captured exits after 2706, 2731, 2836 and 2992. The two longer
+    // intervals used to clear the general 60-frame restart counter.
+    CHECK(recovery.Failed(0, true) == Action::Restart);
+    CHECK(recovery.Failed(4370, true) == Action::RestartWithoutDxr);
+    CHECK(recovery.Failed(16322, false) == Action::Restart);
+    CHECK(recovery.Failed(30769, false) == Action::Stop);
+}
+
+TEST(GpuFailureRecoveryRequiresTwoRecentRayTracingFailures)
+{
+    using Recovery = RenderScene::GpuFailureRecovery;
+    using Action = Recovery::Action;
+    Recovery recovery;
+    CHECK(recovery.Failed(0, true) == Action::Restart);
+    CHECK(recovery.Failed(30000, false) == Action::Restart);
+    CHECK(recovery.Failed(60000, true) == Action::Restart);
+    CHECK(recovery.Failed(120000, true) == Action::Restart);
+    CHECK(recovery.Failed(179999, true) == Action::RestartWithoutDxr);
+    CHECK(recovery.Failed(10, true) == Action::Restart);
+}

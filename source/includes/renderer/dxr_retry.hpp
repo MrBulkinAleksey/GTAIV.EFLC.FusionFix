@@ -4,6 +4,42 @@
 
 namespace RenderScene
 {
+    // Count confirmed GPU failures separately from transfer retries.
+    // A renderer can acknowledge hundreds of frames before the next
+    // device hang. Only a quiet interval ends a run of such failures.
+    class GpuFailureRecovery
+    {
+        static constexpr uint64_t QuietMs = 60000;
+        uint64_t last = 0, lastDxr = 0;
+        uint32_t failures = 0;
+        bool sawDxr = false;
+
+        static constexpr bool Recent(uint64_t now, uint64_t previous)
+        {
+            return now >= previous && now - previous < QuietMs;
+        }
+
+    public:
+        enum class Action { Restart, RestartWithoutDxr, Stop };
+
+        Action Failed(uint64_t now, bool withDxr)
+        {
+            if (!failures || !Recent(now, last))
+            {
+                failures = 0;
+                sawDxr = false;
+            }
+            last = now;
+            if (failures >= 3) return Action::Stop;
+            ++failures;
+            if (!withDxr) return Action::Restart;
+            const bool repeated = sawDxr && Recent(now, lastDxr);
+            sawDxr = true;
+            lastDxr = now;
+            return repeated ? Action::RestartWithoutDxr : Action::Restart;
+        }
+    };
+
     // Only for recoverable import and transfer failures. The host checks
     // device loss and adapter availability separately before each request.
     class DxrRetry

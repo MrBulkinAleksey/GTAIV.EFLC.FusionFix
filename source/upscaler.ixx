@@ -1857,6 +1857,7 @@ namespace
     uint32_t configuredFlags = 0;
     HWND configuredWindow = nullptr;
     RenderScene::DxrRetry dxrRetry;
+    RenderScene::GpuFailureRecovery gpuRecovery;
     // Survives Lost(), independently of temporary transfer failures.
     bool retryWithoutDxr = false;
     bool retriedDxrStartup = false;
@@ -1936,11 +1937,28 @@ namespace
         const bool hasExitCode = GetExitCodeProcess(helper.process, &exitCode) != FALSE;
         if (hasExitCode) Log("Helper process exit code 0x%08lX", exitCode);
         else Log("Cannot read helper process exit code (error %lu)", GetLastError());
+        generatedValue = 0;
+        presentWindow = nullptr;
+        using Recovery = RenderScene::GpuFailureRecovery::Action;
+        const bool withDxr = configuredBackend && (configuredFlags & Protocol::ConfigureFlags::RayTracingScene);
+        const auto recovery = hasExitCode && exitCode == ERROR_DEVICE_NOT_AVAILABLE
+            ? gpuRecovery.Failed(GetTickCount64(), withDxr) : Recovery::Restart;
+        if (recovery == Recovery::Stop || restarts >= 3)
+        {
+            Log("Helper restart limit reached after %s", recovery == Recovery::Stop ? "repeated GPU failures" : "repeated exits");
+            Fail();
+            return;
+        }
+        ++restarts;
         // Reflections can be enabled after a lighting-only startup. The
         // compiler marker remains valid even between two Evaluate requests.
-        if (firstDxrPending || (helper.shared && helper.shared->Trace.building))
+        if (recovery == Recovery::RestartWithoutDxr)
         {
-            firstDxrPending = false;
+            retryWithoutDxr = true;
+            Log("Repeated GPU failures with DXR active. Restarting without DXR for this session");
+        }
+        else if (firstDxrPending || (helper.shared && helper.shared->Trace.building))
+        {
             // An abort while creating a full trace PSO cannot reach the in-process
             // fallback. Never try that shader again in this session.
             if (hasExitCode && helper.shared && helper.shared->Trace.RetryCompact(exitCode,retriedDxrStartup))
@@ -1960,15 +1978,8 @@ namespace
                 Log("Helper lost during DXR startup. Restarting without DXR for this session");
             }
         }
-        generatedValue = 0;
-        presentWindow = nullptr;
-        if (restarts++ >= 3)
-        {
-            Log("The helper exited, it is not started again any more");
-            Fail();
-            return;
-        }
 
+        firstDxrPending = false;
         Log("The helper exited, starting it again");
         // The next process truncates its log. Retain the last failed session.
         if (helper.shared)
@@ -2166,9 +2177,13 @@ namespace
             auto late = helper.Collect(recovery);
             if (late == HelperProcess::Answer::None)
             {
-                Log("%s timed out after %lu ms", CommandName(pendingCommand), budget);
+                // Collect also returns None on process exit. Do not report
+                // the entire time budget when the producer died mid-wait.
                 if (WaitForSingleObject(helper.process, 0) != WAIT_OBJECT_0)
+                {
+                    Log("%s timed out after %lu ms", CommandName(pendingCommand), budget);
                     TerminateProcess(helper.process, ERROR_TIMEOUT);
+                }
                 state = State::Retiring;
                 if (WaitForSingleObject(helper.process, 2000) == WAIT_OBJECT_0) Lost();
                 return false;
