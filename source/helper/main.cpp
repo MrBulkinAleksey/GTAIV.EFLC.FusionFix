@@ -2266,12 +2266,6 @@ namespace
                     }
                 }
             }
-            if (!inputs.Init(device, maxWidth, maxHeight, !native && (flags & Protocol::ConfigureFlags::EnhancedInputs) != 0,
-                shared.ConfigureBackend == Protocol::Backend::FSR))
-            {
-                connection.Message("Could not create the spatial fallback pipeline");
-                return false;
-            }
             bool created = native;
             if (shared.ConfigureBackend == Protocol::Backend::DLSS && dlss.Available())
             {
@@ -2331,6 +2325,15 @@ namespace
                     flags &= ~(Protocol::ConfigureFlags::FrameGeneration | Protocol::ConfigureFlags::EightBitFrames | Protocol::ConfigureFlags::AsyncGeneration);
                     shared.Flags = flags;
                 }
+            }
+
+            // Reserve the SDK contexts and shared presentation textures
+            // before allocating optional motion refinement and FSR masks.
+            if (!inputs.Init(device, maxWidth, maxHeight, !native && (flags & Protocol::ConfigureFlags::EnhancedInputs) != 0,
+                shared.ConfigureBackend == Protocol::Backend::FSR))
+            {
+                connection.Message("Could not create the spatial fallback pipeline");
+                return false;
             }
 
             // Presentation by the helper, the frame generation's frames too, whose Present it shares. Not under Wine, nor with

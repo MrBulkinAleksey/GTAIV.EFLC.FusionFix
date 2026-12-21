@@ -159,15 +159,20 @@ public:
             return CreateScratch(dev, desc, target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         };
         ps.CS = { PrepareInputsShader, sizeof(PrepareInputsShader) };
-        if (!d.CanWrite(DXGI_FORMAT_R16G16_FLOAT) || (masks && !d.CanWrite(DXGI_FORMAT_R16_FLOAT)) ||
-            !create(DXGI_FORMAT_R16G16_FLOAT, motion) ||
-            (masks && (!create(DXGI_FORMAT_R16_FLOAT, reactive) || !create(DXGI_FORMAT_R16_FLOAT, composition))) ||
+        if (!d.CanWrite(DXGI_FORMAT_R16G16_FLOAT) || !create(DXGI_FORMAT_R16G16_FLOAT, motion) ||
             FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&prepare))))
         {
             motion.Reset();
+            Log("Enhanced motion unavailable, keeping game inputs");
+        }
+        else if (masks && (!d.CanWrite(DXGI_FORMAT_R16_FLOAT) ||
+            !create(DXGI_FORMAT_R16_FLOAT, reactive) || !create(DXGI_FORMAT_R16_FLOAT, composition)))
+        {
+            // The motion-only shader path also works for FSR. ForUpscale
+            // will use the host's transparency mask when one was supplied.
             reactive.Reset();
             composition.Reset();
-            Log("Enhanced motion and masks unavailable, keeping game inputs");
+            Log("Enhanced FSR masks unavailable, keeping refined motion and game transparency");
         }
         InitViews(d);
         return true;
