@@ -86,12 +86,16 @@ namespace UpscalerProtocol
         }
     };
 
-    // Color and Output use the same FP16 format. Only an actual resize
-    // needs a compute dispatch when the original scene must be preserved.
-    constexpr bool NeedsSpatialFallback(uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight,
-        bool dynamicAllocation = false)
+    // With CPU synchronization the game reads the reply before it copies
+    // Output. Only a queued GPU wait needs a replacement image on failure.
+    enum class EvaluationFallback { Skip, Copy, Scale };
+
+    constexpr EvaluationFallback FailedEvaluationOutput(bool cpuSync, uint32_t width, uint32_t height,
+        uint32_t outputWidth, uint32_t outputHeight, bool dynamicAllocation = false)
     {
-        return dynamicAllocation || width != outputWidth || height != outputHeight;
+        if (cpuSync) return EvaluationFallback::Skip;
+        if (dynamicAllocation || width != outputWidth || height != outputHeight) return EvaluationFallback::Scale;
+        return EvaluationFallback::Copy;
     }
 
     constexpr uint32_t EnvironmentSide = 256;

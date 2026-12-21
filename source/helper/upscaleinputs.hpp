@@ -201,10 +201,10 @@ class UpscaleInputs
     }
 
 public:
-    bool Init(Device& d, UINT w, UINT h, bool enhance, bool masks, bool mayResize, bool generation)
+    bool Init(Device& d, UINT w, UINT h, bool enhance, bool masks, bool needSpatialFallback, bool generation)
     {
         const bool shadows = generation && masks && d.CanWrite(DXGI_FORMAT_R16G16_FLOAT);
-        if (!enhance && !mayResize && !shadows) return true;
+        if (!enhance && !needSpatialFallback && !shadows) return true;
         auto dev = d.device.Get();
         stride = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
@@ -230,7 +230,7 @@ public:
         D3D12_COMPUTE_PIPELINE_STATE_DESC ps{};
         ps.pRootSignature = root.Get();
         ps.CS = { SpatialFallbackShader, sizeof(SpatialFallbackShader) };
-        if (mayResize && FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&fallback)))) return false;
+        if (needSpatialFallback && FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&fallback)))) return false;
         scratchDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         scratchDesc.Width = w;
         scratchDesc.Height = h;

@@ -944,16 +944,20 @@ TEST(screen_reflection_fill_uses_distance_without_temporal_and_shares_filter_sto
 }
 
 #ifdef _WIN32
-TEST(spatial_fallback_only_scales_different_active_extents)
+TEST(failed_evaluation_only_replaces_an_output_the_game_can_read)
 {
-    using UpscalerProtocol::NeedsSpatialFallback;
-    CHECK(!NeedsSpatialFallback(1280,800,1280,800));
-    CHECK(!NeedsSpatialFallback(1919,1079,1919,1079));
-    CHECK(NeedsSpatialFallback(1919,1080,1920,1080));
-    CHECK(NeedsSpatialFallback(1920,1079,1920,1080));
+    using UpscalerProtocol::FailedEvaluationOutput;
+    using F = UpscalerProtocol::EvaluationFallback;
+    CHECK(FailedEvaluationOutput(false,1280,800,1280,800) == F::Copy);
+    CHECK(FailedEvaluationOutput(false,1919,1079,1919,1079) == F::Copy);
+    CHECK(FailedEvaluationOutput(false,1919,1080,1920,1080) == F::Scale);
+    CHECK(FailedEvaluationOutput(false,1920,1079,1920,1080) == F::Scale);
     // Dynamic resolution can move between scaling and an exact copy.
-    CHECK(NeedsSpatialFallback(853,533,1280,800));
-    CHECK(NeedsSpatialFallback(1280,800,1280,800,true));
+    CHECK(FailedEvaluationOutput(false,853,533,1280,800) == F::Scale);
+    CHECK(FailedEvaluationOutput(false,1280,800,1280,800,true) == F::Scale);
+    CHECK(FailedEvaluationOutput(true,1280,800,1280,800) == F::Skip);
+    CHECK(FailedEvaluationOutput(true,853,533,1280,800) == F::Skip);
+    CHECK(FailedEvaluationOutput(true,1280,800,1280,800,true) == F::Skip);
 }
 
 TEST(shared_texture_dimensions_distinguish_dynamic_inputs_and_display_outputs)

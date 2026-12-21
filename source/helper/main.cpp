@@ -667,6 +667,16 @@ namespace
             fog.pending = false;
         }
 
+        // A rejected recording never reaches the GPU. Its stamps and
+        // optional fog and barrier lists cannot belong to a later submission.
+        void DiscardFrame(ID3D12GraphicsCommandList* cmd, const char* stage)
+        {
+            RequireGpu(SUCCEEDED(cmd->Close()), stage);
+            current->stampCounts[current->frame] = 0;
+            fog.pending = false;
+            stagedInputs = false;
+        }
+
         // Wine: runs the frame and waits for it, the game copies the output once Evaluate is answered
         bool SubmitFrameAndWait()
         {
@@ -2465,9 +2475,10 @@ namespace
 
             // Reserve the SDK contexts and shared presentation textures
             // before allocating optional motion refinement and FSR masks.
-            const bool mayResize = Protocol::NeedsSpatialFallback(width,height,outputWidth,outputHeight,dynamicResolution);
+            const bool needSpatialFallback = Protocol::FailedEvaluationOutput(device.cpuSync,width,height,outputWidth,outputHeight,
+                dynamicResolution) == Protocol::EvaluationFallback::Scale;
             if (!inputs.Init(device, maxWidth, maxHeight, !native && (flags & Protocol::ConfigureFlags::EnhancedInputs) != 0,
-                shared.ConfigureBackend == Protocol::Backend::FSR, mayResize,
+                shared.ConfigureBackend == Protocol::Backend::FSR, needSpatialFallback,
                 fsr.HasFrameGeneration() && (flags & Protocol::ConfigureFlags::RayTracingReflections)))
             {
                 connection.Message("Could not create the upscaler input or fallback pipeline");
@@ -2761,22 +2772,26 @@ namespace
             if (!evaluated)
             {
                 renderer.InvalidateHistory();
-                // Discard the failed SDK recording. The game's GPU may already be waiting for this output.
-                RequireGpu(SUCCEEDED(cmd->Close()), "discard evaluate");
-                device.direct.stampCounts[device.direct.frame] = 0;
-                cmd = device.BeginFrame(Device::Work::Evaluate);
+                device.DiscardFrame(cmd, "discard evaluate");
+                cmd = nullptr;
                 frame.litColor = nullptr;
                 frame.motion = nullptr;
-                copyScene = !Protocol::NeedsSpatialFallback(frame.width,frame.height,outputWidth,outputHeight);
-                if (!copyScene)
+                const auto fallback = Protocol::FailedEvaluationOutput(device.cpuSync,frame.width,frame.height,outputWidth,outputHeight);
+                copyScene = fallback == Protocol::EvaluationFallback::Copy;
+                if (fallback != Protocol::EvaluationFallback::Skip)
                 {
-                    device.Transition(cmd, true, { T::Color, T::Output });
-                    inputs.Dispatch(device, cmd, frame, nullptr, true);
-                    device.Transition(cmd, false, { T::Color, T::Output });
+                    // The game can already have an output wait queued.
+                    cmd = device.BeginFrame(Device::Work::Evaluate);
+                    if (!copyScene)
+                    {
+                        device.Transition(cmd, true, { T::Color, T::Output });
+                        inputs.Dispatch(device, cmd, frame, nullptr, true);
+                        device.Transition(cmd, false, { T::Color, T::Output });
+                    }
                 }
             }
             if (copyScene) device.CopyToShared(cmd,T::Output,device.Texture(T::Color));
-            if (device.wine)
+            if (cmd && device.wine)
             {
                 if (!sideOutputs && !copyScene) device.CopyFromUav(cmd, T::Output);
                 // Only the active render rectangle will be copied back by DXVK.
@@ -2788,15 +2803,16 @@ namespace
                     device.CopyFromUav(cmd,T::RtGlassReflection,w,h);
             }
 
-            if (logDxrEvaluate) Log("DXR first Evaluate: backend result %d, submitting frame", int(evaluated));
+            if (logDxrEvaluate)
+                Log("DXR first Evaluate: backend result %d, %s", int(evaluated), cmd ? "submitting frame" : "discarded frame");
             shared.Progress = Protocol::EvaluateStage::Submit;
             const auto submitStart = GetTickCount64();
-            // Answered once the output is in the shared texture
-            if (device.cpuSync)
-                evaluated = device.SubmitFrameAndWait() && evaluated;
-            else
-                // The fence always advances, so the game can rely on the values it waits for
+            // A CPU client copies only successful results. GPU clients
+            // always need their fence advanced, including on SDK failure.
+            if (!device.cpuSync)
                 device.SubmitFrame(shared.WaitValue, shared.SignalValue, true);
+            else if (evaluated)
+                evaluated = device.SubmitFrameAndWait();
             // A cleared reflection while PSOs compile is a successful upscale,
             // but the first actual dispatch still needs the startup watchdog.
             // During this handshake the game has not queued its output wait.
@@ -2934,10 +2950,7 @@ namespace
             else if (generated)
                 accepted = device.SubmitFrameAndWait();
             else
-            {
-                device.current->stampCounts[device.current->frame] = 0;
-                RequireGpu(SUCCEEDED(cmd->Close()), "discard generation");
-            }
+                device.DiscardFrame(cmd, "discard generation");
             RecordGeneration("Generate", prepared, accepted);
             return accepted;
         }
