@@ -140,6 +140,26 @@ TEST(presentation_cadence_restarts_after_a_cut_pause_or_invalid_interval)
     CHECK(timing.milliseconds == 16.0);
 }
 
+TEST(temporal_rectangles_stay_inside_their_context)
+{
+    const RS::RenderDimensions size{1280, 800};
+    CHECK(size.Contains(1280, 800));
+    CHECK(size.Contains(853, 533));
+    CHECK(!size.Contains(0, 800));
+    CHECK(!size.Contains(1280, 0));
+    CHECK(!size.Contains(1281, 799));
+    CHECK(!size.Contains(1279, 801));
+    CHECK(size.AcceptsOutput(0, 0, true));
+    CHECK(size.AcceptsOutput(0, 0, false));
+    CHECK(!size.AcceptsOutput(0, 800, true));
+    CHECK(!size.AcceptsOutput(1280, 0, true));
+    CHECK(size.AcceptsOutput(1280, 800, false));
+    CHECK(size.AcceptsOutput(960, 600, true));
+    CHECK(!size.AcceptsOutput(960, 600, false));
+    CHECK(!size.AcceptsOutput(1280, 801, true));
+    CHECK(!RS::RenderDimensions{}.AcceptsOutput(0, 0, true));
+}
+
 TEST(frame_generation_consumes_only_the_matching_preparation_once)
 {
     RS::FramePreparation frame;

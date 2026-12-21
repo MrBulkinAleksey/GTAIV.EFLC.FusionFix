@@ -55,12 +55,7 @@ namespace RenderScene::DX12
         UltraPerformance = 4,
     };
 
-    struct RenderDimensions
-    {
-        uint32_t width = 0;
-        uint32_t height = 0;
-    };
-
+    using RenderScene::RenderDimensions;
     using RenderScene::JitterSample;
     using RenderScene::HaltonSequence;
 
@@ -539,8 +534,10 @@ namespace RenderScene::DX12
         bool fsrAvailable = false;
         bool fgAvailable = false;
         FramePreparation preparation;
-        uint32_t fgDisplayWidth = 0;
-        uint32_t fgDisplayHeight = 0;
+        RenderDimensions maxUpscaleInput;
+        RenderDimensions maxUpscaleOutput;
+        RenderDimensions maxGenerationInput;
+        RenderDimensions generationOutput;
 
         DlssRuntime dlss;
         UpscalerBackend activeBackend = UpscalerBackend::None;
@@ -598,6 +595,8 @@ namespace RenderScene::DX12
             {
                 if (dlss.Create(cmd, maxRenderW, maxRenderH, displayW, displayH, dlssPreset, log))
                 {
+                    maxUpscaleInput = { maxRenderW, maxRenderH };
+                    maxUpscaleOutput = { displayW, displayH };
                     activeBackend = UpscalerBackend::DLSS;
                     return true;
                 }
@@ -611,6 +610,8 @@ namespace RenderScene::DX12
                     displayW, displayH, dynamicRes);
                 if (result == FFX_API_RETURN_OK && fsrContext)
                 {
+                    maxUpscaleInput = { maxRenderW, maxRenderH };
+                    maxUpscaleOutput = { displayW, displayH };
                     activeBackend = UpscalerBackend::FSR;
                     return true;
                 }
@@ -623,6 +624,10 @@ namespace RenderScene::DX12
 
         bool Upscale(ID3D12GraphicsCommandList* cmd, const UpscaleInputs& in, UpscalerLog log = nullptr)
         {
+            if (!maxUpscaleInput.Contains(in.renderWidth, in.renderHeight) ||
+                !maxUpscaleOutput.AcceptsOutput(in.displayWidth, in.displayHeight, activeBackend == UpscalerBackend::FSR))
+                return false;
+
             if (activeBackend == UpscalerBackend::DLSS)
                 return dlss.Evaluate(cmd, in, log);
 
@@ -658,22 +663,24 @@ namespace RenderScene::DX12
                 if (log) log("RenderScene::DX12::Upscaler FSR-FG create failed: %u", result);
                 return false;
             }
-            fgDisplayWidth = displayW;
-            fgDisplayHeight = displayH;
+            maxGenerationInput = { maxRenderW, maxRenderH };
+            generationOutput = { displayW, displayH };
             return true;
         }
 
         bool PrepareFrameGen(ID3D12GraphicsCommandList* cmd, const FrameGenInputs& in, UpscalerLog log = nullptr)
         {
             preparation = { in.frameId, false, in.reset };
-            if (!cmd || !fgContext || !in.depth || !in.motion || !in.renderWidth || !in.renderHeight) return false;
+            if (!cmd || !fgContext || !in.depth || !in.motion ||
+                !maxGenerationInput.Contains(in.renderWidth, in.renderHeight))
+                return false;
 
             ffxConfigureDescFrameGeneration cfg{};
             cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
             cfg.frameGenerationEnabled = true;
             cfg.allowAsyncWorkloads = false;
             cfg.flags = static_cast<uint32_t>(FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY);
-            cfg.generationRect = { 0, 0, int32_t(fgDisplayWidth), int32_t(fgDisplayHeight) };
+            cfg.generationRect = { 0, 0, int32_t(generationOutput.width), int32_t(generationOutput.height) };
             cfg.frameID = in.frameId;
             if (in.hudLess)
                 cfg.HUDLessColor = ffxApiGetResourceDX12(in.hudLess, FFX_API_RESOURCE_STATE_COMPUTE_READ);
@@ -697,7 +704,7 @@ namespace RenderScene::DX12
             if (!preparation.Consume(in.frameId) || !cmd || !fgContext || !in.presentColor || !in.generatedOutput)
                 return false;
 
-            auto dispatch = MakeFrameGenDispatch(cmd, in, fgDisplayWidth, fgDisplayHeight);
+            auto dispatch = MakeFrameGenDispatch(cmd, in, generationOutput.width, generationOutput.height);
             dispatch.reset = dispatch.reset || preparation.reset;
 
             auto result = runtime.api.Dispatch(&fgContext, &dispatch.header);
@@ -714,6 +721,8 @@ namespace RenderScene::DX12
             if (fsrContext) runtime.api.DestroyContext(&fsrContext, nullptr);
             fsrContext = nullptr;
             dlss.Release();
+            maxUpscaleInput = {};
+            maxUpscaleOutput = {};
             activeBackend = UpscalerBackend::None;
         }
 
@@ -722,7 +731,8 @@ namespace RenderScene::DX12
             if (fgContext) runtime.api.DestroyContext(&fgContext, nullptr);
             fgContext = nullptr;
             preparation = {};
-            fgDisplayWidth = fgDisplayHeight = 0;
+            maxGenerationInput = {};
+            generationOutput = {};
         }
 
         void ReleaseContexts()

@@ -7,6 +7,25 @@
 
 namespace RenderScene
 {
+    struct RenderDimensions
+    {
+        uint32_t width = 0;
+        uint32_t height = 0;
+
+        constexpr bool Contains(uint32_t w, uint32_t h) const
+        {
+            return w && h && w <= width && h <= height;
+        }
+
+        // Omitted output dimensions select the context size. Only FSR
+        // forwards a smaller active output rectangle to the SDK.
+        constexpr bool AcceptsOutput(uint32_t w, uint32_t h, bool allowSubrect) const
+        {
+            if (!w && !h) return width && height;
+            return Contains(w, h) && (allowSubrect || (width == w && height == h));
+        }
+    };
+
     struct JitterSample
     {
         float x = 0.f;

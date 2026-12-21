@@ -2456,7 +2456,8 @@ namespace
             FrameParams frame;
             frame.width = dynamicResolution ? shared.RenderWidth : width;
             frame.height = dynamicResolution ? shared.RenderHeight : height;
-            RequireGpu(frame.width && frame.height && frame.width <= maxWidth && frame.height <= maxHeight, "render dimensions");
+            const RenderScene::RenderDimensions allocation{ maxWidth, maxHeight };
+            RequireGpu(allocation.Contains(frame.width, frame.height), "render dimensions");
             frame.outputWidth = outputWidth;
             frame.outputHeight = outputHeight;
             frame.jitterX = shared.JitterX;
