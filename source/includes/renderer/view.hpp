@@ -34,7 +34,7 @@ namespace RenderScene
         return SunShadowInput::From(frame,frame.Flags,partialMotion).moving;
     }
 
-    // Convert (unjittered pixel XY, 1-z, 1) to the previous homogeneous
+    // Convert (unjittered pixel XY, depth, 1) to the previous homogeneous
     // pixel XYW, keeping both images in current render pixels. W is the
     // ratio of previous to current view depth for a static receiver.
     struct LightingDepthProjection
@@ -43,7 +43,10 @@ namespace RenderScene
         float inverseFar = 0.f;
         float previous[3][4]{};
 
-        static LightingDepthProjection From(const FrameData& frame, uint32_t width, uint32_t height)
+        enum class DepthAxis { OneMinusZ, InverseViewDepth };
+
+        static LightingDepthProjection From(const FrameData& frame, uint32_t width, uint32_t height,
+            DepthAxis depth = DepthAxis::OneMinusZ)
         {
             if (!width || !height || !(frame.NearClip > 0.f && frame.FarClip > frame.NearClip)) return {};
             const double farInv = 1.0 / frame.FarClip;
@@ -59,8 +62,19 @@ namespace RenderScene
                 auto& v = clip[axis];
                 // Evaluate homogeneous W from the clip distances. Subtracting
                 // the inverse matrix's large Z terms loses far-plane detail.
-                v[3] += v[2] - v[0] + v[1] + row[3] * farInv;
-                v[2] = row[3] * range - v[2];
+                if (depth == DepthAxis::InverseViewDepth)
+                {
+                    // z = 1 + farInv/range - inverseViewDepth/range.
+                    // Keep the eye translation entirely in the depth column.
+                    const double slope = v[2] / range;
+                    v[3] += v[2] - v[0] + v[1] + slope * farInv;
+                    v[2] = row[3] - slope;
+                }
+                else
+                {
+                    v[3] += v[2] - v[0] + v[1] + row[3] * farInv;
+                    v[2] = row[3] * range - v[2];
+                }
                 v[0] *= 2.0 / width;
                 v[1] *= -2.0 / height;
             }

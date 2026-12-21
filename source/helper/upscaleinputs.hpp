@@ -309,8 +309,9 @@ public:
         // mask allocations priority over the optional lighting history.
         const bool track = generating && shadowMotion && frame.sunShadow.moving && (reactive || maskRetry.disabled);
         const bool lit = !spatial && (reactive || shadowOnly || track) && frame.litColor;
-        const auto depth = lit && view ? RenderScene::LightingDepthProjection::From(*view,frame.width,frame.height) :
-            RenderScene::LightingDepthProjection{};
+        using Projection = RenderScene::LightingDepthProjection;
+        const auto depth = lit && view ?
+            Projection::From(*view,frame.width,frame.height,Projection::DepthAxis::InverseViewDepth) : Projection{};
         const bool store = depth.inverseRange > 0.f && EnsureLighting(d);
         if (!store)
         {

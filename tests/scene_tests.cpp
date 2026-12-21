@@ -2118,6 +2118,38 @@ TEST(upscale_lighting_reprojects_depth_and_pixels_across_camera_and_clip_changes
     }
 }
 
+TEST(shadow_projection_reuses_the_rotation_ray_for_inverse_depth)
+{
+    using Projection = RS::LightingDepthProjection;
+    RS::FrameData frame{};
+    RS::ViewSequence camera;
+    constexpr unsigned width = 853, height = 533;
+    constexpr float aspect = float(width)/height;
+    CHECK(camera.Perspective(frame,72,aspect,0.2f,500,0,0,0,9,-4));
+    frame.Flags |= RS::ReflectionFlags::HistoryValid;
+    CHECK(camera.Perspective(frame,84,aspect,0.05f,800,1,2,-1,-3,6));
+    // Include a projection whose inverse has a nonzero spatial Z column.
+    for (float skew : {0.f,0.05f})
+    {
+        frame.ClipToRelativeWorld[0][2] = skew;
+        const auto raster = Projection::From(frame,width,height);
+        const auto inverse = Projection::From(frame,width,height,Projection::DepthAxis::InverseViewDepth);
+        for (float invZ : {0.f,1.f/800.f,1.f/32.f,0.2f,1.f})
+            for (float x : {0.25f,426.75f,852.5f})
+                for (float y : {0.5f,266.f,532.75f})
+                    for (int row = 0; row < 3; ++row)
+                    {
+                        const auto& a = raster.previous[row];
+                        const auto& b = inverse.previous[row];
+                        const float q = (invZ-raster.inverseFar)/raster.inverseRange;
+                        const float expected = a[0]*x + a[1]*y + a[2]*q + a[3];
+                        const float ray = b[0]*x + b[1]*y + b[3];
+                        const float actual = ray + b[2]*invZ;
+                        CHECK(std::abs(expected-actual) < (row == 2 ? 1e-5f : 0.001f));
+                    }
+    }
+}
+
 TEST(upscale_lighting_distinguishes_object_motion_sky_and_invalid_projection)
 {
     using UpscaleInput::LightingDepthError;

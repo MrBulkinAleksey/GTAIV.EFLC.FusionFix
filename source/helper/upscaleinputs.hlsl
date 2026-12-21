@@ -12,7 +12,7 @@ cbuffer Sizes : register(b0)
     float2 previousScale;
     uint2 previousSize;
     float2 inverseDepth; // reciprocal range and far plane
-    row_major float3x4 previousXYW;
+    row_major float3x4 previousXYW; // input is pixel XY, reciprocal view depth, 1
     MotionWindow motionWindow;
 };
 Texture2D<float4> scene : register(t0);
@@ -215,7 +215,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             const float weight = LightingMaskLimit * smoothstep(0.04, 0.5, change);
             [branch] if (weight > reactive)
             {
-                const float3 camera = mul(previousXYW,float4(centrePx,1.0-z,1.0));
+                const float3 camera = mul(previousXYW,float4(centrePx,invZ,1.0));
                 const float2 drift = camera.xy - camera.z * previousPx;
                 const float limit = tolerance * inverseDepth.x;
                 const float error = LightingDepthError(invZ,prior.y,camera.z,drift.x,drift.y,limit);
@@ -246,8 +246,11 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
 
     // Reject disocclusions, moving geometry, dilated silhouettes and
     // reflections that already have a different motion estimate.
-    const float q = (now.y - inverseDepth.y) / inverseDepth.x;
-    const float3 camera = mul(previousXYW,float4(centre,q,1.0));
+    // Project the direction once. The receiver adds the translation
+    // column scaled by its reciprocal view depth.
+    const float3 ray = mul(previousXYW,float4(centre,0.0,1.0));
+    const float3 translation = float3(previousXYW[0].z,previousXYW[1].z,previousXYW[2].z);
+    const float3 camera = ray + translation * now.y;
     const float2 drift = camera.xy - camera.z * old;
     const float limit = 0.04 * now.y;
     if (!FollowsCameraProjection(drift.x,drift.y,camera.z) ||
@@ -261,7 +264,6 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     // Zero reciprocal depth removes eye translation while retaining
     // rotation and lens changes. A chase camera and its subject can share
     // this translation. Accept the hypothesis only at a matching edge.
-    const float3 ray = mul(previousXYW,float4(centre,-inverseDepth.y / inverseDepth.x,1.0));
     if (!(ray.z > 0.0)) return mv;
     const float2 tracked = ray.xy / ray.z;
     const float2 shift = old - tracked;
