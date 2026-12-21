@@ -475,9 +475,9 @@ float2 HistoryUV(float4 clip)
 }
 
 // Where the surface at uv was last frame, for the accumulations. The camera alone takes it to HistoryUV; with
-// temporal AA's motion vectors, peds, vehicles and objects that moved themselves are followed too. Last frame's depth
-// can only confirm surfaces that moved with the camera (checkDepth), a moving one was elsewhere and its neighbourhood
-// clamp has to do.
+// temporal AA's motion vectors, peds, vehicles and objects that moved themselves are followed too.
+// checkDepth indicates whether clip.w still predicts the surface depth. Accumulations can use a
+// neighbourhood clamp when it does not. Direct reflection lookups need a depth estimate either way.
 float2 TemporalHistoryUV(float2 uv, float4 clip, out bool checkDepth)
 {
     float2 prevUV = HistoryUV(clip);
@@ -494,6 +494,18 @@ float2 TemporalHistoryUV(float2 uv, float4 clip, out bool checkDepth)
         prevUV = moved;
     }
     return prevUV;
+}
+
+// XY motion relocates a sample but cannot predict its change in depth.
+// For an independently moving surface use the current view depth, as
+// the helper does for receiver history. Reject unrelated layers even
+// when the motion vector lands exactly on a silhouette.
+float2 ReflectionHistoryUV(float2 uv, float4 clip, float depth, out float expectedDepth)
+{
+    bool cameraOnly;
+    float2 previous = TemporalHistoryUV(uv, clip, cameraOnly);
+    expectedDepth = cameraOnly ? clip.w : depth;
+    return previous;
 }
 
 bool OutsideHistory(float2 uv)
@@ -778,9 +790,8 @@ float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade, bool prefe
     float3 surfP = ViewPosFromUVZ(finalUV, surfZ);
     // Follow the object struck by the ray. A stationary camera can still
     // see a moving light several pixels from its previous position.
-    bool cameraOnly;
-    float4 surfClip = HistoryClip(surfP);
-    float2 histUV = TemporalHistoryUV(finalUV, surfClip, cameraOnly);
+    float prevSurfZ;
+    float2 histUV = ReflectionHistoryUV(finalUV, HistoryClip(surfP), surfZ, prevSurfZ);
 
     float2 edge = saturate(min(min(finalUV, histUV), 1.0 - max(finalUV, histUV)) / max(fEdgeFade, 1e-4));
     float e = min(edge.x, edge.y);
@@ -813,12 +824,11 @@ float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade, bool prefe
     // door reflects, moved by a pixel or two since, put his dark figure into the door. The
     // depth copied with the history tells them apart. It is compared at the surface the depth
     // buffer holds, with the temporal passes' tolerance: the ray's thickness grows with its
-    // step to metres far out and let the ped through. clip.w is the view depth in the
-    // history's camera.
+    // step to metres far out and let the ped through. The edge fade above
+    // already rejects off-screen samples before the depth read.
     [branch]
-    if (fUsePrevDepth > 0.0)
+    if (fUsePrevDepth > 0.0 && confidence > 0.0)
     {
-        float prevSurfZ = surfClip.w;
         float prevZ = PrevLinearDepth(histUV);
         float tolerance = 0.05 * prevSurfZ + 0.1;
         confidence *= 1.0 - smoothstep(tolerance * 0.5, tolerance, abs(prevZ - prevSurfZ));
@@ -1426,8 +1436,8 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss, float surfaceWeigh
     if (old.w <= 0.01)
         return 0.0;
 
-    bool checkDepth = true;
-    float2 source = TemporalHistoryUV(uv, old, checkDepth);
+    float expectedDepth;
+    float2 source = ReflectionHistoryUV(uv, old, C.z, expectedDepth);
     // A newly exposed part of the frame has no corresponding texels.
     // Searching from a clamped position stretches the border into it.
     if (OutsideHistory(source))
@@ -1442,7 +1452,7 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss, float surfaceWeigh
         float2 oldQ = max(0.0, source / invSize - 0.5);
         float2 oldBase = floor(oldQ);
         float2 oldF = frac(oldQ);
-        float invTol = rcp(max(0.08, old.w * 0.025));
+        float invTol = rcp(max(0.08, expectedDepth * 0.025));
         static const float2 corners[4] =
         {
             float2(0.0, 0.0), float2(1.0, 0.0), float2(0.0, 1.0), float2(1.0, 1.0)
@@ -1455,7 +1465,7 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss, float surfaceWeigh
             float4 s = tex2Dlod(RayReflectionsTex, float4((oldBase + corner + 0.5) * invSize, 0, 0));
             float sDepth = abs(s.a);
             float2 w = lerp(1.0 - oldF, oldF, corner);
-            float dw = checkDepth ? saturate(1.0 - abs(sDepth - old.w) * invTol) : 1.0;
+            float dw = saturate(1.0 - abs(sDepth - expectedDepth) * invTol);
             float weight = sDepth > 0.0 ? w.x * w.y * dw : 0.0;
             raySum += s.rgb * weight;
             hitWeight += s.a > 0.0 ? weight : 0.0;
@@ -1472,7 +1482,7 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss, float surfaceWeigh
         [loop]
         for (int ring = 1; ring <= 5 && coveredWeight <= 0.0; ++ring)
         {
-            float invTol = rcp(max(0.15, old.w * (0.02 + 0.005 * (float)ring)));
+            float invTol = rcp(max(0.15, expectedDepth * (0.02 + 0.005 * (float)ring)));
             // Keep only two taps unrolled for the ps_3_0 instruction budget.
             // Cover both signs of the axes and diagonals before advancing.
             [loop]
@@ -1490,7 +1500,7 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss, float surfaceWeigh
                     float sDepth = abs(s.a);
                     if (sDepth <= 0.0)
                         continue;
-                    float w = saturate(1.0 - abs(sDepth - old.w) * invTol);
+                    float w = saturate(1.0 - abs(sDepth - expectedDepth) * invTol);
                     raySum += s.rgb * w;
                     hitWeight += s.a > 0.0 ? w : 0.0;
                     coveredWeight += w;
