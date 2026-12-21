@@ -471,7 +471,8 @@ private:
             {
                 auto& R = PostFxResources;
                 namespace F = RayTracingSceneProtocol::ReflectionFlags;
-                out.FeatureFlags = R.RTFeatureFlags();
+                out.RequestedFeatures = R.RTFeatureFlags();
+                out.FeatureFlags = out.RequestedFeatures;
                 out.WaterFlags = R.RTWaterFlags();
                 if (bDeviceLost || !R.mNormalRT || !R.mNormalRT->mD3DTexture ||
                     !R.mSpecularRT || !R.mSpecularRT->mD3DTexture) return false;

@@ -70,6 +70,7 @@ export namespace Upscaler
     inline constexpr uint32_t EnvironmentSide = UpscalerProtocol::EnvironmentSide;
     struct RayTracingTargets
     {
+        uint32_t RequestedFeatures = 0; // allocation policy before checking this frame's destinations
         uint32_t FeatureFlags = 0;
         uint32_t WaterFlags = 0;
         float WaterIntensity = 1.0f;
@@ -2306,8 +2307,7 @@ namespace
         {
             // The helper could only allocate the upscaler. Keep that working
             // configuration until the retry, without an extra round trip.
-            configuredFlags &= ~(Protocol::ConfigureFlags::RayTracingReflections |
-                Protocol::ConfigureFlags::RayTracingDiffuse | Protocol::ConfigureFlags::RayTracingWater);
+            configuredFlags &= ~Protocol::ConfigureFlags::RayTargets;
             dxrRetry.Failed(GetTickCount64());
             Log("DXR targets unavailable, keeping the upscaler until retry");
         }
@@ -2354,7 +2354,7 @@ export namespace Upscaler
         IDirect3DTexture9* Reactive = nullptr; // R16F, optional
         IDirect3DTexture9* Output = nullptr;  // A16B16G16R16F
         IDirect3DTexture9* RtNormal = nullptr;     // A8R8G8B8 (_DEFERRED_GBUFFER_1_), optional
-        bool EnableWater = false;
+        uint32_t RtFeatures = 0, RtWaterModes = 0; // configuration, independent of this frame's guide textures
         IDirect3DTexture9* RtWater = nullptr;
         IDirect3DTexture9* RtEnvironment = nullptr;
         float EnvironmentView[8]{};
@@ -2577,8 +2577,7 @@ export namespace Upscaler
             dxrRetry = {};
         }
         if (wantRt && !dxrRetry.Suppressed())
-            flags |= Protocol::ConfigureFlags::RayTracingReflections | Protocol::ConfigureFlags::RayTracingDiffuse |
-                (frame.EnableWater ? Protocol::ConfigureFlags::RayTracingWater : 0u);
+            flags |= Protocol::ConfigureFlags::RayTargetsFor(frame.RtFeatures, frame.RtWaterModes);
         if (bridge->wine)
             flags |= Protocol::ConfigureFlags::Wine;
         // Without HDR the frames are the 8-bit back buffer's: 8-bit textures halve what the frame generation's copies move

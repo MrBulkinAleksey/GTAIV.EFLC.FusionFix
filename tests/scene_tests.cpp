@@ -432,6 +432,25 @@ TEST(shared_texture_dimensions_distinguish_dynamic_inputs_and_display_outputs)
         CHECK(TextureDimension(texture,799,1080) == 1080);
 }
 
+TEST(shared_ray_targets_reserve_only_enabled_consumers_across_visibility_changes)
+{
+    namespace C = UpscalerProtocol::ConfigureFlags;
+    namespace F = RS::ReflectionFlags;
+    namespace W = RS::WaterFlags;
+    const auto world = C::RayTargetsFor(F::Reflections, 0);
+    CHECK(world == C::RayTracingReflections);
+    CHECK(C::RayTargetsFor(F::Reflections | F::ScreenAO | F::ScreenGI, 0) == world);
+    const auto shadows = C::RayTargetsFor(F::SunShadows, 0);
+    CHECK(shadows == (C::RayTracingReflections | C::OmitWorldReflections | C::OmitPreFog | C::RayTracingDiffuse));
+    const auto water = C::RayTargetsFor(F::Fog, W::Reflection);
+    CHECK(water == (C::RayTracingReflections | C::RayTracingWater | C::OmitWorldReflections));
+    const auto fog = C::RayTargetsFor(F::Fog, W::Caustics);
+    CHECK(fog == (water | C::OmitMaterial | C::OmitPreFog));
+    CHECK(C::RayTargetsFor(F::DiffuseGI, 0) == (world | C::OmitWorldReflections | C::RayTracingDiffuse));
+    const auto keep = C::RayTracingSceneDebug | C::FrameGeneration | C::DynamicResolution;
+    CHECK(((fog | shadows | keep) & ~C::RayTargets) == keep);
+}
+
 TEST(upscaler_packet_only_accepts_the_matching_response)
 {
     namespace P = UpscalerProtocol;

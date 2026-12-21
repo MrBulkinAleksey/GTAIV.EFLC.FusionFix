@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <cstddef>
 #include "renderer/trace_startup.hpp"
+#include "renderer/scene.hpp"
 
 namespace UpscalerProtocol
 {
@@ -174,7 +175,25 @@ namespace UpscalerProtocol
         constexpr uint32_t RayTracingDiffuse = 1 << 11; // share the receiver albedo for indirect light
         constexpr uint32_t DynamicResolution = 1u << 12;
         constexpr uint32_t RayTracingWater = 1u << 13; // RGBA16F world normal XY, view depth, SSR confidence
+        // Older v40 senders request all three groups by default. Every
+        // omitted texture is already optional on both import paths.
+        constexpr uint32_t OmitWorldReflections = 1u << 14; // reflection outputs, SSR and environment
+        constexpr uint32_t OmitPreFog = 1u << 15;
+        constexpr uint32_t OmitMaterial = 1u << 16;
         constexpr uint32_t RayTracingScene = RayTracingSceneDebug | RayTracingReflections;
+        constexpr uint32_t RayTargets = RayTracingReflections | RayTracingDiffuse | RayTracingWater |
+            OmitWorldReflections | OmitPreFog | OmitMaterial;
+
+        // Reserve for enabled consumers. Water visibility and screen-space
+        // coverage vary per frame and must never recreate the SDK contexts.
+        constexpr uint32_t RayTargetsFor(uint32_t effects, uint32_t water)
+        {
+            const auto guides = RenderScene::ScreenGuides::Required(effects, water);
+            return RayTracingReflections | (water ? RayTracingWater : 0u) |
+                (guides.diffuse ? RayTracingDiffuse : 0u) |
+                (effects & RenderScene::ReflectionFlags::Reflections ? 0u : OmitWorldReflections) |
+                (guides.preFog ? 0u : OmitPreFog) | (guides.material ? 0u : OmitMaterial);
+        }
     }
 
 #pragma pack(push, 8)

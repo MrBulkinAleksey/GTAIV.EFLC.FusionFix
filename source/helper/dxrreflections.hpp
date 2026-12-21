@@ -240,6 +240,14 @@ namespace DxrReflections
             previousGlass = false;
         }
 
+        // Configure has drained both queues. Free obsolete targets before
+        // allocating the next shared textures, without discarding pipelines.
+        void TrimTargets(UINT width, UINT height, bool reflections)
+        {
+            if (width != texWidth || height != texHeight) ReleaseSizeDependent();
+            else if (!reflections) ReleaseReflectionTargets();
+        }
+
         bool ReflectionWritten() const { return wroteReflection; }
         bool MotionReady() const { return wroteMotion; }
         ID3D12Resource* MotionTexture() const { return reflectionMotion.Get(); }
@@ -328,11 +336,13 @@ namespace DxrReflections
         {
             pipelinesPending = false;
             wroteMotion = wroteReflection = false;
-            if (failed || !scene.HasTop() || !color || !depth || !normal || !specular || !output || !width || !height)
+            if (failed || !scene.HasTop() || !color || !depth || !normal || !specular || !width || !height)
                 return false;
             const auto* frame = scene.Frame();
             if (!frame || (frame->Flags & Protocol::ReflectionFlags::Enabled) == 0)
                 return false;
+            const bool reflections = (frame->Flags & Protocol::ReflectionFlags::Reflections) != 0;
+            if (!output && (reflections || glass)) return false;
 
             try
             {
@@ -350,7 +360,6 @@ namespace DxrReflections
                 }
                 if (!initialized)
                     Init(scene.Device5(), queue, log);
-                const bool reflections = (frame->Flags & Protocol::ReflectionFlags::Reflections) != 0;
                 // Queue both sets on the first frame that needs them. Surface
                 // lighting alone has no dependency on the reflection PSOs.
                 if (!coreReady) coreReady = PrepareCore(log);
@@ -369,7 +378,9 @@ namespace DxrReflections
                     if (glass) ClearOutput(cmd, glass, 7);
                     return glass != nullptr;
                 }
-                const auto capacity = output->GetDesc();
+                // Lighting-only configurations share the same maximum render
+                // extent through the normal buffer, including dynamic resolution.
+                const auto capacity = (output ? output : normal)->GetDesc();
                 if (width != activeWidth || height != activeHeight)
                 {
                     hasHistory = false;
@@ -2386,8 +2397,7 @@ namespace DxrReflections
             materialsFailed = lastReceiverMaterials = false;
             workList.Reset();
             dispatchArgs.Reset();
-            reflectionGuide.Reset();
-            reflectionMotion.Reset();
+            ReleaseReflectionTargets();
             lightingDelta.Reset();
             litComposite.Reset();
             previousLighting.Reset();
@@ -2422,15 +2432,21 @@ namespace DxrReflections
             receiverFailed = false;
             giFailed = lastGi = false;
             unavailable = 0;
+            texWidth = texHeight = 0;
+            hasHistory = false;
+        }
+
+        void ReleaseReflectionTargets()
+        {
+            reflectionGuide.Reset();
+            reflectionMotion.Reset();
             glassHitDistance.Reset();
-            previousGlass=false;
+            previousGlass = wroteReflection = wroteMotion = false;
             mirrorLayer.Reset();
             historyA.Reset();
             historyB.Reset();
             geometryA.Reset();
             geometryB.Reset();
-            texWidth = texHeight = 0;
-            hasHistory = false;
         }
 
         ComPtr<ID3D12Resource> MakeBuffer(UINT bytes, bool readback = false)

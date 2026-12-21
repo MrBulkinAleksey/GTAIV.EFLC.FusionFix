@@ -65,6 +65,7 @@ namespace RenderScene::DX12
         bool HasStorefronts() const { return Ready() && scene->HasStorefronts(); }
         const FrameData* Frame() const { return scene ? scene->Frame() : nullptr; }
         void InvalidateHistory() { pass.InvalidateHistory(); }
+        void TrimTargets(UINT width, UINT height, bool reflections) { pass.TrimTargets(width, height, reflections); }
         void ReleasePasses() { upscaler.ReleaseContexts(); pass.Release(); }
 
         Upscaler& GetUpscaler() { return upscaler; }
@@ -108,7 +109,8 @@ namespace RenderScene::DX12
             Result result;
             if (!Ready()) return result;
             auto* output = targets.reflection;
-            if (!cmd || !output || !log || slot>=Slots || !targets.width || !targets.height ||
+            const bool needsOutput = (Frame()->Flags & ReflectionFlags::Reflections) || targets.glass;
+            if (!cmd || (needsOutput && !output) || !log || slot>=Slots || !targets.width || !targets.height ||
                 !s.color || !s.depth || !s.normal || !s.specular ||
                 (s.environment && !s.environmentView))
             {

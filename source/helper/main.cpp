@@ -2427,6 +2427,9 @@ namespace
             device.wine = (flags & Protocol::ConfigureFlags::Wine) != 0;
             device.cpuSync = device.wine && !(flags & Protocol::ConfigureFlags::GameFence);
 
+            const bool world = !(flags & Protocol::ConfigureFlags::OmitWorldReflections);
+            if (flags & Protocol::ConfigureFlags::RayTracingReflections)
+                renderer.TrimTargets(maxWidth, maxHeight, world);
             using T = Protocol::Texture;
             if (!device.CreateTexture(T::Color, maxWidth, maxHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, false) ||
                 !device.CreateTexture(T::Depth, maxWidth, maxHeight, DXGI_FORMAT_R32_FLOAT, false) ||
@@ -2444,13 +2447,13 @@ namespace
                 const uint32_t ssrH = Protocol::TextureDimension(T::RtSsr,maxHeight,outputHeight);
                 if (!device.CreateTexture(T::RtNormal, maxWidth, maxHeight, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
                     !device.CreateTexture(T::RtSpecular, maxWidth, maxHeight, DXGI_FORMAT_B8G8R8A8_UNORM, false) ||
-                    !device.CreateTexture(T::RtReflection, maxWidth, maxHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, true))
+                    (world && !device.CreateTexture(T::RtReflection, maxWidth, maxHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, true)))
                 {
-                    Log("DXR reflection shared textures could not be created at %ux%u", maxWidth, maxHeight);
+                    Log("DXR shared textures could not be created at %ux%u", maxWidth, maxHeight);
                     device.ReleaseTexture(T::RtNormal);
                     device.ReleaseTexture(T::RtSpecular);
                     device.ReleaseTexture(T::RtReflection);
-                    flags &= ~Protocol::ConfigureFlags::RayTracingReflections;
+                    flags &= ~Protocol::ConfigureFlags::RayTargets;
                     shared.Flags = flags;
                     releaseUnusedRayTracing();
                     if (native)
@@ -2461,18 +2464,19 @@ namespace
                 }
                 else
                 {
-                    if (!device.CreateTexture(T::RtSsr, ssrW, ssrH, DXGI_FORMAT_R16G16B16A16_FLOAT, false))
+                    if (world && !device.CreateTexture(T::RtSsr, ssrW, ssrH, DXGI_FORMAT_R16G16B16A16_FLOAT, false))
                     {
                         device.ReleaseTexture(T::RtSsr);
                         Log("DXR SSR mask unavailable, tracing without screen coverage");
                     }
-                    if (!device.CreateTexture(T::RtEnvironment, Protocol::EnvironmentSide, Protocol::EnvironmentSide,
+                    if (world && !device.CreateTexture(T::RtEnvironment, Protocol::EnvironmentSide, Protocol::EnvironmentSide,
                         DXGI_FORMAT_R16G16B16A16_FLOAT, false))
                     {
                         device.ReleaseTexture(T::RtEnvironment);
                         Log("DXR environment unavailable, keeping full reflection rays");
                     }
-                    if (!device.CreateTexture(T::RtMaterial, maxWidth, maxHeight, DXGI_FORMAT_R16_FLOAT, false))
+                    if (!(flags & Protocol::ConfigureFlags::OmitMaterial) &&
+                        !device.CreateTexture(T::RtMaterial, maxWidth, maxHeight, DXGI_FORMAT_R16_FLOAT, false))
                     {
                         device.ReleaseTexture(T::RtMaterial);
                         Log("DXR material IDs unavailable, keeping the base roughness");
@@ -2489,12 +2493,13 @@ namespace
                         device.ReleaseTexture(T::RtDiffuse);
                         Log("DXR diffuse texture unavailable, using HDR tint");
                     }
-                    if (!device.CreateTexture(T::RtGlassReflection, ssrW, ssrH, DXGI_FORMAT_R16G16B16A16_FLOAT, true))
+                    if (world && !device.CreateTexture(T::RtGlassReflection, ssrW, ssrH, DXGI_FORMAT_R16G16B16A16_FLOAT, true))
                     {
                         device.ReleaseTexture(T::RtGlassReflection);
                         Log("DXR storefront reflection texture could not be created at %ux%u", ssrW, ssrH);
                     }
-                    if (!device.CreateTexture(T::RtGlassSceneColor, maxWidth, maxHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, false))
+                    if (!(flags & Protocol::ConfigureFlags::OmitPreFog) &&
+                        !device.CreateTexture(T::RtGlassSceneColor, maxWidth, maxHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, false))
                     {
                         device.ReleaseTexture(T::RtGlassSceneColor);
                         Log("DXR pre-fog scene colour texture could not be created at %ux%u", maxWidth, maxHeight);
@@ -2628,15 +2633,20 @@ namespace
             }
             shared.ChildWindow = (flags & Protocol::ConfigureFlags::HelperPresent) ? reinterpret_cast<uint64_t>(display.window) : 0;
 
+            uint64_t rayBytes = 0;
             for (size_t i = 0; i < static_cast<size_t>(T::Count); ++i)
             {
                 shared.TextureSizes[i] = device.AllocationSize(static_cast<T>(i));
+                if (Protocol::IsRayTracingTexture(static_cast<T>(i))) rayBytes += shared.TextureSizes[i];
                 shared.TextureHandles[i] = 0;
                 if (!device.textures[i].handle)
                     continue;
                 if (!Duplicate(device.textures[i].handle, shared.TextureHandles[i]))
                     return false;
             }
+            if (rayBytes)
+                Log("DXR shared textures %.1f MiB at %ux%u, world reflections %u (excludes private UAVs)",
+                    double(rayBytes) / 1048576.0, maxWidth, maxHeight, unsigned(world));
             shared.InputFenceHandle = shared.OutputFenceHandle = shared.PresentFenceHandle = 0;
             if (!device.wine && (!Duplicate(device.inputFenceHandle, shared.InputFenceHandle) || !Duplicate(device.outputFenceHandle, shared.OutputFenceHandle)))
                 return false;
@@ -2720,10 +2730,11 @@ namespace
 
             using T = Protocol::Texture;
             const auto* rtFrame = renderer.Frame();
-            const bool runRtReflections = !rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
-                rtFrame && renderer.Ready() && device.Texture(T::RtReflection) &&
+            const bool runDxr = !rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
+                rtFrame && renderer.Ready() &&
+                (!(rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::Reflections) || device.Texture(T::RtReflection)) &&
                 device.Texture(T::RtNormal) && device.Texture(T::RtSpecular);
-            const bool dxrFrame = runRtReflections &&
+            const bool dxrFrame = runDxr &&
                 (rtFrame->Flags & RayTracingSceneProtocol::ReflectionFlags::Enabled);
             const bool logDxrEvaluate = logFirstDxrEvaluate && dxrFrame;
             if (logDxrEvaluate) Log("DXR first scene ready for frame %llu, recording inputs", frame.frameId);
@@ -2844,7 +2855,7 @@ namespace
                 // Only the active render rectangle will be copied back by DXVK.
                 const bool partial = frame.width != maxWidth || frame.height != maxHeight;
                 const UINT w = partial ? frame.width : 0, h = partial ? frame.height : 0;
-                if (evaluated && runRtReflections && rendered.reflectionWritten)
+                if (evaluated && runDxr && rendered.reflectionWritten)
                     device.CopyFromUav(cmd,T::RtReflection,w,h);
                 if (evaluated && rendered.glassWritten)
                     device.CopyFromUav(cmd,T::RtGlassReflection,w,h);
@@ -2905,12 +2916,12 @@ namespace
                 if (dxrFrame && dxrStartup != DxrStartup::Ready) device.ReportVideoMemory();
             }
             // Release() clears Failed(). Retire a failed DXR pass even if the upscaler also failed.
-            if (runRtReflections && rendered.failed)
+            if (runDxr && rendered.failed)
             {
                 renderer.MarkFailed();
                 ReleaseFailedRayTracing();
             }
-            else if (!evaluated && runRtReflections)
+            else if (!evaluated && runDxr)
             {
                 RequireGpu(device.Flush(), "discarded reflection history");
                 renderer.ReleasePasses();

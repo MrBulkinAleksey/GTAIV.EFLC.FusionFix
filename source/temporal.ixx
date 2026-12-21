@@ -2236,7 +2236,8 @@ public:
             rtInput.EffectPressure = RenderScale::EffectPressure();
             rtInput.FogDensity = rtTargets.FogDensity;
             rtInput.FogLightDensity = rtTargets.FogLightDensity;
-            frame.EnableWater = rtTargets.WaterFlags != 0;
+            frame.RtFeatures = rtTargets.RequestedFeatures;
+            frame.RtWaterModes = rtTargets.WaterFlags;
             D3DSURFACE_DESC water{};
             if (rtTargets.Water && SUCCEEDED(rtTargets.Water->GetLevelDesc(0, &water)) &&
                 water.Width == frame.Width && water.Height == frame.Height && water.Format == D3DFMT_A16B16G16R16F)
