@@ -252,7 +252,7 @@ TEST(packaged_effects_match_their_source_and_default_bytecode)
     CHECK(PixelPass(plugin, IDR_CASUnmasked_PS_compiled, {rgb}, {0, 0, 9}));
     CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_CAMERA, {rg, red}, {1}));
     CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_CAMERA_DEPTH, {rg, red, red}, {1}));
-    // HistoryMotion reads s2 at the current pixel and conditionally at a foreground neighbour.
+    // HistoryReceiver reads s2 at the current pixel, then HistoryMotion can sample a foreground neighbour.
     CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_RESOLVE, {rgb, rgb}, {9, 5, 2, 9, 1}));
     CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_IN_PLACE, {rgb}, {9, 5, 2, 9, 1}));
     CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_STEADY_DEPTH, {red}, {9, 1, 2}));

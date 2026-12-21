@@ -347,14 +347,20 @@ struct ResolveOut
 #endif
 };
 
-// A newly visible pixel must reject history even if the nearer neighbour
-// is still in view. Check both ends of a borrowed vector at silhouettes.
-float2 HistoryMotion(sampler2D vectors, float2 uv, float2 texel, float2 offset)
+// Reject a newly visible receiver before looking for a nearer donor.
+// The local resolve can then skip its entire depth neighbourhood.
+bool HistoryReceiver(sampler2D vectors, float2 uv, out float2 motion)
 {
-    float2 motion = tex2Dlod(vectors, float4(uv, 0.0, 0.0)).xy;
+    motion = tex2Dlod(vectors, float4(uv, 0.0, 0.0)).xy;
     float2 own = uv + motion;
+    return InsideRaster(own.x, own.y, 1.0, 1.0);
+}
+
+// The receiver is visible. Check both ends of a borrowed vector too.
+float2 HistoryMotion(sampler2D vectors, float2 uv, float2 texel, float2 offset, float2 motion)
+{
     [branch]
-    if (any(offset != 0.0) && InsideRaster(own.x, own.y, 1.0, 1.0))
+    if (any(offset != 0.0))
     {
         float2 donor = clamp(uv + offset * texel, 0.5 * texel, 1.0 - 0.5 * texel);
         float2 candidate = tex2Dlod(vectors, float4(donor, 0.0, 0.0)).xy;
@@ -404,29 +410,29 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
     [branch]
     if (gTaa.z > 0.0 && any(boxMin != boxMax))
     {
-        // Only pixels that can reuse history need the nine depth samples.
-        // Start below the centre depth so a smooth slope keeps its vector.
-        float centreDepth = tex2Dlod(DepthTex, float4(uv, 0.0, 0.0)).r;
-        float closestDepth = centreDepth - InputDepthTolerance(centreDepth);
-        float2 closestOffset = 0.0;
-        [unroll]
-        for (int j = 0; j < 9; ++j)
-        {
-            if (j == 4) continue;
-            float2 tap = uv + offsets[j] * gTexel.xy;
-            float depth = tex2Dlod(DepthTex, float4(tap, 0.0, 0.0)).r;
-            if (depth < closestDepth)
-            {
-                closestDepth = depth;
-                closestOffset = offsets[j];
-            }
-        }
-
-        float2 motion = HistoryMotion(MotionTex, uv, gTexel.xy, closestOffset);
-        float2 historyUV = uv + motion;
+        float2 receiver;
         [branch]
-        if (InsideRaster(historyUV.x, historyUV.y, 1.0, 1.0))
+        if (HistoryReceiver(MotionTex, uv, receiver))
         {
+            // Start below the centre depth so a smooth slope keeps its vector.
+            float centreDepth = tex2Dlod(DepthTex, float4(uv, 0.0, 0.0)).r;
+            float closestDepth = centreDepth - InputDepthTolerance(centreDepth);
+            float2 closestOffset = 0.0;
+            [unroll]
+            for (int j = 0; j < 9; ++j)
+            {
+                if (j == 4) continue;
+                float2 tap = uv + offsets[j] * gTexel.xy;
+                float depth = tex2Dlod(DepthTex, float4(tap, 0.0, 0.0)).r;
+                if (depth < closestDepth)
+                {
+                    closestDepth = depth;
+                    closestOffset = offsets[j];
+                }
+            }
+
+            float2 motion = HistoryMotion(MotionTex, uv, gTexel.xy, closestOffset, receiver);
+            float2 historyUV = uv + motion;
             float3 mean = m1 / 9.0;
             float3 sigma = sqrt(max(m2 / 9.0 - mean * mean, 0.0));
             float3 clipMin = max(boxMin, mean - gTaa.w * sigma);
@@ -530,12 +536,13 @@ float4 PS_SteadyDepth(float2 uv : TEXCOORD0) : COLOR0
     if (farthest - nearest <= gSteadyEdge.x)
         return float4(now, 0.0, 0.0, 1.0);
 
-    if (now - nearest <= gSteadyEdge.x) nearestOffset = 0.0;
-    float2 motion = HistoryMotion(SteadyMotionTex, uv, gSteadyTexel.xy, nearestOffset);
-    float2 historyUV = uv + motion;
-    if (!InsideRaster(historyUV.x, historyUV.y, 1.0, 1.0))
+    float2 receiver;
+    [branch] if (!HistoryReceiver(SteadyMotionTex, uv, receiver))
         return float4(now, 0.0, 0.0, 1.0);
 
+    if (now - nearest <= gSteadyEdge.x) nearestOffset = 0.0;
+    float2 motion = HistoryMotion(SteadyMotionTex, uv, gSteadyTexel.xy, nearestOffset, receiver);
+    float2 historyUV = uv + motion;
     float history = clamp(tex2Dlod(SteadyHistTex, float4(historyUV, 0.0, 0.0)).r, nearest, farthest);
     float speed = length(motion * gSteadyTexel.zw);
     float weight = lerp(gSteadyBlend.x, gSteadyBlend.y, saturate(speed * gSteadyBlend.z));
