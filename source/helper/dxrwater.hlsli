@@ -486,7 +486,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
 // stationary shadow does not move by one pixel every checkerboard phase.
 float WaterSunVisibility(float2 raster)
 {
-    const float2 cell = (raster - 0.5 - float2(LightingPixel(uint2(0,0)))) * 0.5;
+    const float2 cell = LightingGrid(raster,frame);
     const int2 base = int2(floor(cell));
     const float2 f = frac(cell);
     float lit = 0.0;

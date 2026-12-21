@@ -21,18 +21,17 @@ float2 PreviousReceiver(uint2 pixel, float4 prev)
 
 #include "dxrlightinggrid.hlsli"
 
-float2 PreviousGrid(float2 projected)
+float2 LightingGrid(float2 projected, uint phase)
 {
-    const uint oldFrame = frame - 1u;
-    return float2(LightingCoordinate(projected.x,renderSize.x,oldFrame & 1u),
-                  LightingCoordinate(projected.y,renderSize.y,(oldFrame >> 1u) & 1u));
+    return float2(LightingCoordinate(projected.x,renderSize.x,phase & 1u),
+                  LightingCoordinate(projected.y,renderSize.y,(phase >> 1u) & 1u));
 }
 
 int2 PreviousCell(float2 projected)
 {
     // Local shadows also try the cells one step either side of the centre.
     if (!InsideRenderRect(projected)) return int2(-2,-2);
-    return int2(PreviousGrid(projected) + 0.5);
+    return int2(LightingGrid(projected,frame - 1u) + 0.5);
 }
 
 // Only reuse a confirmed opaque building blocker once. A clear sample always
@@ -111,7 +110,7 @@ LightingProjection ProjectLighting(uint2 pixel, float3 relative, float3 n)
     if (!InsideRenderRect(projected)) return prior;
     prior.depth = prev.w;
     prior.speed = length(projected - (float2(pixel)+0.5));
-    prior.grid = PreviousGrid(projected);
+    prior.grid = LightingGrid(projected,frame - 1u);
     prior.cell = int2(prior.grid + 0.5);
     prior.nearest = MatchLightingSurface(prior.cell,prior.depth,n);
     return prior;
