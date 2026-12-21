@@ -277,7 +277,7 @@ float4 TraceMeshLighting(RayDesc ray, float solidDistance, out float firstDistan
         if (firstDistance < 0.0) firstDistance = t;
         if (guided && t > ray.TMin)
         {
-            transmission *= PaneTransmission(ray,t,8u | StorefrontMask);
+            transmission *= PaneTransmission(ray,t,PaneMask);
             ray.TMin = asfloat(asuint(t)+1u);
         }
         float3 rgb = result.a * transmission * hits.layers[i].rgb;

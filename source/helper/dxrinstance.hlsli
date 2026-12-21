@@ -11,6 +11,13 @@ namespace DxrScene
 #define DXR_META static const uint
 #endif
 
+// A pane can receive a dedicated reflection and transmit other rays.
+// The combined mask still describes one instance in the pane TLAS.
+DXR_META StorefrontMask = 0x02u;
+DXR_META ThinPaneMask = 0x08u;
+DXR_META PaneMask = StorefrontMask | ThinPaneMask;
+DXR_META MainInstanceMask = 1u | ThinPaneMask | 16u | 32u | 64u | 128u;
+
 DXR_META MetaStride = 168u;
 DXR_META MetaTriangleOffset = 0u;
 DXR_META MetaAlbedoAndFlags = 4u;

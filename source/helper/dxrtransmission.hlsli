@@ -45,7 +45,7 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
     sourceTint = 1.0;
     ray.TMax = min(ray.TMax, limit);
     if (ray.TMax <= ray.TMin) return 1.0;
-    if (!(mask & ~(8u | StorefrontMask)) && EmptySegment(ray,0u)) return 1.0;
+    if (!(mask & ~PaneMask) && EmptySegment(ray,0u)) return 1.0;
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(paneScene, RAY_FLAG_NONE, mask, ray);
     float3 through = 1.0;
@@ -159,7 +159,7 @@ float3 PaneTransmission(RayDesc ray, float limit, uint mask)
 
 float3 PaneTransmission(RayDesc ray, float limit)
 {
-    return PaneTransmission(ray,limit,8u);
+    return PaneTransmission(ray,limit,ThinPaneMask);
 }
 
 // The caller filters the common path to the nearest source. Start at the
@@ -192,7 +192,7 @@ float3 SunThroughGlass(RayDesc ray)
 {
     bool focus = !(qualityFlags & DisableGlassFocus) && budgetPressure < 0.35;
     VehiclePane center;
-    float3 transmission = TracePanes(ray,ray.TMax,8u,focus,center);
+    float3 transmission = TracePanes(ray,ray.TMax,ThinPaneMask,focus,center);
     if (center.t <= 0.04 || center.t > 3.0 || center.weight < 0.003) return transmission;
     float3 d = ray.Direction;
     float3 u = normalize(cross(abs(d.z)<0.95 ? float3(0,0,1) : float3(0,1,0),d));
@@ -207,7 +207,7 @@ float3 SunThroughGlass(RayDesc ray)
         side.Origin += 0.045*basis[j];
         side.TMax = min(ray.TMax,center.t+0.12);
         VehiclePane other;
-        TracePanes(side,side.TMax,8u,true,other);
+        TracePanes(side,side.TMax,ThinPaneMask,true,other);
         if (!other.t || other.instanceId != center.instanceId || abs(other.t-center.t)>0.12 ||
             dot(center.normal,other.normal)<0.85) return transmission;
         float3 change = (GlassExitOffset(d,other.normal,optics)-shift)/0.045;

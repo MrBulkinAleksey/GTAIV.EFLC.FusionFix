@@ -705,7 +705,7 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
     bool layered = !(qualityFlags & DisableLayeredGlass) && budgetPressure < 0.35;
     bool secondMoving = false;
     bool movingPane = false;
-    query.TraceRayInline(scene, rayFlags, solidMask | (panes ? 8u : 0u), ray);
+    query.TraceRayInline(scene, rayFlags, solidMask | (panes ? ThinPaneMask : 0u), ray);
     while (query.Proceed())
     {
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;

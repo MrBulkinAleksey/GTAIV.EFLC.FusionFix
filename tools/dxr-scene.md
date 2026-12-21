@@ -266,6 +266,12 @@ The debug server accepts `draw_before` with `frame_capture`. For one pair, suppl
 
 Check that the two filenames end in `before-draw-N.bmp` and `after-draw-N.bmp` with the same draw number. Compare HDR probes in the log before judging the half-size previews. Each pair requires two synchronous readbacks. Keep captures separate from timings. Repeat without `draw_before` for one file per matching draw. Trigger a device reset mid-capture and verify the request reports an interruption and the next capture gets fresh targets.
 
+## Storefront reflection visibility
+
+Face the shop window with the OPEN and NO SMOKING signs near (-1069, 1014, 14). Inspect the building with `material_inspect` and capture `frame_capture` with `rtglass=1`. A reflective thin pane carries both the storefront and thin-glass bits. Check the first texel for the previous frame stamp and the rest of the RGBA16F texture for positive pane depths. A valid stamp alone only confirms that the dispatch ran.
+
+Repeat with `dxr_view` mode 7. Its alpha reports visible panes even if the secondary ray misses. Restore the original mode, pan along the frame and look for movement of reflected objects over the native environment. Car glass alone must leave the storefront texture empty. Compare the CPU and GPU instance lists with the same camera when testing changes to scene compaction.
+
 ## Headlight contour during camera turns
 
 At night, stand in a headlight beam facing the vehicle with a wall running alongside it. The alley near (-943, 930, 14.5) reproduces this with a vehicle near (-941, 922, 13.4). Pan across the wall. Check that the beam fades smoothly and a sharp arc never tracks the camera. Compare `[PERFORMANCE] LightVolumeDepth` on and off, then repeat with `DepthBoundsLights` off. Keep the vehicle and its lights stationary.

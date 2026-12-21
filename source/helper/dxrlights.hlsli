@@ -967,5 +967,5 @@ float3 LightTransmission(float3 origin, float3 direction, float minT, float limi
     segment.Direction = direction;
     segment.TMin = minT;
     segment.TMax = limit;
-    return PaneTransmission(segment,limit,8u);
+    return PaneTransmission(segment,limit,ThinPaneMask);
 }

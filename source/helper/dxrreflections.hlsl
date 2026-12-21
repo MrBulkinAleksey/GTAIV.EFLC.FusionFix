@@ -237,7 +237,6 @@ static const uint LightFlagDxrContact = 256u;
 #include "dxrmis.hlsli"
 static const uint WorldMask = 0x01u;
 static const uint CameraMask = 0x20u; // DxrScene::CameraMask
-static const uint StorefrontMask = 0x02u;
 static const uint EmissiveMask = 0x04u;
 
 RaytracingAccelerationStructure scene : register(t0);
@@ -854,10 +853,10 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     }
     float emissionDistance;
     uint dynamicEmission;
-    const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission, EmitterCoverOwner(hit),8u);
+    const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission, EmitterCoverOwner(hit),ThinPaneMask);
     if (debugView == 7u) return float4(emission.rgb, depthGlass);
     if (!debugView)
-        light = CompositeThroughPanes(reflected,solid ? hit.t : reflected.TMax,8u,
+        light = CompositeThroughPanes(reflected,solid ? hit.t : reflected.TMax,ThinPaneMask,
             light,emission,emissionDistance,dynamicEmission,confidence);
     if (!solid && emissionDistance < 0.0) return 0.0;
     float4 air = ReflectedAir(reflected, emissionDistance > 0.0 ? emissionDistance : hit.t);

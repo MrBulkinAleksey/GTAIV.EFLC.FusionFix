@@ -352,14 +352,14 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
             }
             float t;
             uint dynamicEmission;
-            const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t, dynamicEmission, EmitterCoverOwner(hit),8u);
+            const float4 emission = ReflectionEmission(ray,solid ? hit.t : ray.TMax,t, dynamicEmission, EmitterCoverOwner(hit),ThinPaneMask);
             moving = moving || dynamicEmission != 0u || (solid && (hit.ticker || hit.emissionChanged));
             // Preserve the game's sky, clouds and distant reflection layer on a miss.
             if (solid || t >= 0.0)
             {
                 kind |= 2u;
                 const float fill = (1.0 - g.w) * (1.0 - smoothstep(0.6,0.85,g.w));
-                const float3 reflected = LimitRadiance(CompositeThroughPanes(ray,solid ? hit.t : ray.TMax,8u,
+                const float3 reflected = LimitRadiance(CompositeThroughPanes(ray,solid ? hit.t : ray.TMax,ThinPaneMask,
                     radiance,emission,t,dynamicEmission,confidence),6.0);
                 float4 air = ReflectedAir(ray, t > 0.0 ? t : hit.t);
                 delta += (reflected * air.a + air.rgb - base) * (fresnel * fill * waterIntensity);

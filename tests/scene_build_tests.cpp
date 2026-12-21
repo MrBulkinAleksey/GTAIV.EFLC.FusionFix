@@ -394,6 +394,26 @@ TEST(scene_top_plan_retains_one_spare_block_only_on_small_contractions)
     CHECK(Plan::Capacity(32768,true,32896) == 32768);
 }
 
+TEST(scene_storefront_reflection_survives_thin_glass_classification)
+{
+    using Plan = DxrScene::TopPlan;
+    namespace I = RenderScene::InstanceFlags;
+    // A reflective building window uses both material roles. Visibility
+    // needs bit 1 while transmission and the compact world need bit 3.
+    constexpr auto facade = I::StaticArchitecture | I::ThinTransmissive | I::ThinGlass;
+    const auto mask = Plan::SurfaceMask(facade);
+    CHECK(mask == 0x0au);
+    CHECK((mask & DxrScene::StorefrontMask) != 0u);
+    CHECK((mask & DxrScene::ThinPaneMask) != 0u);
+    CHECK(Plan::Lists(mask) == (Plan::Panes | Plan::World));
+    CHECK(Plan::SurfaceMask(I::DynamicRigid | I::ThinGlass) == 0x08u);
+    CHECK(Plan::SurfaceMask(I::ThinTransmissive) == 0x02u);
+    CHECK(Plan::SurfaceMask(I::Layer | facade) == 0x10u);
+    CHECK(Plan::SurfaceMask(I::StaticArchitecture) == 1u);
+    CHECK(Plan::SurfaceMask(I::Emissive) == 5u);
+    CHECK(Plan::SurfaceMask(I::EmissiveOnly | I::Emissive) == 4u);
+}
+
 TEST(scene_top_plan_keeps_special_only_updates_out_of_compact_world)
 {
     using Plan = DxrScene::TopPlan;

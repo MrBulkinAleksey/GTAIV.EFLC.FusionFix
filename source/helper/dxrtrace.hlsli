@@ -319,7 +319,7 @@ bool OpticalPrimary(uint2 pixel, float3 direction, inout float reach, out float3
     else background = haze.a >= 0.0 ? haze.rgb : SkyRadiance(ray.Direction);
     float source;
     uint tag;
-    uint mask = 8u | StorefrontMask;
+    const uint mask = PaneMask;
     float4 emission = ReflectionEmission(ray,distanceHit,source,tag,EmitterCoverOwner(hit),mask,false,false,haze);
     radiance = CompositeThroughPanes(ray,distanceHit,mask,background,emission,source,tag,0.0);
     radiance = specular+through*radiance;
@@ -671,7 +671,7 @@ void FinishReflection(ReflectionJob job)
         }
         float emissionDistance;
         const float backgroundDistance = hitDist > 0.0 ? hitDist : ray.TMax;
-        const float4 emission = ReflectionEmission(ray,backgroundDistance,emissionDistance,dynamicEmission,EmitterCoverOwner(hit),8u,true);
+        const float4 emission = ReflectionEmission(ray,backgroundDistance,emissionDistance,dynamicEmission,EmitterCoverOwner(hit),ThinPaneMask,true);
         if (debugView == 7u && (flags & FlagProfile) && dynamicEmission >= FirstControlTag && dynamicEmission < FirstBandTag)
         {
             const uint key = dynamicEmission - FirstControlTag;
@@ -725,7 +725,7 @@ void FinishReflection(ReflectionJob job)
             bool separate = emissionDistance > 0.0 && emissionDistance < reach;
             const float motionThreshold = dynamicEmission ? 1.0 : (hitDist < 0.0 ? PaneBounceMin : PaneMotionMin);
             float3 through = TracePaneLayers(ray,reach,
-                8u,paint,pane,false,separate ? emissionDistance : 0.0,sourceTint,true,motionThreshold);
+                ThinPaneMask,paint,pane,false,separate ? emissionDistance : 0.0,sourceTint,true,motionThreshold);
             foregroundEmission *= separate ? sourceTint : through;
             foregroundEmission += PaneDiffuseLight(pane.diffuse,pane.t,emissionDistance,emission.a);
             sharp = sharp*through + max(0.0,foregroundEmission);

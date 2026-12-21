@@ -1,6 +1,7 @@
 #pragma once
 
 #include "renderer/scene.hpp"
+#include "dxrinstance.hlsli"
 #include <algorithm>
 #include <array>
 #include <type_traits>
@@ -206,7 +207,17 @@ namespace DxrScene
         static constexpr uint32_t Panes = 1, Emitters = 2, Shadows = 4, World = 8;
         static constexpr uint32_t ReflectorMask = 0x40;
         static constexpr uint32_t MediumMask = 0x80;
-        static constexpr uint32_t WorldMask = 1 | 8 | 16 | 32 | ReflectorMask | MediumMask; // GatherInstances
+        static constexpr uint32_t WorldMask = MainInstanceMask;
+
+        static constexpr uint32_t SurfaceMask(uint32_t flags)
+        {
+            namespace I = RenderScene::InstanceFlags;
+            if (flags & I::Layer) return 0x10u;
+            const uint32_t pane = ((flags & I::ThinTransmissive) ? StorefrontMask : 0u) |
+                                  ((flags & I::ThinGlass) ? ThinPaneMask : 0u);
+            if (pane) return pane;
+            return ((flags & I::EmissiveOnly) ? 0u : 1u) | ((flags & I::Emissive) ? 4u : 0u);
+        }
 
         // RX 7600M XT on the Windows driver faults in the main TLAS build
         // after warm-up, including with CPU subset generation. Keep the
@@ -251,7 +262,7 @@ namespace DxrScene
 
         static constexpr uint32_t Lists(uint32_t masks)
         {
-            return ((masks & 10) ? Panes : 0u) | ((masks & 4) ? Emitters : 0u) |
+            return ((masks & PaneMask) ? Panes : 0u) | ((masks & 4) ? Emitters : 0u) |
                    ((masks & 1) ? Shadows : 0u) | ((masks & WorldMask) ? World : 0u);
         }
 

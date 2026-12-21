@@ -1034,7 +1034,7 @@ namespace DxrScene
             void Adjust(UINT mask, int delta)
             {
                 if (mask & 4u) emitters += delta;
-                else if (mask & 10u) panes += delta;
+                else if (mask & PaneMask) panes += delta;
                 if (mask & 1u) shadows += delta;
                 // Main queries include solids, thin panes, decal layers and planar insets.
                 if (mask & TopPlan::WorldMask) world += delta;
@@ -1092,7 +1092,7 @@ namespace DxrScene
             for (UINT i = 0; i < count; ++i)
             {
                 const auto& d = previousDescs[i];
-                if (!(d.InstanceMask & 14u)) continue;
+                if (!(d.InstanceMask & (PaneMask | 4u))) continue;
                 UINT group = (d.InstanceMask & 4u) ? 1u : 0u;
                 if (!subsetCounts[group]) continue;
                 UINT slot = cursor[group]++;
@@ -3525,8 +3525,7 @@ namespace DxrScene
                         }
                     }
                 }
-                desc.InstanceMask = (instance.Flags & Protocol::InstanceFlags::Layer) ? 0x10 :
-                    (instance.Flags & Protocol::InstanceFlags::ThinGlass) ? 0x08 : storefront ? 0x02 : ((emissiveOnly ? 0 : 0x01) | (emissive ? 0x04 : 0));
+                desc.InstanceMask = TopPlan::SurfaceMask(instance.Flags);
                 if (instance.PlanarReflector())
                 {
                     desc.InstanceMask = instance.CameraVisible() ? TopPlan::ReflectorMask : 0u;
@@ -3579,7 +3578,7 @@ namespace DxrScene
                 // commit it as the solid surface behind the refracted ray.
                 const bool fading = (instance.Surface & Protocol::SurfaceFlags::LodTransition) != 0;
                 if (fading) lodTransitions[i < dynamic] = true;
-                if ((desc.InstanceMask & 8u) || fading)
+                if ((desc.InstanceMask & ThinPaneMask) || fading)
                     desc.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
 #ifdef FF_DXR_OMM
                 const auto omm=bottom.opacitySlot;
@@ -3644,10 +3643,10 @@ namespace DxrScene
                     emissionControls.Add(instance,coverage[texSlot-1].version,i < dynamic);
                 InstanceMeta meta{};
                 // Both pane masks share one conservative visibility grid.
-                if (desc.InstanceMask & (14u | 16u))
+                if (desc.InstanceMask & (PaneMask | 4u | 16u))
                 {
                     QueryBox box{};
-                    box.kind = (desc.InstanceMask & 16u) ? 2u : (desc.InstanceMask & 10u) ? 0u : 1u;
+                    box.kind = (desc.InstanceMask & 16u) ? 2u : (desc.InstanceMask & PaneMask) ? 0u : 1u;
                     WorldBounds(bottom,desc.Transform,box);
                     if (i < dynamic)
                         queryBoxes[1].push_back(box);
@@ -3792,7 +3791,7 @@ namespace DxrScene
                 const bool maskedFinish = (meta.materialSlots >> 16) && instance.MaskedFinish();
                 if (maskedFinish) meta.extraFlags |= 16u;
                 meta.extraFlags |= instance.SpecularWeightExponent() << 5;
-                meta.meshSlot = (coating || maskedFinish || emissive || (instance.Surface & Protocol::SurfaceFlags::Pbr) || (desc.InstanceMask & (8u | TopPlan::MediumMask | TopPlan::ReflectorMask))) ?
+                meta.meshSlot = (coating || maskedFinish || emissive || (instance.Surface & Protocol::SurfaceFlags::Pbr) || (desc.InstanceMask & (ThinPaneMask | TopPlan::MediumMask | TopPlan::ReflectorMask))) ?
                     instance.Reserved : static_cast<uint32_t>((instance.Id ^ (instance.Id >> 32)) * 2654435761u);
                 if ((instance.Owner || motion) && i < dynamic && consecutive)
                 {

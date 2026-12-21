@@ -254,7 +254,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 camera.Direction = opticalDir;
                 camera.TMin = nearClip;
                 camera.TMax = opticalReach;
-                front = mirrorLight * PaneTransmission(camera,camera.TMax,8u | StorefrontMask);
+                front = mirrorLight * PaneTransmission(camera,camera.TMax,PaneMask);
                 reach = opticalReach;
                 // This owner bypasses the GI history store. Never validate
                 // stale radiance against the newly shaded opaque surface.
