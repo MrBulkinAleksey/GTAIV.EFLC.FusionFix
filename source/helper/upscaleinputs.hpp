@@ -21,7 +21,7 @@ class UpscaleInputs
     };
     ScratchRetry maskRetry, lightingRetry;
     UINT lastWidth = 0, lastHeight = 0;
-    float lastJitterX = 0.f, lastJitterY = 0.f;
+    float lastRasterOffsetX = 0.f, lastRasterOffsetY = 0.f;
     UINT stride = 0;
     struct PageViews
     {
@@ -287,8 +287,8 @@ public:
         const float scaleX = reuse && lastWidth != frame.width ? float(lastWidth) / frame.width : 1.f;
         const float scaleY = reuse && lastHeight != frame.height ? float(lastHeight) / frame.height : 1.f;
         const UINT constants[] = { frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u,
-            std::bit_cast<UINT>(0.5f - frame.jitterX), std::bit_cast<UINT>(0.5f - frame.jitterY),
-            std::bit_cast<UINT>(lastJitterX), std::bit_cast<UINT>(lastJitterY),
+            std::bit_cast<UINT>(0.5f - frame.rasterOffsetX), std::bit_cast<UINT>(0.5f - frame.rasterOffsetY),
+            std::bit_cast<UINT>(lastRasterOffsetX), std::bit_cast<UINT>(lastRasterOffsetY),
             std::bit_cast<UINT>(scaleX), std::bit_cast<UINT>(scaleY), lastWidth, lastHeight };
         static_assert(std::size(constants) == SizeConstants);
         cmd->SetComputeRoot32BitConstants(0, std::size(constants), constants, 0);
@@ -303,8 +303,8 @@ public:
         {
             lastWidth = frame.width;
             lastHeight = frame.height;
-            lastJitterX = frame.jitterX;
-            lastJitterY = frame.jitterY;
+            lastRasterOffsetX = frame.rasterOffsetX;
+            lastRasterOffsetY = frame.rasterOffsetY;
         }
         if (!spatial)
         {

@@ -898,6 +898,8 @@ namespace
         uint32_t outputHeight = 0;
         float jitterX = 0.0f;
         float jitterY = 0.0f;
+        float rasterOffsetX = 0.0f;
+        float rasterOffsetY = 0.0f;
         float motionScaleX = 1.0f;
         float motionScaleY = 1.0f;
         float cameraNear = 0.1f;
@@ -2499,6 +2501,10 @@ namespace
             frame.outputHeight = outputHeight;
             frame.jitterX = shared.JitterX;
             frame.jitterY = shared.JitterY;
+            // Keep the SDK projection jitter separate from the source
+            // raster origin used by motion and lighting reprojection.
+            frame.rasterOffsetX = GtaIV::D3D9Raster::Offset(frame.jitterX);
+            frame.rasterOffsetY = GtaIV::D3D9Raster::Offset(frame.jitterY);
             frame.motionScaleX = shared.MotionScaleX;
             frame.motionScaleY = shared.MotionScaleY;
             frame.cameraNear = shared.CameraNear;

@@ -2813,6 +2813,19 @@ TEST(d3d9_texture_projection_and_dxr_agree_at_full_and_half_resolution)
     }
 }
 
+TEST(d3d9_lighting_history_accounts_for_the_raster_origin_on_resize)
+{
+    using Raster = GtaIV::D3D9Raster;
+    using UpscaleInput::LightingHistoryPixel;
+    const float current = 320.5f - Raster::Offset(0.25f);
+    const float previousOffset = Raster::Offset(-0.25f);
+    CHECK(LightingHistoryPixel(current, 1.f, previousOffset) == 320.f);
+    CHECK(LightingHistoryPixel(current, 0.75f, previousOffset) == 240.0625f);
+    CHECK(LightingHistoryPixel(current, 1.5f, previousOffset) == 479.875f);
+    // Negative camera motion crosses the left edge before previous jitter.
+    CHECK(!RasterHistory::InsideRaster(0.5f - Raster::Offset(0.f) - 0.25f, 20.f, 1280u, 800u));
+}
+
 TEST(d3d9_receivers_follow_the_depth_sample_at_grazing_angles)
 {
     auto frame = std::make_unique<RS::FrameData>();

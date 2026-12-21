@@ -7,8 +7,8 @@ cbuffer Sizes : register(b0)
     uint2 displaySize;
     uint features;
     uint padding;
-    float2 sampleOffset; // pixel centre minus current jitter
-    float2 previousJitter;
+    float2 sampleOffset; // pixel centre minus current raster offset
+    float2 previousRasterOffset;
     float2 previousScale;
     uint2 previousSize;
 };
@@ -160,8 +160,8 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const float delta = dot(max(litScene[p].rgb, 0.0) - rgb, luma) / (0.12 + dot(rgb, luma));
         const float light = isfinite(delta) ? clamp(delta, -1.0, 4.0) : 0.0;
         currentLighting[p] = float2(light, 1.0 - z);
-        const float2 old = float2(LightingHistoryPixel(previousPx.x, previousScale.x, previousJitter.x),
-                                  LightingHistoryPixel(previousPx.y, previousScale.y, previousJitter.y));
+        const float2 old = float2(LightingHistoryPixel(previousPx.x, previousScale.x, previousRasterOffset.x),
+                                  LightingHistoryPixel(previousPx.y, previousScale.y, previousRasterOffset.y));
         [branch] if ((features & InputLightingHistory) && receiverInside && reactive < LightingMaskLimit &&
             InsideRaster(old.x, old.y, previousSize.x, previousSize.y))
         {
