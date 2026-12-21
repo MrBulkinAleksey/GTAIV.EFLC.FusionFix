@@ -105,6 +105,7 @@ namespace RenderScene
         struct Options
         {
             bool half, guide, halfDepth, smoothing, glass, fallback, neighbours, distanceGate, temporal;
+            bool scalarDistance = false;
         };
 
         std::array<ScreenGrid, Count> size{};
@@ -126,7 +127,8 @@ namespace RenderScene
             // Window tracing, fill propagation and smoothing run in sequence.
             if (use.glass || use.neighbours || use.smoothing) plan.size[Filter] = pass;
             if (use.fallback || use.neighbours) plan.size[Fill] = pass;
-            if (use.temporal || (use.neighbours && use.distanceGate)) plan.size[Distance] = pass;
+            if (use.temporal || (use.neighbours && use.distanceGate))
+                plan.size[Distance] = { pass.width, pass.height, use.scalarDistance ? ScreenGrid::Format::R16F : pass.format };
             if (use.temporal) plan.size[History0] = plan.size[History1] = pass;
             return plan;
         }

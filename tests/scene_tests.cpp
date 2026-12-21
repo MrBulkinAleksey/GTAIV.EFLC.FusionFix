@@ -511,6 +511,31 @@ TEST(screen_reflection_intermediate_bytes_are_bounded_by_the_selected_grid)
     CHECK(ScreenBytes(T::Plan(1280, 800, use)) == pixels * 6 * 8 + pixels / 4 * 4);
 }
 
+TEST(screen_reflection_distance_keeps_signed_half_precision_without_unused_channels)
+{
+    using T = RS::ReflectionTargets;
+    T::Options use{};
+    use.temporal = true;
+    for (bool half : { false, true })
+    {
+        use.half = half;
+        use.scalarDistance = false;
+        const auto wide = T::Plan(1279, 799, use);
+        use.scalarDistance = true;
+        const auto scalar = T::Plan(1279, 799, use);
+        const auto grid = scalar.size[T::Distance];
+        CHECK(grid.format == RS::ScreenGrid::Format::R16F);
+        CHECK(grid.width == scalar.size[T::Trace].width && grid.height == scalar.size[T::Trace].height);
+        CHECK(ScreenBytes(wide) - ScreenBytes(scalar) == uint64_t(grid.width) * grid.height * 6);
+        for (int i = 0; i < T::Count; ++i)
+            if (i != T::Distance) CHECK(wide.size[i] == scalar.size[i]);
+    }
+    use.temporal = false;
+    CHECK(!T::Plan(1280, 800, use).Bytes(T::Distance));
+    use.neighbours = use.distanceGate = true;
+    CHECK(T::Plan(1280, 800, use).Bytes(T::Distance) == 640 * 400 * 2);
+}
+
 TEST(screen_reflection_fill_uses_distance_without_temporal_and_shares_filter_storage)
 {
     using T = RS::ReflectionTargets;

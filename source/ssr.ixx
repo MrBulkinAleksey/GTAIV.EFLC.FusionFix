@@ -183,10 +183,12 @@ export void RenderScreenSpaceReflections()
     const bool wantFill = wantNeighbours || R.fSSRFallback > 0.0f;
     if (ssrOn)
     {
+        if (!R.scalarDistance.has_value()) R.scalarDistance = SupportsScalarMrt(pDevice, false);
         const auto plan = Layout::Plan(scene.Width, scene.Height, {
             .half = R.SSRHalfRes(), .guide = R.RTReflectionsEnabled(), .halfDepth = !R.SSRMarchFullDepth(),
             .smoothing = R.fSSRDenoiseRadius > 0.0f, .glass = R.bGlassReflections, .fallback = R.fSSRFallback > 0.0f,
-            .neighbours = wantNeighbours, .distanceGate = R.fSSRNeighbourFillMinDistance > 0.0f, .temporal = wantHistory
+            .neighbours = wantNeighbours, .distanceGate = R.fSSRNeighbourFillMinDistance > 0.0f,
+            .temporal = wantHistory, .scalarDistance = *R.scalarDistance
         });
         ssrOn = R.SSRHistoryTex && R.SSRHistoryTex->mD3DTexture && PrepareScreenTargets<Layout>(pDevice, work, plan);
         if (!ssrOn && !rtOn)
@@ -389,6 +391,10 @@ export void RenderScreenSpaceReflections()
             if ((temporal || gate) && distanceSurf && distanceTex)
                 distances = draw(0, targets[Layout::Trace].surface, distanceSurf);
             traceOk = distances || draw(0, targets[Layout::Trace].surface);
+            // A driver may accept R16F allocation but reject this MRT combination.
+            // Retire it on the next layout change, outside the active effect.
+            if (traceOk && (temporal || gate) && distanceSurf && !distances && *R.scalarDistance)
+                R.scalarDistance = false;
             temporal = temporal && distances;
             if (traceOk && canTraceGlass) R.vehicleGlassRequestFrame = FrameHistory::Frame();
             effect->SetTexture(h.vehicleGlassTex, nullptr);

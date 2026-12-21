@@ -346,9 +346,9 @@ Use a **render size** of 1280 × 800. Press **Ctrl+Shift+F10** after a few gamep
 | Log entry | Configuration | Expected MiB |
 | --- | --- | ---: |
 | SSR intermediates | SSR off, DXR reflections on | 0 |
-| SSR intermediates | Half-size SSR with DXR | 14.65 |
-| SSR intermediates | Full-size SSR with DXR | 49.80 |
-| SSR intermediates | Full-size SSR alone | 47.85 |
+| SSR intermediates | Half-size SSR with DXR, distance R16F / RGBA16F | 13.18 / 14.65 |
+| SSR intermediates | Full-size SSR with DXR, distance R16F / RGBA16F | 43.95 / 49.80 |
+| SSR intermediates | Full-size SSR alone, distance R16F / RGBA16F | 41.99 / 47.85 |
 | Vehicle glass replay | Disabled / local SSR with a captured window | 0 / 7.81 |
 | Contact shadows | Off / half / full, R16F | 0 / 3.91 / 7.81 |
 | Contact shadows | Half / full, RGBA16F fallback | 15.625 / 31.25 |
@@ -357,7 +357,7 @@ Use a **render size** of 1280 × 800. Press **Ctrl+Shift+F10** after a few gamep
 | Screen clouds | Off / half / full | 0 / 7.81 / 31.25 |
 | Skin scattering | Off / on | 0 / 15.625 |
 
-For the D3D9 SSR rows use `RayTracedScreenEffects = 0`, half-size march depth, temporal accumulation, neighbour fill and smoothing. The helper can otherwise take over tracing. Toggle full, half and off while looking at glass and wet paint. Check a camera cut and repeat at an odd internal size with FSR. Use **Ctrl+Shift+F11** for a separate trace of viewports, the temporal input and lighting. Its texture readbacks affect timings.
+For the D3D9 SSR rows use `RayTracedScreenEffects = 0`, half-size march depth, temporal accumulation, neighbour fill and smoothing. The helper can otherwise take over tracing. Check the logged distance format. Both formats preserve negative receiver markers, misses and positive ray distances in the red channel. A rejected mixed-format draw retries without distances for that frame and requests RGBA16F on the next local trace. Toggle full, half and off while looking at glass and wet paint. Check a camera cut and repeat at an odd internal size with FSR. Use **Ctrl+Shift+F11** for a separate trace of viewports, the temporal input and lighting. Its texture readbacks affect timings.
 
 For D3D9 lighting and AO, set `RayTracedScreenEffects = 0` and use the default smoothing and temporal settings. Wait for scene history and a lit outdoor frame. After a reload, log again a few frames later to read the new allocation. A temporary handoff to DXR can keep previous textures available for fallback. Explicitly switching the host effect off frees its private textures.
 

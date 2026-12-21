@@ -1230,6 +1230,7 @@ public:
             return targets[layout.Half() ? ReflectionLayout::Trace : ReflectionLayout::HalfGuide].texture;
         }
     } reflectionWork;
+    std::optional<bool> scalarDistance;
     float fSSRTemporalBlend = 0.85f;
     // Borrowed by deferred lighting until the next reflection pass or reset.
     IDirect3DTexture9* SSRResult = nullptr;

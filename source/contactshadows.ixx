@@ -55,25 +55,6 @@ using namespace PostFxPass;
 
 using Layout = PostFxResource::LightingLayout;
 
-// Contact occlusion is scalar, including the debug view. The history is
-// filtered and the fused path pairs its outputs with RGBA16F indirect light.
-static bool SupportsScalarContacts(IDirect3DDevice9* device)
-{
-    auto* real = RealDevice(device);
-    D3DCAPS9 caps{};
-    D3DDEVICE_CREATION_PARAMETERS cp{};
-    IDirect3D9* d3d = nullptr;
-    if (FAILED(real->GetDeviceCaps(&caps)) || !(caps.PrimitiveMiscCaps & D3DPMISCCAPS_MRTINDEPENDENTBITDEPTHS) ||
-        FAILED(real->GetCreationParameters(&cp)) || FAILED(real->GetDirect3D(&d3d)) || !d3d)
-        return false;
-    D3DDISPLAYMODE mode{};
-    const bool supported = SUCCEEDED(d3d->GetAdapterDisplayMode(cp.AdapterOrdinal, &mode)) &&
-        SUCCEEDED(d3d->CheckDeviceFormat(cp.AdapterOrdinal, cp.DeviceType, mode.Format,
-            D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_FILTER, D3DRTYPE_TEXTURE, D3DFMT_R16F));
-    d3d->Release();
-    return supported;
-}
-
 // The march's result (raw) smoothed, accumulated over frames and brought up to full size (width, height) when it
 // was marched at half size, into ContactResult. The effect holds the march's depth, depth range and target size.
 static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, IDirect3DTexture9* raw, bool accumWasValid,
@@ -216,7 +197,7 @@ export void RenderContactShadows(bool fuse)
     if (!R.bContactShadowsMoon && !RenderSkip::bCascadesAtNight && RenderSkip::SunIsLow())
         return;
 
-    if (!R.scalarContacts.has_value()) R.scalarContacts = SupportsScalarContacts(pDevice);
+    if (!R.scalarContacts.has_value()) R.scalarContacts = SupportsScalarMrt(pDevice, true);
     const bool half = R.bContactShadowsHalfRes && h.techContactUpsample;
     Layout::Options options{ half, R.fSSRDenoiseRadius > 0.0f && h.techSSRDenoise,
         R.fContactTemporalBlend > 0.0f && h.techContactTemporal, *R.scalarContacts };

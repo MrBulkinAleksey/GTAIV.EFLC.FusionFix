@@ -281,6 +281,7 @@ private:
         FusionLog::Write("PostFx", "Device", "lost, thread %lu", GetCurrentThreadId());
         PostFxResources.ReleaseTextures();
         PostFxResources.scalarContacts.reset();
+        PostFxResources.scalarDistance.reset();
         PostFxResources.ReleaseWaterMask();
         UnbindGlassReflections();
         SAFE_RELEASE(PostFxResources.GlassParamsTex);
@@ -1477,8 +1478,12 @@ private:
                         R.VehicleReflectionScale(), R.fSSRVehicleUnits);
                 const auto& work = R.reflectionWork;
                 const auto grid = work.layout.size[PostFxResource::ReflectionLayout::Trace];
-                log.Printf("SSR intermediates %ux%u, %.2f MiB allocated, retry %d, history frame %u, DXR guide frame %u\n",
-                    grid.width, grid.height, double(work.Bytes()) / (1024 * 1024), int(work.failedAt != 0), work.historyFrame, work.guideFrame);
+                constexpr auto distanceSlot = PostFxResource::ReflectionLayout::Distance;
+                const char* distanceFormat = !work.targets[distanceSlot].texture ? "off" :
+                    work.layout.size[distanceSlot].format == PostFxResource::ScreenFormat::R16F ? "R16F" : "RGBA16F";
+                log.Printf("SSR intermediates %ux%u, %.2f MiB allocated, retry %d, history frame %u, DXR guide frame %u, distance %s\n",
+                    grid.width, grid.height, double(work.Bytes()) / (1024 * 1024), int(work.failedAt != 0),
+                    work.historyFrame, work.guideFrame, distanceFormat);
                 log.Printf("Post buffers color %s, SMAA %.2f MiB, half-size blur %.2f MiB, retry %d/%d\n",
                     !R.postColor ? "off" : HDROutput::IsBackBufferFloat() ? "RGBA16F" : "RGBA8",
                     double(R.smaaWork.Bytes()) / (1024 * 1024), double(R.postBlur.Bytes()) / (1024 * 1024),

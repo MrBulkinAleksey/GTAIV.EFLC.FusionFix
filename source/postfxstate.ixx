@@ -22,6 +22,26 @@ namespace PostFxPass
     using RageDirect3DDevice9::SetTextureBoth;
     using RageDirect3DDevice9::SetSamplerStateBoth;
 
+    // SSR distance is point sampled. Contact shadows also need filtering.
+    // Both can share an MRT draw with an RGBA16F colour target.
+    export bool SupportsScalarMrt(IDirect3DDevice9* device, bool filtered)
+    {
+        auto* real = RealDevice(device);
+        D3DCAPS9 caps{};
+        D3DDEVICE_CREATION_PARAMETERS cp{};
+        IDirect3D9* d3d = nullptr;
+        if (FAILED(real->GetDeviceCaps(&caps)) || caps.NumSimultaneousRTs < 2 ||
+            !(caps.PrimitiveMiscCaps & D3DPMISCCAPS_MRTINDEPENDENTBITDEPTHS) ||
+            FAILED(real->GetCreationParameters(&cp)) || FAILED(real->GetDirect3D(&d3d)) || !d3d)
+            return false;
+        D3DDISPLAYMODE mode{};
+        const bool supported = SUCCEEDED(d3d->GetAdapterDisplayMode(cp.AdapterOrdinal, &mode)) &&
+            SUCCEEDED(d3d->CheckDeviceFormat(cp.AdapterOrdinal, cp.DeviceType, mode.Format,
+                D3DUSAGE_RENDERTARGET | (filtered ? D3DUSAGE_QUERY_FILTER : 0u), D3DRTYPE_TEXTURE, D3DFMT_R16F));
+        d3d->Release();
+        return supported;
+    }
+
     // Private render textures stay outside the game's streaming budget.
     // Publish the texture and its render surface together.
     export bool CreatePassTarget(IDirect3DDevice9* device, UINT width, UINT height,
