@@ -294,6 +294,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     status("draw failed");
 
     ID3DXEffect* effect = R.CloudsEffect;
+    const auto& handles = R.CloudHandles;
     const D3DXMATRIX& viewInv = *(const D3DXMATRIX*)vp->mViewInverseMatrix;
     GtaIV::ExteriorHemisphere hemisphere;
     const bool paraboloid = reflection && reflectionSection == kProfCloudReflectionMap &&
@@ -328,9 +329,9 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         for (auto& vertex : quad.vertices)
             hemisphere.WorldUV(vertex.u, vertex.v);
         const FixedSampler inputs[] = { {R.RayCloudTex, D3DTEXF_LINEAR} };
-        if (SUCCEEDED(effect->SetFloat(effect->GetParameterByName(nullptr, "fRayCloudBrightness"),
+        if (SUCCEEDED(effect->SetFloat(handles.fRayCloudBrightness,
                 R.fVolumetricCloudsReflectionBrightness)) &&
-            DrawFixedSamplerPass<4>(pDevice, effect, effect->GetTechniqueByName("RayCloudComposite"), inputs, quad))
+            DrawFixedSamplerPass<4>(pDevice, effect, handles.techRayCloudComposite, inputs, quad))
         {
             R.carCloudSize = 0;
             status("reused DXR hemisphere");
@@ -340,8 +341,8 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     }
 
     const D3DMATRIX& proj = *(const D3DMATRIX*)vp->mProjectionMatrix;
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fNearPlane"), vp->mNearClip);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fLogDepthRange"), FrameHistory::LogDepthRange(vp->mNearClip, vp->mFarClip));
+    effect->SetFloat(handles.fNearPlane, vp->mNearClip);
+    effect->SetFloat(handles.fLogDepthRange, FrameHistory::LogDepthRange(vp->mNearClip, vp->mFarClip));
 
     // The floating-point exterior sky already carries HDR exposure. Keep
     // the original timecycle units on the other reflection map targets.
@@ -387,9 +388,9 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     const D3DXVECTOR4 worldX(toView[0].x, toView[1].x, toView[2].x, eye[0]);
     const D3DXVECTOR4 worldY(toView[0].y, toView[1].y, toView[2].y, eye[1]);
     const D3DXVECTOR4 worldZ(toView[0].z, toView[1].z, toView[2].z, eye[2]);
-    effect->SetVector(effect->GetParameterByName(nullptr, "vec4WorldX"), &worldX);
-    effect->SetVector(effect->GetParameterByName(nullptr, "vec4WorldY"), &worldY);
-    effect->SetVector(effect->GetParameterByName(nullptr, "vec4WorldZ"), &worldZ);
+    effect->SetVector(handles.vec4WorldX, &worldX);
+    effect->SetVector(handles.vec4WorldY, &worldY);
+    effect->SetVector(handles.vec4WorldZ, &worldZ);
 
     if (!reflection)
         std::memcpy(R.CloudLastSkySun, &sun.x, sizeof(R.CloudLastSkySun));
@@ -424,7 +425,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     // VolumetricCloudsDebug 15: the sun straight overhead, to test the sun's direction.
     if (R.VolumetricCloudsDebug() == 15)
         sun = D3DXVECTOR4(0.0f, 0.0f, 1.0f, 0.0f);
-    effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3SunDir"), &sun.x, 3);
+    effect->SetFloatArray(handles.vec3SunDir, &sun.x, 3);
     float litColour[3], shadeColour[3], sunsetLit[3];
     for (int i = 0; i < 3; ++i)
     {
@@ -456,7 +457,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     {
         const float skyHue[3] = { skyRefRecent ? R.fVolumetricCloudsSkyLight : 0.0f, skyRefRecent ? litSkyHue : 0.0f,
                                   R.fVolumetricCloudsSaturation };
-        effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3SkyHue"), skyHue, 3);
+        effect->SetFloatArray(handles.vec3SkyHue, skyHue, 3);
     }
     auto luminance = [](const float* rgb) {
         return 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
@@ -512,42 +513,42 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             R.bCloudLastMoonlit = moonlit;
         }
     }
-    effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3LitColour"), litColour, 3);
-    effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3ShadeColour"), shadeColour, 3);
-    effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3SunsetColour"), sunsetLit, 3);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fSilver"), inscattering);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fCeiling"), ceiling);
+    effect->SetFloatArray(handles.vec3LitColour, litColour, 3);
+    effect->SetFloatArray(handles.vec3ShadeColour, shadeColour, 3);
+    effect->SetFloatArray(handles.vec3SunsetColour, sunsetLit, 3);
+    effect->SetFloat(handles.fSilver, inscattering);
+    effect->SetFloat(handles.fCeiling, ceiling);
     {
         const float litLuma = luminance(litColour);
         // Under the physical sky twice as bright against it, by its share: matched to its whole dome, a darker
         // blue than the timecycle's teal on screen, the clouds at twice its brightness came out grey on it.
         const float skyMatch = R.fVolumetricCloudsSkyMatch * R.Cloud.skyMatch * (1.0f + pbrShare);
-        effect->SetFloat(effect->GetParameterByName(nullptr, "fSkyMatch"), canReadScene && litLuma > 1e-4f ? skyMatch / litLuma : 0.0f);
+        effect->SetFloat(handles.fSkyMatch, canReadScene && litLuma > 1e-4f ? skyMatch / litLuma : 0.0f);
     }
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fLightStrength"), lightStrength);
+    effect->SetFloat(handles.fLightStrength, lightStrength);
     // How high the sun (or the moon) stands: 0 up to 5 degrees, 1 from 35 up. With it low, the clouds
     // towards it are lit from behind: their bodies darker than the sky, down to 0.3 of their light
     // straight towards it, and the glow of their edges three times as strong. Through the day
     // nothing changes; nor across the sky from a low sun, where the clouds face its light. The
     // least of the light inside them stays: lowered with the sun, it darkened the sides the sun
     // lights too, grey where they should take its colour.
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fMinLight"), R.fVolumetricCloudsMinLight);
+    effect->SetFloat(handles.fMinLight, R.fVolumetricCloudsMinLight);
     {
         // The octaves of the light scattered many times: four at a fifth of the extinction each, or three at half.
         const D3DXVECTOR4 extinction = R.bVolumetricCloudsScatterTail ? D3DXVECTOR4(1.0f, 0.2f, 0.04f, 0.008f) : D3DXVECTOR4(1.0f, 0.5f, 0.25f, 0.0f);
         const D3DXVECTOR4 weight = R.bVolumetricCloudsScatterTail ? D3DXVECTOR4(1.0f, 0.5f, 0.25f, 0.125f) / 1.875f : D3DXVECTOR4(1.0f, 0.5f, 0.25f, 0.0f) / 1.75f;
-        effect->SetVector(effect->GetParameterByName(nullptr, "vec4ScatterExtinction"), &extinction);
-        effect->SetVector(effect->GetParameterByName(nullptr, "vec4ScatterWeight"), &weight);
+        effect->SetVector(handles.vec4ScatterExtinction, &extinction);
+        effect->SetVector(handles.vec4ScatterWeight, &weight);
     }
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fLightJitter"), R.bVolumetricCloudsLightJitter ? 1.0f : 0.0f);
+    effect->SetFloat(handles.fLightJitter, R.bVolumetricCloudsLightJitter ? 1.0f : 0.0f);
     {
         const float lowSun = std::clamp((sun.z - 0.0872f) / (0.5736f - 0.0872f), 0.0f, 1.0f);
         const float day = lowSun * lowSun * (3.0f - 2.0f * lowSun);
-        effect->SetFloat(effect->GetParameterByName(nullptr, "fBacklight"), 0.3f + 0.7f * day);
-        effect->SetFloat(effect->GetParameterByName(nullptr, "fGlowBoost"), 1.0f + 2.0f * (1.0f - day));
+        effect->SetFloat(handles.fBacklight, 0.3f + 0.7f * day);
+        effect->SetFloat(handles.fGlowBoost, 1.0f + 2.0f * (1.0f - day));
     }
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fMottle"), R.fVolumetricCloudsMottle);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fDetailFlow"), R.fVolumetricCloudsDetailFlow);
+    effect->SetFloat(handles.fMottle, R.fVolumetricCloudsMottle);
+    effect->SetFloat(handles.fDetailFlow, R.fVolumetricCloudsDetailFlow);
     // The sun's hue at brightness 1 (Rec. 709 luma), each channel kept within 0 to 2, mixed
     // towards white by VolumetricCloudsSunTint. The moon's is a cool white. With the physical sky,
     // the sunlight that gets through its air to the middle of the layer, by its share.
@@ -569,13 +570,13 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         float tint[3];
         for (int i = 0; i < 3; ++i)
             tint[i] = 1.0f + (hue[i] - 1.0f) * sunTint;
-        effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3SunTint"), tint, 3);
+        effect->SetFloatArray(handles.vec3SunTint, tint, 3);
         // The glow is the sunlight straight through the cloud's edges: it takes the sun's hue
         // whole, gold in the evening, whatever VolumetricCloudsSunTint does to the lit sides.
         float glow[3];
         for (int i = 0; i < 3; ++i)
             glow[i] = litColour[i] * hue[i];
-        effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3GlowColour"), glow, 3);
+        effect->SetFloatArray(handles.vec3GlowColour, glow, 3);
         if (!reflection)
             std::memcpy(R.CloudLastSunHue, hue, sizeof(hue));
     }
@@ -586,10 +587,10 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         const float units = PbrSkySunExposure() * skyExposure;
         const bool tableUsed = !reflection && pbrShare > 0.0f && units > 0.0f && R.SkyViewTex;
         const D3DXVECTOR4 skyTable(tableUsed ? pbrShare : 0.0f, units, 0.0f, 0.0f);
-        effect->SetVector(effect->GetParameterByName(nullptr, "vec4SkyTable"), &skyTable);
+        effect->SetVector(handles.vec4SkyTable, &skyTable);
         const float tableClamp[3] = { clamped ? clamp[0] : 1e6f, clamped ? clamp[1] : 1e6f, clamped ? clamp[2] : 1e6f };
-        effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3SkyTableClamp"), tableClamp, 3);
-        effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3TableSun"), &tableSun.x, 3);
+        effect->SetFloatArray(handles.vec3SkyTableClamp, tableClamp, 3);
+        effect->SetFloatArray(handles.vec3TableSun, &tableSun.x, 3);
         if (!reflection)
         {
             R.CloudLastPbrShare = skyTable.x;
@@ -597,59 +598,59 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         }
     }
     const D3DXVECTOR4 layer(R.Cloud.base, R.Cloud.thickness, 1.0f / R.fCloudShadowsScale, R.Cloud.coverage);
-    effect->SetVector(effect->GetParameterByName(nullptr, "vec4Layer"), &layer);
+    effect->SetVector(handles.vec4Layer, &layer);
     // The detail drifts with the wind too, half as fast, so the billows change as they go.
     const D3DXVECTOR4 wind(R.fCloudWindX, R.fCloudWindY, float(std::fmod(R.fCloudDetailDrift * 0.93, 1.0)),
                            float(std::fmod(R.fCloudDetailDrift * 0.37, 1.0)));
-    effect->SetVector(effect->GetParameterByName(nullptr, "vec4Wind"), &wind);
+    effect->SetVector(handles.vec4Wind, &wind);
     const D3DXVECTOR4 shape(R.fVolumetricCloudsDensity * R.Cloud.density, 1.0f / R.fVolumetricCloudsDetailScale,
                             (std::min)(R.fVolumetricCloudsDetail * R.Cloud.detail, 1.5f),
                             R.fVolumetricCloudsHaze * (1.0f - 0.6f * R.Cloud.stratus));
-    effect->SetVector(effect->GetParameterByName(nullptr, "vec4Shape"), &shape);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fStratus"), R.Cloud.stratus);
+    effect->SetVector(handles.vec4Shape, &shape);
+    effect->SetFloat(handles.fStratus, R.Cloud.stratus);
     // The density's soft compressor, d (1 + k) / (1 + k d), its k from the base to the top: 3 to 12,
     // or 1 to 3 where the weather wants smoky edges.
     {
         const float compress[2] = { 3.0f - 2.0f * R.Cloud.softness, 12.0f - 9.0f * R.Cloud.softness };
-        effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec2Compress"), compress, 2);
+        effect->SetFloatArray(handles.vec2Compress, compress, 2);
     }
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fEvolution"), float(std::fmod(R.fCloudEvolution, 1.0)));
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fTranslucency"), (std::min)(R.fVolumetricCloudsTranslucency * R.Cloud.translucency, 0.9f));
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fLightAbsorption"), R.fVolumetricCloudsAbsorption * R.Cloud.absorption);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fGlow"), R.Cloud.glow);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fSunPower"), R.Cloud.sunPower);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fBaseRound"), R.Cloud.baseRound);
+    effect->SetFloat(handles.fEvolution, float(std::fmod(R.fCloudEvolution, 1.0)));
+    effect->SetFloat(handles.fTranslucency, (std::min)(R.fVolumetricCloudsTranslucency * R.Cloud.translucency, 0.9f));
+    effect->SetFloat(handles.fLightAbsorption, R.fVolumetricCloudsAbsorption * R.Cloud.absorption);
+    effect->SetFloat(handles.fGlow, R.Cloud.glow);
+    effect->SetFloat(handles.fSunPower, R.Cloud.sunPower);
+    effect->SetFloat(handles.fBaseRound, R.Cloud.baseRound);
     // How far the billows are swept along the coarse noise at the tops, in their own size: more
     // in the wind. Up to 3 in a strong wind they drew out into parallel brush strokes.
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fCurl"), std::clamp(0.8f + 0.4f * R.Cloud.wind, 1.0f, 1.8f));
+    effect->SetFloat(handles.fCurl, std::clamp(0.8f + 0.4f * R.Cloud.wind, 1.0f, 1.8f));
     // The wind's shear: a heap's top lies up to 120 m downwind of its base at the weather's
     // wind, at most 200 m; at 200 m, up to 300, the tops trailed off in streaks. The wind carries the map along (0.93, 0.37), so the clouds drift the
     // other way and their tops lean that way.
     {
         const float lean = (std::min)(120.0f * R.Cloud.wind, 200.0f) / R.fCloudShadowsScale;
         const float shear[2] = { 0.9293f * lean, 0.3697f * lean };
-        effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec2Shear"), shear, 2);
+        effect->SetFloatArray(handles.vec2Shear, shear, 2);
     }
     if (multiPass)
     {
-        effect->SetFloat(effect->GetParameterByName(nullptr, "fDebug"), float(R.VolumetricCloudsDebug()));
+        effect->SetFloat(handles.fDebug, float(R.VolumetricCloudsDebug()));
         // The golden ratio shifts the scene march between temporal samples.
-        effect->SetFloat(effect->GetParameterByName(nullptr, "fFrameJitter"), static_cast<float>(std::fmod(FrameHistory::Frame() * 0.6180339887, 1.0)));
-        effect->SetFloat(effect->GetParameterByName(nullptr, "fFrameShift"), 5.588238f * float(FrameHistory::Frame() % 64));
+        effect->SetFloat(handles.fFrameJitter, static_cast<float>(std::fmod(FrameHistory::Frame() * 0.6180339887, 1.0)));
+        effect->SetFloat(handles.fFrameShift, 5.588238f * float(FrameHistory::Frame() % 64));
     }
     // The outline wanders by up to 150 metres.
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fWarp"), 150.0f / R.fCloudShadowsScale);
+    effect->SetFloat(handles.fWarp, 150.0f / R.fCloudShadowsScale);
     // The outline's bulges by billows, VolumetricCloudsLumps either way.
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fLump"), 2.0f * R.fVolumetricCloudsLumps / R.fCloudShadowsScale);
+    effect->SetFloat(handles.fLump, 2.0f * R.fVolumetricCloudsLumps / R.fCloudShadowsScale);
     const D3DXVECTOR4 morph(R.CloudMorphPhase(), R.kCloudMorphReach / R.fCloudShadowsScale, R.kCloudWeatherScale, R.kCloudWeatherReach);
-    effect->SetVector(effect->GetParameterByName(nullptr, "vec4Morph"), &morph);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fEffectPressure"), RenderScale::EffectPressure());
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fMaxDistance"), R.fVolumetricCloudsMaxDistance);
+    effect->SetVector(handles.vec4Morph, &morph);
+    effect->SetFloat(handles.fEffectPressure, RenderScale::EffectPressure());
+    effect->SetFloat(handles.fMaxDistance, R.fVolumetricCloudsMaxDistance);
 
     const float halfWidth = multiPass ? float(clouds.width) : width;
     const float halfHeight = multiPass ? float(clouds.height) : height;
     const float depthTexel[2] = { 1.0f / width, 1.0f / height };
-    effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec2DepthTexel"), depthTexel, 2);
+    effect->SetFloatArray(handles.vec2DepthTexel, depthTexel, 2);
 
     // The fourth components carry camera motion and the wrapped coverage offset in metres.
     const bool history = multiPass && FrameHistory::CanReproject(R.nCloudAccumFrame);
@@ -660,13 +661,13 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         const D3DXVECTOR4 prevX(m._11, m._21, m._31, worldX.w - R.cloudHistoryEye[0] + drift(wind.x - R.cloudHistoryWind[0]));
         const D3DXVECTOR4 prevY(m._12, m._22, m._32, worldY.w - R.cloudHistoryEye[1] + drift(wind.y - R.cloudHistoryWind[1]));
         const D3DXVECTOR4 prevW(m._14, m._24, m._34, worldZ.w - R.cloudHistoryEye[2]);
-        effect->SetVector(effect->GetParameterByName(nullptr, "vec4PrevX"), &prevX);
-        effect->SetVector(effect->GetParameterByName(nullptr, "vec4PrevY"), &prevY);
-        effect->SetVector(effect->GetParameterByName(nullptr, "vec4PrevW"), &prevW);
+        effect->SetVector(handles.vec4PrevX, &prevX);
+        effect->SetVector(handles.vec4PrevY, &prevY);
+        effect->SetVector(handles.vec4PrevW, &prevW);
         // A sixth of each frame: with the march's offset moving on every frame, its noise
         // averages out over about a dozen frames.
         const float historyInfo[] = { 0.15f, 1.0f / halfWidth, 1.0f / halfHeight };
-        effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3History"), historyInfo, 3);
+        effect->SetFloatArray(handles.vec3History, historyInfo, 3);
     }
 
     // Clouds.fx only declares fixed sampler registers. All passes share
@@ -687,11 +688,11 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     auto& [previousClouds, sums, geometry, lit] = clouds.targets;
     auto& output = history ? sums : lit;
     GtaIV::RayCloudUpdate update{};
-    auto bindTextures = [&](IDirect3DSurface9* target, bool marching, bool rayMarch)
+    auto bindTextures = [&](D3DXHANDLE technique)
     {
         // Bind just the inputs read by this entry point in Clouds.fx. Each
         // intermediate is written before its first read in this sequence.
-        if (reflectionHalf)
+        if (technique == handles.techCloudsUpscale)
             return SetTextureBoth(pDevice, 4, reflectionHalf);
         auto depth = [&] { return SetTextureBoth(pDevice, 0, reflection ? nullptr : R.mDepthRT->mD3DTexture); };
         auto noise = [&] { return SetTextureBoth(pDevice, 1, coverage) && SetTextureBoth(pDevice, 2, detail); };
@@ -700,38 +701,36 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             const bool recent = R.nCloudSkyRefFrame && FrameHistory::Frame() - R.nCloudSkyRefFrame <= 2;
             return SetTextureBoth(pDevice, 7, recent && R.CloudSkyRefTex ? R.CloudSkyRefTex->mD3DTexture : nullptr);
         };
-        if (!multiPass) // Full-size fallback or native reflections. Only planar rays sample depth.
-            return (paraboloid || depth()) && noise() && brightness();
-        if (target == R.CloudSkyRefSurf)
+        if (technique == handles.techClouds || technique == handles.techRayClouds)
+            return (technique == handles.techRayClouds || depth()) && noise() && brightness();
+        if (technique == handles.techCloudsSkyRef)
             return depth() && SetTextureBoth(pDevice, 6, sceneBase) && sky();
-        if (target == R.RayCloudSurf)
-        {
-            if (!R.fineReflections) return noise() && brightness();
+        if (technique == handles.techCloudsMarch || technique == handles.techRayCloudMarch)
+            return (technique == handles.techRayCloudMarch || depth()) && noise();
+        if (technique == handles.techCloudsLight || technique == handles.techRayCloudLight)
             return SetTextureBoth(pDevice, 2, detail) && brightness() && sky() &&
-                SetTextureBoth(pDevice, 8, sums.texture) && SetTextureBoth(pDevice, 9, geometry.texture);
-        }
-        if (marching)
-            return (rayMarch || depth()) && noise();
-        if (target == lit.surface)
-            return SetTextureBoth(pDevice, 2, detail) && SetTextureBoth(pDevice, 6, sceneBase) && brightness() &&
-                SetTextureBoth(pDevice, 8, sums.texture) && SetTextureBoth(pDevice, 9, geometry.texture) && sky();
-        if (history && target == sums.surface)
+                SetTextureBoth(pDevice, 8, sums.texture) && SetTextureBoth(pDevice, 9, geometry.texture) &&
+                (technique == handles.techRayCloudLight || SetTextureBoth(pDevice, 6, sceneBase));
+        if (technique == handles.techCloudsResolve)
             return SetTextureBoth(pDevice, 3, lit.texture) && SetTextureBoth(pDevice, 4, previousClouds.texture) &&
                 SetTextureBoth(pDevice, 9, geometry.texture);
-        return target == sceneSurface && depth() && SetTextureBoth(pDevice, 5, output.texture);
+        return technique == handles.techCloudsComposite && depth() && SetTextureBoth(pDevice, 5, output.texture);
     };
     // The passes are timed apart only in the scene's clouds, not in the reflection map's.
-    auto drawPass = [&](const char* techniqueName, IDirect3DSurface9* target, float w, float h, bool blend, int profile,
-                        bool projectHemisphere = false, IDirect3DSurface9* second = nullptr, bool rayMarch = false)
+    const auto directClouds = paraboloid ? handles.techRayClouds : handles.techClouds;
+    auto drawPass = [&](D3DXHANDLE technique, IDirect3DSurface9* target, float w, float h, bool blend, int profile)
     {
-        const bool rayTarget = target && target == R.RayCloudSurf;
+        if (!technique || !target) return false;
+        const bool rayTarget = target == R.RayCloudSurf;
+        const bool projectHemisphere = paraboloid && technique == handles.techRayClouds;
+        const bool marching = technique == handles.techCloudsMarch || technique == handles.techRayCloudMarch;
         const float x0 = target == sceneSurface ? originX : rayTarget ? float(update.x) : 0.f;
         const float y0 = target == sceneSurface ? originY : rayTarget ? float(update.y) : 0.f;
         // The light pass sampled the scene. Unbind it before compositing.
         if (target == sceneSurface && multiPass && !SetTextureBoth(pDevice, 6, nullptr))
             return false;
         if (FAILED(real->SetRenderTarget(0, target)) ||
-            (second && FAILED(real->SetRenderTarget(1, second))))
+            (marching && (!geometry.surface || FAILED(real->SetRenderTarget(1, geometry.surface)))))
             return false;
         D3DVIEWPORT9 viewport = { DWORD(x0), DWORD(y0), DWORD(w), DWORD(h), 0.0f, 1.0f };
         if (FAILED(real->SetViewport(&viewport)))
@@ -741,12 +740,13 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             return false;
         // Only screen-space marches, lighting, resolve and composite reconstruct
         // a view ray from VPOS. The sky reference has its own projection.
-        if (!projectHemisphere && !rayTarget && !rayMarch && !reflectionHalf && target != R.CloudSkyRefSurf)
+        if (technique == handles.techClouds || technique == handles.techCloudsMarch ||
+            technique == handles.techCloudsLight || technique == handles.techCloudsResolve || technique == handles.techCloudsComposite)
         {
             D3DXVECTOR4 info = ProjInfo(proj, w, h);
             info.z -= x0 * info.x;
             info.w -= y0 * info.y;
-            if (FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4ProjInfo"), &info)))
+            if (FAILED(effect->SetVector(handles.vec4ProjInfo, &info)))
                 return false;
         }
         ScreenQuad screenQuad = ScreenQuad::Rect(x0, y0, w, h, quadZ);
@@ -754,7 +754,6 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         // texture in its original target coordinates, with the sky depth test.
         if (projectHemisphere)
         {
-            techniqueName = "RayClouds";
             for (auto& vertex : screenQuad.vertices)
                 hemisphere.WorldUV(vertex.u, vertex.v);
         }
@@ -767,15 +766,13 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             }
         }
         UINT passes = 0;
-        // By handle: the effect is large address aware, a name would be taken for one.
-        const auto technique = effect->GetTechniqueByName(techniqueName);
-        if (!technique || FAILED(effect->SetTechnique(technique)) ||
+        if (FAILED(effect->SetTechnique(technique)) ||
             FAILED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
             return false;
         bool drawn = false;
         if (passes && SUCCEEDED(effect->BeginPass(0)))
         {
-            if (SUCCEEDED(effect->CommitChanges()) && bindTextures(target, second != nullptr, rayMarch) &&
+            if (SUCCEEDED(effect->CommitChanges()) && bindTextures(technique) &&
                 BindEffectConstantsOnly(pDevice, effect))
             {
                 ProfilerScope timedPass(pDevice, reflection ? -1 : profile);
@@ -783,9 +780,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             }
             if (FAILED(effect->EndPass())) drawn = false;
         }
-        if (FAILED(effect->End()) || !drawn)
-            return false;
-        return true;
+        return SUCCEEDED(effect->End()) && drawn;
     };
 
     if (multiPass)
@@ -797,9 +792,9 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             // measurement 30 times. Write (1 - 0.9^30) of it directly.
             const float weight = skyRefRecent ? 0.1f : 0.95760884f;
             const D3DXVECTOR4 skyRefProj = ProjInfo(proj, 1.0f, 1.0f);
-            effect->SetVector(effect->GetParameterByName(nullptr, "vec4SkyRefProj"), &skyRefProj);
-            effect->SetFloat(effect->GetParameterByName(nullptr, "fSkyRefWeight"), weight);
-            R.nCloudSkyRefFrame = drawPass("CloudsSkyRef", R.CloudSkyRefSurf, 1.0f, 1.0f, skyRefRecent, kProfCloudsSkyRef)
+            effect->SetVector(handles.vec4SkyRefProj, &skyRefProj);
+            effect->SetFloat(handles.fSkyRefWeight, weight);
+            R.nCloudSkyRefFrame = drawPass(handles.techCloudsSkyRef, R.CloudSkyRefSurf, 1.0f, 1.0f, skyRefRecent, kProfCloudsSkyRef)
                 ? FrameHistory::Frame() : 0;
         }
         // SSR resolves before the next fog pass. Store the upper hemisphere
@@ -815,7 +810,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
                 if (!update.width || !update.height) return false;
                 ProfilerScope timedRay(pDevice, kProfCloudsDXR);
                 if (!R.fineReflections)
-                    return drawPass("RayClouds", R.RayCloudSurf, extent, extent, false, -1);
+                    return drawPass(handles.techRayClouds, R.RayCloudSurf, extent, extent, false, -1);
 
                 // Scene history lives in previousClouds. The scene march below
                 // overwrites both scratch targets before reading them again.
@@ -823,18 +818,18 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
                 const D3DXVECTOR4 rect(update.x / size, update.y / size, extent / size, extent / size);
                 const D3DXVECTOR4 scratch(update.width / halfWidth, update.height / halfHeight,
                     0.5f / halfWidth, 0.5f / halfHeight);
-                if (FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4RayRect"), &rect)) ||
-                    FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4RaySums"), &scratch)))
+                if (FAILED(effect->SetVector(handles.vec4RayRect, &rect)) ||
+                    FAILED(effect->SetVector(handles.vec4RaySums, &scratch)))
                     return false;
-                const bool marched = drawPass("RayCloudMarch", sums.surface, float(update.width), float(update.height),
-                    false, -1, false, geometry.surface, true);
+                const bool marched = drawPass(handles.techRayCloudMarch, sums.surface, float(update.width), float(update.height),
+                    false, -1);
                 if (FAILED(real->SetRenderTarget(1, nullptr)) || !marched) return false;
                 auto filter = [&](D3DTEXTUREFILTERTYPE mode) {
                     return !update.Upscale() || (SetDataSamplerStates(pDevice, 8, mode) &&
                         SetDataSamplerStates(pDevice, 9, mode));
                 };
                 const bool drawn = filter(D3DTEXF_LINEAR) &&
-                    drawPass("RayCloudLight", R.RayCloudSurf, extent, extent, false, -1);
+                    drawPass(handles.techRayCloudLight, R.RayCloudSurf, extent, extent, false, -1);
                 const bool unbound = SetTextureBoth(pDevice, 8, nullptr) && SetTextureBoth(pDevice, 9, nullptr);
                 return filter(D3DTEXF_POINT) && unbound && drawn;
             };
@@ -846,14 +841,14 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             }
         }
         // The march into its two targets, then its light into the half size clouds.
-        const bool marched = drawPass("CloudsMarch", sums.surface, halfWidth, halfHeight, false, kProfCloudsMarch, false, geometry.surface);
+        const bool marched = drawPass(handles.techCloudsMarch, sums.surface, halfWidth, halfHeight, false, kProfCloudsMarch);
         const bool detached = SUCCEEDED(real->SetRenderTarget(1, nullptr));
         // Without history the resolve would just copy the light pass.
         if (marched && detached &&
-            drawPass("CloudsLight", lit.surface, halfWidth, halfHeight, false, kProfCloudsLight) &&
+            drawPass(handles.techCloudsLight, lit.surface, halfWidth, halfHeight, false, kProfCloudsLight) &&
             (!history || (SetTextureBoth(pDevice, 8, nullptr) &&
-                drawPass("CloudsResolve", sums.surface, halfWidth, halfHeight, false, kProfCloudsResolve))) &&
-            drawPass("CloudsComposite", sceneSurface, width, height, true, kProfCloudsComposite))
+                drawPass(handles.techCloudsResolve, sums.surface, halfWidth, halfHeight, false, kProfCloudsResolve))) &&
+            drawPass(handles.techCloudsComposite, sceneSurface, width, height, true, kProfCloudsComposite))
         {
             status("drawn");
             std::swap(previousClouds, output);
@@ -871,18 +866,18 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     {
         // Depth-test the upscaled result against the reflection at its original size.
         const bool drawn = SUCCEEDED(real->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE)) &&
-            drawPass("Clouds", halfTarget->surf, float(halfTarget->width), float(halfTarget->height), false, kProfCloudsMarch, paraboloid);
+            drawPass(directClouds, halfTarget->surf, float(halfTarget->width), float(halfTarget->height), false, kProfCloudsMarch);
         if (drawn && SUCCEEDED(real->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE)))
         {
             reflectionHalf = halfTarget->tex;
-            if (drawPass("CloudsUpscale", sceneSurface, width, height, true, kProfCloudsComposite))
+            if (drawPass(handles.techCloudsUpscale, sceneSurface, width, height, true, kProfCloudsComposite))
             {
                 status("drawn at half resolution");
                 if (paraboloid) R.carCloudSize = halfTarget->width;
             }
         }
     }
-    else if (drawPass("Clouds", sceneSurface, width, height, true, kProfCloudsMarch, paraboloid))
+    else if (drawPass(directClouds, sceneSurface, width, height, true, kProfCloudsMarch))
     {
         status("drawn at full resolution");
         if (paraboloid) R.carCloudSize = UINT(width);

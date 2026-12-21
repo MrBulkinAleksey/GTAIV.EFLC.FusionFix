@@ -710,6 +710,21 @@ public:
     static constexpr float kCloudWeatherScale = 0.08f;
     void UpdateCloudLayer(double seconds);
     ID3DXEffect* CloudsEffect = nullptr;
+    struct
+    {
+        D3DXHANDLE fRayCloudBrightness, fNearPlane, fLogDepthRange, vec4WorldX, vec4WorldY, vec4WorldZ;
+        D3DXHANDLE vec3SunDir, vec3SkyHue, vec3LitColour, vec3ShadeColour, vec3SunsetColour, fSilver;
+        D3DXHANDLE fCeiling, fSkyMatch, fLightStrength, fMinLight, vec4ScatterExtinction, vec4ScatterWeight;
+        D3DXHANDLE fLightJitter, fBacklight, fGlowBoost, fMottle, fDetailFlow, vec3SunTint, vec3GlowColour;
+        D3DXHANDLE vec4SkyTable, vec3SkyTableClamp, vec3TableSun, vec4Layer, vec4Wind, vec4Shape, fStratus;
+        D3DXHANDLE vec2Compress, fEvolution, fTranslucency, fLightAbsorption, fGlow, fSunPower, fBaseRound;
+        D3DXHANDLE fCurl, vec2Shear, fDebug, fFrameJitter, fFrameShift, fWarp, fLump, vec4Morph;
+        D3DXHANDLE fEffectPressure, fMaxDistance, vec2DepthTexel, vec4PrevX, vec4PrevY, vec4PrevW;
+        D3DXHANDLE vec3History, vec4ProjInfo, vec4SkyRefProj, fSkyRefWeight, vec4RayRect, vec4RaySums;
+        D3DXHANDLE techClouds, techRayClouds, techRayCloudMarch, techRayCloudLight, techCloudsMarch;
+        D3DXHANDLE techCloudsLight, techCloudsResolve, techCloudsSkyRef, techRayCloudComposite;
+        D3DXHANDLE techCloudsUpscale, techCloudsComposite;
+    } CloudHandles = {};
     // Wet ground in the rain (WetGround.fx, RenderWetGround): copies of _DEFERRED_GBUFFER_0_ to _2_,
     // made afresh at the G-buffer's size and format whenever those change, which the pass reads
     // while it writes the G-buffer.
@@ -1856,6 +1871,81 @@ public:
         {
             cloudsEffectTried = true;
             hrCloudsEffect = loadEffect(CloudsEffect, IDR_CLOUDS_FX, "Clouds");
+            if (CloudsEffect)
+            {
+                auto& h = CloudHandles;
+                const auto parameter = [&](const char* name) { return CloudsEffect->GetParameterByName(nullptr, name); };
+                h.fRayCloudBrightness = parameter("fRayCloudBrightness");
+                h.fNearPlane = parameter("fNearPlane");
+                h.fLogDepthRange = parameter("fLogDepthRange");
+                h.vec4WorldX = parameter("vec4WorldX");
+                h.vec4WorldY = parameter("vec4WorldY");
+                h.vec4WorldZ = parameter("vec4WorldZ");
+                h.vec3SunDir = parameter("vec3SunDir");
+                h.vec3SkyHue = parameter("vec3SkyHue");
+                h.vec3LitColour = parameter("vec3LitColour");
+                h.vec3ShadeColour = parameter("vec3ShadeColour");
+                h.vec3SunsetColour = parameter("vec3SunsetColour");
+                h.fSilver = parameter("fSilver");
+                h.fCeiling = parameter("fCeiling");
+                h.fSkyMatch = parameter("fSkyMatch");
+                h.fLightStrength = parameter("fLightStrength");
+                h.fMinLight = parameter("fMinLight");
+                h.vec4ScatterExtinction = parameter("vec4ScatterExtinction");
+                h.vec4ScatterWeight = parameter("vec4ScatterWeight");
+                h.fLightJitter = parameter("fLightJitter");
+                h.fBacklight = parameter("fBacklight");
+                h.fGlowBoost = parameter("fGlowBoost");
+                h.fMottle = parameter("fMottle");
+                h.fDetailFlow = parameter("fDetailFlow");
+                h.vec3SunTint = parameter("vec3SunTint");
+                h.vec3GlowColour = parameter("vec3GlowColour");
+                h.vec4SkyTable = parameter("vec4SkyTable");
+                h.vec3SkyTableClamp = parameter("vec3SkyTableClamp");
+                h.vec3TableSun = parameter("vec3TableSun");
+                h.vec4Layer = parameter("vec4Layer");
+                h.vec4Wind = parameter("vec4Wind");
+                h.vec4Shape = parameter("vec4Shape");
+                h.fStratus = parameter("fStratus");
+                h.vec2Compress = parameter("vec2Compress");
+                h.fEvolution = parameter("fEvolution");
+                h.fTranslucency = parameter("fTranslucency");
+                h.fLightAbsorption = parameter("fLightAbsorption");
+                h.fGlow = parameter("fGlow");
+                h.fSunPower = parameter("fSunPower");
+                h.fBaseRound = parameter("fBaseRound");
+                h.fCurl = parameter("fCurl");
+                h.vec2Shear = parameter("vec2Shear");
+                h.fDebug = parameter("fDebug");
+                h.fFrameJitter = parameter("fFrameJitter");
+                h.fFrameShift = parameter("fFrameShift");
+                h.fWarp = parameter("fWarp");
+                h.fLump = parameter("fLump");
+                h.vec4Morph = parameter("vec4Morph");
+                h.fEffectPressure = parameter("fEffectPressure");
+                h.fMaxDistance = parameter("fMaxDistance");
+                h.vec2DepthTexel = parameter("vec2DepthTexel");
+                h.vec4PrevX = parameter("vec4PrevX");
+                h.vec4PrevY = parameter("vec4PrevY");
+                h.vec4PrevW = parameter("vec4PrevW");
+                h.vec3History = parameter("vec3History");
+                h.vec4ProjInfo = parameter("vec4ProjInfo");
+                h.vec4SkyRefProj = parameter("vec4SkyRefProj");
+                h.fSkyRefWeight = parameter("fSkyRefWeight");
+                h.vec4RayRect = parameter("vec4RayRect");
+                h.vec4RaySums = parameter("vec4RaySums");
+                h.techClouds = CloudsEffect->GetTechniqueByName("Clouds");
+                h.techRayClouds = CloudsEffect->GetTechniqueByName("RayClouds");
+                h.techRayCloudMarch = CloudsEffect->GetTechniqueByName("RayCloudMarch");
+                h.techRayCloudLight = CloudsEffect->GetTechniqueByName("RayCloudLight");
+                h.techCloudsMarch = CloudsEffect->GetTechniqueByName("CloudsMarch");
+                h.techCloudsLight = CloudsEffect->GetTechniqueByName("CloudsLight");
+                h.techCloudsResolve = CloudsEffect->GetTechniqueByName("CloudsResolve");
+                h.techCloudsSkyRef = CloudsEffect->GetTechniqueByName("CloudsSkyRef");
+                h.techRayCloudComposite = CloudsEffect->GetTechniqueByName("RayCloudComposite");
+                h.techCloudsUpscale = CloudsEffect->GetTechniqueByName("CloudsUpscale");
+                h.techCloudsComposite = CloudsEffect->GetTechniqueByName("CloudsComposite");
+            }
         }
 
         // Like the clouds': without it the sky keeps the timecycle's gradient.
