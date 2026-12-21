@@ -393,6 +393,9 @@ float4 PS_SteadyDepth(float2 uv : TEXCOORD0) : COLOR0
     };
 
     float now = tex2Dlod(SteadyNowTex, float4(uv, 0.0, 0.0)).r;
+    [branch] if (gSteadyBlend.w <= 0.0)
+        return float4(now, 0.0, 0.0, 1.0);
+
     float nearest = now;
     float farthest = now;
     float2 nearestOffset = 0.0;
@@ -410,7 +413,7 @@ float4 PS_SteadyDepth(float2 uv : TEXCOORD0) : COLOR0
     }
 
     // Flat surfaces barely move with the jitter
-    if (gSteadyBlend.w <= 0.0 || farthest - nearest <= gSteadyEdge.x)
+    if (farthest - nearest <= gSteadyEdge.x)
         return float4(now, 0.0, 0.0, 1.0);
 
     float2 motion = tex2Dlod(SteadyMotionTex, float4(uv + nearestOffset * gSteadyTexel.xy, 0.0, 0.0)).xy;

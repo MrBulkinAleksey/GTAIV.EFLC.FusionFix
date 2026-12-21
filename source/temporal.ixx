@@ -2,6 +2,7 @@ module;
 
 #include <common.hxx>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <raytracing_scene_protocol.hpp>
 #include "FusionLog.hpp"
@@ -107,6 +108,14 @@ namespace TemporalMath
             return r;
         }
 
+        bool FitsShader() const
+        {
+            for (const auto& row : m)
+                for (double value : row)
+                    if (!(std::abs(value) <= (std::numeric_limits<float>::max)())) return false;
+            return true;
+        }
+
         bool TryInverse(Matrix& r) const
         {
             // Gauss-Jordan with partial pivoting
@@ -140,7 +149,7 @@ namespace TemporalMath
                     }
                 }
             }
-            return true;
+            return r.FitsShader();
         }
     };
 }
@@ -175,6 +184,7 @@ export namespace TemporalAA
         float JitterPixels[2]{};                // how far the rendered content moved, in pixels (y down)
         float Near = 0.0f;
         float Far = 0.0f;
+        float LogDepthRange = 0.0f;
         float FovY = 0.0f;                      // radians
         int32_t Width = 0;
         int32_t Height = 0;
@@ -569,6 +579,8 @@ public:
         if (RenderScale::IsActive())
         {
             auto scale = RenderScale::GetScale();
+            if (!(scale > 0.0f) || !std::isfinite(scale))
+                return hbSetCameraPerspective.fun(_this, edx, viewport, fov, aspect, nearClip, farClip);
             phases = std::max(phases, static_cast<uint32_t>(std::ceil(8.0f / (scale * scale))));
         }
         // One step of the sequence per game frame. A counter of the calls advanced twice per frame (both camera
@@ -586,6 +598,8 @@ public:
         auto shiftY = viewport->field_2DC;
         auto width = static_cast<float>(RenderScale::ToRenderWidth(static_cast<uint32_t>(viewport->mWidth)));
         auto height = static_cast<float>(RenderScale::ToRenderHeight(static_cast<uint32_t>(viewport->mHeight)));
+        if (!width || !height || !std::isfinite(shiftX) || !std::isfinite(shiftY))
+            return hbSetCameraPerspective.fun(_this, edx, viewport, fov, aspect, nearClip, farClip);
         viewport->field_2D8 = shiftX - 2.0f * jitterX / width;
         viewport->field_2DC = shiftY + 2.0f * jitterY / height;
         hbSetCameraPerspective.fun(_this, edx, viewport, fov, aspect, nearClip, farClip);
@@ -698,7 +712,12 @@ public:
         camera.Height = static_cast<int32_t>(RenderScale::ToRenderHeight(static_cast<uint32_t>(viewport->mHeight)));
         camera.Near = viewport->mNearClip;
         camera.Far = viewport->mFarClip;
+        if (camera.Near > 0.0f && camera.Far > camera.Near && std::isfinite(camera.Far))
+            camera.LogDepthRange = std::log2(camera.Far / camera.Near);
         camera.FovY = viewport->mFov * 0.017453292f;
+        const double verticalScale = std::abs(camera.Projection.m[1][1]);
+        if (!(camera.FovY > 0.0f && camera.FovY < 3.14159265f) && verticalScale > 1e-8)
+            camera.FovY = static_cast<float>(2.0 * std::atan(1.0 / verticalScale));
 
         if (viewport->mIsPerspective)
         {
@@ -712,9 +731,11 @@ public:
         camera.JitterPixels[1] = camera.JitterNdc[1] * 0.5f * static_cast<float>(camera.Height);
         camera.ViewProjectionNoJitter = camera.View * camera.ProjectionNoJitter;
         camera.Valid = viewport->mIsPerspective && camera.Width > 0 && camera.Height > 0 &&
-            camera.Near > 0.0f && camera.Far > camera.Near && std::isfinite(camera.Far) &&
-            std::abs(camera.Projection.m[0][0]) > 1e-8 && std::abs(camera.Projection.m[1][1]) > 1e-8 &&
-            camera.View.TryInverse(camera.InverseView);
+            camera.LogDepthRange > 0.0f && std::isfinite(camera.LogDepthRange) && std::isfinite(1.0f / camera.Near) &&
+            camera.FovY > 0.0f && camera.FovY < 3.14159265f &&
+            std::isfinite(camera.JitterPixels[0]) && std::isfinite(camera.JitterPixels[1]) &&
+            std::abs(camera.Projection.m[0][0]) > 1e-8 && verticalScale > 1e-8 &&
+            camera.Projection.FitsShader() && camera.ViewProjectionNoJitter.FitsShader() && camera.View.TryInverse(camera.InverseView);
         camera.Cut = camera.Valid && IsCameraCut();
 
         Upscaler::Update();
@@ -722,7 +743,7 @@ public:
         const bool local = mode == Mode::Off || mode == Mode::TAA;
         NativeRayTracing = camera.Valid && local && !RenderScale::IsActive() && Upscaler::IsAvailable(Upscaler::Backend::Native) &&
             Upscaler::RayTracingRequested && Upscaler::RayTracingRequested();
-        if (local && !NativeRayTracing && PublishedRT)
+        if ((!camera.Valid || (local && !NativeRayTracing)) && PublishedRT)
             ClearRayTracing();
         BeginCapture();
     }
@@ -1431,7 +1452,12 @@ public:
         const auto& previous = MotionCamera();
 
         // current view space -> previous clip space, without jitter
-        const auto reproject = camera.InverseView * previous.ViewProjectionNoJitter;
+        const auto reproject = camera.Cut ? camera.ProjectionNoJitter : camera.InverseView * previous.ViewProjectionNoJitter;
+        if (!reproject.FitsShader())
+        {
+            motionSurface->Release();
+            return false;
+        }
 
         float constants[7 * 4]{};
         constants[0] = static_cast<float>(1.0 / camera.Projection.m[0][0]);
@@ -1441,7 +1467,7 @@ public:
         constants[4] = camera.JitterNdc[0];
         constants[5] = camera.JitterNdc[1];
         constants[6] = camera.Near;
-        constants[7] = std::log2(camera.Far / camera.Near);
+        constants[7] = camera.LogDepthRange;
         reproject.To(&constants[8]);
         constants[24] = camera.Far / (camera.Far - camera.Near);
 
@@ -1543,7 +1569,7 @@ public:
         float depthParams[4] =
         {
             1.0f / camera.Near,
-            1.0f / std::log2(camera.Far / camera.Near),
+            1.0f / camera.LogDepthRange,
             fObjectDepthBias,
             0.0f,
         };
@@ -2075,7 +2101,7 @@ public:
             return;
         auto device = RealDevice();
         auto depthRT = rage::grcTextureFactoryPC::GetRTByName("_DEFERRED_GBUFFER_3_");
-        if (!device || !depthRT || !depthRT->mD3DTexture || CurrentCamera.Near <= 0.0f || CurrentCamera.Far <= CurrentCamera.Near)
+        if (!device || !depthRT || !depthRT->mD3DTexture)
             return;
 
         auto previousIndex = SteadyIndex;
@@ -2089,7 +2115,7 @@ public:
         auto width = static_cast<float>(HistoryWidth);
         auto height = static_cast<float>(HistoryHeight);
         // A neighbourhood more than 2% of the distance deep is an edge
-        auto edge = std::log2(1.02f) / std::log2(CurrentCamera.Far / CurrentCamera.Near);
+        auto edge = std::log2(1.02f) / CurrentCamera.LogDepthRange;
         float constants[3 * 4] =
         {
             1.0f / width, 1.0f / height, width, height,
@@ -2280,6 +2306,7 @@ public:
             for (int axis = 0; axis < 3; ++axis)
                 toWorld.m[3][axis] = world.m[3][axis];
             const auto relativeToPrevious = toWorld * previous.ViewProjectionNoJitter;
+            if (!relativeToPrevious.FitsShader()) return false;
             for (int row = 0; row < 4; ++row)
             {
                 for (int col = 0; col < 4; ++col)

@@ -116,7 +116,7 @@ export namespace FrameHistory
     {
         const auto& current = TemporalAA::CurrentCamera;
         const auto& previous = TemporalAA::PreviousCamera;
-        if (!current.Valid || !previous.Valid)
+        if (!current.Valid || !previous.Valid || current.Cut)
             return {};
         // Each frame has its own pixel size under dynamic resolution.
         return { (previous.JitterNdc[0] - current.JitterNdc[0]) * -0.5f,
