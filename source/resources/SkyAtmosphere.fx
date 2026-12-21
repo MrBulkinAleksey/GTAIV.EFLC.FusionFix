@@ -117,7 +117,11 @@ void TransmittanceParams(float2 uv, out float r, out float mu)
 // Sunlight reaching a point r from the centre with the sun at cosine mu from its zenith: none in the planet's shadow.
 float3 SunTransmittance(float r, float mu)
 {
-    if (RaySphere(r, mu, GROUND_RADIUS) > 0.0)
+    // Only the existence of a forward ground hit matters. Avoid solving
+    // both roots at every integration step.
+    const float b = r * mu;
+    const float gap = (r - GROUND_RADIUS) * (r + GROUND_RADIUS);
+    if (gap < 0.0 || (b < 0.0 && b * b >= gap))
         return 0.0;
     // Half a texel in from the edges: the table's corners hold its extremes.
     const float2 uv = TransmittanceUV(r, mu);
@@ -152,6 +156,13 @@ float2 TexelToUnit(float2 uv, float2 size)
     return (uv - 0.5 / size) / (1.0 - 1.0 / size);
 }
 
+// Compute height without subtracting nearly equal planet-sized distances.
+float RayHeight(float r, float mu, float t)
+{
+    const float delta = (r - GROUND_RADIUS) * (r + GROUND_RADIUS) + t * (t + 2.0 * r * mu);
+    return delta / (sqrt(max(0.0, GROUND_RADIUS * GROUND_RADIUS + delta)) + GROUND_RADIUS);
+}
+
 float4 Transmittance_PS(float2 uv : TEXCOORD0) : COLOR0
 {
     float r, mu;
@@ -163,81 +174,85 @@ float4 Transmittance_PS(float2 uv : TEXCOORD0) : COLOR0
     for (int i = 0; i < TRANSMITTANCE_STEPS; ++i)
     {
         const float t = (i + 0.5) * dt;
-        const float delta = (r - GROUND_RADIUS) * (r + GROUND_RADIUS) + t * (t + 2.0 * r * mu);
-        const float height = delta / (sqrt(max(0.0, GROUND_RADIUS * GROUND_RADIUS + delta)) + GROUND_RADIUS);
-        depth += SampleMedium(height).extinction * dt;
+        depth += SampleMedium(RayHeight(r, mu, t)).extinction * dt;
     }
     return float4(exp(-depth), 1.0);
 }
 
-// The light scattered more than once (Hillaire's Psi_ms): the second order from 64 directions around a point lit
-// by the sun, summed as a series of ever higher orders, each the share f_ms of the one before.
+// Midpoints of the eight equal azimuth intervals form four mirrored
+// pairs about the sun's vertical plane. Each pair has identical incident
+// light. All eight rays also share one height and optical depth per step.
+float3 RingSunlight(float r, float4 sunUp)
+{
+    return 0.25 * (SunTransmittance(r, sunUp.x) + SunTransmittance(r, sunUp.y) +
+                   SunTransmittance(r, sunUp.z) + SunTransmittance(r, sunUp.w));
+}
+
+float3 GroundSunlight(float sunUp)
+{
+    return SunTransmittance(GROUND_RADIUS, sunUp) * saturate(sunUp);
+}
+
+// Hillaire's Psi_ms, integrated over 8 rings of 8 directions.
 float4 MultiScatter_PS(float2 texel : TEXCOORD0) : COLOR0
 {
     const float2 uv = saturate(TexelToUnit(texel, MULTISCATTER_SIZE));
     const float sunMu = uv.x * 2.0 - 1.0;
-    const float r = GROUND_RADIUS + saturate(uv.y) * (TOP_RADIUS - GROUND_RADIUS) + 0.01;
-    const float3 sun = float3(sqrt(saturate(1.0 - sunMu * sunMu)), 0.0, sunMu);
+    const float sunHorizontal = sqrt(saturate(1.0 - sunMu * sunMu));
+    // Keep the bottom row clear of ground self-intersection and the top
+    // row inside the atmosphere, including for downward integration.
+    const float r = GROUND_RADIUS + max(uv.y * (TOP_RADIUS - GROUND_RADIUS), 0.01);
+    const float4 azimuthCos = float4(0.92387953, 0.38268343, -0.38268343, -0.92387953);
     float3 second = 0.0;
     float3 share = 0.0;
     [loop]
-    for (int j = 0; j < 8; ++j)
+    for (float j = 0.0; j < 8.0; j += 1.0)
     {
+        const float mu = 1.0 - (j + 0.5) / 4.0;
+        const float tangent = sqrt(saturate(1.0 - mu * mu));
+        const float4 sunDot = mu * sunMu + tangent * sunHorizontal * azimuthCos;
+        const float ground = RaySphere(r, mu, GROUND_RADIUS);
+        const float tMax = ground > 0.0 ? ground : max(RaySphere(r, mu, TOP_RADIUS), 0.0);
+        const float dt = tMax / MULTISCATTER_STEPS;
+        float3 throughput = 1.0;
+        float3 light = 0.0;
+        float3 scatter = 0.0;
         [loop]
-        for (int k = 0; k < 8; ++k)
+        for (float i = 0.0; i < MULTISCATTER_STEPS; i += 1.0)
         {
-            // Evenly over the sphere: equal steps of cos(theta) and of phi.
-            const float cosTheta = 1.0 - (j + 0.5) / 4.0;
-            const float sinTheta = sqrt(saturate(1.0 - cosTheta * cosTheta));
-            const float phi = (k + 0.5) * (2.0 * PI / 8.0);
-            const float3 dir = float3(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta);
-            const float mu = dir.z;
-            const float tGround = RaySphere(r, mu, GROUND_RADIUS);
-            const float tTop = RaySphere(r, mu, TOP_RADIUS);
-            const float tMax = tGround > 0.0 ? tGround : max(tTop, 0.0);
-            const float dt = tMax / MULTISCATTER_STEPS;
-            float3 throughput = 1.0;
-            float3 light = 0.0;
-            float3 scatter = 0.0;
-            for (int i = 0; i < MULTISCATTER_STEPS; ++i)
-            {
-                const float t = (i + 0.5) * dt;
-                const float3 p = float3(0.0, 0.0, r) + dir * t;
-                const float pr = length(p);
-                const float3 up = p / pr;
-                const Medium m = SampleMedium(pr - GROUND_RADIUS);
-                const float3 stepTransmittance = exp(-m.extinction * dt);
-                const float3 lit = m.scattering * SunTransmittance(pr, dot(up, sun)) / (4.0 * PI);
-                light += throughput * (lit - lit * stepTransmittance) / max(m.extinction, 1e-7);
-                scatter += throughput * (m.scattering - m.scattering * stepTransmittance) / max(m.extinction, 1e-7);
-                throughput *= stepTransmittance;
-            }
-            // The ground, a diffuse reflector, lit by the sun.
-            if (tGround > 0.0)
-            {
-                const float3 p = float3(0.0, 0.0, r) + dir * tGround;
-                const float3 up = normalize(p);
-                const float sunUp = dot(up, sun);
-                light += throughput * SunTransmittance(GROUND_RADIUS, sunUp) * saturate(sunUp) * vec4Air.z / PI;
-            }
-            second += light;
-            share += scatter;
+            const float t = (i + 0.5) * dt;
+            const float height = RayHeight(r, mu, t);
+            const float pr = GROUND_RADIUS + height;
+            const float4 sunUp = (r * sunMu + t * sunDot) / pr;
+            const Medium m = SampleMedium(height);
+            const float3 stepTransmittance = exp(-m.extinction * dt);
+            const float3 weight = throughput * m.scattering * (1.0 - stepTransmittance) / max(m.extinction, 1e-7);
+            light += weight * RingSunlight(pr, sunUp) / (4.0 * PI);
+            scatter += weight;
+            throughput *= stepTransmittance;
         }
+        if (ground > 0.0)
+        {
+            const float4 sunUp = (r * sunMu + ground * sunDot) / GROUND_RADIUS;
+            const float3 diffuse = GroundSunlight(sunUp.x) + GroundSunlight(sunUp.y) +
+                                   GroundSunlight(sunUp.z) + GroundSunlight(sunUp.w);
+            light += throughput * diffuse * (0.25 * vec4Air.z / PI);
+        }
+        second += light;
+        share += scatter;
     }
-    second /= 64.0;
-    share /= 64.0;
+    second /= 8.0;
+    share /= 8.0;
     return float4(second / (1.0 - min(share, 0.99)), 1.0);
 }
 
-// The sky seen along dir (the tables' frame) from the camera, for unit sunlight.
-float3 SkyRadiance(float3 dir)
+// View zenith cosine and view-sun cosine determine the full ray.
+float3 SkyRadiance(float mu, float c)
 {
     const float r = GROUND_RADIUS + max(vec4Air.y, 0.0) + 0.001;
-    const float mu = dir.z;
     const float tGround = RaySphere(r, mu, GROUND_RADIUS);
     const float tTop = RaySphere(r, mu, TOP_RADIUS);
     const float tMax = tGround > 0.0 ? tGround : max(tTop, 0.0);
-    const float c = dot(dir, vec3Sun);
     const float phaseR = RayleighPhase(c);
     const float phaseM = MiePhase(c, vec4Air.w);
     float3 throughput = 1.0;
@@ -251,10 +266,10 @@ float3 SkyRadiance(float3 dir)
         const float t = tMax * s * s;
         const float dt = t - tPrev;
         tPrev = t;
-        const float3 p = float3(0.0, 0.0, r) + dir * t;
-        const float pr = length(p);
-        const float sunMu = dot(p / pr, vec3Sun);
-        const Medium m = SampleMedium(pr - GROUND_RADIUS);
+        const float height = RayHeight(r, mu, t);
+        const float pr = GROUND_RADIUS + height;
+        const float sunMu = (r * vec3Sun.z + t * c) / pr;
+        const Medium m = SampleMedium(height);
         const float3 sunLight = SunTransmittance(pr, sunMu);
         const float3 multi = MultiScatter(pr, sunMu);
         const float3 lit = m.rayleigh * (phaseR * sunLight + multi) + m.mie * (phaseM * sunLight + multi);
@@ -267,14 +282,19 @@ float3 SkyRadiance(float3 dir)
 
 // The SkyView table's mapping, which sky_pbr.patch repeats in gta_atmoscatt_clouds: u the angle away from the
 // sun's side over pi, v the elevation, square-rooted about the horizon so the horizon gets most rows.
-float3 SkyViewDir(float2 uv)
+float SkyElevation(float v)
 {
-    const float azimuth = uv.x * PI;
-    const float x = uv.y * 2.0 - 1.0;
-    // v 0 the zenith, as the patch reads it (1 - elevation).
-    const float elevation = -sign(x) * x * x * (PI / 2.0);
-    const float ce = cos(elevation);
-    return float3(ce * cos(azimuth), ce * sin(azimuth), sin(elevation));
+    const float x = v * 2.0 - 1.0;
+    return -x * abs(x) * (PI / 2.0);
+}
+
+float2 SkyViewCosines(float2 uv)
+{
+    const float elevation = SkyElevation(uv.y);
+    const float up = sin(elevation);
+    // The sun is in the XZ plane, so the Y component never contributes.
+    const float sunCos = cos(elevation) * cos(uv.x * PI) * vec3Sun.x + up * vec3Sun.z;
+    return float2(up, sunCos);
 }
 
 float Luminance(float3 c)
@@ -300,26 +320,26 @@ float3 TimecycleSky(float up)
 // All azimuths at this elevation share the same reference ray.
 float3 SideRadiance(float up)
 {
-    return SkyRadiance(float3(0.0, sqrt(saturate(1.0 - up * up)), up));
+    return SkyRadiance(up, up * vec3Sun.z);
 }
 
 float4 SkySide_PS(float2 uv : TEXCOORD0) : COLOR0
 {
-    return float4(SideRadiance(SkyViewDir(uv).z), 1.0);
+    return float4(SideRadiance(sin(SkyElevation(uv.y))), 1.0);
 }
 
-float4 MatchSky(float3 dir, float3 side)
+float4 MatchSky(float2 cosines, float3 side)
 {
-    const float3 sky = SkyRadiance(dir);
-    const float3 target = TimecycleSky(max(dir.z, 0.0));
+    const float3 sky = SkyRadiance(cosines.x, cosines.y);
+    const float3 target = TimecycleSky(max(cosines.x, 0.0));
     // The haze's glow about the sun, within some 20 degrees of it, most within 10: held at twice the timecycle's
     // there it was a dull beige smudge, at the timecycle's hue. There the ceiling rises towards vec4Match.y and the
     // hue is the air's own, the sunlight's.
-    const float aureole = saturate((dot(dir, vec3Sun) - 0.9397) / (1.0 - 0.9397));
+    const float aureole = saturate((cosines.y - 0.9397) / (1.0 - 0.9397));
     const float nearSun = aureole * aureole;
     // The timecycle's azimuth colours at the horizon are an evening's brown; with fHorizonPalette 0 the hue there is
     // the air's own, the timecycle's coming in over the first 10 degrees up.
-    const float horizon = lerp(saturate(dir.z / 0.1736), 1.0, fHorizonPalette);
+    const float horizon = lerp(saturate(cosines.x / 0.1736), 1.0, fHorizonPalette);
     const float3 matched = sky * MatchScale(side, target, vec4Match.x * (1.0 - nearSun) * horizon);
     // Towards a low sun the sky comes out many times the side's: past the knee its brightness rolls off towards the
     // ceiling, keeping the hue.
@@ -331,14 +351,14 @@ float4 MatchSky(float3 dir, float3 side)
 
 float4 SkyViewCached_PS(float2 uv : TEXCOORD0) : COLOR0
 {
-    return MatchSky(SkyViewDir(uv), tex2Dlod(SkySideTex, float4(0.5, uv.y, 0.0, 0.0)).rgb);
+    return MatchSky(SkyViewCosines(uv), tex2Dlod(SkySideTex, float4(0.5, uv.y, 0.0, 0.0)).rgb);
 }
 
 // Devices without a floating-point reference target use the original two rays.
 float4 SkyView_PS(float2 uv : TEXCOORD0) : COLOR0
 {
-    const float3 dir = SkyViewDir(uv);
-    return MatchSky(dir, SideRadiance(dir.z));
+    const float2 cosines = SkyViewCosines(uv);
+    return MatchSky(cosines, SideRadiance(cosines.x));
 }
 
 void FullscreenQuadVS(in float4 iPos : POSITION, in float2 iUV : TEXCOORD0,
