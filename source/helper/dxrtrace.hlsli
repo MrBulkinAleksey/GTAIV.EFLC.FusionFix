@@ -337,6 +337,7 @@ static const uint JobForeground = 8u;
 static const uint JobCoarse = 16u;
 static const uint JobSurface = 32u;
 static const uint JobVehicle = 64u;
+static const uint JobScreen = 128u;
 
 struct ReflectionJob
 {
@@ -572,6 +573,9 @@ void GatherReflection(uint3 id, out ReflectionJob job)
                 }
             }
         }
+        // The pre-fog scene can already include the host's lens replay.
+        // An environment lookup uses the same payload but has no replay.
+        const bool fromScreen = mappedHit;
         RayDesc primary = ray;
         if (!mappedHit)
         {
@@ -597,7 +601,8 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         job.rough = rough;
         bool coarse = savings > 0.25;
         job.options = (paint ? JobPaint : 0u) | (mirror ? JobMirror : 0u) | (mappedHit ? JobMapped : 0u) |
-            (foreground ? JobForeground : 0u) | (coarse ? JobCoarse : 0u) | (vehicle ? JobVehicle : 0u);
+            (foreground ? JobForeground : 0u) | (coarse ? JobCoarse : 0u) | (vehicle ? JobVehicle : 0u) |
+            (fromScreen ? JobScreen : 0u);
         job.remote = remote;
         job.mapped = mapped;
         if (!mappedHit || foreground)
@@ -661,6 +666,7 @@ void FinishReflection(ReflectionJob job)
         {
             hitDist = remote;
             radiance = mapped;
+            confidence = (job.options & JobScreen) ? 1.0 : 0.0;
         }
         else
         {

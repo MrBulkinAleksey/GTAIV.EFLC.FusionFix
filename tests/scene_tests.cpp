@@ -1197,6 +1197,24 @@ TEST(dxr_motion_ignores_jitter_when_selecting_rays_and_weighting_history)
     CHECK(MotionFromRaster(2.f - shift, 0.9375f, 0.0625f) == 2.f);
 }
 
+TEST(screen_reflection_replay_requires_matching_lens_and_pre_fog_contribution)
+{
+    using namespace DxrReflections;
+    for (unsigned mask = 0u; mask < 8u; ++mask)
+    {
+        const unsigned style = mask | 0xfffffff8u;
+        CHECK(EmissionReplayWeight(FirstControlTag,style,true,1.f) == ((mask & 1u) ? 1.f : 0.f));
+        CHECK(EmissionReplayWeight(FirstBandTag,style,true,1.f) == ((mask & 2u) ? 1.f : 0.f));
+        CHECK(EmissionReplayWeight(SirenTag,style,true,1.f) == ((mask & 4u) ? 1.f : 0.f));
+    }
+    for (unsigned tag : {0u,1u,FirstLampTag,SirenTag-1u})
+        CHECK(EmissionReplayWeight(tag,7u,true,1.f) == 0.f);
+    CHECK(EmissionReplayWeight(FirstBandTag-1u,1u,true,0.35f) == 0.35f);
+    CHECK(EmissionReplayWeight(FirstLampTag-1u,2u,true,0.5f) == 0.5f);
+    CHECK(EmissionReplayWeight(SirenTag,7u,false,1.f) == 0.f);
+    CHECK(EmissionReplayWeight(SirenTag,7u,true,0.f) == 0.f);
+}
+
 TEST(screen_contact_rejects_object_drift_independently_of_camera_motion)
 {
     using RasterHistory::ScreenContactMatches;

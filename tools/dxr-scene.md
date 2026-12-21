@@ -168,6 +168,8 @@ In lens view the helper collects channel masks and peak pixels on the first fram
 
 For isolated channels the log also gives the native value, approximate peak radiance and a render pixel before glass and SSR resolve. Coordinates above 4095 are omitted. The material inspector reports `lens replays` for the whole frame. These are native vehicle draws added to the SSR history after the fog copy, with depth writes disabled.
 
+Compare a close reflection of a stationary brake light, traffic signal or siren during a slow pan. A short screen hit uses the same replay correction as a fully visible traced endpoint. The environment map and a scene without the pre-fog texture keep the full emitted light. Repeat with sorted and direct reflection tracing.
+
 ## Exterior reflection sources
 
 Use matching ASI and helper builds. Set `RayTracedEnvironment = 1` under `[REFLECTIONS]` to reuse the exterior paraboloid. The default is on. Set it to 0 for a comparison with the previous SSR and DXR path. The native map still supplies the sky on ray misses in both modes.

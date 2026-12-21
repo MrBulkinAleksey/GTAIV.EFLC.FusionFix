@@ -102,6 +102,19 @@ DXR_SHARED float GiResidual(float relativeDistance, float coverage, float intens
     return 1.0f - coverage * intensity * confidence * (1.0f - relativeDistance * relativeDistance);
 }
 
+// Lens tags fit exactly in half precision. Zero is static, one is ambiguous.
+static DXR_SHARED const DXR_UINT FirstControlTag = 2u;
+static DXR_SHARED const DXR_UINT SirenTag = 2047u; // never reuse a previous flash
+static DXR_SHARED const DXR_UINT FirstBandTag = 1025u;
+static DXR_SHARED const DXR_UINT FirstLampTag = FirstBandTag + 16u * 32u;
+
+DXR_SHARED float EmissionReplayWeight(DXR_UINT tag, DXR_UINT replayMask, bool preFog, float screenWeight)
+{
+    const DXR_UINT replay = tag == SirenTag ? 4u : tag >= FirstBandTag && tag < FirstLampTag ? 2u :
+                            tag >= FirstControlTag && tag < FirstBandTag ? 1u : 0u;
+    return preFog && (replayMask & replay) != 0u ? screenWeight : 0.0f;
+}
+
 static DXR_SHARED const DXR_UINT RasterGiSeed = 1u;
 static DXR_SHARED const DXR_UINT RasterGiReuse = 2u;
 

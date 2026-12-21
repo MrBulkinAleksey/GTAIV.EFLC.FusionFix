@@ -315,10 +315,9 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
 float3 VisibleEmission(float3 base, float4 emission, uint tag, float screenWeight)
 {
     const float3 background = base * emission.a;
-    const uint replay = tag == SirenTag ? 4u : tag >= FirstBandTag && tag < FirstLampTag ? 2u :
-                        tag >= FirstControlTag && tag < FirstBandTag ? 1u : 0u;
-    if ((tickerInfo.w & replay) && (flags & FlagHasGlassSceneColor) && screenWeight > 0.0)
-        return emission.rgb - min(background, emission.rgb * screenWeight);
+    const float replay = EmissionReplayWeight(tag,tickerInfo.w,(flags & FlagHasGlassSceneColor) != 0u,screenWeight);
+    if (replay > 0.0)
+        return emission.rgb - min(background, emission.rgb * replay);
     return emission.rgb;
 }
 

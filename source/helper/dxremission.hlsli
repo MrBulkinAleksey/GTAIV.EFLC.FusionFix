@@ -1,9 +1,4 @@
-// Tags fit exactly in half precision. Zero is static, one is ambiguous.
 // Record dark lenses too, before any rejection on brightness or phase.
-static const uint FirstControlTag = 2u;
-static const uint SirenTag = 2047u; // exact in FP16, never reuse the previous flash
-static const uint FirstBandTag = 1025u;
-static const uint FirstLampTag = FirstBandTag + 16u * 32u; // band, revision and on/off state
 uint MergeEmissionTag(uint prior, uint tag)
 {
     return prior == 0u || prior == tag ? tag : 1u;
