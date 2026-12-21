@@ -175,8 +175,9 @@ float3 ResolveTint(int2 pixel, float3 source)
 [numthreads(8, 8, 1)]
 void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
-    const bool surface = (flags & (FlagProbes | FlagSunShadows | FlagLocalShadows |
-        FlagAmbientOcclusion | FlagDiffuseGI | FlagEmissive)) != 0u;
+    // A configured effect can have no work this frame. Keep flash-only
+    // pixels on the full-resolution path even without a local shadow pass.
+    const bool surface = HasLightingReceivers(flags,areaCount,sunIntensity,passOptions.w) || HasFlashShadows();
     const bool emitters = EmissiveReceiver((flags & FlagEmissive) != 0u, (flags & FlagHasEmissive) != 0u, areaCount);
     const float noiseFloor = ResolveNoiseFloor(emitters);
     const bool tiled = surface && !(disabledOptimizations & DisableResolveTile);

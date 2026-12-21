@@ -180,18 +180,6 @@ uint ReceiverRoughnessByte(uint packed)
     return (packed >> 22u) & 255u;
 }
 
-bool HasIndirectReceivers()
-{
-    return (flags & (FlagAmbientOcclusion | FlagDiffuseGI | FlagProbes)) ||
-        EmissiveReceiver((flags & FlagEmissive) != 0u, (flags & FlagHasEmissive) != 0u, areaCount);
-}
-
-bool HasLightingReceivers()
-{
-    return ((flags & FlagSunShadows) && sunIntensity > 0.0) ||
-        ((flags & FlagLocalShadows) && (passOptions.w & LocalShadowPass)) || HasIndirectReceivers();
-}
-
 uint SelectReceiver(uint2 p, bool sharedMask, bool lighting, out float3 relative, out float3 host, out float distanceToEye)
 {
     relative = host = 0.0;
@@ -254,7 +242,7 @@ uint SelectReceiver(uint2 p, bool sharedMask, bool lighting, out float3 relative
     if (possible & LightSurface)
     {
         bool sun = (flags & FlagSunShadows) && sunIntensity > 0.0 && dot(host,sunDirection) > 0.0;
-        if (sun || HasIndirectReceivers()) consumers |= LightSurface;
+        if (sun || HasIndirectReceivers(flags,areaCount)) consumers |= LightSurface;
         else if ((flags & FlagLocalShadows) && (passOptions.w & LocalShadowPass))
         {
             // No other consumer needs this camera ray. Flash correction
@@ -327,7 +315,7 @@ uint ResolveVisibility(uint2 p, uint2 nominal, bool inside, bool sharedMask, boo
     float3 relative = 0.0, host = 0.0;
     float distanceToEye = 0.0;
     uint request = 0u;
-    const bool lighting = HasLightingReceivers();
+    const bool lighting = HasLightingReceivers(flags,areaCount,sunIntensity,passOptions.w);
     if (inside) request = SelectReceiver(p,sharedMask,lighting && owner,relative,host,distanceToEye);
     const bool share = lighting && !debugView && (passOptions.w & HasMaterialGuide);
     const bool capture = (passOptions.w & HasReceiverMaterials) != 0u;

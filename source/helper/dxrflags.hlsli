@@ -150,6 +150,11 @@ DXR_SHARED bool WaterHistoryMatches(DXR_UINT previous, DXR_UINT current, bool sh
     return (((previous ^ current) >> 28u) & mask) == 0u;
 }
 
+static DXR_SHARED const DXR_UINT FlagHasEmissive = 1u << 7;
+static DXR_SHARED const DXR_UINT FlagAmbientOcclusion = 1u << 8;
+static DXR_SHARED const DXR_UINT FlagSunShadows = 1u << 9;
+static DXR_SHARED const DXR_UINT FlagLocalShadows = 1u << 10;
+
 // Only these effects consume the second, short-term lighting history.
 static DXR_SHARED const DXR_UINT FlagDiffuseGI = 1u << 11;
 static DXR_SHARED const DXR_UINT FlagEmissive = 1u << 12;
@@ -885,6 +890,20 @@ DXR_SHARED float DiffuseReach(bool ao, bool gi, bool emissive, bool hasMeshes)
 DXR_SHARED bool EmissiveReceiver(bool enabled, bool hasMeshes, DXR_UINT areas)
 {
     return enabled && (hasMeshes || areas != 0u);
+}
+
+// Resolve can skip its whole shared footprint when classification
+// cannot produce a LightSurface. Flashes still have their own receivers.
+DXR_SHARED bool HasIndirectReceivers(DXR_UINT mask, DXR_UINT areas)
+{
+    return (mask & (FlagAmbientOcclusion | FlagDiffuseGI | FlagProbes)) ||
+        EmissiveReceiver((mask & FlagEmissive) != 0u,(mask & FlagHasEmissive) != 0u,areas);
+}
+
+DXR_SHARED bool HasLightingReceivers(DXR_UINT mask, DXR_UINT areas, float intensity, DXR_UINT passes)
+{
+    return ((mask & FlagSunShadows) && intensity > 0.0f) ||
+        ((mask & FlagLocalShadows) && (passes & LocalShadowPass)) || HasIndirectReceivers(mask,areas);
 }
 
 DXR_SHARED bool KeepLodSample(DXR_UINT surface, DXR_UINT draw)

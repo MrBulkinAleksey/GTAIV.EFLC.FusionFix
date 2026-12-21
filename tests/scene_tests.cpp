@@ -3344,6 +3344,23 @@ TEST(short_lighting_history_only_follows_active_indirect_passes)
     CHECK(ReceiverCells(1280,800) * 16u == 4096000u);
 }
 
+TEST(scene_resolve_skips_empty_lighting_footprints)
+{
+    using namespace DxrReflections;
+    namespace F = RS::ReflectionFlags;
+    static_assert(FlagSunShadows == F::SunShadows && FlagLocalShadows == F::LocalShadows);
+    static_assert(FlagAmbientOcclusion == F::AmbientOcclusion && FlagHasEmissive == F::HasEmissive);
+    const auto idle = F::SunShadows | F::LocalShadows | F::Emissive | F::Fog;
+    CHECK(!HasLightingReceivers(idle,0,0.f,HasSurfaceDispatch));
+    CHECK(HasLightingReceivers(idle,0,1.f,SunShadowPass));
+    CHECK(HasLightingReceivers(idle,0,0.f,LocalShadowPass));
+    CHECK(HasLightingReceivers(idle,1,0.f,0));
+    CHECK(HasLightingReceivers(idle | F::HasEmissive,0,0.f,0));
+    CHECK(!HasLightingReceivers(F::HasEmissive | F::Fog,1,1.f,LocalShadowPass));
+    for (auto flag : {F::AmbientOcclusion,F::DiffuseGI,F::Probes})
+        CHECK(HasLightingReceivers(flag,0,0.f,0));
+}
+
 TEST(scene_direct_lighting_only_reads_dispatched_shadow_passes)
 {
     using namespace DxrReflections;
