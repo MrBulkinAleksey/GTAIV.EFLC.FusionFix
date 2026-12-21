@@ -799,7 +799,7 @@ TEST(half_rate_environment_reuses_only_an_uploaded_capture_on_the_same_configura
     CHECK(!ReuseEnvironment(0, 0, 2.f, false));
 }
 
-TEST(generation_output_skips_only_opted_in_reset_copies)
+TEST(generation_output_skips_only_opted_in_reset_or_expired_copies)
 {
     using Output = UpscalerProtocol::GenerationOutput;
     using UpscalerProtocol::NeedsGeneratedOutput;
@@ -809,6 +809,14 @@ TEST(generation_output_skips_only_opted_in_reset_copies)
     CHECK(NeedsGeneratedOutput(Output::InterpolatedOnly, false));
     CHECK(!NeedsGeneratedOutput(Output::InterpolatedOnly, true));
     CHECK(NeedsGeneratedOutput(static_cast<Output>(2), true));
+    // The pair is still fresh before the helper wait. A later Evaluate
+    // must not replace its start time when the wait consumes the budget.
+    constexpr int64_t start = 1000, frequency = 1000;
+    CHECK(NeedsGeneratedOutput(Output::InterpolatedOnly,false,RS::FrameExpired(start,1249,frequency)));
+    CHECK(!NeedsGeneratedOutput(Output::InterpolatedOnly,false,RS::FrameExpired(start,1250,frequency)));
+    CHECK(!NeedsGeneratedOutput(Output::InterpolatedOnly,true,true));
+    CHECK(NeedsGeneratedOutput(Output::Always,false,true));
+    CHECK(NeedsGeneratedOutput(Output::Always,true,true));
 }
 
 TEST(reactive_handle_requires_host_opt_in_and_dlss_without_ray_targets_to_be_optional)

@@ -276,9 +276,9 @@ namespace UpscalerProtocol
     // older hosts that zero the whole v40 mapping at startup.
     enum class GenerationOutput : uint32_t { Always = 0, InterpolatedOnly = 1 };
 
-    constexpr bool NeedsGeneratedOutput(GenerationOutput output, bool reset)
+    constexpr bool NeedsGeneratedOutput(GenerationOutput output, bool reset, bool expired = false)
     {
-        return !reset || output != GenerationOutput::InterpolatedOnly;
+        return (!reset && !expired) || output != GenerationOutput::InterpolatedOnly;
     }
 
 #pragma pack(push, 8)

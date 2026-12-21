@@ -843,7 +843,7 @@ namespace
         if (bPendingGenerated && !bGeneratedTaken)
         {
             // A retry uses the same copy. TakeGenerated consumes the fence value.
-            const auto result = Upscaler::TakeGenerated(GeneratedRT.texture);
+            const auto result = Upscaler::TakeGenerated(GeneratedRT.texture, pendingSince, false);
             bGeneratedTaken = result == Upscaler::GeneratedResult::Copied;
             if (ExpirePair(pendingSince)) return;
             if (!bGeneratedTaken)
@@ -1400,7 +1400,7 @@ namespace
             const bool show = paced || showReset;
             const bool measurePair = compare && comparison.Consecutive(FrameNumber) && !Upscaler::WasGenerateReset();
             const bool take = posted && !deferred && (show || measurePair);
-            const auto result = take ? Upscaler::TakeGenerated(GeneratedRT.texture, true)
+            const auto result = take ? Upscaler::TakeGenerated(GeneratedRT.texture, pairStart, true)
                                      : Upscaler::GeneratedResult::Skipped;
             const bool taken = result == Upscaler::GeneratedResult::Copied;
             bool fresh = !paced || !ExpirePair(pairStart);

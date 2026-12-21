@@ -2986,7 +2986,7 @@ export namespace Upscaler
     // Render thread, any time before the next PostGenerate: the frame it posted into generated, once the helper is done
     // with it. A reset discovered after posting needs no copy or retry.
     // Only the explicit generated-frame view displays the reset output.
-    GeneratedResult TakeGenerated(IDirect3DTexture9* generated, bool afterPost = false)
+    GeneratedResult TakeGenerated(IDirect3DTexture9* generated, int64_t pairStart, bool afterPost)
     {
         auto value = generatedValue;
         generatedValue = 0;
@@ -2996,7 +2996,11 @@ export namespace Upscaler
             return GeneratedResult::Failed;
         // Only PostGenerate sets the output policy. An intervening Evaluate
         // can replace GenerateReset, so use the collected reset for this pair.
-        if (!Protocol::NeedsGeneratedOutput(helper.shared->GenerateOutput, generatedReset)) return GeneratedResult::Skipped;
+        // CollectPending can finish a later Evaluate. Check the original
+        // pair again before flushing DXVK or acquiring a copy allocator.
+        const bool expired = RenderScene::FrameExpired(pairStart,Timing::Now(),Win32FrameClock::Frequency());
+        if (!Protocol::NeedsGeneratedOutput(helper.shared->GenerateOutput,generatedReset,expired))
+            return GeneratedResult::Skipped;
         Textures outputs{};
         outputs[size_t(Protocol::Texture::Generated)] = generated;
         if (bridge->SubmitOutputs(outputs, value, afterPost)) return GeneratedResult::Copied;
