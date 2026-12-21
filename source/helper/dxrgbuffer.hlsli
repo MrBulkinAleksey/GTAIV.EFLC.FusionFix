@@ -427,19 +427,18 @@ bool FollowsCamera(uint2 pixel, float2 cameraMotion)
     return dot(drift,drift) <= 0.25 && ReceiverReactivity(pixel) <= 0.1;
 }
 
-bool StaticScreenSource(uint2 pixel, float threshold)
+struct ScreenHit
 {
-    float2 motion = receiverMotion[pixel] * float2(renderSize);
-    return (passOptions.w & HasReceiverMotion) && all(isfinite(motion)) &&
-        dot(motion,motion) < 1.0 && ReceiverReactivity(pixel) < threshold;
-}
+    uint2 pixel;
+    float travel;
+    float facing;
+};
 
 // A screen hit needs a continuous front-to-back crossing, a small metric
 // residual and a facing surface. Give ambiguous edges and misses to DXR.
-bool ScreenContact(float3 start, float3 dir, float reach, out uint2 samplePixel, out float travel, uint steps = 8u)
+bool ScreenContact(float3 start, float3 dir, float reach, out ScreenHit hit, uint steps = 8u)
 {
-    samplePixel = 0u;
-    travel = 0.0;
+    hit = (ScreenHit)0;
     float lo = 0.0, hi = reach;
     uint refinement = 0u;
     [loop] for (uint i = 1u; i <= steps + 3u; ++i)
@@ -469,9 +468,11 @@ bool ScreenContact(float3 start, float3 dir, float reach, out uint2 samplePixel,
             }
             if (waterFlags && waterGuide[q].z > 0.0) return false;
             const float3 n = FacingGBufferNormal(q,seen);
-            if (dot(n,dir) >= -0.15) return false;
-            samplePixel = uint2(q);
-            travel = t;
+            const float facing = -dot(n,dir);
+            if (!(facing > 0.15)) return false;
+            hit.pixel = uint2(q);
+            hit.travel = t;
+            hit.facing = saturate(facing);
             return true;
         }
         lo = t;
@@ -479,4 +480,15 @@ bool ScreenContact(float3 start, float3 dir, float reach, out uint2 samplePixel,
         if (refinement > 3u) return false;
     }
     return false;
+}
+
+// Reflected and diffuse colour require proof that the source is static.
+// Sun blockers only need the depth crossing and can still use ScreenContact.
+bool StaticScreenContact(float3 start, float3 dir, float reach, uint steps, float threshold, out ScreenHit hit)
+{
+    hit = (ScreenHit)0;
+    if (!(passOptions.w & HasReceiverMotion)) return false;
+    if (!ScreenContact(start,dir,reach,hit,steps)) return false;
+    float2 motion = receiverMotion[hit.pixel] * float2(renderSize);
+    return all(isfinite(motion)) && dot(motion,motion) < 1.0 && ReceiverReactivity(hit.pixel) < threshold;
 }

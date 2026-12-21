@@ -554,25 +554,21 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         // Preserve the host SSR decision. A short full-resolution search can
         // still find small nearby objects missed at half resolution.
         bool mappedHit = false;
-        uint2 samplePixel;
+        ScreenHit screen;
         bool mainSearch = !(flags & FlagHasSsrMask);
         [branch] if (!debugView && dist < (mainSearch ? 35.0 : 20.0) && rough < 0.35 &&
             (mainSearch || budgetPressure < 0.75))
         {
             float reach = mainSearch ? lerp(6.0,3.0,budgetPressure) : 2.0;
-            if (ScreenContact(ray.Origin-eye,reflDir,min(ray.TMax,reach),samplePixel,remote))
+            if (StaticScreenContact(ray.Origin-eye,reflDir,min(ray.TMax,reach),8u,0.1,screen))
             {
-                // This path has no independent hit motion. Leave animated
-                // sources to the regular query and its temporal guides.
-                if (StaticScreenSource(samplePixel,0.1))
+                mapped = (flags & FlagHasGlassSceneColor) ? glassSceneColor[screen.pixel].rgb : sceneColor[screen.pixel].rgb;
+                mappedHit = all(isfinite(mapped));
+                if (mappedHit)
                 {
-                    mapped = (flags & FlagHasGlassSceneColor) ? glassSceneColor[samplePixel].rgb : sceneColor[samplePixel].rgb;
-                    mappedHit = all(isfinite(mapped));
-                    if (mappedHit)
-                    {
-                        mapped = clamp(mapped,0.0,8.0);
-                        CountEvent(66);
-                    }
+                    remote = screen.travel;
+                    mapped = clamp(mapped,0.0,8.0);
+                    CountEvent(66);
                 }
             }
         }

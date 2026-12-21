@@ -325,20 +325,38 @@ static const uint ScreenDiffuseTag = 1u << 19;
 // Share one short connection between ambient visibility and diffuse light.
 // Keep the full query for missing depth, moving sources and emissive-only
 // paths, which need an independent occluder for the light stack.
-bool ScreenDiffuse(RayDesc ray, out uint2 q, out float travel)
+bool ScreenDiffuse(RayDesc ray, out ScreenHit hit)
 {
-    q = 0u;
-    travel = 0.0;
+    hit = (ScreenHit)0;
     bool gi = (flags & FlagDiffuseGI) != 0u;
     if (debugView || (gi ? (flags & FlagScreenGI) != 0u :
         !(flags & FlagAmbientOcclusion) || (flags & FlagScreenAO))) return false;
     float3 start = ray.Origin - EyePosition();
     if (dot(start,start) > 18.0*18.0) return false;
     float reach = gi ? clamp(screenGIRayLength,1.8,3.0) : 1.8;
-    if (!ScreenContact(start,ray.Direction,min(ray.TMax,reach),q,travel,6u)) return false;
-    if (!StaticScreenSource(q,0.05)) return false;
+    if (!StaticScreenContact(start,ray.Direction,min(ray.TMax,reach),6u,0.05,hit)) return false;
     CountEvent(70);
     return true;
+}
+
+void StoreScreenDiffuse(uint2 at, ScreenHit screen)
+{
+    // Both pixel coordinates fit in one word at every D3D12 texture size.
+    // Keep the accepted cosine at full precision for AO and GI contact.
+    giReservoirs[at] = asuint(screen.travel);
+    giReservoirs[at+uint2(1,0)] = screen.pixel.x | (screen.pixel.y << 16u);
+    giReservoirs[at+uint2(2,0)] = asuint(screen.facing);
+    giReservoirs[at+uint2(3,0)] = ScreenDiffuseTag;
+}
+
+ScreenHit LoadScreenDiffuse(uint2 at)
+{
+    ScreenHit screen;
+    screen.travel = asfloat(giReservoirs[at]);
+    uint coords = giReservoirs[at+uint2(1,0)];
+    screen.pixel = uint2(coords & 65535u,coords >> 16u);
+    screen.facing = asfloat(giReservoirs[at+uint2(2,0)]);
+    return screen;
 }
 
 // The current GI reservoir doubles as an eight-word hit record before
@@ -445,14 +463,10 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     }
     else if (!live) return;
     uint2 at = cell * uint2(4,2);
-    uint2 screenPixel;
-    float travel;
-    if (ScreenDiffuse(ray,screenPixel,travel))
+    ScreenHit screen;
+    if (ScreenDiffuse(ray,screen))
     {
-        giReservoirs[at] = asuint(travel);
-        giReservoirs[at+uint2(1,0)] = screenPixel.x;
-        giReservoirs[at+uint2(2,0)] = screenPixel.y;
-        giReservoirs[at+uint2(3,0)] = ScreenDiffuseTag;
+        StoreScreenDiffuse(at,screen);
         return;
     }
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
@@ -502,14 +516,13 @@ void ClearLightingSample(uint2 cell)
 
 // Incoming radiance reflected by a nearby glossy surface onto the
 // diffuse receiver. Keep this view-dependent term out of GI reservoirs.
-float3 GlossyTransfer(HitInfo hit, float3 at, float3 incoming, float3 baseLight)
+float3 GlossyTransfer(HitInfo hit, float3 at, float3 incoming, float cosine, float3 baseLight)
 {
-    if ((qualityFlags & DisableGlossyTransfer) || hit.t > 5.0 || hit.roughness > 0.39 ||
+    if ((qualityFlags & DisableGlossyTransfer) || hit.t > 5.0 || hit.roughness >= 0.39 || cosine < 0.04 ||
         hit.foliage || hit.ticker || budgetPressure >= 0.6) return 0.0;
-    float cosine = saturate(-dot(incoming,hit.worldNormal));
     float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
     float3 response = f0 + (1.0-f0)*pow(1.0-cosine,5.0);
-    if (RadiancePeak(response) < 0.055 || cosine < 0.04) return 0.0;
+    if (RadiancePeak(response) < 0.055) return 0.0;
     RayDesc link;
     link.Origin = at + hit.worldNormal*0.035;
     link.Direction = reflect(incoming,hit.worldNormal);

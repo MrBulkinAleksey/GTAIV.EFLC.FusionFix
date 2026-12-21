@@ -89,9 +89,8 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
         bool blocked = ReuseBuildingShadow(pixel, relativePos, n);
         if (!blocked && distanceToEye < 18.0 && sampleCosine > 0.0)
         {
-            uint2 occluder;
-            float travel;
-            blocked = ScreenContact(origin-eye,direction,min(maxRayDistance,1.25),occluder,travel);
+            ScreenHit occluder;
+            blocked = ScreenContact(origin-eye,direction,min(maxRayDistance,1.25),occluder);
             if (blocked) CountEvent(67);
         }
         if (!blocked && sampleCosine > 0.0)
@@ -217,25 +216,18 @@ bool WriteLightingSample(uint3 id)
             ray = DiffuseRay(id.xy,origin,n);
         CountEvent(4);
         bool solid = true;
-        uint2 screenPixel = 0u;
+        ScreenHit screen = (ScreenHit)0;
 #ifdef DEFERRED_DIFFUSE
         bool screenHit = tag == ScreenDiffuseTag;
-        if (screenHit)
-        {
-            uint2 at = id.xy * uint2(4,2);
-            hit.t = asfloat(giReservoirs[at]);
-            screenPixel = uint2(giReservoirs[at+uint2(1,0)],giReservoirs[at+uint2(2,0)]);
-        }
+        if (screenHit) screen = LoadScreenDiffuse(id.xy * uint2(4,2));
         else solid = ShadeDiffuseHit(id.xy, tag, ray, budgetPressure > 0.0 || (flags & FlagAdaptive), hit);
         giReservoirs[hitTag] = 0u;
 #else
-        bool screenHit = ScreenDiffuse(ray,screenPixel,hit.t);
+        bool screenHit = ScreenDiffuse(ray,screen);
         if (!screenHit) solid = TraceDistance(ray, hit.t);
 #endif
-        if (screenHit)
-        {
-            hit.worldNormal = FacingGBufferNormal(int2(screenPixel),ray.Direction);
-        }
+        if (screenHit) hit.t = screen.travel;
+        const float hitFacing = screenHit ? screen.facing : saturate(-dot(ray.Direction,hit.worldNormal));
         if (flags & FlagAmbientOcclusion)
         {
             // The blue G-buffer channel already includes material and screen-space visibility.
@@ -245,7 +237,7 @@ bool WriteLightingSample(uint3 id)
             {
                 // Short rays closing against the receiver have stronger
                 // contact. Keep grazing rays and native AO from doubling it.
-                float facing = (flags & FlagDiffuseGI) ? saturate(-dot(ray.Direction,hit.worldNormal)) : 1.0;
+                float facing = (flags & FlagDiffuseGI) ? hitFacing : 1.0;
                 float close = (1.0-smoothstep(0.06,0.45,hit.t)) * (1.0-smoothstep(12.0,18.0,distanceToEye));
                 obscured += 0.14 * facing * close * saturate(dot(n,ray.Direction));
             }
@@ -260,7 +252,7 @@ bool WriteLightingSample(uint3 id)
             float3 bounce;
             if (screenHit)
             {
-                bounce = (flags & FlagHasGlassSceneColor) ? glassSceneColor[screenPixel].rgb : sceneColor[screenPixel].rgb;
+                bounce = (flags & FlagHasGlassSceneColor) ? glassSceneColor[screen.pixel].rgb : sceneColor[screen.pixel].rgb;
                 bounce = all(isfinite(bounce)) ? max(bounce,0.0) : 0.0;
             }
             else bounce = ShadeHit(hit, at, eye, -ray.Direction, 0.08, false, confidence);
@@ -275,11 +267,11 @@ bool WriteLightingSample(uint3 id)
             // Short diffuse connections preserve local colour at seams.
             if (!(qualityFlags & DisableGlossyTransfer) && hit.t < 1.2 && !hit.foliage)
             {
-                float contact = (1.0-smoothstep(0.12,1.2,hit.t))*saturate(-dot(hit.worldNormal,ray.Direction));
+                float contact = (1.0-smoothstep(0.12,1.2,hit.t))*hitFacing;
                 attenuation *= 1.0 + 0.22*contact;
             }
             indirect = LimitRadiance(bounce, GiIncidentLimit) * attenuation;
-            if (!screenHit) glossy = GlossyTransfer(hit,at,ray.Direction,bounce)*attenuation;
+            if (!screenHit) glossy = GlossyTransfer(hit,at,ray.Direction,hitFacing,bounce)*attenuation;
 
         }
 #endif
