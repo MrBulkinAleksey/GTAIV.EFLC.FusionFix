@@ -103,6 +103,48 @@ namespace PostFxPass
         return true;
     }
 
+    // Clear effect references before releasing or replacing a layout.
+    // D3DX retains its texture parameters after End, even across techniques.
+    export template<class Layout>
+    bool PrepareScreenTargets(IDirect3DDevice9* device, PostFxResource::ScreenTargets<Layout>& work, const Layout& plan)
+    {
+        if (work.layout != plan)
+        {
+            auto& R = PostFxResources;
+            const auto& h = R.SSREffectHandles;
+            if (R.SSREffect)
+                for (auto handle : { h.SSRResultTex2D, h.SSRAccumTex2D, h.SSRHitDistTex2D, h.SSRFallbackTex2D,
+                                     h.MarchDepthTex2D, h.GIPrevTex2D, h.ContactInTex2D, h.ContactHistTex2D })
+                    if (handle) R.SSREffect->SetTexture(handle, nullptr);
+            for (int i = 0; i < Layout::Count; ++i)
+                if (work.layout.size[i] != plan.size[i]) work.targets[i].Release();
+            work.layout = plan;
+            work.historyFrame = work.failedAt = 0;
+            work.historyIndex = 0;
+        }
+        else if (!work.failedAt || PassTargetCoolingDown(work.failedAt))
+        {
+            for (int i = 0; i < Layout::Count; ++i)
+                if (plan.Required(i) && plan.size[i].width && !work.targets[i].surface) return false;
+            return work.targets[0].surface != nullptr;
+        }
+
+        work.failedAt = 0;
+        using Format = PostFxResource::ScreenFormat;
+        for (int i = 0; i < Layout::Count; ++i)
+        {
+            const auto size = plan.size[i];
+            auto& target = work.targets[i];
+            if (!size.width || target.surface) continue;
+            const auto format = size.format == Format::R16F ? D3DFMT_R16F :
+                                size.format == Format::R32F ? D3DFMT_R32F : D3DFMT_A16B16G16R16F;
+            if (CreatePassTarget(device, size.width, size.height, target.texture, target.surface, format)) continue;
+            work.failedAt = PassTargetFailureTime();
+            if (plan.Required(i)) return false;
+        }
+        return work.targets[0].surface != nullptr;
+    }
+
     export struct RenderStateValue { D3DRENDERSTATETYPE state; DWORD value; };
     export struct SamplerStateValue { D3DSAMPLERSTATETYPE state; DWORD value; };
 

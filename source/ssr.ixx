@@ -109,45 +109,6 @@ export void CaptureRayEnvironment(IDirect3DTexture9* color, const float (*geomet
 
 using Layout = PostFxResource::ReflectionLayout;
 
-// Only change storage when a setting changes the required grid. A cut
-// or a frame handled by the helper invalidates history but keeps the pool.
-static bool PrepareSSRTargets(IDirect3DDevice9* device, const Layout& plan)
-{
-    auto& R = PostFxResources;
-    auto& work = R.reflectionWork;
-    if (work.layout != plan)
-    {
-        // End leaves texture parameters alive. Let go before allocating
-        // replacements so a quality switch does not retain the old pool.
-        const auto& h = R.SSREffectHandles;
-        if (R.SSREffect)
-            for (auto handle : { h.SSRResultTex2D, h.SSRAccumTex2D, h.SSRHitDistTex2D, h.SSRFallbackTex2D, h.MarchDepthTex2D })
-                if (handle) R.SSREffect->SetTexture(handle, nullptr);
-        for (int i = 0; i < Layout::Count; ++i)
-            if (work.layout.size[i] != plan.size[i]) work.targets[i].Release();
-        work.layout = plan;
-        work.historyFrame = work.failedAt = 0;
-    }
-    else if (!work.failedAt || PassTargetCoolingDown(work.failedAt))
-        return work.targets[Layout::Trace].surface && (!plan.Half() || work.targets[Layout::HalfResolve].surface);
-
-    work.failedAt = 0;
-    for (int i = 0; i < Layout::Count; ++i)
-    {
-        const auto size = plan.size[i];
-        auto& target = work.targets[i];
-        if (!size.width || target.surface) continue;
-        const auto format = i == Layout::MarchDepth ? D3DFMT_R32F : D3DFMT_A16B16G16R16F;
-        if (CreatePassTarget(device, size.width, size.height, target.texture, target.surface, format))
-            continue;
-        work.failedAt = PassTargetFailureTime();
-        // Keep DXR available when the trace or the half-size resolve fails.
-        // Missing optional outputs disable only their respective passes.
-        if (i == Layout::Trace || i == Layout::HalfResolve) return false;
-    }
-    return plan.size[Layout::Trace].width != 0;
-}
-
 // Screen space reflections (SSR.fx) before deferred lighting, and the debug view over the frame.
 
 export void RenderScreenSpaceReflections()
@@ -166,7 +127,7 @@ export void RenderScreenSpaceReflections()
     R.bGlassFrameValid = false;
     const bool enabled = R.SSREnabled() && R.fSSRIntensity > 0.0f;
     if (!enabled && work.layout.size[Layout::Trace].width)
-        PrepareSSRTargets(nullptr, {});
+        PrepareScreenTargets<Layout>(nullptr, work, {});
 
     if (!R.SSRSurf)
     {
@@ -223,7 +184,7 @@ export void RenderScreenSpaceReflections()
             .smoothing = R.fSSRDenoiseRadius > 0.0f, .glass = R.bGlassReflections, .fallback = R.fSSRFallback > 0.0f,
             .neighbours = wantNeighbours, .distanceGate = R.fSSRNeighbourFillMinDistance > 0.0f, .temporal = wantHistory
         });
-        ssrOn = R.SSRHistoryTex && R.SSRHistoryTex->mD3DTexture && PrepareSSRTargets(pDevice, plan);
+        ssrOn = R.SSRHistoryTex && R.SSRHistoryTex->mD3DTexture && PrepareScreenTargets<Layout>(pDevice, work, plan);
         if (!ssrOn && !rtOn)
         {
             discard();
@@ -308,7 +269,7 @@ export void RenderScreenSpaceReflections()
     const bool gate = fillEnabled && wantNeighbours && R.fSSRNeighbourFillMinDistance > 0.0f;
     auto* distanceSurf = targets[Layout::Distance].surface;
     auto* distanceTex = targets[Layout::Distance].texture;
-    bool temporal = ssrOn && wantHistory && distanceSurf && targets[Layout::History0].surface && targets[Layout::History1].surface;
+    bool temporal = ssrOn && wantHistory && distanceSurf && work.HasHistoryPair();
     SetNoiseOffset(effect, temporal && R.bSSRTemporalJitter);
     effect->SetFloat(h.fTowardCamera, R.fSSRTowardCamera);
     effect->SetFloat(h.fReflectionBlur, R.fSSRReflectionBlur);
@@ -506,8 +467,8 @@ export void RenderScreenSpaceReflections()
     if (temporal)
     {
         const int next = work.historyIndex ^ 1;
-        const auto& previous = targets[Layout::History0 + work.historyIndex];
-        const auto& current = targets[Layout::History0 + next];
+        const auto& previous = work.History(work.historyIndex);
+        const auto& current = work.History(next);
         effect->SetTexture(h.SSRResultTex2D, ssrResult);
         effect->SetTexture(h.SSRAccumTex2D, previous.texture);
         effect->SetTexture(h.SSRHitDistTex2D, distanceTex);

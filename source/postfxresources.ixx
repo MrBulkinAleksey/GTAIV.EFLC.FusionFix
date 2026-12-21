@@ -19,7 +19,7 @@ module;
 #include <vector>
 #include <unordered_map>
 #include "FusionLog.hpp"
-#include "renderer/reflection_targets.hpp"
+#include "renderer/screen_targets.hpp"
 
 export module postfxresources;
 
@@ -174,6 +174,36 @@ public:
         }
 
         uint64_t Bytes() const { return uint64_t(width) * height * N * 8; }
+    };
+    // A frame stamp belongs to the layout that produced it. Retain
+    // allocations across camera cuts, never across incompatible grids.
+    using ScreenFormat = RenderScene::ScreenGrid::Format;
+    using LightingLayout = RenderScene::LightingTargets;
+    using ReflectionLayout = RenderScene::ReflectionTargets;
+    template<class Layout> struct ScreenTargets
+    {
+        Layout layout{};
+        PassTarget targets[Layout::Count]{};
+        DWORD failedAt = 0;
+        uint32_t historyFrame = 0;
+        int historyIndex = 0;
+
+        void Release()
+        {
+            for (auto& target : targets) target.Release();
+            layout = {};
+            failedAt = historyFrame = 0;
+            historyIndex = 0;
+        }
+        bool HasHistoryPair() const { return targets[Layout::History0].surface && targets[Layout::History1].surface; }
+        const PassTarget& History(int index) const { return targets[Layout::History0 + index]; }
+        uint64_t Bytes() const
+        {
+            uint64_t bytes = 0;
+            for (int i = 0; i < Layout::Count; ++i)
+                if (targets[i].texture) bytes += layout.size[i].Bytes();
+            return bytes;
+        }
     };
     UINT sceneWidth = 0, sceneHeight = 0;
 
@@ -1257,34 +1287,18 @@ public:
         const float units = 10.0f * (std::max)(fGameReflectionScale, kSceneReflectionFloor);
         return (std::min)(fSSRVehicleUnits / units, 1.0f);
     }
-    using ReflectionLayout = RenderScene::ReflectionTargets;
-    struct ReflectionWork
+    struct ReflectionWork : ScreenTargets<ReflectionLayout>
     {
-        ReflectionLayout layout;
-        PassTarget targets[ReflectionLayout::Count]{};
-        DWORD failedAt = 0;
         uint32_t guideFrame = 0;
-        uint32_t historyFrame = 0;
-        int historyIndex = 0;
-
         void Release()
         {
-            for (auto& target : targets) target.Release();
-            layout = {};
-            failedAt = guideFrame = historyFrame = 0;
-            historyIndex = 0;
+            ScreenTargets<ReflectionLayout>::Release();
+            guideFrame = 0;
         }
         IDirect3DTexture9* Guide(uint32_t frame) const
         {
             if (!guideFrame || frame != guideFrame) return nullptr;
             return targets[layout.Half() ? ReflectionLayout::Trace : ReflectionLayout::HalfGuide].texture;
-        }
-        uint64_t Bytes() const
-        {
-            uint64_t bytes = 0;
-            for (int i = 0; i < ReflectionLayout::Count; ++i)
-                if (targets[i].texture) bytes += layout.Bytes(ReflectionLayout::Slot(i));
-            return bytes;
         }
     } reflectionWork;
     float fSSRTemporalBlend = 0.85f;

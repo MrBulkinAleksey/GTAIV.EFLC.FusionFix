@@ -10,7 +10,7 @@
 #include "renderer/temporal_filter.hpp"
 #include "renderer/residency.hpp"
 #include "renderer/reflector.hpp"
-#include "renderer/reflection_targets.hpp"
+#include "renderer/screen_targets.hpp"
 #include "renderer/irradiance_grid.hpp"
 #include "helper/effectstudy.hpp"
 #include "helper/lightingstudy.hpp"
@@ -37,6 +37,34 @@
 #endif
 
 namespace RS = RenderScene;
+
+TEST(screen_lighting_preserves_the_march_grid_and_uses_only_requested_targets)
+{
+    using T = RS::LightingTargets;
+    T::Options use{};
+    const auto full = T::Plan(1279, 799, use);
+    CHECK(full.Required(T::Raw) && !full.Required(T::Filter));
+    CHECK(full.Bytes(T::Raw) == 1279u * 799 * 8);
+    CHECK(!full.Bytes(T::Full) && !full.Bytes(T::Filter) && !full.Bytes(T::History0) && !full.Bytes(T::History1));
+    use.half = use.smoothing = use.temporal = true;
+    const auto gi = T::Plan(1279, 799, use);
+    CHECK(gi.size[T::Full] == full.size[T::Raw]);
+    CHECK(gi.Bytes(T::Raw) == 639u * 399 * 8);
+    use.scalar = true;
+    const auto contact = T::Plan(1279, 799, use);
+    for (auto slot : { T::Raw, T::Filter, T::History0, T::History1, T::Full })
+    {
+        CHECK(contact.size[slot].width == gi.size[slot].width);
+        CHECK(contact.size[slot].height == gi.size[slot].height);
+        CHECK(contact.Bytes(slot) * 4 == gi.Bytes(slot));
+        CHECK(contact.size[slot] != gi.size[slot]);
+    }
+    CHECK(contact.size[T::Raw] == contact.size[T::Filter]);
+    CHECK(contact.size[T::History0] == contact.size[T::History1]);
+    CHECK(contact.size[T::History1] == contact.size[T::Raw]);
+    CHECK(T::Plan(1, 1, use).Bytes(T::Raw) == 2);
+    CHECK(T::Plan(1, 0, use) == T{});
+}
 
 TEST(screen_reflection_targets_follow_the_pass_grid_and_share_the_half_trace)
 {
