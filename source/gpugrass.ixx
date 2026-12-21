@@ -1634,35 +1634,23 @@ export namespace GpuGrass
 
     // After the motion vectors (TemporalAA::OnGBufferEnd): the blades drawn this frame again into the motion target,
     // with their wind's motion over the camera's, where the depth test finds them what is seen
-    void RenderMotion(IDirect3DDevice9* pDevice)
+    void RenderMotion(IDirect3DDevice9* pDevice, IDirect3DSurface9* motion, SavedFrameTargets& targets)
     {
-        if (!pDevice || !effect || !h.motion || drawnFrame != FrameHistory::Frame() || drawnCount <= 0 || FrameHistory::IsCameraCut())
+        if (!pDevice || !motion || !effect || !h.motion || drawnFrame != FrameHistory::Frame() ||
+            drawnCount <= 0 || !FrameHistory::Current().Valid || FrameHistory::IsCameraCut())
             return;
-        auto motionTexture = FrameHistory::MotionVectors();
-        const auto& camera = FrameHistory::Current();
-        if (!motionTexture || !camera.Valid)
-            return;
-        IDirect3DSurface9* motion = nullptr;
-        IDirect3DSurface9* depth = nullptr;
-        motionTexture->GetSurfaceLevel(0, &motion);
-        pDevice->GetDepthStencilSurface(&depth);
+        auto* depth = targets.Depth();
         D3DSURFACE_DESC motionDesc{}, depthDesc{};
-        if (!motion || !depth || FAILED(motion->GetDesc(&motionDesc)) || FAILED(depth->GetDesc(&depthDesc)) ||
-            motionDesc.Width != depthDesc.Width || motionDesc.Height != depthDesc.Height)
-        {
-            SAFE_RELEASE(motion);
-            SAFE_RELEASE(depth);
+        if (!depth || FAILED(motion->GetDesc(&motionDesc)) || FAILED(depth->GetDesc(&depthDesc)) ||
+            motionDesc.Width != depthDesc.Width || motionDesc.Height != depthDesc.Height ||
+            motionDesc.MultiSampleType != depthDesc.MultiSampleType || motionDesc.MultiSampleQuality != depthDesc.MultiSampleQuality)
             return;
-        }
 
         ProfilerScope timed(pDevice, kProfGpuGrass);
         GrassConstants constants(pDevice);
-        bool ready = constants.saved;
-        for (DWORD i = 1; ready && i < 4; ++i)
-            ready = SUCCEEDED(pDevice->SetRenderTarget(i, nullptr));
+        if (!constants.saved || !targets.DetachSecondary(true)) return;
         D3DVIEWPORT9 viewport = { 0, 0, motionDesc.Width, motionDesc.Height, 0.0f, 1.0f };
-        ready = ready && SUCCEEDED(pDevice->SetRenderTarget(0, motion)) &&
-            SUCCEEDED(pDevice->SetDepthStencilSurface(depth)) && SUCCEEDED(pDevice->SetViewport(&viewport));
+        if (FAILED(pDevice->SetRenderTarget(0, motion)) || FAILED(pDevice->SetViewport(&viewport))) return;
         static constexpr struct { D3DRENDERSTATETYPE state; DWORD value; } kStates[] =
         {
             { D3DRS_ZENABLE, TRUE }, { D3DRS_ZWRITEENABLE, FALSE }, { D3DRS_ALPHABLENDENABLE, FALSE }, { D3DRS_ALPHATESTENABLE, FALSE },
@@ -1672,16 +1660,13 @@ export namespace GpuGrass
             { D3DRS_DEPTHBIAS, 0 }, { D3DRS_SLOPESCALEDEPTHBIAS, 0 },
         };
         for (auto [state, value] : kStates)
-            if (FAILED(pDevice->SetRenderState(state, value))) ready = false;
+            if (FAILED(pDevice->SetRenderState(state, value))) return;
 
         // The rest of the effect's values are Render's of this frame
-        if (ready && SUCCEEDED(pDevice->SetRenderState(D3DRS_ZFUNC, drawnZFunc)) &&
+        if (SUCCEEDED(pDevice->SetRenderState(D3DRS_ZFUNC, drawnZFunc)) &&
             SUCCEEDED(effect->SetVector(h.windPrev, &windBefore)) &&
             SUCCEEDED(effect->SetFloat(h.depthBias, TemporalAA::ObjectDepthBias())))
             DrawBlades(pDevice, h.motion, nullptr, drawnCount);
-
-        SAFE_RELEASE(motion);
-        SAFE_RELEASE(depth);
     }
 
     const char* Status()

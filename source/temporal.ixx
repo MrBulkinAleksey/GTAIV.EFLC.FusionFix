@@ -158,7 +158,9 @@ export namespace TemporalAA
     // entities and before the end above (Far Prop Instancing draws its batches there, so they reach the depth and motion)
     inline void (*AppendBeforeSceneEnd)() = nullptr;
     // The post-motion callback shares a snapshot of geometry, targets and sampler zero.
-    inline void (*OnGBufferEnd)(IDirect3DDevice9* device, IDirect3DSurface9* writtenDepth) = nullptr;
+    // All surfaces are borrowed. A failed camera draw leaves motion null.
+    inline void (*OnGBufferEnd)(IDirect3DDevice9* device, IDirect3DSurface9* writtenDepth,
+        IDirect3DSurface9* motion, SavedFrameTargets& targets) = nullptr;
     // Marks the motion vectors' passes for the PostFx profiler (begin, then end), when it is set.
     inline void (*ProfileMotion)(IDirect3DDevice9* device, bool begin) = nullptr;
 
@@ -1379,7 +1381,8 @@ public:
             {
                 PostFxPass::SavedSamplerRange<0, 1> sampler(device);
                 PostFxPass::SavedSceneDraw backup(device);
-                if (sampler.saved && backup) OnGBufferEnd(device, writtenDepth);
+                if (sampler.saved && backup)
+                    OnGBufferEnd(device, writtenDepth, GetMotionVectors() ? MotionRT.Surface() : nullptr, backup.targets);
             }
             bInternalDraw = false;
         }
@@ -1761,13 +1764,16 @@ public:
     {
         using namespace TemporalAA;
 
-        // DXR also tests transparency when validating history, including with DLSS.
-        if (!bReactiveMask || !NeedsSceneResolve() || OpaqueFrame == SceneFrame || MotionFrame != SceneFrame)
+        if (!bReactiveMask || !OpaqueLumaPS || OpaqueFrame == SceneFrame || MotionFrame != SceneFrame)
             return;
-        if (GetMode() == Mode::DLAA && !(Upscaler::IsAvailable(Upscaler::Backend::Native) &&
-            Upscaler::RayTracingRequested && Upscaler::RayTracingRequested()))
-            return;
-        if (!OpaqueLumaPS)
+        // Only local TAA needs the luminance without the helper. A cut
+        // or a missing history leaves no previous color to blend.
+        const auto mode = GetMode();
+        const bool localBlend = mode == Mode::TAA && !RenderScale::IsActive() && CanReproject(ColorHistory.written);
+        // FSR and DXR use the mask independently of local TAA history.
+        const bool dlssWithRays = mode == Mode::DLAA && Upscaler::IsAvailable(Upscaler::Backend::Native) &&
+            Upscaler::RayTracingRequested && Upscaler::RayTracingRequested();
+        if (!localBlend && !(ReactivePS && (NativeRayTracing || mode == Mode::FSR || dlssWithRays)))
             return;
 
         auto device = RageDirect3DDevice9::GetRuntimeDevice();
@@ -2521,7 +2527,7 @@ private:
 
         auto width = static_cast<float>(HistoryWidth);
         auto height = static_cast<float>(HistoryHeight);
-        auto reactive = IsOpaqueReady();
+        const bool reactive = historyValid && IsOpaqueReady();
         float constants[7 * 4] =
         {
             1.0f / width, 1.0f / height, width, height,

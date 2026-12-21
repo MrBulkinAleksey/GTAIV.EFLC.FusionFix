@@ -745,9 +745,10 @@ private:
             GpuGrass::Render(device, false);
             return PostFxResources.SceneDepthSurf;
         };
-        TemporalAA::OnGBufferEnd = [](IDirect3DDevice9* device, IDirect3DSurface9* writtenDepth)
+        TemporalAA::OnGBufferEnd = [](IDirect3DDevice9* device, IDirect3DSurface9* writtenDepth,
+            IDirect3DSurface9* motion, SavedFrameTargets& targets)
         {
-            GpuGrass::RenderMotion(device);
+            GpuGrass::RenderMotion(device, motion, targets);
             PublishSceneDepth(device, writtenDepth);
             BuildHiZ(device);
             RenderWetGround(device);
