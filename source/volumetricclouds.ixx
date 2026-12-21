@@ -182,7 +182,11 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     const bool enabled = R.VolumetricCloudsEnabled();
     const bool reflectClouds = enabled && R.CloudsEffect && R.bVolumetricCloudsReflections &&
         R.fVolumetricCloudsReflectionBrightness > 0.0f;
-    bool rayClouds = !reflection && reflectClouds && R.RTReflectionsEnabled();
+    // Only the opaque SSR composite consumes the DXR sky. Its intensity
+    // also gates DXR-only resolves when the screen trace is switched off.
+    const bool wantRayClouds = !reflection && reflectClouds && R.RTReflectionsEnabled() &&
+        R.SSREffect && R.fSSRIntensity > 0.0f && Upscaler::IsAvailable(Upscaler::Backend::Native);
+    bool rayClouds = wantRayClouds && R.fGameReflectionScale > 0.0f;
     // Drop unused maps in the main fog pass, after SSR has finished reading
     // them. Keep them across short gaps, nightfall and dynamic resizes.
     if (!reflection)
@@ -192,7 +196,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             clouds.Release();
             R.nCloudAccumFrame = 0;
         }
-        if (!rayClouds && R.rayCloudRequest)
+        if (!wantRayClouds && R.rayCloudRequest)
             ReleaseRayCloudMap();
         if (!reflectClouds || (!R.bVolumetricCloudsReflectionsHalfRes && !R.bCarCloudReflectionsHalfRes))
             ReleaseHalfCloudMaps();
@@ -750,9 +754,9 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         bool drawn = false;
         if (passes && SUCCEEDED(effect->BeginPass(0)))
         {
-            if (SUCCEEDED(effect->CommitChanges()) && bindTextures(target, second != nullptr))
+            if (SUCCEEDED(effect->CommitChanges()) && bindTextures(target, second != nullptr) &&
+                BindEffectConstantsOnly(pDevice, effect))
             {
-                BindEffectConstantsOnly(pDevice, effect);
                 ProfilerScope timedPass(pDevice, reflection ? -1 : profile);
                 drawn = SUCCEEDED(screenQuad.Draw(pDevice));
             }
@@ -784,7 +788,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         }
         // SSR resolves before the next fog pass. Store the upper hemisphere
         // in scene exposure for directions outside the camera frustum.
-        if (rayClouds && EnsureRayCloudMap(pDevice))
+        if (rayClouds && EnsureRayCloudMap(pDevice) && R.nRayCloudFrame != FrameHistory::Frame())
         {
             const float size = float(R.rayCloudSize);
             R.nRayCloudFrame = drawPass("RayClouds", R.RayCloudSurf, size, size, false, kProfCloudsDXR)

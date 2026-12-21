@@ -1414,22 +1414,27 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss)
     if (fRayCloudBrightness > 0.0 && coveredWeight > hitWeight)
     {
         float3 dir = reflect(normalize(ViewToWorld(C)), GBufferNormalWorld(uv));
-        float2 cloudUV = 0.5 + 0.5 * dir.xy / (1.0 + max(dir.z, 0.0));
-        float4 cloud = tex2Dlod(RayCloudTex, float4(cloudUV, 0, 0));
-        [branch] if (fFineReflections > 0.0 && fGlossCutoff >= 0.0)
-        {
-            // Filter premultiplied light and transmittance together.
-            float rough = 1.0 - gloss;
-            float2 r = rough * rough * vec2RayCloudOffset;
-            cloud = (2.0*cloud + tex2Dlod(RayCloudTex,float4(cloudUV+r,0,0)) +
-                tex2Dlod(RayCloudTex,float4(cloudUV-r,0,0)) +
-                tex2Dlod(RayCloudTex,float4(cloudUV+float2(-r.y,r.x),0,0)) +
-                tex2Dlod(RayCloudTex,float4(cloudUV+float2(r.y,-r.x),0,0))) / 6.0;
-        }
         float skyWeight = (coveredWeight - hitWeight) * saturate(dir.z * 5.0);
-        // RGB already includes opacity. Alpha stores transmittance.
-        raySum += cloud.rgb * (skyWeight * fRayCloudBrightness);
-        hitWeight += skyWeight * saturate(1.0 - cloud.a);
+        // Downward misses keep the game environment. At full gloss all
+        // four filter offsets collapse to the bilinear centre sample.
+        [branch] if (skyWeight > 0.0)
+        {
+            float2 cloudUV = 0.5 + 0.5 * dir.xy / (1.0 + dir.z);
+            float4 cloud = tex2Dlod(RayCloudTex, float4(cloudUV, 0, 0));
+            [branch] if (fFineReflections > 0.0 && fGlossCutoff >= 0.0 && gloss < 1.0)
+            {
+                // Filter premultiplied light and transmittance together.
+                float rough = 1.0 - gloss;
+                float2 r = rough * rough * vec2RayCloudOffset;
+                cloud = (2.0*cloud + tex2Dlod(RayCloudTex,float4(cloudUV+r,0,0)) +
+                    tex2Dlod(RayCloudTex,float4(cloudUV-r,0,0)) +
+                    tex2Dlod(RayCloudTex,float4(cloudUV+float2(-r.y,r.x),0,0)) +
+                    tex2Dlod(RayCloudTex,float4(cloudUV+float2(r.y,-r.x),0,0))) / 6.0;
+            }
+            // RGB already includes opacity. Alpha stores transmittance.
+            raySum += cloud.rgb * (skyWeight * fRayCloudBrightness);
+            hitWeight += skyWeight * saturate(1.0 - cloud.a);
+        }
     }
     return coveredWeight > 0.0 && hitWeight > 0.0
         ? float4(raySum / hitWeight, saturate(confidence * hitWeight / coveredWeight))

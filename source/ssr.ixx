@@ -232,9 +232,8 @@ export void RenderScreenSpaceReflections()
     // _DEFERRED_GBUFFER_2_ is (specular intensity, gloss, AO). Gloss decides what reflects:
     // car paint sits around 0.8, roads and walls around 0.2-0.35. Car paint stores almost no
     // specular intensity here, so that channel is not used.
-    bool hasSpecular = R.mSpecularRT && R.mSpecularRT->mD3DTexture;
-    if (hasSpecular)
-        effect->SetTexture(h.SpecularTex2D, R.mSpecularRT->mD3DTexture);
+    const bool hasSpecular = R.mSpecularRT && R.mSpecularRT->mD3DTexture;
+    effect->SetTexture(h.SpecularTex2D, hasSpecular ? R.mSpecularRT->mD3DTexture : nullptr);
     effect->SetFloat(h.fGlossBoost, hasSpecular ? R.fSSRGlossBoost : 0.0f);
     effect->SetFloat(h.fGlossCutoff, hasSpecular ? R.fSSRGlossCutoff : -1.0f);
 
@@ -291,8 +290,7 @@ export void RenderScreenSpaceReflections()
         effect->SetVectorArray(h.vec4WaterToView, toView, 3);
     }
     const bool hasNormals = R.mNormalRT && R.mNormalRT->mD3DTexture;
-    if (hasNormals)
-        effect->SetTexture(h.NormalTex2D, R.mNormalRT->mD3DTexture);
+    effect->SetTexture(h.NormalTex2D, hasNormals ? R.mNormalRT->mD3DTexture : nullptr);
     effect->SetFloat(h.fUseGBufferNormals, (hasNormals && R.bSSRGBufferNormals) ? 1.0f : 0.0f);
     // How wet the ground is, as the wet ground pass has it (RenderWetGround, which runs at the end
     // of the G-buffer pass every frame and keeps it up to date even while it draws nothing): it
@@ -307,9 +305,10 @@ export void RenderScreenSpaceReflections()
     const float wetScales[] = { R.fWetPuddleReflection, R.fWetFilmReflection, wetMask ? 1.0f : 0.0f };
     effect->SetFloatArray(h.wetReflectionScale, wetScales, 3);
     effect->SetTexture(h.WetMaskTex2D, wetMask ? R.wetMask.texture : nullptr);
-    const bool rayClouds = rtOn && R.fGameReflectionScale > 0.0f && hasNormals && R.VolumetricCloudsOn() && R.bVolumetricCloudsReflections &&
-                           R.RayCloudTex && R.rayCloudSize && R.nRayCloudFrame && R.nRayCloudFrame == R.nRTReflectionFrame;
-    effect->SetTexture(h.RayCloudTex2D, rayClouds ? R.RayCloudTex : nullptr);
+    const bool rayClouds = rtOn && R.fGameReflectionScale > 0.0f && hasNormals && R.VolumetricCloudsOn() &&
+        R.bVolumetricCloudsReflections && R.fVolumetricCloudsReflectionBrightness > 0.0f &&
+        R.RayCloudTex && R.rayCloudSize && R.nRayCloudFrame && R.nRayCloudFrame == R.nRTReflectionFrame &&
+        SUCCEEDED(effect->SetTexture(h.RayCloudTex2D, R.RayCloudTex));
     if (h.fineReflections) effect->SetFloat(h.fineReflections, R.fineReflections ? 1.f : 0.f);
     if (rayClouds)
     {
