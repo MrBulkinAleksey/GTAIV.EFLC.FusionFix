@@ -966,6 +966,22 @@ TEST(gi_limits_coloured_bounces_without_brightening_neutral_sources)
         }
 }
 
+TEST(gi_single_source_keeps_its_colour_across_the_screen_radiance_limit)
+{
+    using namespace DxrReflections;
+    // A peak-limited tap must still reach the diffuse energy ceiling for
+    // every hue. Otherwise the traced path could lose light at a handoff.
+    CHECK(ScreenRadianceLimit * GiPeakWeight >= GiIncidentLimit);
+    for (float peak : {1.f,8.f,16.f,65504.f})
+        for (float ratio : {0.0722f,0.2126f,0.7152f,1.f})
+        {
+            const float capped = (std::min)(peak,ScreenRadianceLimit);
+            const float direct = peak * GiLimitedGain(peak,peak*ratio,1.f,GiIncidentLimit);
+            const float traced = capped * GiLimitedGain(capped,capped*ratio,1.f,GiIncidentLimit);
+            CHECK(std::abs(direct-traced) < 1e-6f);
+        }
+}
+
 TEST(gi_contact_boost_keeps_fresh_and_resampled_bounces_under_the_same_limit)
 {
     using namespace DxrReflections;

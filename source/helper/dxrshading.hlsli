@@ -1,3 +1,10 @@
+// Limit each HDR tap before filtering. Scaling all channels together
+// keeps the same hue as a direct diffuse connection to this source.
+float3 ScreenRadiance(float3 sampleColor)
+{
+    return LimitRadiance(clamp(sampleColor,0.0,65504.0),ScreenRadianceLimit);
+}
+
 bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker, out float3 light, out float confidence, bool paintHit = false)
 {
     light = 0.0;
@@ -40,7 +47,7 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
         light = max(secondaryColor[pixel].rgb, 0.0);
         return true;
     }
-    light = clamp(secondaryColor[pixel].rgb, 0.0, 8.0);
+    light = ScreenRadiance(secondaryColor[pixel].rgb);
     // Resolve subpixel hits on polished paint and the windscreen bounce
     // around texel centres. Reject neighbours on a different depth layer.
     [branch] if (!storefront && spread <= 0.002)
@@ -63,7 +70,7 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
             bool tapValid;
             const float3 other = RelativeWorldAt(tap, tapValid);
             if (!tapValid || abs(length(other) - seenDistance) > layerTolerance) continue;
-            sum += clamp(secondaryColor[tap].rgb, 0.0, 8.0) * tapWeight;
+            sum += ScreenRadiance(secondaryColor[tap].rgb) * tapWeight;
             weight += tapWeight;
         }
         light = sum / weight;
@@ -89,7 +96,7 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
             if (!tapValid) continue;
             const float w = saturate(1.0 - abs(length(tapSeen) - expected) / depthTolerance);
             if (w <= 0.0) continue;
-            sum += clamp(secondaryColor[tap].rgb, 0.0, 8.0) * w;
+            sum += ScreenRadiance(secondaryColor[tap].rgb) * w;
             weight += w;
         }
         light = sum / weight;

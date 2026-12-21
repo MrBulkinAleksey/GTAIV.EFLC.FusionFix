@@ -568,7 +568,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
                 if (mappedHit)
                 {
                     remote = screen.travel;
-                    mapped = clamp(mapped,0.0,8.0);
+                    mapped = ScreenRadiance(mapped);
                     CountEvent(66);
                 }
             }

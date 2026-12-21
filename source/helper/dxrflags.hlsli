@@ -83,6 +83,7 @@ DXR_SHARED bool UsesIndirectLighting(DXR_UINT flags)
 // A peak-only clamp penalises saturated diffuse sources at the same
 // luminance. Retain half the peak weight to bound even deep blue hits.
 // Use the same scalar for RGB and for the stored reservoir gain.
+static DXR_SHARED const float ScreenRadianceLimit = 8.0f;
 static DXR_SHARED const float GiIncidentLimit = 1.5f;
 static DXR_SHARED const float GiBounceGain = 0.32f;
 static DXR_SHARED const float GiBounceLimit = GiIncidentLimit * GiBounceGain;
