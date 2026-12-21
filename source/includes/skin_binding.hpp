@@ -15,6 +15,27 @@ namespace SceneSkin
 
     using Float3 = std::array<float,3>;
 
+    // Expand the original triangle list in draw order. Reuse its input buffer
+    // for the distinct vertex IDs needed by per-vertex validation and packing.
+    // The write cursor never passes the index currently being read.
+    inline std::size_t ExpandDrawIndices(std::span<uint16_t> indices, std::span<uint32_t> triangles,
+        std::span<uint8_t> referenced)
+    {
+        if (triangles.size() != indices.size() || indices.size() % 3) return 0;
+        std::ranges::fill(referenced, uint8_t{0});
+        std::size_t count = 0;
+        for (std::size_t j = 0; j < indices.size(); ++j)
+        {
+            const auto i = indices[j];
+            if (i >= referenced.size()) return 0;
+            triangles[j] = i;
+            if (referenced[i]) continue;
+            referenced[i] = 1;
+            indices[count++] = i;
+        }
+        return count;
+    }
+
     // Native crBoneData translations and POSITION1 share the same strided
     // layout. Validate the entire address range before touching the first row.
     // The adapter guards against pages disappearing during the copy.

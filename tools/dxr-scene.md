@@ -140,6 +140,8 @@ The scene queue uploads textures. Each of three fenced 32 MiB upload slots holds
 
 Geometry packets and archives share record bounds and layout checks. An out-of-range triangle index rejects its mesh in the live builder before skinning or BLAS submission. The mesh reports `UINT32_MAX` for the required size to prevent budget retries. Archive validation rejects the entire invalid capture.
 
+For a shared vertex buffer, check two draws with disjoint triangle lists. A zero-length normal in one draw should only force flat shading for that draw. The adapter keeps the original triangle order and visits each referenced vertex once when choosing trim UV precision or collecting bone influences.
+
 The helper batches skinning dispatches before BLAS refits. Adjacent meshes with identical matrix bytes can share a palette upload. Each mesh keeps its own output buffer and scratch range. Check the shared palette byte counter, render-thread pose traffic and helper BLAS timings separately.
 
 ### Static scene collection

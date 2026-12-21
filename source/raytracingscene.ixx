@@ -2266,7 +2266,8 @@ namespace
         return 0;
     }
 
-    bool ReadVertexNormal(const MeshSource& source, uintptr_t vertex, uint32_t& packed)
+    bool ReadVertexNormal(const MeshSource& source, const std::array<Vector,3>& normalRows,
+        uintptr_t vertex, uint32_t& packed)
     {
         const auto address = vertex + source.normalOffset;
         float v[3]{};
@@ -2296,10 +2297,9 @@ namespace
         if (!(length2 >= 0.25f && length2 <= 2.25f)) return false;
         if (source.hasFragmentTransform)
         {
-            const auto& m = source.fragmentTransform;
-            const Vector a{m[0],m[3],m[6]}, b{m[1],m[4],m[7]}, c{m[2],m[5],m[8]};
-            n = Vector{Dot(Cross(b,c),n),Dot(Cross(c,a),n),Dot(Cross(a,b),n)};
-            if (!(Dot(n,n) > 1e-12f) || !std::isfinite(Dot(n,n))) return false;
+            n = Vector{Dot(normalRows[0],n),Dot(normalRows[1],n),Dot(normalRows[2],n)};
+            const float transformed2 = Dot(n,n);
+            if (!(transformed2 > 1e-12f) || !std::isfinite(transformed2)) return false;
         }
         packed = Protocol::PackOctNormal(n.x,n.y,n.z);
         return true;
@@ -2308,13 +2308,16 @@ namespace
     std::shared_ptr<const Mesh> CopyMesh(const MeshSource& source, bool& groundFilteredOut, const std::vector<std::array<float,3>>& morph,
         std::span<const uint16_t> boneMap)
     {
-        std::vector<uint16_t> indices(source.indexCount);
-        if (!Copy(indices.data(), source.indices, indices.size() * sizeof(uint16_t)))
+        std::vector<uint16_t> drawVertices(source.indexCount);
+        if (!Copy(drawVertices.data(), source.indices, drawVertices.size() * sizeof(uint16_t)))
             return {};
         auto mesh = std::make_shared<Mesh>();
-        mesh->indices.assign(indices.begin(), indices.end());
-        if (std::any_of(indices.begin(), indices.end(), [&](uint16_t i) { return i >= source.vertexCount; }))
-            return {};
+        mesh->indices.resize(source.indexCount);
+        auto referenced = std::make_unique_for_overwrite<uint8_t[]>(source.vertexCount);
+        const auto uniqueCount = SceneSkin::ExpandDrawIndices(drawVertices, mesh->indices,
+            {referenced.get(), source.vertexCount});
+        if (!uniqueCount) return {};
+        drawVertices.resize(uniqueCount);
         mesh->positions.resize(source.vertexCount);
         mesh->normalType = source.normalType;
         if (source.captureNormals) mesh->normals.resize(source.vertexCount);
@@ -2443,6 +2446,13 @@ namespace
         std::atomic<bool> vertexFailed{ false };
         std::atomic<bool> normalsFailed{ false };
         const bool hasNormals = !mesh->normals.empty();
+        std::array<Vector,3> normalRows{};
+        if (hasNormals && source.hasFragmentTransform)
+        {
+            const auto& m = source.fragmentTransform;
+            const Vector a{m[0],m[3],m[6]}, b{m[1],m[4],m[7]}, c{m[2],m[5],m[8]};
+            normalRows = {Cross(b,c),Cross(c,a),Cross(a,b)};
+        }
         auto processVertexRange = [&](size_t beg, size_t end)
         {
             for (size_t i = beg; i < end; ++i)
@@ -2472,8 +2482,9 @@ namespace
                         }
                     }
                 }
-                if (hasNormals && !normalsFailed.load(std::memory_order_relaxed) &&
-                    !ReadVertexNormal(source, vAddr, mesh->normals[i]))
+                // Other draws can share the stream and interpret these bytes differently.
+                if (hasNormals && referenced[i] && !normalsFailed.load(std::memory_order_relaxed) &&
+                    !ReadVertexNormal(source, normalRows, vAddr, mesh->normals[i]))
                     normalsFailed.store(true, std::memory_order_relaxed);
                 if (secondUV && mesh->vertexTint)
                 {
@@ -2564,10 +2575,10 @@ namespace
         {
             // Tiled charts need their original range. Ignore unused vertices
             // in a shared buffer when deciding for this draw.
-            mesh->unitUV = std::ranges::all_of(indices,[&](uint16_t i) {
+            mesh->unitUV = std::ranges::all_of(drawVertices,[&](uint16_t i) {
                 return RenderScene::InUnitUV(trimUV[i][0],trimUV[i][1]);
             });
-            for (auto i : indices)
+            for (auto i : drawVertices)
             {
                 const auto [u,v] = trimUV[i];
                 mesh->uvs[i] = mesh->unitUV ? RenderScene::PackUnitUV(u,v) : RenderScene::PackHalf2(u,v);
@@ -2576,7 +2587,7 @@ namespace
         // Shared vertex buffers include vertices outside this draw. Validate
         // only referenced lanes, without mixing bind and posed coordinates.
         if (source.hasSkinning)
-            for (auto index : indices)
+            for (auto index : drawVertices)
             {
                 const auto& sv = mesh->skin[index];
                 if (!(sv.weights[0] | sv.weights[1] | sv.weights[2] | sv.weights[3]))

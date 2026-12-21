@@ -3,6 +3,23 @@
 #include "renderer/scene.hpp"
 #include <limits>
 
+TEST(draw_indices_preserve_faces_and_visit_only_used_vertices_once)
+{
+    uint16_t ids[]{4,1,3,3,1,0};
+    uint32_t triangles[6]{};
+    uint8_t used[]{1,1,1,1,1,1};
+    CHECK(SceneSkin::ExpandDrawIndices(ids,triangles,used) == 4);
+    const uint32_t faces[]{4,1,3,3,1,0};
+    CHECK(std::ranges::equal(triangles,faces));
+    CHECK(ids[0] == 4 && ids[1] == 1 && ids[2] == 3 && ids[3] == 0);
+    CHECK(used[0] && used[1] && !used[2] && used[3] && used[4] && !used[5]);
+
+    uint16_t invalid[]{1,1,6};
+    CHECK(SceneSkin::ExpandDrawIndices(invalid,{triangles,3},used) == 0);
+    CHECK(SceneSkin::ExpandDrawIndices({ids,2},{triangles,2},used) == 0);
+    CHECK(SceneSkin::ExpandDrawIndices(ids,{triangles,3},used) == 0);
+}
+
 TEST(skin_gather_strided_positions_checks_the_whole_range)
 {
     unsigned char records[2 * 0xE0]{};
