@@ -576,6 +576,29 @@ TEST(frame_generation_provider_accepts_either_external_upscaler)
     CHECK(!CanOfferFrameGeneration(true, true, false));
 }
 
+TEST(frame_generation_rechecks_time_after_prepare_and_input_copies)
+{
+    UpscalerProtocol::GenerationRequests requests;
+    const int64_t start = int64_t(1) << 55;
+    constexpr int64_t frequency = 10000000;
+    CHECK(requests.Submit(3,false,start,frequency));
+    CHECK(!requests.NeedsReset(4,false,start + 160000,frequency));
+    // A staged retry still belongs to the original preparation. Only the
+    // successful submission moves the previous request's timestamp.
+    CHECK(!requests.NeedsReset(4,false,start + 2499999,frequency));
+    CHECK(requests.Submit(4,false,start + 2500000,frequency));
+    CHECK(!requests.Submit(5,false,start + 2660000,frequency));
+    CHECK(requests.NeedsReset(6,false,start + 5160000,frequency));
+    CHECK(requests.Submit(6,true,start + 5170000,frequency));
+    CHECK(requests.Submit(8,false,start + 5330000,frequency));
+    CHECK(requests.Submit(9,false,start + 5330000,frequency));
+    CHECK(requests.Submit(10,false,start + 5300000,frequency));
+    CHECK(requests.Submit(11,false,start + 5460000,0));
+    requests = {};
+    CHECK(requests.Submit(12,false,start + 5620000,frequency));
+    CHECK(!requests.Submit(13,false,start + 5780000,frequency));
+}
+
 TEST(frame_generation_resets_preparation_after_gaps_and_late_cuts)
 {
     using UpscalerProtocol::NeedsGenerationReset;

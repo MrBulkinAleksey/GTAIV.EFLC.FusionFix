@@ -7,6 +7,7 @@ module;
 #include <raytracing_scene_protocol.hpp>
 #include "renderer/temporal_filter.hpp"
 #include "renderer/frame_pacing.hpp"
+#include "frame_clock.hpp"
 #include "resources/temporal/TemporalIds.h"
 #include "FusionLog.hpp"
 
@@ -716,16 +717,10 @@ public:
     // draws. Timestamp the same point in every scene, including local TAA.
     static bool AdvanceSceneClock()
     {
-        static const auto frequency = [] {
-            LARGE_INTEGER value{};
-            QueryPerformanceFrequency(&value);
-            return value.QuadPart;
-        }();
         static int64_t previous = 0;
-        LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
-        const double elapsed = RenderScene::FrameIntervalMs(previous, now.QuadPart, frequency);
-        previous = now.QuadPart;
+        const auto now = Win32FrameClock::Now().QuadPart;
+        const double elapsed = RenderScene::FrameIntervalMs(previous, now, Win32FrameClock::Frequency());
+        previous = now;
         sceneIntervalMs = elapsed ? std::clamp(float(elapsed), 1.0f, 200.0f) : 16.6f;
         return elapsed > 0.0;
     }

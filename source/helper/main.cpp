@@ -47,6 +47,7 @@
 #include <dx12/ffx_api_framegeneration_dx12.h>
 
 #include "upscaler_protocol.hpp"
+#include "frame_clock.hpp"
 #include "upscaler_copy.hpp"
 #include "d3d12_fence.hpp"
 #include "PrepareInputs.h"
@@ -158,23 +159,14 @@ namespace
         std::abort();
     }
 
-    double ClockMs()
-    {
-        static const double scale = [] {
-            LARGE_INTEGER hz{};
-            QueryPerformanceFrequency(&hz);
-            return 1000.0 / double(hz.QuadPart);
-        }();
-        LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
-        return double(now.QuadPart) * scale;
-    }
-
     int64_t FrameQpc()
     {
-        LARGE_INTEGER qpc{};
-        QueryPerformanceCounter(&qpc);
-        return qpc.QuadPart;
+        return Win32FrameClock::Now().QuadPart;
+    }
+
+    double ClockMs()
+    {
+        return Win32FrameClock::Milliseconds(FrameQpc());
     }
 
     struct CpuInterval
@@ -1463,7 +1455,6 @@ namespace
         // Pacing, the present thread's
         RenderScene::PresentationCadence cadence;
         CpuInterval untilShow;
-        LARGE_INTEGER frequency{};
 
         // Logged every 300 frames
         struct Stats
@@ -1651,7 +1642,7 @@ namespace
             }
             FollowParent();
 
-            cadence.Advance(job.arrived.QuadPart,frequency.QuadPart,job.reset);
+            cadence.Advance(job.arrived.QuadPart,Win32FrameClock::Frequency(),job.reset);
             const double frameMs = cadence.milliseconds;
             untilShow.Record("Prepare to display processing", job.preparedAt);
             if (job.showGenerated && generatedTexture && frameMs > 0.0)
@@ -1784,7 +1775,6 @@ namespace
         bool CreateQueue(ID3D12Device* d3d)
         {
             device = d3d;
-            QueryPerformanceFrequency(&frequency);
             D3D12_COMMAND_QUEUE_DESC queueDesc{};
             queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
             if (FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))))
@@ -1951,7 +1941,7 @@ namespace
 
         void Post(Job job)
         {
-            QueryPerformanceCounter(&job.arrived);
+            job.arrived = Win32FrameClock::Now();
             {
                 std::lock_guard lock(mutex);
                 job.visibility = visibility.load();

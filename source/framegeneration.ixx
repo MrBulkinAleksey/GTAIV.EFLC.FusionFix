@@ -10,6 +10,7 @@ module;
 #include <filesystem>
 #include <renderer/frame_comparison.hpp>
 #include <renderer/frame_pacing.hpp>
+#include <frame_clock.hpp>
 
 #include "FusionLog.hpp"
 
@@ -159,7 +160,7 @@ namespace
     }
 
     // Pacing, render thread
-    LARGE_INTEGER Frequency{};
+    using Win32FrameClock::Now;
     RenderScene::PresentationCadence Cadence;
     DWORD RenderThread = 0;
 
@@ -193,19 +194,12 @@ namespace
 
     double Ms(LARGE_INTEGER from, LARGE_INTEGER to)
     {
-        return static_cast<double>(to.QuadPart - from.QuadPart) * 1000.0 / static_cast<double>(Frequency.QuadPart);
-    }
-
-    LARGE_INTEGER Now()
-    {
-        LARGE_INTEGER now;
-        QueryPerformanceCounter(&now);
-        return now;
+        return Win32FrameClock::Milliseconds(to.QuadPart - from.QuadPart);
     }
 
     LARGE_INTEGER After(LARGE_INTEGER from, double ms)
     {
-        from.QuadPart += static_cast<LONGLONG>(ms * static_cast<double>(Frequency.QuadPart) / 1000.0);
+        from.QuadPart += static_cast<LONGLONG>(ms * static_cast<double>(Win32FrameClock::Frequency()) / 1000.0);
         return from;
     }
 
@@ -796,7 +790,7 @@ namespace
     // observed the pause. Taking a generated texture can itself stall.
     bool ExpirePair(int64_t start)
     {
-        if (RenderScene::FrameIntervalMs(start, Now().QuadPart, Frequency.QuadPart) > 0.0) return false;
+        if (RenderScene::FrameIntervalMs(start, Now().QuadPart, Win32FrameClock::Frequency()) > 0.0) return false;
         ResetPacing();
         FusionFix::bFrameGenerationPresenting = false;
         return true;
@@ -1260,7 +1254,7 @@ namespace
         {
             const auto now = Now();
             const bool running = Cadence.last != 0;
-            Cadence.Advance(now.QuadPart, Frequency.QuadPart);
+            Cadence.Advance(now.QuadPart, Win32FrameClock::Frequency());
             // Never replay a stale pair after a long pause, even if the
             // first returning frame is the menu itself.
             if (running && Cadence.milliseconds == 0.0) ResetPacing(eligible ? now.QuadPart : 0);
@@ -1546,7 +1540,6 @@ public:
     {
         FusionFix::onInitEventAsync() += []()
         {
-            QueryPerformanceFrequency(&Frequency);
             CIniReader iniReader("");
             ReadSettings(iniReader);
             IniReload::Add([](CIniReader& reader) { ReadSettings(reader); });

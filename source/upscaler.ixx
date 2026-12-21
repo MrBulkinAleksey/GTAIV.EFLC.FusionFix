@@ -11,6 +11,7 @@ module;
 #include <d3d9on12.h>
 #include <dxvk_interop.hpp>
 #include <upscaler_protocol.hpp>
+#include <frame_clock.hpp>
 #include <upscaler_copy.hpp>
 #include <d3d12_fence.hpp>
 #include <renderer/dxr_retry.hpp>
@@ -143,7 +144,6 @@ namespace
         uint64_t exchange = 0;
         int64_t flushBegin = 0, flushEnd = 0;
         inline thread_local uint64_t pendingPresent = 0;
-        LARGE_INTEGER frequency{};
         double sums[Parts]{};
         double maxima[Parts]{};
         uint32_t calls[Parts]{};
@@ -155,14 +155,12 @@ namespace
 
         int64_t Now()
         {
-            LARGE_INTEGER now;
-            QueryPerformanceCounter(&now);
-            return now.QuadPart;
+            return Win32FrameClock::Now().QuadPart;
         }
 
         double Ms(int64_t ticks)
         {
-            return static_cast<double>(ticks) * 1000.0 / static_cast<double>(frequency.QuadPart);
+            return Win32FrameClock::Milliseconds(ticks);
         }
 
         void Reset()
@@ -1897,7 +1895,7 @@ namespace
     uint64_t generationRetryAt = 0;
     uint64_t frameId = 0;
     uint64_t preparedFrameId = 0;      // 0: this frame was not prepared
-    uint64_t generatedFrameId = 0;
+    Protocol::GenerationRequests generationRequests;
     bool preparedReset = false;
     bool generatedReset = false;       // the last Generate had nothing to interpolate from
     uint64_t generatedValue = 0;       // the helper signals it once the frame posted by PostGenerate is generated; 0 when none waits
@@ -2045,21 +2043,21 @@ namespace
     }
 
     // A pacing reset can arrive between Evaluate and the HUD capture.
-    // Recheck the previous ID here before either presentation path submits.
+    // Recheck both the ID and elapsed time after either path submits its inputs.
     void SetGenerationRequest(Protocol::Shared& shared, uint64_t id, float maxLuminance)
     {
         shared.FrameId = id;
         shared.MaxLuminance = maxLuminance;
-        generatedReset = Protocol::NeedsGenerationReset(generatedFrameId,id,preparedReset);
+        generatedReset = generationRequests.Submit(id,preparedReset,Timing::Now(),Win32FrameClock::Frequency());
         shared.GenerateReset = generatedReset;
-        generatedFrameId = id;
     }
 
     void RetryGeneration()
     {
         generationFailed = true;
         generationRetryAt = GetTickCount64() + 2000;
-        generatedFrameId = generatedValue = 0;
+        generationRequests = {};
+        generatedValue = 0;
         lastPrepared = false;
     }
 
@@ -2208,7 +2206,8 @@ namespace
     {
         if (!bridge->ReleaseImports()) return false;
         fenceValue = presentedValue = 0;
-        preparedFrameId = generatedFrameId = generatedValue = 0;
+        generationRequests = {};
+        preparedFrameId = generatedValue = 0;
         presentWindow = nullptr;
         hideSent = presentFailed = lastPrepared = false;
         firstEvaluation = firstDxrPending = false;
@@ -2724,8 +2723,8 @@ export namespace Upscaler
         // upscaler, preparation and generation together, including local TAA.
         frame.SceneChanged = sceneReset;
         shared.Reset = frame.Reset || sceneReset;
-        const bool resetGeneration = Protocol::NeedsGenerationReset(generatedFrameId, frameId, shared.Reset != 0 || frame.ResetGeneration);
-        shared.GenerateReset = resetGeneration;
+        shared.GenerateReset = !prepareGeneration || generationRequests.NeedsReset(frameId,
+            shared.Reset != 0 || frame.ResetGeneration,Timing::Now(),Win32FrameClock::Frequency());
         // Reflection textures are consumed next frame. Mirror insets and
         // refractive boundaries, however, modify the current HDR scene.
         const bool sideOutputs = backend == Backend::Native && rtActive && frame.CopyReflections &&
@@ -2767,7 +2766,7 @@ export namespace Upscaler
             {
                 const auto end=Timing::Now();
                 Log("%s game_id=%llu hz=%lld begin=%lld input_begin=%lld flush_begin=%lld flush_end=%lld input_end=%lld publish_begin=%lld publish_end=%lld posted=%lld output_begin=%lld output_end=%lld input=%llu output=%llu success=%u",
-                    bridge == &dxvkBridge ? "DXVK" : "D3D9on12",frameId,Timing::frequency.QuadPart,startCamera,inputStart,Timing::flushBegin,Timing::flushEnd,
+                    bridge == &dxvkBridge ? "DXVK" : "D3D9on12",frameId,Win32FrameClock::Frequency(),startCamera,inputStart,Timing::flushBegin,Timing::flushEnd,
                     inputEnd,sceneBegin,sceneEnd,posted,outputStart,end,inputValue,outputValue,unsigned(submitted));
                 if (submitted) Timing::pendingPresent=frameId;
                 Timing::exchange=0;
@@ -2888,7 +2887,7 @@ export namespace Upscaler
         generatedValue = 0;
         if (!IsFrameGenerationReady() || !present || !hudLess)
         {
-            generatedFrameId = 0;
+            generationRequests = {};
             return false;
         }
         Timing::Scope timed(TimingPart::Generate);
@@ -2974,7 +2973,8 @@ export namespace Upscaler
     // The frame PostGenerate posted won't be taken
     void ResetGenerationHistory()
     {
-        generatedFrameId = generatedValue = 0;
+        generationRequests = {};
+        generatedValue = 0;
         generatedReset = true;
     }
 
@@ -3052,7 +3052,7 @@ export namespace Upscaler
         shared.PresentGenerate = withGeneration ? 1 : 0;
         shared.GenerationAccepted = 0;
         shared.GenerateReset = 1;
-        if (!withGeneration) generatedFrameId = 0;
+        if (!withGeneration) generationRequests = {};
         if (withGeneration)
         {
             SetGenerationRequest(shared,id,maxLuminance);
@@ -3075,7 +3075,7 @@ export namespace Upscaler
         // fullscreen, the picture froze)
         if (!presentWindow || hideSent || state != State::Ready || !CollectPending())
             return;
-        generatedFrameId = 0;
+        generationRequests = {};
         Post(Protocol::Command::Hide);
         hideSent = true;
     }
@@ -3107,7 +3107,6 @@ export namespace Upscaler
         Timing::profileCamera=rays;
         if (enabled && !Timing::enabled)
         {
-            QueryPerformanceFrequency(&Timing::frequency);
             Timing::Reset();
             Timing::lastFrame = 0;
         }

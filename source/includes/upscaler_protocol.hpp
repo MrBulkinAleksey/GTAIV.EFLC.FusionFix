@@ -63,6 +63,29 @@ namespace UpscalerProtocol
         return cut || !previous || !RenderScene::ConsecutiveFrames(previous, current);
     }
 
+    // A long wait can split two consecutive scene IDs after the camera
+    // clock was sampled. Only a submitted pair advances this clock. A
+    // preparation or a retry with a staged back buffer must not rebase it.
+    struct GenerationRequests
+    {
+        uint64_t previous = 0;
+        int64_t submitted = 0;
+
+        bool NeedsReset(uint64_t id, bool cut, int64_t now, int64_t frequency) const
+        {
+            return NeedsGenerationReset(previous,id,cut) ||
+                RenderScene::FrameIntervalMs(submitted,now,frequency) == 0.0;
+        }
+
+        bool Submit(uint64_t id, bool cut, int64_t now, int64_t frequency)
+        {
+            const bool reset = NeedsReset(id,cut,now,frequency);
+            previous = id;
+            submitted = now;
+            return reset;
+        }
+    };
+
     constexpr uint32_t EnvironmentSide = 256;
     constexpr uint32_t PathLength = 520;
 
