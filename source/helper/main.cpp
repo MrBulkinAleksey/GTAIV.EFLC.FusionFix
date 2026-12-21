@@ -950,112 +950,6 @@ namespace
     // -----------------------------------------------------------------------------------------------
     #include "upscaleinputs.hpp"
 
-    // NVIDIA DLSS
-
-    class DLSS
-    {
-        ID3D12Device* device = nullptr;
-        NVSDK_NGX_Parameter* capabilities = nullptr;
-        NVSDK_NGX_Parameter* parameters = nullptr;
-        NVSDK_NGX_Handle* feature = nullptr;
-        bool initialized = false;
-
-        RenderScene::DX12::NgxInitialization ngx;
-
-    public:
-        bool available = false;
-
-        bool Init(ID3D12Device* d3d, const std::vector<std::wstring>& searchPaths, const std::wstring& dataPath, std::string& message)
-        {
-            device = d3d;
-
-            auto result = ngx.Init(device, searchPaths, dataPath);
-            if (NVSDK_NGX_FAILED(result))
-            {
-                message = "NGX initialization failed: " + std::to_string(static_cast<uint32_t>(result));
-                return false;
-            }
-            initialized = true;
-
-            if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_GetCapabilityParameters(&capabilities)) || !capabilities)
-            {
-                message = "NGX capability parameters are not available";
-                return false;
-            }
-
-            int supported = 0;
-            int needsUpdatedDriver = 0;
-            NVSDK_NGX_Parameter_GetI(capabilities, NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, &needsUpdatedDriver);
-            auto queried = NVSDK_NGX_Parameter_GetI(capabilities, NVSDK_NGX_Parameter_SuperSampling_Available, &supported);
-            if (NVSDK_NGX_FAILED(queried) || !supported)
-            {
-                message = needsUpdatedDriver ? "DLSS needs a newer NVIDIA driver" : "DLSS is not supported: no RTX GPU or nvngx_dlss.dll not found";
-                return false;
-            }
-
-            if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_AllocateParameters(&parameters)) || !parameters)
-            {
-                message = "NGX parameters could not be allocated";
-                return false;
-            }
-
-            available = true;
-            message = "DLSS available";
-            return true;
-        }
-
-        bool Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight, uint32_t preset)
-        {
-            Release();
-
-            auto result = RenderScene::DX12::CreateDlssFeature(cmd, parameters, feature,
-                width, height, outputWidth, outputHeight, preset);
-            if (NVSDK_NGX_FAILED(result) || !feature)
-            {
-                Log("DLSS feature creation failed: 0x%08X", static_cast<uint32_t>(result));
-                feature = nullptr;
-                return false;
-            }
-            return true;
-        }
-
-        bool Evaluate(ID3D12GraphicsCommandList* cmd, Device& d, const FrameParams& frame)
-        {
-            if (!feature)
-                return false;
-
-            auto eval = RenderScene::DX12::MakeDlssEvaluation(frame.ForUpscale(d));
-            auto result = NGX_D3D12_EVALUATE_DLSS_EXT(cmd, feature, parameters, &eval);
-            if (NVSDK_NGX_FAILED(result))
-            {
-                Log("DLSS evaluation failed: 0x%08X", static_cast<uint32_t>(result));
-                return false;
-            }
-            return true;
-        }
-
-        void Release()
-        {
-            if (feature)
-                NVSDK_NGX_D3D12_ReleaseFeature(feature);
-            feature = nullptr;
-        }
-
-        void Shutdown()
-        {
-            Release();
-            if (parameters)
-                NVSDK_NGX_D3D12_DestroyParameters(parameters);
-            if (capabilities)
-                NVSDK_NGX_D3D12_DestroyParameters(capabilities);
-            parameters = nullptr;
-            capabilities = nullptr;
-            if (initialized)
-                NVSDK_NGX_D3D12_Shutdown1(device);
-            initialized = false;
-        }
-    };
-
     // -----------------------------------------------------------------------------------------------
     // AMD FSR, through the FidelityFX API runtime supplied by the user
 
@@ -2149,7 +2043,7 @@ namespace
         uint32_t capturedEpoch = 0;
         RenderScene::DX12::Renderer<Device::Frames> renderer;
         bool rayTracingFailed = false;
-        DLSS dlss;
+        RenderScene::DX12::DlssRuntime dlss;
         FSR fsr;
         Display display;
         Protocol::Backend backend = Protocol::Backend::None;
@@ -2370,10 +2264,10 @@ namespace
                 return false;
             }
             bool created = native;
-            if (shared.ConfigureBackend == Protocol::Backend::DLSS && dlss.available)
+            if (shared.ConfigureBackend == Protocol::Backend::DLSS && dlss.Available())
             {
                 auto cmd = device.BeginImmediate();
-                created = dlss.Create(cmd, width, height, outputWidth, outputHeight, shared.DLSSPreset);
+                created = dlss.Create(cmd, width, height, outputWidth, outputHeight, shared.DLSSPreset, Log);
                 created = device.SubmitImmediate() && created;
             }
             else if (shared.ConfigureBackend == Protocol::Backend::FSR && fsr.available)
@@ -2664,7 +2558,8 @@ namespace
                     inputs.Dispatch(device, cmd, frame, nullptr, true);
             }
             else
-                evaluated = backend == Protocol::Backend::DLSS ? dlss.Evaluate(cmd, device, frame) : fsr.Evaluate(cmd, device, frame);
+                evaluated = backend == Protocol::Backend::DLSS ?
+                    dlss.Evaluate(cmd, frame.ForUpscale(device), Log) : fsr.Evaluate(cmd, device, frame);
             device.Stamp(cmd);
             // A failed preparation leaves the upscaled frame: Generate of this frame fails instead
             // Recorded into the same command list, which is not executed when the upscaler failed
@@ -2995,9 +2890,9 @@ namespace
             shared.DXRAvailable = SUCCEEDED(device.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options, sizeof(options))) &&
                 options.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
             Log("Native DXR 1.1 available: %u", shared.DXRAvailable);
-            shared.DLSSAvailable = dlss.available;
+            shared.DLSSAvailable = dlss.Available();
             shared.FSRAvailable = fsr.available;
-            shared.FrameGenerationAvailable = Protocol::CanOfferFrameGeneration(dlss.available, fsr.available,
+            shared.FrameGenerationAvailable = Protocol::CanOfferFrameGeneration(dlss.Available(), fsr.available,
                 fsr.frameGenerationAvailable);
             connection.Message("%s; %s", dlssMessage.c_str(), fsrMessage.c_str());
             connection.Respond(Protocol::Status::Ok, 0);

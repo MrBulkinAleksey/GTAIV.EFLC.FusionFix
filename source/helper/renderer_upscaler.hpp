@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -409,6 +410,122 @@ namespace RenderScene::DX12
         return dispatch;
     }
 
+    // One NGX session per host. A mode change drops only the feature.
+    class DlssRuntime
+    {
+        NgxInitialization ngx;
+        ID3D12Device* device = nullptr;
+        NVSDK_NGX_Parameter* parameters = nullptr;
+        NVSDK_NGX_Handle* feature = nullptr;
+
+        static bool Probe(std::string& message)
+        {
+            NVSDK_NGX_Parameter* raw = nullptr;
+            const auto result = NVSDK_NGX_D3D12_GetCapabilityParameters(&raw);
+            std::unique_ptr<NVSDK_NGX_Parameter, decltype(&NVSDK_NGX_D3D12_DestroyParameters)>
+                capabilities(raw, &NVSDK_NGX_D3D12_DestroyParameters);
+            if (NVSDK_NGX_FAILED(result) || !capabilities)
+            {
+                message = "NGX capability parameters are not available";
+                return false;
+            }
+
+            int supported = 0;
+            int needsUpdatedDriver = 0;
+            NVSDK_NGX_Parameter_GetI(capabilities.get(), NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, &needsUpdatedDriver);
+            const auto queried = NVSDK_NGX_Parameter_GetI(capabilities.get(), NVSDK_NGX_Parameter_SuperSampling_Available, &supported);
+            if (NVSDK_NGX_FAILED(queried) || !supported)
+            {
+                message = needsUpdatedDriver ? "DLSS needs a newer NVIDIA driver" : "DLSS is not supported: no RTX GPU or nvngx_dlss.dll not found";
+                return false;
+            }
+            return true;
+        }
+
+    public:
+        ~DlssRuntime() { Shutdown(); }
+        bool Available() const { return parameters != nullptr; }
+
+        bool Init(ID3D12Device* d3d, const std::vector<std::wstring>& searchPaths,
+                  const std::wstring& dataPath, std::string& message, const char* projectId = DefaultNgxProjectId)
+        {
+            Shutdown();
+            if (!d3d)
+            {
+                message = "NGX requires a D3D12 device";
+                return false;
+            }
+            const auto result = ngx.Init(d3d, searchPaths, dataPath, projectId);
+            if (NVSDK_NGX_FAILED(result))
+            {
+                message = "NGX initialization failed: " + std::to_string(static_cast<uint32_t>(result));
+                return false;
+            }
+            device = d3d;
+            if (!Probe(message))
+            {
+                Shutdown();
+                return false;
+            }
+            if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_AllocateParameters(&parameters)) || !parameters)
+            {
+                message = "NGX parameters could not be allocated";
+                Shutdown();
+                return false;
+            }
+            message = "DLSS available";
+            return true;
+        }
+
+        bool Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t height,
+                    uint32_t outputWidth, uint32_t outputHeight, uint32_t preset, UpscalerLog log = nullptr)
+        {
+            Release();
+            if (!Available() || !cmd || !width || !height || !outputWidth || !outputHeight) return false;
+
+            auto result = CreateDlssFeature(cmd, parameters, feature, width, height, outputWidth, outputHeight, preset);
+            if (NVSDK_NGX_FAILED(result) || !feature)
+            {
+                if (log) log("DLSS feature creation failed: 0x%08X", static_cast<uint32_t>(result));
+                feature = nullptr;
+                return false;
+            }
+            return true;
+        }
+
+        bool Evaluate(ID3D12GraphicsCommandList* cmd, const UpscaleInputs& in, UpscalerLog log = nullptr)
+        {
+            if (!feature || !cmd || !in.color || !in.output || !in.depth || !in.motion) return false;
+
+            auto eval = MakeDlssEvaluation(in);
+            auto result = NGX_D3D12_EVALUATE_DLSS_EXT(cmd, feature, parameters, &eval);
+            if (NVSDK_NGX_FAILED(result))
+            {
+                if (log) log("DLSS evaluation failed: 0x%08X", static_cast<uint32_t>(result));
+                return false;
+            }
+            return true;
+        }
+
+        void Release()
+        {
+            if (feature)
+                NVSDK_NGX_D3D12_ReleaseFeature(feature);
+            feature = nullptr;
+        }
+
+        void Shutdown()
+        {
+            Release();
+            if (parameters)
+                NVSDK_NGX_D3D12_DestroyParameters(parameters);
+            parameters = nullptr;
+            if (device)
+                NVSDK_NGX_D3D12_Shutdown1(device);
+            device = nullptr;
+        }
+    };
+
     // Game-agnostic DX12 Super Resolution (FSR / DLSS) and Frame Generation
     // (FSR FG) module designed for RenderScene::DX12::Renderer.
     class Upscaler
@@ -425,14 +542,7 @@ namespace RenderScene::DX12
         uint32_t fgDisplayWidth = 0;
         uint32_t fgDisplayHeight = 0;
 
-        // DLSS / NGX state
-        NVSDK_NGX_Parameter* ngxCapabilities = nullptr;
-        NVSDK_NGX_Parameter* ngxParameters = nullptr;
-        NVSDK_NGX_Handle* dlssFeature = nullptr;
-        NgxInitialization ngx;
-        bool ngxInitialized = false;
-        bool dlssAvailable = false;
-
+        DlssRuntime dlss;
         UpscalerBackend activeBackend = UpscalerBackend::None;
 
         void InitFsr(const std::vector<std::wstring>& searchPaths, UpscalerLog log)
@@ -447,31 +557,9 @@ namespace RenderScene::DX12
                 log("RenderScene::DX12::Upscaler FSR=%u, FSR-FG=%u", unsigned(fsrAvailable), unsigned(fgAvailable));
         }
 
-        void InitDlss(const std::vector<std::wstring>& searchPaths, const std::wstring& dataPath,
-                      const char* projectId, UpscalerLog log)
-        {
-            auto result = ngx.Init(device, searchPaths, dataPath, projectId);
-            if (NVSDK_NGX_FAILED(result)) return;
-            ngxInitialized = true;
-
-            if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_GetCapabilityParameters(&ngxCapabilities)) || !ngxCapabilities)
-                return;
-
-            int supported = 0;
-            if (NVSDK_NGX_FAILED(NVSDK_NGX_Parameter_GetI(ngxCapabilities,
-                    NVSDK_NGX_Parameter_SuperSampling_Available, &supported)) || !supported)
-                return;
-
-            if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_AllocateParameters(&ngxParameters)) || !ngxParameters)
-                return;
-
-            dlssAvailable = true;
-            if (log) log("RenderScene::DX12::Upscaler DLSS=1");
-        }
-
     public:
         bool HasFsr() const { return fsrAvailable; }
-        bool HasDlss() const { return dlssAvailable; }
+        bool HasDlss() const { return dlss.Available(); }
         bool HasFrameGeneration() const { return fgAvailable; }
         bool FrameGenReady() const { return fgContext != nullptr; }
         UpscalerBackend ActiveBackend() const { return activeBackend; }
@@ -484,8 +572,10 @@ namespace RenderScene::DX12
             if (!d3d) return false;
             device = d3d;
             InitFsr(searchPaths, log);
-            InitDlss(searchPaths, dataPath, projectId, log);
-            return fsrAvailable || dlssAvailable || fgAvailable;
+            std::string message;
+            dlss.Init(d3d, searchPaths, dataPath, message, projectId);
+            if (log) log("RenderScene::DX12::Upscaler DLSS=%u (%s)", unsigned(dlss.Available()), message.c_str());
+            return fsrAvailable || dlss.Available() || fgAvailable;
         }
 
         bool CreateUpscaler(ID3D12GraphicsCommandList* cmd, UpscalerBackend requested,
@@ -498,23 +588,19 @@ namespace RenderScene::DX12
 
             UpscalerBackend target = requested;
             if (target == UpscalerBackend::Auto)
-                target = dlssAvailable && cmd ? UpscalerBackend::DLSS : (fsrAvailable ? UpscalerBackend::FSR : UpscalerBackend::None);
-            if (target == UpscalerBackend::DLSS && !dlssAvailable && fsrAvailable)
+                target = dlss.Available() && cmd ? UpscalerBackend::DLSS : (fsrAvailable ? UpscalerBackend::FSR : UpscalerBackend::None);
+            if (target == UpscalerBackend::DLSS && !dlss.Available() && fsrAvailable)
                 target = UpscalerBackend::FSR;
-            if (target == UpscalerBackend::FSR && !fsrAvailable && dlssAvailable)
+            if (target == UpscalerBackend::FSR && !fsrAvailable && dlss.Available())
                 target = UpscalerBackend::DLSS;
 
-            if (target == UpscalerBackend::DLSS && dlssAvailable && cmd)
+            if (target == UpscalerBackend::DLSS && dlss.Available() && cmd)
             {
-                auto result = CreateDlssFeature(cmd, ngxParameters, dlssFeature, maxRenderW, maxRenderH,
-                    displayW, displayH, dlssPreset);
-                if (!NVSDK_NGX_FAILED(result) && dlssFeature)
+                if (dlss.Create(cmd, maxRenderW, maxRenderH, displayW, displayH, dlssPreset, log))
                 {
                     activeBackend = UpscalerBackend::DLSS;
                     return true;
                 }
-                dlssFeature = nullptr;
-                if (log) log("RenderScene::DX12::Upscaler DLSS create failed: 0x%08X", static_cast<uint32_t>(result));
                 if (requested == UpscalerBackend::Auto && fsrAvailable)
                     target = UpscalerBackend::FSR;
             }
@@ -537,21 +623,10 @@ namespace RenderScene::DX12
 
         bool Upscale(ID3D12GraphicsCommandList* cmd, const UpscaleInputs& in, UpscalerLog log = nullptr)
         {
+            if (activeBackend == UpscalerBackend::DLSS)
+                return dlss.Evaluate(cmd, in, log);
+
             if (!cmd || !in.color || !in.depth || !in.motion || !in.output) return false;
-
-            if (activeBackend == UpscalerBackend::DLSS && dlssFeature)
-            {
-                auto eval = MakeDlssEvaluation(in);
-
-                auto result = NGX_D3D12_EVALUATE_DLSS_EXT(cmd, dlssFeature, ngxParameters, &eval);
-                if (NVSDK_NGX_FAILED(result))
-                {
-                    if (log) log("RenderScene::DX12::Upscaler DLSS eval failed: 0x%08X", static_cast<uint32_t>(result));
-                    return false;
-                }
-                return true;
-            }
-
             if (activeBackend == UpscalerBackend::FSR && fsrContext)
             {
                 auto dispatch = MakeFsrDispatch(cmd, in);
@@ -638,8 +713,7 @@ namespace RenderScene::DX12
         {
             if (fsrContext) runtime.api.DestroyContext(&fsrContext, nullptr);
             fsrContext = nullptr;
-            if (dlssFeature) NVSDK_NGX_D3D12_ReleaseFeature(dlssFeature);
-            dlssFeature = nullptr;
+            dlss.Release();
             activeBackend = UpscalerBackend::None;
         }
 
@@ -660,13 +734,7 @@ namespace RenderScene::DX12
         void Shutdown()
         {
             ReleaseContexts();
-            if (ngxParameters) NVSDK_NGX_D3D12_DestroyParameters(ngxParameters);
-            if (ngxCapabilities) NVSDK_NGX_D3D12_DestroyParameters(ngxCapabilities);
-            ngxParameters = nullptr;
-            ngxCapabilities = nullptr;
-            if (ngxInitialized && device) NVSDK_NGX_D3D12_Shutdown1(device);
-            ngxInitialized = false;
-            dlssAvailable = false;
+            dlss.Shutdown();
             runtime.Close();
             fsrAvailable = false;
             fgAvailable = false;
