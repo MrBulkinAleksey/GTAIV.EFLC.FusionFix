@@ -595,14 +595,20 @@ namespace
         return true;
     }
 
-    void ResetPacing(int64_t anchor = 0)
+    void ResetPacingPredictions(int64_t anchor)
     {
         Cadence = {anchor};
         DrawsEma = 0.0;
         ResetPacingTargets();
+        // Older GPU samples can arrive up to a ring length after a cut.
+        for (auto& f : GpuFrames) f.issued = false;
+    }
+
+    void ResetPacing(int64_t anchor = 0)
+    {
+        ResetPacingPredictions(anchor);
         // Keep the disjoint query paired until the next boundary. Its
         // timestamps no longer refer to one continuous draw counter.
-        for (auto& f : GpuFrames) f.issued = false;
         if (bGpuRecording) GpuFrames[GpuSlot].discard = true;
         DrawsThisFrame = 0;
         Pending = {};
@@ -1536,6 +1542,11 @@ namespace
             const bool take = posted && !deferred && (show || measurePair);
             const auto result = take ? Upscaler::TakeGenerated(GeneratedRT.texture, pairStart, true)
                                      : Upscaler::GeneratedResult::Skipped;
+            // The previous pair has drained and NextGpuFrame already opened
+            // the next timeline. A cut can arrive well inside the 250 ms
+            // window. Keep this frame as the helper seed and clock origin.
+            if (posted && pacing && Upscaler::WasGenerateReset())
+                ResetPacingPredictions(Cadence.last);
             const bool taken = result == Upscaler::GeneratedResult::Copied;
             bool fresh = !paced || !ExpirePair(pairStart);
             const bool waiting = deferred && paced && fresh;
