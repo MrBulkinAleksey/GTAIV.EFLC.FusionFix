@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -1015,4 +1016,28 @@ namespace RenderScene
     static_assert(sizeof(MeshResult) == 16);
     static_assert(offsetof(Packet, Frame) % 8 == 0);
     static_assert(offsetof(Packet, Instances) % 8 == 0);
+
+    // A backend may reject the list after DXR has recorded its passes.
+    // Publish the effect flags and timing only for the submitted list.
+    // The host keeps the original packet alive through Publish().
+    struct ScreenSubmission
+    {
+        Packet* packet = nullptr;
+        uint32_t serial = 0, gpuUs = 0, activeFlags = 0;
+        bool localPass = false;
+
+        void Publish() const
+        {
+            if (!packet || !serial || packet->FrameSerial != serial) return;
+            namespace F = ReflectionFlags;
+            constexpr uint32_t effects = F::Reflections | F::AmbientOcclusion | F::DiffuseGI | F::SunShadows;
+            packet->SkippedScreenEffects = packet->Frame.Flags & effects & ~activeFlags;
+            packet->DxrGpuUs = gpuUs;
+            // Reservoir selection can use the local pass without tracing
+            // the outdoor fills that replace host contact shadows.
+            if (localPass && (activeFlags & F::LocalShadows))
+                std::atomic_ref(packet->LocalShadowSerial).store(serial, std::memory_order_release);
+            std::atomic_ref(packet->ScreenSerial).store(serial, std::memory_order_release);
+        }
+    };
 }

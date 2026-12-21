@@ -334,7 +334,8 @@ namespace DxrReflections
         // True when this list wrote the optional storefront texture.
         bool Execute(ID3D12GraphicsCommandList*& cmd, AsyncFog<FrameSlots>* asyncFog, ID3D12CommandQueue* queue, UINT frameSlot, const DxrScene::Scene& scene,
             const RenderScene::DX12::ScreenInputs& inputs, const RenderScene::DX12::Targets& targets,
-            const D3D12_RESOURCE_DESC& capacity, ID3D12Resource*& litColor, LogFunction log)
+            const D3D12_RESOURCE_DESC& capacity, ID3D12Resource*& litColor, LogFunction log,
+            Protocol::ScreenSubmission* pending = nullptr)
         {
             pipelinesPending = false;
             wroteMotion = wroteReflection = false;
@@ -1627,9 +1628,11 @@ namespace DxrReflections
                 lastFrame = frame->FrameIndex;
                 sceneEpoch = frame->SceneEpoch;
                 if ((reflections || surfaceLighting) && (!wantsSurface || lighting))
-                    scene.ConfirmScreenEffects(gpuUs, cb.flags);
-                if (lighting && surfaceLighting && (cb.flags & F::LocalShadows))
-                    scene.ConfirmLocalShadows();
+                {
+                    const auto recorded = scene.RecordedEffects(gpuUs, cb.flags, (shadowPasses & LocalShadowPass) != 0u);
+                    if (pending) *pending = recorded;
+                    else recorded.Publish();
+                }
                 return glass != nullptr;
             }
             catch (const std::exception& ex)

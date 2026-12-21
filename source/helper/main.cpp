@@ -2670,6 +2670,7 @@ namespace
             const bool native = backend == Protocol::Backend::Native;
             const bool sideOutputs = native && shared.NativeSideOutputs;
             RenderScene::DX12::Result rendered;
+            RenderScene::ScreenSubmission screenSubmission;
             const bool enhance = inputs.PrepareMotion(device);
             namespace F = RayTracingSceneProtocol::ReflectionFlags;
             auto* material = dxrFrame && shared.HasRtMaterial ? device.Texture(T::RtMaterial) : nullptr;
@@ -2731,7 +2732,7 @@ namespace
                 transition(true);
                 if (device.stagedInputs) cmd = device.OpenFrameList();
                 rendered = renderer.Render(cmd,device.direct.frame,targets,Log,
-                    screen,device.compute.queue ? &device.fog : nullptr);
+                    screen,device.compute.queue ? &device.fog : nullptr,&screenSubmission);
                 frame.litColor = rendered.color;
                 transition(false);
             }
@@ -2824,6 +2825,9 @@ namespace
                 device.SubmitFrame(shared.WaitValue, shared.SignalValue, true);
             else if (evaluated)
                 evaluated = device.SubmitFrameAndWait();
+            // An SDK fallback can submit a fresh list without any of the
+            // recorded DXR work. Only the original list owns screen effects.
+            if (evaluated) screenSubmission.Publish();
             // A cleared reflection while PSOs compile is a successful upscale,
             // but the first actual dispatch still needs the startup watchdog.
             // During this handshake the game has not queued its output wait.

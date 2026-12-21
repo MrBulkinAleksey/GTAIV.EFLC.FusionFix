@@ -103,9 +103,12 @@ namespace RenderScene::DX12
             return !scene->Unavailable();
         }
 
+        // Hosts that may discard the list can request deferred confirmation.
+        // Publish it after submission while the same packet is still mapped.
         Result Render(ID3D12GraphicsCommandList*& cmd, UINT slot, Targets targets, Log log,
-                      const ScreenInputs& s, AsyncFog<Slots>* fog = nullptr)
+                      const ScreenInputs& s, AsyncFog<Slots>* fog = nullptr, ScreenSubmission* pending = nullptr)
         {
+            if (pending) *pending = {};
             Result result;
             if (!Ready()) return result;
             const bool reflections = (Frame()->Flags & ReflectionFlags::Reflections) != 0;
@@ -131,7 +134,7 @@ namespace RenderScene::DX12
             if (!fits(extent,capacity) || (targets.hdr && !fits(targets.hdr,targets.hdr->GetDesc())) ||
                 (targets.glass && !fits(targets.glass,targets.glass->GetDesc()))) return reject();
 
-            result.glassWritten = pass.Execute(cmd,fog,direct,slot,*scene,s,targets,capacity,result.color,log);
+            result.glassWritten = pass.Execute(cmd,fog,direct,slot,*scene,s,targets,capacity,result.color,log,pending);
             result.failed = pass.Failed();
             result.pending = pass.PipelinesPending();
             result.reflectionWritten = pass.ReflectionWritten();

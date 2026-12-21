@@ -747,17 +747,10 @@ namespace DxrScene
         ID3D12Resource* TexturePool() const { return texturePool.Get(); }
         uint32_t TexturePoolWords() const { return static_cast<uint32_t>(TextureTableBytes / 4); }
         uint32_t RasterDisabled() const { return shared->RasterDisabled; }
-        void ConfirmScreenEffects(uint32_t gpuUs, uint32_t activeFlags) const
+        Protocol::ScreenSubmission RecordedEffects(uint32_t gpuUs, uint32_t activeFlags, bool localPass) const
         {
-            // Publish the exclusions before the serial so the host keeps its own
-            // screen-space pass when the matching DXR effect could not run.
-            namespace F = Protocol::ReflectionFlags;
-            constexpr uint32_t effects = F::Reflections | F::AmbientOcclusion | F::DiffuseGI | F::SunShadows;
-            shared->SkippedScreenEffects = shared->Frame.Flags & effects & ~activeFlags;
-            shared->DxrGpuUs = gpuUs;
-            std::atomic_ref(shared->ScreenSerial).store(shared->FrameSerial, std::memory_order_release);
+            return {shared, shared->FrameSerial, gpuUs, activeFlags, localPass};
         }
-        void ConfirmLocalShadows() const { shared->LocalShadowSerial = shared->FrameSerial; }
         float WaterEyeHeight() const { return shared ? shared->WaterMap.eyeHeight : 0.f; }
         const Protocol::FrameData* Frame() const
         {

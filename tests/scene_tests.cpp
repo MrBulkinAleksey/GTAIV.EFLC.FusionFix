@@ -4936,6 +4936,38 @@ TEST(scene_glass_clips_crossing_boxes_without_disabling_offscreen_culling)
     CHECK(!pane.Project(matrix,81.f,depth));
 }
 
+TEST(screen_submission_only_confirms_the_matching_submitted_effects)
+{
+    namespace F = RS::ReflectionFlags;
+    auto packet = std::make_unique<RS::Packet>();
+    packet->Frame.Flags = F::AmbientOcclusion | F::DiffuseGI | F::LocalShadows;
+    packet->FrameSerial = 11;
+    packet->ScreenSerial = packet->LocalShadowSerial = 10;
+    const RS::ScreenSubmission discarded{packet.get(),11,7000,packet->Frame.Flags,true};
+    RS::ScreenSubmission{}.Publish();
+    CHECK(packet->ScreenSerial == 10 && packet->LocalShadowSerial == 10);
+    CHECK(!packet->DxrGpuUs);
+    ++packet->FrameSerial;
+    discarded.Publish();
+    CHECK(packet->ScreenSerial == 10 && !packet->DxrGpuUs);
+
+    RS::ScreenSubmission accepted{packet.get(),12,5800,F::AmbientOcclusion | F::Reservoirs,true};
+    accepted.Publish();
+    CHECK(packet->ScreenSerial == 12 && packet->DxrGpuUs == 5800);
+    CHECK(packet->SkippedScreenEffects == F::DiffuseGI);
+    CHECK(packet->LocalShadowSerial == 10);
+    accepted.serial = ++packet->FrameSerial;
+    accepted.activeFlags = packet->Frame.Flags;
+    accepted.localPass = false;
+    accepted.Publish();
+    CHECK(packet->ScreenSerial == 13 && !packet->SkippedScreenEffects);
+    CHECK(packet->LocalShadowSerial == 10);
+    accepted.serial = ++packet->FrameSerial;
+    accepted.localPass = true;
+    accepted.Publish();
+    CHECK(packet->ScreenSerial == 14 && packet->LocalShadowSerial == 14);
+}
+
 TEST(scene_screen_handoff_bridges_only_one_unfinished_evaluation)
 {
     namespace F = RS::ReflectionFlags;

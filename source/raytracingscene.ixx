@@ -5185,9 +5185,9 @@ namespace
     bool CanTraceContact(const Protocol::Light& light, uint32_t frame)
     {
         namespace F = Protocol::LightFlags;
-        const auto* packet = link.shared;
+        auto* packet = link.shared;
         if (!packet || !helperReady.load() || packet->Result != Protocol::Status::Ready ||
-            !packet->FrameSerial || packet->LocalShadowSerial != packet->FrameSerial ||
+            !packet->FrameSerial || std::atomic_ref(packet->LocalShadowSerial).load(std::memory_order_acquire) != packet->FrameSerial ||
             packet->Frame.FrameIndex + 1 != frame)
             return false;
         static auto local = FusionFixSettings.GetRef("PREF_RT_LOCAL_SHADOWS");
@@ -9188,7 +9188,8 @@ export std::string InspectRayPlacement(uint16_t model, const float* position)
         packet.Serial, packet.FrameSerial, helperReady.load(), matches, flags, packet.Frame.Tickers.Count,
         packet.Frame.Tickers.Dots, emitters, emitters ? std::sqrt(nearest) : -1.f, gain,
         fills, fills ? std::sqrt(nearestFill) : -1.f, textured, fallbackFills, ownedBeams, beams,
-        dxrContacts, packet.LocalShadowSerial, RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays);
+        dxrContacts, std::atomic_ref(link.shared->LocalShadowSerial).load(std::memory_order_acquire),
+        RenderSkip::tickerReplays, RenderSkip::lensReplays, RenderSkip::signalReplays, RenderSkip::sirenReplays, RenderSkip::glassReplays);
 }
 
 // Session-only lights, edited through the existing localhost debug server.
