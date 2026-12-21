@@ -2,6 +2,8 @@ module;
 
 #include <common.hxx>
 #include <d3dx9tex.h>
+#include <algorithm>
+#include <cmath>
 
 export module reflectionmsaa;
 
@@ -9,6 +11,8 @@ import common;
 import comvars;
 import d3dx9_43;
 import settings;
+import screenquad;
+import postfxstate;
 
 #ifndef SAFE_RELEASE
 #define SAFE_RELEASE(p) { if (p) { (p)->Release(); (p)=NULL; } }
@@ -16,7 +20,6 @@ import settings;
 
 #define IDR_RefMipBlur_VS 130
 #define IDR_RefMipBlur_PS 131
-#define IDR_RefMipBlurBlend_PS 132
 
 bool bDrawReflections = false;
 
@@ -40,7 +43,6 @@ private:
     // Shaders
     static inline IDirect3DVertexShader9* RefMipBlur_VS = nullptr;
     static inline IDirect3DPixelShader9* RefMipBlur_PS = nullptr;
-    static inline IDirect3DPixelShader9* RefMipBlurBlend_PS = nullptr;
 
     static void __fastcall OnDeviceLost()
     {
@@ -114,195 +116,64 @@ private:
 
     static void OnBeforeGBuffer()
     {
-        auto pDevice = rage::grcDevice::GetD3DDevice();
-        if (!pDevice)
+        static auto resolution = FusionFixSettings.GetRef("PREF_REFLECTION_RESOLUTION");
+        const bool interior = g_bRenderInteriorReflection && *g_bRenderInteriorReflection;
+        if (!interior && !(bDrawReflections && resolution && resolution->get()))
             return;
 
-        if (rage::grcDevice::IsDeviceLost() || !ReflectionMapColourRT || !RefMipBlur_VS || !RefMipBlur_PS || !RefMipBlurBlend_PS || !mQuadVertexDecl || !mQuadVertexBuffer)
+        auto device = rage::grcDevice::GetD3DDevice();
+        if (!device || rage::grcDevice::IsDeviceLost() || !ReflectionMapColourRT || !ReflectionMapColourRT->mD3DTexture ||
+            !RefMipBlur_VS || !RefMipBlur_PS || !mQuadVertexDecl || !mQuadVertexBuffer)
+            return;
+        auto texture = ReflectionMapColourRT->mD3DTexture;
+        const UINT levels = std::min<UINT>(ReflectionMapColourRT->mLevels, texture->GetLevelCount());
+        if (levels < 2) return;
+
+        using namespace PostFxPass;
+        auto real = RageDirect3DDevice9::RealDevice(device);
+        SavedSamplerRange<0, 1> sampler(device);
+        SavedVertexInput input(real);
+        SavedShaders shaders(real);
+        SavedPixelConstants<206, 1> constants(real);
+        AppliedRenderStates states(real, kSSRRenderStates, StateScope::DirectDraw);
+        float previousOffset[4]{};
+        if (!sampler.saved || !input || !shaders.saved || !constants.saved || !states ||
+            FAILED(real->GetVertexShaderConstantF(238, previousOffset, 1)))
             return;
 
-        DWORD prevAddressV = 0;
-        DWORD prevAddressU = 0;
-        DWORD prevAddressW = 0;
-        DWORD prevMinFilter = 0;
-        DWORD prevMagFilter = 0;
-        DWORD prevMipFilter = 0;
+        SavedFrameTargets targets(real);
+        if (!targets.DetachSecondary() || FAILED(real->SetVertexDeclaration(mQuadVertexDecl)) ||
+            FAILED(real->SetStreamSource(0, mQuadVertexBuffer, 0, sizeof(VertexFormat))) ||
+            FAILED(real->SetVertexShader(RefMipBlur_VS)) || FAILED(real->SetPixelShader(RefMipBlur_PS)) ||
+            !SetDataSamplerStates(device, 0, D3DTEXF_LINEAR, D3DTADDRESS_CLAMP, D3DTEXF_LINEAR))
+            return;
 
-        DWORD prevCullMode = 0;
-        DWORD prevZEnable = 0;
-        DWORD prevZWriteEnable = 0;
-        DWORD prevAlphaBlendEnable = 0;
-        DWORD prevAlphaTestEnable = 0;
-        DWORD prevSrcBlend = 0;
-        DWORD prevDestBlend = 0;
-        DWORD prevBlendOp = 0;
-
-        // Previous surfaces, depth/stencil, textures, shaders
-        IDirect3DSurface9* prevSurface = nullptr;
-        IDirect3DSurface9* prevDepthStencilSurface = nullptr;
-
-        IDirect3DVertexDeclaration9* prevVertexDecl = nullptr;
-        IDirect3DVertexBuffer9* prevVertexBuffer = nullptr;
-        UINT prevOffset = 0;
-        UINT prevStride = 0;
-
-        IDirect3DBaseTexture9* prevTex = nullptr;
-
-        IDirect3DVertexShader9* prevVS = nullptr;
-        IDirect3DPixelShader9* prevPS = nullptr;
-
-        IDirect3DSurface9* ReflectionMapColourSurface = nullptr;
-
-        // Store previous sampler states, renderstates, surfaces, textures, shaders
-        pDevice->GetRenderState(D3DRS_CULLMODE, &prevCullMode);
-        pDevice->GetRenderState(D3DRS_ZENABLE, &prevZEnable);
-        pDevice->GetRenderState(D3DRS_ZWRITEENABLE, &prevZWriteEnable);
-        pDevice->GetRenderState(D3DRS_ALPHABLENDENABLE, &prevAlphaBlendEnable);
-        pDevice->GetRenderState(D3DRS_ALPHATESTENABLE, &prevAlphaTestEnable);
-        pDevice->GetRenderState(D3DRS_SRCBLEND, &prevSrcBlend);
-        pDevice->GetRenderState(D3DRS_DESTBLEND, &prevDestBlend);
-        pDevice->GetRenderState(D3DRS_DESTBLEND, &prevDestBlend);
-        pDevice->GetRenderState(D3DRS_BLENDOP, &prevBlendOp);
-
-        pDevice->GetSamplerState(0, D3DSAMP_ADDRESSU, &prevAddressU);
-        pDevice->GetSamplerState(0, D3DSAMP_ADDRESSV, &prevAddressV);
-        pDevice->GetSamplerState(0, D3DSAMP_ADDRESSW, &prevAddressW);
-        pDevice->GetSamplerState(0, D3DSAMP_MINFILTER, &prevMinFilter);
-        pDevice->GetSamplerState(0, D3DSAMP_MAGFILTER, &prevMagFilter);
-        pDevice->GetSamplerState(0, D3DSAMP_MIPFILTER, &prevMipFilter);
-
-        pDevice->GetVertexDeclaration(&prevVertexDecl);
-        pDevice->GetStreamSource(0, &prevVertexBuffer, &prevOffset, &prevStride);
-
-        pDevice->GetRenderTarget(0, &prevSurface);
-        pDevice->GetDepthStencilSurface(&prevDepthStencilSurface);
-
-        pDevice->GetVertexShader(&prevVS);
-        pDevice->GetPixelShader(&prevPS);
-
-        static auto ReflectionResolution = FusionFixSettings.GetRef("PREF_REFLECTION_RESOLUTION");
-        if (((ReflectionResolution && ReflectionResolution->get()) && bDrawReflections) || (g_bRenderInteriorReflection && *g_bRenderInteriorReflection))
+        // The opaque downsample overwrites the entire destination mip.
+        // Its only input is the previous level, including for interiors.
+        UINT width = ReflectionMapColourRT->mWidth, height = ReflectionMapColourRT->mHeight;
+        for (UINT level = 1; level < levels; ++level)
         {
-            pDevice->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-            pDevice->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
-            pDevice->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+            IDirect3DSurface9* surface = nullptr;
+            if (FAILED(texture->GetSurfaceLevel(level, &surface)) || !surface)
+                break;
+            const HRESULT bound = real->SetRenderTarget(0, surface);
+            surface->Release();
+            if (FAILED(bound)) break;
 
-            pDevice->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-            pDevice->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-            pDevice->SetSamplerState(0, D3DSAMP_ADDRESSW, D3DTADDRESS_WRAP);
-            pDevice->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-            pDevice->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-            pDevice->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
-
-            rage::Vector4 RefMipBlurParams{ 1.0f, 1.0f, 0.0f, 0.0f};
-            rage::Vector4 PixelOffset{};
-
-            pDevice->SetVertexDeclaration(mQuadVertexDecl);
-            pDevice->SetStreamSource(0, mQuadVertexBuffer, 0, sizeof(VertexFormat));
-
-            pDevice->SetVertexShader(RefMipBlur_VS);
-
-            for (uint32_t levels = 1; levels < ReflectionMapColourRT->mLevels; levels++)
-            {
-                ReflectionMapColourRT->mD3DTexture->GetSurfaceLevel(levels, &ReflectionMapColourSurface);
-
-                if (ReflectionMapColourSurface)
-                {
-                    pDevice->SetRenderTarget(0, ReflectionMapColourSurface);
-                    pDevice->SetDepthStencilSurface(nullptr);
-
-                    if (*g_bRenderInteriorReflection)
-                    {
-                        pDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
-                        pDevice->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-                        pDevice->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-                        pDevice->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
-                        pDevice->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
-
-                        PixelOffset.x = (0.5f / (float)(ReflectionMapColourRT->mWidth >> levels));
-                        PixelOffset.y = (0.5f / (float)(ReflectionMapColourRT->mHeight >> levels));
-                        RefMipBlurParams.z = 0.0f;
-
-                        float blend = 1.0f;
-                        if ((1.0f - *TimeCycle::m_InteriorBlendStrength) >= 0.0f)
-                        {
-                            if ((1.0f - *TimeCycle::m_InteriorBlendStrength) <= 1.0f)
-                                blend = 1.0f - *TimeCycle::m_InteriorBlendStrength;
-                            else
-                                blend = 1.0f;
-                        }
-                        else
-                        {
-                            blend = 0.0f;
-                        }
-                        RefMipBlurParams.w = blend;
-
-                        pDevice->SetVertexShaderConstantF(238, &PixelOffset.x, 1);
-                        pDevice->SetPixelShaderConstantF(206, &RefMipBlurParams.x, 1);
-
-                        RageDirect3DDevice9::SetTextureBoth(pDevice, 0, ReflectionMapColourRT->mD3DTexture);
-
-                        pDevice->SetPixelShader(RefMipBlurBlend_PS);
-
-                        pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-                    }
-
-                    pDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-                    pDevice->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-
-                    PixelOffset.x = (0.5f / (float)(ReflectionMapColourRT->mWidth >> levels));
-                    PixelOffset.y = (0.5f / (float)(ReflectionMapColourRT->mHeight >> levels));
-                    RefMipBlurParams.z = ((float)levels - 1.0f);
-                    RefMipBlurParams.w = (1.0f / ((float)levels + 1.0f));
-                    pDevice->SetVertexShaderConstantF(238, &PixelOffset.x, 1);
-                    pDevice->SetPixelShaderConstantF(206, &RefMipBlurParams.x, 1);
-
-                    RageDirect3DDevice9::SetTextureBoth(pDevice, 0, ReflectionMapColourRT->mD3DTexture);
-
-                    pDevice->SetPixelShader(RefMipBlur_PS);
-
-                    pDevice->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-
-                    SAFE_RELEASE(ReflectionMapColourSurface);
-                }
-            }
+            width = std::max(1u, width / 2);
+            height = std::max(1u, height / 2);
+            const float offset[4] = { 0.5f / width, 0.5f / height, 0.0f, 0.0f };
+            const float gain = std::sqrt(std::sqrt(1.0f / float(level + 1)));
+            const float params[4] = { 1.0f, 1.0f, float(level - 1), gain };
+            if (FAILED(real->SetVertexShaderConstantF(238, offset, 1)) ||
+                FAILED(real->SetPixelShaderConstantF(206, params, 1)) ||
+                !RageDirect3DDevice9::SetTextureBoth(device, 0, texture) ||
+                FAILED(real->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2)))
+                break;
         }
-
-        pDevice->SetRenderState(D3DRS_CULLMODE, prevCullMode);
-        pDevice->SetRenderState(D3DRS_ZENABLE, prevZEnable);
-        pDevice->SetRenderState(D3DRS_ZWRITEENABLE, prevZWriteEnable);
-        pDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, prevAlphaBlendEnable);
-        pDevice->SetRenderState(D3DRS_ALPHATESTENABLE, prevAlphaTestEnable);
-        pDevice->SetRenderState(D3DRS_SRCBLEND, prevSrcBlend);
-        pDevice->SetRenderState(D3DRS_DESTBLEND, prevDestBlend);
-        pDevice->SetRenderState(D3DRS_BLENDOP, prevBlendOp);
-
-        pDevice->SetSamplerState(0, D3DSAMP_ADDRESSU, prevAddressU);
-        pDevice->SetSamplerState(0, D3DSAMP_ADDRESSV, prevAddressV);
-        pDevice->SetSamplerState(0, D3DSAMP_ADDRESSW, prevAddressW);
-        pDevice->SetSamplerState(0, D3DSAMP_MINFILTER, prevMinFilter);
-        pDevice->SetSamplerState(0, D3DSAMP_MAGFILTER, prevMagFilter);
-        pDevice->SetSamplerState(0, D3DSAMP_MIPFILTER, prevMipFilter);
-
-        pDevice->SetRenderTarget(0, prevSurface);
-        pDevice->SetDepthStencilSurface(prevDepthStencilSurface);
-
-        pDevice->SetVertexDeclaration(prevVertexDecl);
-        pDevice->SetStreamSource(0, prevVertexBuffer, prevOffset, prevStride);
-
-        RageDirect3DDevice9::SetTextureBoth(pDevice, 0, prevTex);
-
-        pDevice->SetVertexShader(prevVS);
-        pDevice->SetPixelShader(prevPS);
-
-        // Release
-        SAFE_RELEASE(prevSurface);
-        SAFE_RELEASE(prevDepthStencilSurface);
-        SAFE_RELEASE(prevVertexDecl);
-        SAFE_RELEASE(prevVertexBuffer);
-        SAFE_RELEASE(prevTex);
-        SAFE_RELEASE(prevVS);
-        SAFE_RELEASE(prevPS);
+        // The previous target can itself be a level of this texture.
+        RageDirect3DDevice9::SetTextureBoth(device, 0, nullptr);
+        real->SetVertexShaderConstantF(238, previousOffset, 1);
     }
 
     static void Init()
@@ -343,17 +214,6 @@ private:
             {
                 if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &RefMipBlur_PS) != S_OK || !RefMipBlur_PS)
                     SAFE_RELEASE(RefMipBlur_PS);
-                SAFE_RELEASE(bf1);
-                SAFE_RELEASE(bf2);
-            }
-        }
-
-        if (!RefMipBlurBlend_PS)
-        {
-            if (D3DXAssembleShaderFromResourceW(hm, MAKEINTRESOURCEW(IDR_RefMipBlurBlend_PS), NULL, NULL, 0, &bf1, &bf2) == S_OK)
-            {
-                if (pDevice->CreatePixelShader((DWORD*)bf1->GetBufferPointer(), &RefMipBlurBlend_PS) != S_OK || !RefMipBlurBlend_PS)
-                    SAFE_RELEASE(RefMipBlurBlend_PS);
                 SAFE_RELEASE(bf1);
                 SAFE_RELEASE(bf2);
             }

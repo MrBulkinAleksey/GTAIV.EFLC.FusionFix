@@ -258,6 +258,10 @@ Use repeated material_inspect samples on a patched part of the road and the base
 
 For a nearby lamp post, compare the packed normals on both sides of a vertical edge. Let the vehicle settle for two seconds with no camera input. The first-person log should now show a steady head offset in the parked car. Rotate the view, pull away, stop again and switch vehicles. Verify that steering, suspension motion and the mirror still follow the vehicle and that bike lean is unaffected.
 
+## Reflection MSAA mip chain
+
+On a build started with ReflectionMSAAQuality set to 2 or 4, compare reflections on a glossy car outside and at a garage entrance. Capture REFLECTION_MAP_COLOUR when updated. Expect one downsample per lower mip, including indoors. The source level should be the preceding mip and the RGB gain should be (level + 1) to the power −0.25. Verify the scene viewport and the first texture slot after the pass. Check a device reset and repeat with ReflectionMSAAQuality at 0 as a control.
+
 ## Windshield at the screen edge
 
 From the driver’s seat, look across the A-pillar at a patterned facade or lettering. Turn the camera both ways so the same details enter and leave through the side window and the windshield. Compare a stationary view and a slow pan with FSR at 1920 × 1080. Repeat with SSRCarWindows off to isolate the forward glass reflection. SSR debug view 6 shows the view-angle weight in blue on participating panes. The car glass has its own screen-space trace even when the main SSR profiler row shows only resolve.
