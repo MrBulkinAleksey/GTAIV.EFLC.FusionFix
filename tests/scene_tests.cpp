@@ -1,6 +1,7 @@
 #include "check.hpp"
 #include "raytracing_scene_protocol.hpp"
 #include "vehicle_plates.hpp"
+#include "vehicle_motion.hpp"
 #include "script_display.hpp"
 #include "building_swaps.hpp"
 #include "static_pool_scan.hpp"
@@ -101,6 +102,38 @@ TEST(cascade_reuse_checks_the_far_edge_even_when_the_centre_matches)
     current = drawn;
     current.rows[0][3] = std::numeric_limits<double>::quiet_NaN();
     CHECK(!drawn.Fits(current, camera, 256, 2048, texels, depth));
+}
+
+TEST(rigid_tire_motion_tracks_spin_suspension_and_deformation_independently_of_jitter)
+{
+    CHECK(GtaIV::RigidTireShader(2760) && GtaIV::RigidTireShader(2762));
+    CHECK(!GtaIV::RigidTireShader(2761) && !GtaIV::RigidTireShader(2763));
+    CHECK(!GtaIV::RigidTireShader(2764) && !GtaIV::RigidTireShader(0));
+    GtaIV::WheelPose base;
+    base.data[0] = base.data[5] = base.data[10] = base.data[15] = 1.f;
+    base.data[12] = -0.75f;
+    base.data[13] = 1.4f;
+    auto next = base;
+    next.data[24] = 0.8f;
+    next.data[40] = 0.001f;
+    CHECK(next.Valid() && !next.Changed(base));
+    next.data[5] = next.data[10] = 0.f;
+    next.data[6] = 1.f;
+    next.data[9] = -1.f;
+    CHECK(next.Changed(base));
+    CHECK(next.Center()[0] == -0.75f && next.Center()[1] == 1.4f);
+    next = base;
+    next.data[14] += 0.03f;
+    CHECK(next.Changed(base));
+    next = base;
+    next.data[21] = -0.2f;
+    CHECK(!next.Changed(base));
+    next.data[42] = 1.f;
+    CHECK(next.Changed(base));
+    base.data[42] = 1.f;
+    CHECK(next.Changed(base));
+    next.data[38] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!next.Valid());
 }
 
 TEST(deferred_presentation_has_one_slot_at_frame_end)

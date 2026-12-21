@@ -58,6 +58,60 @@ VelocityOut VS_VelocityRigid(float4 position : POSITION)
     return MakeVelocityOut(position.xyz, position.xyz);
 }
 
+// gta_vehicle_tire draws a rigid wheel through its own transform before
+// applying WVP. VS3 can also flatten the contact patch. Reconstruct both
+// endpoints with the state captured for each draw, including suspension.
+float4 gWheelCurrent[11]  : register(c21);
+float4 gWheelPrevious[11] : register(c32);
+
+float3 WheelPosition(float3 p, float4 pose[11])
+{
+    float3 q = p.y * pose[1].xyz;
+    q = p.x * pose[0].xyz + q;
+    q = p.z * pose[2].xyz + q;
+    return q + pose[3].xyz;
+}
+
+float4 WheelClip(float3 p, float4 pose[11])
+{
+    float3 q = WheelPosition(p, pose);
+    [branch] if (pose[10].z > 0.0)
+    {
+        float4 shape = pose[4];
+        float4 tire = pose[5];
+        float radiusSq = dot(p.yz, p.yz);
+        if (radiusSq > tire.x * tire.x)
+        {
+            float3 scaled = p * tire.w;
+            float outer = tire.x * 1.1;
+            float contact = tire.y + 0.03 - q.z;
+            if (radiusSq * tire.w > outer * outer && contact > 0.0)
+            {
+                scaled.x += (shape.x * p.x - shape.w) * min(1.0, contact * tire.z);
+                scaled.yz += shape.yz * max(0.0, tire.y - q.z);
+            }
+            q = WheelPosition(scaled, pose);
+        }
+    }
+    float4 clip = q.y * pose[7];
+    clip = q.x * pose[6] + clip;
+    clip = q.z * pose[8] + clip;
+    return clip + pose[9];
+}
+
+VelocityOut VS_VelocityWheel(float4 position : POSITION)
+{
+    VelocityOut o;
+    o.Position = WheelClip(position.xyz, gWheelCurrent);
+    o.ClipW = o.Position.w;
+    float4 previous = WheelClip(position.xyz, gWheelPrevious);
+    // View space looks down -Z. Removing the projection offset adds
+    // jitter times clip W. Keep the actual raster position for depth.
+    o.Current = float3(o.Position.xy + gWheelCurrent[10].xy * o.Position.w, o.Position.w);
+    o.Previous = float3(previous.xy + gWheelPrevious[10].xy * previous.w, previous.w);
+    return o;
+}
+
 float4 PrevBone(float index, float row)
 {
     float u = (index + row + 0.5) * gBoneParams.y;

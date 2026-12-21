@@ -5,6 +5,7 @@ module;
 #include <limits>
 #include <optional>
 #include <raytracing_scene_protocol.hpp>
+#include <vehicle_motion.hpp>
 #include "renderer/temporal_filter.hpp"
 #include "renderer/frame_pacing.hpp"
 #include "frame_clock.hpp"
@@ -18,6 +19,7 @@ import comvars;
 import coronas;
 import d3dx9_43;
 import screenquad;
+import shaderidentity;
 import postfxstate;
 import framegeneration;
 import hdr;
@@ -406,6 +408,7 @@ public:
     static constexpr int32_t BoneRows = 512;          // distinct previous poses per frame
 
     static inline IDirect3DVertexShader9* VelocityRigidVS = nullptr;
+    static inline IDirect3DVertexShader9* VelocityWheelVS = nullptr;
     static inline IDirect3DVertexShader9* VelocitySkinnedVS = nullptr;
     static inline IDirect3DPixelShader9* VelocityPS = nullptr;
     static inline IDirect3DPixelShader9* CameraMotionPS = nullptr;
@@ -449,6 +452,7 @@ public:
         };
 
         loadCompiledShader(IDR_TEMPORAL_VS_RIGID, VelocityRigidVS);
+        loadCompiledShader(IDR_TEMPORAL_VS_WHEEL, VelocityWheelVS);
         loadCompiledShader(IDR_TEMPORAL_VS_SKINNED, VelocitySkinnedVS);
         loadCompiledShader(IDR_TEMPORAL_PS_VELOCITY, VelocityPS);
         loadCompiledShader(IDR_TEMPORAL_PS_CAMERA, CameraMotionPS);
@@ -654,7 +658,7 @@ public:
     public:
         enum class Type : uint32_t
         {
-            SceneBegin, SceneEnd, EntityBegin, EntityEnd
+            SceneBegin, SceneEnd, EntityBegin, VehicleBegin, EntityEnd
         };
 
         Type type;
@@ -673,7 +677,8 @@ public:
             {
             case Type::SceneBegin: OnSceneBegin(); break;
             case Type::SceneEnd: OnSceneEnd(); break;
-            case Type::EntityBegin: OnEntityBegin(entity); break;
+            case Type::EntityBegin: OnEntityBegin(entity, false); break;
+            case Type::VehicleBegin: OnEntityBegin(entity, true); break;
             case Type::EntityEnd: OnEntityEnd(entity); break;
             }
         }
@@ -707,7 +712,7 @@ public:
                 result = hook.unsafe_thiscall<int>(entity, a2, a3, a4, a5);
             else
             {
-                Append(CTemporalDC::Type::EntityBegin, entity);
+                Append(N == 1 ? CTemporalDC::Type::VehicleBegin : CTemporalDC::Type::EntityBegin, entity);
                 result = hook.unsafe_thiscall<int>(entity, a2, a3, a4, a5);
                 Append(CTemporalDC::Type::EntityEnd, entity);
             }
@@ -836,6 +841,7 @@ public:
         UINT NumVertices = 0;
         float World[16]{};
         int32_t Bones = -1;            // offset in the bone pool of the same frame
+        int32_t Wheel = -1;
     };
 
     struct EntityRecord
@@ -867,6 +873,7 @@ public:
         int32_t Bones = -1;             // current bones, offset in the current bone pool
         int32_t PrevBones = -1;         // previous bones, offset in the previous bone pool
         int32_t BoneRow = -1;
+        int32_t Wheel = -1, PrevWheel = -1;
 
         bool BindGeometry(IDirect3DDevice9* device) const
         {
@@ -903,6 +910,7 @@ public:
     static inline std::unordered_map<void*, EntityRecord> EntitiesPrevious;
     static inline std::vector<float> BonesCurrent;
     static inline std::vector<float> BonesPrevious;
+    static inline std::vector<GtaIV::WheelPose> WheelsCurrent, WheelsPrevious;
 
     // Track the state touched by replay while recording each draw. Motion
     // and player shadows have separate lifetimes and can use different poses.
@@ -910,7 +918,7 @@ public:
     {
         std::vector<Capture> draws;
         UINT streams;
-        bool skinned, previousPose;
+        bool skinned, previousPose, wheels = false;
 
         CaptureBatch() : streams(0), skinned(false), previousPose(false) {}
 
@@ -919,6 +927,7 @@ public:
             draws.push_back(capture);
             streams = (std::max)(streams, capture.StreamCount);
             skinned |= capture.Skinned;
+            wheels |= capture.Wheel >= 0;
             previousPose |= capture.PrevBones >= 0;
         }
 
@@ -927,7 +936,7 @@ public:
             for (auto& capture : draws) capture.ReleaseBuffers();
             draws.clear();
             streams = 0;
-            skinned = previousPose = false;
+            skinned = previousPose = wheels = false;
         }
     };
     static inline CaptureBatch Captures;
@@ -935,7 +944,8 @@ public:
     static inline uint32_t PlayerShadowFrame = 0;
     static inline void* PlayerShadowEntity = nullptr;
     static inline bool bCapturingPlayerShadow = false;
-    static inline std::vector<void*> EntityStack;
+    struct EntityScope { void* entity; bool vehicle; };
+    static inline std::vector<EntityScope> EntityStack;
     static inline IDirect3DSurface9* SceneDepthSurface = nullptr;
     static inline bool bCapturing = false;
     static inline uint32_t ObjectCaptureFrame = 0;
@@ -969,6 +979,8 @@ public:
             EntitiesPrevious.clear();
             BonesCurrent.clear();
             BonesPrevious.clear();
+            WheelsCurrent.clear();
+            WheelsPrevious.clear();
         }
 
         bCapturing = TemporalAA::NeedsSceneResolve() && TemporalAA::CurrentCamera.Valid && MotionReady() && bObjectMotionVectors && ObjectShadersLoaded();
@@ -989,10 +1001,10 @@ public:
         SAFE_RELEASE(SceneDepthSurface);
     }
 
-    static void OnEntityBegin(void* entity)
+    static void OnEntityBegin(void* entity, bool vehicle)
     {
         if (bCapturing || bCapturingPlayerShadow)
-            EntityStack.push_back(entity);
+            EntityStack.push_back({entity, vehicle || (!EntityStack.empty() && EntityStack.back().vehicle)});
     }
 
     static void OnEntityEnd(void* entity)
@@ -1051,16 +1063,18 @@ public:
         {
             return d.IndexBuffer == current.IndexBuffer && d.VertexBuffer == current.VertexBuffer && d.StartIndex == current.StartIndex &&
                 d.PrimitiveCount == current.PrimitiveCount && d.NumVertices == current.NumVertices &&
-                (d.Bones >= 0) == (current.Bones >= 0);
+                (d.Bones >= 0) == (current.Bones >= 0) && (d.Wheel >= 0) == (current.Wheel >= 0);
         };
 
         float position[3];
         const float* bones = current.Bones >= 0 && static_cast<size_t>(current.Bones + BoneFloats) <= BonesCurrent.size() ? &BonesCurrent[current.Bones] : nullptr;
-        DrawPosition(current.World, bones, position);
+        if (current.Wheel >= 0) std::copy_n(WheelsCurrent[current.Wheel].Center(), 3, position);
+        else DrawPosition(current.World, bones, position);
         auto distance = [&](const DrawRecord& d)
         {
             float p[3];
-            DrawPosition(d.World, PreviousBones(d), p);
+            if (d.Wheel >= 0) std::copy_n(WheelsPrevious[d.Wheel].Center(), 3, p);
+            else DrawPosition(d.World, PreviousBones(d), p);
             return (p[0] - position[0]) * (p[0] - position[0]) + (p[1] - position[1]) * (p[1] - position[1]) + (p[2] - position[2]) * (p[2] - position[2]);
         };
 
@@ -1101,12 +1115,36 @@ public:
         return true;
     }
 
+    // Read only rigid vehicle draws. A wheel uses its own transform
+    // before WVP, so the body's world matrix cannot identify its pose.
+    static bool ReadWheel(IDirect3DDevice9* device, DrawRecord& draw)
+    {
+        IDirect3DVertexShader9* shader = nullptr;
+        if (FAILED(device->GetVertexShader(&shader)) || !shader) return false;
+        const auto id = DrawCapture::ShaderNumber(shader, false);
+        shader->Release();
+        if (!GtaIV::RigidTireShader(id)) return true;
+
+        BOOL deform = FALSE;
+        GtaIV::WheelPose pose;
+        if (!VelocityWheelVS || (id == 2762 && FAILED(device->GetVertexShaderConstantB(9, &deform, 1))) ||
+            FAILED(device->GetVertexShaderConstantF(64, pose.data, deform ? 6 : 4)) ||
+            FAILED(device->GetVertexShaderConstantF(8, pose.data + 24, 4))) return false;
+        pose.data[40] = TemporalAA::CurrentCamera.JitterNdc[0];
+        pose.data[41] = TemporalAA::CurrentCamera.JitterNdc[1];
+        pose.data[42] = deform ? 1.f : 0.f;
+        if (!pose.Valid()) return false;
+        draw.Wheel = static_cast<int32_t>(WheelsCurrent.size());
+        WheelsCurrent.push_back(pose);
+        return true;
+    }
+
     static void CaptureDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numVertices, UINT startIndex, UINT primitiveCount)
     {
         if (type != D3DPT_TRIANGLELIST && type != D3DPT_TRIANGLESTRIP)
             return;
 
-        auto entity = EntityStack.back();
+        const auto [entity, vehicle] = EntityStack.back();
         const bool shadow = bCapturingPlayerShadow && entity == PlayerShadowEntity && PlayerShadowCaptures.draws.size() < 48;
         if (!bCapturing && !shadow) return;
 
@@ -1129,8 +1167,10 @@ public:
         if (!declInfo.Streams || declInfo.Streams > MaxStreams ||
             FAILED(device->GetStreamSource(0, &stream0, &offset0, &stride0)) ||
             FAILED(device->GetVertexShaderConstantF(0, draw.World, 4)) ||
-            (declInfo.Skinned && !ReadBonePalette(device, draw.Bones)))
+            (declInfo.Skinned && !ReadBonePalette(device, draw.Bones)) ||
+            (bCapturing && vehicle && !declInfo.Skinned && !ReadWheel(device, draw)))
         {
+            if (bCapturing) PartialMotion = true;
             decl->Release();
             indices->Release();
             SAFE_RELEASE(stream0);
@@ -1157,7 +1197,8 @@ public:
         const float* prior = previous && declInfo.Skinned && bSkinnedMotionVectors && bVertexTextureSupported
             ? PreviousBones(*previous) : nullptr;
         const bool poseMoved = prior && std::memcmp(prior, &BonesCurrent[draw.Bones], BoneFloats * sizeof(float)) != 0;
-        const bool moved = worldMoved || poseMoved;
+        const bool wheelMoved = previous && draw.Wheel >= 0 && WheelsCurrent[draw.Wheel].Changed(WheelsPrevious[previous->Wheel]);
+        const bool moved = worldMoved || poseMoved || wheelMoved;
         if (!moved && !shadow)
         {
             decl->Release();
@@ -1201,7 +1242,12 @@ public:
             PlayerShadowCaptures.Append(capture);
         }
         if (!moved) return;
-        if (FAILED(device->GetVertexShaderConstantF(8, capture.WorldViewProj, 4)) ||
+        if (draw.Wheel >= 0)
+        {
+            capture.Wheel = draw.Wheel;
+            capture.PrevWheel = previous->Wheel;
+        }
+        if ((draw.Wheel < 0 && FAILED(device->GetVertexShaderConstantF(8, capture.WorldViewProj, 4))) ||
             FAILED(device->GetRenderState(D3DRS_CULLMODE, &capture.CullMode)))
         {
             PartialMotion = true;
@@ -1262,11 +1308,13 @@ public:
         PostFxPass::SavedSceneDraw draw;
         IDirect3DVertexBuffer9* streams[MaxStreams]{};
         UINT offsets[MaxStreams]{}, strides[MaxStreams]{};
-        float vsConstants[21 * 4], vsBones[BoneFloats];
+        static constexpr UINT WheelEnd = 21 + 2 * GtaIV::WheelPose::Registers;
+        float vsConstants[WheelEnd * 4], vsBones[BoneFloats];
         bool saved;
 
         StateBackup(IDirect3DDevice9* dev, DrawKind kind, const CaptureBatch& batch) : device(dev),
-            vsRegisters(kind == DrawKind::Objects ? (batch.skinned ? 21u : 20u) : kind == DrawKind::PlayerShadow ? 12u : 0u),
+            vsRegisters(kind == DrawKind::Objects ? (batch.wheels ? WheelEnd : batch.skinned ? 21u : 20u) :
+                kind == DrawKind::PlayerShadow ? 12u : 0u),
             streamCount(batch.streams), saveBones(batch.skinned),
             scene(dev, kind == DrawKind::PlayerShadow ? 0u : 1u),
             poses(dev, kind == DrawKind::Objects && batch.previousPose ? 1u : 0u),
@@ -1456,6 +1504,8 @@ public:
         }
         std::swap(BonesPrevious, BonesCurrent);
         BonesCurrent.clear();
+        std::swap(WheelsPrevious, WheelsCurrent);
+        WheelsCurrent.clear();
         PlayerShadowFrame = SceneFrame;
     }
 
@@ -1624,6 +1674,17 @@ public:
         for (auto& capture : Captures.draws)
         {
             if (!capture.BindGeometry(device) || FAILED(device->SetRenderState(D3DRS_CULLMODE, capture.CullMode))) continue;
+
+            if (capture.Wheel >= 0)
+            {
+                // Both transforms and both WVPs come from the original
+                // draw. Keep the currently bound skinned palette intact.
+                constexpr UINT rows = GtaIV::WheelPose::Registers;
+                if (SUCCEEDED(device->SetVertexShaderConstantF(21, WheelsCurrent[capture.Wheel].data, rows)) &&
+                    SUCCEEDED(device->SetVertexShaderConstantF(21 + rows, WheelsPrevious[capture.PrevWheel].data, rows)) &&
+                    SUCCEEDED(device->SetVertexShader(VelocityWheelVS)) && capture.Draw(device)) ++drawn;
+                continue;
+            }
 
             float poses[48];
             std::memcpy(poses, capture.World, sizeof(capture.World));
@@ -2950,7 +3011,7 @@ export namespace TemporalAA
             const float cosine = heading && flat > 0.0f ? (m[4] * heading[0] + m[5] * heading[1]) / flat : 0.0f;
             char text[256];
             std::snprintf(text, sizeof(text), "%.2fm %s%s r(%.2f %.2f %.2f) f(%.2f %.2f %.2f) u(%.2f %.2f %.2f) cos %.2f prims %u",
-                d, draw.Bones >= 0 ? "skinned " : "", rows ? "rows" : "cols", m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10],
+                d, draw.Wheel >= 0 ? "wheel " : draw.Bones >= 0 ? "skinned " : "", rows ? "rows" : "cols", m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10],
                 cosine, draw.PrimitiveCount);
             std::string line = text;
             if (draw.Bones >= 0 && size_t(draw.Bones) + 12 <= Temporal::BonesPrevious.size())

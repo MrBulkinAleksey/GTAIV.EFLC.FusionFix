@@ -1,6 +1,7 @@
 #include "TemporalIds.h"
 
 IDR_TEMPORAL_VS_RIGID           RCDATA "VelocityRigid.vso"
+IDR_TEMPORAL_VS_WHEEL           RCDATA "VelocityWheel.vso"
 IDR_TEMPORAL_VS_SKINNED         RCDATA "VelocitySkinned.vso"
 IDR_TEMPORAL_PS_VELOCITY        RCDATA "Velocity.pso"
 IDR_TEMPORAL_PS_CAMERA          RCDATA "CameraMotion.pso"
