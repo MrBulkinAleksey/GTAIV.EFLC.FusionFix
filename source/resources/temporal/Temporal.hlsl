@@ -126,7 +126,8 @@ float4 PS_Velocity(VelocityOut i, out float depth : DEPTH) : COLOR0
 
 sampler2D SceneDepth : register(s0);
 
-float4 gProjection : register(c0); // 1/P00, 1/P11, P20 and P21 of the (jittered) projection
+// Both offsets include the texel-centre to D3D9 raster correction in NDC.
+float4 gProjection : register(c0); // 1/P00, 1/P11, corrected P20 and P21 of the jittered projection
 float4 gJitter     : register(c1); // xy: jitter in NDC, z: near, w: log2(far / near)
 row_major float4x4 gReproject : register(c2); // current view space -> previous clip space, jitter excluded
 float4 gDepthRange : register(c6); // x: far / (far - near)

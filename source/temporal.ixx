@@ -1452,10 +1452,15 @@ public:
         float constants[7 * 4]{};
         constants[0] = static_cast<float>(1.0 / camera.Projection.m[0][0]);
         constants[1] = static_cast<float>(1.0 / camera.Projection.m[1][1]);
-        constants[2] = static_cast<float>(camera.Projection.m[2][0]);
-        constants[3] = static_cast<float>(camera.Projection.m[2][1]);
-        constants[4] = camera.JitterNdc[0];
-        constants[5] = camera.JitterNdc[1];
+        // ScreenQuad interpolates texel centres, but the geometry that wrote
+        // depth was sampled at integer D3D9 coordinates. Shift both the view
+        // ray and its current endpoint so a stationary camera stays still.
+        const float dx = -1.f / static_cast<float>(camera.Width);
+        const float dy =  1.f / static_cast<float>(camera.Height);
+        constants[2] = static_cast<float>(camera.Projection.m[2][0]) + dx;
+        constants[3] = static_cast<float>(camera.Projection.m[2][1]) + dy;
+        constants[4] = camera.JitterNdc[0] + dx;
+        constants[5] = camera.JitterNdc[1] + dy;
         constants[6] = camera.Near;
         constants[7] = camera.LogDepthRange;
         reproject.To(&constants[8]);
