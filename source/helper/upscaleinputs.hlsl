@@ -7,7 +7,8 @@ cbuffer Sizes : register(b0)
     uint2 displaySize;
     uint features;
     uint padding;
-    float2 jitterDelta;
+    float2 sampleOffset; // pixel centre minus current jitter
+    float2 previousJitter;
 };
 Texture2D<float4> scene : register(t0);
 Texture2D<float> depth : register(t1);
@@ -89,11 +90,15 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // Keep an off-screen vector for disocclusion, but never mix it with
     // reflection motion or spread it to adjacent background pixels.
     const bool validMotion = all(abs(receiver) < 1.0);
-    float2 mv = all(isfinite(receiver)) ? receiver : 0.0;
+    const float2 centrePx = float2(p) + sampleOffset;
+    const float2 previousPx = centrePx + receiver * float2(renderSize);
+    const bool receiverInside = validMotion && InputPositionInside(previousPx.x, previousPx.y, renderSize.x, renderSize.y);
+    const bool finiteMotion = all(isfinite(receiver));
+    float2 mv = finiteMotion ? receiver : 0.0;
     float reactive = validMotion ? alpha : 1.0;
     // Keep a wire's own motion even where a second silhouette crosses it.
     const bool thin = ThinForeground(farCount,id.x,id.y,renderSize.x,renderSize.y);
-    const bool dilate = nearCount >= 2 && !thin;
+    const bool dilate = nearCount >= 2 && !thin && (receiverInside || !finiteMotion);
     [branch] if (dilate || (masks && nearCount > 0))
     {
         const float2 foreground = velocity[source];
@@ -101,12 +106,20 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         {
             const float2 offset = (mv - foreground) * float2(renderSize);
             const float distanceSq = dot(offset, offset);
-            if (dilate && (distanceSq > 0.25 || !validMotion)) mv = foreground;
+            if (dilate && (distanceSq > 0.25 || !validMotion))
+            {
+                // Both the sampled neighbour and the pixel borrowing its
+                // motion must have been visible before the camera moved.
+                const float2 borrowed = centrePx + foreground * float2(renderSize);
+                const int2 donor = source - p;
+                if (InputBorrowInside(borrowed.x, borrowed.y, donor.x, donor.y, renderSize.x, renderSize.y))
+                    mv = foreground;
+            }
             if (masks)
                 reactive = max(reactive, (thin ? 0.18 : 0.45) * smoothstep(0.5, 5.0, sqrt(distanceSq)));
         }
     }
-    const bool mixReflection = AllowReflectionMotion(nearCount,thin,alpha,validMotion);
+    const bool mixReflection = AllowReflectionMotion(nearCount,thin,alpha,receiverInside);
     [branch] if (reflected && (masks || mixReflection))
     {
         const float4 hit = reflection[p];
@@ -138,8 +151,9 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const float delta = dot(max(litScene[p].rgb, 0.0) - rgb, luma) / (0.12 + dot(rgb, luma));
         const float light = isfinite(delta) ? clamp(delta, -1.0, 4.0) : 0.0;
         currentLighting[p] = float2(light, 1.0 - z);
-        const float2 old = float2(p) + 0.5 + receiver * float2(renderSize) + jitterDelta;
-        if ((features & InputLightingHistory) && validMotion && all(isfinite(old)) && all(old >= 0.0) && all(old < float2(renderSize)))
+        // Lighting history is a jittered raster, unlike upscaler motion.
+        const float2 old = previousPx + previousJitter;
+        if ((features & InputLightingHistory) && validMotion && InputPositionInside(old.x, old.y, renderSize.x, renderSize.y))
         {
             const float2 prior = previousLighting[int2(old)];
             const float confidence = 1.0 - smoothstep(tolerance, 2.0 * tolerance, abs(prior.y - (1.0 - z)));

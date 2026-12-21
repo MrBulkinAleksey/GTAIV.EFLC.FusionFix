@@ -447,6 +447,26 @@ TEST(upscale_thin_foreground_counts_only_visible_neighbours)
                 }
 }
 
+TEST(upscale_camera_pan_keeps_disocclusions_outside_history)
+{
+    using namespace UpscaleInput;
+    // At 853x533 a two-pixel pan is a small, valid velocity. The first
+    // two pixels still have no previous sample to blend a reflection into.
+    const auto visible = [](float x, float y) { return InputPositionInside(x, y, 853u, 533u); };
+    CHECK(!AllowReflectionMotion(0, false, 0.01f, visible(1.5f - 2.f, 99.f)));
+    CHECK(AllowReflectionMotion(0, false, 0.01f, visible(2.5f - 2.f, 99.f)));
+    CHECK(visible(0.f, 0.f));
+    CHECK(visible(852.75f, 532.75f));
+    CHECK(!visible(853.f, 532.f));
+    CHECK(!visible(852.f, 533.f));
+    CHECK(!visible(1.f, -0.01f));
+    CHECK(!visible(std::numeric_limits<float>::quiet_NaN(), 1.f));
+    CHECK(!InputBorrowInside(0.5f, 20.f, -1, 0, 853u, 533u));
+    CHECK(!InputBorrowInside(-0.5f, 20.f, 1, 0, 853u, 533u));
+    CHECK(!InputBorrowInside(852.5f, 532.5f, 0, 1, 853u, 533u));
+    CHECK(InputBorrowInside(852.5f, 532.5f, -1, -1, 853u, 533u));
+}
+
 TEST(upscale_reflection_motion_ignores_depth_slope_but_preserves_silhouettes)
 {
     using namespace UpscaleInput;

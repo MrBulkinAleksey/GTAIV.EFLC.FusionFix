@@ -5,6 +5,7 @@
 // after the direct queue's corresponding allocator has completed.
 class UpscaleInputs
 {
+    static constexpr UINT SizeConstants = 10;
     static constexpr UINT SrvCount = 8, Count = SrvCount + 5;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> prepare, fallback;
@@ -79,7 +80,7 @@ public:
         };
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants = { 0, 0, 8 };
+        params[0].Constants = { 0, 0, SizeConstants };
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = { 2, ranges };
         D3D12_ROOT_SIGNATURE_DESC rs{};
@@ -175,7 +176,9 @@ public:
         const UINT features = (frame.reactive ? InputTransparency : 0u) | (lit ? InputLighting : 0u) |
             (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u) | (reuse ? InputLightingHistory : 0u);
         const UINT constants[] = { frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u,
-            std::bit_cast<UINT>(lastJitterX - frame.jitterX), std::bit_cast<UINT>(lastJitterY - frame.jitterY) };
+            std::bit_cast<UINT>(0.5f - frame.jitterX), std::bit_cast<UINT>(0.5f - frame.jitterY),
+            std::bit_cast<UINT>(lastJitterX), std::bit_cast<UINT>(lastJitterY) };
+        static_assert(std::size(constants) == SizeConstants);
         cmd->SetComputeRoot32BitConstants(0, std::size(constants), constants, 0);
         if (current) RenderScene::DX12::TransitionCompute(cmd, false, current);
         cmd->SetComputeRootDescriptorTable(1, gpu);

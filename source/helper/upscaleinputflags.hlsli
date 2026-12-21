@@ -45,11 +45,24 @@ INPUT_SHARED float InputHighlightWeight(bool gatherAlpha, float coverage, float 
     return gatherAlpha && weight > reactive ? weight : 0.0f;
 }
 
+// A short pan can move the previous position outside the active rectangle
+// even when both normalized motion components are much smaller than one.
+INPUT_SHARED bool InputPositionInside(float x, float y, INPUT_UINT width, INPUT_UINT height)
+{
+    return x >= 0.0f && x < float(width) && y >= 0.0f && y < float(height);
+}
+
+INPUT_SHARED bool InputBorrowInside(float x, float y, int dx, int dy, INPUT_UINT width, INPUT_UINT height)
+{
+    return InputPositionInside(x, y, width, height) &&
+           InputPositionInside(x + float(dx), y + float(dy), width, height);
+}
+
 // A slight depth slope across the receiver is not a silhouette. Protect
 // actual foreground edges, thin objects and transparent receivers.
-INPUT_SHARED bool AllowReflectionMotion(int nearCount, bool thin, float alpha, bool validMotion)
+INPUT_SHARED bool AllowReflectionMotion(int nearCount, bool thin, float alpha, bool receiverInside)
 {
-    return !nearCount && !thin && alpha < 0.1f && validMotion;
+    return !nearCount && !thin && alpha < 0.1f && receiverInside;
 }
 
 #undef INPUT_SHARED
