@@ -343,13 +343,15 @@ Check that the two filenames end in `before-draw-N.bmp` and `after-draw-N.bmp` w
 
 ## Sampling a reflection without image files
 
-Send a `frame_capture` request with `rtprobes` set to `world`, `glass` or `both`. Use matching ASI and server versions. Older builds can silently ignore this option. For example, sample two points on opposite sides of a reflection boundary with
+Send a `frame_capture` request with `rtprobes` set to `world`, `glass`, `both` (world and glass) or `clouds`. Use matching ASI and server versions. Older builds can silently ignore this option. For example, sample two points on opposite sides of a reflection boundary with
 
 ```json
 {"cmd":"frame_capture","rtprobes":"world","probes":"0.435,0.750/0.450,0.750","lines":0,"pictures":0,"draw_pictures":0,"stretch_pictures":0}
 ```
 
 Check the texture frame, validity and reprojection status in the summary. Each probe reports the texel coordinates and unfiltered RGBA values stored in the buffer. World alpha encodes signed depth. Glass alpha encodes pane depth. Expect an empty picture list and zero tracked draws. This mode still copies each selected surface to system memory once. Keep it separate from timing runs. Use `rtreflection=1` or `rtglass=1` in a separate request for full images.
+
+For `rtprobes=clouds` or the full image with `rtclouds=1`, coordinates are on the sky map. For a normalized reflected world direction above the horizon, use `uv = 0.5 + 0.5 * dir.xy / (1 + dir.z)`. The zenith is at the centre. RGB contains premultiplied scene light before the reflection brightness multiplier. Alpha is transmittance, so clear sky has alpha one. Compare the cloud and world texture frame numbers before matching samples. A zero cloud frame indicates an invalid map.
 
 World captures include the matching packet's debug view, local and distant sprite counts, blended local sprites, alpha atlas requests and multiplicative draws in the raster list. Atlas requests do not guarantee residency. If the texture and packet frames differ, the counts are unavailable. These totals describe the scene. Use `dxr_view` mode 8 to identify the nearest layer at the probe itself.
 

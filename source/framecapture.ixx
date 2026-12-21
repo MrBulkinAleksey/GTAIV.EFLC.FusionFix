@@ -55,7 +55,8 @@ import upscaler;
 //                   whole too (the lighting pass, without every other stretch of its target's name)
 //  rtglass          1: save the previous DXR storefront result as a picture and raw RGBA16F (alpha is glass depth)
 //  rtreflection     1: save the previous DXR world reflection as a picture and raw RGBA16F (signed alpha is depth)
-//  rtprobes         world, glass or both: only sample the listed points, skipping image files and draw tracking
+//  rtclouds         1: save the DXR cloud hemisphere as RGBA16F (alpha is transmittance)
+//  rtprobes         world, glass, both or clouds: only sample the listed points, skipping image files and draw tracking
 export namespace FrameCapture
 {
     struct Options
@@ -69,7 +70,8 @@ export namespace FrameCapture
         bool drawBefore = false;
         bool rtGlass = false;
         bool rtReflection = false;
-        enum class RayProbes { Off, World, Glass, Both };
+        bool rtClouds = false;
+        enum class RayProbes { Off, World, Glass, Both, Clouds };
         RayProbes rtProbes = RayProbes::Off;
         std::vector<DrawCapture::Point> probes;
         std::string raw;
@@ -189,13 +191,16 @@ namespace FrameCapture
             o.rtGlass = value != "0" && value != "false";
         else if (key == "rtreflection")
             o.rtReflection = value != "0" && value != "false";
+        else if (key == "rtclouds")
+            o.rtClouds = value != "0" && value != "false";
         else if (key == "rtprobes")
         {
             const auto mode = Lower(value);
             if (mode == "world") o.rtProbes = Options::RayProbes::World;
             else if (mode == "glass") o.rtProbes = Options::RayProbes::Glass;
             else if (mode == "both") o.rtProbes = Options::RayProbes::Both;
-            else throw std::runtime_error("rtprobes requires world, glass or both");
+            else if (mode == "clouds") o.rtProbes = Options::RayProbes::Clouds;
+            else throw std::runtime_error("rtprobes requires world, glass, both or clouds");
         }
         else if (key == "raw")
             o.raw = Lower(value);
@@ -234,7 +239,7 @@ namespace FrameCapture
     static void ValidateOptions(const Options& o)
     {
         if (o.inspect && o.probes.size() != 1) throw std::runtime_error("material inspection requires one point");
-        if (o.rtProbes != Options::RayProbes::Off && (o.probes.empty() || o.inspect || o.rtGlass || o.rtReflection))
+        if (o.rtProbes != Options::RayProbes::Off && (o.probes.empty() || o.inspect || o.rtGlass || o.rtReflection || o.rtClouds))
             throw std::runtime_error("rtprobes requires probes and cannot be combined with inspection or full reflection captures");
     }
 
@@ -434,6 +439,14 @@ namespace FrameCapture
                 summary += sprites + "\n";
             }
             saveRayTexture(R.RayWorldTexture(), "DXR world reflection", "rt-reflection");
+        }
+        if (options.rtClouds || options.rtProbes == RayProbes::Clouds)
+        {
+            const auto line = std::format("DXR cloud hemisphere: scene frame {}, texture frame {}, world frame {}, size {}, detailed {}, brightness {:.3f}, alpha transmittance",
+                frame, R.nRayCloudFrame, R.nRTReflectionFrame, R.rayCloudSize, R.fineReflections, R.fVolumetricCloudsReflectionBrightness);
+            text += "      " + line + "\n";
+            summary += line + "\n";
+            saveRayTexture(R.nRayCloudFrame ? R.RayCloudTex : nullptr, "DXR cloud hemisphere", "rt-clouds");
         }
     }
 
