@@ -74,10 +74,15 @@ namespace PostFxPass
             return true;
         }
 
+        bool Matches(UINT width, UINT height, D3DFORMAT format) const
+        {
+            return texture && targetWidth == width && targetHeight == height && targetFormat == format;
+        }
+
         // Only for render-thread scratch targets without outstanding bridge copies.
         bool Ensure(IDirect3DDevice9* device, UINT width, UINT height, D3DFORMAT format)
         {
-            if (texture && targetWidth == width && targetHeight == height && targetFormat == format) return true;
+            if (Matches(width, height, format)) return true;
             if (PassTargetCoolingDown(failedAt)) return false;
             Release();
             if (Create(device, width, height, format)) return true;

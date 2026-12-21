@@ -275,12 +275,13 @@ namespace
     // COM references here would prevent D3D9 from resetting its default pool.
     struct TrackedCopies
     {
-        IDirect3DResource9* targets[3]{};
+        IDirect3DResource9* targets[6]{};
 
         static TrackedCopies From(const Inputs& inputs)
         {
             using T = Protocol::Texture;
-            return { { inputs[size_t(T::Present)], inputs[size_t(T::HudLess)] } };
+            return { { inputs[size_t(T::Present)], inputs[size_t(T::HudLess)], inputs[size_t(T::Color)],
+                       inputs[size_t(T::Depth)], inputs[size_t(T::Motion)], inputs[size_t(T::Reactive)] } };
         }
 
         static TrackedCopies From(const Textures& outputs)

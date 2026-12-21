@@ -156,6 +156,14 @@ public:
         return keepDepth || !depth || SUCCEEDED(device->SetDepthStencilSurface(nullptr));
     }
 
+    // Redirect a game draw to a matching color surface while retaining
+    // its depth test and the exact viewport and scissor it would have used.
+    bool RedirectPrimary(IDirect3DSurface9* target)
+    {
+        return target && DetachSecondary(true) && SUCCEEDED(device->SetRenderTarget(0, target)) &&
+            SUCCEEDED(device->SetViewport(&viewport)) && SUCCEEDED(device->SetScissorRect(&scissor));
+    }
+
     // A failed preflight has not touched the device. Rebinding just
     // target zero would reset a viewport we may have failed to capture.
     void Discard()

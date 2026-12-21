@@ -432,7 +432,7 @@ public:
         destroy(SteadyDepthRT[0]);
         destroy(SteadyDepthRT[1]);
         ClearPlayerShadowCaptures();
-        ReleaseSceneTargets();
+        ReleaseSceneTargets(resizing);
         MotionFrame = 0;
         OpaqueFrame = 0;
         SteadyFrame = 0;
@@ -730,6 +730,7 @@ public:
         camera.Cut = camera.Valid && IsCameraCut();
 
         Upscaler::Update();
+        RetireSceneTargets();
         const auto mode = GetMode();
         const bool local = mode == Mode::Off || mode == Mode::TAA;
         NativeRayTracing = camera.Valid && local && !RenderScale::IsActive() && Upscaler::IsAvailable(Upscaler::Backend::Native) &&
@@ -1795,55 +1796,48 @@ public:
     // ---------------------------------------------------------------------------------------------
     // Targets of the scene's size, render thread: made on first use, given back at a device reset
 
-    static inline IDirect3DTexture9* SceneCopyTexture = nullptr;  // the scene's format: the rain draws into it, the stipple filter writes it
-    static inline IDirect3DSurface9* SceneCopySurface = nullptr;
-    static inline IDirect3DTexture9* RainLayerTexture = nullptr;  // what the rain changed
-    static inline IDirect3DSurface9* RainLayerSurface = nullptr;
-    static inline bool bSceneTargetsFailed = false;               // not tried again until the next reset
+    static inline PostFxPass::ColorTarget SceneCopy; // shared by rain and the stipple filter
+    static inline PostFxPass::ColorTarget RainLayer;
+    static inline uint32_t LastSceneCopy = 0, LastRainLayer = 0;
 
     static IDirect3DDevice9* RealDevice()
     {
         return RageDirect3DDevice9::GetRuntimeDevice();
     }
 
-    static void ReleaseSceneTargets()
+    // The stipple result can still be a source of an asynchronous bridge
+    // copy at a render scale change. Only a device reset forces release.
+    static bool EnsureInput(PostFxPass::ColorTarget& target, IDirect3DDevice9* device, UINT width, UINT height, D3DFORMAT format)
     {
-        SAFE_RELEASE(SceneCopySurface);
-        SAFE_RELEASE(SceneCopyTexture);
-        SAFE_RELEASE(RainLayerSurface);
-        SAFE_RELEASE(RainLayerTexture);
-        bSceneTargetsFailed = false;
+        if (!device || !width || !height || rage::grcDevice::IsDeviceLost() || Upscaler::IsDxvkDeviceLost()) return false;
+        if (target.Matches(width, height, format)) return true;
+        return Upscaler::TargetCopiesComplete(target.texture) && target.Ensure(device, width, height, format);
+    }
+
+    static void ReleaseSceneTargets(bool resizing = false)
+    {
+        if (!resizing || Upscaler::TargetCopiesComplete(SceneCopy.texture))
+            SceneCopy.Release();
+        RainLayer.Release();
+        LastSceneCopy = LastRainLayer = 0;
         RainFrame = 0;
         StippleFrame = 0;
     }
 
-    static IDirect3DSurface9* GetSceneTarget(IDirect3DDevice9* device, IDirect3DTexture9*& texture, IDirect3DSurface9*& surface, UINT width, UINT height, D3DFORMAT format)
+    static void RetireSceneTargets()
     {
-        if (texture)
-        {
-            D3DSURFACE_DESC desc{};
-            texture->GetLevelDesc(0, &desc);
-            if (desc.Width == width && desc.Height == height && desc.Format == format)
-                return surface;
-            SAFE_RELEASE(surface);
-            SAFE_RELEASE(texture);
-        }
-        // Not made while the device is being reset: it would be alive at the Reset
-        if (bSceneTargetsFailed || rage::grcDevice::IsDeviceLost())
-            return nullptr;
-        if (FAILED(device->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, format, D3DPOOL_DEFAULT, &texture, nullptr)) || !texture ||
-            FAILED(texture->GetSurfaceLevel(0, &surface)) || !surface)
-        {
-            SAFE_RELEASE(texture);
-            bSceneTargetsFailed = true;
-            return nullptr;
-        }
-        return surface;
+        // Keep short lulls in the rain and temporary menu transitions cheap.
+        const auto frame = TemporalAA::SceneFrame;
+        if (RainLayer && frame - LastRainLayer >= 60) RainLayer.Release();
+        if (SceneCopy && frame - LastSceneCopy >= 60 && Upscaler::TargetCopiesComplete(SceneCopy.texture))
+            SceneCopy.Release();
     }
 
     static IDirect3DSurface9* GetSceneCopy(IDirect3DDevice9* device, const D3DSURFACE_DESC& scene)
     {
-        return GetSceneTarget(device, SceneCopyTexture, SceneCopySurface, scene.Width, scene.Height, scene.Format);
+        if (!EnsureInput(SceneCopy, device, scene.Width, scene.Height, scene.Format)) return nullptr;
+        LastSceneCopy = TemporalAA::SceneFrame;
+        return SceneCopy.surface;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1855,82 +1849,54 @@ public:
     // or to the scene when it did not resolve.
 
     static inline SafetyHookInline shRenderRain{};
-    static inline IDirect3DSurface9* RainScene = nullptr;   // the scene's target while the rain draws into the copy
-    static inline D3DVIEWPORT9 RainViewport{};
-    static inline uint32_t RainFrame = 0;                    // SceneFrame of the layer, 0 once it was added
+    static inline uint32_t RainFrame = 0; // SceneFrame of the layer, 0 once it was added
 
     static void __fastcall RenderRain(float* rain, void* edx)
     {
-        // The amount of rain comes first, nothing is drawn without it
-        bool layer = rain && *rain > 0.0f && BeginRain();
-        shRenderRain.unsafe_thiscall(rain);
-        if (layer)
-            EndRain();
+        if (!rain || !(*rain > 0.0f) || !DrawSeparateRain(rain))
+            shRenderRain.unsafe_thiscall(rain);
     }
 
-    static bool BeginRain()
+    // False means the original game draw has not yet run.
+    static bool DrawSeparateRain(float* rain)
     {
         using namespace TemporalAA;
-
-        // Only where the resolve adds it back, once a scene
-        if (!bRainLayer || !RainLayerPS || !RainCompositePS || !IsJitterActive() || MotionFrame != SceneFrame || RainFrame == SceneFrame)
+        if (!bRainLayer || !RainLayerPS || !RainCompositePS || !IsJitterActive() ||
+            !SceneFrame || MotionFrame != SceneFrame || RainFrame == SceneFrame)
             return false;
         auto device = RealDevice();
-        if (!device)
-            return false;
+        if (!device || rage::grcDevice::IsDeviceLost() || Upscaler::IsDxvkDeviceLost()) return false;
 
-        // The camera's scene: the other phases draw into smaller targets
-        IDirect3DSurface9* scene = nullptr;
+        SavedFrameTargets targets(device);
+        auto* scene = targets.Primary();
         D3DSURFACE_DESC desc{};
-        device->GetRenderTarget(0, &scene);
-        if (!scene || FAILED(scene->GetDesc(&desc)) || desc.Width != static_cast<UINT>(HistoryWidth) || desc.Height != static_cast<UINT>(HistoryHeight))
+        if (!targets || FAILED(scene->GetDesc(&desc)) || desc.Width != UINT(HistoryWidth) || desc.Height != UINT(HistoryHeight) ||
+            desc.MultiSampleType != D3DMULTISAMPLE_NONE || !GetSceneCopy(device, desc) || scene == SceneCopy.surface ||
+            !RainLayer.Ensure(device, desc.Width, desc.Height, D3DFMT_A16B16G16R16F) ||
+            FAILED(device->StretchRect(scene, nullptr, SceneCopy.surface, nullptr, D3DTEXF_POINT)))
         {
-            SAFE_RELEASE(scene);
+            targets.Discard();
             return false;
         }
+        LastRainLayer = SceneFrame;
+        if (!targets.RedirectPrimary(SceneCopy.surface)) return false;
 
-        auto copy = GetSceneCopy(device, desc);
-        auto layer = GetSceneTarget(device, RainLayerTexture, RainLayerSurface, desc.Width, desc.Height, D3DFMT_A16B16G16R16F);
-        if (!copy || !layer || FAILED(device->StretchRect(scene, nullptr, copy, nullptr, D3DTEXF_POINT)))
-        {
-            scene->Release();
-            return false;
-        }
-
-        if (FAILED(device->GetViewport(&RainViewport)) || FAILED(device->SetRenderTarget(0, copy)))
-        {
-            scene->Release();
-            return false;
-        }
-        device->SetViewport(&RainViewport);
-        RainScene = scene;
-        return true;
-    }
-
-    static void EndRain()
-    {
-        using namespace TemporalAA;
-
-        auto device = RealDevice();
-        auto scene = RainScene;
-        RainScene = nullptr;
-        device->SetRenderTarget(0, scene);
-        device->SetViewport(&RainViewport);
-
+        scene->AddRef();
+        shRenderRain.unsafe_thiscall(rain);
+        const bool restored = targets.Restore();
         IDirect3DTexture9* sceneTexture = nullptr;
-        scene->GetContainer(__uuidof(IDirect3DTexture9), reinterpret_cast<void**>(&sceneTexture));
-        const bool drawn = sceneTexture && RunFullscreen(device,
-            { RainLayerSurface, RainLayerPS, float(HistoryWidth), float(HistoryHeight) },
-            { { 0, SceneCopyTexture }, { 1, sceneTexture } });
+        const bool drawn = restored && RainLayer && SceneCopy && LastRainLayer == SceneFrame &&
+            !rage::grcDevice::IsDeviceLost() && !Upscaler::IsDxvkDeviceLost() &&
+            SUCCEEDED(scene->GetContainer(__uuidof(IDirect3DTexture9), reinterpret_cast<void**>(&sceneTexture))) &&
+            sceneTexture && RunFullscreen(device, { RainLayer.surface, RainLayerPS, float(desc.Width), float(desc.Height) },
+                { { 0, SceneCopy.texture }, { 1, sceneTexture } });
         SAFE_RELEASE(sceneTexture);
         if (drawn)
             RainFrame = SceneFrame;
-        else
-        {
-            // Preserve the game's rain if the layer could not be separated.
-            device->StretchRect(SceneCopySurface, nullptr, scene, nullptr, D3DTEXF_POINT);
-        }
+        else if (SceneCopy && LastRainLayer == SceneFrame && !rage::grcDevice::IsDeviceLost() && !Upscaler::IsDxvkDeviceLost())
+            device->StretchRect(SceneCopy.surface, nullptr, scene, nullptr, D3DTEXF_POINT);
         scene->Release();
+        return true;
     }
 
     // Adds the layer to target: the resolved picture, at any size, or the scene that was not resolved
@@ -1938,9 +1904,8 @@ public:
     {
         using namespace TemporalAA;
 
-        if (RainFrame != SceneFrame || !RainLayerTexture || !target)
+        if (!RainFrame || RainFrame != SceneFrame || !RainLayer || !target)
             return;
-        RainFrame = 0;
         auto device = RealDevice();
         D3DSURFACE_DESC desc{};
         if (!device || FAILED(target->GetDesc(&desc)))
@@ -1954,8 +1919,9 @@ public:
             0.0f, 0.0f,
         };
 
-        RunFullscreen(device, { target, RainCompositePS, float(desc.Width), float(desc.Height), offset, 1, nullptr, true },
-            { { 0, RainLayerTexture, resolved ? D3DTEXF_LINEAR : D3DTEXF_POINT } });
+        if (RunFullscreen(device, { target, RainCompositePS, float(desc.Width), float(desc.Height), offset, 1, nullptr, true },
+            { { 0, RainLayer.texture, resolved ? D3DTEXF_LINEAR : D3DTEXF_POINT } }))
+            RainFrame = 0;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1972,7 +1938,7 @@ public:
     {
         using namespace TemporalAA;
 
-        if (!scene || !filter || StippleFrame == SceneFrame)
+        if (!scene || scene == SceneCopy.texture || !filter || StippleFrame == SceneFrame)
             return nullptr;
         auto device = RealDevice();
         // GBUFFER_2.w marks the stippled pixels, which the filter keeps to with Definition on (c223.z)
@@ -1991,7 +1957,7 @@ public:
         if (!RunFullscreen<76>(device, { copy, filter, width, height, texelSize, 1 },
             { { 0, gbuffer2->mD3DTexture }, { 2, scene, D3DTEXF_LINEAR } })) return nullptr;
         StippleFrame = SceneFrame;
-        return SceneCopyTexture;
+        return SceneCopy.texture;
     }
 
     // The filtered copy into the scene, for a scene nothing resolved
@@ -1999,9 +1965,9 @@ public:
     {
         auto device = RealDevice();
         IDirect3DSurface9* sceneSurface = nullptr;
-        if (!device || !scene || !SceneCopySurface || FAILED(scene->GetSurfaceLevel(0, &sceneSurface)) || !sceneSurface)
+        if (!device || !scene || !SceneCopy.surface || FAILED(scene->GetSurfaceLevel(0, &sceneSurface)) || !sceneSurface)
             return;
-        device->StretchRect(SceneCopySurface, nullptr, sceneSurface, nullptr, D3DTEXF_POINT);
+        device->StretchRect(SceneCopy.surface, nullptr, sceneSurface, nullptr, D3DTEXF_POINT);
         sceneSurface->Release();
     }
 
