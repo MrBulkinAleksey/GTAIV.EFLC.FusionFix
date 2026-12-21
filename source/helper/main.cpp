@@ -426,18 +426,20 @@ namespace
             r.stampWork[slot] = Work::None;
             if (!queryData || count < 2)
                 return;
-            auto t = queryData + r.stampBase + slot * StampsPerFrame;
-            auto ms = [&](uint32_t from, uint32_t to) { return t[to] > t[from] ? static_cast<double>(t[to] - t[from]) / r.ticksPerMs : 0.0; };
-            auto& g = gpuStats;
+            const auto* t = queryData + r.stampBase + slot * StampsPerFrame;
             const auto& trace = r.trace[slot];
+            if (!RenderScene::OrderedGpuTimestamps(t, count + (trace.id ? 1u : 0u))) return;
+            auto ms = [&](uint32_t from, uint32_t to) { return static_cast<double>(t[to] - t[from]) / r.ticksPerMs; };
+            auto& g = gpuStats;
             if (trace.id)
             {
                 uint64_t gpu = 0, qpc = 0;
                 const auto a = FrameQpc();
                 if (FAILED(r.queue->GetClockCalibration(&gpu, &qpc))) qpc = 0;
                 const auto b = FrameQpc();
-                const auto waitTick = trace.beforeWait ? t[WaitMarker] : 0ull;
-                const auto waitSpan = trace.beforeWait ? ms(WaitMarker, 0) : -1.;
+                const bool validWait = trace.beforeWait && t[WaitMarker] <= t[0];
+                const auto waitTick = validWait ? t[WaitMarker] : 0ull;
+                const auto waitSpan = validWait ? ms(WaitMarker, 0) : -1.;
                 if (work == Work::Generate)
                     Log("DX12 generate_id=%llu slot=%u compute=%u reset=%u start_tick=%llu end_tick=%llu wait_tick=%llu wait_span_ms=%.6f generate_ms=%.6f tail_ms=%.6f gpu_ref=%llu qpc_ref=%llu calibration_ticks=%lld ticks_ms=%.6f",
                         trace.id, slot, unsigned(&r == &compute), unsigned(trace.reset), t[0], t[count], waitTick, waitSpan,

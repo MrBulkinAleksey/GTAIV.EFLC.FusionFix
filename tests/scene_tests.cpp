@@ -236,6 +236,21 @@ TEST(frame_generation_restarts_after_a_skipped_or_failed_pair)
     CHECK(frame.reset);
 }
 
+TEST(gpu_stage_timings_require_an_ordered_written_range)
+{
+    using RS::OrderedGpuTimestamps;
+    constexpr uint64_t start = uint64_t(1) << 55;
+    constexpr uint64_t stages[] = {start, start+1, start+1, start+5, start+4, start+10};
+    CHECK(!OrderedGpuTimestamps(stages, 0));
+    CHECK(!OrderedGpuTimestamps(stages, 1));
+    CHECK(OrderedGpuTimestamps(stages, 2));
+    CHECK(OrderedGpuTimestamps(stages, 4));
+    CHECK(!OrderedGpuTimestamps(stages, 5));
+    CHECK(!OrderedGpuTimestamps(stages, 6));
+    constexpr uint64_t wrap[] = {UINT64_MAX, 0};
+    CHECK(!OrderedGpuTimestamps(wrap, 2));
+}
+
 TEST(frame_pacing_matches_linear_interpolation_with_sparse_queries)
 {
     constexpr size_t count = 128;

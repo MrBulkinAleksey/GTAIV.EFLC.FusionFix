@@ -14,6 +14,7 @@
 #include <iterator>
 #include "dxrscene.hpp"
 #include "renderer/reflector.hpp"
+#include "renderer/frame_pacing.hpp"
 #include "renderer_barriers.hpp"
 #include "dxrflags.hlsli"
 #include "dxrlightbudget.hpp"
@@ -309,6 +310,7 @@ namespace DxrReflections
             clearCpuHeap.Reset();
             queryHeap.Reset();
             queryReadback.Reset();
+            mappedTicks = nullptr;
             constantBuffer.Reset();
             mappedConstants = nullptr;
             neeTriangleBuffer.Reset();
@@ -1729,6 +1731,7 @@ namespace DxrReflections
         ComPtr<ID3D12DescriptorHeap> srvUavHeap, clearCpuHeap;
         ComPtr<ID3D12QueryHeap> queryHeap;
         ComPtr<ID3D12Resource> queryReadback;
+        const uint64_t* mappedTicks = nullptr;
         ComPtr<ID3D12Resource> constantBuffer, neeTriangleBuffer;
         DxrScene::EmissionRows previousLenses{};
         DxrScene::EmissionRows lensRows[FrameSlots]{};
@@ -2243,35 +2246,21 @@ namespace DxrReflections
 
         uint32_t ReadTimings(LogFunction log, uint32_t epoch)
         {
-            if (!queryReadback || !timestampFreq || !timingWritten[slot])
-                return 0;
+            if (!mappedTicks || !timingWritten[slot]) return 0;
             timingWritten[slot] = false;
-            const UINT qBase = slot * TimestampsPerFrame;
-            const D3D12_RANGE range{ SIZE_T(qBase) * sizeof(uint64_t), SIZE_T(qBase + TimestampsPerFrame) * sizeof(uint64_t) };
-            void* mapped = nullptr;
-            if (FAILED(queryReadback->Map(0, &range, &mapped)) || !mapped)
-                return 0;
-            const auto* ticks = static_cast<const uint64_t*>(mapped) + qBase;
-            const double toMs = 1000.0 / double(timestampFreq);
+            // The allocator fence has retired this slot. Only these stages
+            // were written when lighting or the glass pass was absent.
+            const auto* ticks = mappedTicks + slot * TimestampsPerFrame;
             const UINT measured = timingLighting[slot] ? TimestampsPerFrame - 1 : (timingGlass[slot] ? 7 : 6);
-            double total = 0;
-            bool valid = true;
+            if (!RenderScene::OrderedGpuTimestamps(ticks, measured + 1)) return 0;
+            const double toMs = 1000.0 / double(timestampFreq);
+            const double total = double(ticks[measured] - ticks[0]) * toMs;
             for (UINT i = 0; i < measured; ++i)
-            {
-                if (ticks[i + 1] >= ticks[i])
-                {
-                    const double ms = double(ticks[i + 1] - ticks[i]) * toMs;
-                    timingSumsMs[i] += ms;
-                    total += ms;
-                }
-                else valid = false;
-            }
-            const D3D12_RANGE noWrite{ 0, 0 };
-            queryReadback->Unmap(0, &noWrite);
+                timingSumsMs[i] += double(ticks[i + 1] - ticks[i]) * toMs;
             // Measure actual DXR submissions, never generated frames or presentation waits.
             // Normalize each sample by its submitted budget so moving targets cannot starve this window.
             uint32_t gpuUs = 0;
-            if (valid && epochAtSubmit[slot] == epoch && target > 0 && targetAtSubmit[slot] > 0 && widthAtSubmit[slot] == activeWidth &&
+            if (epochAtSubmit[slot] == epoch && target > 0 && targetAtSubmit[slot] > 0 && widthAtSubmit[slot] == activeWidth &&
                 heightAtSubmit[slot] == activeHeight && total > 0 && total < 150)
             {
                 gpuUs = uint32_t(total * 1000.0 + 0.5);
@@ -2466,8 +2455,15 @@ namespace DxrReflections
                     rbDesc.MipLevels = 1;
                     rbDesc.SampleDesc.Count = 1;
                     rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-                    if (FAILED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&queryReadback))))
+                    void* mapped = nullptr;
+                    if (FAILED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+                            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&queryReadback))) ||
+                        FAILED(queryReadback->Map(0, nullptr, &mapped)) || !mapped)
+                    {
                         queryHeap.Reset();
+                        queryReadback.Reset();
+                    }
+                    else mappedTicks = static_cast<const uint64_t*>(mapped);
                 }
             }
             cacheCleared = false;

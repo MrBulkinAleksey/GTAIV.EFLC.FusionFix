@@ -79,6 +79,16 @@ namespace RenderScene
         bool Interpolated() const { return generated && !reset; }
     };
 
+    // A skipped GPU stage may share its neighbour's timestamp. A backwards
+    // step invalidates the whole sample, including the otherwise valid stages.
+    constexpr bool OrderedGpuTimestamps(const uint64_t* ticks, size_t count)
+    {
+        if (count < 2) return false;
+        for (size_t i = 1; i < count; ++i)
+            if (ticks[i] < ticks[i-1]) return false;
+        return true;
+    }
+
     // One completed, non-disjoint frame. Timestamps on the same command
     // stream are ordered. Read only the brackets of the desired fractions
     // and share any common checkpoints between the two presents.
