@@ -65,6 +65,29 @@ namespace RenderScene
         }
     };
 
+    enum class PresentOutcome { Shown, Expired, RetryAtEnd, Failed };
+
+    // A draw presents at most one image. At the end of the frame both
+    // pending images can share a single save and restore of the game frame.
+    template<class Show>
+    PresentOutcome PresentPending(bool late, bool& generated, bool& rendered, Show show)
+    {
+        if (generated)
+        {
+            const auto outcome = show(true);
+            if (outcome != PresentOutcome::Shown) return outcome;
+            generated = false;
+            if (!late) return outcome;
+        }
+        if (rendered)
+        {
+            const auto outcome = show(false);
+            if (outcome != PresentOutcome::Shown) return outcome;
+            rendered = false;
+        }
+        return PresentOutcome::Shown;
+    }
+
     // Frame zero may start a new sequence. Never interpolate across a wrap.
     constexpr bool ConsecutiveFrames(uint64_t previous, uint64_t current)
     {

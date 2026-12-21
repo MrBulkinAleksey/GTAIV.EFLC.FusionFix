@@ -103,6 +103,39 @@ TEST(cascade_reuse_checks_the_far_edge_even_when_the_centre_matches)
     CHECK(!drawn.Fits(current, camera, 256, 2048, texels, depth));
 }
 
+TEST(deferred_presentation_shares_a_batch_only_at_frame_end)
+{
+    using Outcome = RS::PresentOutcome;
+    bool generated = true, rendered = true;
+    unsigned order = 0;
+    auto show = [&](bool interpolated) {
+        order = order*10 + (interpolated ? 1u : 2u);
+        return Outcome::Shown;
+    };
+    CHECK(RS::PresentPending(false,generated,rendered,show) == Outcome::Shown);
+    CHECK(order == 1 && !generated && rendered);
+    CHECK(RS::PresentPending(true,generated,rendered,show) == Outcome::Shown);
+    CHECK(order == 12 && !generated && !rendered);
+    generated = rendered = true;
+    order = 0;
+    CHECK(RS::PresentPending(false,generated,rendered,[](bool) { return Outcome::RetryAtEnd; }) == Outcome::RetryAtEnd);
+    CHECK(generated && rendered);
+    CHECK(RS::PresentPending(true,generated,rendered,show) == Outcome::Shown);
+    CHECK(order == 12 && !generated && !rendered);
+    for (const auto failure : {Outcome::Expired,Outcome::Failed,Outcome::RetryAtEnd})
+    {
+        generated = rendered = true;
+        order = 0;
+        auto first = [&](bool interpolated) { show(interpolated); return failure; };
+        CHECK(RS::PresentPending(true,generated,rendered,first) == failure);
+        CHECK(order == 1 && generated && rendered);
+        order = 0;
+        auto second = [&](bool interpolated) { show(interpolated); return interpolated ? Outcome::Shown : failure; };
+        CHECK(RS::PresentPending(true,generated,rendered,second) == failure);
+        CHECK(order == 12 && !generated && rendered);
+    }
+}
+
 TEST(deferred_pairs_expire_against_their_original_frame_even_on_late_retry)
 {
     const int64_t start = int64_t(1) << 55;

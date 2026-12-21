@@ -682,64 +682,55 @@ namespace
         return true;
     }
 
-    void PresentFrame(IDirect3DDevice9* device, bool late, bool generated);
+    void PresentFrame(IDirect3DDevice9* device, bool late);
 
-    // Presents a waiting frame, the rendered or the generated one, the game's back buffer kept as it was. late: the next
-    // frame ended first.
-    void PresentWaiting(IDirect3DDevice9* device, bool late, bool generated)
+    // A late pair shares one render-target snapshot and one timing interval.
+    void PresentWaiting(IDirect3DDevice9* device, bool late)
     {
         auto start = Upscaler::TimingStart();
         Profile(device, Upscaler::ProfilePart::FrameGenerationPresent, true);
         bInPresent = true;
-        PresentFrame(device, late, generated);
+        PresentFrame(device, late);
         bInPresent = false;
         Profile(device, Upscaler::ProfilePart::FrameGenerationPresent, false);
         Upscaler::TimingAdd(Upscaler::TimingPart::FrameGenerationPresent, start);
     }
 
-    enum class PresentOutcome { Shown, Expired, RetryAtEnd, Failed };
+    using RenderScene::PresentOutcome;
 
-    void ReportWaitingFailure(bool generated, bool late, bool filled, HRESULT endScene, HRESULT present, HRESULT beginScene,
-                              bool restored, bool rebound)
+    void ReportWaitingFailure(bool generated, bool late, HRESULT endScene, HRESULT present, HRESULT beginScene,
+                              HRESULT acquire = S_FALSE)
     {
         static uint64_t reportAfter = 0;
         const auto now = GetTickCount64();
         if (now < reportAfter) return;
         reportAfter = now + 10000;
-        const char* stage = !filled ? "fill" : FAILED(endScene) ? "EndScene" : FAILED(present) ? "Present" :
-            FAILED(beginScene) ? "BeginScene" : !restored ? "back buffer restore" : !rebound ? "target restore" : "Present";
-        Log("Waiting %s frame %u failed at %s (%s), EndScene 0x%08lX, Present 0x%08lX, BeginScene 0x%08lX, restored %d, rebound %d",
+        const char* stage = FAILED(endScene) ? "EndScene" : FAILED(beginScene) ? "BeginScene" :
+            present != D3D_OK ? "Present" : "GetBackBuffer";
+        Log("Waiting %s frame %u failed at %s (%s), EndScene 0x%08lX, Present 0x%08lX, BeginScene 0x%08lX, GetBackBuffer 0x%08lX",
             generated ? "generated" : "rendered", PendingFrame, stage, late ? "frame end" : "draw",
             static_cast<unsigned long>(endScene), static_cast<unsigned long>(present), static_cast<unsigned long>(beginScene),
-            int(restored), int(rebound));
+            static_cast<unsigned long>(acquire));
     }
 
-    PresentOutcome ShowWaiting(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer, bool late, bool generated)
+    PresentOutcome PresentImage(IDirect3DDevice9* device, IDirect3DSurface9*& backBuffer, bool late, bool generated, bool keep)
     {
-        SavedFrameTargets targets(device);
-        const bool bound = targets.Primary() == backBuffer;
-        // The game clears the whole back buffer at the start of post processing.
-        const bool keep = late || bBackBufferDrawn || bound;
-        if (!targets || (keep && !CopySurface(device, backBuffer, SavedRT)))
+        // The first Present of a late pair can block beyond its deadline.
+        if (late && !generated && RenderScene::FrameExpired(pendingSince, Now().QuadPart, Win32FrameClock::Frequency()))
+            return PresentOutcome::Expired;
+        const auto& mask = bMaskInGenerated ? GeneratedRT : (HudLessFrame == PendingFrame ? HudLessRT : PresentRT);
+        if (!FillFrameBuffer(device, backBuffer, generated, bPendingSharpen, mask, PendingPaperWhite))
         {
-            targets.Discard();
-            LogOnce(15, "Could not save the render targets or back buffer before a waiting frame");
+            LogOnce(5, "A waiting frame could not be put into the back buffer");
             return PresentOutcome::RetryAtEnd;
         }
-
-        const auto& mask = bMaskInGenerated ? GeneratedRT : (HudLessFrame == PendingFrame ? HudLessRT : PresentRT);
-        const bool filled = FillFrameBuffer(device, backBuffer, generated, bPendingSharpen, mask, PendingPaperWhite);
-        // S_FALSE denotes a skipped call in the diagnostic. Only a
-        // successful Present can rotate the game's back buffer.
+        // S_FALSE denotes a skipped call in the diagnostic.
         HRESULT endScene = S_FALSE, hr = S_FALSE, beginScene = S_FALSE;
-        LARGE_INTEGER presentedAt{};
-        if (filled) presentedAt = Now();
-        else LogOnce(5, "A waiting frame could not be put into the back buffer");
+        auto presentedAt = Now();
 
         // Saving the current scene or filling the back buffer can stall.
-        // On expiry restore the game targets without rotating the chain.
-        bool expired = filled && RenderScene::FrameExpired(pendingSince, presentedAt.QuadPart, Win32FrameClock::Frequency());
-        if (filled && !expired)
+        bool expired = RenderScene::FrameExpired(pendingSince, presentedAt.QuadPart, Win32FrameClock::Frequency());
+        if (!expired)
         {
             if (bGpuRecording && GpuFrames[GpuSlot].diagnostics && !late && !generated && GeneratedAt.QuadPart)
             {
@@ -765,25 +756,25 @@ namespace
                 GpuFrames[GpuSlot].hadPresent = false;
         }
 
-        // A failed fill or refused Present leaves the original surface in
-        // place. After a successful flip restore into the new back buffer.
-        IDirect3DSurface9* current = nullptr;
-        bool restored = true;
-        if (keep)
+        // Only a successful flip rotates the back buffer. Keep the new
+        // reference for the next image or for restoring the saved scene.
+        if (keep && hr == D3D_OK)
         {
-            if (hr == D3D_OK)
-                restored = SUCCEEDED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &current)) && current;
-            if (restored) restored = CopySurface(device, SavedRT, current ? current : backBuffer);
+            SAFE_RELEASE(backBuffer);
+            const auto acquire = device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer);
+            if (FAILED(acquire) || !backBuffer)
+            {
+                SAFE_RELEASE(backBuffer);
+                ReportWaitingFailure(generated, late, endScene, hr, beginScene, acquire);
+                return PresentOutcome::Failed;
+            }
         }
-        const bool rebound = targets.Restore(bound ? current : nullptr);
-        SAFE_RELEASE(current);
-        if (!restored || !rebound || FAILED(beginScene))
+        if (FAILED(beginScene))
         {
-            ReportWaitingFailure(generated, late, filled, endScene, hr, beginScene, restored, rebound);
+            ReportWaitingFailure(generated, late, endScene, hr, beginScene);
             return PresentOutcome::Failed;
         }
         if (expired) return PresentOutcome::Expired;
-        if (!filled) return PresentOutcome::RetryAtEnd;
         if (!late && hr == D3DERR_INVALIDCALL)
         {
             Log("Present inside the game's scene was refused, switching to end-of-frame presentation");
@@ -792,7 +783,7 @@ namespace
         }
         if (hr != D3D_OK)
         {
-            ReportWaitingFailure(generated, late, filled, endScene, hr, beginScene, restored, rebound);
+            ReportWaitingFailure(generated, late, endScene, hr, beginScene);
             return PresentOutcome::Failed;
         }
 
@@ -806,6 +797,36 @@ namespace
         return PresentOutcome::Shown;
     }
 
+    PresentOutcome ShowWaiting(IDirect3DDevice9* device, IDirect3DSurface9*& backBuffer, bool late)
+    {
+        SavedFrameTargets targets(device);
+        const bool bound = targets.Primary() == backBuffer;
+        // The game clears the whole back buffer at the start of post processing.
+        const bool keep = late || bBackBufferDrawn || bound;
+        if (!targets || (keep && !CopySurface(device, backBuffer, SavedRT)))
+        {
+            targets.Discard();
+            LogOnce(15, "Could not save the render targets or back buffer before a waiting frame");
+            return PresentOutcome::RetryAtEnd;
+        }
+
+        const auto outcome = RenderScene::PresentPending(late, bPendingGenerated, bPending, [&](bool generated) {
+            return PresentImage(device, backBuffer, late, generated, keep);
+        });
+
+        // Also restore after a failed second fill, a refused Present or a
+        // timeout. The last successful flip determines the current surface.
+        const bool restored = !keep || (backBuffer && CopySurface(device, SavedRT, backBuffer));
+        const bool rebound = targets.Restore(bound ? backBuffer : nullptr);
+        if (!restored || !rebound)
+        {
+            if (!restored) LogOnce(19, "Could not restore the game's back buffer after presentation");
+            if (!rebound) LogOnce(20, "Could not restore the game's render targets after presentation");
+            return PresentOutcome::Failed;
+        }
+        return outcome;
+    }
+
     // A draw can present the previous pair before OnBeforePresent has
     // observed the pause. Taking a generated texture can itself stall.
     bool ExpirePair(int64_t start)
@@ -816,10 +837,10 @@ namespace
         return true;
     }
 
-    void PresentFrame(IDirect3DDevice9* device, bool late, bool generated)
+    void PresentFrame(IDirect3DDevice9* device, bool late)
     {
         if (ExpirePair(pendingSince)) return;
-        if (generated && !bGeneratedTaken)
+        if (bPendingGenerated && !bGeneratedTaken)
         {
             // A retry uses the same copy. TakeGenerated consumes the fence value.
             const auto result = Upscaler::TakeGenerated(GeneratedRT.texture);
@@ -832,20 +853,18 @@ namespace
                 bPendingGenerated = false;
                 GeneratedAt = {};
                 if (!bPending) return;
-                generated = false;
             }
         }
 
         IDirect3DSurface9* backBuffer = nullptr;
         auto outcome = PresentOutcome::RetryAtEnd;
         if (SUCCEEDED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) && backBuffer)
-            outcome = ShowWaiting(device, backBuffer, late, generated);
+            outcome = ShowWaiting(device, backBuffer, late);
         else LogOnce(0, "The back buffer is not available");
         SAFE_RELEASE(backBuffer);
 
-        if (outcome == PresentOutcome::Shown)
-            (generated ? bPendingGenerated : bPending) = false;
-        else if (!late && outcome == PresentOutcome::RetryAtEnd)
+        if (outcome == PresentOutcome::Shown) return;
+        if (!late && outcome == PresentOutcome::RetryAtEnd)
             bRetryAtEnd = true;
         else
         {
@@ -889,11 +908,11 @@ namespace
         if (bPendingGenerated)
         {
             if (IsDue(0, PendingGeneratedDue))
-                PresentWaiting(device, false, true);
+                PresentWaiting(device, false);
             return;
         }
         if (bPending && IsDue(1, PendingDue))
-            PresentWaiting(device, false, false);
+            PresentWaiting(device, false);
     }
 
     // The game's Present, left out after a frame whose frames are presented inside the next one. An inline hook on the
@@ -1305,10 +1324,8 @@ namespace
 
         // This frame ended before the last one's frames went: they go first, in their order
         bRetryAtEnd = false;
-        if (bPendingGenerated)
-            PresentWaiting(device, true, true);
-        if (bPending)
-            PresentWaiting(device, true, false);
+        if (bPendingGenerated || bPending)
+            PresentWaiting(device, true);
         bBackBufferDrawn = false;
 
         // Finish the previous pair before invalidating its generated texture.
