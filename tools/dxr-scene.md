@@ -191,7 +191,7 @@ Run `python3 tools/dxr_editor.py view sources` or set `RayTracingDebugView = 6`.
 
 With `RayTracingRayCounters = 1` under `[DEBUG]`, the helper reports per-frame averages over 300 frames. Add sky and facade skips to count primary rays avoided. Bounded rays still count as primary rays. Compare identical camera paths, weather and settings, including reflection map update rate. Check the entire frame time as well as the DXR pass because packing and copying the map also costs time.
 
-Check a camera cut and a move of more than one metre from the capture origin. Both should disable hit reuse and skip the moving-object height grid. A valid map remains available for sky shading. Compare vehicle candidate counts only on eligible frames, including debug view 6.
+Check a camera cut and a move of more than one metre from the capture origin. Both should disable hit reuse and skip the moving-object height grid. A valid map remains available for sky shading. Compare vehicle candidate counts only on eligible frames, including debug view 6. With detail enabled, move a vehicle across a reflected ray as displaced pages replace its base mesh. The height grid must follow the selected pages through promotion and eviction, including packets with missing meshes or upload-only pins.
 
 Vehicle paint uses foreground queries for environment fallback. Stable paint can reuse distant facades after depth, normal, motion and colour checks. At roughness below 0.10 only a confirmed sky miss can shorten the ray. Emissive lenses still use the original ray up to the nearest surface. The vehicle counters report bounded rays, including those that strike foreground objects. These rays still count as primary rays.
 

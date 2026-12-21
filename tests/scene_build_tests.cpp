@@ -93,6 +93,7 @@ TEST(scene_descriptor_lookups_follow_input_indices_and_expire_between_packets)
     for (uint32_t i : {2u,0u,1u}) CHECK(meshes.Get(i,resolve) == data + i);
     CHECK(calls == 3);
     CHECK(meshes.Get(3,resolve) == data + 3 && calls == 4);
+    CHECK(meshes.Moving(0) == data && meshes.Moving(2) == data + 2);
 
     gap = true;
     meshes.BeginPacket(3);
@@ -100,11 +101,32 @@ TEST(scene_descriptor_lookups_follow_input_indices_and_expire_between_packets)
     CHECK(!meshes.Dense(resolve));
     CHECK(!meshes.Get(1,resolve) && calls == 6);
     CHECK(meshes.Get(2,resolve) == data + 2 && calls == 7);
+    CHECK(!meshes.Moving(1) && meshes.Moving(2) == data + 2);
 
     gap = false;
     meshes.BeginPacket(0);
     CHECK(meshes.Dense(resolve));
     CHECK(meshes.Get(1,resolve) == data + 1 && calls == 8);
+}
+
+TEST(scene_moving_bounds_follow_the_selected_page_without_a_density_probe)
+{
+    DxrScene::DescriptorMeshes<int> meshes;
+    int base{}, page{};
+    int* chosen[] = {&page,nullptr,&base};
+    auto resolve = [&](uint32_t i) { return chosen[i]; };
+
+    meshes.BeginPacket(3);
+    for (uint32_t i : {2u,0u,1u}) CHECK(meshes.Get(i,resolve) == chosen[i]);
+    const auto& scene = meshes;
+    CHECK(scene.Moving(0) == &page);
+    CHECK(scene.Moving(1) == nullptr);
+    CHECK(scene.Moving(2) == &base);
+
+    chosen[0] = &base;
+    meshes.BeginPacket(1);
+    CHECK(meshes.Dense(resolve));
+    CHECK(scene.Moving(0) == &base);
 }
 
 TEST(scene_attribute_growth_copies_only_the_old_prefix_and_preserves_offsets)

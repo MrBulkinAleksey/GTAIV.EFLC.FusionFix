@@ -277,40 +277,45 @@ namespace DxrScene
         constexpr bool Main(bool compact) const { return !compact || (build & World); }
     };
 
-    // Inspect the moving prefix only when the static tail can be reused.
-    // The slot permutation changes output order, so cache by input index.
-    // Keep a failed lookup too. A gap forces a full descriptor pass.
+    // Keep the exact BLAS selected for each moving input through Evaluate.
+    // The density probe can stop at the first gap. Descriptor packing then
+    // visits all inputs once, including gaps, in physical slot order.
     template<class Mesh>
     class DescriptorMeshes
     {
         std::vector<Mesh*> prefix;
-        uint32_t count = 0;
+        uint32_t checked = 0;
 
     public:
         void BeginPacket(uint32_t moving)
         {
-            prefix.clear();
-            count = moving;
+            prefix.assign(moving,nullptr);
+            checked = 0;
         }
 
         template<class Resolve>
         bool Dense(Resolve resolve)
         {
-            if (!prefix.empty()) return prefix.back() != nullptr;
-            for (uint32_t i = 0; i < count; ++i)
+            if (checked) return prefix[checked-1] != nullptr;
+            while (checked < prefix.size())
             {
-                auto* mesh = resolve(i);
-                prefix.push_back(mesh);
+                auto* mesh = resolve(checked);
+                prefix[checked++] = mesh;
                 if (!mesh) return false;
             }
             return true;
         }
 
         template<class Resolve>
-        Mesh* Get(uint32_t input, Resolve resolve) const
+        Mesh* Get(uint32_t input, Resolve resolve)
         {
-            return input < prefix.size() ? prefix[input] : resolve(input);
+            if (input < checked) return prefix[input];
+            auto* mesh = resolve(input);
+            if (input < prefix.size()) prefix[input] = mesh;
+            return mesh;
         }
+
+        const Mesh* Moving(size_t input) const { return prefix[input]; }
     };
 
     // A pin or a missing BLAS consumes an input but emits no descriptor.

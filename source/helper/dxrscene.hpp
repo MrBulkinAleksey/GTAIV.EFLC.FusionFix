@@ -313,6 +313,8 @@ namespace DxrScene
             catch (const std::exception& failure)
             {
                 residentMeta.clear();
+                lastTransforms.clear();
+                descriptorMeshes.BeginPacket(0);
                 shared->Result = Protocol::Status::Failed;
                 log("DXR scene: %s", failure.what());
                 if (device)
@@ -533,13 +535,14 @@ namespace DxrScene
         void MovingHeights(const float* eye, float (&heights)[32][32]) const
         {
             for (auto& row : heights) std::fill_n(row,32,-65504.f);
-            for (const auto& inst : lastTransforms)
+            for (size_t i = 0; i < lastTransforms.size(); ++i)
             {
-                if (inst.ResidencyOnly()) continue;
-                auto it = bottoms.find(inst.Id);
-                if (it == bottoms.end()) continue;
+                // A displaced cover replaces its parent. Looking up its page
+                // ID in the base pool would miss traffic on the reflected ray.
+                const auto* mesh = descriptorMeshes.Moving(i);
+                if (!mesh) continue;
                 QueryBox box{};
-                WorldBounds(it->second,inst.Transform,box);
+                WorldBounds(*mesh,lastTransforms[i].Transform,box);
                 if (!box.valid)
                 {
                     for (auto& row : heights) std::fill_n(row,32,65504.f);
@@ -567,12 +570,12 @@ namespace DxrScene
                 for (const auto& box:footprints) fixedReceivers.Add(box.lo,box.hi);
             }
             volume=fixedReceivers;
-            for (const auto& inst:lastTransforms)
+            for (size_t i = 0; i < lastTransforms.size(); ++i)
             {
-                if (inst.ResidencyOnly()) continue;
+                if (lastTransforms[i].ResidencyOnly()) continue;
                 QueryBox box{};
-                if (auto b=bottoms.find(inst.Id);b!=bottoms.end()) WorldBounds(b->second,inst.Transform,box);
-                else if (auto page=detail.pages.find(inst.Id);page!=detail.pages.end()) WorldBounds(page->second,inst.Transform,box);
+                if (const auto* mesh = descriptorMeshes.Moving(i))
+                    WorldBounds(*mesh,lastTransforms[i].Transform,box);
                 if (!box.valid) { volume.valid=false; return; }
                 volume.Add(box.lo,box.hi);
             }
@@ -605,8 +608,9 @@ namespace DxrScene
         // keeps the cell key stable when the adapter only reorders instances.
         void HashCasters(const float* origin, uint32_t (&keys)[256], Protocol::IrradianceGrid* local, bool trackBounds) const
         {
-            for (const auto& inst : lastTransforms)
+            for (size_t index = 0; index < lastTransforms.size(); ++index)
             {
+                const auto& inst = lastTransforms[index];
                 if (inst.ResidencyOnly()) continue;
                 const float x = inst.Transform[0][3], y = inst.Transform[1][3];
                 const float u = (x - origin[0]) / 24.f, v = (y - origin[1]) / 24.f;
@@ -617,13 +621,11 @@ namespace DxrScene
                 {
                     QueryBox box{};
                     uint32_t refit = 0;
-                    if (auto b=bottoms.find(inst.Id);b!=bottoms.end())
+                    if (const auto* mesh = descriptorMeshes.Moving(index))
                     {
-                        WorldBounds(b->second,inst.Transform,box);
-                        refit=b->second.refitFrame;
+                        WorldBounds(*mesh,inst.Transform,box);
+                        refit = mesh->refitFrame;
                     }
-                    else if (auto page=detail.pages.find(inst.Id);page!=detail.pages.end())
-                        WorldBounds(page->second,inst.Transform,box);
                     if (box.valid)
                         local->AddCaster(box.lo[0]-origin[0],box.lo[1]-origin[1],
                             box.hi[0]-origin[0],box.hi[1]-origin[1],hash,refit);
@@ -2884,6 +2886,7 @@ namespace DxrScene
             log("DXR scene: discarding %zu meshes (%.1f MiB geometry) and %u texture slots (%.1f MiB allocated) from the previous scene",
                 bottoms.size(), residentBytes / 1048576.0, textures.count, textures.allocated / 1048576.0);
             const auto detailStart = GetTickCount64();
+            descriptorMeshes.BeginPacket(0);
             ResetDetail();
             const auto detailDone = GetTickCount64();
             // Scene and detail queues are drained. Keep descriptor
@@ -3089,6 +3092,8 @@ namespace DxrScene
             // GPU submission. Wait before touching staging or command allocators.
             if (sparse) BeginPacket();
             QueryPerformanceCounter(&stages.packet);
+            // Drop borrowed pointers before either mesh pool can evict entries.
+            descriptorMeshes.BeginPacket(0);
             stages.releases = ReclaimRetired();
             QueryPerformanceCounter(&stages.reclaimed);
             if (scanInstances)
