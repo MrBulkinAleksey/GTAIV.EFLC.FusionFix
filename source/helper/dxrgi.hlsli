@@ -281,7 +281,8 @@ bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
 {
     const uint required = FlagLightingHistory | FlagHistoryValid | FlagDiffuseGI | 0x80000000u;
     if (changedCoverage || (flags & required) != required || !passOptions.y || (qualityFlags & DisableLightingReuse) ||
-        debugView || areaCount || dist < 12.0 || dist > reuseDistance) return false;
+        !CanReuseReceiverLighting(passOptions.w) || debugView || areaCount ||
+        dist < 12.0 || dist > reuseDistance) return false;
     const uint phase = (frame + (cell.x >> 3u) + 2u * (cell.y >> 3u)) % 5u;
     const bool adaptive = !(qualityFlags & DisableAdaptiveGI) && (flags & FlagAdaptive);
     const bool distant = dist > 35.0;

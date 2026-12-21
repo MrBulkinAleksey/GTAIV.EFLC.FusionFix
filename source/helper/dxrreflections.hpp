@@ -1068,8 +1068,9 @@ namespace DxrReflections
                 }
                 // b0 fills 64 KiB. Reserve the top bit for one-frame reuse,
                 // comparing the full hashes before packing the shader keys.
+                const uint32_t receiverGuides = (motion ? HasReceiverMotion : 0u) | (material ? HasMaterialGuide : 0u);
                 const bool trackCells = useShortHistory && reuse && (cb.flags & F::DiffuseGI)
-                    && !(cb.qualityFlags & DisableLightingReuse);
+                    && CanReuseReceiverLighting(receiverGuides) && !(cb.qualityFlags & DisableLightingReuse);
                 const bool compareCells = trackCells && haveCellKeys && !resetCache && (cb.flags & F::HistoryValid)
                     && (cb.flags & 0x80000000u) && !std::memcmp(lastGridXY, cb.gridOrigin, sizeof(lastGridXY));
                 for (unsigned i = 0; i < 256; ++i)
@@ -1184,7 +1185,7 @@ namespace DxrReflections
                     (spray ? HasSpray : 0u) | (layers && layerHistory ? HasLayerHistory : 0u) |
                     (hasMedia ? HasMedia : 0u) | (hasMirrors ? HasMirrors : 0u) |
                     (scene.HasLodTransitions() ? HasLodTransitions : 0u) | (useMaterials ? HasReceiverMaterials : 0u) |
-                    (motion ? HasReceiverMotion : 0u) | (storefrontEmission ? HasStorefrontEmission : 0u) |
+                    receiverGuides | (storefrontEmission ? HasStorefrontEmission : 0u) |
                     (reuseReservoirs ? HasLocalShadowHistory : 0u) | (surfaceLighting ? HasSurfaceDispatch : 0u) |
                     (captureLenses ? CaptureLensReport : 0u) | shadowPasses };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));

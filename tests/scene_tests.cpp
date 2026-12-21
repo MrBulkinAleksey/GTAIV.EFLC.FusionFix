@@ -3889,6 +3889,10 @@ TEST(scene_selective_lighting_limits_plane_reuse_and_sampling_weights)
     CHECK(ReceiverRequest(LightSurface,242u) == LightSurface);
     CHECK(ReceiverRequest(ReflectSurface | LightSurface,17u) ==
         (ReflectSurface | LightSurface | (17u << 22u)));
+    CHECK(!CanReuseReceiverLighting(HasReceiverMaterials | HasReceiverMotion));
+    CHECK(!CanReuseReceiverLighting(HasReceiverMaterials | HasMaterialGuide));
+    CHECK(CanReuseReceiverLighting(HasMaterialGuide | HasReceiverMotion));
+    CHECK(CanReuseReceiverLighting(HasMaterialGuide | HasReceiverMotion | HasReceiverMaterials));
     CHECK(SameReceiverPlane(1.f,0.01f,0.04f));
     CHECK(!SameReceiverPlane(0.98f,0.f,0.f));
     CHECK(!SameReceiverPlane(1.f,0.02f,0.f));

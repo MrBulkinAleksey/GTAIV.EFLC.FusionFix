@@ -291,7 +291,7 @@ static DXR_SHARED const DXR_UINT HasLayerHistory = 1u << 1;
 static DXR_SHARED const DXR_UINT HasMedia = 1u << 2;
 static DXR_SHARED const DXR_UINT HasMirrors = 1u << 3;
 static DXR_SHARED const DXR_UINT HasLodTransitions = 16u;
-static DXR_SHARED const DXR_UINT HasReceiverMaterials = 32u;
+static DXR_SHARED const DXR_UINT HasReceiverMaterials = 32u; // helper material and visibility UAV
 static DXR_SHARED const DXR_UINT SunShadowPass = 64u;
 static DXR_SHARED const DXR_UINT LocalShadowPass = 128u;
 static DXR_SHARED const DXR_UINT HasReceiverMotion = 256u;
@@ -299,6 +299,15 @@ static DXR_SHARED const DXR_UINT HasStorefrontEmission = 512u;
 static DXR_SHARED const DXR_UINT HasLocalShadowHistory = 1024u;
 static DXR_SHARED const DXR_UINT HasSurfaceDispatch = 2048u;
 static DXR_SHARED const DXR_UINT CaptureLensReport = 4096u;
+static DXR_SHARED const DXR_UINT HasMaterialGuide = 8192u; // host material ID texture
+
+// Category zero is valid. A null SRV cannot establish that two pixels
+// match or that a stationary receiver is not vehicle paint.
+DXR_SHARED bool CanReuseReceiverLighting(DXR_UINT options)
+{
+    const DXR_UINT required = HasMaterialGuide | HasReceiverMotion;
+    return (options & required) == required;
+}
 
 // Keep each structured UAV stride identical in C++ and HLSL.
 #ifdef __cplusplus

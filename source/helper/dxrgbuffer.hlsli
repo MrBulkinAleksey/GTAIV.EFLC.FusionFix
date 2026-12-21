@@ -301,7 +301,7 @@ uint ResolveVisibility(uint2 p, uint2 nominal, bool inside, bool sharedMask, boo
     uint request = 0u;
     const bool lighting = HasLightingReceivers();
     if (inside) request = SelectReceiver(p,sharedMask,lighting && owner,relative,host,distanceToEye);
-    const bool share = lighting && !debugView;
+    const bool share = lighting && !debugView && (passOptions.w & HasMaterialGuide);
     const bool capture = (passOptions.w & HasReceiverMaterials) != 0u;
     // A clamped odd edge still owns the initialisation of its patch,
     // but cannot stand in for a witness outside the original viewport.

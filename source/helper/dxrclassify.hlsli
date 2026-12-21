@@ -83,7 +83,8 @@ bool SharedSsrSkip(uint2 p)
     // Keep the conservative footprint for car paint and silhouette edges.
     // The four samples contributing to this pixel must all be above the
     // zero-DXR threshold in SSR.fx, including the diagonal.
-    if (center < 0.97 || rim < 0.65 || !(flags & FlagHistoryValid)) return false;
+    if (center < 0.97 || rim < 0.65 || !(flags & FlagHistoryValid) || !(passOptions.w & HasMaterialGuide))
+        return false;
     int dx = (p.x & 1u) ? 1 : -1;
     int dy = (p.y & 1u) ? 6 : -6;
     if (min(ssrTile[k+dx+dy],min(ssrTile[k+dx],ssrTile[k+dy])) < 0.92) return false;
