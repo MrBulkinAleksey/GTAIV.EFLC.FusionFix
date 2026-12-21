@@ -149,13 +149,13 @@ static bool DrawOcclusion(IDirect3DDevice9* device, rage::grcViewport* viewport,
     // FP16 history directly, before any spatial filtering.
     const int prev = work.historyIndex, next = prev ^ 1;
     const bool seed = temporal && !history;
-    const auto& output = seed ? work.History(next) : raw;
-    if (FAILED(device->SetRenderTarget(0, output.surface)) ||
+    const auto& marchTarget = seed ? work.History(next) : raw;
+    if (FAILED(device->SetRenderTarget(0, marchTarget.surface)) ||
         FAILED(device->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 255, 255, 255), 1.0f, 0)) ||
         !DrawBoundEffectPass(device, effect, gtao ? 5 : 2, aoQuad, kProfAOMain))
         return false;
 
-    auto* result = output.texture;
+    auto* result = marchTarget.texture;
     if (temporal && history)
     {
         D3DXVECTOR4 rows[4];
@@ -205,12 +205,12 @@ static bool DrawOcclusion(IDirect3DDevice9* device, rage::grcViewport* viewport,
     effect->SetFloat(h.fUpsample, half ? 1.0f : 0.0f);
     // OutputAO returns zero RGB and opacity 1 - visibility. Only the
     // stored blue channel is multiplied by the remaining visibility.
-    static constexpr RenderStateValue output[] = {
+    static constexpr RenderStateValue applyStates[] = {
         { D3DRS_ALPHABLENDENABLE, TRUE }, { D3DRS_BLENDOP, D3DBLENDOP_ADD },
         { D3DRS_SRCBLEND, D3DBLEND_ZERO }, { D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA },
         { D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_BLUE }
     };
-    AppliedRenderStates blend(RealDevice(device), output);
+    AppliedRenderStates blend(RealDevice(device), applyStates);
     return blend && SUCCEEDED(device->SetRenderTarget(0, specular)) &&
            DrawBoundEffectPass(device, effect, 4, screenQuad, kProfAOApply);
 }
