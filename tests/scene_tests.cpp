@@ -5292,6 +5292,23 @@ TEST(scene_cluster_keeps_fills_for_secondary_hits_and_windows_for_primary_shadow
     CHECK(masks.sparse[1] == 1u && !masks.sparse[2] && !masks.dense[0]);
 }
 
+TEST(lighting_reuse_retains_the_noise_limits_of_both_adaptive_phases)
+{
+    using DxrReflections::StableLightingVariance;
+    for (bool adaptive : {false,true})
+        for (bool convergedOnly : {false,true})
+            for (float peak : {0.f,0.1f,0.25f,1.f})
+                for (float variance : {-1.f,0.f,0.00003f,0.00005f,0.00014f,0.0002f,0.00039f,0.0004f})
+                {
+                    const float noise = 0.006f + 0.04f * peak;
+                    bool allowed = variance >= 0.f && variance < 0.0004f;
+                    if (adaptive && variance > 4.f*noise*noise) allowed = false;
+                    if (adaptive && convergedOnly && variance > noise*noise) allowed = false;
+                    CHECK(StableLightingVariance(variance,peak,adaptive,convergedOnly) == allowed);
+                }
+    CHECK(!StableLightingVariance(std::numeric_limits<float>::quiet_NaN(),0.f,false,false));
+}
+
 TEST(scene_stable_lighting_extension_respects_both_frames_and_camera_travel)
 {
     using DxrReflections::LightingReuseDistance;

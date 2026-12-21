@@ -561,6 +561,16 @@ DXR_SHARED bool CanReuseReceiverLighting(DXR_UINT options)
     return (options & HasMaterialGuide) != 0u && CanVerifyReceiverMotion(options);
 }
 
+// The optional low-pressure phase and distant cells require a tighter
+// noise bound. The absolute limit still applies without adaptive sampling.
+DXR_SHARED bool StableLightingVariance(float variance, float peak, bool adaptive, bool convergedOnly)
+{
+    if (!(variance >= 0.f && variance < 0.0004f)) return false;
+    if (!adaptive) return true;
+    const float noise = 0.006f + 0.04f * peak;
+    return variance <= (convergedOnly ? 1.f : 4.f) * noise * noise;
+}
+
 // Keep each structured UAV stride identical in C++ and HLSL.
 #ifdef __cplusplus
 using LightingRgb = float[3];

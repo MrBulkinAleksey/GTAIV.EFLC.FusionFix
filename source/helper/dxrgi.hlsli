@@ -277,7 +277,7 @@ RayDesc DiffuseRay(uint2 cell, float3 origin, float3 n)
 
 // A five-frame cycle visits all four receiver offsets. Nonadjacent
 // phases force a fresh trace after every reused sample, even as pressure changes.
-bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, float3 n)
+bool TryReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, float3 n)
 {
     const uint required = FlagLightingHistory | FlagHistoryValid | FlagDiffuseGI | 0x80000000u;
     if (changedCoverage || (flags & required) != required || !passOptions.y || (qualityFlags & DisableLightingReuse) ||
@@ -310,24 +310,30 @@ bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
     if (!(abs(guide.z - depth) <= depth * 0.002 && dot(UnpackOctNormal(guide.xy), n) >= 0.99 &&
         abs(abs(guide.w) - luma) <= 0.04 * max(luma, 0.1))) return false;
     float4 recent = oldFastLighting[cell], slow = previousLighting[cell];
-    if (adaptive)
+    const bool convergedOnly = adaptive && (distant || (phase == 2u && budgetPressure < 0.5));
+    if (!all(isfinite(slow)) || !all(isfinite(recent)) ||
+        !StableLightingVariance(recent.a,RadiancePeak(abs(recent.rgb)),adaptive,convergedOnly) ||
+        !(RadiancePeak(abs(recent.rgb - slow.rgb)) < 0.02)) return false;
+    const bool separate = (passOptions.w & HasReceiverMaterials) != 0u;
+    uint visibility = 0u;
+    [branch] if (separate) visibility = receiverMaterials[VisibilityIndex(cell,parity ^ 1u)];
+    if (convergedOnly)
     {
-        float noise = 0.006 + 0.04 * RadiancePeak(abs(recent.rgb));
         // Reserve the extra phase for converged patches away from penumbrae.
-        if (distant || (phase == 2u && budgetPressure < 0.5))
-        {
-            float shadow = slow.a;
-            if (passOptions.w & HasReceiverMaterials)
-            {
-                float4 prior = UnpackRgba8(receiverMaterials[VisibilityIndex(cell,parity ^ 1u)]);
-                shadow += RadiancePeak(prior.rgb) + prior.a;
-            }
-            if (recent.a > noise*noise || (shadow > 0.05 && shadow < 0.55)) return false;
-        }
-        if (recent.a > 4.0*noise*noise) return false;
+        float4 prior = UnpackRgba8(visibility);
+        float shadow = slow.a + (RadiancePeak(prior.rgb) + prior.a);
+        if (shadow > 0.05 && shadow < 0.55) return false;
     }
-    return all(isfinite(slow)) && recent.a >= 0.0 && recent.a < 0.0004 &&
-        RadiancePeak(abs(recent.rgb - slow.rgb)) < 0.02;
+
+    // All four outputs belong to this cell. Reuse the values validated
+    // above before ray sorting. Later passes skip this tag, including
+    // the eager clear. Only a fresh sun query can certify a building.
+    lightingDelta[cell] = slow;
+    fastLighting[cell] = recent;
+    lightingSurface[cell] = float4(PackOctNormal(n),dot(worldToClip[3].xyz,relative),luma);
+    if (separate) receiverMaterials[VisibilityIndex(cell,parity)] = visibility;
+    CountEvent(60);
+    return true;
 }
 
 RWStructuredBuffer<PreparedReceiver> preparedReceivers : register(u35);
@@ -384,12 +390,13 @@ bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
     float dist = length(relative);
     if (!valid || dist >= LightingRange(budgetPressure)) return false;
     const float3 n = ReceiverNormal(packed,FacingGBufferNormal(int2(pixel),relative));
-    const bool reuse = CanReuseLighting(cell, pixel, relative, dist, n);
-    if (!reuse)
+    if (TryReuseLighting(cell,pixel,relative,dist,n))
     {
-        float3 origin = LightingOrigin(relative,n,dist);
-        ray = DiffuseRay(cell,origin,n);
+        inactiveTag = ReusedDiffuseTag;
+        return false;
     }
+    float3 origin = LightingOrigin(relative,n,dist);
+    ray = DiffuseRay(cell,origin,n);
     if (!(qualityFlags & DisablePreparedReceivers))
     {
         PreparedReceiver receiver;
@@ -398,8 +405,7 @@ bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
         receiver.direction = ray.Direction;
         preparedReceivers[ReceiverIndex(cell)] = receiver;
     }
-    if (reuse) inactiveTag = ReusedDiffuseTag;
-    return !reuse;
+    return true;
 }
 
 // Pack live rays at the front of the tile in direction octants. Keep

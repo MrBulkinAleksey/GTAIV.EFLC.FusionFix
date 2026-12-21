@@ -11,14 +11,15 @@ struct LightingReceiver
     uint tag;
 };
 
-bool LoadLightingReceiver(uint2 cell, bool directOnly, out LightingReceiver r)
+bool LoadLightingReceiver(uint2 cell, out LightingReceiver r)
 {
     r = (LightingReceiver)0;
     if (giMode)
     {
         r.tag = giReservoirs[cell * uint2(4,2) + uint2(3,0)];
-        // Only the final pass needs a surface when copying previous lighting.
-        if (r.tag == InvalidDiffuseTag || (directOnly && r.tag == ReusedDiffuseTag)) return false;
+        // TraceDiffuseHits already wrote reused cells. Neither kind
+        // has a prepared position, normal or direction to read.
+        if (r.tag == InvalidDiffuseTag || r.tag == ReusedDiffuseTag) return false;
     }
     r.pixel = LightingPixel(cell);
     if (giMode && !(qualityFlags & DisablePreparedReceivers))
@@ -67,7 +68,7 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
     const uint2 slot = uint2(id.x * 2u,id.y);
     ResetShadowKeys(slot);
     LightingReceiver r;
-    if (!LoadLightingReceiver(id.xy,true,r)) return;
+    if (!LoadLightingReceiver(id.xy,r)) return;
     const uint2 pixel = r.pixel;
     const float3 relativePos = r.relative, n = r.n, origin = r.origin;
     const float3 eye = EyePosition();
@@ -128,7 +129,7 @@ void TraceLocalShadows(uint3 id : SV_DispatchThreadID)
     if (!(passOptions.w & SunShadowPass)) ResetShadowKeys(slot);
     if (flags & FlagReservoirs) reservoirs[slot] = 0u;
     LightingReceiver r;
-    if (!LoadLightingReceiver(id.xy,true,r)) return;
+    if (!LoadLightingReceiver(id.xy,r)) return;
 
     // The sun pass has already advanced the disk sampler and updated its
     // part of the shared high word, including on the first frame of a cut.
@@ -155,34 +156,18 @@ void TraceLocalShadows(uint3 id : SV_DispatchThreadID)
     [branch] if (shop.covered) storefrontEmission[index] = radiance;
 }
 
-bool WriteLightingSample(uint3 id)
+bool WriteLightingSample(uint3 id, LightingReceiver r)
 {
-    LightingReceiver r;
-    bool valid = LoadLightingReceiver(id.xy,false,r);
 #ifdef DEFERRED_DIFFUSE
     // TraceDiffuseHits writes every cell with a zero sample count.
     // Only successful resampling needs to replace that tag.
     const uint tag = r.tag;
 #endif
-    if (!valid) return false;
     const uint2 pixel = r.pixel;
     const float3 relativePos = r.relative, n = r.n, origin = r.origin;
     const float3 eye = EyePosition();
     const float distanceToEye = r.distanceToEye;
     const float fade = r.fade;
-#ifdef DEFERRED_DIFFUSE
-    if (tag == ReusedDiffuseTag)
-    {
-        lightingDelta[id.xy] = previousLighting[id.xy];
-        fastLighting[id.xy] = oldFastLighting[id.xy];
-        if (passOptions.w & HasReceiverMaterials)
-            receiverMaterials[VisibilityIndex(id.xy,parity)] = receiverMaterials[VisibilityIndex(id.xy,parity ^ 1u)];
-        float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126,0.7152,0.0722));
-        lightingSurface[id.xy] = float4(PackOctNormal(n), dot(worldToClip[3].xyz, relativePos), luma);
-        CountEvent(60);
-        return true;
-    }
-#endif
     const uint index = ReceiverIndex(id.xy);
     float3 windowAbsorption = 0.0;
     float sunShadow = 0.0;
@@ -351,9 +336,15 @@ bool WriteLightingSample(uint3 id)
 void ShadeLighting(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy * 2u >= renderSize)) return;
+    LightingReceiver r;
+    if (!LoadLightingReceiver(id.xy,r))
+    {
+        if (r.tag != ReusedDiffuseTag) ClearLightingSample(id.xy);
+        return;
+    }
     // The direct passes initialize their own reservoirs and blocker keys.
     const bool eager = (disabledOptimizations & DisableLightingStores) != 0u;
     if (eager) ClearLightingSample(id.xy);
-    const bool written = WriteLightingSample(id);
+    const bool written = WriteLightingSample(id,r);
     if (!written && !eager) ClearLightingSample(id.xy);
 }
