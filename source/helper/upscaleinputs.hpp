@@ -13,6 +13,8 @@ class UpscaleInputs
     ComPtr<ID3D12Resource> motion, reactive, composition;
     ComPtr<ID3D12Resource> lighting[2];
     uint64_t lastLitFrame = 0;
+    UINT unlitFrames = 0;
+    bool lightingFailed = false;
     UINT lastWidth = 0, lastHeight = 0;
     float lastJitterX = 0.f, lastJitterY = 0.f;
     UINT stride = 0;
@@ -64,8 +66,54 @@ class UpscaleInputs
         }
     }
 
+    static bool CreateScratch(ID3D12Device* dev, const D3D12_RESOURCE_DESC& desc,
+        ComPtr<ID3D12Resource>& target, D3D12_RESOURCE_STATES state)
+    {
+        D3D12_HEAP_PROPERTIES props{};
+        props.Type = D3D12_HEAP_TYPE_DEFAULT;
+        props.CreationNodeMask = props.VisibleNodeMask = 1;
+        return SUCCEEDED(dev->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+            state, nullptr, IID_PPV_ARGS(&target)));
+    }
+
+    // Only the FSR masks compare two lighting contributions. Reflection
+    // motion alone needs neither history texture. Motion has the same
+    // RG16F UAV format and maximum extent, including dynamic resolution.
+    bool EnsureLighting(ID3D12Device* dev)
+    {
+        unlitFrames = 0;
+        if (lighting[0]) return true;
+        if (lightingFailed) return false;
+        const auto desc = motion->GetDesc();
+        for (auto& target : lighting)
+        {
+            if (!CreateScratch(dev, desc, target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+            {
+                lighting[0].Reset();
+                lighting[1].Reset();
+                lightingFailed = true;
+                Log("Lighting history unavailable, keeping transparency and motion masks");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void RetireLighting()
+    {
+        // Each Dispatch follows its own direct BeginFrame, including a
+        // spatial retry. A full ring has waited on every older allocator.
+        // Generate never samples these textures. Stale views on unused
+        // pages are overwritten via hadLighting before their next dispatch.
+        constexpr UINT idleLimit = 60;
+        static_assert(idleLimit >= Device::Frames);
+        if (!lighting[0] || ++unlitFrames < idleLimit) return;
+        lighting[0].Reset();
+        lighting[1].Reset();
+    }
+
 public:
-    bool Init(Device& d, UINT w, UINT h, bool enhance, bool masks, bool dxr)
+    bool Init(Device& d, UINT w, UINT h, bool enhance, bool masks)
     {
         auto dev = d.device.Get();
         stride = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -98,25 +146,21 @@ public:
             InitViews(d);
             return true;
         }
-        auto create = [&](DXGI_FORMAT format, ComPtr<ID3D12Resource>& target, bool startReadable = false)
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = w;
+        desc.Height = h;
+        desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        auto create = [&](DXGI_FORMAT format, ComPtr<ID3D12Resource>& target)
         {
-            D3D12_HEAP_PROPERTIES props{};
-            props.Type = D3D12_HEAP_TYPE_DEFAULT;
-            props.CreationNodeMask = props.VisibleNodeMask = 1;
-            D3D12_RESOURCE_DESC desc{};
-            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            desc.Width = w;
-            desc.Height = h;
-            desc.DepthOrArraySize = desc.MipLevels = 1;
-            desc.SampleDesc.Count = 1;
             desc.Format = format;
-            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            return d.CanWrite(format) && SUCCEEDED(dev->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
-                startReadable ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                nullptr, IID_PPV_ARGS(&target)));
+            return CreateScratch(dev, desc, target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         };
         ps.CS = { PrepareInputsShader, sizeof(PrepareInputsShader) };
-        if (!create(DXGI_FORMAT_R16G16_FLOAT, motion) ||
+        if (!d.CanWrite(DXGI_FORMAT_R16G16_FLOAT) || (masks && !d.CanWrite(DXGI_FORMAT_R16_FLOAT)) ||
+            !create(DXGI_FORMAT_R16G16_FLOAT, motion) ||
             (masks && (!create(DXGI_FORMAT_R16_FLOAT, reactive) || !create(DXGI_FORMAT_R16_FLOAT, composition))) ||
             FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&prepare))))
         {
@@ -124,13 +168,6 @@ public:
             reactive.Reset();
             composition.Reset();
             Log("Enhanced motion and masks unavailable, keeping game inputs");
-        }
-        else if (masks && dxr && (!create(DXGI_FORMAT_R16G16_FLOAT, lighting[0], true) ||
-            !create(DXGI_FORMAT_R16G16_FLOAT, lighting[1], true)))
-        {
-            lighting[0].Reset();
-            lighting[1].Reset();
-            Log("Lighting history unavailable, keeping transparency and motion masks");
         }
         InitViews(d);
         return true;
@@ -147,7 +184,9 @@ public:
         cpu.ptr += SIZE_T(base) * stride;
         auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
         gpu.ptr += UINT64(base) * stride;
-        const bool lit = !spatial && frame.litColor && lighting[0];
+        auto* dev = d.device.Get();
+        const bool lit = !spatial && reactive && frame.litColor && EnsureLighting(dev);
+        if (!lit) RetireLighting();
         const bool reuse = lit && !frame.reset && lastLitFrame && lastLitFrame + 1 == frame.frameId &&
             frame.width == lastWidth && frame.height == lastHeight;
         const UINT slot = UINT(frame.frameId & 1);
@@ -155,7 +194,6 @@ public:
         auto* previous = reuse ? lighting[slot ^ 1].Get() : nullptr;
         // Refresh DXR resources even if their addresses happen to match after
         // reallocation. Clear stale descriptors once when a feature turns off.
-        auto* dev = d.device.Get();
         if (lit || hadLighting[page])
         {
             WriteView(dev,cpu,4,lit ? frame.litColor : nullptr);

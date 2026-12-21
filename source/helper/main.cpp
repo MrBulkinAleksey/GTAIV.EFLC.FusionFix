@@ -2502,7 +2502,7 @@ namespace
                 }
             }
             if (!inputs.Init(device, maxWidth, maxHeight, !native && (flags & Protocol::ConfigureFlags::EnhancedInputs) != 0,
-                shared.ConfigureBackend == Protocol::Backend::FSR, (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0))
+                shared.ConfigureBackend == Protocol::Backend::FSR))
             {
                 connection.Message("Could not create the spatial fallback pipeline");
                 return false;
