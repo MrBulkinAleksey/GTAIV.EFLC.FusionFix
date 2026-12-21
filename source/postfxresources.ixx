@@ -87,6 +87,7 @@ import postfxstate;
 #define IDR_SMAA_EdgeDetection_compiled          2102
 #define IDR_SMAA_BlendingWeightsCalculation_compiled 2103
 #define IDR_SMAA_NeighborhoodBlending_compiled   2104
+#define IDR_SMAA_NeighborhoodBlendingHDR_compiled   2140
 #define IDR_SMAA_EdgeDetectionVS_compiled        2105
 #define IDR_SMAA_BlendingWeightsCalculationVS_compiled 2106
 #define IDR_SMAA_NeighborhoodBlendingVS_compiled 2107
@@ -275,6 +276,7 @@ public:
     IDirect3DPixelShader9* SMAA_EdgeDetection = nullptr;
     IDirect3DPixelShader9* SMAA_BlendingWeightsCalculation = nullptr;
     IDirect3DPixelShader9* SMAA_NeighborhoodBlending = nullptr;
+    IDirect3DPixelShader9* SMAA_NeighborhoodBlendingHDR = nullptr;
     IDirect3DVertexShader9* SMAA_EdgeDetectionVS = nullptr;
     IDirect3DVertexShader9* SMAA_BlendingWeightsCalculationVS = nullptr;
     IDirect3DVertexShader9* SMAA_NeighborhoodBlendingVS = nullptr;
@@ -1593,6 +1595,7 @@ public:
         loadShader(SMAA_EdgeDetection, IDR_SMAA, "DX9_SMAALumaEdgeDetectionPS", IDR_SMAA_EdgeDetection_compiled);
         loadShader(SMAA_BlendingWeightsCalculation, IDR_SMAA, "DX9_SMAABlendingWeightCalculationPS", IDR_SMAA_BlendingWeightsCalculation_compiled);
         loadShader(SMAA_NeighborhoodBlending, IDR_SMAA, "DX9_SMAANeighborhoodBlendingPS", IDR_SMAA_NeighborhoodBlending_compiled);
+        loadShader(SMAA_NeighborhoodBlendingHDR, IDR_SMAA, "DX9_SMAANeighborhoodBlendingHDRPS", IDR_SMAA_NeighborhoodBlendingHDR_compiled);
         loadShader(SMAA_EdgeDetectionVS, IDR_SMAA, "DX9_SMAAEdgeDetectionVS", IDR_SMAA_EdgeDetectionVS_compiled);
         loadShader(SMAA_BlendingWeightsCalculationVS, IDR_SMAA, "DX9_SMAABlendingWeightCalculationVS", IDR_SMAA_BlendingWeightsCalculationVS_compiled);
         loadShader(SMAA_NeighborhoodBlendingVS, IDR_SMAA, "DX9_SMAANeighborhoodBlendingVS", IDR_SMAA_NeighborhoodBlendingVS_compiled);
@@ -1854,9 +1857,15 @@ public:
         TemporalAA::LoadShaders(pDevice);
     }
 
+    IDirect3DPixelShader9* SMAABlendShader() const
+    {
+        return HDROutput::IsBackBufferFloat() && SMAA_NeighborhoodBlendingHDR ?
+            SMAA_NeighborhoodBlendingHDR : SMAA_NeighborhoodBlending;
+    }
+
     bool SMAAReady() const
     {
-        return SMAA_EdgeDetection && SMAA_BlendingWeightsCalculation && SMAA_NeighborhoodBlending &&
+        return SMAA_EdgeDetection && SMAA_BlendingWeightsCalculation && SMAABlendShader() &&
             SMAA_EdgeDetectionVS && SMAA_BlendingWeightsCalculationVS && SMAA_NeighborhoodBlendingVS &&
             SMAA_areaTex && SMAA_searchTex;
     }

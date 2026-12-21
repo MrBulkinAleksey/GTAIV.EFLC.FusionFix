@@ -1177,7 +1177,9 @@ private:
         const auto& blend = R.smaaWork.targets[1];
         static constexpr RenderStateValue states[] = { { D3DRS_SRGBWRITEENABLE, FALSE } };
         AppliedRenderStates linear(device, states);
-        if (!linear || !SetDataSamplerStates(device, 0, D3DTEXF_LINEAR) ||
+        auto* blendShader = R.SMAABlendShader();
+        const auto colorFilter = blendShader == R.SMAA_NeighborhoodBlendingHDR ? D3DTEXF_POINT : D3DTEXF_LINEAR;
+        if (!linear || !SetDataSamplerStates(device, 0, colorFilter) ||
             FAILED(device->SetVertexShader(R.SMAA_EdgeDetectionVS)) ||
             FAILED(device->SetRenderTarget(0, edges.surface)) ||
             FAILED(device->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 0, 0)) ||
@@ -1196,13 +1198,14 @@ private:
             FAILED(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2)))
             return false;
 
-        // Blend SDR in linear light. Float HDR targets already carry linear light.
+        // SDR uses hardware sRGB conversion. FP16 keeps the game's gamma
+        // encoding until the final output pass, so decode inside the shader.
         const DWORD srgb = HDROutput::IsBackBufferFloat() ? FALSE : TRUE;
         return SUCCEEDED(device->SetVertexShader(R.SMAA_NeighborhoodBlendingVS)) &&
             SetSamplerStateBoth(device, 0, D3DSAMP_SRGBTEXTURE, srgb) &&
             SUCCEEDED(device->SetRenderState(D3DRS_SRGBWRITEENABLE, srgb)) &&
             SetDataSamplerStates(device, 4, D3DTEXF_LINEAR) &&
-            DrawPostPass(device, R.SMAA_NeighborhoodBlending, backBuffer, 4, blend.texture);
+            DrawPostPass(device, blendShader, backBuffer, 4, blend.texture);
     }
 
     static void NewPostFX()

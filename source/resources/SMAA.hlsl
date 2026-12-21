@@ -1265,7 +1265,17 @@ float4 SMAABlendingWeightCalculationPS(float2 texcoord,
 //-----------------------------------------------------------------------------
 // Neighborhood Blending Pixel Shader (Third Pass)
 
+// The game's FP16 post color is still gamma encoded here (see hdr/HDR.hlsl).
+// Sample texel centers so the edge blend happens after decoding, including
+// highlights above paper white. Alpha is already linear.
+float4 SMAAHDRSample(SMAATexture2D(colorTex), float2 uv)
+{
+    float4 color = SMAASampleLevelZero(colorTex, uv);
+    return float4(pow(max(color.rgb, 0.0), 2.2), color.a);
+}
+
 float4 SMAANeighborhoodBlendingPS(float2 texcoord,
+                                  bool hdr,
                                   float4 offset,
                                   SMAATexture2D(colorTex),
                                   SMAATexture2D(blendTex)
@@ -1300,7 +1310,19 @@ float4 SMAANeighborhoodBlendingPS(float2 texcoord,
         float2 blendingWeight = a.yw;
         SMAAMovc(bool4(h, h, h, h), blendingOffset, float4(a.x, 0.0, a.z, 0.0));
         SMAAMovc(bool2(h, h), blendingWeight, a.xz);
+        float2 distanceToNeighbor = blendingWeight;
         blendingWeight /= dot(blendingWeight, float2(1.0, 1.0));
+
+        // Each fractional bilinear tap contributes its normalized weight
+        // times its distance to the adjacent texel. The center gets the rest.
+        if (hdr) {
+            float2 stepUV = h ? float2(SMAA_RT_METRICS.x, 0.0) : float2(0.0, SMAA_RT_METRICS.y);
+            float2 w = blendingWeight * distanceToNeighbor;
+            float4 mixed = SMAAHDRSample(colorTex, texcoord) * saturate(1.0 - w.x - w.y);
+            mixed += SMAAHDRSample(colorTex, texcoord + stepUV) * w.x;
+            mixed += SMAAHDRSample(colorTex, texcoord - stepUV) * w.y;
+            return float4(pow(max(mixed.rgb, 0.0), 1.0 / 2.2), mixed.a);
+        }
 
         // Calculate the texture coordinates:
         float4 blendingCoord = mad(blendingOffset, float4(SMAA_RT_METRICS.xy, -SMAA_RT_METRICS.xy), texcoord.xyxy);
@@ -1417,5 +1439,12 @@ float4 DX9_SMAANeighborhoodBlendingPS(float4 position : SV_POSITION,
                                       float2 texcoord : TEXCOORD0,
                                       float4 offset : TEXCOORD1) : COLOR
 {
-    return SMAANeighborhoodBlendingPS(texcoord, offset, colorTex, blendTex);
+    return SMAANeighborhoodBlendingPS(texcoord, false, offset, colorTex, blendTex);
+}
+
+float4 DX9_SMAANeighborhoodBlendingHDRPS(float4 position : SV_POSITION,
+                                         float2 texcoord : TEXCOORD0,
+                                         float4 offset : TEXCOORD1) : COLOR
+{
+    return SMAANeighborhoodBlendingPS(texcoord, true, offset, colorTex, blendTex);
 }
