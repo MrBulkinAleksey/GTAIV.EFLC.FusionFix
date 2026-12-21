@@ -16,6 +16,29 @@ namespace DxrReflections
         return haveGiBuffers && !giPipelineFailed ? requested : requested & ~RenderScene::ReflectionFlags::DiffuseGI;
     }
 
+    struct ScreenGiCoverage
+    {
+        float intensity{}, range{}, rayLength{};
+        bool operator==(const ScreenGiCoverage&) const = default;
+    };
+
+    // The host may cover a different share of the same visible paths
+    // without changing the set of enabled effects.
+    constexpr uint32_t ChangedCoverage(uint32_t current, uint32_t previous,
+        ScreenGiCoverage screen, ScreenGiCoverage last)
+    {
+        namespace F = RenderScene::ReflectionFlags;
+        uint32_t changed = (current ^ previous) & (F::ScreenAO | F::ScreenGI);
+        if ((current & F::ScreenGI) && screen != last) changed |= F::ScreenGI;
+        return changed;
+    }
+
+    constexpr uint32_t DiffuseHistoryMode(bool enabled, bool valid, uint32_t changed)
+    {
+        if (!enabled) return 0u;
+        return valid && !(changed & RenderScene::ReflectionFlags::ScreenGI) ? RasterGiReuse : RasterGiSeed;
+    }
+
     struct LocalShadowWork
     {
         bool dispatch = false;

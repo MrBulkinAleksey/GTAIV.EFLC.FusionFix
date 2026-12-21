@@ -861,6 +861,47 @@ TEST(gi_limits_coloured_bounces_without_brightening_neutral_sources)
         }
 }
 
+TEST(gi_coverage_handover_reseeds_only_the_diffuse_reservoir)
+{
+    using namespace DxrReflections;
+    namespace F = RS::ReflectionFlags;
+    constexpr ScreenGiCoverage base{1.5f,60.f,4.f};
+    constexpr unsigned traced = F::DiffuseGI | F::SunShadows;
+    constexpr unsigned mixed = traced | F::ScreenGI;
+    CHECK(DiffuseHistoryMode(false,true,0u) == 0u);
+    CHECK(DiffuseHistoryMode(true,false,0u) == RasterGiSeed);
+    CHECK(DiffuseHistoryMode(true,true,0u) == RasterGiReuse);
+    CHECK(ChangedCoverage(mixed,traced,base,base) == F::ScreenGI);
+    CHECK(ChangedCoverage(traced,mixed,base,base) == F::ScreenGI);
+    CHECK(ChangedCoverage(mixed,mixed,base,base) == 0u);
+    CHECK(ChangedCoverage(mixed | F::ScreenAO,mixed,base,base) == F::ScreenAO);
+    CHECK(DiffuseHistoryMode(true,true,F::ScreenAO) == RasterGiReuse);
+    CHECK(DiffuseHistoryMode(true,true,F::ScreenAO | F::ScreenGI) == RasterGiSeed);
+    for (const auto next : {ScreenGiCoverage{0.5f,60.f,4.f}, ScreenGiCoverage{1.5f,30.f,4.f},
+                            ScreenGiCoverage{1.5f,60.f,2.f}})
+    {
+        CHECK(ChangedCoverage(traced,traced,next,base) == 0u);
+        const auto changed = ChangedCoverage(mixed,mixed,next,base);
+        CHECK(changed == F::ScreenGI);
+        CHECK(DiffuseHistoryMode(true,true,changed) == RasterGiSeed);
+    }
+}
+
+TEST(gi_screen_coverage_scales_the_bounded_bounce)
+{
+    using namespace DxrReflections;
+    CHECK(GiResidual(0.f,1.f,1.f,1.f) == 0.f);
+    CHECK(GiResidual(1.f,1.f,1.f,1.f) == 1.f);
+    CHECK(GiResidual(0.f,1.f,1.f,0.f) == 1.f);
+    CHECK(GiResidual(0.f,0.f,1.f,1.f) == 1.f);
+    CHECK(GiResidual(0.f,1.f,0.f,1.f) == 1.f);
+    const float residual = GiResidual(0.5f,1.f,1.f,1.f);
+    CHECK(residual == 0.25f);
+    const float bright = 8.f;
+    const float limited = bright * GiLimitedGain(bright,bright,1.f,GiIncidentLimit);
+    CHECK(limited * residual == 0.375f);
+}
+
 TEST(adaptive_gi_uses_variance_only_on_the_matching_receiver)
 {
     using DxrReflections::UseGiVariance;

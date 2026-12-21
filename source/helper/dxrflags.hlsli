@@ -80,6 +80,13 @@ DXR_SHARED float GiLimitedGain(float peak, float luminance, float gain, float li
     return energy * gain > limit ? limit / energy : gain;
 }
 
+// Only the visible fraction of the finite screen-space ray is covered.
+// All inputs are in [0,1], with relative distance measured along the ray.
+DXR_SHARED float GiResidual(float relativeDistance, float coverage, float intensity, float confidence)
+{
+    return 1.0f - coverage * intensity * confidence * (1.0f - relativeDistance * relativeDistance);
+}
+
 static DXR_SHARED const DXR_UINT RasterGiSeed = 1u;
 static DXR_SHARED const DXR_UINT RasterGiReuse = 2u;
 // MatchLightingSurface returns a negative agreement for invalid depth.

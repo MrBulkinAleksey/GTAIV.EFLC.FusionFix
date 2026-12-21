@@ -260,12 +260,14 @@ bool WriteLightingSample(uint3 id)
                 bounce = all(isfinite(bounce)) ? max(bounce,0.0) : 0.0;
             }
             else bounce = ShadeHit(hit, at, eye, -ray.Direction, 0.08, false, confidence);
-            // SSGI covers only visible, nearby hits. Keep the off-screen and longer paths.
+            // Apply the host share after limiting the full bounce. Scaling a
+            // bright hit first can leave both estimates at the same ceiling.
+            float residual = 1.0;
             if (flags & FlagScreenGI)
             {
                 const float range = saturate(hit.t / max(0.1, screenGIRayLength));
                 const float coverage = 1.0 - smoothstep(0.75 * screenGIRange, screenGIRange, dot(worldToClip[3].xyz, relativePos));
-                bounce *= 1.0 - coverage * saturate(gridOrigin.w) * confidence * (1.0 - range * range);
+                residual = GiResidual(range,coverage,saturate(gridOrigin.w),confidence);
             }
             float attenuation = GiBounceGain / (1.0 + 0.08 * hit.t * hit.t);
             // Short diffuse connections preserve local colour at seams.
@@ -274,9 +276,10 @@ bool WriteLightingSample(uint3 id)
                 float contact = (1.0-smoothstep(0.12,1.2,hit.t))*hitFacing;
                 attenuation *= 1.0 + 0.22*contact;
             }
-            indirect = LimitGiRadiance(bounce, GiIncidentLimit) * attenuation;
+            indirect = LimitGiRadiance(bounce, GiIncidentLimit) * (attenuation * residual);
+            // The glossy path subtracts light already present at the hit.
+            // Keep the original incident colour for that comparison.
             if (!screenHit) glossy = GlossyTransfer(hit,at,ray.Direction,hitFacing,bounce)*attenuation;
-
         }
 #endif
         if ((flags & FlagEmissive) && (flags & FlagHasEmissive))

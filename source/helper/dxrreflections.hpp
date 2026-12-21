@@ -717,8 +717,6 @@ namespace DxrReflections
                 // invalidates both histories before re-enabling indirect light.
                 const bool useShortHistory = surfaceLighting && UsesIndirectLighting(cb.flags) &&
                     previousLighting && PrepareShortLightingHistory(log);
-                if (diffuseGi)
-                    cb.giMode = lastGi ? RasterGiReuse : RasterGiSeed;
                 cb.eyePosition[3] = frame->FogDensity;
                 cb.gridOrigin[2] = frame->CloudCover;
                 cb.gridOrigin[3] = frame->ScreenGIIntensity;
@@ -812,9 +810,13 @@ namespace DxrReflections
                 // A host fallback only changes the residual AO / GI contribution.
                 // Preserve unrelated reflection, fog and shadow histories.
                 constexpr uint32_t coverage = F::ScreenAO | F::ScreenGI;
-                extras.changedCoverage = (sampling ^ lastSampling) & coverage;
+                const ScreenGiCoverage screenGi{cb.gridOrigin[3], cb.screenGIRange, cb.screenGIRayLength};
+                extras.changedCoverage = ChangedCoverage(sampling, lastSampling, screenGi, lastScreenGi);
                 if (!hasHistory || lastFrame + 1u != frame->FrameIndex || ((sampling ^ lastSampling) & ~coverage))
                     cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
+                // Each GI reservoir holds the residual after screen coverage.
+                // Rebuild it on handover without dropping unrelated histories.
+                cb.giMode = DiffuseHistoryMode(diffuseGi, lastGi && (cb.flags & F::HistoryValid), extras.changedCoverage);
                 // Temporal and Filter reuse the ray metadata UAV for motion.
                 // On cuts and in diagnostic views there is no useful motion to export.
                 if (!exportReflectionMotion || frame->Fx.Debug || !(cb.flags & F::HistoryValid))
@@ -1590,6 +1592,7 @@ namespace DxrReflections
                 lastWater = cb.waterFlags;
                 std::memcpy(waterForward, cb.worldToClip[3], sizeof(waterForward));
                 lastSampling = sampling;
+                lastScreenGi = screenGi;
                 previousLightingPressure = cb.budgetPressure;
                 lastFeedback = extras.guideFeedback != 0;
                 lastLightingEpoch = cb.cacheEpoch;
@@ -1810,6 +1813,7 @@ namespace DxrReflections
         ComPtr<ID3D12Resource> receiverMaterials;
         bool materialsFailed = false, lastReceiverMaterials = false;
         bool giFailed = false, lastGi = false;
+        ScreenGiCoverage lastScreenGi{};
         bool lastLocalReservoirs = false;
         ComPtr<ID3D12Resource> probes, nextProbes, froxels, reservoirs, previousReservoirs;
         bool probeReady = false;
