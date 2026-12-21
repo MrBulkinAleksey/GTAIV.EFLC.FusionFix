@@ -14,10 +14,15 @@ namespace GtaIV
             return extent > 0 ? Offset(jitter) / float(extent) : 0.f;
         }
 
-        // Add (x,y) * clip.w to clip.xy when projecting into a texture.
-        // Subtract from NDC when reconstructing a ray from a texture.
+        // NDC shift for projection. Subtract it when reconstructing a ray.
         float x, y;
         constexpr D3D9Raster(int width, int height)
             : x(2.f * OffsetUV(0.f, width)), y(-2.f * OffsetUV(0.f, height)) {}
+
+        constexpr void Project(float& clipX, float& clipY, float w) const
+        {
+            clipX += x * w;
+            clipY += y * w;
+        }
     };
 }

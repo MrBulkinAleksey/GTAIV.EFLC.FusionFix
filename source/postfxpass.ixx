@@ -1,6 +1,7 @@
 module;
 
 #include <common.hxx>
+#include "d3d9_raster.hpp"
 #include <d3dx9tex.h>
 #include <algorithm>
 #include <bit>
@@ -554,6 +555,16 @@ namespace PostFxPass
                            (1.0f - proj._31) / proj._11, (1.0f + proj._32) / proj._22);
     }
 
+    // Convert the perspective projection once on the CPU. Marching and
+    // reconstruction must agree on the source depth grid at every pass size.
+    export D3DMATRIX TextureProjection(D3DMATRIX projection)
+    {
+        const auto& R = PostFxResources;
+        const GtaIV::D3D9Raster raster(int(R.sceneWidth), int(R.sceneHeight));
+        raster.Project(projection._31, projection._32, projection._34);
+        return projection;
+    }
+
     // vec2InvViewportSize and vec4ProjInfo: pixel size and reconstruction basis for a width x
     // height target.
     export template <typename Handles>
@@ -561,7 +572,7 @@ namespace PostFxPass
     {
         const float invViewportSize[] = { 1.0f / width, 1.0f / height };
         effect->SetFloatArray(h.vec2InvViewportSize, invViewportSize, 2);
-        const auto projInfo = ProjInfo(proj, width, height);
+        const auto projInfo = ProjInfo(TextureProjection(proj), width, height);
         effect->SetVector(h.vec4ProjInfo, &projInfo);
     }
 
@@ -599,17 +610,26 @@ namespace PostFxPass
                                     viewInv.m[row][2] * axisSign[row], 0.0f);
     }
 
-    // vec4ViewToPrevClip: from SSR.fx's reconstruction space, whose x (and z, when _34 is
-    // negative) run opposite to the game's view space, to viewProj's clip space.
-    export void ViewToClipRows(const rage::grcViewport* vp, const D3DXMATRIX& viewProj, D3DXVECTOR4 rows[4])
+    // SSR.fx reconstructs with reversed X (and Z for a right-handed view).
+    // Project into the texture that actually supplies the history. Water
+    // can already be reading this frame, in which case view cancels out.
+    export void ViewToClipRows(const rage::grcViewport* vp, D3DXVECTOR4 rows[4], bool current = false)
     {
+        const auto& previous = FrameHistory::Previous();
+        const auto& projection = *(const D3DXMATRIX*)vp->mProjectionMatrix;
+        const bool sameView = current || !previous.Valid;
+        const GtaIV::D3D9Raster raster(
+            sameView ? int(PostFxResources.sceneWidth) : previous.Width,
+            sameView ? int(PostFxResources.sceneHeight) : previous.Height);
         D3DXMATRIX m;
-        MatrixMultiply(m, *(const D3DXMATRIX*)vp->mViewInverseMatrix, viewProj);
-        const float axisSign[4] = { -1.0f, 1.0f, (((const D3DMATRIX*)vp->mProjectionMatrix)->_34 < 0.0f) ? -1.0f : 1.0f, 1.0f };
+        if (sameView) m = projection;
+        else MatrixMultiply(m, *(const D3DXMATRIX*)vp->mViewInverseMatrix, previous.ViewProjection);
+        const float axisSign[4] = { -1.0f, 1.0f, projection._34 < 0.0f ? -1.0f : 1.0f, 1.0f };
         for (int row = 0; row < 4; ++row)
         {
-            float s = axisSign[row];
+            const float s = axisSign[row];
             rows[row] = D3DXVECTOR4(m.m[row][0] * s, m.m[row][1] * s, m.m[row][2] * s, m.m[row][3] * s);
+            raster.Project(rows[row].x, rows[row].y, rows[row].w);
         }
     }
 

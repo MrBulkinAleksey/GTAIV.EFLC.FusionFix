@@ -114,7 +114,7 @@ static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, I
         else
         {
             D3DXVECTOR4 reprojRows[4];
-            ViewToClipRows(vp, FrameHistory::Previous().ViewProjection, reprojRows);
+            ViewToClipRows(vp, reprojRows);
             effect->SetTexture(h.SSRResultTex2D, result);
             effect->SetTexture(h.SSRAccumTex2D, work.History(prev).texture);
             BindHistoryDepth(effect, h);
@@ -170,7 +170,7 @@ export void RenderContactShadows(bool fuse)
         // shadows): with fewer, cars have no night shadow for them to meet, only a dark halo.
         const bool local = vp && R.bLocalContactShadows && enabled && R.AllNightShadowsEnabled() &&
                            R.fLocalContactShadowIntensity > 0.0f;
-        const D3DMATRIX proj = vp ? *(const D3DMATRIX*)vp->mProjectionMatrix : D3DMATRIX{};
+        const D3DMATRIX proj = vp ? TextureProjection(*(const D3DMATRIX*)vp->mProjectionMatrix) : D3DMATRIX{};
         // c203.yz: where the lights' step noise is read this frame. Under temporal AA it moves every frame and the
         // resolve averages it into a smooth edge; held still, the edge stayed ragged. Without it, 0: moving noise
         // would only flicker.

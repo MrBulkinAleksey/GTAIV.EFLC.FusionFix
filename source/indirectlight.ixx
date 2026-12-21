@@ -204,7 +204,7 @@ export void RenderIndirectLight(IDirect3DDevice9* pDevice)
     }
 
     D3DXVECTOR4 reprojRows[4];
-    ViewToClipRows(vp, FrameHistory::Previous().ViewProjection, reprojRows);
+    ViewToClipRows(vp, reprojRows);
 
     const float fullWidth = float(R.sceneWidth), fullHeight = float(R.sceneHeight);
     const auto grid = gi.layout.size[Layout::Raw];

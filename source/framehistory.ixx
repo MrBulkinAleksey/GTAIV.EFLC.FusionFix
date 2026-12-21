@@ -1,6 +1,7 @@
 module;
 
 #include <common.hxx>
+#include "d3d9_raster.hpp"
 #include <d3dx9tex.h>
 #include "renderer/temporal_filter.hpp"
 
@@ -124,17 +125,20 @@ export namespace FrameHistory
         return camera.Valid && (camera.JitterPixels[0] != 0.0f || camera.JitterPixels[1] != 0.0f);
     }
 
-    // How far the content of the previous scene sits from this one's through the jitter alone, in texture coordinates
-    // (y down): added to a jitter-free motion vector, it reaches a history that was rendered jittered. 0 without jitter.
+    // Convert unjittered motion to a displacement between texture samples.
+    // The D3D9 origin cancels only when both render grids have the same size.
     std::array<float, 2> JitterDeltaUV()
     {
         const auto& current = TemporalAA::CurrentCamera;
         const auto& previous = TemporalAA::PreviousCamera;
         if (!current.Valid || !previous.Valid || current.Cut)
             return {};
-        // Each frame has its own pixel size under dynamic resolution.
-        return { (previous.JitterNdc[0] - current.JitterNdc[0]) * -0.5f,
-                 (previous.JitterNdc[1] - current.JitterNdc[1]) *  0.5f };
+        if (previous.Width == current.Width && previous.Height == current.Height)
+            return { (previous.JitterNdc[0] - current.JitterNdc[0]) * -0.5f,
+                     (previous.JitterNdc[1] - current.JitterNdc[1]) *  0.5f };
+        using Raster = GtaIV::D3D9Raster;
+        return { Raster::OffsetUV(previous.JitterPixels[0], previous.Width) - Raster::OffsetUV(current.JitterPixels[0], current.Width),
+                 Raster::OffsetUV(previous.JitterPixels[1], previous.Height) - Raster::OffsetUV(current.JitterPixels[1], current.Height) };
     }
 
     // Where effects that accumulate over frames look up their screen space noise this frame, in pixels: a pattern read

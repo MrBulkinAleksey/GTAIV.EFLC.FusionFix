@@ -159,7 +159,7 @@ static bool DrawOcclusion(IDirect3DDevice9* device, rage::grcViewport* viewport,
     if (temporal && history)
     {
         D3DXVECTOR4 rows[4];
-        ViewToClipRows(viewport, FrameHistory::Previous().ViewProjection, rows);
+        ViewToClipRows(viewport, rows);
         effect->SetVectorArray(h.vec4ViewToPrevClip, rows, 4);
         BindHistoryDepth(effect, h);
         BindMotionVectors(effect, h, true);

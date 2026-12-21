@@ -291,10 +291,8 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
         // The history and its depth come from one fog pass, this frame's if it already ran.
         if (R.bSSRHistoryThisFrame)
         {
-            D3DXMATRIX viewProj;
-            MatrixMultiply(viewProj, *(const D3DXMATRIX*)vp->mViewMatrix, *(const D3DXMATRIX*)vp->mProjectionMatrix);
             D3DXVECTOR4 rows[4];
-            ViewToClipRows(vp, viewProj, rows);
+            ViewToClipRows(vp, rows, true);
             effect->SetVectorArray(h.vec4ViewToPrevClip, rows, 4);
         }
         else

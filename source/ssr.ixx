@@ -244,14 +244,8 @@ export void RenderScreenSpaceReflections()
     SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip);
 
     // Last frame's camera, which the scene history and the accumulation were rendered with
-    D3DXMATRIX prevViewProj;
-    if (FrameHistory::Previous().Valid)
-        prevViewProj = FrameHistory::Previous().ViewProjection;
-    else
-        MatrixMultiply(prevViewProj, *(const D3DXMATRIX*)vp->mViewMatrix, *(const D3DXMATRIX*)vp->mProjectionMatrix);
-
     D3DXVECTOR4 reprojRows[4];
-    ViewToClipRows(vp, prevViewProj, reprojRows);
+    ViewToClipRows(vp, reprojRows);
     effect->SetVectorArray(h.vec4ViewToPrevClip, reprojRows, 4);
     memcpy(R.SSRReprojRows, reprojRows, sizeof(reprojRows));
     R.bSSRReprojValid = true;
@@ -524,9 +518,10 @@ export void RenderScreenSpaceReflections()
     // Camera for the car glass shaders, which draw after lighting.
     if (R.bGlassReflections && FrameHistory::CanReproject(R.nSSRHistoryFrame))
     {
+        const auto glassProjection = TextureProjection(proj);
         const float params[20] =
         {
-            proj._11, proj._22, proj._31, proj._32,
+            proj._11, proj._22, glassProjection._31, glassProjection._32,
             proj._34, R.fGlassReflectionsThickness, R.fGlassReflectionsLength, 12345.0f,
             viewInv.m[0][0], viewInv.m[0][1], viewInv.m[0][2], debugMode == R.kGlassDebugMode ? 1.0f : 0.0f,
             viewInv.m[1][0], viewInv.m[1][1], viewInv.m[1][2], height * 0.5f,

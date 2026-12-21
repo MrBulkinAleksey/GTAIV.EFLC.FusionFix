@@ -2406,8 +2406,12 @@ TEST(d3d9_texture_projection_and_dxr_agree_at_full_and_half_resolution)
             // A point projects to window (320,180) before jitter.
             const float dxrU = (320.f + Raster::Offset(jitter)) / width;
             const float dxrV = (180.f + Raster::Offset(jitter)) / height;
-            const float u = (320.f + jitter) / width + 0.5f * raster.x;
-            const float v = (180.f + jitter) / height - 0.5f * raster.y;
+            constexpr float w = 16.f;
+            float x = w * (2.f * (320.f + jitter) / width - 1.f);
+            float y = w * (1.f - 2.f * (180.f + jitter) / height);
+            raster.Project(x, y, w);
+            const float u = 0.5f * (x / w + 1.f);
+            const float v = 0.5f * (1.f - y / w);
             CHECK(std::abs(u - dxrU) < 1e-7f);
             CHECK(std::abs(v - dxrV) < 1e-7f);
             // The storefront shader projects into a half-size texture

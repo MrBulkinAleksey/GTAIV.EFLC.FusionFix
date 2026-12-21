@@ -16,6 +16,8 @@ The visibility check adds work even on pixels that later reuse history. Scene co
 
 The GTA IV adapter adds half a render pixel to the current and previous DXR raster offsets on both axes. The helper samples at pixel centres and D3D9 placed the depth samples at integer coordinates. The two offsets cancel in the motion delta. Upscaler jitter remains the original projection jitter.
 
+The storefront pass, SSR, AO, indirect lighting and contact shadows use the same texture origin. The offset uses the full render dimensions even for a half-resolution pass. Check a vertical window frame while panning at full and half SSR resolution, then cross a dynamic resolution change. Water can read the current fog copy. Check that the reflection stays aligned with the water silhouette both before and after the fog pass.
+
 From near (-954.4, 903.2, 13.7), look down the road towards the bridge with the camera pitched down about 15 degrees. Toggle RT sun shadows and compare the road and pavement in front of the cars. A narrow brightness step used to cross the road near row 384 at 1920×1080 with the horizon at row 221. Tilt the camera and check grazing angles with temporal jitter on and off. Also check a vertical wall at a shallow angle and the alignment of reflected window edges.
 
 ## Surface materials
