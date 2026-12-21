@@ -210,10 +210,14 @@ float ResampleLocalShadow(uint2 cell, uint2 pixel, float3 relativePos, float3 po
     if (!(flags & FlagReservoirs) || total < 0.002 || chosenPower <= 0.0) return 0.0;
     float sum = total;
     uint samples = 1;
-    const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
-    if ((passOptions.w & HasLocalShadowHistory) && prev.w > 0.01)
+    float2 grid;
+    float depth, speed;
+    bool valid = false;
+    [branch] if (passOptions.w & HasLocalShadowHistory)
+        valid = ProjectLightingReceiver(pixel,relativePos,grid,depth,speed);
+    if (valid)
     {
-        const int2 center = PreviousCell(PreviousReceiver(pixel, prev));
+        const int2 center = int2(grid + 0.5);
         const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);
         [loop]
         for (int j = -1; j <= 1; ++j)
@@ -221,8 +225,8 @@ float ResampleLocalShadow(uint2 cell, uint2 pixel, float3 relativePos, float3 po
             const int2 tap = center + side * j;
             if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
             const float4 guide = previousSurface[tap];
-            if (guide.z <= 0.0 || abs(guide.z - prev.w) > max(0.05,0.01 * prev.w) ||
-                dot(n,UnpackOctNormal(guide.xy)) < 0.92) continue;
+            if (!(guide.z > 0.0 && abs(guide.z - depth) <= max(0.05,0.01 * depth) &&
+                dot(n,UnpackOctNormal(guide.xy)) >= 0.92)) continue;
             const int2 address = int2(tap.x * 2,tap.y);
             const uint packed = oldReservoirs[address];
             const uint count = min((packed >> 8u) & 255u, j == 0 ? 5u : 1u);

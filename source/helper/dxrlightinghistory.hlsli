@@ -10,14 +10,6 @@ RWTexture2D<float4> lightingSurface : register(u14);
 RWTexture2D<float4> previousSurface : register(u15);
 
 float3 SurfaceWaveNormal(float2 xy, float3 pos, out float2 nearWake, out float2 ripple);
-// Motion is previous minus current UV without jitter. The camera transform
-// remains the depth reference and a fallback for invalid object vectors.
-float2 PreviousReceiver(uint2 pixel, float4 prev)
-{
-    float2 velocity;
-    if (ReadReceiverVelocity(pixel,velocity)) return ReceiverRaster(pixel,velocity);
-    return PreviousRaster(prev);
-}
 
 #include "dxrlightinggrid.hlsli"
 
@@ -29,9 +21,30 @@ float2 LightingGrid(float2 projected, uint phase)
 
 int2 PreviousCell(float2 projected)
 {
-    // Local shadows also try the cells one step either side of the centre.
     if (!InsidePreviousRaster(projected)) return int2(-2,-2);
     return int2(LightingGrid(projected,frame - 1u) + 0.5);
+}
+
+// Use the same receiver for the lookup and depth validation in both
+// lighting passes. A tracked object can cross a shadow at zero screen speed.
+bool ProjectLightingReceiver(uint2 pixel, float3 relative, out float2 grid, out float depth, out float speed)
+{
+    grid = 0.0;
+    depth = speed = 0.0;
+    const float4 prev = mul(relativeWorldToPreviousClip,float4(relative,1.0));
+    if (!(prev.w > 0.01)) return false;
+    const float2 camera = PreviousRaster(prev);
+    float2 projected = camera;
+    float2 velocity;
+    if (ReadReceiverVelocity(pixel,velocity)) projected = ReceiverRaster(pixel,velocity);
+    if (!InsidePreviousRaster(projected)) return false;
+
+    const float2 drift = projected - camera;
+    const float2 motion = HistoryMotion(projected,pixel);
+    depth = ReceiverHistoryDepth(prev.w,dot(worldToClip[3].xyz,relative),drift.x,drift.y);
+    speed = sqrt(max(dot(motion,motion),dot(drift,drift)));
+    grid = LightingGrid(projected,frame - 1u);
+    return true;
 }
 
 // Only reuse a confirmed opaque building blocker once. A clear sample always
@@ -104,13 +117,7 @@ LightingProjection ProjectLighting(uint2 pixel, float3 relative, float3 n)
     if (giMode || (flags & FlagLightingHistory)) prior.reactive = ReceiverReactivity(pixel);
     if (prior.reactive >= 1.0) return prior;
     if (!(flags & FlagHistoryValid) || (!(flags & FlagLightingHistory) && giMode != RasterGiReuse)) return prior;
-    float4 prev = mul(relativeWorldToPreviousClip,float4(relative,1.0));
-    if (!(prev.w > 0.01)) return prior;
-    float2 projected = PreviousReceiver(pixel,prev);
-    if (!InsidePreviousRaster(projected)) return prior;
-    prior.depth = prev.w;
-    prior.speed = length(HistoryMotion(projected,pixel));
-    prior.grid = LightingGrid(projected,frame - 1u);
+    if (!ProjectLightingReceiver(pixel,relative,prior.grid,prior.depth,prior.speed)) return prior;
     prior.cell = int2(prior.grid + 0.5);
     prior.nearest = MatchLightingSurface(prior.cell,prior.depth,n);
     return prior;

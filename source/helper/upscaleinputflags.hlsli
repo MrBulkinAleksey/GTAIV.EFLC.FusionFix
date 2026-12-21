@@ -6,6 +6,7 @@
 #ifdef __cplusplus
 namespace UpscaleInput
 {
+using RasterHistory::FollowsCameraProjection;
 using RasterHistory::InsideRaster;
 using RasterHistory::InputDepthTolerance;
 #define INPUT_UINT unsigned
@@ -47,7 +48,7 @@ INPUT_SHARED float LightingDepthError(float current, float previous, float wRati
     if (!(current > 0.f && previous > 0.f && wRatio > 0.f)) return 2.f * tolerance;
     // A moving object can follow the eye. Use its own depth when the
     // camera and receiver disagree by a pixel in homogeneous coordinates.
-    bool followsCamera = dx*dx + dy*dy < wRatio*wRatio;
+    bool followsCamera = FollowsCameraProjection(dx,dy,wRatio);
     float delta = previous * (followsCamera ? wRatio : 1.f) - current;
     return delta < 0.f ? -delta : delta;
 }

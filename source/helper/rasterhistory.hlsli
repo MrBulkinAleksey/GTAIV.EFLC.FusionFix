@@ -61,6 +61,25 @@ bool MotionWithinViewport(float x, float y)
     return x > -1.0f && x < 1.0f && y > -1.0f && y < 1.0f;
 }
 
+// A two-dimensional motion vector has no depth component. Trust the
+// camera's depth prediction within one pixel of the receiver. For
+// homogeneous offsets the radius is scaled by the same clip W ratio.
+#ifdef __cplusplus
+inline constexpr
+#endif
+bool FollowsCameraProjection(float dx, float dy, float pixelScale)
+{
+    return pixelScale > 0.0f && dx * dx + dy * dy < pixelScale * pixelScale;
+}
+
+#ifdef __cplusplus
+inline constexpr
+#endif
+float ReceiverHistoryDepth(float cameraDepth, float currentDepth, float dx, float dy)
+{
+    return FollowsCameraProjection(dx,dy,1.0f) ? cameraDepth : currentDepth;
+}
+
 // Compare projections of the same contact in previous raster pixels.
 // Both include the same jitter, so only motion relative to the camera
 // counts against the one-pixel tolerance.
@@ -71,7 +90,7 @@ bool ScreenContactMatches(float cameraX, float cameraY, float receiverX, float r
 {
     float dx = receiverX - cameraX;
     float dy = receiverY - cameraY;
-    return dx * dx + dy * dy < 1.0f;
+    return FollowsCameraProjection(dx,dy,1.0f);
 }
 
 // Only the glossy end of the range exports reflected motion. Positive

@@ -1654,6 +1654,24 @@ TEST(screen_reflection_replay_requires_matching_lens_and_pre_fog_contribution)
     CHECK(EmissionReplayWeight(SirenTag,7u,true,0.f) == 0.f);
 }
 
+TEST(lighting_depth_tracks_receiver_drift_in_raster_and_clip_space)
+{
+    using namespace RasterHistory;
+    // The camera advanced two metres. A fixed wall was farther away,
+    // while an object travelling with the camera stayed at five metres.
+    CHECK(ReceiverHistoryDepth(7.f,5.f,0.f,0.f) == 7.f);
+    CHECK(ReceiverHistoryDepth(7.f,5.f,0.5f,-0.5f) == 7.f);
+    CHECK(ReceiverHistoryDepth(7.f,5.f,0.f,-1.f) == 5.f);
+    CHECK(ReceiverHistoryDepth(7.f,5.f,0.75f,0.75f) == 5.f);
+    for (float scale : {0.5f,1.f,1.5f})
+    {
+        CHECK(FollowsCameraProjection(scale*0.5f,-scale*0.5f,scale));
+        CHECK(!FollowsCameraProjection(-scale,0.f,scale));
+        CHECK(!FollowsCameraProjection(scale*0.75f,scale*0.75f,scale));
+    }
+    CHECK(!FollowsCameraProjection(0.f,0.f,-1.f));
+}
+
 TEST(screen_contact_rejects_object_drift_independently_of_camera_motion)
 {
     using RasterHistory::ScreenContactMatches;

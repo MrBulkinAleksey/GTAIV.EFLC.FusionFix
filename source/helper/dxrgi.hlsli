@@ -297,9 +297,14 @@ bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
     if (!ReadReceiverVelocity(pixel,velocity)) return false;
     float2 motion = velocity * float2(renderSize);
     if (dot(motion,motion) > 1.25*1.25) return false;
-    if (any(PreviousCell(ReceiverRaster(pixel,velocity)) != int2(cell))) return false;
-    float depth = dot(relativeWorldToPreviousClip[3],float4(relative,1.0));
+    const float2 projected = ReceiverRaster(pixel,velocity);
+    if (any(PreviousCell(projected) != int2(cell))) return false;
+    // Skipping all rays needs evidence that the receiver stayed in the world.
+    const float4 prev = mul(relativeWorldToPreviousClip,float4(relative,1.0));
+    const float depth = prev.w;
     if (!(depth > 0.01)) return false;
+    const float2 camera = PreviousRaster(prev);
+    if (!InsidePreviousRaster(camera) || !ScreenContactMatches(camera.x,camera.y,projected.x,projected.y)) return false;
     float4 guide = previousSurface[cell];
     float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126,0.7152,0.0722));
     if (!(abs(guide.z - depth) <= depth * 0.002 && dot(UnpackOctNormal(guide.xy), n) >= 0.99 &&
