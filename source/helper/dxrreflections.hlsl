@@ -343,14 +343,15 @@ float RadiancePeak(float3 rgb)
     return max(rgb.r, max(rgb.g, rgb.b));
 }
 
-// Reversible HDR <-> [0, 1] compression for the 6:6:6 radiance cache (symmetric channels avoid green tint on whites)
+// Scale all channels by the same reciprocal. The mapped peak is
+// peak/(1+peak), so the inverse divides by one minus the squared peak
+// of the encoded colour. Keep a finite ceiling after quantization.
 float3 PackCacheHdr(float3 linearRgb)
 {
     const float3 c = max(linearRgb, 0.0);
     const float peak = RadiancePeak(c);
     if (peak <= 1e-6) return 0.0;
-    const float mapped = peak / (peak + 1.0);
-    return sqrt(saturate(c * (mapped / peak)));
+    return sqrt(saturate(c * rcp(1.0 + peak)));
 }
 
 float3 UnpackCacheHdr(float3 encoded)
@@ -359,8 +360,7 @@ float3 UnpackCacheHdr(float3 encoded)
     const float3 sq = c * c;
     const float peak = RadiancePeak(sq);
     if (peak <= 1e-6) return 0.0;
-    const float linearPeak = peak / max(1.0 - peak, 0.004);
-    return sq * (linearPeak / peak);
+    return sq * rcp(max(1.0 - peak, 0.004));
 }
 
 float2 PackOctNormal(float3 n)

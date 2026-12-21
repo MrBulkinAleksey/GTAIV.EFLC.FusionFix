@@ -31,7 +31,7 @@ uint2 RadianceTexel(uint key)
 void PublishRadiance(uint2 at, uint tag, uint now, float3 color)
 {
     if (!all(isfinite(color))) return;
-    uint3 rgb = uint3(round(saturate(PackCacheHdr(color*0.25))*63.0));
+    uint3 rgb = uint3(round(PackCacheHdr(color*0.25)*63.0));
     uint unused;
     InterlockedExchange(radianceCache[at],(tag<<18u)|(rgb.b<<12u)|(rgb.g<<6u)|rgb.r,unused);
     InterlockedExchange(radianceCache[at+uint2(1,0)],(now<<14u)|tag,unused);
