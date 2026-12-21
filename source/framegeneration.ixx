@@ -53,6 +53,12 @@ import inireload;
 //   far between its neighbours a generated frame is (reads frames back, slow), 8 logs the pacing. The graphics menu's Debug
 //   category (FrameGenerationDebugView) marks which frames reach the screen and shows the generated frames alone.
 
+export namespace FrameGeneration
+{
+    using Sharpener = bool (*)(IDirect3DDevice9* device, IDirect3DTexture9* frame, IDirect3DTexture9* present, IDirect3DTexture9* hudLess,
+        IDirect3DSurface9* target, float paperWhite);
+}
+
 namespace
 {
     enum class Mode : int32_t
@@ -119,13 +125,12 @@ namespace
 
     // Sharpening: the post processing leaves it to the frames as they are shown (SharpenShownFrame in sharpening.ixx), from
     // a frame into a target, with the finished frame and the one before the HUD to tell the HUD
-    using Sharpener = bool (*)(IDirect3DDevice9* device, IDirect3DTexture9* frame, IDirect3DTexture9* present, IDirect3DTexture9* hudLess,
-        IDirect3DSurface9* target);
-    Sharpener Sharpen = nullptr;
+    FrameGeneration::Sharpener Sharpen = nullptr;
     bool bSharpenDeferred = false;  // this frame
-    // The frames waiting for their Present are sharpened as they go, straight into the back buffer, with the frame
-    // before the HUD only while HudLessRT still holds theirs: a frame that ends first has put its own there
-    bool bPendingRenderedSharpen = false;
+    // Both halves of a waiting pair use the same display transfer and HUD.
+    bool bPendingSharpen = false;
+    bool bMaskInGenerated = false;
+    float PendingPaperWhite = 0.0f;
     uint32_t FrameNumber = 0;       // of the frame that ended last
     uint32_t HudLessFrame = 0;      // the frame HudLessRT holds
     uint32_t PendingFrame = 0;      // the frame the waiting frames came from
@@ -163,7 +168,6 @@ namespace
     // Present that is left out
     bool bPendingGenerated = false;
     bool bGeneratedTaken = false;           // copied out of the helper into GeneratedRT
-    bool bPendingGeneratedSharpen = false;  // sharpened as it is shown
     bool bSkipPresent = false;
     bool bDeferredFlow = false;             // the waiting frames came from the deferred flow
     LARGE_INTEGER PendingGeneratedDue{};
@@ -652,7 +656,13 @@ namespace
             Upscaler::Profile(device, part, begin);
     }
 
-    bool SharpenFrame(IDirect3DDevice9* device, const ColorTarget& frame, IDirect3DSurface9* target, bool hudLess);
+    bool SharpenFrame(IDirect3DDevice9* device, const ColorTarget& frame, IDirect3DSurface9* target,
+        const ColorTarget& beforeHud, float paperWhite)
+    {
+        return Sharpen && frame && PresentRT && beforeHud &&
+            Sharpen(device, frame.texture, PresentRT.texture, beforeHud.texture, target, paperWhite);
+    }
+
     void PresentFrame(IDirect3DDevice9* device, bool late, bool generated);
 
     // Presents a waiting frame, the rendered or the generated one, the game's back buffer kept as it was. late: the next
@@ -684,8 +694,8 @@ namespace
         }
 
         const auto& frame = generated ? GeneratedRT : PresentRT;
-        const bool sharpen = generated ? bPendingGeneratedSharpen : bPendingRenderedSharpen;
-        const bool filled = (sharpen && SharpenFrame(device, frame, backBuffer, HudLessFrame == PendingFrame)) ||
+        const auto& mask = bMaskInGenerated ? GeneratedRT : (HudLessFrame == PendingFrame ? HudLessRT : PresentRT);
+        const bool filled = (bPendingSharpen && SharpenFrame(device, frame, backBuffer, mask, PendingPaperWhite)) ||
             CopySurface(device, frame.surface, backBuffer);
         HRESULT hr = E_FAIL;
         bool sceneReady = true;
@@ -1013,18 +1023,11 @@ namespace
         return CMenuManager::m_MenuActive && *CMenuManager::m_MenuActive;
     }
 
-    // The frame in a target sharpened into target. The HUD is where PresentRT differs from HudLessRT, which has had the
-    // finishing passes; without the frame before the HUD all of it is sharpened.
-    bool SharpenFrame(IDirect3DDevice9* device, const ColorTarget& frame, IDirect3DSurface9* target, bool hudLess)
-    {
-        const auto& beforeHud = hudLess ? HudLessRT : PresentRT;
-        return Sharpen && frame && PresentRT && beforeHud && Sharpen(device, frame.texture, PresentRT.texture, beforeHud.texture, target);
-    }
-
     // Use the copy already made for Generate whenever possible.
     void SharpenRendered(IDirect3DDevice9* device, IDirect3DSurface9* backBuffer, bool hudLess)
     {
-        if (!SharpenFrame(device, PresentRT, backBuffer, hudLess && HudLessFrame == FrameNumber))
+        const auto& mask = hudLess && HudLessFrame == FrameNumber ? HudLessRT : PresentRT;
+        if (!SharpenFrame(device, PresentRT, backBuffer, mask, HDROutput::DisplayPaperWhiteNits()))
             LogOnce(7, "The frame could not be sharpened");
     }
 
@@ -1326,7 +1329,7 @@ namespace
             bool shown = false;
             if (taken && show)
             {
-                shown = (sharpen && SharpenFrame(device, GeneratedRT, backBuffer, hudLess)) ||
+                shown = (sharpen && SharpenFrame(device, GeneratedRT, backBuffer, HudLessRT, HDROutput::DisplayPaperWhiteNits())) ||
                     CopySurface(device, GeneratedRT.surface, backBuffer);
                 if (shown) Mark(device, backBuffer, true);
                 else LogOnce(12, "Generated frame copy failed, showing the rendered frame once");
@@ -1338,7 +1341,9 @@ namespace
             // back buffer or will be taken during the next frame.
             if (waiting || (paced && shown))
             {
-                bPendingRenderedSharpen = sharpen;
+                bPendingSharpen = sharpen;
+                bMaskInGenerated = false;
+                PendingPaperWhite = HDROutput::DisplayPaperWhiteNits();
                 PendingFrame = FrameNumber;
                 bPending = true;
                 bDeferredFlow = waiting;
@@ -1346,7 +1351,6 @@ namespace
                 FusionFix::bFrameGenerationPresenting = true;
                 if (waiting)
                 {
-                    bPendingGeneratedSharpen = sharpen;
                     bGeneratedTaken = false;
                     bPendingGenerated = true;
                     bSkipPresent = true;
@@ -1432,8 +1436,7 @@ export namespace FrameGeneration
     }
 
     // The post processing's sharpening, for the frames as they are shown
-    void SetSharpener(bool (*sharpener)(IDirect3DDevice9* device, IDirect3DTexture9* frame, IDirect3DTexture9* present, IDirect3DTexture9* hudLess,
-        IDirect3DSurface9* target))
+    void SetSharpener(Sharpener sharpener)
     {
         Sharpen = sharpener;
     }
@@ -1463,10 +1466,17 @@ export namespace FrameGeneration
 
         if (!CreateTargets(device, desc, Targets::Capture))
             return;
-        // The output pass samples a copy in back-buffer format. Write the
-        // result straight into the pre-HUD target, without a second copy.
-        // The output draw itself may trigger presentation of a waiting pair.
-        // Its sharpening must not sample a mask being overwritten.
+        // A late rendered frame still needs its own HUD mask. Once its
+        // generated partner has gone, that texture is free for this capture.
+        // Rotate before drawing because the draw can trigger a waiting Present.
+        if (bPending && !bPendingGenerated && bPendingSharpen && !bMaskInGenerated &&
+            HudLessFrame == PendingFrame && GeneratedRT)
+        {
+            HudLessRT.Swap(GeneratedRT);
+            bMaskInGenerated = true;
+        }
+        // While both frames are pending no target is free. Never sample
+        // a mask while writing the next capture into it.
         HudLessFrame = 0;
         bHudLessCaptured = HDROutput::CaptureBeforeHud(device, backBuffer, HudLessRT);
         if (bHudLessCaptured) HudLessFrame = FrameNumber + 1;

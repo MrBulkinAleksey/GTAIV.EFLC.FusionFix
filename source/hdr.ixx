@@ -513,10 +513,11 @@ export namespace HDROutput
         return HDR::captureSettings.peak;
     }
 
-    // Paper white of the HDR output, in nits
-    float GetPaperWhiteNits()
+    // CAS receives the white level of the actual display draw. A failed
+    // output pass leaves the back buffer in the game's gamma space.
+    float DisplayPaperWhiteNits()
     {
-        return HDR::GetPaperWhite();
+        return HDR::frameSucceeded ? HDR::displaySettings.paperWhite : 0.0f;
     }
 
     bool CaptureReady()

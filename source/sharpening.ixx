@@ -8,7 +8,6 @@ export module sharpening;
 
 import common;
 import comvars;
-import hdr;
 import settings;
 import postfxprofiler;
 import postfxresources;
@@ -41,7 +40,7 @@ static float SharpeningPeak()
 // the end of the frame or, deferred, inside the next one; what it changes is put back. Not with a state block of all
 // the state: made and applied twice a frame, that cost DXVK the capture and the binding of everything again.
 export bool SharpenShownFrame(IDirect3DDevice9* device, IDirect3DTexture9* frame, IDirect3DTexture9* present, IDirect3DTexture9* hudLess,
-    IDirect3DSurface9* target)
+    IDirect3DSurface9* target, float paperWhite)
 {
     static auto sharpening = FusionFixSettings.GetRef("PREF_SHARPENING");
     auto& R = PostFxResources;
@@ -79,7 +78,6 @@ export bool SharpenShownFrame(IDirect3DDevice9* device, IDirect3DTexture9* frame
 
     // scRGB uses 80 nits per unit. Set both CAS registers in one call.
     const float w = float(desc.Width), h = float(desc.Height);
-    const float paperWhite = HDROutput::IsActive() ? HDROutput::GetPaperWhiteNits() : 0.0f;
     const float params[8] = {
         SharpeningPeak(), 0.0f, 0.0f, 0.0f,
         paperWhite > 0.0f ? 80.0f / paperWhite : 0.0f, 0.0f, 1.0f / w, 1.0f / h

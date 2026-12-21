@@ -2,6 +2,7 @@ module;
 
 #include <common.hxx>
 #include <array>
+#include <utility>
 
 export module postfxstate;
 
@@ -77,6 +78,18 @@ namespace PostFxPass
         bool Matches(UINT width, UINT height, D3DFORMAT format) const
         {
             return texture && targetWidth == width && targetHeight == height && targetFormat == format;
+        }
+
+        // Exchange roles without releasing either allocation. Bridge copies
+        // are tracked by texture identity, independent of the current role.
+        void Swap(ColorTarget& other)
+        {
+            std::swap(texture, other.texture);
+            std::swap(surface, other.surface);
+            std::swap(targetWidth, other.targetWidth);
+            std::swap(targetHeight, other.targetHeight);
+            std::swap(targetFormat, other.targetFormat);
+            std::swap(failedAt, other.failedAt);
         }
 
         // Only for render-thread scratch targets without outstanding bridge copies.
