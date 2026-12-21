@@ -229,6 +229,7 @@ export namespace TemporalAA
         float OutRow1[4]{};       // world -> tile V (divide by w)
         float OutRow2[4]{};       // world -> linear view Z from light (w)
         float OutTileOrigin[2]{}; // (col * 0.25, row * 0.5)
+        bool Rendered = false;
     };
     inline std::atomic<bool> bWantPlayerShadowCaptures{ false };
     bool RenderPlayerShadowAtlas(IDirect3DDevice9* device, PlayerShadowTileRequest* tiles, uint32_t count,
@@ -1608,6 +1609,7 @@ public:
         if (!device || !tiles || !count || PlayerShadowCaptures.empty() ||
             !PlayerShadowFrame || PlayerShadowFrame != TemporalAA::SceneFrame)
             return false;
+        device = RageDirect3DDevice9::RealDevice(device);
         if (!PlayerShadowRigidVS || !PlayerShadowSkinnedVS || !PlayerShadowPS)
             LoadShaders(device);
         if (!PlayerShadowRigidVS || !PlayerShadowSkinnedVS || !PlayerShadowPS)
@@ -1628,38 +1630,32 @@ public:
             return false;
 
         StateBackup backup(device);
-        for (DWORD i = 1; i < 4; ++i)
-            device->SetRenderTarget(i, nullptr);
-        const HRESULT bound = device->SetRenderTarget(0, atlasSurf);
+        const bool bound = SUCCEEDED(device->SetRenderTarget(1, nullptr)) &&
+            SUCCEEDED(device->SetRenderTarget(2, nullptr)) && SUCCEEDED(device->SetRenderTarget(3, nullptr)) &&
+            SUCCEEDED(device->SetRenderTarget(0, atlasSurf)) && SUCCEEDED(device->SetDepthStencilSurface(PlayerShadowDS));
         atlasSurf->Release();
-        if (FAILED(bound) || FAILED(device->SetDepthStencilSurface(PlayerShadowDS)))
-            return false;
         D3DVIEWPORT9 fullVP{ 0, 0, AtlasW, AtlasH, 0.0f, 1.0f };
-        device->SetViewport(&fullVP);
-        device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-        device->SetRenderState(D3DRS_ZENABLE, TRUE);
-        device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
-        device->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
-        device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-        device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-        device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-        device->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED);
-        if (FAILED(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0, 1.0f, 0)))
+        if (!bound || FAILED(device->SetViewport(&fullVP)) || !SetFullscreenStates(device, D3DCOLORWRITEENABLE_RED) ||
+            FAILED(device->SetRenderState(D3DRS_ZENABLE, TRUE)) || FAILED(device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE)) ||
+            FAILED(device->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL)) ||
+            FAILED(device->SetRenderState(D3DRS_DEPTHBIAS, 0)) || FAILED(device->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, 0)) ||
+            FAILED(device->SetPixelShader(PlayerShadowPS)) ||
+            FAILED(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0, 1.0f, 0)))
             return false;
-        bInternalDraw = true;
-        device->SetPixelShader(PlayerShadowPS);
-        device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
 
+        bInternalDraw = true;
+        bool anyRendered = false;
         int32_t boundPose = -1;
         const uint32_t tileCount = std::min<uint32_t>(count, 8);
         for (uint32_t k = 0; k < tileCount; ++k)
         {
             auto& req = tiles[k];
+            req.Rendered = false;
             const float dx = req.PlayerCentre[0] - req.LightPos[0];
             const float dy = req.PlayerCentre[1] - req.LightPos[1];
             const float dz = req.PlayerCentre[2] - req.LightPos[2];
             const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (dist < 0.25f)
+            if (!std::isfinite(dist) || dist < 0.25f || !std::isfinite(req.PlayerRadius))
                 continue;
             const float fx = dx / dist, fy = dy / dist, fz = dz / dist;
             // Choose world up not parallel to forward
@@ -1705,71 +1701,62 @@ public:
                 -dotRL * sx, -dotUL * sy, -dotFL * sz + tz, -dotFL
             };
 
-            // Output rows for deferred_lighting pixel shader:
-            // u = dp4(P, OutRow0) / w, v = dp4(P, OutRow1) / w, w = dp4(P, OutRow2)
-            req.OutRow0[0] = 0.5f * (rx * sx + fx);
-            req.OutRow0[1] = 0.5f * (ry * sx + fy);
-            req.OutRow0[2] = 0.5f * (rz * sx + fz);
-            req.OutRow0[3] = -0.5f * (dotRL * sx + dotFL);
-            req.OutRow1[0] = 0.5f * (-cux * sy + fx);
-            req.OutRow1[1] = 0.5f * (-cuy * sy + fy);
-            req.OutRow1[2] = 0.5f * (-cuz * sy + fz);
-            req.OutRow1[3] = 0.5f * (dotUL * sy - dotFL);
-            req.OutRow2[0] = fx;
-            req.OutRow2[1] = fy;
-            req.OutRow2[2] = fz;
-            req.OutRow2[3] = -dotFL;
+            // Use the same clip W for projection, stored depth and the deferred comparison.
+            for (int i = 0; i < 4; ++i)
+            {
+                const float w = vp[i * 4 + 3];
+                req.OutRow0[i] = 0.5f * (w + vp[i * 4]);
+                req.OutRow1[i] = 0.5f * (w - vp[i * 4 + 1]);
+                req.OutRow2[i] = w;
+            }
             req.OutTileOrigin[0] = float(k & 3u) * 0.25f;
             req.OutTileOrigin[1] = float(k >> 2) * 0.5f;
 
             D3DVIEWPORT9 tileVP{ (k & 3u) * TileW, (k >> 2) * TileH, TileW, TileH, 0.0f, 1.0f };
-            device->SetViewport(&tileVP);
-            const float lightPos4[4] = { req.LightPos[0], req.LightPos[1], req.LightPos[2], 0.0f };
-            const float lightFwd4[4] = { fx, fy, fz, 0.0f };
-            device->SetVertexShaderConstantF(8, vp, 4);
-            device->SetVertexShaderConstantF(20, lightPos4, 1);
-            device->SetVertexShaderConstantF(21, lightFwd4, 1);
+            if (FAILED(device->SetViewport(&tileVP)) || FAILED(device->SetVertexShaderConstantF(8, vp, 4)))
+                continue;
 
+            // Incomplete tiles must leave the capsule fallback active for this light.
+            bool complete = true;
             for (const auto& capture : PlayerShadowCaptures)
             {
-                if (!capture.BindGeometry(device) || FAILED(device->SetVertexShaderConstantF(0, capture.World, 4))) continue;
-                if (capture.Skinned && !BindBonePalette(device, BonesPrevious, capture.Bones, boundPose)) continue;
-                if (FAILED(device->SetVertexShader(capture.Skinned ? PlayerShadowSkinnedVS : PlayerShadowRigidVS))) continue;
-                capture.Draw(device);
+                if (!capture.BindGeometry(device) || FAILED(device->SetVertexShaderConstantF(0, capture.World, 4)) ||
+                    (capture.Skinned && !BindBonePalette(device, BonesPrevious, capture.Bones, boundPose)) ||
+                    FAILED(device->SetVertexShader(capture.Skinned ? PlayerShadowSkinnedVS : PlayerShadowRigidVS)) ||
+                    !capture.Draw(device))
+                {
+                    complete = false;
+                    break;
+                }
             }
+            if (!complete) continue;
 
             // In first-person mode the head components are hidden during G-buffer, so draw a small head octahedron proxy.
             if (drawHeadProxy && headPos)
             {
-                constexpr float r = 0.115f;
-                const float cx = headPos[0], cy = headPos[1], cz = headPos[2];
-                const float v[6][3] =
+                constexpr float r = 0.115f, h = r * 1.15f;
+                static constexpr float vertices[][3] =
                 {
-                    { cx + r, cy, cz }, { cx - r, cy, cz },
-                    { cx, cy + r, cz }, { cx, cy - r, cz },
-                    { cx, cy, cz + r * 1.15f }, { cx, cy, cz - r * 1.15f }
+                    { r, 0, 0 }, { -r, 0, 0 }, { 0, r, 0 }, { 0, -r, 0 }, { 0, 0, h }, { 0, 0, -h }
                 };
-                static constexpr int idx[8][3] =
+                static constexpr uint16_t indices[] =
                 {
-                    { 4, 0, 2 }, { 4, 2, 1 }, { 4, 1, 3 }, { 4, 3, 0 },
-                    { 5, 2, 0 }, { 5, 1, 2 }, { 5, 3, 1 }, { 5, 0, 3 }
+                    4, 0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0,
+                    5, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3
                 };
-                float tris[24][3];
-                for (int t = 0; t < 8; ++t)
-                    for (int c = 0; c < 3; ++c)
-                        std::memcpy(tris[t * 3 + c], v[idx[t][c]], sizeof(float) * 3);
-                const float identity[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
-                device->SetVertexShaderConstantF(0, identity, 4);
-                device->SetVertexShader(PlayerShadowRigidVS);
-                device->SetVertexDeclaration(nullptr);
-                device->SetFVF(D3DFVF_XYZ);
-                device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 8, tris, sizeof(float) * 3);
+                const float world[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, headPos[0],headPos[1],headPos[2],1 };
+                if (FAILED(device->SetVertexShaderConstantF(0, world, 4)) ||
+                    FAILED(device->SetVertexShader(PlayerShadowRigidVS)) || FAILED(device->SetFVF(D3DFVF_XYZ)) ||
+                    FAILED(device->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, 6, 8, indices,
+                        D3DFMT_INDEX16, vertices, sizeof(vertices[0]))))
+                    continue;
             }
+            req.Rendered = true;
+            anyRendered = true;
         }
 
         bInternalDraw = false;
-
-        return true;
+        return anyRendered;
     }
 
     static IDirect3DTexture9* GetPlayerShadowAtlas()

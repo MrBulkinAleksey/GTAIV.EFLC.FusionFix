@@ -1401,10 +1401,11 @@ export struct VehicleBoxShadows
         {
             for (int i = 0; i < count; ++i)
             {
-                playerAtlasTiles[i].key = playerAtlasSeen[i].key;
-                playerAtlasTiles[i].req = reqs[i];
+                if (!reqs[i].Rendered) continue;
+                auto& tile = playerAtlasTiles[playerAtlasTileCount++];
+                tile.key = playerAtlasSeen[i].key;
+                tile.req = reqs[i];
             }
-            playerAtlasTileCount = count;
         }
         playerAtlasSeenCount = 0;
     }
