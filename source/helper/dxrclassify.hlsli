@@ -152,7 +152,10 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
     {
         // Neighbours still sample these borders. Clear only the destination history.
         outputReflection[p] = 0.0;
-        reflectionMotion[p] = 0.0;
+        // Fill rejects these taps by zero depth regardless of the motion
+        // tag. Initialise on a cut and clear for full-screen motion consumers.
+        if (!(flags & FlagHistoryValid) || (flags & FlagEnhancedInputs))
+            reflectionMotion[p] = 0.0;
         reflectionGuide[p] = 0.0;
         if (parity == 0u)
         {

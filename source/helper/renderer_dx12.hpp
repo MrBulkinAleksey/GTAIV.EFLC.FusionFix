@@ -30,6 +30,7 @@ namespace RenderScene::DX12
     {
         UINT width{}, height{};
         ID3D12Resource *hdr{}, *reflection{}, *glass{};
+        bool exportReflectionMotion = true;
     };
 
     struct Result
@@ -117,7 +118,7 @@ namespace RenderScene::DX12
             result.glassWritten = pass.Execute(cmd,fog,direct,slot,*scene,
                 s.color,s.depth,s.normal,s.specular,s.ssr,output,targets.glass,s.glassColor,
                 s.diffuse,s.material,s.water,s.environment,s.environmentView,s.motion,s.reactive,
-                targets.width,targets.height,targets.hdr,result.color,log);
+                targets.width,targets.height,targets.hdr,result.color,log,targets.exportReflectionMotion);
             result.failed = pass.Failed();
             result.pending = pass.PipelinesPending();
             result.reflectionWritten = pass.ReflectionWritten();

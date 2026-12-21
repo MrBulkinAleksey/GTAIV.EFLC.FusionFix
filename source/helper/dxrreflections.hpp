@@ -323,7 +323,8 @@ namespace DxrReflections
             ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
             ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* material, ID3D12Resource* water,
             ID3D12Resource* environment, const float* environmentView, ID3D12Resource* motion, ID3D12Resource* reactive,
-            uint32_t width, uint32_t height, ID3D12Resource* nativeOutput, ID3D12Resource*& litColor, LogFunction log)
+            uint32_t width, uint32_t height, ID3D12Resource* nativeOutput, ID3D12Resource*& litColor, LogFunction log,
+            bool exportReflectionMotion = true)
         {
             pipelinesPending = false;
             wroteMotion = wroteReflection = false;
@@ -806,7 +807,8 @@ namespace DxrReflections
                     cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
                 // The motion UAV stores ray metadata until Filter exports UVs.
                 // On cuts and in diagnostic views there is no useful motion to export.
-                if (frame->Fx.Debug || !(cb.flags & F::HistoryValid)) cb.flags &= ~F::EnhancedInputs;
+                if (!exportReflectionMotion || frame->Fx.Debug || !(cb.flags & F::HistoryValid))
+                    cb.flags &= ~F::EnhancedInputs;
                 if (tiled && surfaceLighting && (cb.flags & F::Adaptive) && (cb.flags & F::Emissive) &&
                     (cb.flags & F::HasEmissive) && !frame->Fx.Debug)
                     extras.guideFeedback = lastFeedback && (cb.flags & F::HistoryValid) &&

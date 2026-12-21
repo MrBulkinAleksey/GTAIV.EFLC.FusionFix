@@ -2721,7 +2721,7 @@ namespace
             const bool native = backend == Protocol::Backend::Native;
             const bool sideOutputs = native && shared.NativeSideOutputs;
             RenderScene::DX12::Result rendered;
-            ID3D12Resource* reflected = nullptr;
+            const bool enhance = inputs.Available();
             auto cmd = device.BeginFrame(Device::Work::Evaluate,shared.TimingFrameId);
             device.Stamp(cmd);
             shared.Progress = Protocol::EvaluateStage::Lighting;
@@ -2732,7 +2732,7 @@ namespace
             const auto transitionFrame = [&](bool toUse)
             {
                 device.Transition(cmd, toUse, { T::Color, T::Depth, T::Motion, T::Output,
-                    { T::Reactive, frame.reactive || inputs.Available() }, { T::RtSpecular, dxrFrame } });
+                    { T::Reactive, frame.reactive || enhance }, { T::RtSpecular, dxrFrame } });
             };
             transitionFrame(true);
             if (dxrFrame)
@@ -2755,7 +2755,7 @@ namespace
                 screen.motion = device.Texture(T::Motion);
                 screen.reactive = frame.reactive ? device.Texture(T::Reactive) : nullptr;
                 RenderScene::DX12::Targets targets{frame.width,frame.height,
-                    native ? device.Texture(T::Output) : nullptr,device.Texture(T::RtReflection),glass};
+                    native ? device.Texture(T::Output) : nullptr,device.Texture(T::RtReflection),glass,enhance};
                 const auto transition = [&](bool toUse)
                 {
                     device.Transition(cmd, toUse, {
@@ -2770,11 +2770,11 @@ namespace
                 rendered = renderer.Render(cmd,device.direct.frame,targets,Log,
                     screen,device.compute.queue ? &device.fog : nullptr);
                 frame.litColor = rendered.color;
-                if (inputs.Available()) reflected = rendered.reflectionMotion;
                 transition(false);
             }
-            if (inputs.Available())
+            if (enhance)
             {
+                auto* reflected = rendered.reflectionMotion;
                 if (reflected) RenderScene::DX12::TransitionCompute(cmd, true, reflected);
                 inputs.Dispatch(device, cmd, frame, reflected, false);
                 if (reflected) RenderScene::DX12::TransitionCompute(cmd, false, reflected);
