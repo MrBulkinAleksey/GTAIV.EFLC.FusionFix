@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <future>
 #include <memory>
 #include <cwchar>
@@ -24,6 +25,9 @@ namespace RenderScene::DX12
         ID3D12Resource *glassColor{}, *diffuse{}, *material{}, *water{};
         ID3D12Resource *environment{}, *motion{}, *reactive{};
         const float* environmentView{};
+        // Optional vertical finish on untagged surfaces. Minimum gloss,
+        // specular mask start, reciprocal mask width and peak gloss.
+        std::array<float,4> verticalFinish{};
     };
 
     struct Targets
@@ -134,7 +138,7 @@ namespace RenderScene::DX12
             result.glassWritten = pass.Execute(cmd,fog,direct,slot,*scene,
                 s.color,s.depth,s.normal,s.specular,s.ssr,output,targets.glass,s.glassColor,
                 s.diffuse,s.material,s.water,s.environment,s.environmentView,s.motion,s.reactive,
-                targets.width,targets.height,targets.hdr,result.color,log,targets.exportReflectionMotion);
+                targets.width,targets.height,targets.hdr,result.color,log,s.verticalFinish,targets.exportReflectionMotion);
             result.failed = pass.Failed();
             result.pending = pass.PipelinesPending();
             result.reflectionWritten = pass.ReflectionWritten();

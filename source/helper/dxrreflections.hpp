@@ -333,7 +333,7 @@ namespace DxrReflections
             ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* material, ID3D12Resource* water,
             ID3D12Resource* environment, const float* environmentView, ID3D12Resource* motion, ID3D12Resource* reactive,
             uint32_t width, uint32_t height, ID3D12Resource* nativeOutput, ID3D12Resource*& litColor, LogFunction log,
-            bool exportReflectionMotion = true)
+            const std::array<float,4>& verticalFinish, bool exportReflectionMotion = true)
         {
             pipelinesPending = false;
             wroteMotion = wroteReflection = false;
@@ -1151,6 +1151,7 @@ namespace DxrReflections
                     }
                 }
                 std::memcpy(frameBytes + WaterBounceOffset, waterBounce, sizeof(waterBounce));
+                std::memcpy(frameBytes + VerticalFinishOffset, verticalFinish.data(), 4 * sizeof(float));
                 const bool layers = lighting && hasMirrors;
                 if (layers && !layerHistory && !layerHistoryFailed)
                 {
@@ -1646,8 +1647,9 @@ namespace DxrReflections
         static constexpr UINT MirrorStride = 24;
         static constexpr UINT64 ShadowMasksOffset = SecondaryDistantOffset + sizeof(Protocol::FrameData::SecondaryDistant);
         static constexpr UINT64 WaterBounceOffset = ShadowMasksOffset + sizeof(ShadowLightMasks);
-        static constexpr UINT64 GuideEnd = WaterBounceOffset + 4 * sizeof(float);
-        static_assert(GuideEnd - NeeOffset == 30944);
+        static constexpr UINT64 VerticalFinishOffset = WaterBounceOffset + 4 * sizeof(float);
+        static constexpr UINT64 GuideEnd = VerticalFinishOffset + 4 * sizeof(float);
+        static_assert(GuideEnd - NeeOffset == 30960);
         static constexpr UINT64 EffectsOffset = (GuideEnd + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 30336);
         static_assert(ReflectorOffset - NeeOffset == 30528);

@@ -169,8 +169,14 @@ uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 ho
     distanceToEye = 0.0;
     const bool lighting = HasLightingReceivers() && all(p == LightingPixel(p >> 1u));
     float4 spec = 0.0;
-    if (flags & FlagReflections) spec = gbufferSpecular[p];
-    bool candidate = (flags & FlagReflections) && MayReflect(spec.r,spec.b,spec.g,glossCutoff,wetness);
+    float bound = 0.0;
+    bool candidate = false;
+    if (flags & FlagReflections)
+    {
+        spec = gbufferSpecular[p];
+        bound = FinishGlossBound(spec.g,spec.r,verticalFinish.x,verticalFinish.y,verticalFinish.z,verticalFinish.w);
+        candidate = MayReflect(spec.r,spec.b,bound,glossCutoff,wetness);
+    }
     if (!lighting && !candidate)
     {
         CountEvent(76);
@@ -198,7 +204,12 @@ uint SelectReceiver(uint2 p, bool sharedMask, out float3 relative, out float3 ho
     if (possible & ReflectSurface)
     {
         bool reflective;
-        rough = ReceiverRoughness(spec,host,reflective);
+        float gloss = spec.g;
+        [branch] if (bound > gloss)
+        {
+            if (VerticalFinishApplies(host.z,materialId[p])) gloss = bound;
+        }
+        rough = ReceiverRoughness(gloss,host,reflective);
         if (reflective)
         {
             CountEvent(9);

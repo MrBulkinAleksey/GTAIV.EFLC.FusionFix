@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cwchar>
 #include "d3d9_raster.hpp"
 #include "renderer/scene.hpp"
@@ -47,6 +48,11 @@ namespace RayTracingSceneProtocol
         using namespace RenderScene::LightFlags;
         constexpr uint32_t Vehicle = RenderScene::LightFlags::MovingSource;
     }
+
+    // A facade can share one broad highlight between stone and glass.
+    // G-buffer R holds half the weighted specular mask. Use the same
+    // 0.50..0.85 mask interval as the secondary hit material.
+    inline constexpr std::array<float,4> WindowFinish{0.35f, 0.25f, 1.f / 0.175f, 0.88f};
 
     // These are properties of the source shaders, kept with the adapter
     // so old recordings can be translated without the game or its runtime.

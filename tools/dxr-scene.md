@@ -28,6 +28,14 @@ For a split FidelityFX runtime, place the effect DLLs beside the loader. The emb
 
 The visibility check adds work even on pixels that later reuse history. Scene collection, acceleration structure updates, screen classification and composition also have a cost. Compare GPU time on the same route before drawing conclusions about performance.
 
+## Windows on opaque facades
+
+Some apartment blocks share a single deferred material between wall and glass. On `aprts_03_mh4_lmap` the gloss byte is 113 on both, below the default 0.5 cutoff. Specular intensity distinguishes the window samples (100 and 128) from stone (0).
+
+The GTA IV adapter supplies `WindowFinish` to SSR and DXR. On untagged surfaces with |normal Z| below 0.15 and gloss at least 0.35, specular red from 0.25 to 0.425 raises the reflection gloss smoothly up to 0.88. The original lighting G-buffer stays intact. The helper accepts this optional profile through `ScreenInputs`. Zero leaves gloss unchanged. Other polished vertical surfaces with the same inputs can also qualify.
+
+Check a low window facing another building at street level with SSR alone, DXR alone and both. In source view, compare the pane with the stone border while moving sideways. Check a steep upward view separately, where a ray may genuinely miss and keep the sky. Repeat with wet pavement and car paint in view.
+
 ## Camera rays at grazing angles
 
 The GTA IV adapter adds half a render pixel to the current and previous DXR raster offsets on both axes. The helper samples at pixel centres and D3D9 placed the depth samples at integer coordinates. The two offsets cancel in the motion delta. Upscaler jitter remains the original projection jitter.

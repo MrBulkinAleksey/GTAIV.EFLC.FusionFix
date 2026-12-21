@@ -3430,6 +3430,36 @@ TEST(scene_lighting_classification_preserves_phase_witnesses_and_odd_edges)
     }
 }
 
+TEST(scene_vertical_finish_preserves_the_facade_mask_and_existing_materials)
+{
+    using namespace DxrReflections;
+    constexpr auto profile = RayTracingSceneProtocol::WindowFinish;
+    constexpr float base = 113.f / 255.f;
+    const auto finish = [&](float specular, float gloss, float z, unsigned id)
+    {
+        const float bound = FinishGlossBound(gloss, specular, profile[0], profile[1], profile[2], profile[3]);
+        return VerticalFinishApplies(z, float(id) / 255.f) ? bound : gloss;
+    };
+
+    // aprts_03_mh4_lmap shares gloss between stone and two window samples.
+    const float pane = finish(100.f / 255.f, base, 0.f, 0);
+    const float bright = finish(128.f / 255.f, base, -0.01f, 0);
+    CHECK(!MayReflect(100.f / 255.f, 163.f / 255.f, base, 0.5f, 0.f));
+    CHECK(MayReflect(100.f / 255.f, 163.f / 255.f, pane, 0.5f, 0.f));
+    CHECK(pane > 0.75f && pane < bright && bright <= 0.89f);
+    CHECK(!MayReflect(0.5f, 0.f, bright, 0.5f, 0.f));
+    CHECK(!MayReflect(0.5f, 1.f, bright, 0.9f, 0.f));
+    CHECK(finish(0.f, base, 0.f, 0) == base);
+    CHECK(finish(0.25f, base, 0.f, 0) == base);
+    CHECK(finish(0.5f, 0.20f, 0.f, 0) == 0.20f);
+    CHECK(finish(0.5f, 0.95f, 0.f, 0) == 0.95f);
+    CHECK(finish(0.5f, base, 1.f, 0) == base);
+    CHECK(finish(0.5f, base, -1.f, 0) == base);
+    CHECK(finish(0.5f, base, 0.f, 2) == base);
+    CHECK(finish(0.5f, base, 0.f, 138) == base);
+    CHECK(FinishGlossBound(base, 0.5f, 0.f, 0.f, 0.f, 0.f) == base);
+}
+
 TEST(scene_selective_lighting_limits_plane_reuse_and_sampling_weights)
 {
     using namespace DxrReflections;

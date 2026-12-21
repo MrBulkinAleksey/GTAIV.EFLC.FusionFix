@@ -138,6 +138,7 @@ cbuffer NeeGuides : register(b1)
     uint4 primaryShadowMasks[4]; // submission order, then tree order
     uint4 primaryShadowCells[2]; // one bit per coarse XY cell
     float4 waterBounce; // xy source offset per metre, z eye height above plane, w solar gain
+    float4 verticalFinish; // min gloss, mask start, inverse mask width, peak gloss
 };
 
 cbuffer Constants : register(b0)
@@ -483,13 +484,10 @@ float3 RelativeWorldAt(int2 pixel, out bool valid)
     return RelativePosition(UnprojectHomogeneous(float2(pixel) + 0.5, z), valid);
 }
 
-float ReceiverRoughness(float4 spec, float3 worldNormal, out bool reflective)
+float ReceiverRoughness(float gloss, float3 worldNormal, out bool reflective)
 {
-    // Match SSR.fx::SSRSurfaceWeight exactly: SSR_PS multiplies the final reflection (SSR + DXR) by surfaceWeight,
-    // which is 0 when min(spec.r, spec.b) == 0, when dry and gloss <= glossCutoff (0.50), or when wet and
-    // (worldNormal.z <= 0.75 || gloss <= 0.20). Skipping those pixels avoids tracing rays that are discarded anyway.
-    // MayReflect has already rejected negligible specular or visibility.
-    float gloss = spec.g;
+    // Match SSRSurfaceWeight after resolving the optional finish. Wet
+    // ground is independent of vertical coatings and keeps its base gloss.
     const bool dryReflective = gloss > glossCutoff;
     const bool wetReflective = wetness > 0.0 && worldNormal.z > 0.75 && gloss > 0.20;
     reflective = dryReflective || wetReflective;

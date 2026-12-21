@@ -562,7 +562,22 @@ DXR_SHARED DXR_UINT ReceiverMask(float distanceToEye, float pressure, bool refle
            (lighting && distanceToEye < 100.0f - 40.0f * pressure ? LightSurface : 0u);
 }
 
-// Wet surfaces still need a normal test after this cheap upper bound.
+// Bound the reflection gloss before reading depth, normals or material ID.
+// A zero profile leaves the host's gloss unchanged.
+DXR_SHARED float FinishGlossBound(float gloss, float specular, float minimumGloss,
+    float maskStart, float inverseWidth, float peak)
+{
+    if (gloss < minimumGloss || gloss >= peak || specular <= maskStart) return gloss;
+    const float weight = (specular - maskStart) * inverseWidth;
+    return gloss + (peak - gloss) * (weight < 1.f ? weight : 1.f);
+}
+
+DXR_SHARED bool VerticalFinishApplies(float normalZ, float material)
+{
+    return normalZ > -0.15f && normalZ < 0.15f && material < (0.5f / 255.f);
+}
+
+// Wet and vertical surfaces still need a normal test after this cheap upper bound.
 DXR_SHARED bool MayReflect(float specular, float visibility, float gloss, float cutoff, float wetness)
 {
     return specular >= (0.5f / 255.0f) && visibility >= (0.5f / 255.0f) &&

@@ -19,6 +19,7 @@ module;
 #include <unordered_map>
 #include "FusionLog.hpp"
 #include "exterior_hemisphere.hpp"
+#include "raytracing_scene_protocol.hpp"
 
 export module ssr;
 
@@ -290,6 +291,12 @@ export void RenderScreenSpaceReflections()
     const bool hasNormals = R.mNormalRT && R.mNormalRT->mD3DTexture;
     effect->SetTexture(h.NormalTex2D, hasNormals ? R.mNormalRT->mD3DTexture : nullptr);
     effect->SetFloat(h.fUseGBufferNormals, (hasNormals && R.bSSRGBufferNormals) ? 1.0f : 0.0f);
+    if (h.verticalFinish)
+    {
+        constexpr std::array<float,4> disabled{};
+        const auto& finish = hasNormals && vehicleUnits ? RayTracingSceneProtocol::WindowFinish : disabled;
+        effect->SetFloatArray(h.verticalFinish, finish.data(), 4);
+    }
     // How wet the ground is, as the wet ground pass has it (RenderWetGround, which runs at the end
     // of the G-buffer pass every frame and keeps it up to date even while it draws nothing): it
     // follows CWeather::Rain over WetGroundWetting and WetGroundDrying seconds. Taken from the rain

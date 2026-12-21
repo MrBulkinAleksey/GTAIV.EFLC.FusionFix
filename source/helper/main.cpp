@@ -2531,6 +2531,7 @@ namespace
                 screen.water = rtFrame->Water ? device.Texture(T::RtWater) : nullptr;
                 screen.environment = shared.Environment[3] > 0.f ? device.Texture(T::RtEnvironment) : nullptr;
                 screen.environmentView = shared.Environment;
+                if (screen.material) screen.verticalFinish = RayTracingSceneProtocol::WindowFinish;
                 screen.motion = device.Texture(T::Motion);
                 screen.reactive = frame.reactive ? device.Texture(T::Reactive) : nullptr;
                 RenderScene::DX12::Targets targets{frame.width,frame.height,

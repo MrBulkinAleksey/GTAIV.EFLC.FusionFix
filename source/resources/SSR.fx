@@ -303,6 +303,7 @@ uniform float fEdgeFade;        // 0..0.5, screen fraction over which to fade at
 uniform float fIntensity;       // final multiplier on confidence
 uniform float fGlossBoost;      // extra intensity on shiny materials, 0 disables
 uniform float fGlossCutoff;     // gloss below this is matte and reflects nothing
+uniform float4 verticalFinish;  // min gloss, mask start, inverse mask width, peak gloss
 uniform float fWetness;         // 0 dry to 1 raining, from the game's rain amount; 0 while wet ground is off
 uniform float fWetGroundBoost;  // how many times brighter reflections on wet ground are drawn
 uniform float fWaterIntensity;  // final multiplier for the water pass
@@ -841,11 +842,13 @@ float4 HitColour(float4 hit, float blurPixels)
 // exactly zero (in 8 bits) is skipped, as foliage stores both as zero. Testing the product
 // instead skipped car paint, whose small x times a small z fell under one 8-bit step though
 // the game still multiplies the result up into a visible reflection.
-// Gloss alone decides matte: weighting by x classed every car body as matte.
+// Use the specular mask only to recover polished vertical regions of a shared
+// material. Weighting all surfaces by x would classify car bodies as matte.
 // While it rains, ground facing up (roads, pavements) reflects too though its gloss is under
 // fGlossCutoff: the game keeps the gloss it has dry and only strengthens its own sky reflection
 // in the rain. wetOnly is how much of the weight comes from that alone, for SSR_PS to brighten.
-float SSRSurfaceWeight(float2 uv, out float wetOnly, out float rawDepth, out float gloss)
+float SSRSurfaceWeight(float2 uv, out float wetOnly, out float rawDepth, out float gloss,
+    bool testOnly, bool allowFinish)
 {
     wetOnly = 0.0;
     gloss = 0.0;
@@ -858,6 +861,25 @@ float SSRSurfaceWeight(float2 uv, out float wetOnly, out float rawDepth, out flo
     if (min(spec.x, spec.z) < 0.5 / 255.0)
         return 0.0;
     gloss = spec.y;
+    // The trace, replay and diagnostic passes consume only the sign. Any
+    // finish or film can only raise it. Only the composite needs the ramps.
+    if (testOnly && gloss > fGlossCutoff) return 1.0;
+    // Match FinishGlossBound and VerticalFinishApplies in dxrflags.hlsli.
+    // The mask fades around frames. Tagged materials retain their own lobe.
+    [branch]
+    if (allowFinish && spec.x > verticalFinish.y && gloss >= verticalFinish.x && gloss < verticalFinish.w)
+    {
+        float mask = saturate((spec.x - verticalFinish.y) * verticalFinish.z);
+        if (abs(GBufferNormalWorld(uv).z) < 0.15 && tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r < 0.5 / 255.0)
+            gloss = lerp(gloss, verticalFinish.w, mask);
+    }
+    if (testOnly)
+    {
+        if (gloss > fGlossCutoff) return 1.0;
+        [branch] if (fWetness > 0.0 && gloss > 0.2)
+            return GBufferNormalWorld(uv).z > 0.75 ? 1.0 : 0.0;
+        return 0.0;
+    }
     float weight = smoothstep(fGlossCutoff, fGlossCutoff + 0.2, gloss) * (1.0 + fGlossBoost * gloss);
     [branch]
     if (fWetness > 0.0)
@@ -883,7 +905,7 @@ float SSRSurfaceWeight(float2 uv, out float wetOnly, out float rawDepth, out flo
 float SSRSurfaceWeight(float2 uv)
 {
     float wetOnly, rawDepth, gloss;
-    return SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss);
+    return SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss, true, true);
 }
 
 // A reflection for rays hidden behind something well nearer the camera than the reflecting
@@ -1097,7 +1119,7 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float material = floor(tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r * 255.0 + 0.5);
     if (fmod(material, 8.0) != 2.0) return 0.0;
     float wetOnly, rawDepth, gloss;
-    if (SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss) <= 0.0) return 0.0;
+    if (SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss, true, false) <= 0.0) return 0.0;
     float3 C = ReconstructViewPos(vPos, DecodeDepth(rawDepth));
     float dist = length(C);
     if (dist >= 35.0) return 0.0;
@@ -1254,7 +1276,7 @@ TraceOutput SSRTrace_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
 {
     TraceOutput o = (TraceOutput)0;
     float wetOnly, rawDepth, gloss;
-    if (SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss) <= 0.0)
+    if (SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss, true, true) <= 0.0)
     {
         o.colour = kNoSurface;
         o.distance = kNoSurface;
@@ -1413,25 +1435,23 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss)
     if (coveredWeight <= 0.0)
     {
         float2 centre = clamp(source, invSize, 1.0 - invSize);
-        static const float2 dirs[4] =
-        {
-            float2(1.0, 0.0), float2(0.0, 1.0), float2(0.7, 0.7), float2(0.7, -0.7)
-        };
         // Keep the environment visible where no depth-compatible history exists.
         float radius = 2.0;
         [loop]
         for (int ring = 1; ring <= 5 && coveredWeight <= 0.0; ++ring)
         {
             float invTol = rcp(max(0.15, old.w * (0.02 + 0.005 * (float)ring)));
-            // Visit opposite halves in two passes to leave ps_3_0 instruction slots for the sky lookup.
+            // Keep only two taps unrolled for the ps_3_0 instruction budget.
+            // Cover both signs of the axes and diagonals before advancing.
             [loop]
-            for (int side = 0; side < 2; ++side)
+            for (int pair = 0; pair < 4; ++pair)
             {
-                float signedRadius = side == 0 ? radius : -radius;
+                float4 dirs = pair < 2 ? float4(1,0,0,1) : float4(0.7,0.7,0.7,-0.7);
+                float2 stepUV = (pair == 0 || pair == 2 ? radius : -radius) * invSize;
                 [unroll]
-                for (int k = 0; k < 4; ++k)
+                for (int k = 0; k < 2; ++k)
                 {
-                    float2 tapUV = centre + dirs[k] * signedRadius * invSize;
+                    float2 tapUV = centre + (k == 0 ? dirs.xy : dirs.zw) * stepUV;
                     if (any(tapUV <= 0.0) || any(tapUV >= 1.0))
                         continue;
                     float4 s = tex2Dlod(RayReflectionsTex, float4(tapUV, 0, 0));
@@ -1497,7 +1517,7 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     if (fDebugMode > 2.5 && fDebugMode < 3.5)
         return hit;
     float wetOnly, rawDepth, gloss;
-    float surfaceWeight = SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss);
+    float surfaceWeight = SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss, false, true);
     [branch]
     if (surfaceWeight <= 0.0)
         return 0.0;

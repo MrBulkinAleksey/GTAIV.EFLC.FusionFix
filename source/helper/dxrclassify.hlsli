@@ -139,7 +139,7 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
             float4 old = reflectionGuide[p];
             if (old.w < 0.0) tileFlags |= 2u;
             if (!(qualityFlags & DisableSparseSampling) &&
-                (old.z < 1.5 || frac(abs(old.w)) < 0.26 || gbufferSpecular[p].g > 0.75))
+                (old.z < 1.5 || frac(abs(old.w)) < 0.26 || ReceiverRoughnessByte(receiver) < 64u))
                 tileFlags |= 4u;
         }
     }

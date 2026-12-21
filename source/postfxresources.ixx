@@ -376,7 +376,7 @@ public:
         D3DXHANDLE techContactTemporal, vec2NoiseOffset, techContactUpsample;
         D3DXHANDLE vec2InvViewportSize, fNearPlane, fLogDepthRange, vec4ProjInfo;
         D3DXHANDLE fMaxDistance, fThickness, fEdgeFade, fIntensity;
-        D3DXHANDLE vec4ViewToPrevClip, fGlossBoost, fGlossCutoff, fWetness, fWetGroundBoost;
+        D3DXHANDLE vec4ViewToPrevClip, fGlossBoost, fGlossCutoff, verticalFinish, fWetness, fWetGroundBoost;
         D3DXHANDLE vec4WaterPlane, fWaterIntensity, fWaterBlur;
         D3DXHANDLE fWaterNormalStrength, vec4WaterToView, vec4WaterWorldX, vec4WaterWorldY, vec4WaterRings;
         D3DXHANDLE techSSR, techSSRWater;
@@ -1711,6 +1711,7 @@ public:
                 h.vec4ViewToPrevClip = SSREffect->GetParameterByName(nullptr, "vec4ViewToPrevClip");
                 h.fGlossBoost = SSREffect->GetParameterByName(nullptr, "fGlossBoost");
                 h.fGlossCutoff = SSREffect->GetParameterByName(nullptr, "fGlossCutoff");
+                h.verticalFinish = SSREffect->GetParameterByName(nullptr, "verticalFinish");
                 h.fWetness = SSREffect->GetParameterByName(nullptr, "fWetness");
                 h.fWetGroundBoost = SSREffect->GetParameterByName(nullptr, "fWetGroundBoost");
                 h.vec4WaterPlane = SSREffect->GetParameterByName(nullptr, "vec4WaterPlane");
