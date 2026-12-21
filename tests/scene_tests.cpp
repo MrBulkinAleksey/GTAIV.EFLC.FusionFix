@@ -2447,6 +2447,22 @@ TEST(reflected_smoke_resolves_the_original_resident_billboard_after_sorting)
     CHECK(resolve(2.f).rotation == 0);
 }
 
+TEST(emitter_channel_requires_three_matching_valid_controls)
+{
+    using namespace DxrReflections;
+    for (unsigned i = 0u; i < 256u; ++i)
+    {
+        const unsigned a = i << 24u;
+        const unsigned b = a | 0x005500aau;
+        const unsigned c = a | 0x00ffffffu;
+        CHECK(EmitterChannel(a,b,c) == (i < 15u ? i : 15u));
+        CHECK(EmitterChannel(a ^ 0x01000000u,b,c) == 15u);
+        CHECK(EmitterChannel(a,b ^ 0x01000000u,c) == 15u);
+        CHECK(EmitterChannel(a,b,c ^ 0x01000000u) == 15u);
+    }
+    CHECK(EmitterChannel(0xffffffffu,0xffffffffu,0xffffffffu) == 15u);
+}
+
 TEST(native_sky_accepts_only_additive_layers_without_glass)
 {
     using namespace DxrReflections;

@@ -84,20 +84,22 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
         const uint lensRow = (family >> 24u) - 1u;
         const bool inspect = mainReflection && controlledEmitter && lensRow < 64u && (passOptions.w & CaptureLensReport);
         const uint report = LENS_START + lensRow * LensWords;
+        const uint4 offsets = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride + MetaUvOffset);
+        const uint tri = query.CandidatePrimitiveIndex();
+        uint3 color = 0u;
         uint channelMask = 0u;
         if (inspect)
         {
-            const uint colors = instanceMeta.Load(query.CandidateInstanceID() * MetaStride + MetaColorOffset);
-            const uint3 channels = colors ? surfaceUvs.Load3(colors * 4u + query.CandidatePrimitiveIndex() * 12u) >> 24u : uint3(15,15,15);
+            color = EmitterColours(offsets.y,tri);
+            const uint3 channels = color >> 24u;
             channelMask = (1u << min(channels.x,15u)) | (1u << min(channels.y,15u)) | (1u << min(channels.z,15u));
             InterlockedOr(workList[report], channelMask);
         }
-        const uint4 offsets = instanceMeta.Load4(query.CandidateInstanceID() * MetaStride + MetaUvOffset);
         const uint materialFlags = meta.y >> 24;
         const uint bandId = offsets.w & 0x1fffu;
         const bool banded = (materialFlags & 64u) && bandId && bandId <= emissionBandCount;
         const bool solidBand = banded && (offsets.w & 0x2000u);
-        if ((!solidBand && meta.z == 0u) || !KeepLod(instanceMeta.Load(query.CandidateInstanceID()*MetaStride + MetaSurface),ray.Direction))
+        if ((!solidBand && meta.z == 0u) || !KeepDistantLod(query.CandidateInstanceID(),ray.Direction))
             continue;
         // The emitter and world structures may share a coplanar surface.
         // The sign tolerance alone would leak light through thin occluders.
@@ -106,7 +108,6 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
              instanceMeta.Load(query.CandidateInstanceID() * MetaStride + MetaDamage) != coverOwner)) continue;
         if (inspect) InterlockedOr(workList[report + 1u], channelMask);
         float strength = asfloat(meta.w);
-        const uint tri = query.CandidatePrimitiveIndex();
         const float2 bary = query.CandidateTriangleBarycentrics();
         const float3 weights = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
         const bool additive = (materialFlags & 128u) != 0u || (offsets.w & 0x8000u) != 0u;
@@ -120,25 +121,24 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
             if (strength < 0.0) strength = dimmers[base + 3u].w;
             if (strength <= 0.0) { animatedHit = 1u; continue; }
         }
-        const uint3 color = offsets.y ? surfaceUvs.Load3(offsets.y * 4u + tri * 12u) : uint3(0xffffffffu, 0xffffffffu, 0xffffffffu);
-        float4 vertex = EmitterVertexColour(color,weights);
+        if (!inspect) color = EmitterColours(offsets.y,tri);
+        float4 vertex = 1.0;
         if (controlledEmitter)
         {
-            // Apply channel gain per vertex before interpolation. Vertex
-            // alpha carries the channel index and does not attenuate emission.
-            const uint channel = color.x >> 24u;
-            const bool singleChannel = channel < 15u && all((color.yz >> 24u) == channel);
-            animatedHit = MergeEmissionTag(animatedHit, singleChannel ? FirstControlTag + base * 4u + channel : 1u);
-            if (singleChannel)
-                vertex.rgb *= dimmers[base + (channel >> 2u)][channel & 3u];
-            else
-                vertex.rgb = ControlledTriangle(color,weights,base);
+            uint channel;
+            vertex.rgb = ControlledTriangle(color,weights,base,channel);
+            animatedHit = MergeEmissionTag(animatedHit,channel < 15u ? FirstControlTag + base * 4u + channel : 1u);
             // Black additive layers cannot obscure anything. Retain the
             // texture alpha of non-additive layers even when unlit.
             if (additive && !any(vertex.rgb > 0.0)) continue;
             if (inspect) InterlockedOr(workList[report + 2u], channelMask);
         }
-        float2 coord = SurfaceUV(offsets.x,tri,weights);
+        else vertex = EmitterVertexColour(color,weights);
+
+        // A band is selected at the triangle centre, while its texture
+        // is sampled at the ray hit. Both use the same three UV words.
+        const uint3 packedUV = TriangleUVs(offsets.x,tri);
+        float2 coord = solidBand ? 0.0 : InterpolateUV(offsets.x,packedUV,weights);
         float uvArea = 1.0;
         if (!controlledEmitter && !solidBand)
         {
@@ -156,7 +156,7 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
         if (banded)
         {
             EmissionBand band = emissionBands[bandId-1u];
-            float2 centre = SurfaceUV(offsets.x,tri,float3(1,1,1)/3.0);
+            float2 centre = InterpolateUV(offsets.x,packedUV,float3(1,1,1)/3.0);
             float at = dot(centre,band.axis);
             bool enabled = at >= band.lower && at < band.upper;
             uint tag = FirstBandTag + (bandId-1u)*32u + (band.revision & 15u)*2u + uint(enabled);

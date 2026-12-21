@@ -10,12 +10,21 @@ uint UVWords(uint base)
     return base & 0x7fffffffu;
 }
 
-float2 SurfaceUV(uint base, uint tri, float3 weights)
+uint3 TriangleUVs(uint base, uint tri)
 {
-    uint3 uv = surfaceUvs.Load3(UVWords(base)*4u + tri*12u);
+    return surfaceUvs.Load3(UVWords(base)*4u + tri*12u);
+}
+
+float2 InterpolateUV(uint base, uint3 uv, float3 weights)
+{
     if (base & 0x80000000u)
         return float2(dot(float3(uv & 65535u),weights),dot(float3(uv >> 16u),weights))*(1.0/65535.0);
     return UnpackHalf2(uv.x)*weights.x + UnpackHalf2(uv.y)*weights.y + UnpackHalf2(uv.z)*weights.z;
+}
+
+float2 SurfaceUV(uint base, uint tri, float3 weights)
+{
+    return InterpolateUV(base,TriangleUVs(base,tri),weights);
 }
 
 // All material and emitter slots are checked for residency on the CPU.
@@ -206,6 +215,12 @@ float3 LimitRadiance(float3 c, float limit)
     return peak > limit ? c * (limit / peak) : c;
 }
 
+uint3 EmitterColours(uint offset, uint tri)
+{
+    if (offset) return surfaceUvs.Load3(offset*4u + tri*12u);
+    return 0xffffffffu;
+}
+
 float3 ControlledVertex(uint rgba, uint base)
 {
     const uint channel = rgba >> 24u;
@@ -218,8 +233,11 @@ float4 EmitterVertexColour(uint3 colours, float3 weights)
     return UnpackRgba8(colours.x)*weights.x + UnpackRgba8(colours.y)*weights.y + UnpackRgba8(colours.z)*weights.z;
 }
 
-float3 ControlledTriangle(uint3 colours, float3 weights, uint base)
+float3 ControlledTriangle(uint3 colours, float3 weights, uint base, out uint channel)
 {
+    channel = EmitterChannel(colours.x,colours.y,colours.z);
+    if (channel < 15u)
+        return EmitterVertexColour(colours,weights).rgb * dimmers[base + (channel >> 2u)][channel & 3u];
     return ControlledVertex(colours.x,base)*weights.x + ControlledVertex(colours.y,base)*weights.y +
         ControlledVertex(colours.z,base)*weights.z;
 }

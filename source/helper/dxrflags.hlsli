@@ -275,6 +275,14 @@ DXR_SHARED DXR_RGB ReplacedWaterColor(DXR_RGB base, DXR_RGB backgroundTint, bool
     return solid ? base : base * (1.f - backgroundTint);
 }
 
+// Vertex alpha encodes one of 15 controls. A mixed or invalid
+// triangle needs per-vertex gains and cannot share a history tag.
+DXR_SHARED DXR_UINT EmitterChannel(DXR_UINT a, DXR_UINT b, DXR_UINT c)
+{
+    const DXR_UINT channel = a >> 24u;
+    return channel < 15u && (b >> 24u) == channel && (c >> 24u) == channel ? channel : 15u;
+}
+
 // Only a fully opaque source in front replaces the surface motion.
 // A controlled emitter may also sit behind its own moving housing.
 DXR_SHARED bool EmissionHidesSurface(float source, float distanceHit, float transmission)

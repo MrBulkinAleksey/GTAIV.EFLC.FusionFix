@@ -53,25 +53,34 @@ float3 ReceiverEmission(ReceiverHit hit, uint address, uint3 meta)
     uint family = instanceMeta.Load(address + MetaExtraFlags);
     float strength = asfloat(meta.z);
     float3 weights = float3(1.0-hit.bary.x-hit.bary.y,hit.bary);
-    float2 uv = SurfaceUV(offsets.x,hit.primitiveId,weights);
-    uint3 colours = 0xffffffffu;
-    if (offsets.y) colours = surfaceUvs.Load3(offsets.y*4u + hit.primitiveId*12u);
-    float4 vertex = 1.0;
     bool controlled = (family & 8192u) != 0u;
+    uint base = 0u;
     if (controlled)
     {
         uint table = family >> 24u;
         if (!table || table > 64u) return 0.0;
-        uint base = (table-1u)*4u;
+        base = (table-1u)*4u;
         if (strength < 0.0) strength = dimmers[base + 3u].w;
-        vertex.rgb = ControlledTriangle(colours,weights,base);
+        if (!(strength > 0.0)) return 0.0;
     }
-    else
+    uint3 colours = EmitterColours(offsets.y,hit.primitiveId);
+    float4 vertex = 1.0;
+    if (controlled)
+    {
+        uint channel;
+        vertex.rgb = ControlledTriangle(colours,weights,base,channel);
+        // Here only radiance is needed. A dark lens still covers other
+        // layers in GatherEmission, where its alpha must be sampled.
+        if (!any(vertex.rgb > 0.0)) return 0.0;
+    }
+    else vertex = EmitterVertexColour(colours,weights);
+
+    float2 uv = SurfaceUV(offsets.x,hit.primitiveId,weights);
+    if (!controlled)
     {
         bool animated;
         float uvArea;
         uv = EmissionUV(offsets.w,uv,strength,animated,uvArea);
-        vertex = EmitterVertexColour(colours,weights);
     }
     if (meta.x & (128u << 24u)) strength *= nightEmission;
     if (!(strength > 0.0) || !isfinite(strength)) return 0.0;
