@@ -172,7 +172,6 @@ namespace
     bool bGeneratedTaken = false;           // copied out of the helper into GeneratedRT
     bool bSkipPresent = false;
     bool bDeferredFlow = false;             // the waiting frames came from the deferred flow
-    LARGE_INTEGER PendingGeneratedDue{};
     int64_t pendingSince = 0; // the original pair's timestamp, even during a late retry
 
     // Logs the order the frames go in whenever it changes
@@ -189,7 +188,7 @@ namespace
     bool bRetryAtEnd = false;       // leave the pair intact until the last draw has finished
     bool bEndOfFrameOnly = false;   // the runtime refused a Present inside the game's scene
     bool bBackBufferDrawn = false;  // the post processing of this frame began: the back buffer has the frame from then on
-    LARGE_INTEGER PendingDue{};
+    RenderScene::PresentationWindow PendingWindow;
     LARGE_INTEGER GeneratedAt{};
 
     double Ms(LARGE_INTEGER from, LARGE_INTEGER to)
@@ -197,10 +196,10 @@ namespace
         return Win32FrameClock::Milliseconds(to.QuadPart - from.QuadPart);
     }
 
-    LARGE_INTEGER After(LARGE_INTEGER from, double ms)
+    void SchedulePresent(LARGE_INTEGER from, double fraction)
     {
-        from.QuadPart += static_cast<LONGLONG>(ms * static_cast<double>(Win32FrameClock::Frequency()) / 1000.0);
-        return from;
+        const double ms = std::clamp(Cadence.milliseconds * fraction, 0.0, 50.0);
+        PendingWindow.Schedule(from.QuadPart, static_cast<int64_t>(ms * static_cast<double>(Win32FrameClock::Frequency()) / 1000.0));
     }
 
     // Statistics of the pacing, logged every few seconds
@@ -209,8 +208,26 @@ namespace
         uint32_t frames = 0, late = 0;
         double frameMs = 0.0, gapMs = 0.0, gapMin = 1e9, gapMax = 0.0, delayMs = 0.0;
 
-        void Add(double gap, double delay, bool wasLate)
+        int64_t lastRendered = 0;
+        uint32_t lastFrame = 0, reverseSamples = 0;
+        double reverseMs = 0.0, reversePeak = 0.0;
+
+        void Add(LARGE_INTEGER rendered, bool wasLate)
         {
+            const double gap = Ms(GeneratedAt, rendered);
+            const double delay = Win32FrameClock::Milliseconds(PendingWindow.target - GeneratedAt.QuadPart);
+            // Both timestamps come from successful Present calls only in
+            // deferred mode. Do not join across skipped pairs or cuts.
+            if (bDeferredFlow && RenderScene::ConsecutiveFrames(lastFrame, PendingFrame))
+            {
+                const double reverse = RenderScene::FrameIntervalMs(lastRendered, GeneratedAt.QuadPart, Win32FrameClock::Frequency());
+                if (reverse > 0.0)
+                {
+                    ++reverseSamples;
+                    reverseMs += reverse;
+                    reversePeak = std::max(reversePeak, reverse);
+                }
+            }
             ++frames;
             late += wasLate;
             frameMs += Cadence.milliseconds;
@@ -218,11 +235,18 @@ namespace
             delayMs += delay;
             gapMin = std::min(gapMin, gap);
             gapMax = std::max(gapMax, gap);
-            if (frames < 300)
-                return;
-            if (nDebug & Debug::PacingLog)
-                Log("Pacing over %u frames: frame %.2f ms, rendered frame %.2f ms after the generated one (%.2f..%.2f, aimed at %.2f), %u late",
+            if (frames >= 300) Report();
+            lastRendered = rendered.QuadPart;
+            lastFrame = PendingFrame;
+        }
+
+        void Report()
+        {
+            Log("Pacing over %u frames: frame %.2f ms, rendered frame %.2f ms after the generated one (%.2f..%.2f, aimed at %.2f), %u late",
                 frames, frameMs / frames, gapMs / frames, gapMin, gapMax, delayMs / frames, late);
+            if (reverseSamples)
+                Log("Deferred rendered to generated Present: %.2f ms (peak %.2f, %u measured)",
+                    reverseMs / reverseSamples, reversePeak, reverseSamples);
             *this = {};
         }
     } Stats;
@@ -237,7 +261,8 @@ namespace
     // 0: the time on the CPU, FrameGenerationDelay of the smoothed frame time after the generated frame.
     // 1: the draw calls, FrameGenerationDelay of the previous frames' draw calls.
     // 2: the GPU: timestamps through the frame tell the draw call the GPU passes FrameGenerationDelay of its frame at,
-    //    read back a few frames later without waiting; until there is one, as 1.
+    //    read back a few frames later without waiting. Until then use draw counts.
+    //    Deferred mode bounds both predictions by the current pair's clock.
     //    Deferred, the generated frame goes FrameGenerationShowGeneratedAt into the frame and the rendered one
     //    FrameGenerationDelay after it, each by these rules.
     int32_t nPacing = 2;
@@ -806,10 +831,10 @@ namespace
         if (generated)
         {
             GeneratedAt = presentedAt;
-            PendingDue = After(presentedAt, std::clamp(Cadence.milliseconds * fDelay, 0.0, 50.0));
+            SchedulePresent(presentedAt, fDelay);
         }
         else if ((nDebug & Debug::PacingLog) && GeneratedAt.QuadPart)
-            Stats.Add(Ms(GeneratedAt, presentedAt), Ms(GeneratedAt, PendingDue), late);
+            Stats.Add(presentedAt, late);
         return PresentOutcome::Shown;
     }
 
@@ -895,13 +920,19 @@ namespace
     }
 
     // Whether a waiting frame's time has come: 0 the generated one, 1 the rendered one
-    bool IsDue(int which, LARGE_INTEGER due)
+    bool IsDue(int which)
     {
-        if (nPacing == 2 && TargetDraws[which] > 0.0)
-            return DrawsThisFrame >= TargetDraws[which];
-        if (nPacing >= 1 && DrawsEma > 0.0)
-            return DrawsThisFrame >= Aim(which) * DrawsEma;
-        return Now().QuadPart >= due.QuadPart;
+        if (nPacing == 0) return Now().QuadPart >= PendingWindow.target;
+        const double target = nPacing == 2 && TargetDraws[which] > 0.0
+            ? TargetDraws[which] : Aim(which) * DrawsEma;
+        const bool predicted = target > 0.0 && DrawsThisFrame >= target;
+        if (nPacing != 2 || !bDeferredFlow)
+            return target > 0.0 ? predicted : Now().QuadPart >= PendingWindow.target;
+
+        // Sample periodically during geometry. Check every draw once the
+        // prediction arrives or sparse, expensive post processing begins.
+        if (!predicted && !bBackBufferDrawn && (DrawsThisFrame & 15u) != 0 && PendingWindow.earliest != PendingWindow.target) return false;
+        return PendingWindow.Due(Now().QuadPart, predicted);
     }
 
     // Draw calls of the render thread: the waiting frames go once their time has come, the generated one first
@@ -924,11 +955,11 @@ namespace
         if (bSkipPresent || bRetryAtEnd) return;
         if (bPendingGenerated)
         {
-            if (IsDue(0, PendingGeneratedDue))
+            if (IsDue(0))
                 PresentWaiting(device, false);
             return;
         }
-        if (bPending && IsDue(1, PendingDue))
+        if (bPending && IsDue(1))
             PresentWaiting(device, false);
     }
 
@@ -1487,12 +1518,12 @@ namespace
                     bGeneratedTaken = false;
                     bPendingGenerated = true;
                     bSkipPresent = true;
-                    PendingGeneratedDue = After(Now(), std::clamp(Cadence.milliseconds * fShowGeneratedAt, 0.0, 50.0));
+                    SchedulePresent(Now(), fShowGeneratedAt);
                 }
                 else
                 {
                     GeneratedAt = Now();
-                    PendingDue = After(GeneratedAt, std::clamp(Cadence.milliseconds * fDelay, 0.0, 50.0));
+                    SchedulePresent(GeneratedAt, fDelay);
                 }
             }
             Profile(device, Upscaler::ProfilePart::FrameGenerationShow, false);

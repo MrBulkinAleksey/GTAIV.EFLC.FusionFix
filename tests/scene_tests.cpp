@@ -136,6 +136,27 @@ TEST(deferred_presentation_shares_a_batch_only_at_frame_end)
     }
 }
 
+TEST(deferred_presentation_bounds_early_draws_and_missing_predictions)
+{
+    constexpr int64_t start = int64_t(1) << 55;
+    RS::PresentationWindow window;
+    window.Schedule(start, 40000);
+    CHECK(!window.Due(start + 31999, true));
+    CHECK(window.Due(start + 32000, true));
+    CHECK(!window.Due(start + 39999, false));
+    CHECK(window.Due(start + 40000, false));
+
+    // The real frame starts its own interval at the actual generated Present.
+    const auto generated = start + 53000;
+    window.Schedule(generated, 100000);
+    CHECK(!window.Due(start + 132999, true));
+    CHECK(window.Due(start + 133000, true));
+    CHECK(!window.Due(start + 152999, false));
+    CHECK(window.Due(start + 153000, false));
+    window.Schedule(generated, 0);
+    CHECK(window.Due(generated, false));
+}
+
 TEST(deferred_pairs_expire_against_their_original_frame_even_on_late_retry)
 {
     const int64_t start = int64_t(1) << 55;

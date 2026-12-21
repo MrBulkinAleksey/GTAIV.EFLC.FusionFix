@@ -20,6 +20,25 @@ namespace RenderScene
         return double(now - start) * 1000.0 / double(frequency);
     }
 
+    // A previous GPU timeline predicts a draw, not a time. Let that draw
+    // absorb up to a fifth of the interval for the copy and Present. Once
+    // the clock reaches the target, a shorter draw list must not block it.
+    struct PresentationWindow
+    {
+        int64_t earliest = 0, target = 0;
+
+        constexpr void Schedule(int64_t start, int64_t interval)
+        {
+            target = start + interval;
+            earliest = target - interval / 5;
+        }
+
+        constexpr bool Due(int64_t now, bool predictedDraw) const
+        {
+            return now >= (predictedDraw ? earliest : target);
+        }
+    };
+
     // The latency slot for the rendered frame can take most of the gap
     // after the generated copy. Only wait out the balance, and never extend
     // the pair past its continuity window on purpose.
