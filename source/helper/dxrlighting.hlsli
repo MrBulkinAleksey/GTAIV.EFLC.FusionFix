@@ -274,7 +274,7 @@ bool WriteLightingSample(uint3 id)
                 float contact = (1.0-smoothstep(0.12,1.2,hit.t))*hitFacing;
                 attenuation *= 1.0 + 0.22*contact;
             }
-            indirect = LimitRadiance(bounce, GiIncidentLimit) * attenuation;
+            indirect = LimitGiRadiance(bounce, GiIncidentLimit) * attenuation;
             if (!screenHit) glossy = GlossyTransfer(hit,at,ray.Direction,hitFacing,bounce)*attenuation;
 
         }

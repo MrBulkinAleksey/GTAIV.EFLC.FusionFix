@@ -834,6 +834,33 @@ TEST(reflection_filter_loads_the_entire_kernel_for_each_spatial_lane)
         }
 }
 
+TEST(gi_limits_coloured_bounces_without_brightening_neutral_sources)
+{
+    using namespace DxrReflections;
+    CHECK(GiLimitedGain(0.f,0.f,1.f,GiIncidentLimit) == 1.f);
+    CHECK(GiLimitedGain(1.25f,0.3f,1.f,GiIncidentLimit) == 1.f);
+    CHECK(GiLimitedGain(6.f,6.f,1.f,GiIncidentLimit) == 0.25f);
+    // Sunlit red sign at the shop window, in linear HDR.
+    constexpr float r = 4.8555f, g = 0.99219f, b = 0.8916f;
+    constexpr float luma = r*0.2126f + g*0.7152f + b*0.0722f;
+    const float gain = GiLimitedGain(r,luma,1.f,GiIncidentLimit);
+    CHECK(r*gain > GiIncidentLimit);
+    CHECK(luma*gain < GiIncidentLimit);
+    CHECK(std::abs(gain*(r + luma)*0.5f - GiIncidentLimit) < 1e-6f);
+    // Reconnection can raise the selected path by up to 4x. Its stored
+    // gain must respect the same colour response and the peak bound.
+    for (float ratio : {0.f,0.0722f,0.2126f,0.7152f,1.f})
+        for (float proposal : {0.f,0.125f,1.f,4.f})
+        {
+            const float scale = GiLimitedGain(r,r*ratio,proposal,GiBounceLimit);
+            CHECK(scale >= 0.f && scale <= proposal);
+            CHECK(r*scale <= MaxGiBouncePeak + 1e-6f);
+            CHECK(r*ratio*scale <= GiBounceLimit + 1e-6f);
+            if (ratio == 1.f)
+                CHECK(std::abs(r*scale - (std::min)(r*proposal,GiBounceLimit)) < 1e-6f);
+        }
+}
+
 TEST(adaptive_gi_uses_variance_only_on_the_matching_receiver)
 {
     using DxrReflections::UseGiVariance;

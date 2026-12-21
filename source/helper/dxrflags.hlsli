@@ -65,6 +65,21 @@ DXR_SHARED bool UsesIndirectLighting(DXR_UINT flags)
     return (flags & (FlagDiffuseGI | FlagEmissive | FlagProbes)) != 0u;
 }
 
+// A peak-only clamp penalises saturated diffuse sources at the same
+// luminance. Retain half the peak weight to bound even deep blue hits.
+// Use the same scalar for RGB and for the stored reservoir gain.
+static DXR_SHARED const float GiIncidentLimit = 1.5f;
+static DXR_SHARED const float GiBounceGain = 0.32f;
+static DXR_SHARED const float GiBounceLimit = GiIncidentLimit * GiBounceGain;
+static DXR_SHARED const float GiPeakWeight = 0.5f;
+static DXR_SHARED const float MaxGiBouncePeak = GiBounceLimit / GiPeakWeight;
+
+DXR_SHARED float GiLimitedGain(float peak, float luminance, float gain, float limit)
+{
+    float energy = GiPeakWeight * peak + (1.0f - GiPeakWeight) * (luminance > 0.0f ? luminance : 0.0f);
+    return energy * gain > limit ? limit / energy : gain;
+}
+
 static DXR_SHARED const DXR_UINT RasterGiSeed = 1u;
 static DXR_SHARED const DXR_UINT RasterGiReuse = 2u;
 // MatchLightingSurface returns a negative agreement for invalid depth.

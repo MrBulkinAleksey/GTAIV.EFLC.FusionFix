@@ -14,9 +14,15 @@ struct GiPath
     uint tail;
 };
 
-static const float GiIncidentLimit = 1.5;
-static const float GiBounceGain = 0.32;
-static const float MaxGiBounce = GiIncidentLimit * GiBounceGain;
+float GiRadianceGain(float3 light, float gain, float limit)
+{
+    return GiLimitedGain(RadiancePeak(light),dot(light,float3(0.2126,0.7152,0.0722)),gain,limit);
+}
+
+float3 LimitGiRadiance(float3 light, float limit)
+{
+    return light * GiRadianceGain(light,1.0,limit);
+}
 
 float4 UnpackGiRadiance(uint rg, uint bw)
 {
@@ -27,7 +33,7 @@ float4 UnpackGiRadiance(uint rg, uint bw)
 // only if it could itself exceed the local bound.
 void RejectGiOutlier(uint2 cell, float limit)
 {
-    if (!giMode || limit >= MaxGiBounce) return;
+    if (!giMode || limit >= MaxGiBouncePeak) return;
     const uint2 dest = cell * uint2(4,2);
     const uint2 tagAt = dest + uint2(3,0);
     if ((giReservoirs[tagAt] >> 24u) == 0u) return;
@@ -102,12 +108,12 @@ void ExtendGi(inout GiPath path, HitInfo hit, uint seed)
     }
     // Add only local detail above the probe estimate. Clamp it before
     // adding it to the reservoir's proposal energy.
-    float3 local = LimitRadiance(light,GiIncidentLimit)*saturate(hit.albedo);
+    float3 local = LimitGiRadiance(light,GiIncidentLimit)*saturate(hit.albedo);
     float3 estimate = CachedBounce(path.position,path.normal)*saturate(hit.albedo);
     float gain = 0.16 * GiBounceGain / ((1.0+0.08*hit.t*hit.t)*(1.0+0.1*d*d));
     float3 detail = max(0.0,local-estimate);
     if (RadiancePeak(detail)*gain < 0.0005) return;
-    path.radiance = LimitRadiance(max(0.0,path.radiance + gain*detail),MaxGiBounce);
+    path.radiance = LimitGiRadiance(max(0.0,path.radiance + gain*detail),GiBounceLimit);
     path.tail = index | (uint(round(d*32.0)) << 8u);
 }
 
@@ -227,9 +233,8 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
     // Store the same energy that can reach the receiver. Otherwise a
     // large Jacobian survives the output clamp and biases the next draw.
     const float peak = max(1e-6, RadiancePeak(chosen.radiance));
-    float mean = sum / samples;
-    mean = min(MaxGiBounce,mean);
-    const float normalization = min(4.0, mean / peak);
+    const float mean = sum / samples;
+    const float normalization = GiRadianceGain(chosen.radiance,min(4.0,mean / peak),GiBounceLimit);
     uint2 dest = cell * uint2(4,2);
     uint2 oct = uint2(round(saturate(PackOctNormal(chosen.normal)*0.5+0.5)*1023.0));
     uint3 rgb = f32tof16(clamp(chosen.radiance,0.0,65504.0));
