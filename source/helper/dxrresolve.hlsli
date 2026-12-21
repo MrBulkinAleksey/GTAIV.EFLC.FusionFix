@@ -323,17 +323,15 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float baseWeight = 0.0;
     // Only trust the centre's identity on the same plane. It belongs to
     // a rotating subpixel and can lie across a silhouette.
-    uint centreIdentity = 0u;
-    bool useIdentity = false;
-    if (materials)
-    {
-        ResolveTap owner;
-        if (tiled) owner = resolveTile[firstTap + 7];
-        else owner = LoadResolveTap(int2(home));
-        centreIdentity = owner.identity;
-        useIdentity = owner.valid && dot(owner.normal,n) > 0.97 &&
-            abs(dot(owner.relativePos-relativePos,n)) < max(0.01,depth*0.001);
-    }
+    // Fetch the centre once and reuse its plane test at tap four. Keep
+    // the original summation order and tie breaking for bright samples.
+    ResolveTap owner;
+    [branch] if (tiled) owner = resolveTile[firstTap + 7];
+    else owner = LoadResolveTap(int2(home));
+    const float centrePlane = abs(dot(owner.relativePos-relativePos,n));
+    const float centreAlignment = dot(owner.normal,n);
+    const bool useIdentity = materials && owner.valid && centreAlignment > 0.97 &&
+        centrePlane < max(0.01,depth*0.001);
     float4 sum = 0.0;
     float total = 0.0;
     float3 brightest = 0.0, second = 0.0;
@@ -345,22 +343,26 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     {
         const int2 cell = pixel / 2 + int2(i % 3 - 1, i / 3 - 1);
         ResolveTap sampleData;
-        [branch]
-        if (tiled) sampleData = resolveTile[firstTap + (i / 3) * 6 + i % 3];
-        else sampleData = LoadResolveTap(cell);
+        if (i == 4) sampleData = owner;
+        else
+        {
+            [branch] if (tiled) sampleData = resolveTile[firstTap + (i / 3) * 6 + i % 3];
+            else sampleData = LoadResolveTap(cell);
+        }
         if (!sampleData.valid) continue;
         const int2 tap = int2(LightingPixel(uint2(cell)));
-        const float planeError = abs(dot(sampleData.relativePos - relativePos, n)) / max(0.05, depth * 0.005);
-        const float similarity = saturate(dot(n, sampleData.normal));
+        const float separation = i == 4 ? centrePlane : abs(dot(sampleData.relativePos - relativePos,n));
+        const float planeError = separation / max(0.05,depth * 0.005);
+        const float similarity = saturate(i == 4 ? centreAlignment : dot(n,sampleData.normal));
         const float2 offset = float2(tap - pixel);
         float w = exp2(-0.2 * dot(offset, offset) - 2.0 * planeError) * pow(similarity, 16.0);
         if (materials)
         {
-            if (useIdentity && !SameReceiverMaterial(centreIdentity,sampleData.identity)) w *= 0.35;
+            if (useIdentity && !SameReceiverMaterial(owner.identity,sampleData.identity)) w *= 0.35;
             materialSum.w += sampleData.material.w * w;
             if (ReceiverHasEmission(sampleData.identity))
             {
-                if (useIdentity && sampleData.identity == centreIdentity)
+                if (useIdentity && sampleData.identity == owner.identity)
                     emissionSum += min(sampleData.material.rgb,max(source.rgb,0.0)) * w;
             }
             else if (!(flags & FlagHasDiffuse) && any(sampleData.material.rgb > 0.0))
