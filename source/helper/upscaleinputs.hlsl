@@ -148,16 +148,23 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         if (mixReflection)
             mv = lerp(mv, hit.xy, 0.35 * weight);
     }
-    const bool lit = (features & InputLighting) != 0;
+    const bool storeLighting = (features & OutputLighting) != 0;
     const float highlight = InputHighlightWeight(gatherAlpha, coverage, reactive);
+    // Measure peaks in the same colour that FSR receives. Reuse that
+    // sample for the signed delta when we have lighting history storage.
     float3 rgb = 0.0;
-    [branch] if (lit || highlight > 0.0) rgb = max(scene[p].rgb,0.0);
-    if (lit)
+    [branch] if (storeLighting || highlight > 0.0)
+    {
+        [branch] if (features & InputLighting) rgb = max(litScene[p].rgb, 0.0);
+        else rgb = max(scene[p].rgb, 0.0);
+    }
+    if (storeLighting)
     {
         // Compare the signed lighting contribution on the same receiver.
         // Store 1-z so half precision retains detail near the far plane.
         const float3 luma = float3(0.2126, 0.7152, 0.0722);
-        const float delta = dot(max(litScene[p].rgb, 0.0) - rgb, luma) / (0.12 + dot(rgb, luma));
+        const float3 base = max(scene[p].rgb, 0.0);
+        const float delta = dot(rgb - base, luma) / (0.12 + dot(base, luma));
         const float light = isfinite(delta) ? clamp(delta, -1.0, 4.0) : 0.0;
         currentLighting[p] = float2(light, 1.0 - z);
         const float2 old = float2(LightingHistoryPixel(previousPx.x, previousScale.x, previousRasterOffset.x),

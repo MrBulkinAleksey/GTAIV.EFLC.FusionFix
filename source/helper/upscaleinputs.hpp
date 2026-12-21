@@ -27,6 +27,7 @@ class UpscaleInputs
     {
         static constexpr UINT Empty = 2, Retired = 3; // live lighting slots are 0 and 1
         UINT output = Empty;
+        bool litScene = false;
         bool history = false;
         bool reflection = false;
         bool masks = false;
@@ -244,11 +245,14 @@ public:
             // allocations before considering the larger history pair.
             if (reactive) lightingRetry.backoff.Failed(GetTickCount64());
         }
-        const bool lit = !spatial && reactive && frame.litColor && EnsureLighting(d);
-        if (!lit) RetireLighting();
-        const bool reuse = lit && !frame.reset && lastLitFrame && RenderScene::ConsecutiveFrames(lastLitFrame, frame.frameId);
+        const bool lit = !spatial && reactive && frame.litColor;
+        const bool store = lit && EnsureLighting(d);
+        if (!store) RetireLighting();
+        const bool reuse = store && !frame.reset && lastLitFrame && RenderScene::ConsecutiveFrames(lastLitFrame, frame.frameId);
+        const UINT lightingFeatures = UpscaleInput::LightingFeatures(lit, frame.reactive, store, reuse);
+        const bool bindLit = (lightingFeatures & UpscaleInput::InputLighting) != 0;
         const UINT slot = UINT(frame.frameId & 1);
-        auto* current = lit ? lighting[slot].Get() : nullptr;
+        auto* current = store ? lighting[slot].Get() : nullptr;
         auto* previous = reuse ? lighting[slot ^ 1].Get() : nullptr;
         // DXR owns t4 and t5 and can recreate them between frames. The
         // local history pair and the host specular input have known lifetimes.
@@ -261,9 +265,10 @@ public:
             WriteView(dev,cpu,SrvCount+2,composition.Get());
             views.masks = true;
         }
-        if (lit || views.output != PageViews::Empty)
-            WriteView(dev,cpu,4,lit ? frame.litColor : nullptr);
-        const UINT output = lit ? slot : PageViews::Empty;
+        if (bindLit || views.litScene)
+            WriteView(dev,cpu,4,bindLit ? frame.litColor : nullptr);
+        views.litScene = bindLit;
+        const UINT output = store ? slot : PageViews::Empty;
         if (views.output != output || views.history != reuse)
         {
             WriteView(dev,cpu,7,previous);
@@ -282,8 +287,8 @@ public:
         cmd->SetDescriptorHeaps(1, heaps);
         cmd->SetComputeRootSignature(root.Get());
         using namespace UpscaleInput;
-        const UINT features = (frame.reactive ? InputTransparency : 0u) | (lit ? InputLighting : 0u) |
-            (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u) | (reuse ? InputLightingHistory : 0u);
+        const UINT features = lightingFeatures | (frame.reactive ? InputTransparency : 0u) |
+            (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u);
         const float scaleX = reuse && lastWidth != frame.width ? float(lastWidth) / frame.width : 1.f;
         const float scaleY = reuse && lastHeight != frame.height ? float(lastHeight) / frame.height : 1.f;
         const UINT constants[] = { frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u,
@@ -298,7 +303,7 @@ public:
         cmd->Dispatch(((spatial ? frame.outputWidth : frame.width) + 7) / 8,
             ((spatial ? frame.outputHeight : frame.height) + 7) / 8, 1);
         // The fallback replaces a discarded recording. Never reuse that frame.
-        lastLitFrame = lit ? frame.frameId : 0;
+        lastLitFrame = store ? frame.frameId : 0;
         if (current)
         {
             lastWidth = frame.width;

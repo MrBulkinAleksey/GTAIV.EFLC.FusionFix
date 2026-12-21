@@ -1060,6 +1060,17 @@ TEST(lighting_history_matches_rotating_pixel_centres_and_odd_edges)
         }
 }
 
+TEST(upscale_highlights_follow_the_lit_scene_without_requiring_history)
+{
+    using namespace UpscaleInput;
+    CHECK(LightingFeatures(false,true,true,true) == 0u);
+    CHECK(LightingFeatures(true,false,false,false) == 0u);
+    CHECK(LightingFeatures(true,true,false,false) == InputLighting);
+    CHECK(LightingFeatures(true,true,false,true) == InputLighting);
+    CHECK(LightingFeatures(true,false,true,false) == (InputLighting | OutputLighting));
+    CHECK(LightingFeatures(true,true,true,true) == (InputLighting | OutputLighting | InputLightingHistory));
+}
+
 TEST(upscale_highlight_culling_preserves_the_full_reactive_mask)
 {
     using namespace UpscaleInput;

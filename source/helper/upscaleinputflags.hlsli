@@ -20,6 +20,16 @@ static INPUT_SHARED const INPUT_UINT InputLighting = 1u << 1;
 static INPUT_SHARED const INPUT_UINT InputReflection = 1u << 2;
 static INPUT_SHARED const INPUT_UINT OutputMasks = 1u << 3;
 static INPUT_SHARED const INPUT_UINT InputLightingHistory = 1u << 4;
+static INPUT_SHARED const INPUT_UINT OutputLighting = 1u << 5;
+
+// Highlights follow the SDK colour even when the optional history pair
+// could not be allocated. Only a writable pair can reuse previous lighting.
+INPUT_SHARED INPUT_UINT LightingFeatures(bool litSceneAvailable, bool gatherAlpha, bool store, bool reuse)
+{
+    if (!litSceneAvailable) return 0u;
+    if (!store) return gatherAlpha ? InputLighting : 0u;
+    return InputLighting | OutputLighting | (reuse ? InputLightingHistory : 0u);
+}
 
 // Motion has already been applied in current raster units. The previous
 // raster offset includes the source pixel origin as well as jitter.
