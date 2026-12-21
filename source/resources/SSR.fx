@@ -73,6 +73,11 @@ sampler2D NormalTex
 sampler2D SSRResultTex
 {
     Texture = <SSRResultTex2D>;
+    MinFilter = POINT;
+    MagFilter = POINT;
+    MipFilter = NONE;
+    AddressU = Clamp;
+    AddressV = Clamp;
 };
 
 // Contact shadows beside indirect light in the passes that take both (GIContact*_PS): this frame's, read as
@@ -80,6 +85,11 @@ sampler2D SSRResultTex
 sampler2D ContactInTex
 {
     Texture = <ContactInTex2D>;
+    MinFilter = POINT;
+    MagFilter = POINT;
+    MipFilter = NONE;
+    AddressU = Clamp;
+    AddressV = Clamp;
 };
 
 sampler2D ContactHistTex
@@ -1714,6 +1724,25 @@ float4 SSRDebug_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     return float4(ssr.a * (1.0 - fade), ssr.a * fade, 0.0, 1.0);
 }
 
+// In pairs opposite each other, so the blur takes as much from every side and moves nothing. The Poisson
+// disk before leaned 6% of the radius up: indirect light gathers last frame's scene, which holds last frame's
+// smoothed indirect light, and the lean added up frame after frame into noise flowing up the screen.
+static const float2 DenoiseOffsets[12] =
+{
+    float2(-0.326, -0.406), float2( 0.326,  0.406),
+    float2(-0.840, -0.074), float2( 0.840,  0.074),
+    float2(-0.696,  0.457), float2( 0.696, -0.457),
+    float2(-0.203,  0.621), float2( 0.203, -0.621),
+    float2( 0.962, -0.195), float2(-0.962,  0.195),
+    float2( 0.473, -0.480), float2(-0.473,  0.480)
+};
+
+float DenoiseWeight(float2 tap, float2 offset, float centreZ)
+{
+    float w = exp(-dot(offset, offset) * 2.0);
+    return w * saturate(1.0 - abs(LinearDepth(tap) - centreZ) / (centreZ * 0.02));
+}
+
 // Each pixel decides on its own whether its ray hit and where, so neighbours on a car panel
 // pick slightly different points and the reflection looks grainy. A small depth aware blur,
 // in premultiplied form so misses (alpha 0) neither darken the colour nor bleed a halo, and
@@ -1722,19 +1751,6 @@ float4 SSRDebug_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 // the share of the ambient it replaces there.
 float4 SSRDenoise_PS(float2 uv : TEXCOORD0) : COLOR0
 {
-    // In pairs opposite each other, so the blur takes as much from every side and moves nothing. The Poisson
-    // disk before leaned 6% of the radius up: indirect light gathers last frame's scene, which holds last frame's
-    // smoothed indirect light, and the lean added up frame after frame into noise flowing up the screen.
-    static const float2 taps[12] =
-    {
-        float2(-0.326, -0.406), float2( 0.326,  0.406),
-        float2(-0.840, -0.074), float2( 0.840,  0.074),
-        float2(-0.696,  0.457), float2( 0.696, -0.457),
-        float2(-0.203,  0.621), float2( 0.203, -0.621),
-        float2( 0.962, -0.195), float2(-0.962,  0.195),
-        float2( 0.473, -0.480), float2(-0.473,  0.480)
-    };
-
     // The point sampler holds the original trace for both SSR modes.
     // Its negative alpha already encodes the depth, gloss and wetness test.
     float confidence = 0.0;
@@ -1765,7 +1781,7 @@ float4 SSRDenoise_PS(float2 uv : TEXCOORD0) : COLOR0
     [unroll]
     for (int i = 0; i < 12; ++i)
     {
-        s[i] = tex2Dlod(SSRResultTex, float4(uv + taps[i] * radius, 0, 0));
+        s[i] = tex2Dlod(SSRResultTex, float4(uv + DenoiseOffsets[i] * radius, 0, 0));
         same = same && all(s[i] == centre);
     }
     [branch]
@@ -1781,8 +1797,7 @@ float4 SSRDenoise_PS(float2 uv : TEXCOORD0) : COLOR0
     [unroll]
     for (int j = 0; j < 12; ++j)
     {
-        float w = exp(-dot(taps[j], taps[j]) * 2.0);
-        w *= saturate(1.0 - abs(LinearDepth(uv + taps[j] * radius) - centreZ) / (centreZ * 0.02));
+        float w = DenoiseWeight(uv + DenoiseOffsets[j] * radius, DenoiseOffsets[j], centreZ);
         colourWeight = w * (fDenoiseSSROnly > 0.0 ? s[j].a : 1.0);
         sum += float4(s[j].rgb * colourWeight, colourWeight);
         alphaSum += w * s[j].a;
@@ -2206,21 +2221,58 @@ struct GIContactOutput
     float4 contact : COLOR1;
 };
 
+// At one texel the two point samplers see only a cross. Depth is
+// full-size, so each of the twelve original positions still has its own
+// weight, even when the scene dimensions are odd.
+GIContactOutput DenoiseUnitCross(float2 uv, GIContactOutput centre)
+{
+    static const float2 axis[4] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1) };
+    float4 gi[4], contact;
+    bool giSame = true;
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        float4 tap = float4(uv + axis[i] * vec2InvViewportSize, 0, 0);
+        gi[i] = tex2Dlod(SSRResultTex, tap);
+        contact[i] = tex2Dlod(ContactInTex, tap).r;
+        giSame = giSame && all(gi[i] == centre.gi);
+    }
+    bool contactSame = all(contact == centre.contact.r);
+    [branch]
+    if (giSame && contactSame)
+        return centre;
+
+    float centreZ = LinearDepth(uv);
+    float centreWeight = 1.0;
+    float4 weights = 0.0;
+    [unroll]
+    for (int j = 0; j < 12; ++j)
+    {
+        float2 offset = DenoiseOffsets[j];
+        float w = DenoiseWeight(uv + offset * vec2InvViewportSize, offset, centreZ);
+        // Constant after unrolling. No offset rounds to a diagonal.
+        float2 pixel = round(offset);
+        if (all(pixel == 0.0)) centreWeight += w;
+        else weights += w * saturate(float4(-pixel.x, pixel.x, -pixel.y, pixel.y));
+    }
+    float total = centreWeight + dot(weights, float4(1, 1, 1, 1));
+    float4 sum = centre.gi * centreWeight;
+    [unroll]
+    for (int k = 0; k < 4; ++k)
+        sum += weights[k] * gi[k];
+    if (!giSame) centre.gi = sum / total;
+    if (!contactSame) centre.contact.r = (centre.contact.r * centreWeight + dot(contact, weights)) / total;
+    return centre;
+}
+
 GIContactOutput GIContactDenoise_PS(float2 uv : TEXCOORD0)
 {
-    static const float2 taps[12] =
-    {
-        float2(-0.326, -0.406), float2( 0.326,  0.406),
-        float2(-0.840, -0.074), float2( 0.840,  0.074),
-        float2(-0.696,  0.457), float2( 0.696, -0.457),
-        float2(-0.203,  0.621), float2( 0.203, -0.621),
-        float2( 0.962, -0.195), float2(-0.962,  0.195),
-        float2( 0.473, -0.480), float2(-0.473,  0.480)
-    };
-
     GIContactOutput o;
     o.gi = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
     o.contact = tex2Dlod(ContactInTex, float4(uv, 0, 0));
+    [branch]
+    if (fDenoiseRadius == 1.0)
+        return DenoiseUnitCross(uv, o);
     float2 radius = fDenoiseRadius * vec2InvViewportSize;
 
     // Each comes back as it is where every tap reads what its centre does, as in SSRDenoise_PS. The taps are not
@@ -2231,7 +2283,7 @@ GIContactOutput GIContactDenoise_PS(float2 uv : TEXCOORD0)
     [loop]
     for (int i = 0; i < 12; ++i)
     {
-        float4 tapUV = float4(uv + taps[i] * radius, 0, 0);
+        float4 tapUV = float4(uv + DenoiseOffsets[i] * radius, 0, 0);
         giSame = giSame && all(tex2Dlod(SSRResultTex, tapUV) == o.gi);
         contactSame = contactSame && tex2Dlod(ContactInTex, tapUV).r == o.contact.r;
         if (!giSame && !contactSame)
@@ -2249,9 +2301,8 @@ GIContactOutput GIContactDenoise_PS(float2 uv : TEXCOORD0)
     [loop]
     for (int j = 0; j < 12; ++j)
     {
-        float2 tap = uv + taps[j] * radius;
-        float w = exp(-dot(taps[j], taps[j]) * 2.0);
-        w *= saturate(1.0 - abs(LinearDepth(tap) - centreZ) / (centreZ * 0.02));
+        float2 tap = uv + DenoiseOffsets[j] * radius;
+        float w = DenoiseWeight(tap, DenoiseOffsets[j], centreZ);
         giSum += w * tex2Dlod(SSRResultTex, float4(tap, 0, 0));
         contactSum += w * tex2Dlod(ContactInTex, float4(tap, 0, 0)).r;
         weightSum += w;
