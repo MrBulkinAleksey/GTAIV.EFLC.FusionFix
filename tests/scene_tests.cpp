@@ -1761,6 +1761,27 @@ TEST(scene_raster_guides_follow_active_ray_consumers)
     CHECK(!RS::ScreenGuides::UseEnvironment(probes, true, std::numeric_limits<float>::quiet_NaN()));
 }
 
+TEST(environment_hit_reuse_requires_history_and_nearby_capture)
+{
+    using Guides = RS::ScreenGuides;
+    namespace F = RS::ReflectionFlags;
+    constexpr auto flags = F::Reflections | F::HistoryValid;
+    const float eye[]{10.f,20.f,30.f};
+    float capture[]{10.f,20.f,29.f,1.f};
+    CHECK(Guides::CanReuseEnvironmentHits(flags,0,eye,capture));
+    CHECK(Guides::CanReuseEnvironmentHits(flags,6,eye,capture));
+    CHECK(!Guides::CanReuseEnvironmentHits(flags,7,eye,capture));
+    CHECK(!Guides::CanReuseEnvironmentHits(F::Reflections,0,eye,capture));
+    capture[0] += 0.1f;
+    CHECK(!Guides::CanReuseEnvironmentHits(flags,0,eye,capture));
+    CHECK(Guides::UseEnvironment(flags,true,capture[3]));
+    capture[0] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!Guides::CanReuseEnvironmentHits(flags,0,eye,capture));
+    capture[0] = eye[0];
+    capture[3] = 0.f;
+    CHECK(!Guides::CanReuseEnvironmentHits(flags,0,eye,capture));
+}
+
 TEST(scene_lighting_drops_only_diffuse_gi_when_unavailable)
 {
     using DxrReflections::SurfaceLightingFlags;

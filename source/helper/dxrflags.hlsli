@@ -323,6 +323,7 @@ static DXR_SHARED const DXR_UINT HasLocalShadowHistory = 1024u;
 static DXR_SHARED const DXR_UINT HasSurfaceDispatch = 2048u;
 static DXR_SHARED const DXR_UINT CaptureLensReport = 4096u;
 static DXR_SHARED const DXR_UINT HasMaterialGuide = 8192u; // host material ID texture
+static DXR_SHARED const DXR_UINT HasEnvironmentHistory = 16384u; // validated capture and foreground grid
 
 // Category zero is valid. A null SRV cannot establish that two pixels
 // match or that a stationary receiver is not vehicle paint.

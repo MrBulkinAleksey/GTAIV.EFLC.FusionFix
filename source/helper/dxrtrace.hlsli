@@ -32,15 +32,13 @@ bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough,
     remote = -1.0;
     color = 0.0;
     checkForeground = false;
-    if (environmentOrigin.w <= 0.0 || !(flags & FlagHistoryValid) || (debugView && debugView != 6u) ||
+    if (!(passOptions.w & HasEnvironmentHistory) ||
         ray.Direction.z < 0.28 || dot(relativePos, relativePos) > 40.0 * 40.0 ||
         (Hash(pixel.x + pixel.y * renderSize.x) + frame) % 5u == 0u) return false;
     if (!vehicle && rough < 0.22) return false;
     if (vehicle) CountEvent(33);
     bool adaptive = (flags & FlagAdaptive) || budgetPressure > 0.0;
     if ((flags & FlagTiles) && adaptive && (tileRate & 127u) < 3u) return false;
-    const float3 travel = EyePosition() - environmentOrigin.xyz;
-    if (dot(travel, travel) > 1.0) return false;
     if (!adaptive) history = ProjectReflectionReceiver(relativePos);
     if (!history.depth) return false;
     const float2 motion = HistoryMotion(history.pixel,pixel);

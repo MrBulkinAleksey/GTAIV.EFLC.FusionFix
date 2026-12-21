@@ -1180,6 +1180,8 @@ namespace DxrReflections
                     }
                 }
                 if (shadowPasses & LocalShadowPass) PrepareStorefrontEmission(cb, log);
+                const bool reuseEnvironment = Protocol::ScreenGuides::CanReuseEnvironmentHits(
+                    cb.flags, frame->Fx.Debug, cb.eyePosition, cb.environment);
                 const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u,
                     useShortHistory ? 1u : 0u, useTree ? 1u : 0u,
                     (spray ? HasSpray : 0u) | (layers && layerHistory ? HasLayerHistory : 0u) |
@@ -1187,6 +1189,7 @@ namespace DxrReflections
                     (scene.HasLodTransitions() ? HasLodTransitions : 0u) | (useMaterials ? HasReceiverMaterials : 0u) |
                     receiverGuides | (storefrontEmission ? HasStorefrontEmission : 0u) |
                     (reuseReservoirs ? HasLocalShadowHistory : 0u) | (surfaceLighting ? HasSurfaceDispatch : 0u) |
+                    (reuseEnvironment ? HasEnvironmentHistory : 0u) |
                     (captureLenses ? CaptureLensReport : 0u) | shadowPasses };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
@@ -1289,7 +1292,7 @@ namespace DxrReflections
                 else
                     previousLenses = {};
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + HistoryOffset, &changes, sizeof(changes));
-                if (cb.environment[3] > 0.f)
+                if (reuseEnvironment)
                 {
                     TrafficHeights heights;
                     scene.MovingHeights(cb.eyePosition,heights);
