@@ -277,16 +277,18 @@ namespace SSRTrace
         auto& R = PostFxResources;
         if (!texture) return "none";
         const std::pair<rage::grcRenderTargetPC*, const char*> known[] = {
-            { R.SSRTex, "SSRTex" }, { R.SSRHalfTex, "SSRHalfTex" }, { R.SSRDenoisedTex, "SSRDenoisedTex" },
-            { R.SSRHalfDenoisedTex, "SSRHalfDenoisedTex" }, { R.SSRAccumTex[0][0], "SSRAccumTex0" }, { R.SSRAccumTex[0][1], "SSRAccumTex1" },
-            { R.SSRAccumTex[1][0], "SSRHalfAccumTex0" }, { R.SSRAccumTex[1][1], "SSRHalfAccumTex1" }, { R.SSRTraceTex[0], "SSRTraceTex" },
-            { R.SSRTraceTex[1], "SSRHalfTraceTex" }, { R.SSRHistoryTex, "SSRHistoryTex" }, { R.SSRFallbackTex[0], "SSRFallbackTex" },
-            { R.SSRFallbackTex[1], "SSRHalfFallbackTex" }, { R.SSRSpreadTex[0], "SSRSpreadTex" }, { R.SSRSpreadTex[1], "SSRHalfSpreadTex" },
-            { R.SSRHitDistTex[0], "SSRHitDistTex" }, { R.SSRHitDistTex[1], "SSRHalfHitDistTex" },
+            { R.SSRTex, "SSRTex" }, { R.SSRHistoryTex, "SSRHistoryTex" },
             { R.mDepthRT, "depth" }, { R.mSpecularRT, "specular" }, { R.mNormalRT, "normal" }, { R.PreAlphaDepthCopyRT, "prevDepth" } };
         for (auto [rt, name] : known)
             if (rt && rt->mD3DTexture == texture)
                 return name;
+        static constexpr const char* names[] = {
+            "SSRTrace", "SSRHalfResolve", "SSRFilter", "SSRFill", "SSRDistance",
+            "SSRHistory0", "SSRHistory1", "SSRMarchDepth", "SSRHalfGuide"
+        };
+        static_assert(std::size(names) == PostFxResource::ReflectionLayout::Count);
+        for (size_t i = 0; i < std::size(names); ++i)
+            if (R.reflectionWork.targets[i].texture == texture) return names[i];
         // The game's own targets by the name they were created with
         for (auto& [name, rt] : rage::grcTextureFactoryPC::RTCache)
             if (rt && rt->mD3DTexture == texture)
@@ -307,17 +309,11 @@ namespace SSRTrace
         // The texture whose top level the target is, among FusionFix's own; none for another.
         IDirect3DBaseTexture9* rtTexture = nullptr;
         auto& R = PostFxResources;
-        for (auto* known : { R.SSRTex, R.SSRHalfTex, R.SSRDenoisedTex, R.SSRHalfDenoisedTex, R.SSRAccumTex[0][0], R.SSRAccumTex[0][1],
-                             R.SSRAccumTex[1][0], R.SSRAccumTex[1][1], R.SSRTraceTex[0], R.SSRTraceTex[1], R.SSRFallbackTex[0],
-                             R.SSRFallbackTex[1], R.SSRSpreadTex[0], R.SSRSpreadTex[1] })
+        if (rt)
         {
-            IDirect3DSurface9* level = nullptr;
-            if (rt && known && known->mD3DTexture && SUCCEEDED(known->mD3DTexture->GetSurfaceLevel(0, &level)) && level)
-            {
-                if (level == rt)
-                    rtTexture = known->mD3DTexture;
-                level->Release();
-            }
+            if (rt == R.SSRSurf && R.SSRTex) rtTexture = R.SSRTex->mD3DTexture;
+            for (const auto& target : R.reflectionWork.targets)
+                if (rt == target.surface) rtTexture = target.texture;
         }
         D3DVIEWPORT9 view = {};
         pDevice->GetViewport(&view);
@@ -390,10 +386,14 @@ namespace SSRTrace
                  pref("PREF_SKIN_SSS"), R.fSSRIntensity, R.fSSRMaxDistance, R.fSSRFallback, R.fSSRTemporalBlend, R.fSSRDenoiseRadius,
                  unsigned(rage::grcDevice::ms_nActiveWidth ? *rage::grcDevice::ms_nActiveWidth : 0),
                  unsigned(rage::grcDevice::ms_nActiveHeight ? *rage::grcDevice::ms_nActiveHeight : 0));
-            Line("targets: trace %p/%p fallback %p/%p spread %p/%p ssr %p half %p effect %p history %p depth %p",
-                 static_cast<void*>(R.SSRTraceSurf[0]), static_cast<void*>(R.SSRTraceSurf[1]), static_cast<void*>(R.SSRFallbackSurf[0]),
-                 static_cast<void*>(R.SSRFallbackSurf[1]), static_cast<void*>(R.SSRSpreadSurf[0]), static_cast<void*>(R.SSRSpreadSurf[1]),
-                 static_cast<void*>(R.SSRSurf), static_cast<void*>(R.SSRHalfSurf), static_cast<void*>(R.SSREffect),
+            using Layout = PostFxResource::ReflectionLayout;
+            const auto& work = R.reflectionWork;
+            const auto grid = work.layout.size[Layout::Trace];
+            Line("targets: %ux%u %.2f MiB trace %p fill %p filter %p ssr %p half %p effect %p history %p depth %p",
+                 grid.width, grid.height, double(work.Bytes()) / (1024 * 1024),
+                 static_cast<void*>(work.targets[Layout::Trace].surface), static_cast<void*>(work.targets[Layout::Fill].surface),
+                 static_cast<void*>(work.targets[Layout::Filter].surface), static_cast<void*>(R.SSRSurf),
+                 static_cast<void*>(work.targets[Layout::HalfResolve].surface), static_cast<void*>(R.SSREffect),
                  static_cast<void*>(R.SSRHistoryTex), static_cast<void*>(R.mDepthRT));
         }
         keyWasDown = down;

@@ -10,6 +10,7 @@
 #include "renderer/temporal_filter.hpp"
 #include "renderer/residency.hpp"
 #include "renderer/reflector.hpp"
+#include "renderer/reflection_targets.hpp"
 #include "renderer/irradiance_grid.hpp"
 #include "helper/effectstudy.hpp"
 #include "helper/lightingstudy.hpp"
@@ -36,6 +37,48 @@
 #endif
 
 namespace RS = RenderScene;
+
+TEST(screen_reflection_targets_follow_the_pass_grid_and_share_the_half_trace)
+{
+    using T = RS::ReflectionTargets;
+    T::Options use{};
+    use.half = use.guide = use.halfDepth = use.temporal = true;
+    const auto half = T::Plan(1279, 799, use);
+    CHECK(half.Half());
+    CHECK(half.size[T::Trace].width == 639 && half.size[T::Trace].height == 399);
+    CHECK(half.size[T::HalfResolve] == half.size[T::Trace]);
+    CHECK(half.Bytes(T::HalfGuide) == 0);
+    CHECK(half.Bytes(T::MarchDepth) == 639u * 399 * 4);
+    CHECK(half.Bytes(T::Distance) == 639u * 399 * 8);
+    CHECK(half.size[T::History0] == half.size[T::History1]);
+    use.half = false;
+    const auto full = T::Plan(1279, 799, use);
+    CHECK(!full.Half());
+    CHECK(full.size[T::HalfGuide] == half.size[T::Trace]);
+    CHECK(full.size[T::History0] == full.size[T::Trace]);
+    CHECK(full.Bytes(T::Trace) == 1279u * 799 * 8);
+    CHECK(T::Plan(1, 1, use).Bytes(T::HalfGuide) == 8);
+    CHECK(T::Plan(0, 1, use) == T{});
+}
+
+TEST(screen_reflection_fill_uses_distance_without_temporal_and_shares_filter_storage)
+{
+    using T = RS::ReflectionTargets;
+    T::Options use{};
+    use.distanceGate = true;
+    const auto bare = T::Plan(1280, 800, use);
+    CHECK(!bare.Bytes(T::Fill) && !bare.Bytes(T::Distance) && !bare.Bytes(T::Filter));
+    use.neighbours = true;
+    const auto fill = T::Plan(1280, 800, use);
+    CHECK(fill.Bytes(T::Fill) && fill.Bytes(T::Distance) && fill.Bytes(T::Filter));
+    CHECK(!fill.Bytes(T::History0) && !fill.Bytes(T::History1));
+    use.glass = use.smoothing = true;
+    CHECK(fill == T::Plan(1280, 800, use));
+    use.neighbours = false;
+    use.fallback = true;
+    const auto fallback = T::Plan(1280, 800, use);
+    CHECK(fallback.Bytes(T::Fill) && !fallback.Bytes(T::Distance));
+}
 
 #ifdef _WIN32
 TEST(shared_texture_dimensions_distinguish_dynamic_inputs_and_display_outputs)

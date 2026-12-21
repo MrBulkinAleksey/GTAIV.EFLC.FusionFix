@@ -131,6 +131,47 @@ export void CaptureRayEnvironment(IDirect3DTexture9* color, const float (*geomet
         c.Width, c.Height, R.environmentView[0], R.environmentView[1], R.environmentView[2]);
 }
 
+using Layout = PostFxResource::ReflectionLayout;
+
+// Only change storage when a setting changes the required grid. A cut
+// or a frame handled by the helper invalidates history but keeps the pool.
+static bool PrepareSSRTargets(IDirect3DDevice9* device, const Layout& plan)
+{
+    auto& R = PostFxResources;
+    auto& work = R.reflectionWork;
+    if (work.layout != plan)
+    {
+        // End leaves texture parameters alive. Let go before allocating
+        // replacements so a quality switch does not retain the old pool.
+        const auto& h = R.SSREffectHandles;
+        if (R.SSREffect)
+            for (auto handle : { h.SSRResultTex2D, h.SSRAccumTex2D, h.SSRHitDistTex2D, h.SSRFallbackTex2D, h.MarchDepthTex2D })
+                if (handle) R.SSREffect->SetTexture(handle, nullptr);
+        for (int i = 0; i < Layout::Count; ++i)
+            if (work.layout.size[i] != plan.size[i]) work.targets[i].Release();
+        work.layout = plan;
+        work.historyFrame = work.failedAt = 0;
+    }
+    else if (!work.failedAt || PassTargetCoolingDown(work.failedAt))
+        return work.targets[Layout::Trace].surface && (!plan.Half() || work.targets[Layout::HalfResolve].surface);
+
+    work.failedAt = 0;
+    for (int i = 0; i < Layout::Count; ++i)
+    {
+        const auto size = plan.size[i];
+        auto& target = work.targets[i];
+        if (!size.width || target.surface) continue;
+        const auto format = i == Layout::MarchDepth ? D3DFMT_R32F : D3DFMT_A16B16G16R16F;
+        if (CreatePassTarget(device, size.width, size.height, target.texture, target.surface, format))
+            continue;
+        work.failedAt = GetTickCount();
+        // Keep DXR available when the trace or the half-size resolve fails.
+        // Missing optional outputs disable only their respective passes.
+        if (i == Layout::Trace || i == Layout::HalfResolve) return false;
+    }
+    return plan.size[Layout::Trace].width != 0;
+}
+
 // Screen space reflections (SSR.fx) before deferred lighting, and the debug view over the frame.
 
 export void RenderScreenSpaceReflections()
@@ -143,9 +184,13 @@ export void RenderScreenSpaceReflections()
     R.bSSRReprojValid = false;
     R.bSSRValidThisFrame = false;
     R.bSSRDebugValid = false;
-    R.bSSRTraceHalfValid = false;
+    auto& work = R.reflectionWork;
+    auto& targets = work.targets;
+    work.guideFrame = 0;
     R.bGlassFrameValid = false;
-    R.bSSRDenoised = false;
+    const bool enabled = R.SSREnabled() && R.fSSRIntensity > 0.0f;
+    if (!enabled && work.layout.size[Layout::Trace].width)
+        PrepareSSRTargets(nullptr, {});
 
     if (!R.SSRSurf)
     {
@@ -159,8 +204,8 @@ export void RenderScreenSpaceReflections()
 
     auto discard = [&]()
     {
-        R.nSSRAccumFrame = 0;
-        R.bSSRTraceHalfValid = false;
+        work.historyFrame = 0;
+        work.guideFrame = 0;
         R.bSSRReprojValid = false;
         R.SSRResult = R.TransparentTex();
         if (!R.SSRResult && R.SSRTex && SUCCEEDED(pDevice->ColorFill(R.SSRSurf, nullptr, 0)))
@@ -169,8 +214,7 @@ export void RenderScreenSpaceReflections()
 
     const bool rtOn = R.RTReflectionsEnabled() && R.bRTReflectionValid && R.RTReflectionTex &&
                       R.RTReflectionTex->mD3DTexture && FrameHistory::CanReproject(R.nRTReflectionFrame);
-    const bool ssrOn = R.SSREnabled() && !(rtOn && R.HelperScreenEffect(R.ScreenReflection)) &&
-                       FrameHistory::CanReproject(R.nSSRHistoryFrame);
+    bool ssrOn = enabled && !(rtOn && R.HelperScreenEffect(R.ScreenReflection)) && FrameHistory::CanReproject(R.nSSRHistoryFrame);
     if (!ssrOn && !rtOn)
     {
         discard();
@@ -178,60 +222,70 @@ export void RenderScreenSpaceReflections()
     }
 
     rage::grcViewport* vp = rage::GetCurrentViewport();
-    if (vp)
+    if (vp && SSRTrace::Active())
         SSRTrace::Line("ssr: vp %p %dx%d near %.3f far %.1f", static_cast<void*>(vp), int(vp->mWidth), int(vp->mHeight), vp->mNearClip, vp->mFarClip);
     auto* depth = LightingDepth();
+    D3DSURFACE_DESC scene{};
     if (!R.SSREffect || !R.SSREffectHandles.techSSR || !depth || !vp || R.fSSRIntensity <= 0.0f ||
-        !R.SSRTex || !R.SSRTex->mD3DTexture || !R.SSRTraceSurf[0] ||
-        (ssrOn && (!R.SSRHistoryTex || !R.SSRHistoryTex->mD3DTexture || !R.SSRFallbackSurf[0])))
+        !R.SSRTex || !R.SSRTex->mD3DTexture || FAILED(R.SSRSurf->GetDesc(&scene)) ||
+        scene.Width != RenderScale::ToRenderWidth(uint32_t(vp->mWidth)) ||
+        scene.Height != RenderScale::ToRenderHeight(uint32_t(vp->mHeight)))
     {
-        SSRTrace::Line("ssr: left, effect %p depth %p history %p vp %p intensity %.2f trace %p fallback %p march depth %p",
-            static_cast<void*>(R.SSREffect), static_cast<void*>(R.mDepthRT), static_cast<void*>(R.SSRHistoryTex),
-            static_cast<void*>(vp), R.fSSRIntensity, static_cast<void*>(R.SSRTraceSurf[0]), static_cast<void*>(R.SSRFallbackSurf[0]),
-            static_cast<void*>(R.SSRMarchDepthSurf));
+        SSRTrace::Line("ssr: missing effect, depth or matching scene target, intensity %.2f", R.fSSRIntensity);
         discard();
         return;
     }
 
-    // Put back in the reverse order as the function ends.
+    const float width = float(scene.Width), height = float(scene.Height);
+    const bool wantHistory = R.fSSRTemporalBlend > 0.0f && R.SSREffectHandles.techSSRTemporal;
+    const bool wantNeighbours = R.fSSRNeighbourFill > 0.0f;
+    const bool wantFill = wantNeighbours || R.fSSRFallback > 0.0f;
+    if (ssrOn)
+    {
+        const auto plan = Layout::Plan(scene.Width, scene.Height, {
+            .half = R.SSRHalfRes(), .guide = R.RTReflectionsEnabled(), .halfDepth = !R.SSRMarchFullDepth(),
+            .smoothing = R.fSSRDenoiseRadius > 0.0f, .glass = R.bGlassReflections, .fallback = R.fSSRFallback > 0.0f,
+            .neighbours = wantNeighbours, .distanceGate = R.fSSRNeighbourFillMinDistance > 0.0f, .temporal = wantHistory
+        });
+        ssrOn = R.SSRHistoryTex && R.SSRHistoryTex->mD3DTexture && PrepareSSRTargets(pDevice, plan);
+        if (!ssrOn && !rtOn)
+        {
+            discard();
+            return;
+        }
+    }
+
+    const bool half = ssrOn && work.layout.Half();
+    const float passWidth = half ? float(work.layout.size[Layout::Trace].width) : width;
+    const float passHeight = half ? float(work.layout.size[Layout::Trace].height) : height;
+    auto* ssrSurf = half ? targets[Layout::HalfResolve].surface : R.SSRSurf;
+    auto* ssrTex = half ? targets[Layout::HalfResolve].texture : R.SSRTex->mD3DTexture;
+    // Glass is consumed by the trace. The fill then propagates through
+    // this same target and is consumed by the resolve before denoising.
+    auto* filterSurface = targets[Layout::Filter].surface;
+    auto* filterTexture = targets[Layout::Filter].texture;
+
     SavedVertexInput savedVertexInput(pDevice);
-    SavedTargets savedTargets(pDevice);
-
-    pDevice->SetDepthStencilSurface(nullptr);
-    pDevice->SetStreamSource(0, nullptr, 0, 0);
-    pDevice->SetVertexDeclaration(nullptr);
-    pDevice->SetFVF(kScreenVertexFVF);
-
-    float width = float(RenderScale::ToRenderWidth(uint32_t(vp->mWidth)));
-    float height = float(RenderScale::ToRenderHeight(uint32_t(vp->mHeight)));
-
-    // Half: the march and the smoothing run on the half size targets, created as the full
-    // size halved; the debug view stays full size.
-    const bool half = ssrOn && R.SSRHalfRes() && R.SSRHalfSurf && R.SSRHalfDenoisedSurf && R.SSRTraceSurf[1] && R.SSRFallbackSurf[1];
-    IDirect3DSurface9* ssrSurf = half ? R.SSRHalfSurf : R.SSRSurf;
-    IDirect3DTexture9* ssrTex = half ? R.SSRHalfTex->mD3DTexture : R.SSRTex->mD3DTexture;
-    IDirect3DSurface9* denoisedSurf = half ? R.SSRHalfDenoisedSurf : R.SSRDenoisedSurf;
-    IDirect3DTexture9* denoisedTex = half ? R.SSRHalfDenoisedTex->mD3DTexture
-                                          : (R.SSRDenoisedTex ? R.SSRDenoisedTex->mD3DTexture : nullptr);
+    SavedFrameTargets savedTargets(pDevice);
+    if (!savedTargets.DetachSecondary() || FAILED(pDevice->SetFVF(kScreenVertexFVF)))
+    {
+        discard();
+        return;
+    }
 
     auto& h = R.SSREffectHandles;
     ID3DXEffect* effect = R.SSREffect;
     D3DMATRIX proj = *(D3DMATRIX*)vp->mProjectionMatrix;
 
     ScreenQuad screenQuad = {};
-    // Viewport, quad and the effect's pixel size and reconstruction basis for a w x h target.
+    // SetRenderTarget selects the full viewport for each draw. Keep the
+    // quad and the reconstruction basis on the same grid.
     auto setPassSize = [&](float w, float hgt)
     {
-        D3DVIEWPORT9 vpDesc = {};
-        vpDesc.MaxZ = 1.0f;
-        vpDesc.Width = DWORD(w);
-        vpDesc.Height = DWORD(hgt);
-        pDevice->SetViewport(&vpDesc);
-
         screenQuad = ScreenQuad::Full(w, hgt);
         SetTargetSize(effect, h, proj, w, hgt);
     };
-    setPassSize(half ? float(DWORD(width) / 2) : width, half ? float(DWORD(height) / 2) : height);
+    setPassSize(passWidth, passHeight);
 
     effect->SetTexture(h.DepthTex2D, depth);
     effect->SetTexture(h.HistoryTex2D, ssrOn ? R.SSRHistoryTex->mD3DTexture : nullptr);
@@ -274,20 +328,18 @@ export void RenderScreenSpaceReflections()
     effect->SetFloat(h.fStepsPerPixel, 1.0f / (R.fSSRStepPixels * (1.0f + 0.5f * RenderScale::EffectPressure())));
     // Water shares these settings. Never leave it sampling an old half-depth
     // texture when the opaque pass runs only the DXR resolve.
-    bool fullDepth = !ssrOn || R.SSRMarchFullDepth() || !R.SSRMarchDepthSurf || !R.SSRMarchDepthTex;
-    bool temporal = ssrOn && R.fSSRTemporalBlend > 0.0f && h.techSSRTemporal && R.SSRAccumSurf[half][0] && R.SSRAccumSurf[half][1] &&
-                    R.SSRHitDistSurf[half] && R.SSRHitDistTex[half];
+    bool fullDepth = !ssrOn || !targets[Layout::MarchDepth].surface;
+    const bool fillEnabled = ssrOn && wantFill && targets[Layout::Fill].surface;
+    const bool gate = fillEnabled && wantNeighbours && R.fSSRNeighbourFillMinDistance > 0.0f;
+    auto* distanceSurf = targets[Layout::Distance].surface;
+    auto* distanceTex = targets[Layout::Distance].texture;
+    bool temporal = ssrOn && wantHistory && distanceSurf && targets[Layout::History0].surface && targets[Layout::History1].surface;
     SetNoiseOffset(effect, temporal && R.bSSRTemporalJitter);
     effect->SetFloat(h.fTowardCamera, R.fSSRTowardCamera);
     effect->SetFloat(h.fReflectionBlur, R.fSSRReflectionBlur);
     effect->SetFloat(h.fDistanceFade, R.fSSRDistanceFade);
-    effect->SetFloat(h.fFallback, ssrOn ? R.fSSRFallback : 0.0f);
-    effect->SetFloat(h.fNeighbourFill, ssrOn ? R.fSSRNeighbourFill : 0.0f);
-    // With no accumulation, the first spread target is free until
-    // the initial fill consumes the distances.
-    auto* distanceSurf = temporal ? R.SSRHitDistSurf[half] : R.SSRSpreadSurf[half];
-    auto* distanceTex = temporal ? R.SSRHitDistTex[half] : R.SSRSpreadTex[half];
-    const bool gate = ssrOn && R.fSSRNeighbourFill > 0.0f && R.fSSRNeighbourFillMinDistance > 0.0f;
+    effect->SetFloat(h.fFallback, fillEnabled ? R.fSSRFallback : 0.0f);
+    effect->SetFloat(h.fNeighbourFill, fillEnabled ? R.fSSRNeighbourFill : 0.0f);
     // Car bodies: SSR's colour in the units of the game's parabolic map, see fSSRVehicleUnits (last frame's c39.w).
     const bool vehicleUnits = R.mMaterialIdRT && R.mMaterialIdRT->mD3DTexture;
     effect->SetTexture(h.SkinIDTex2D, vehicleUnits ? R.mMaterialIdRT->mD3DTexture : nullptr);
@@ -352,11 +404,13 @@ export void RenderScreenSpaceReflections()
     SavedFullscreenConstants savedConstants(pDevice);
     AppliedRenderStates renderStates(pDevice, kSSRRenderStates);
     AppliedSamplerStates samplerStates(pDevice);
-    SetTextureBoth(pDevice, 3, nullptr);
+    if (!savedConstants.saved || !renderStates || !SetTextureBoth(pDevice, 3, nullptr))
+    {
+        discard();
+        return;
+    }
     bool resolved = false;
-    IDirect3DTexture9* trace = ssrOn ? R.SSRTraceTex[half]->mD3DTexture : R.TransparentTex();
-    if (!trace && !ssrOn && SUCCEEDED(pDevice->ColorFill(R.SSRTraceSurf[half], nullptr, 0)))
-        trace = R.SSRTraceTex[half]->mD3DTexture;
+    IDirect3DTexture9* trace = ssrOn ? targets[Layout::Trace].texture : R.TransparentTex();
     if (trace && SUCCEEDED(effect->SetTechnique(h.techSSR)) && SUCCEEDED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
     {
         auto draw = [&](UINT pass, IDirect3DSurface9* target)
@@ -368,7 +422,7 @@ export void RenderScreenSpaceReflections()
             return ok;
         };
         bool traceOk = !ssrOn;
-        bool neighbours = ssrOn && R.fSSRNeighbourFill > 0.0f;
+        bool neighbours = fillEnabled && wantNeighbours;
         // The depth the march steps through, at half the full size whatever size SSR runs at;
         // timed with the march. Skipped in DXR-only mode (SSR off, RayTracedReflections on).
         if (ssrOn)
@@ -376,52 +430,51 @@ export void RenderScreenSpaceReflections()
             ProfilerMark(pDevice, kProfSSRTrace, true);
             if (!fullDepth)
             {
-                if (!half) setPassSize(float(DWORD(width) / 2), float(DWORD(height) / 2));
-                fullDepth = !draw(4, R.SSRMarchDepthSurf);
+                const auto march = work.layout.size[Layout::MarchDepth];
+                if (!half) setPassSize(float(march.width), float(march.height));
+                fullDepth = !draw(4, targets[Layout::MarchDepth].surface);
                 if (!half) setPassSize(width, height);
             }
-            effect->SetTexture(h.MarchDepthTex2D, fullDepth ? nullptr : R.SSRMarchDepthTex->mD3DTexture);
+            effect->SetTexture(h.MarchDepthTex2D, fullDepth ? nullptr : targets[Layout::MarchDepth].texture);
             effect->SetFloat(h.fMarchFullDepth, fullDepth ? 1.0f : 0.0f);
 
             // Before denoising, its target is free for short paint-to-window rays.
             // A missing replay, camera cut or resize must not reuse stale hits.
             bool glass = false;
             if (passes > 5 && RenderSkip::glassReplays && vehicleUnits && R.bGlassReflections && R.vehicleGlassTex &&
-                denoisedSurf && denoisedTex && R.vehicleGlassFrame == R.nSSRHistoryFrame &&
+                filterSurface && filterTexture && R.vehicleGlassFrame == R.nSSRHistoryFrame &&
                 FrameHistory::CanReproject(R.vehicleGlassFrame))
             {
-                const bool accumulateGlass = temporal && R.bSSRAccumHalf == half &&
-                    FrameHistory::CanReproject(R.nSSRAccumFrame);
+                const bool accumulateGlass = temporal && FrameHistory::CanReproject(work.historyFrame);
                 effect->SetFloat(h.fTemporalBlend, accumulateGlass ? R.fSSRTemporalBlend : 0.0f);
                 effect->SetTexture(h.vehicleGlassTex, R.vehicleGlassTex);
-                glass = draw(5, denoisedSurf);
+                glass = draw(5, filterSurface);
             }
-            effect->SetTexture(h.vehicleGlassTex, glass ? denoisedTex : nullptr);
+            effect->SetTexture(h.vehicleGlassTex, glass ? filterTexture : nullptr);
             effect->SetFloat(h.useVehicleGlass, glass ? 1.f : 0.f);
 
             // The march also writes how far its rays went, for the accumulation and the fill's distance gate.
             bool distances = false;
-            if ((temporal || gate) && distanceSurf && distanceTex && distanceTex->mD3DTexture)
+            if ((temporal || gate) && distanceSurf && distanceTex)
             {
                 SecondTarget second(pDevice, distanceSurf);
-                if (second) distances = draw(0, R.SSRTraceSurf[half]);
+                if (second) distances = draw(0, targets[Layout::Trace].surface);
             }
-            traceOk = distances || draw(0, R.SSRTraceSurf[half]);
+            traceOk = distances || draw(0, targets[Layout::Trace].surface);
             temporal = temporal && distances;
             effect->SetTexture(h.vehicleGlassTex, nullptr);
             ProfilerMark(pDevice, kProfSSRTrace, false);
-            if (traceOk && rtOn && R.SSRTraceTex[1] && R.SSRTraceTex[1]->mD3DTexture)
-            {
-                R.bSSRTraceHalfValid = half || (R.SSRTraceSurf[1] &&
-                    SUCCEEDED(pDevice->StretchRect(R.SSRTraceSurf[0], nullptr, R.SSRTraceSurf[1], nullptr, D3DTEXF_LINEAR)));
-            }
+            if (traceOk && rtOn && (half || (targets[Layout::HalfGuide].surface &&
+                SUCCEEDED(pDevice->StretchRect(targets[Layout::Trace].surface, nullptr, targets[Layout::HalfGuide].surface,
+                    nullptr, D3DTEXF_LINEAR)))))
+                work.guideFrame = FrameHistory::Frame();
             if (gate && !distances)
             {
                 neighbours = false;
                 effect->SetFloat(h.fNeighbourFill, 0.0f);
             }
             effect->SetFloat(h.fFillMinDistance, gate && distances ? R.fSSRNeighbourFillMinDistance / (std::max)(R.fSSRMaxDistance, 0.01f) : 0.0f);
-            effect->SetTexture(h.SSRHitDistTex2D, gate && distances ? distanceTex->mD3DTexture : nullptr);
+            effect->SetTexture(h.SSRHitDistTex2D, gate && distances ? distanceTex : nullptr);
         }
         else
         {
@@ -431,16 +484,16 @@ export void RenderScreenSpaceReflections()
 
         effect->SetTexture(h.SSRResultTex2D, trace);
         IDirect3DTexture9* fill = nullptr;
-        if (ssrOn && traceOk && (R.fSSRFallback > 0.0f || neighbours))
+        if (fillEnabled && traceOk && (R.fSSRFallback > 0.0f || neighbours))
         {
             ProfilerScope timed(pDevice, kProfSSRFill);
-            if (draw(1, R.SSRFallbackSurf[half]))
-                fill = R.SSRFallbackTex[half]->mD3DTexture;
+            if (draw(1, targets[Layout::Fill].surface))
+                fill = targets[Layout::Fill].texture;
             effect->SetTexture(h.SSRHitDistTex2D, nullptr);
-            if (fill && R.SSRSpreadSurf[half] && neighbours)
+            if (fill && filterSurface && neighbours)
             {
-                IDirect3DSurface9* surfs[2] = { R.SSRSpreadSurf[half], R.SSRFallbackSurf[half] };
-                IDirect3DTexture9* texs[2] = { R.SSRSpreadTex[half]->mD3DTexture, fill };
+                IDirect3DSurface9* surfs[2] = { filterSurface, targets[Layout::Fill].surface };
+                IDirect3DTexture9* texs[2] = { filterTexture, fill };
                 for (int step = 0; step < 2; ++step)
                 {
                     effect->SetTexture(h.SSRFallbackTex2D, fill);
@@ -470,9 +523,8 @@ export void RenderScreenSpaceReflections()
     }
 
     // The helper already denoised the DXR-only result.
-    const float passWidth = half ? float(DWORD(width) / 2) : width;
-    const float passHeight = half ? float(DWORD(height) / 2) : height;
-    if (ssrOn && R.fSSRDenoiseRadius > 0.0f && denoisedSurf && denoisedTex && h.techSSRDenoise)
+    bool denoised = false;
+    if (ssrOn && R.fSSRDenoiseRadius > 0.0f && filterSurface && filterTexture && h.techSSRDenoise)
     {
         effect->SetTexture(h.SSRResultTex2D, ssrTex);
         // The radius is in full size pixels, so the blur covers the same part of the screen.
@@ -480,49 +532,47 @@ export void RenderScreenSpaceReflections()
         effect->SetTexture(h.SSRFallbackTex2D, trace);
         effect->SetFloat(h.fDenoiseSSROnly, rtOn ? 2.0f : 1.0f);
         SSRTrace::Contents(pDevice, "denoise input", ssrTex);
-        R.bSSRDenoised = DrawEffectPass(pDevice, effect, h.techSSRDenoise, denoisedSurf, passWidth, passHeight, kProfSSRDenoise);
+        denoised = DrawEffectPass(pDevice, effect, h.techSSRDenoise, filterSurface, passWidth, passHeight, kProfSSRDenoise);
         effect->SetTexture(h.SSRFallbackTex2D, nullptr);
-        if (R.bSSRDenoised) SSRTrace::Contents(pDevice, "denoise output", denoisedTex);
+        if (denoised) SSRTrace::Contents(pDevice, "denoise output", filterTexture);
     }
-    IDirect3DTexture9* ssrResult = R.bSSRDenoised ? denoisedTex : ssrTex;
+    IDirect3DTexture9* ssrResult = denoised ? filterTexture : ssrTex;
 
     if (temporal)
     {
-        const int sizeIndex = half ? 1 : 0;
-        if (R.bSSRAccumHalf != half)
-            R.nSSRAccumFrame = 0;
-        R.bSSRAccumHalf = half;
-        const int prev = R.nSSRAccumIndex, next = prev ^ 1;
+        const int next = work.historyIndex ^ 1;
+        const auto& previous = targets[Layout::History0 + work.historyIndex];
+        const auto& current = targets[Layout::History0 + next];
         effect->SetTexture(h.SSRResultTex2D, ssrResult);
-        effect->SetTexture(h.SSRAccumTex2D, R.SSRAccumTex[sizeIndex][prev]->mD3DTexture);
-        effect->SetTexture(h.SSRHitDistTex2D, R.SSRHitDistTex[sizeIndex]->mD3DTexture);
-        const bool history = FrameHistory::CanReproject(R.nSSRAccumFrame);
+        effect->SetTexture(h.SSRAccumTex2D, previous.texture);
+        effect->SetTexture(h.SSRHitDistTex2D, distanceTex);
+        const bool history = FrameHistory::CanReproject(work.historyFrame);
         BindMotionVectors(effect, history);
         effect->SetFloat(h.fTemporalBlend, history ? R.fSSRTemporalBlend : 0.0f);
         effect->SetFloat(h.fTemporalAnySurface, 0.0f);
         if (SSRTrace::Active())
         {
             SSRTrace::Line("ssr temporal: input %s, history %s of scene %u, reprojects %d, motion %p, into %s",
-                SSRTrace::TextureName(ssrResult).c_str(), SSRTrace::TextureName(R.SSRAccumTex[sizeIndex][prev]->mD3DTexture).c_str(),
-                unsigned(R.nSSRAccumFrame), int(history), static_cast<void*>(history ? FrameHistory::MotionVectors() : nullptr),
-                SSRTrace::TextureName(R.SSRAccumTex[sizeIndex][next]->mD3DTexture).c_str());
+                SSRTrace::TextureName(ssrResult).c_str(), SSRTrace::TextureName(previous.texture).c_str(),
+                unsigned(work.historyFrame), int(history), static_cast<void*>(history ? FrameHistory::MotionVectors() : nullptr),
+                SSRTrace::TextureName(current.texture).c_str());
             SSRTrace::Contents(pDevice, "temporal input", ssrResult);
-            SSRTrace::Contents(pDevice, "temporal history", R.SSRAccumTex[sizeIndex][prev]->mD3DTexture);
+            SSRTrace::Contents(pDevice, "temporal history", previous.texture);
         }
-        temporal = DrawEffectPass(pDevice, effect, h.techSSRTemporal, R.SSRAccumSurf[sizeIndex][next],
+        temporal = DrawEffectPass(pDevice, effect, h.techSSRTemporal, current.surface,
                                   passWidth, passHeight, kProfSSRTemporal);
         if (temporal)
         {
-            ssrResult = R.SSRAccumTex[sizeIndex][next]->mD3DTexture;
-            R.nSSRAccumIndex = next;
+            ssrResult = current.texture;
+            work.historyIndex = next;
         }
     }
-    R.nSSRAccumFrame = temporal ? FrameHistory::Frame() : 0;
+    work.historyFrame = temporal ? FrameHistory::Frame() : 0;
     R.SSRResult = ssrResult;
     if (SSRTrace::Active())
     {
         SSRTrace::Line("ssr: done, half %d denoised %d temporal %d result %s, history this frame %d",
-            int(half), int(R.bSSRDenoised), int(temporal), SSRTrace::TextureName(ssrResult).c_str(), int(R.bSSRHistoryThisFrame));
+            int(half), int(denoised), int(temporal), SSRTrace::TextureName(ssrResult).c_str(), int(R.bSSRHistoryThisFrame));
         SSRTrace::Contents(pDevice, "trace", trace);
         SSRTrace::Contents(pDevice, "resolve", ssrTex);
         SSRTrace::Contents(pDevice, "result", ssrResult);

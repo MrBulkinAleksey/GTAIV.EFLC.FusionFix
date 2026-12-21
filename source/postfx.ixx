@@ -243,24 +243,12 @@ private:
 
         ReleaseTarget(R.SSRTex, R.SSRSurf);
         ReleaseTarget(R.SSRHistoryTex, R.SSRHistorySurf);
-        ReleaseTarget(R.SSRDenoisedTex, R.SSRDenoisedSurf);
-        ReleaseTarget(R.SSRHalfTex, R.SSRHalfSurf);
-        ReleaseTarget(R.SSRHalfDenoisedTex, R.SSRHalfDenoisedSurf);
-        ReleaseTarget(R.SSRMarchDepthTex, R.SSRMarchDepthSurf);
-        ReleaseDebugTarget();
-        for (int half = 0; half < 2; ++half)
-        {
-            ReleaseTarget(R.SSRTraceTex[half], R.SSRTraceSurf[half]);
-            ReleaseTarget(R.SSRFallbackTex[half], R.SSRFallbackSurf[half]);
-            ReleaseTarget(R.SSRSpreadTex[half], R.SSRSpreadSurf[half]);
-            ReleaseTarget(R.SSRHitDistTex[half], R.SSRHitDistSurf[half]);
-            for (int i = 0; i < 2; ++i)
-                ReleaseTarget(R.SSRAccumTex[half][i], R.SSRAccumSurf[half][i]);
-        }
         R.SSRResult = nullptr;
-        R.nSSRAccumFrame = R.nSSRHistoryFrame = 0;
-        R.bSSRTraceHalfValid = R.bSSRValidThisFrame = R.bSSRHistoryThisFrame = false;
-        R.bSSRDenoised = R.bSSRReprojValid = false;
+        R.reflectionWork.Release();
+        ReleaseDebugTarget();
+        R.nSSRHistoryFrame = 0;
+        R.bSSRValidThisFrame = R.bSSRHistoryThisFrame = false;
+        R.bSSRReprojValid = false;
 
         for (auto*& surface : R.AOCamDepthSurf)
             SAFE_RELEASE(surface);
@@ -497,9 +485,6 @@ private:
             PostFxResources.RTGlassReflectionTex = rage::CreateEmptyRenderTarget("RTGlassReflectionTex",
                 (std::max)(width / 2, 1), (std::max)(height / 2, 1), 64, aoDesc);
 
-            PostFxResources.SSRDenoisedTex = rage::CreateEmptyRenderTarget("SSRDenoisedTex", width, height, 64, aoDesc, PostFxResources.SSRDenoisedSurf);
-
-            PostFxResources.SSRHalfTex = rage::CreateEmptyRenderTarget("SSRHalfTex", width / 2, height / 2, 64, aoDesc, PostFxResources.SSRHalfSurf);
             {
                 // At half size, or at full size with CloudsHalfResolution off: the clouds' passes take their size from
                 // these targets.
@@ -511,27 +496,6 @@ private:
                 static const char* marchNames[2] = { "CloudMarchTex0", "CloudMarchTex1" };
                 for (int i = 0; i < 2; ++i)
                     PostFxResources.CloudMarchTex[i] = rage::CreateEmptyRenderTarget(marchNames[i], width / cloudDiv, height / cloudDiv, 64, aoDesc, PostFxResources.CloudMarchSurf[i]);
-            }
-            PostFxResources.SSRHalfDenoisedTex = rage::CreateEmptyRenderTarget("SSRHalfDenoisedTex", width / 2, height / 2, 64, aoDesc, PostFxResources.SSRHalfDenoisedSurf);
-            {
-                static const char* fallbackNames[2] = { "SSRFallbackTex", "SSRHalfFallbackTex" };
-                static const char* traceNames[2] = { "SSRTraceTex", "SSRHalfTraceTex" };
-                for (int half = 0; half < 2; ++half)
-                {
-                    const auto w = half ? width / 2 : width, hgt = half ? height / 2 : height;
-                    PostFxResources.SSRFallbackTex[half] = rage::CreateEmptyRenderTarget(fallbackNames[half], w, hgt, 64, aoDesc,
-                        PostFxResources.SSRFallbackSurf[half]);
-                    PostFxResources.SSRSpreadTex[half] = rage::CreateEmptyRenderTarget(half ? "SSRHalfSpreadTex" : "SSRSpreadTex", w, hgt,
-                        64, aoDesc, PostFxResources.SSRSpreadSurf[half]);
-                    PostFxResources.SSRTraceTex[half] = rage::CreateEmptyRenderTarget(traceNames[half], w, hgt, 64, aoDesc,
-                        PostFxResources.SSRTraceSurf[half]);
-                    if (PostFxResources.fSSRTemporalBlend > 0.0f)
-                        PostFxResources.SSRHitDistTex[half] = rage::CreateEmptyRenderTarget(half ? "SSRHalfHitDistTex" : "SSRHitDistTex",
-                            w, hgt, 64, aoDesc, PostFxResources.SSRHitDistSurf[half]);
-                }
-                auto marchDesc = rage::OwnRenderTargetDesc(rage::GRCFMT_R32F);
-                PostFxResources.SSRMarchDepthTex = rage::CreateEmptyRenderTarget("SSRMarchDepthTex", width / 2, height / 2, 32, marchDesc,
-                    PostFxResources.SSRMarchDepthSurf);
             }
 
             PostFxResources.ContactRawTex = rage::CreateEmptyRenderTarget("ContactShadowRawTex", width, height, 64, aoDesc, PostFxResources.ContactRawSurf);
@@ -548,15 +512,6 @@ private:
                 static const char* names[2] = { "ContactShadowAccumTex0", "ContactShadowAccumTex1" };
                 for (int i = 0; i < 2; ++i)
                     PostFxResources.ContactAccumTex[i] = rage::CreateEmptyRenderTarget(names[i], contactWidth, contactHeight, 64, aoDesc, PostFxResources.ContactAccumSurf[i]);
-            }
-
-            if (PostFxResources.fSSRTemporalBlend > 0.0f)
-            {
-                static const char* names[2][2] = { { "SSRAccumTex0", "SSRAccumTex1" }, { "SSRHalfAccumTex0", "SSRHalfAccumTex1" } };
-                for (int half = 0; half < 2; ++half)
-                    for (int i = 0; i < 2; ++i)
-                        PostFxResources.SSRAccumTex[half][i] = rage::CreateEmptyRenderTarget(names[half][i], half ? width / 2 : width,
-                            half ? height / 2 : height, 64, aoDesc, PostFxResources.SSRAccumSurf[half][i]);
             }
 
             {
@@ -709,7 +664,7 @@ private:
                 // visible on screen has the same source colour on either side of the SSR/DXR transition.
                 if (R.SSRHistoryTex && R.nSSRHistoryFrame == FrameHistory::Frame())
                     out.GlassSceneColor = R.SSRHistoryTex->mD3DTexture;
-                out.Ssr = (reflections && R.SSREnabled() && R.bSSRTraceHalfValid && R.SSRTraceTex[1]) ? R.SSRTraceTex[1]->mD3DTexture : nullptr;
+                out.Ssr = reflections && R.SSREnabled() ? R.reflectionWork.Guide(FrameHistory::Frame()) : nullptr;
                 out.Diffuse = R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
                 // High preserves the configured scene and sampling density. Scale the live
                 // inputs only, so changing presets never overwrites the user's ini tuning.
@@ -1993,6 +1948,10 @@ private:
                 log.Component("SSR");
                 log.Printf("the game's reflection scale c39.w %.4f, SSR on car bodies x %.4f (SSRVehicleUnits %.2f)\n", R.fGameReflectionScale,
                         R.VehicleReflectionScale(), R.fSSRVehicleUnits);
+                const auto& work = R.reflectionWork;
+                const auto grid = work.layout.size[PostFxResource::ReflectionLayout::Trace];
+                log.Printf("SSR intermediates %ux%u, %.2f MiB allocated, retry %d, history frame %u, DXR guide frame %u\n",
+                    grid.width, grid.height, double(work.Bytes()) / (1024 * 1024), int(work.failedAt != 0), work.historyFrame, work.guideFrame);
                 log.Printf("headlight glints: %s; effect %s (hr 0x%08lX); %u headlights drawn; their intensity %.3f to %.3f, outer cone %.3f to %.3f\n",
                         R.szGlintsStatus, R.HeadlightGlintsEffect ? "built" : "missing", static_cast<unsigned long>(R.hrHeadlightGlintsEffect),
                         R.nGlintsLastLights, R.GlintsLastIntensity[0], R.GlintsLastIntensity[1], R.GlintsLastCone[0], R.GlintsLastCone[1]);
@@ -3255,7 +3214,8 @@ public:
 
         IDirect3DBaseTexture9* tex = R.SSRResult ? R.SSRResult : R.TransparentTex();
         SetTextureBoth(pDevice, 3, tex);
-        SSRTrace::Line("bind for lighting: s3 %s, ssr valid this frame %d", SSRTrace::TextureName(tex).c_str(), int(R.bSSRValidThisFrame));
+        if (SSRTrace::Active())
+            SSRTrace::Line("bind for lighting: s3 %s, ssr valid this frame %d", SSRTrace::TextureName(tex).c_str(), int(R.bSSRValidThisFrame));
         pDevice->SetSamplerState(3, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
         pDevice->SetSamplerState(3, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
         pDevice->SetSamplerState(3, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);

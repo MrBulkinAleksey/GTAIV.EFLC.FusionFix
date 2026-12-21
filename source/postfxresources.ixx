@@ -19,6 +19,7 @@ module;
 #include <vector>
 #include <unordered_map>
 #include "FusionLog.hpp"
+#include "renderer/reflection_targets.hpp"
 
 export module postfxresources;
 
@@ -1213,7 +1214,7 @@ public:
     // SSRStepPixels: pixels of a ray on the march's target per step, 2 by default.
     float fSSRStepPixels = 2.0f;
     // SSRMarchFullDepth (graphics menu, Debug): the march steps through the full size
-    // depth instead of SSRMarchDepthTex, to compare the two.
+    // depth instead of the half-size depth target, to compare the two.
     static bool SSRMarchFullDepth() { static auto p = FusionFixSettings.GetRef("PREF_SSR_FULL_DEPTH"); return p && p->get() != 0; }
     float fSSRDistanceFade = 0.0f;
     float fSSRFallback = 0.8f;
@@ -1232,52 +1233,54 @@ public:
         const float units = 10.0f * (std::max)(fGameReflectionScale, kSceneReflectionFloor);
         return (std::min)(fSSRVehicleUnits / units, 1.0f);
     }
-    rage::grcRenderTargetPC* SSRDenoisedTex = nullptr;
-    IDirect3DSurface9* SSRDenoisedSurf = nullptr;
-    bool bSSRDenoised = false;
-    // The same pair at half the resolution, for the Half quality setting; deferred_lighting
-    // reads it with bilinear filtering. Both pairs are kept, so switching needs no reset.
-    rage::grcRenderTargetPC* SSRHalfTex = nullptr;
-    IDirect3DSurface9* SSRHalfSurf = nullptr;
-    rage::grcRenderTargetPC* SSRHalfDenoisedTex = nullptr;
-    IDirect3DSurface9* SSRHalfDenoisedSurf = nullptr;
-    // The passes of SSR before its result (technique SSR in SSR.fx), at full [0] and half [1]
-    // resolution: the reflections the march found, colour and confidence in half floats as
-    // SSRTex holds them, and what fills in the misses.
-    rage::grcRenderTargetPC* SSRTraceTex[2] = {};
-    IDirect3DSurface9* SSRTraceSurf[2] = {};
-    rage::grcRenderTargetPC* SSRFallbackTex[2] = {};
-    IDirect3DSurface9* SSRFallbackSurf[2] = {};
-    // The other target of the fill's cascade (SSRSpread_PS), which takes turns with SSRFallbackTex.
-    rage::grcRenderTargetPC* SSRSpreadTex[2] = {};
-    IDirect3DSurface9* SSRSpreadSurf[2] = {};
-    // How far the march's rays went (SSRTrace_PS's second target), for the accumulation to take
-    // the history where the reflected image was; only while accumulating. 64 bits like the trace
-    // target it is drawn with.
-    rage::grcRenderTargetPC* SSRHitDistTex[2] = {};
-    IDirect3DSurface9* SSRHitDistSurf[2] = {};
-    // View depth at half the full size, the nearest of each 2x2 pixels (MarchDepth_PS), which the
-    // march steps through at either SSR size; R32F.
-    rage::grcRenderTargetPC* SSRMarchDepthTex = nullptr;
-    IDirect3DSurface9* SSRMarchDepthSurf = nullptr;
-    // Accumulation over frames (SSRTemporal_PS in SSR.fx): each frame blends the smoothed
-    // result with the previous accumulation into the other target of a pair, one pair per
-    // resolution. SSRTemporal is the share of the history kept, 0 turns
-    // it off. The history is taken where the reflected image was last frame.
-    // The pair is why lighting must get the result only once SSR is done, see BindSSRTexture.
-    rage::grcRenderTargetPC* SSRAccumTex[2][2] = {}; // [half][ping-pong]
-    IDirect3DSurface9* SSRAccumSurf[2][2] = {};
-    int nSSRAccumIndex = 0;
-    uint32_t nSSRAccumFrame = 0;    // FrameHistory::Frame() of SSRAccumTex[..][nSSRAccumIndex], 0 if none
-    bool bSSRAccumHalf = false;
+    using ReflectionLayout = RenderScene::ReflectionTargets;
+    struct ReflectionWork
+    {
+        struct Target
+        {
+            IDirect3DTexture9* texture = nullptr;
+            IDirect3DSurface9* surface = nullptr;
+            void Release()
+            {
+                SAFE_RELEASE(surface);
+                SAFE_RELEASE(texture);
+            }
+        };
+        ReflectionLayout layout;
+        Target targets[ReflectionLayout::Count]{};
+        DWORD failedAt = 0;
+        uint32_t guideFrame = 0;
+        uint32_t historyFrame = 0;
+        int historyIndex = 0;
+
+        void Release()
+        {
+            for (auto& target : targets) target.Release();
+            layout = {};
+            failedAt = guideFrame = historyFrame = 0;
+            historyIndex = 0;
+        }
+        IDirect3DTexture9* Guide(uint32_t frame) const
+        {
+            if (!guideFrame || frame != guideFrame) return nullptr;
+            return targets[layout.Half() ? ReflectionLayout::Trace : ReflectionLayout::HalfGuide].texture;
+        }
+        uint64_t Bytes() const
+        {
+            uint64_t bytes = 0;
+            for (int i = 0; i < ReflectionLayout::Count; ++i)
+                if (targets[i].texture) bytes += layout.Bytes(ReflectionLayout::Slot(i));
+            return bytes;
+        }
+    } reflectionWork;
     float fSSRTemporalBlend = 0.85f;
-    // What deferred_lighting gets this frame: one of the textures above.
+    // Borrowed by deferred lighting until the next reflection pass or reset.
     IDirect3DTexture9* SSRResult = nullptr;
     IDirect3DTexture9* SSRDebugTex = nullptr;
     DWORD debugTargetRetryStart = 0;
     IDirect3DSurface9* SSRDebugSurf = nullptr;
     bool bSSRDebugValid = false;
-    bool bSSRTraceHalfValid = false; // SSRTraceTex[1] holds this frame's raw half-res SSR trace for DXR ray skipping
+
 
     // Car glass reflections (shaders/patches/vehicle_glass_reflections.patch). Glass is drawn
     // after lighting. Its replay gives paint rays a separate colour and depth history. The
@@ -1314,7 +1317,8 @@ public:
 
     // 1x1 transparent black for s3 when there is no SSR target. An empty sampler reads alpha
     // 1, which deferred_lighting would take as a full strength black reflection with its
-    // horizon fade lifted. Managed, so it survives device resets.
+    // horizon fade lifted. DXR also needs this zero-confidence sample
+    // when the screen-space ray pass has no trace texture.
     IDirect3DTexture9* TransparentTexture = nullptr;
     IDirect3DTexture9* TransparentTex()
     {
@@ -1335,6 +1339,21 @@ public:
                     TransparentTexture->Release();
                     TransparentTexture = nullptr;
                 }
+            }
+        }
+        // D3D9Ex may reject managed textures. A single cleared texel is
+        // enough for every UV, including the DXR-only resolve.
+        if (!TransparentTexture)
+        {
+            auto* device = RealDevice(rage::grcDevice::GetD3DDevice());
+            IDirect3DSurface9* surface = nullptr;
+            if (device && SUCCEEDED(device->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+                D3DPOOL_DEFAULT, &TransparentTexture, nullptr)) && TransparentTexture)
+            {
+                if (FAILED(TransparentTexture->GetSurfaceLevel(0, &surface)) || !surface ||
+                    FAILED(device->ColorFill(surface, nullptr, 0)))
+                    SAFE_RELEASE(TransparentTexture);
+                SAFE_RELEASE(surface);
             }
         }
         return TransparentTexture;
@@ -2064,6 +2083,7 @@ public:
 
     void ReleaseTextures()
     {
+        SAFE_RELEASE(TransparentTexture);
         // NormalTex = nullptr;
         DiffuseTex = nullptr;
         // SpecularTex = nullptr;
