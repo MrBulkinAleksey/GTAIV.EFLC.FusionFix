@@ -283,9 +283,10 @@ void ShadowMotion(uint3 id : SV_DispatchThreadID)
     float2 now = 0.0;
     [branch] if (z < 1.0) now = LightingSample(p,max(litScene[p].rgb,0.0),z);
     currentLighting[p] = now;
+    [branch] if (!WritesPreparedMotion(true,features)) return;
     const float2 mv = velocity[p];
     float2 corrected = mv;
-    [branch] if ((features & InputLightingHistory) && now.y > ShadowMinInverseDepth)
+    [branch] if (now.y > ShadowMinInverseDepth)
         corrected = ShadowVelocity(p,now,mv);
     motionOut[p] = all(isfinite(corrected)) ? clamp(corrected,-1.0,1.0) : 0.0;
 #else

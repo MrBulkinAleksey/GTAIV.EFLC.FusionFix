@@ -2041,6 +2041,19 @@ TEST(interpolation_tracks_only_matching_moving_dark_edges)
     CHECK(ShadowEdgeWeight(0.f,0.2f,0.2f,0.f) == 0.f); // highlight
 }
 
+TEST(shadow_history_seeding_preserves_the_original_motion_resource)
+{
+    using namespace UpscaleInput;
+    const auto seed = LightingFeatures(true,false,true,false);
+    const auto track = LightingFeatures(true,false,true,true);
+    CHECK((seed & OutputLighting) != 0);
+    CHECK(!WritesPreparedMotion(true,seed));
+    CHECK(!WritesPreparedMotion(true,seed | InputTransparency));
+    CHECK(WritesPreparedMotion(true,track));
+    CHECK(WritesPreparedMotion(false,seed));
+    CHECK(WritesPreparedMotion(false,0u));
+}
+
 TEST(upscale_highlights_follow_the_lit_scene_without_requiring_history)
 {
     using namespace UpscaleInput;

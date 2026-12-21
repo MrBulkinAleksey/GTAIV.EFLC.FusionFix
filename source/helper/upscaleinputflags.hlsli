@@ -32,6 +32,13 @@ INPUT_SHARED INPUT_UINT LightingFeatures(bool litSceneAvailable, bool gatherAlph
     return InputLighting | OutputLighting | (reuse ? InputLightingHistory : 0u);
 }
 
+// A dedicated shadow pass without a matching previous light field
+// only seeds history. Generation can still read the host's motion SRV.
+INPUT_SHARED bool WritesPreparedMotion(bool shadowOnly, INPUT_UINT features)
+{
+    return !shadowOnly || (features & InputLightingHistory) != 0u;
+}
+
 // Motion has already been applied in current raster units. The previous
 // raster offset includes the source pixel origin as well as jitter.
 INPUT_SHARED float LightingHistoryPixel(float position, float previousScale, float previousOffset)

@@ -386,7 +386,7 @@ public:
             lastHeight = frame.height;
             lastRasterOffsetX = frame.rasterOffsetX;
             lastRasterOffsetY = frame.rasterOffsetY;
-            frame.motion = motion.Get();
+            frame.motion = WritesPreparedMotion(shadowOnly,features) ? motion.Get() : nullptr;
             frame.mask = reactive.Get();
             frame.composition = composition.Get();
             RenderScene::DX12::TransitionCompute(cmd, true, current, frame.motion, frame.mask, frame.composition);
