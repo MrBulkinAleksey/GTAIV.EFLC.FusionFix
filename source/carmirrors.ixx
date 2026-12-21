@@ -20,6 +20,7 @@ import firstperson;
 import coronas;
 import entityclass;
 import renderskip;
+import postfxstate;
 
 // Real reflections in the player car's mirrors, from the driver's seat in first person (Car Mirrors in the menu).
 // The game has planar mirrors for interiors (bathrooms): each frame CE 0xB59DD0 asks 0xA0F820 for the nearest
@@ -1105,80 +1106,63 @@ namespace CarMirrors
     // hides them behind what it drew.
     static IDirect3DTexture9* farDepth = nullptr;
 
-    static void BindFarDepth()
+    static IDirect3DTexture9* FarDepthTexture(IDirect3DDevice9* real)
     {
-        auto device = rage::grcDevice::GetD3DDevice();
-        if (!device)
-            return;
-        if (!farDepth)
+        if (farDepth)
+            return farDepth;
+        IDirect3DTexture9* texture = nullptr;
+        if (FAILED(real->CreateTexture(1, 1, 1, 0, D3DFMT_R32F, D3DPOOL_MANAGED, &texture, nullptr)) || !texture)
+            return nullptr;
+        D3DLOCKED_RECT locked{};
+        if (SUCCEEDED(texture->LockRect(0, &locked, nullptr, 0)))
         {
-            if (FAILED(RageDirect3DDevice9::RealDevice(device)->CreateTexture(1, 1, 1, 0, D3DFMT_R32F, D3DPOOL_MANAGED, &farDepth, nullptr)) || !farDepth)
+            *static_cast<float*>(locked.pBits) = 1e6f;
+            if (SUCCEEDED(texture->UnlockRect(0)))
             {
-                farDepth = nullptr;
-                return;
-            }
-            D3DLOCKED_RECT locked{};
-            if (SUCCEEDED(farDepth->LockRect(0, &locked, nullptr, 0)))
-            {
-                *static_cast<float*>(locked.pBits) = 1e6f;
-                farDepth->UnlockRect(0);
+                farDepth = texture;
+                return farDepth;
             }
         }
-        RageDirect3DDevice9::SetTextureBoth(device, D3DVERTEXTEXTURESAMPLER0, farDepth);
+        texture->Release();
+        return nullptr;
     }
 
-    // The coronas are added to what is drawn (the corona technique's blend: one and one). In the mirror's pass they
-    // came out opaque, their quads' black corners over the reflection: the city's far lights made a black band with
-    // dots along the horizon. The blend is set on the device right before each batch and put back after the coronas.
-    // The depth test of the technique's second pass went the same way (headlights through the car's inside and through
-    // other cars in the mirror): on, less or equal, no depth written, likewise.
-    static constexpr D3DRENDERSTATETYPE CoronaStates[] = { D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP,
-                                                           D3DRS_ZENABLE, D3DRS_ZFUNC, D3DRS_ZWRITEENABLE };
-    static constexpr DWORD CoronaValues[] = { TRUE, D3DBLEND_ONE, D3DBLEND_ONE, D3DBLENDOP_ADD, D3DZB_TRUE, D3DCMP_LESSEQUAL, FALSE };
-    static DWORD coronaSavedStates[std::size(CoronaStates)]{};
-    static bool coronaStatesSaved = false;
-
-    static void MirrorCoronaBatch()
+    // The technique already has additive blending here. Replaying this
+    // snapshot after the game resets its blend preset would put ONE/ONE
+    // back on the device while the game expects SRCALPHA/INVSRCALPHA.
+    // On skipped reflection-map frames that reaches the next road decals.
+    static void MirrorCoronaBatch(CoronaRender::BatchEnd end)
     {
-        BindFarDepth();
         auto device = rage::grcDevice::GetD3DDevice();
         if (!device)
-            return;
+            return end();
+
+        static constexpr PostFxPass::RenderStateValue states[] = {
+            { D3DRS_ALPHABLENDENABLE, TRUE }, { D3DRS_SRCBLEND, D3DBLEND_ONE },
+            { D3DRS_DESTBLEND, D3DBLEND_ONE }, { D3DRS_BLENDOP, D3DBLENDOP_ADD },
+            { D3DRS_ZENABLE, D3DZB_TRUE }, { D3DRS_ZFUNC, D3DCMP_LESSEQUAL }, { D3DRS_ZWRITEENABLE, FALSE }
+        };
         auto real = RageDirect3DDevice9::RealDevice(device);
-        if (!coronaStatesSaved)
-        {
-            for (size_t i = 0; i < std::size(CoronaStates); ++i)
-                real->GetRenderState(CoronaStates[i], &coronaSavedStates[i]);
-            coronaStatesSaved = true;
-        }
-        for (size_t i = 0; i < std::size(CoronaStates); ++i)
-            real->SetRenderState(CoronaStates[i], CoronaValues[i]);
-    }
-
-    static void RestoreCoronaStates()
-    {
-        if (!coronaStatesSaved)
-            return;
-        coronaStatesSaved = false;
-        if (auto device = rage::grcDevice::GetD3DDevice())
-        {
-            auto real = RageDirect3DDevice9::RealDevice(device);
-            for (size_t i = 0; i < std::size(CoronaStates); ++i)
-                real->SetRenderState(CoronaStates[i], coronaSavedStates[i]);
-        }
+        PostFxPass::AppliedRenderStates batch(real, states, PostFxPass::StateScope::DirectDraw);
+        constexpr DWORD stage = D3DVERTEXTEXTURESAMPLER0;
+        auto depth = FarDepthTexture(real);
+        IDirect3DBaseTexture9* previous = nullptr;
+        if (!depth || FAILED(real->GetTexture(stage, &previous)))
+            return end();
+        RageDirect3DDevice9::SetTextureBoth(device, stage, depth);
+        end();
+        RageDirect3DDevice9::SetTextureBoth(device, stage, previous);
+        if (previous) previous->Release();
     }
 
     static void __cdecl MirrorCoronasDraw(uint32_t)
     {
         inMirrorCoronas = true;
-        CoronaRender::pBeforeDraw = &MirrorCoronaBatch;
-        CoronaRender::bOtherView = true;
+        CoronaRender::pOtherBatch = &MirrorCoronaBatch;
         reinterpret_cast<void (__cdecl*)()>(coronaFunction)();
         if (coronaSprites)
             reinterpret_cast<void (__cdecl*)()>(coronaSprites)();
-        CoronaRender::bOtherView = false;
-        CoronaRender::pBeforeDraw = nullptr;
-        RestoreCoronaStates();
+        CoronaRender::pOtherBatch = nullptr;
         inMirrorCoronas = false;
         ++coronaDraws;
     }
@@ -1275,7 +1259,7 @@ namespace CarMirrors
         ++mirrorCoronaFrames;
     }
 
-    // Render thread, the mirror's pass (CoronaRender::bOtherView)
+    // Render thread, the mirror's pass (CoronaRender::pOtherBatch)
     static bool MirrorCoronaRange(uint32_t buffer, int32_t& first, int32_t& count)
     {
         first = mirrorCoronaFirst[buffer & 3];

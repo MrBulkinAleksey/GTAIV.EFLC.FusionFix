@@ -234,9 +234,10 @@ namespace CoronaRender
     struct Vertex { float x, y, z, nx, ny, nz; uint32_t colour; float u, v; };
     static_assert(sizeof(Vertex) == 0x24);
 
-    // Run before each batch is drawn, the technique set: a pass from another view puts its own depth for the
-    // coronas' visibility test in (carmirrors.ixx)
-    export void (*pBeforeDraw)() = nullptr;
+    // The other view can override device state around End. Release its
+    // overrides before Finish and the game's own blend and depth resets.
+    export using BatchEnd = void (__cdecl*)();
+    export void (*pOtherBatch)(BatchEnd) = nullptr;
     // The main list is already animated and double-buffered by the game.
     // Return its siren indices in draw order, before camera culling for DXR.
     export void (*pSirenIndices)(const uint8_t*, int32_t, std::vector<uint32_t>&) = nullptr;
@@ -244,7 +245,6 @@ namespace CoronaRender
     // A pass from another view than the game camera's, near it (a car's mirror, its reflected camera within half a metre
     // of the eye and looking back): none left out as behind or outside the view, which took the main view's. Counted:
     // the coronas listed, those behind the game camera, those drawn (carmirrors.ixx's log)
-    export bool bOtherView = false;
     export uint32_t nOtherListed = 0, nOtherBehind = 0, nOtherDrawn = 0;
     // For a pass from another view: the part of the list made for it (carmirrors.ixx puts the coronas its mirror sees
     // after the game camera's), by the list's buffer; false draws none. Unset, the whole list.
@@ -319,7 +319,7 @@ namespace CoronaRender
     void(__cdecl* SetTexture)(void*) = nullptr;
     void(__cdecl* SetTechnique)(int, int) = nullptr;
     void(__cdecl* Begin)(int primitive, int vertices) = nullptr;
-    void(__cdecl* End)() = nullptr;
+    BatchEnd End = nullptr;
     void(__cdecl* Finish)() = nullptr;
     void(__cdecl* SetFinal)(float) = nullptr;
     float* pReflectSize = nullptr;
@@ -416,6 +416,8 @@ namespace CoronaRender
         uint32_t buffer = *pBufferIndex;
         int32_t first = 0;
         int32_t count = pCounts[buffer];
+        const auto otherBatch = pOtherBatch;
+        const bool bOtherView = otherBatch != nullptr;
         if (bOtherView && pOtherRange)
         {
             int32_t otherCount = 0;
@@ -712,10 +714,11 @@ namespace CoronaRender
                 memcpy(v, quad, sizeof(quad));
                 *ppVertex = v + 6;
             }
-            if (pBeforeDraw)
-                pBeforeDraw();
             sirenRun = replay;
-            End();
+            if (otherBatch)
+                otherBatch(End);
+            else
+                End();
             sirenRun = false;
             first += n;
         }

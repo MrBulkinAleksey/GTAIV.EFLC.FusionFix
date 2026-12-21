@@ -250,6 +250,12 @@ For a capture with the camera inside the beam, check VS3 or VS6. Vertex b5 shoul
 
 For local contact shadows, compare a nearby lamp, the edge of a vehicle and the player under an interior filler light. Check both the single and double ray ranges while moving across the screen. The march shares the light shader's original depth and world position with the shape tests. It advances in clip space and divides by W for each depth lookup. Check the player exclusion sphere and a wall within half a metre of the light, where the ray has no usable length.
 
+## Road and wall flicker in the driver’s seat
+
+Park near (-966, 901, 13.9) facing down the street with the left mirror visible at dusk. Keep Car Mirrors on and test with ReflectionsHalfRate at 1. Leave the camera still before panning. This check also works with DXR, SSR and antialiasing off.
+
+Use repeated material_inspect samples on a patched part of the road and the base of a wall. Include even and odd scene frames. In this scene the overlays on nj02road_33, sw18_plazaglu and sw24glue should keep blend 1 5/6. A jump to 1 2/2 on alternate frames brightens them before the sun or windshield draws. Check a frame with no REFLECTION_MAP_COLOUR update as well as a frame with one. MIRROR_RT should still show additive lamp coronas with depth testing and no depth writes. Compare with ReflectionsHalfRate at 0 and restore the original value.
+
 ## Windshield at the screen edge
 
 From the driver’s seat, look across the A-pillar at a patterned facade or lettering. Turn the camera both ways so the same details enter and leave through the side window and the windshield. Compare a stationary view and a slow pan with FSR at 1920 × 1080. Repeat with SSRCarWindows off to isolate the forward glass reflection. SSR debug view 6 shows the view-angle weight in blue on participating panes. The car glass has its own screen-space trace even when the main SSR profiler row shows only resolve.
