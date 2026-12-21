@@ -75,13 +75,8 @@ uint WaterSprayMask(uint2 pixel)
     return sprayTiles[tile.y*4u+(tile.x>>2u)][tile.x & 3u];
 }
 
-float4 WaterSpray(uint2 pixel, float limit, uint mask)
+float4 WaterSpray(uint2 pixel, float limit, uint mask, float3 ray)
 {
-    if (!mask) return 0.0;
-    bool ok;
-    float3 ray = ViewRay(UnjitteredUV(float2(pixel)+0.5),ok);
-    if (!ok) return 0.0;
-    ray = normalize(ray);
     float opacity = 0.0, nearest = limit;
     uint budget = 4u;
     [loop] while (mask && budget)
@@ -111,9 +106,10 @@ float4 WaterSpray(uint2 pixel, float limit, uint mask)
             opacity += (1.0-r2)*drop.w;
         }
     }
+    if (opacity <= 0.0) return 0.0;
     float3 tint = max(0.0,ambientColor*ambientScale+sunColor*sunIntensity*saturate(sunDirection.z));
     tint *= float3(0.8,0.87,0.9);
-    if (opacity > 0.0 && (flags & FlagFog))
+    if (flags & FlagFog)
     {
         float4 air = FogAt(pixel,nearest);
         tint = tint*air.a+air.rgb;
@@ -219,10 +215,14 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         {
             const float3 litWater = max(0.0, source.rgb + ResolveWater(id.xy,guide));
             float4 air = float4(0,0,0,1);
-            float reach = 0.0;
-            if ((flags & FlagFog) || sprayMask) reach = length(WaterRelative(id.xy,guide.z));
-            if (flags & FlagFog) air = FogAt(id.xy,reach);
-            float4 spray = WaterSpray(id.xy,reach,sprayMask);
+            float4 spray = 0.0;
+            if ((flags & FlagFog) || sprayMask)
+            {
+                const float3 waterPos = WaterRelative(id.xy,guide.z);
+                const float reach = length(waterPos);
+                if (flags & FlagFog) air = FogAt(id.xy,reach);
+                if (sprayMask && reach > 0.0) spray = WaterSpray(id.xy,reach,sprayMask,waterPos/reach);
+            }
             litComposite[id.xy] = float4(lerp(litWater * air.a + air.rgb,spray.rgb,spray.a), source.a);
             return;
         }
@@ -248,25 +248,31 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float reach = valid ? length(relativePos) : 96.0;
     float3 front = source.rgb;
     bool optical = false;
-    [branch] if (optics)
+    float4 spray = 0.0;
+    [branch] if (optics || sprayMask)
     {
+        // Optics and spray share the primary ray. Only sky pixels or
+        // degenerate depths need a separate unprojection.
         float opticalReach = valid ? reach : farClip;
-        float3 opticalDir = relativePos/max(0.01,opticalReach);
-        bool opticalValid = valid && depth > 0.01;
-        if (!valid && (passOptions.w & HasMedia))
+        const bool surfaceRay = valid && depth > 0.01;
+        const bool opticalCandidate = surfaceRay || (!valid && (passOptions.w & HasMedia));
+        float3 direction = 0.0;
+        bool rayValid = surfaceRay;
+        if (surfaceRay) direction = relativePos/max(0.01,reach);
+        else if (opticalCandidate || sprayMask)
         {
-            float3 ray = ViewRay(UnjitteredUV(float2(pixel)+0.5),opticalValid);
-            if (opticalValid) opticalDir = normalize(ray);
+            float3 ray = ViewRay(UnjitteredUV(float2(pixel)+0.5),rayValid);
+            if (rayValid) direction = normalize(ray);
         }
-        if (opticalValid)
+        if (optics && opticalCandidate && rayValid)
         {
             float3 mirrorLight;
-            optical = OpticalPrimary(id.xy,mirrorTile,opticalDir,opticalReach,mirrorLight);
+            optical = OpticalPrimary(id.xy,mirrorTile,direction,opticalReach,mirrorLight);
             if (optical)
             {
                 RayDesc camera;
                 camera.Origin = EyePosition();
-                camera.Direction = opticalDir;
+                camera.Direction = direction;
                 camera.TMin = nearClip;
                 camera.TMax = opticalReach;
                 front = mirrorLight * PaneTransmission(camera,camera.TMax,PaneMask);
@@ -276,10 +282,11 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 if (historyOwner) lightingSurface[home] = 0.0;
             }
         }
+        if (sprayMask && rayValid)
+            spray = WaterSpray(id.xy,(valid || optical) ? reach : 50.0,sprayMask,direction);
     }
     float4 fog = float4(0,0,0,1);
     if (flags & FlagFog) fog = FogAt(id.xy,reach);
-    float4 spray = WaterSpray(id.xy,(valid || optical) ? reach : 50.0,sprayMask);
     const float rise = relativePos.z + waterBounce.z;
     const bool nearWater = waterBounce.w > 0.0 && reach < 24.0 && rise > 0.025 && rise < 2.4;
     if (optical || !valid || (!surface && !nearWater) || depth <= 0.01 || depth > 100.0)
