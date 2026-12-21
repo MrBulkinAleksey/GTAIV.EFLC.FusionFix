@@ -2768,6 +2768,7 @@ TEST(environment_hit_reuse_requires_history_and_nearby_capture)
     CHECK(Guides::CanReuseEnvironmentHits(flags,0,eye,capture));
     CHECK(Guides::CanReuseEnvironmentHits(flags,6,eye,capture));
     CHECK(!Guides::CanReuseEnvironmentHits(flags,7,eye,capture));
+    CHECK(Guides::CanReuseEnvironmentHits(flags,8,eye,capture));
     CHECK(!Guides::CanReuseEnvironmentHits(F::Reflections,0,eye,capture));
     capture[0] += 0.1f;
     CHECK(!Guides::CanReuseEnvironmentHits(flags,0,eye,capture));

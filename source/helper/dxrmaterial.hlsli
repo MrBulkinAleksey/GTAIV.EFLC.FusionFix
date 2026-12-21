@@ -704,7 +704,7 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
     bend = false;
 #endif
     float nearestPane = min(24.0,ray.TMax);
-    bool panes = bend && !coarse && !debugView && budgetPressure < 0.5 && nearestPane > ray.TMin;
+    bool panes = bend && !coarse && (!debugView || debugView == 8u) && budgetPressure < 0.5 && nearestPane > ray.TMin;
     [branch] if (panes)
     {
         RayDesc segment = ray;

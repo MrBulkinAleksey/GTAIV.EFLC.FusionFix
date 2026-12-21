@@ -552,7 +552,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // Temporal has consumed the displacement. Read it only for surface
     // motion, lens radiance or inspection, then export one final value.
     float4 displacement = 0.0;
-    [branch] if ((!miss && (project || overlay)) || debugView == 6u || debugView == 7u)
+    [branch] if ((!miss && (project || overlay)) || debugView == 6u || debugView == 7u || debugView == 8u)
         displacement = reflectionMotion[coord];
     if (enhanced && !exported)
     {
@@ -561,7 +561,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             motion = UpscalerReflectionMotion(coord, guide.z, guide.w, normal, displacement);
         reflectionMotion[coord] = motion;
     }
-    if (debugView == 7u)
+    if (debugView == 7u || debugView == 8u)
     {
         outputReflection[coord] = float4(displacement.w < 0.0 ? 0.0 : displacement.xyz, depthC);
         return;

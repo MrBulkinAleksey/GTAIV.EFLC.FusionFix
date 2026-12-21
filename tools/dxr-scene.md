@@ -154,7 +154,7 @@ Compare `[DEBUG] RayTracingStagedScan = 1` (default) with 0 under the same setti
 
 ## Controls and verification
 
-Use the graphics menu to enable individual effects. Ctrl+Shift+F1 cycles reflection diagnostics, Ctrl+Shift+F2 returns to normal and Ctrl+Shift+F4 opens the editor. The same channels are available through `python3 tools/dxr_editor.py view` with `off`, `albedo`, `normals`, `surface`, `textures`, `families`, `sources` or `lenses`.
+Use the graphics menu to enable individual effects. Ctrl+Shift+F1 cycles reflection diagnostics, Ctrl+Shift+F2 returns to normal and Ctrl+Shift+F4 opens the editor. The same channels are available through `python3 tools/dxr_editor.py view` with `off`, `albedo`, `normals`, `surface`, `textures`, `families`, `sources`, `lenses` or `layers`.
 
 - Hold weather, resolution and camera position fixed. Capture the host frame with DXR off, then try reflections alone, sun shadows alone, local shadows alone and the combined configuration.
 - Move past a parked car, wet pavement, railings and a shop window. Check edges in motion, missing geometry, the 35–45 m transition, screen exits, camera cuts and changes to render resolution. Repeat with SSR disabled and with direct dispatch.
@@ -190,6 +190,27 @@ In lens view the helper collects channel masks and peak pixels on the first fram
 For isolated channels the log also gives the native value, approximate peak radiance and a render pixel before glass and SSR resolve. Coordinates above 4095 are omitted. The material inspector reports `lens replays` for the whole frame. These are native vehicle draws added to the SSR history after the fog copy, with depth writes disabled.
 
 Compare a close reflection of a stationary brake light, traffic signal or siren during a slow pan. A short screen hit uses the same replay correction as a fully visible traced endpoint. The environment map and a scene without the pre-fog texture keep the full emitted light. Repeat with sorted and direct reflection tracing.
+
+## Reflection layers
+
+Use `python3 tools/dxr_editor.py view layers` to identify the nearest contributing layer on the main reflection ray. Restore normal rendering with `view off`. Keep the camera still while comparing a suspect patch against the surrounding surface. This view reports the first layer even when it transmits light from behind it. It does not measure the brightness of that layer.
+
+| Colour | Nearest layer |
+| --- | --- |
+| Magenta | Particle or distant light billboard |
+| Orange | Emissive surface or lamp aperture |
+| Cyan | Vehicle glass with reflection or tint |
+| Red | Vehicle geometry with an owner |
+| Green | Foliage |
+| Yellow | Other moving geometry |
+| Grey | Other solid surface |
+| Violet | Short screen intersection on the DXR ray |
+| Dark green | Distant environment hit |
+| Dark navy | Sky fallback |
+| Blue | SSR |
+| Black | No fresh traced sample |
+
+The colours refer to the main reflection buffer. Separately traced window reflections are outside this diagnostic. SSR and DXR colours can mix at resolve boundaries.
 
 ## Exterior reflection sources
 

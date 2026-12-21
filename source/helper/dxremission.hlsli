@@ -518,12 +518,12 @@ uint2 LocalSpriteCandidates(RayDesc ray, float limit)
     return mask;
 }
 
-SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, bool camera, float4 haze)
+SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, float4 haze)
 {
     SpriteStack stack = (SpriteStack)0;
     stack.first.t = stack.second.t = stack.tailDepth = NoSprite;
     stack.transmission = 1.0;
-    if ((debugView && debugView != 6u) || (!particleCount && !distantCount)) return stack;
+    if ((debugView && debugView != 6u && debugView != 8u) || (!particleCount && !distantCount)) return stack;
     uint localCount = min(particleCount,64u);
     bool grouped = particleCount > 8u && particleCount <= 64u && !(disabledOptimizations & DisableEmptySegments);
     uint2 candidates = 0u;
@@ -551,7 +551,6 @@ SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, bool 
     {
         int sector = int(floor(atan2(ray.Direction.y,ray.Direction.x)*10.18591636));
         uint4 mask = farSectors[(sector+64)&63];
-        if (camera) mask &= ~secondaryDistant;
         float limit = solidDistance >= ray.TMax ? 500.0 : min(500.0,solidDistance+0.5);
         [loop] for (uint k = 0; k < 4; ++k)
         {
@@ -569,17 +568,14 @@ SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, bool 
 }
 
 float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission,
-    uint coverOwner, uint paneMask, bool mainReflection, bool skipLampSpheres,
-    bool diffuseOnly, out float3 cosineOnly, float4 haze)
+    uint coverOwner, uint paneMask, bool mainReflection, float4 haze, out float spriteDistance)
 {
-    cosineOnly = 0.0;
     dynamicEmission = 0u;
     firstDistance = -1.0;
-    float4 aperture = 0.0;
-    if (!skipLampSpheres && !diffuseOnly) aperture = TraceAperture(ray,solidDistance,dynamicEmission);
+    float4 aperture = TraceAperture(ray,solidDistance,dynamicEmission);
     bool lamp = aperture.w > 0.0;
     uint animated;
-    EmissionHits hits = GatherEmission(ray,lamp ? aperture.w : solidDistance,animated,diffuseOnly,
+    EmissionHits hits = GatherEmission(ray,lamp ? aperture.w : solidDistance,animated,false,
         lamp ? 0u : coverOwner,mainReflection);
     if (animated) dynamicEmission = MergeEmissionTag(dynamicEmission,animated);
     if (debugView == 7u)
@@ -593,13 +589,11 @@ float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance
     float blocker = aperture.w > 0.0 ? aperture.w : NoSprite;
     [unroll] for (uint i=0u; i<4u; ++i)
         if (i < hits.count && hits.layers[i].a == 0.0) blocker = min(blocker,hits.depths[i]);
-    // Mesh radiance participates in diffuse transport. Billboard glows and
-    // analytic light proxies represent a visible source only on glossy rays.
-    SpriteStack sprites = (SpriteStack)0;
-    sprites.first.t = NoSprite;
     // A distant proxy outside the inset range must not enter the sprite tail.
     if (haze.a >= 0.0) blocker = min(blocker,ray.TMax);
-    if (!diffuseOnly) sprites = GatherSprites(ray,solidDistance,blocker,skipLampSpheres,haze);
+    SpriteStack sprites = GatherSprites(ray,solidDistance,blocker,haze);
+    // A mesh wins equal-depth ties in the merge below.
+    spriteDistance = hits.count && hits.depths[0] <= sprites.first.t ? NoSprite : sprites.first.t;
     if (sprites.tag) dynamicEmission = sprites.tag;
     if (!sprites.tag)
     {
@@ -612,11 +606,6 @@ float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance
         if (hits.layers[0].a == 0.0 || (hits.count == 1u && aperture.w <= 0.0))
         {
             firstDistance = hits.depths[0];
-            if (diffuseOnly && !EmitterOverlap(firstDistance,EmitterReach))
-            {
-                cosineOnly = hits.layers[0].rgb;
-                return float4(0,0,0,hits.layers[0].a);
-            }
             return InsetEmission(hits.layers[0],firstDistance,ray.TMax,haze);
         }
     }
@@ -656,12 +645,7 @@ float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance
         }
         if (firstDistance < 0.0) firstDistance = t;
         else if (paneMask && t > lastT) tint *= BetweenEmitters(ray,lastT,t,paneMask);
-        float3 rgb = result.a * tint * layer.rgb;
-        if (diffuseOnly && !EmitterOverlap(t,EmitterReach))
-        {
-            cosineOnly += rgb;
-        }
-        else result.rgb += rgb;
+        result.rgb += result.a * tint * layer.rgb;
         result.a *= layer.a;
         lastT = t;
     }
@@ -669,10 +653,9 @@ float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance
 }
 
 float4 ReflectionEmission(RayDesc ray, float solidDistance, out float firstDistance, out uint dynamicEmission,
-    uint coverOwner, uint paneMask, bool mainReflection = false, bool skipLampSpheres = false,
-    float4 haze = float4(0,0,0,-1))
+    uint coverOwner, uint paneMask, float4 haze = float4(0,0,0,-1))
 {
-    float3 unused;
+    float spriteDistance;
     return SurfaceEmission(ray,solidDistance,firstDistance,dynamicEmission,coverOwner,paneMask,
-        mainReflection,skipLampSpheres,false,unused,haze);
+        false,haze,spriteDistance);
 }

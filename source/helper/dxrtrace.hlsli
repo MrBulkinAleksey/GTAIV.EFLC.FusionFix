@@ -308,7 +308,7 @@ bool OpticalPrimary(uint2 pixel, bool mirrorTile, float3 direction, inout float 
     float source;
     uint tag;
     const uint mask = PaneMask;
-    float4 emission = ReflectionEmission(ray,distanceHit,source,tag,EmitterCoverOwner(hit),mask,false,false,haze);
+    float4 emission = ReflectionEmission(ray,distanceHit,source,tag,EmitterCoverOwner(hit),mask,haze);
     float3 background = 0.0;
     [branch] if (emission.a > 0.0)
     {
@@ -558,7 +558,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         bool mappedHit = false;
         ScreenHit screen;
         bool mainSearch = !(flags & FlagHasSsrMask);
-        [branch] if (!debugView && dist < (mainSearch ? 35.0 : 20.0) && rough < 0.35 &&
+        [branch] if ((!debugView || debugView == 8u) && dist < (mainSearch ? 35.0 : 20.0) && rough < 0.35 &&
             (mainSearch || budgetPressure < 0.75))
         {
             float reach = mainSearch ? lerp(6.0,3.0,budgetPressure) : 2.0;
@@ -678,7 +678,9 @@ void FinishReflection(ReflectionJob job)
         }
         float emissionDistance;
         const float backgroundDistance = hitDist > 0.0 ? hitDist : ray.TMax;
-        const float4 emission = ReflectionEmission(ray,backgroundDistance,emissionDistance,dynamicEmission,EmitterCoverOwner(hit),ThinPaneMask,true);
+        float spriteDistance;
+        const float4 emission = SurfaceEmission(ray,backgroundDistance,emissionDistance,dynamicEmission,
+            EmitterCoverOwner(hit),ThinPaneMask,true,float4(0,0,0,-1),spriteDistance);
         if ((passOptions.w & CaptureLensReport) && dynamicEmission >= FirstControlTag && dynamicEmission < FirstBandTag)
         {
             const uint key = dynamicEmission - FirstControlTag;
@@ -697,7 +699,8 @@ void FinishReflection(ReflectionJob job)
             emissionDistance = -1.0;
             dynamicEmission = 0u;
         }
-        const bool combineEmission = (!debugView || debugView == 6u) && emissionDistance >= 0.0;
+        const bool showLayers = !debugView || debugView == 6u || debugView == 8u;
+        const bool combineEmission = showLayers && emissionDistance >= 0.0;
         const bool openSky = combineEmission && hitDist < 0.0 && emission.a > 0.0;
         if (combineEmission && EmissionHidesSurface(emissionDistance,hitDist,emission.a))
             movingHit = false;
@@ -738,7 +741,8 @@ void FinishReflection(ReflectionJob job)
             radiance *= emission.a;
             sharp *= emission.a;
         }
-        if ((hitDist > 0.0 || paint) && (!debugView || debugView == 6u))
+        float paneDistance = 0.0;
+        if ((hitDist > 0.0 || paint) && showLayers)
         {
             VehiclePane pane;
             float3 sourceTint;
@@ -750,6 +754,8 @@ void FinishReflection(ReflectionJob job)
             const float motionThreshold = dynamicEmission ? 1.0 : (hitDist < 0.0 ? PaneBounceMin : PaneMotionMin);
             float3 through = TracePaneLayers(ray,reach,
                 ThinPaneMask,paint,pane,separate ? emissionDistance : 0.0,sourceTint,true,motionThreshold);
+            if (debugView == 8u && pane.t > 0.0 && (pane.weight > PaneBounceMin || any(through < 0.999)))
+                paneDistance = pane.t;
             foregroundEmission *= separate ? sourceTint : through;
             foregroundEmission += PaneDiffuseLight(pane.diffuse,pane.t,emissionDistance,emission.a);
             sharp = sharp*through + max(0.0,foregroundEmission);
@@ -792,7 +798,27 @@ void FinishReflection(ReflectionJob job)
         }
         // Pass lens radiance or a source tag through the motion UAV. History
         // stays in scene units so the same colour/depth tests run in view 6.
-        if (debugView == 7u)
+        // The diagnostic follows the normal ray, including short screen
+        // hits and transparent layers. Use the existing motion scratch
+        // so history filtering cannot blend the class colours together.
+        [branch] if (debugView == 8u)
+        {
+            float3 layer;
+            if (paneDistance > 0.0 && (!combineEmission || paneDistance < emissionDistance))
+                layer = float3(0,1,1);
+            else if (combineEmission)
+                layer = spriteDistance == emissionDistance ? float3(1,0,1) : float3(1,0.5,0);
+            else if (solid)
+                layer = hit.foliage ? float3(0,1,0) : hit.vehicleOwner ? float3(1,0,0) :
+                    hit.dynamic ? float3(1,1,0) : float3(0.35,0.35,0.35);
+            else if (job.options & JobScreen)
+                layer = float3(0.5,0.2,1);
+            else if (mappedHit && remote > 0.0)
+                layer = float3(0.1,0.55,0.2);
+            else layer = float3(0.05,0.08,0.25);
+            motion = float4(layer,0);
+        }
+        else if (debugView == 7u)
             motion = float4(emission.rgb, 0);
         else if (debugView == 6u)
             motion = float4(dynamicEmission ? 1 : 0, 0,

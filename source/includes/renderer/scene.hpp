@@ -9,7 +9,7 @@ namespace RenderScene
 {
     constexpr uint32_t Magic = 0x46525441; // FRTA
     constexpr uint32_t Version = 51;
-    constexpr uint32_t ReflectionViewCount = 8; // normal output and seven diagnostics
+    constexpr uint32_t ReflectionViewCount = 9; // normal output and eight diagnostics
 
     // Retain indexed streams for optional CPU refinement and GPU page feedback.
     // Producers change the scene epoch on a toggle so a warm BLAS is never
@@ -600,7 +600,7 @@ namespace RenderScene
         static constexpr bool CanReuseEnvironmentHits(uint32_t flags, uint32_t debugView,
             const float* eye, const float* environment)
         {
-            if (!(flags & ReflectionFlags::HistoryValid) || (debugView && debugView != 6u) ||
+            if (!(flags & ReflectionFlags::HistoryValid) || (debugView && debugView != 6u && debugView != 8u) ||
                 !(environment[3] > 0.f)) return false;
             const float x = eye[0] - environment[0], y = eye[1] - environment[1], z = eye[2] - environment[2];
             return x*x + y*y + z*z <= 1.f;
