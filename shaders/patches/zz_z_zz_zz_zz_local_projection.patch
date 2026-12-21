@@ -1,0 +1,1486 @@
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS6.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS6.asm
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS6.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS6.asm
+@@ -103,5 +103,6 @@
+     mul r0.z, r0.z, r1.y
++    mov r31.w, r1.y // receiver depth for contact shadows
+     mad r1.xyz, v0, -r0.z, c2.y
+-    mad r3.xyz, v0, -r0.z, c15
+-    add r3.xyz, -r3, c66
++    mad r31.xyz, v0, -r0.z, c15 // receiver before shadow bias
++    add r3.xyz, -r31, c66
+     nrm r4.xyz, r1
+@@ -221,4 +222,4 @@
+     // --- while they are on); the depth is the game's own log depth (GBufferTextureSampler3, s4 here), decoded with c209.
++    mov r13.w, r31.w
+     mov r31.w, c157.y
+-    mov r27, c204 // projection _11, _22, _31, _32
+     mov r28, c203 // projection _34, -, -, magic
+@@ -231,30 +232,10 @@
+     cmp r13.x, -r13.y, c157.y, r13.x
++    add r13.z, r13.w, -r29.z
++    cmp r13.x, r13.z, c157.y, r13.x
+     if_lt r13.x, c157.y
+-      add r13.xy, vPos, c158.z
+-      mul r13.xy, r13, c77.zw
+-      mov r13.zw, c158.w
+-      texldl r14, r13, s4
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      mov r13.w, r14.x // this pixel's linear depth
+-      if_lt r14.x, r29.z
+-        // view space position from screen uv and depth, then world space
+-        mad r15.xy, r13, c160.x, c160.y
+-        mul r15.y, r15.y, c160.y
+-        mul r15.xy, r15, r14.x
+-        rcp r15.w, r28.x
+-        mul r15.z, r14.x, r15.w
+-        mad r15.x, -r15.z, r27.z, r15.x
+-        rcp r16.x, r27.x
+-        mul r15.x, r15.x, r16.x
+-        mad r15.y, -r15.z, r27.w, r15.y
+-        rcp r16.y, r27.y
+-        mul r15.y, r15.y, r16.y
+-        mul r16.xyz, r15.x, c12
+-        mad r16.xyz, r15.y, c13, r16
+-        mad r16.xyz, r15.z, c14, r16
+-        add r16.xyz, r16, c15
+-        // towards the light, stopping short of it
+-        add r17.xyz, c66, -r16
+-        dp3 r17.w, r17, r17
++      add r17.xyz, c66, -r31
++      dp3 r17.w, r17, r17
++      // Skip the half metre excluded around the lamp before normalization.
++      mul r18.x, c158.x, c158.x
++      if_gt r17.w, r18.x
+         rsq r17.w, r17.w
+@@ -263,8 +244,22 @@
+         add r17.w, r17.w, -c158.x // stop half a metre short of the light: its own fitting shadowed it
+-        max r17.w, r17.w, c158.w
+         min r17.w, r17.w, r29.x
+-        mul r30.xyz, r17, r17.w
+-        mul r30.xyz, r30, c157.z
+-        mad r18.x, r13.w, c161.x, c161.y // start offset grows with distance, against self shadowing
+-        mad r13.xyz, r17, r18.x, r16 // where both rays start
++        // Clip x, y and w advance linearly. Start at the original
++        // pixel centre and project the direction only once per ray pair.
++        mov r27, c204
++        add r13.xy, vPos, c158.z
++        mul r13.xy, r13, c77.zw
++        mad r13.xy, r13, c160.x, c160.y
++        mul r13.y, r13.y, c160.y
++        mul r13.xy, r13, r13.w
++        mov r13.z, r13.w
++        dp3 r14.x, r17, c12
++        dp3 r14.y, r17, c13
++        dp3 r14.z, r17, c14
++        mul r16.xy, r14, r27
++        mad r16.xy, r14.z, r27.zwzw, r16
++        mul r16.z, r14.z, r28.x
++        mad r18.x, r13.w, c161.x, c161.y
++        mad r13.xyz, r16, r18.x, r13
++        mul r17.w, r17.w, c157.z
++        mul r30.xyz, r16, r17.w
+         // interleaved gradient noise shifts each pixel's steps by up to one step, otherwise
+@@ -288,3 +283,3 @@
+           add r18.y, r18.y, c162.w
+-          mad r31.xyz, r30, r18.y, r13
++          mad r15.xyz, r30, r18.y, r13
+           mov r18.w, c158.w
+@@ -295,16 +290,7 @@
+         rep i0
+-          add r31.xyz, r31, r30
++          add r15.xyz, r15, r30
+           add r18.x, r18.x, c157.z
+-          add r14.xyz, r31, -c15
+-          dp3 r15.x, r14, c12
+-          dp3 r15.y, r14, c13
+-          dp3 r15.z, r14, c14
+-          mul r16.w, r15.z, r28.x
+-          break_le r16.w, c158.w // behind the camera
+-          mul r16.x, r15.x, r27.x
+-          mad r16.x, r15.z, r27.z, r16.x
+-          mul r16.y, r15.y, r27.y
+-          mad r16.y, r15.z, r27.w, r16.y
+-          rcp r16.z, r16.w
+-          mul r16.xy, r16, r16.z
++          break_le r15.z, c158.w
++          rcp r16.z, r15.z
++          mul r16.xy, r15, r16.z
+           mad r12.xy, r16, c158.xy, c158.zz
+@@ -318,3 +304,3 @@
+           mul r14.x, r19.x, c209.w
+-          add r14.y, r16.w, -r14.x
++          add r14.y, r15.z, -r14.x
+           // depth only knows the front of a ped, so a sample far behind it keeps marching
+@@ -322,6 +308,6 @@
+           // thickness grows by the depth the step covered, so no step jumps over an occluder
+-          add r18.y, r16.w, -r18.z
++          add r18.y, r15.z, -r18.z
+           abs r18.y, r18.y
+           add r18.y, r18.y, r29.y
+-          mov r18.z, r16.w
++          mov r18.z, r15.z
+           if_gt r14.y, c158.w
+@@ -364,8 +350,3 @@
+       mov r13.zw, c138.x
+-      texldl r14, r13, s4
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      rcp r14.y, v0.w
+-      mul r14.y, r14.y, r14.x
+-      mad r15.xyz, v0, -r14.y, c15 // this pixel's world position
++      mov r15.xyz, r31 // this pixel's world position
+       add r16.xyz, c66, -r15 // and the way to the light
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS7.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS7.asm
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS7.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS7.asm
+@@ -107,5 +107,6 @@
+     mul r0.z, r0.z, r1.y
++    mov r31.w, r1.y // receiver depth for contact shadows
+     mad r1.xyz, v0, -r0.z, c3.z
+-    mad r3.xyz, v0, -r0.z, c15
+-    add r3.xyz, -r3, c66
++    mad r31.xyz, v0, -r0.z, c15 // receiver before shadow bias
++    add r3.xyz, -r31, c66
+     nrm r4.xyz, r1
+@@ -230,4 +231,4 @@
+     // --- while they are on); the depth is the game's own log depth (GBufferTextureSampler3, s4 here), decoded with c209.
++    mov r13.w, r31.w
+     mov r31.w, c157.y
+-    mov r27, c204 // projection _11, _22, _31, _32
+     mov r28, c203 // projection _34, -, -, magic
+@@ -240,30 +241,10 @@
+     cmp r13.x, -r13.y, c157.y, r13.x
++    add r13.z, r13.w, -r29.z
++    cmp r13.x, r13.z, c157.y, r13.x
+     if_lt r13.x, c157.y
+-      add r13.xy, vPos, c158.z
+-      mul r13.xy, r13, c77.zw
+-      mov r13.zw, c158.w
+-      texldl r14, r13, s4
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      mov r13.w, r14.x // this pixel's linear depth
+-      if_lt r14.x, r29.z
+-        // view space position from screen uv and depth, then world space
+-        mad r15.xy, r13, c160.x, c160.y
+-        mul r15.y, r15.y, c160.y
+-        mul r15.xy, r15, r14.x
+-        rcp r15.w, r28.x
+-        mul r15.z, r14.x, r15.w
+-        mad r15.x, -r15.z, r27.z, r15.x
+-        rcp r16.x, r27.x
+-        mul r15.x, r15.x, r16.x
+-        mad r15.y, -r15.z, r27.w, r15.y
+-        rcp r16.y, r27.y
+-        mul r15.y, r15.y, r16.y
+-        mul r16.xyz, r15.x, c12
+-        mad r16.xyz, r15.y, c13, r16
+-        mad r16.xyz, r15.z, c14, r16
+-        add r16.xyz, r16, c15
+-        // towards the light, stopping short of it
+-        add r17.xyz, c66, -r16
+-        dp3 r17.w, r17, r17
++      add r17.xyz, c66, -r31
++      dp3 r17.w, r17, r17
++      // Skip the half metre excluded around the lamp before normalization.
++      mul r18.x, c158.x, c158.x
++      if_gt r17.w, r18.x
+         rsq r17.w, r17.w
+@@ -272,8 +253,22 @@
+         add r17.w, r17.w, -c158.x // stop half a metre short of the light: its own fitting shadowed it
+-        max r17.w, r17.w, c158.w
+         min r17.w, r17.w, r29.x
+-        mul r30.xyz, r17, r17.w
+-        mul r30.xyz, r30, c157.z
+-        mad r18.x, r13.w, c161.x, c161.y // start offset grows with distance, against self shadowing
+-        mad r13.xyz, r17, r18.x, r16 // where both rays start
++        // Clip x, y and w advance linearly. Start at the original
++        // pixel centre and project the direction only once per ray pair.
++        mov r27, c204
++        add r13.xy, vPos, c158.z
++        mul r13.xy, r13, c77.zw
++        mad r13.xy, r13, c160.x, c160.y
++        mul r13.y, r13.y, c160.y
++        mul r13.xy, r13, r13.w
++        mov r13.z, r13.w
++        dp3 r14.x, r17, c12
++        dp3 r14.y, r17, c13
++        dp3 r14.z, r17, c14
++        mul r16.xy, r14, r27
++        mad r16.xy, r14.z, r27.zwzw, r16
++        mul r16.z, r14.z, r28.x
++        mad r18.x, r13.w, c161.x, c161.y
++        mad r13.xyz, r16, r18.x, r13
++        mul r17.w, r17.w, c157.z
++        mul r30.xyz, r16, r17.w
+         // interleaved gradient noise shifts each pixel's steps by up to one step, otherwise
+@@ -297,3 +292,3 @@
+           add r18.y, r18.y, c162.w
+-          mad r31.xyz, r30, r18.y, r13
++          mad r15.xyz, r30, r18.y, r13
+           mov r18.w, c158.w
+@@ -304,16 +299,7 @@
+         rep i0
+-          add r31.xyz, r31, r30
++          add r15.xyz, r15, r30
+           add r18.x, r18.x, c157.z
+-          add r14.xyz, r31, -c15
+-          dp3 r15.x, r14, c12
+-          dp3 r15.y, r14, c13
+-          dp3 r15.z, r14, c14
+-          mul r16.w, r15.z, r28.x
+-          break_le r16.w, c158.w // behind the camera
+-          mul r16.x, r15.x, r27.x
+-          mad r16.x, r15.z, r27.z, r16.x
+-          mul r16.y, r15.y, r27.y
+-          mad r16.y, r15.z, r27.w, r16.y
+-          rcp r16.z, r16.w
+-          mul r16.xy, r16, r16.z
++          break_le r15.z, c158.w
++          rcp r16.z, r15.z
++          mul r16.xy, r15, r16.z
+           mad r12.xy, r16, c158.xy, c158.zz
+@@ -327,3 +313,3 @@
+           mul r14.x, r19.x, c209.w
+-          add r14.y, r16.w, -r14.x
++          add r14.y, r15.z, -r14.x
+           // depth only knows the front of a ped, so a sample far behind it keeps marching
+@@ -331,6 +317,6 @@
+           // thickness grows by the depth the step covered, so no step jumps over an occluder
+-          add r18.y, r16.w, -r18.z
++          add r18.y, r15.z, -r18.z
+           abs r18.y, r18.y
+           add r18.y, r18.y, r29.y
+-          mov r18.z, r16.w
++          mov r18.z, r15.z
+           if_gt r14.y, c158.w
+@@ -373,8 +359,3 @@
+       mov r13.zw, c138.x
+-      texldl r14, r13, s4
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      rcp r14.y, v0.w
+-      mul r14.y, r14.y, r14.x
+-      mad r15.xyz, v0, -r14.y, c15 // this pixel's world position
++      mov r15.xyz, r31 // this pixel's world position
+       add r16.xyz, c66, -r15 // and the way to the light
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS8.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS8.asm
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS8.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS8.asm
+@@ -107,5 +107,6 @@
+     mul r0.z, r0.z, r1.y
++    mov r31.w, r1.y // receiver depth for contact shadows
+     mad r1.xyz, v0, -r0.z, c0.w
+-    mad r3.xyz, v0, -r0.z, c15
+-    add r3.xyz, -r3, c66
++    mad r31.xyz, v0, -r0.z, c15 // receiver before shadow bias
++    add r3.xyz, -r31, c66
+     nrm r4.xyz, r1
+@@ -232,4 +233,4 @@
+     // --- while they are on); the depth is the game's own log depth (GBufferTextureSampler3, s4 here), decoded with c209.
++    mov r13.w, r31.w
+     mov r31.w, c157.y
+-    mov r27, c204 // projection _11, _22, _31, _32
+     mov r28, c203 // projection _34, -, -, magic
+@@ -242,30 +243,10 @@
+     cmp r13.x, -r13.y, c157.y, r13.x
++    add r13.z, r13.w, -r29.z
++    cmp r13.x, r13.z, c157.y, r13.x
+     if_lt r13.x, c157.y
+-      add r13.xy, vPos, c158.z
+-      mul r13.xy, r13, c77.zw
+-      mov r13.zw, c158.w
+-      texldl r14, r13, s4
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      mov r13.w, r14.x // this pixel's linear depth
+-      if_lt r14.x, r29.z
+-        // view space position from screen uv and depth, then world space
+-        mad r15.xy, r13, c160.x, c160.y
+-        mul r15.y, r15.y, c160.y
+-        mul r15.xy, r15, r14.x
+-        rcp r15.w, r28.x
+-        mul r15.z, r14.x, r15.w
+-        mad r15.x, -r15.z, r27.z, r15.x
+-        rcp r16.x, r27.x
+-        mul r15.x, r15.x, r16.x
+-        mad r15.y, -r15.z, r27.w, r15.y
+-        rcp r16.y, r27.y
+-        mul r15.y, r15.y, r16.y
+-        mul r16.xyz, r15.x, c12
+-        mad r16.xyz, r15.y, c13, r16
+-        mad r16.xyz, r15.z, c14, r16
+-        add r16.xyz, r16, c15
+-        // towards the light, stopping short of it
+-        add r17.xyz, c66, -r16
+-        dp3 r17.w, r17, r17
++      add r17.xyz, c66, -r31
++      dp3 r17.w, r17, r17
++      // Skip the half metre excluded around the lamp before normalization.
++      mul r18.x, c158.x, c158.x
++      if_gt r17.w, r18.x
+         rsq r17.w, r17.w
+@@ -274,8 +255,22 @@
+         add r17.w, r17.w, -c158.x // stop half a metre short of the light: its own fitting shadowed it
+-        max r17.w, r17.w, c158.w
+         min r17.w, r17.w, r29.x
+-        mul r30.xyz, r17, r17.w
+-        mul r30.xyz, r30, c157.z
+-        mad r18.x, r13.w, c161.x, c161.y // start offset grows with distance, against self shadowing
+-        mad r13.xyz, r17, r18.x, r16 // where both rays start
++        // Clip x, y and w advance linearly. Start at the original
++        // pixel centre and project the direction only once per ray pair.
++        mov r27, c204
++        add r13.xy, vPos, c158.z
++        mul r13.xy, r13, c77.zw
++        mad r13.xy, r13, c160.x, c160.y
++        mul r13.y, r13.y, c160.y
++        mul r13.xy, r13, r13.w
++        mov r13.z, r13.w
++        dp3 r14.x, r17, c12
++        dp3 r14.y, r17, c13
++        dp3 r14.z, r17, c14
++        mul r16.xy, r14, r27
++        mad r16.xy, r14.z, r27.zwzw, r16
++        mul r16.z, r14.z, r28.x
++        mad r18.x, r13.w, c161.x, c161.y
++        mad r13.xyz, r16, r18.x, r13
++        mul r17.w, r17.w, c157.z
++        mul r30.xyz, r16, r17.w
+         // interleaved gradient noise shifts each pixel's steps by up to one step, otherwise
+@@ -299,3 +294,3 @@
+           add r18.y, r18.y, c162.w
+-          mad r31.xyz, r30, r18.y, r13
++          mad r15.xyz, r30, r18.y, r13
+           mov r18.w, c158.w
+@@ -306,16 +301,7 @@
+         rep i0
+-          add r31.xyz, r31, r30
++          add r15.xyz, r15, r30
+           add r18.x, r18.x, c157.z
+-          add r14.xyz, r31, -c15
+-          dp3 r15.x, r14, c12
+-          dp3 r15.y, r14, c13
+-          dp3 r15.z, r14, c14
+-          mul r16.w, r15.z, r28.x
+-          break_le r16.w, c158.w // behind the camera
+-          mul r16.x, r15.x, r27.x
+-          mad r16.x, r15.z, r27.z, r16.x
+-          mul r16.y, r15.y, r27.y
+-          mad r16.y, r15.z, r27.w, r16.y
+-          rcp r16.z, r16.w
+-          mul r16.xy, r16, r16.z
++          break_le r15.z, c158.w
++          rcp r16.z, r15.z
++          mul r16.xy, r15, r16.z
+           mad r12.xy, r16, c158.xy, c158.zz
+@@ -329,3 +315,3 @@
+           mul r14.x, r19.x, c209.w
+-          add r14.y, r16.w, -r14.x
++          add r14.y, r15.z, -r14.x
+           // depth only knows the front of a ped, so a sample far behind it keeps marching
+@@ -333,6 +319,6 @@
+           // thickness grows by the depth the step covered, so no step jumps over an occluder
+-          add r18.y, r16.w, -r18.z
++          add r18.y, r15.z, -r18.z
+           abs r18.y, r18.y
+           add r18.y, r18.y, r29.y
+-          mov r18.z, r16.w
++          mov r18.z, r15.z
+           if_gt r14.y, c158.w
+@@ -375,8 +361,3 @@
+       mov r13.zw, c138.x
+-      texldl r14, r13, s4
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      rcp r14.y, v0.w
+-      mul r14.y, r14.y, r14.x
+-      mad r15.xyz, v0, -r14.y, c15 // this pixel's world position
++      mov r15.xyz, r31 // this pixel's world position
+       add r16.xyz, c66, -r15 // and the way to the light
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS9.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS9.asm
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS9.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS9.asm
+@@ -108,5 +108,6 @@
+     mul r0.z, r0.z, r1.y
++    mov r31.w, r1.y // receiver depth for contact shadows
+     mad r1.xyz, v0, -r0.z, c4.x
+-    mad r3.xyz, v0, -r0.z, c15
+-    add r3.xyz, -r3, c66
++    mad r31.xyz, v0, -r0.z, c15 // receiver before shadow bias
++    add r3.xyz, -r31, c66
+     nrm r4.xyz, r1
+@@ -235,4 +236,4 @@
+     // --- while they are on); the depth is the game's own log depth (GBufferTextureSampler3, s4 here), decoded with c209.
++    mov r13.w, r31.w
+     mov r31.w, c157.y
+-    mov r27, c204 // projection _11, _22, _31, _32
+     mov r28, c203 // projection _34, -, -, magic
+@@ -245,30 +246,10 @@
+     cmp r13.x, -r13.y, c157.y, r13.x
++    add r13.z, r13.w, -r29.z
++    cmp r13.x, r13.z, c157.y, r13.x
+     if_lt r13.x, c157.y
+-      add r13.xy, vPos, c158.z
+-      mul r13.xy, r13, c77.zw
+-      mov r13.zw, c158.w
+-      texldl r14, r13, s4
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      mov r13.w, r14.x // this pixel's linear depth
+-      if_lt r14.x, r29.z
+-        // view space position from screen uv and depth, then world space
+-        mad r15.xy, r13, c160.x, c160.y
+-        mul r15.y, r15.y, c160.y
+-        mul r15.xy, r15, r14.x
+-        rcp r15.w, r28.x
+-        mul r15.z, r14.x, r15.w
+-        mad r15.x, -r15.z, r27.z, r15.x
+-        rcp r16.x, r27.x
+-        mul r15.x, r15.x, r16.x
+-        mad r15.y, -r15.z, r27.w, r15.y
+-        rcp r16.y, r27.y
+-        mul r15.y, r15.y, r16.y
+-        mul r16.xyz, r15.x, c12
+-        mad r16.xyz, r15.y, c13, r16
+-        mad r16.xyz, r15.z, c14, r16
+-        add r16.xyz, r16, c15
+-        // towards the light, stopping short of it
+-        add r17.xyz, c66, -r16
+-        dp3 r17.w, r17, r17
++      add r17.xyz, c66, -r31
++      dp3 r17.w, r17, r17
++      // Skip the half metre excluded around the lamp before normalization.
++      mul r18.x, c158.x, c158.x
++      if_gt r17.w, r18.x
+         rsq r17.w, r17.w
+@@ -277,8 +258,22 @@
+         add r17.w, r17.w, -c158.x // stop half a metre short of the light: its own fitting shadowed it
+-        max r17.w, r17.w, c158.w
+         min r17.w, r17.w, r29.x
+-        mul r30.xyz, r17, r17.w
+-        mul r30.xyz, r30, c157.z
+-        mad r18.x, r13.w, c161.x, c161.y // start offset grows with distance, against self shadowing
+-        mad r13.xyz, r17, r18.x, r16 // where both rays start
++        // Clip x, y and w advance linearly. Start at the original
++        // pixel centre and project the direction only once per ray pair.
++        mov r27, c204
++        add r13.xy, vPos, c158.z
++        mul r13.xy, r13, c77.zw
++        mad r13.xy, r13, c160.x, c160.y
++        mul r13.y, r13.y, c160.y
++        mul r13.xy, r13, r13.w
++        mov r13.z, r13.w
++        dp3 r14.x, r17, c12
++        dp3 r14.y, r17, c13
++        dp3 r14.z, r17, c14
++        mul r16.xy, r14, r27
++        mad r16.xy, r14.z, r27.zwzw, r16
++        mul r16.z, r14.z, r28.x
++        mad r18.x, r13.w, c161.x, c161.y
++        mad r13.xyz, r16, r18.x, r13
++        mul r17.w, r17.w, c157.z
++        mul r30.xyz, r16, r17.w
+         // interleaved gradient noise shifts each pixel's steps by up to one step, otherwise
+@@ -302,3 +297,3 @@
+           add r18.y, r18.y, c162.w
+-          mad r31.xyz, r30, r18.y, r13
++          mad r15.xyz, r30, r18.y, r13
+           mov r18.w, c158.w
+@@ -309,16 +304,7 @@
+         rep i0
+-          add r31.xyz, r31, r30
++          add r15.xyz, r15, r30
+           add r18.x, r18.x, c157.z
+-          add r14.xyz, r31, -c15
+-          dp3 r15.x, r14, c12
+-          dp3 r15.y, r14, c13
+-          dp3 r15.z, r14, c14
+-          mul r16.w, r15.z, r28.x
+-          break_le r16.w, c158.w // behind the camera
+-          mul r16.x, r15.x, r27.x
+-          mad r16.x, r15.z, r27.z, r16.x
+-          mul r16.y, r15.y, r27.y
+-          mad r16.y, r15.z, r27.w, r16.y
+-          rcp r16.z, r16.w
+-          mul r16.xy, r16, r16.z
++          break_le r15.z, c158.w
++          rcp r16.z, r15.z
++          mul r16.xy, r15, r16.z
+           mad r12.xy, r16, c158.xy, c158.zz
+@@ -332,3 +318,3 @@
+           mul r14.x, r19.x, c209.w
+-          add r14.y, r16.w, -r14.x
++          add r14.y, r15.z, -r14.x
+           // depth only knows the front of a ped, so a sample far behind it keeps marching
+@@ -336,6 +322,6 @@
+           // thickness grows by the depth the step covered, so no step jumps over an occluder
+-          add r18.y, r16.w, -r18.z
++          add r18.y, r15.z, -r18.z
+           abs r18.y, r18.y
+           add r18.y, r18.y, r29.y
+-          mov r18.z, r16.w
++          mov r18.z, r15.z
+           if_gt r14.y, c158.w
+@@ -378,8 +364,3 @@
+       mov r13.zw, c138.x
+-      texldl r14, r13, s4
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      rcp r14.y, v0.w
+-      mul r14.y, r14.y, r14.x
+-      mad r15.xyz, v0, -r14.y, c15 // this pixel's world position
++      mov r15.xyz, r31 // this pixel's world position
+       add r16.xyz, c66, -r15 // and the way to the light
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS10.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS10.asm
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS10.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS10.asm
+@@ -74,6 +74,7 @@
+     mul r0.z, r0.z, r1.y
++    mov r31.w, r1.y // receiver depth for contact shadows
+     mul r13.xyz, v0, -r0.z
+     nrm r12.xyz, r13 // FusionFix GGX lights: the view ray
+-    mad r1.xyz, v0, -r0.z, c15
+-    add r1.xyz, -r1, c66
++    mad r31.xyz, v0, -r0.z, c15 // receiver before shadow bias
++    add r1.xyz, -r31, c66
+     add r2.xyz, r1, c0.w
+@@ -186,4 +187,4 @@
+     // --- while they are on); the depth is the game's own log depth (GBufferTextureSampler3, s2 here), decoded with c209.
++    mov r13.w, r31.w
+     mov r31.w, c157.y
+-    mov r27, c204 // projection _11, _22, _31, _32
+     mov r28, c203 // projection _34, -, -, magic
+@@ -196,30 +197,10 @@
+     cmp r13.x, -r13.y, c157.y, r13.x
++    add r13.z, r13.w, -r29.z
++    cmp r13.x, r13.z, c157.y, r13.x
+     if_lt r13.x, c157.y
+-      add r13.xy, vPos, c158.z
+-      mul r13.xy, r13, c77.zw
+-      mov r13.zw, c158.w
+-      texldl r14, r13, s2
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      mov r13.w, r14.x // this pixel's linear depth
+-      if_lt r14.x, r29.z
+-        // view space position from screen uv and depth, then world space
+-        mad r15.xy, r13, c160.x, c160.y
+-        mul r15.y, r15.y, c160.y
+-        mul r15.xy, r15, r14.x
+-        rcp r15.w, r28.x
+-        mul r15.z, r14.x, r15.w
+-        mad r15.x, -r15.z, r27.z, r15.x
+-        rcp r16.x, r27.x
+-        mul r15.x, r15.x, r16.x
+-        mad r15.y, -r15.z, r27.w, r15.y
+-        rcp r16.y, r27.y
+-        mul r15.y, r15.y, r16.y
+-        mul r16.xyz, r15.x, c12
+-        mad r16.xyz, r15.y, c13, r16
+-        mad r16.xyz, r15.z, c14, r16
+-        add r16.xyz, r16, c15
+-        // towards the light, stopping short of it
+-        add r17.xyz, c66, -r16
+-        dp3 r17.w, r17, r17
++      add r17.xyz, c66, -r31
++      dp3 r17.w, r17, r17
++      // Skip the half metre excluded around the lamp before normalization.
++      mul r18.x, c158.x, c158.x
++      if_gt r17.w, r18.x
+         rsq r17.w, r17.w
+@@ -228,8 +209,22 @@
+         add r17.w, r17.w, -c158.x // stop half a metre short of the light: its own fitting shadowed it
+-        max r17.w, r17.w, c158.w
+         min r17.w, r17.w, r29.x
+-        mul r30.xyz, r17, r17.w
+-        mul r30.xyz, r30, c157.z
+-        mad r18.x, r13.w, c161.x, c161.y // start offset grows with distance, against self shadowing
+-        mad r13.xyz, r17, r18.x, r16 // where both rays start
++        // Clip x, y and w advance linearly. Start at the original
++        // pixel centre and project the direction only once per ray pair.
++        mov r27, c204
++        add r13.xy, vPos, c158.z
++        mul r13.xy, r13, c77.zw
++        mad r13.xy, r13, c160.x, c160.y
++        mul r13.y, r13.y, c160.y
++        mul r13.xy, r13, r13.w
++        mov r13.z, r13.w
++        dp3 r14.x, r17, c12
++        dp3 r14.y, r17, c13
++        dp3 r14.z, r17, c14
++        mul r16.xy, r14, r27
++        mad r16.xy, r14.z, r27.zwzw, r16
++        mul r16.z, r14.z, r28.x
++        mad r18.x, r13.w, c161.x, c161.y
++        mad r13.xyz, r16, r18.x, r13
++        mul r17.w, r17.w, c157.z
++        mul r30.xyz, r16, r17.w
+         // interleaved gradient noise shifts each pixel's steps by up to one step, otherwise
+@@ -253,3 +248,3 @@
+           add r18.y, r18.y, c162.w
+-          mad r31.xyz, r30, r18.y, r13
++          mad r15.xyz, r30, r18.y, r13
+           mov r18.w, c158.w
+@@ -260,16 +255,7 @@
+         rep i0
+-          add r31.xyz, r31, r30
++          add r15.xyz, r15, r30
+           add r18.x, r18.x, c157.z
+-          add r14.xyz, r31, -c15
+-          dp3 r15.x, r14, c12
+-          dp3 r15.y, r14, c13
+-          dp3 r15.z, r14, c14
+-          mul r16.w, r15.z, r28.x
+-          break_le r16.w, c158.w // behind the camera
+-          mul r16.x, r15.x, r27.x
+-          mad r16.x, r15.z, r27.z, r16.x
+-          mul r16.y, r15.y, r27.y
+-          mad r16.y, r15.z, r27.w, r16.y
+-          rcp r16.z, r16.w
+-          mul r16.xy, r16, r16.z
++          break_le r15.z, c158.w
++          rcp r16.z, r15.z
++          mul r16.xy, r15, r16.z
+           mad r12.xy, r16, c158.xy, c158.zz
+@@ -283,3 +269,3 @@
+           mul r14.x, r19.x, c209.w
+-          add r14.y, r16.w, -r14.x
++          add r14.y, r15.z, -r14.x
+           // depth only knows the front of a ped, so a sample far behind it keeps marching
+@@ -287,6 +273,6 @@
+           // thickness grows by the depth the step covered, so no step jumps over an occluder
+-          add r18.y, r16.w, -r18.z
++          add r18.y, r15.z, -r18.z
+           abs r18.y, r18.y
+           add r18.y, r18.y, r29.y
+-          mov r18.z, r16.w
++          mov r18.z, r15.z
+           if_gt r14.y, c158.w
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS11.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS11.asm
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS11.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS11.asm
+@@ -93,6 +93,7 @@
+     mul r0.z, r0.z, r1.y
++    mov r31.w, r1.y // receiver depth for contact shadows
+     mul r13.xyz, v0, -r0.z
+     nrm r12.xyz, r13 // FusionFix GGX lights: the view ray
+-    mad r1.xyz, v0, -r0.z, c15
+-    add r1.xyz, -r1, c66
++    mad r31.xyz, v0, -r0.z, c15 // receiver before shadow bias
++    add r1.xyz, -r31, c66
+     add r2.xyz, r1, c2.x
+@@ -211,4 +212,4 @@
+     // --- while they are on); the depth is the game's own log depth (GBufferTextureSampler3, s2 here), decoded with c209.
++    mov r13.w, r31.w
+     mov r31.w, c157.y
+-    mov r27, c204 // projection _11, _22, _31, _32
+     mov r28, c203 // projection _34, -, -, magic
+@@ -221,30 +222,10 @@
+     cmp r13.x, -r13.y, c157.y, r13.x
++    add r13.z, r13.w, -r29.z
++    cmp r13.x, r13.z, c157.y, r13.x
+     if_lt r13.x, c157.y
+-      add r13.xy, vPos, c158.z
+-      mul r13.xy, r13, c77.zw
+-      mov r13.zw, c158.w
+-      texldl r14, r13, s2
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      mov r13.w, r14.x // this pixel's linear depth
+-      if_lt r14.x, r29.z
+-        // view space position from screen uv and depth, then world space
+-        mad r15.xy, r13, c160.x, c160.y
+-        mul r15.y, r15.y, c160.y
+-        mul r15.xy, r15, r14.x
+-        rcp r15.w, r28.x
+-        mul r15.z, r14.x, r15.w
+-        mad r15.x, -r15.z, r27.z, r15.x
+-        rcp r16.x, r27.x
+-        mul r15.x, r15.x, r16.x
+-        mad r15.y, -r15.z, r27.w, r15.y
+-        rcp r16.y, r27.y
+-        mul r15.y, r15.y, r16.y
+-        mul r16.xyz, r15.x, c12
+-        mad r16.xyz, r15.y, c13, r16
+-        mad r16.xyz, r15.z, c14, r16
+-        add r16.xyz, r16, c15
+-        // towards the light, stopping short of it
+-        add r17.xyz, c66, -r16
+-        dp3 r17.w, r17, r17
++      add r17.xyz, c66, -r31
++      dp3 r17.w, r17, r17
++      // Skip the half metre excluded around the lamp before normalization.
++      mul r18.x, c158.x, c158.x
++      if_gt r17.w, r18.x
+         rsq r17.w, r17.w
+@@ -253,8 +234,27 @@
+         add r17.w, r17.w, -c158.x // stop half a metre short of the light: its own fitting shadowed it
+-        max r17.w, r17.w, c158.w
+         min r17.w, r17.w, r29.x
+-        mul r30.xyz, r17, r17.w
+-        mul r30.xyz, r30, c157.z
+-        mad r18.x, r13.w, c161.x, c161.y // start offset grows with distance, against self shadowing
+-        mad r13.xyz, r17, r18.x, r16 // where both rays start
++        // Clip x, y and w advance linearly. Start at the original
++        // pixel centre and project the direction only once per ray pair.
++        mov r27, c204
++        add r13.xy, vPos, c158.z
++        mul r13.xy, r13, c77.zw
++        mad r13.xy, r13, c160.x, c160.y
++        mul r13.y, r13.y, c160.y
++        mul r13.xy, r13, r13.w
++        mov r13.z, r13.w
++        dp3 r14.x, r17, c12
++        dp3 r14.y, r17, c13
++        dp3 r14.z, r17, c14
++        mul r16.xy, r14, r27
++        mad r16.xy, r14.z, r27.zwzw, r16
++        mul r16.z, r14.z, r28.x
++        mad r18.x, r13.w, c161.x, c161.y
++        // PS11 may need the candidate in the player's sphere. Keep
++        // the start relative to the centre and the full ray vector.
++        mul r22.xyz, r17, r17.w
++        add r23.xyz, r31, -c195
++        mad r23.xyz, r17, r18.x, r23
++        mad r13.xyz, r16, r18.x, r13
++        mul r17.w, r17.w, c157.z
++        mul r30.xyz, r16, r17.w
+         // interleaved gradient noise shifts each pixel's steps by up to one step, otherwise
+@@ -278,3 +278,3 @@
+           add r18.y, r18.y, c162.w
+-          mad r31.xyz, r30, r18.y, r13
++          mad r15.xyz, r30, r18.y, r13
+           mov r18.w, c158.w
+@@ -285,16 +285,7 @@
+         rep i0
+-          add r31.xyz, r31, r30
++          add r15.xyz, r15, r30
+           add r18.x, r18.x, c157.z
+-          add r14.xyz, r31, -c15
+-          dp3 r15.x, r14, c12
+-          dp3 r15.y, r14, c13
+-          dp3 r15.z, r14, c14
+-          mul r16.w, r15.z, r28.x
+-          break_le r16.w, c158.w // behind the camera
+-          mul r16.x, r15.x, r27.x
+-          mad r16.x, r15.z, r27.z, r16.x
+-          mul r16.y, r15.y, r27.y
+-          mad r16.y, r15.z, r27.w, r16.y
+-          rcp r16.z, r16.w
+-          mul r16.xy, r16, r16.z
++          break_le r15.z, c158.w
++          rcp r16.z, r15.z
++          mul r16.xy, r15, r16.z
+           mad r12.xy, r16, c158.xy, c158.zz
+@@ -308,3 +299,3 @@
+           mul r14.x, r19.x, c209.w
+-          add r14.y, r16.w, -r14.x
++          add r14.y, r15.z, -r14.x
+           // depth only knows the front of a ped, so a sample far behind it keeps marching
+@@ -312,6 +303,6 @@
+           // thickness grows by the depth the step covered, so no step jumps over an occluder
+-          add r18.y, r16.w, -r18.z
++          add r18.y, r15.z, -r18.z
+           abs r18.y, r18.y
+           add r18.y, r18.y, r29.y
+-          mov r18.z, r16.w
++          mov r18.z, r15.z
+           if_gt r14.y, c158.w
+@@ -332,3 +323,3 @@
+                 add r20.w, r21.x, -c138.z // below 0 on people
+-                add r21.yzw, r31.xxyz, -c195.xxyz
++                mad r21.yzw, r22.xxyz, r18.x, r23.xxyz
+                 dp3 r21.y, r21.yzww, r21.yzww
+@@ -376,8 +367,3 @@
+       mov r13.zw, c138.x
+-      texldl r14, r13, s2
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      rcp r14.y, v0.w
+-      mul r14.y, r14.y, r14.x
+-      mad r15.xyz, v0, -r14.y, c15 // this pixel's world position
++      mov r15.xyz, r31 // this pixel's world position
+       add r16.xyz, c66, -r15 // and the way to the light
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS12.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS12.asm
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS12.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS12.asm
+@@ -78,6 +78,7 @@
+     mul r0.z, r0.z, r1.y
++    mov r31.w, r1.y // receiver depth for contact shadows
+     mul r13.xyz, v0, -r0.z
+     nrm r12.xyz, r13 // FusionFix GGX lights: the view ray
+-    mad r1.xyz, v0, -r0.z, c15
+-    add r1.xyz, -r1, c66
++    mad r31.xyz, v0, -r0.z, c15 // receiver before shadow bias
++    add r1.xyz, -r31, c66
+     add r2.xyz, r1, c2.x
+@@ -196,4 +197,4 @@
+     // --- while they are on); the depth is the game's own log depth (GBufferTextureSampler3, s2 here), decoded with c209.
++    mov r13.w, r31.w
+     mov r31.w, c157.y
+-    mov r27, c204 // projection _11, _22, _31, _32
+     mov r28, c203 // projection _34, -, -, magic
+@@ -206,30 +207,10 @@
+     cmp r13.x, -r13.y, c157.y, r13.x
++    add r13.z, r13.w, -r29.z
++    cmp r13.x, r13.z, c157.y, r13.x
+     if_lt r13.x, c157.y
+-      add r13.xy, vPos, c158.z
+-      mul r13.xy, r13, c77.zw
+-      mov r13.zw, c158.w
+-      texldl r14, r13, s2
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      mov r13.w, r14.x // this pixel's linear depth
+-      if_lt r14.x, r29.z
+-        // view space position from screen uv and depth, then world space
+-        mad r15.xy, r13, c160.x, c160.y
+-        mul r15.y, r15.y, c160.y
+-        mul r15.xy, r15, r14.x
+-        rcp r15.w, r28.x
+-        mul r15.z, r14.x, r15.w
+-        mad r15.x, -r15.z, r27.z, r15.x
+-        rcp r16.x, r27.x
+-        mul r15.x, r15.x, r16.x
+-        mad r15.y, -r15.z, r27.w, r15.y
+-        rcp r16.y, r27.y
+-        mul r15.y, r15.y, r16.y
+-        mul r16.xyz, r15.x, c12
+-        mad r16.xyz, r15.y, c13, r16
+-        mad r16.xyz, r15.z, c14, r16
+-        add r16.xyz, r16, c15
+-        // towards the light, stopping short of it
+-        add r17.xyz, c66, -r16
+-        dp3 r17.w, r17, r17
++      add r17.xyz, c66, -r31
++      dp3 r17.w, r17, r17
++      // Skip the half metre excluded around the lamp before normalization.
++      mul r18.x, c158.x, c158.x
++      if_gt r17.w, r18.x
+         rsq r17.w, r17.w
+@@ -238,8 +219,22 @@
+         add r17.w, r17.w, -c158.x // stop half a metre short of the light: its own fitting shadowed it
+-        max r17.w, r17.w, c158.w
+         min r17.w, r17.w, r29.x
+-        mul r30.xyz, r17, r17.w
+-        mul r30.xyz, r30, c157.z
+-        mad r18.x, r13.w, c161.x, c161.y // start offset grows with distance, against self shadowing
+-        mad r13.xyz, r17, r18.x, r16 // where both rays start
++        // Clip x, y and w advance linearly. Start at the original
++        // pixel centre and project the direction only once per ray pair.
++        mov r27, c204
++        add r13.xy, vPos, c158.z
++        mul r13.xy, r13, c77.zw
++        mad r13.xy, r13, c160.x, c160.y
++        mul r13.y, r13.y, c160.y
++        mul r13.xy, r13, r13.w
++        mov r13.z, r13.w
++        dp3 r14.x, r17, c12
++        dp3 r14.y, r17, c13
++        dp3 r14.z, r17, c14
++        mul r16.xy, r14, r27
++        mad r16.xy, r14.z, r27.zwzw, r16
++        mul r16.z, r14.z, r28.x
++        mad r18.x, r13.w, c161.x, c161.y
++        mad r13.xyz, r16, r18.x, r13
++        mul r17.w, r17.w, c157.z
++        mul r30.xyz, r16, r17.w
+         // interleaved gradient noise shifts each pixel's steps by up to one step, otherwise
+@@ -263,3 +258,3 @@
+           add r18.y, r18.y, c162.w
+-          mad r31.xyz, r30, r18.y, r13
++          mad r15.xyz, r30, r18.y, r13
+           mov r18.w, c158.w
+@@ -270,16 +265,7 @@
+         rep i0
+-          add r31.xyz, r31, r30
++          add r15.xyz, r15, r30
+           add r18.x, r18.x, c157.z
+-          add r14.xyz, r31, -c15
+-          dp3 r15.x, r14, c12
+-          dp3 r15.y, r14, c13
+-          dp3 r15.z, r14, c14
+-          mul r16.w, r15.z, r28.x
+-          break_le r16.w, c158.w // behind the camera
+-          mul r16.x, r15.x, r27.x
+-          mad r16.x, r15.z, r27.z, r16.x
+-          mul r16.y, r15.y, r27.y
+-          mad r16.y, r15.z, r27.w, r16.y
+-          rcp r16.z, r16.w
+-          mul r16.xy, r16, r16.z
++          break_le r15.z, c158.w
++          rcp r16.z, r15.z
++          mul r16.xy, r15, r16.z
+           mad r12.xy, r16, c158.xy, c158.zz
+@@ -293,3 +279,3 @@
+           mul r14.x, r19.x, c209.w
+-          add r14.y, r16.w, -r14.x
++          add r14.y, r15.z, -r14.x
+           // depth only knows the front of a ped, so a sample far behind it keeps marching
+@@ -297,6 +283,6 @@
+           // thickness grows by the depth the step covered, so no step jumps over an occluder
+-          add r18.y, r16.w, -r18.z
++          add r18.y, r15.z, -r18.z
+           abs r18.y, r18.y
+           add r18.y, r18.y, r29.y
+-          mov r18.z, r16.w
++          mov r18.z, r15.z
+           if_gt r14.y, c158.w
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS14.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS14.asm
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS14.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS14.asm
+@@ -141,3 +141,4 @@
+     mul r1.z, r1.z, r2.y
+-    mad r2.xyz, v0, -r1.z, c15
++    mov r31.w, r2.y // receiver depth for contact shadows
++    mad r31.xyz, v0, -r1.z, c15 // receiver before shadow bias
+     mad r4.xyz, v0, -r1.z, c2.x
+@@ -147,4 +148,4 @@
+     mul r20.xy, r20.x, c8.xy
+-    mad r4.xyz, r3, r20.x, r2 // scale bias with resolution
+-    add r2.xyz, -r2, c78
++    mad r4.xyz, r3, r20.x, r31 // scale bias with resolution
++    add r2.xyz, -r31, c78
+     mul r6.xyz, r4.y, c73
+@@ -473,4 +474,4 @@
+     // --- while they are on); the depth is the game's own log depth (GBufferTextureSampler3, s4 here), decoded with c209.
++    mov r13.w, r31.w
+     mov r31.w, c157.y
+-    mov r27, c204 // projection _11, _22, _31, _32
+     mov r28, c203 // projection _34, -, -, magic
+@@ -483,30 +484,10 @@
+     cmp r13.x, -r13.y, c157.y, r13.x
++    add r13.z, r13.w, -r29.z
++    cmp r13.x, r13.z, c157.y, r13.x
+     if_lt r13.x, c157.y
+-      add r13.xy, vPos, c158.z
+-      mul r13.xy, r13, c84.zw
+-      mov r13.zw, c158.w
+-      texldl r14, r13, s4
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      mov r13.w, r14.x // this pixel's linear depth
+-      if_lt r14.x, r29.z
+-        // view space position from screen uv and depth, then world space
+-        mad r15.xy, r13, c160.x, c160.y
+-        mul r15.y, r15.y, c160.y
+-        mul r15.xy, r15, r14.x
+-        rcp r15.w, r28.x
+-        mul r15.z, r14.x, r15.w
+-        mad r15.x, -r15.z, r27.z, r15.x
+-        rcp r16.x, r27.x
+-        mul r15.x, r15.x, r16.x
+-        mad r15.y, -r15.z, r27.w, r15.y
+-        rcp r16.y, r27.y
+-        mul r15.y, r15.y, r16.y
+-        mul r16.xyz, r15.x, c12
+-        mad r16.xyz, r15.y, c13, r16
+-        mad r16.xyz, r15.z, c14, r16
+-        add r16.xyz, r16, c15
+-        // towards the light, stopping short of it
+-        add r17.xyz, c78, -r16
+-        dp3 r17.w, r17, r17
++      add r17.xyz, c78, -r31
++      dp3 r17.w, r17, r17
++      // Skip the half metre excluded around the lamp before normalization.
++      mul r18.x, c158.x, c158.x
++      if_gt r17.w, r18.x
+         rsq r17.w, r17.w
+@@ -515,8 +496,22 @@
+         add r17.w, r17.w, -c158.x // stop half a metre short of the light: its own fitting shadowed it
+-        max r17.w, r17.w, c158.w
+         min r17.w, r17.w, r29.x
+-        mul r30.xyz, r17, r17.w
+-        mul r30.xyz, r30, c157.z
+-        mad r18.x, r13.w, c161.x, c161.y // start offset grows with distance, against self shadowing
+-        mad r13.xyz, r17, r18.x, r16 // where both rays start
++        // Clip x, y and w advance linearly. Start at the original
++        // pixel centre and project the direction only once per ray pair.
++        mov r27, c204
++        add r13.xy, vPos, c158.z
++        mul r13.xy, r13, c84.zw
++        mad r13.xy, r13, c160.x, c160.y
++        mul r13.y, r13.y, c160.y
++        mul r13.xy, r13, r13.w
++        mov r13.z, r13.w
++        dp3 r14.x, r17, c12
++        dp3 r14.y, r17, c13
++        dp3 r14.z, r17, c14
++        mul r16.xy, r14, r27
++        mad r16.xy, r14.z, r27.zwzw, r16
++        mul r16.z, r14.z, r28.x
++        mad r18.x, r13.w, c161.x, c161.y
++        mad r13.xyz, r16, r18.x, r13
++        mul r17.w, r17.w, c157.z
++        mul r30.xyz, r16, r17.w
+         // interleaved gradient noise shifts each pixel's steps by up to one step, otherwise
+@@ -540,3 +535,3 @@
+           add r18.y, r18.y, c162.w
+-          mad r31.xyz, r30, r18.y, r13
++          mad r15.xyz, r30, r18.y, r13
+           mov r18.w, c158.w
+@@ -547,16 +542,7 @@
+         rep i0
+-          add r31.xyz, r31, r30
++          add r15.xyz, r15, r30
+           add r18.x, r18.x, c157.z
+-          add r14.xyz, r31, -c15
+-          dp3 r15.x, r14, c12
+-          dp3 r15.y, r14, c13
+-          dp3 r15.z, r14, c14
+-          mul r16.w, r15.z, r28.x
+-          break_le r16.w, c158.w // behind the camera
+-          mul r16.x, r15.x, r27.x
+-          mad r16.x, r15.z, r27.z, r16.x
+-          mul r16.y, r15.y, r27.y
+-          mad r16.y, r15.z, r27.w, r16.y
+-          rcp r16.z, r16.w
+-          mul r16.xy, r16, r16.z
++          break_le r15.z, c158.w
++          rcp r16.z, r15.z
++          mul r16.xy, r15, r16.z
+           mad r12.xy, r16, c158.xy, c158.zz
+@@ -570,3 +556,3 @@
+           mul r14.x, r19.x, c209.w
+-          add r14.y, r16.w, -r14.x
++          add r14.y, r15.z, -r14.x
+           // depth only knows the front of a ped, so a sample far behind it keeps marching
+@@ -574,6 +560,6 @@
+           // thickness grows by the depth the step covered, so no step jumps over an occluder
+-          add r18.y, r16.w, -r18.z
++          add r18.y, r15.z, -r18.z
+           abs r18.y, r18.y
+           add r18.y, r18.y, r29.y
+-          mov r18.z, r16.w
++          mov r18.z, r15.z
+           if_gt r14.y, c158.w
+@@ -616,8 +602,3 @@
+       mov r13.zw, c138.x
+-      texldl r14, r13, s4
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      rcp r14.y, v0.w
+-      mul r14.y, r14.y, r14.x
+-      mad r15.xyz, v0, -r14.y, c15 // this pixel's world position
++      mov r15.xyz, r31 // this pixel's world position
+       add r16.xyz, c78, -r15 // and the way to the light
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS15.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS15.asm
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS15.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS15.asm
+@@ -108,5 +108,6 @@
+     mul r0.z, r0.z, r1.y
++    mov r31.w, r1.y // receiver depth for contact shadows
+     mul r13.xyz, v0, -r0.z
+     nrm r12.xyz, r13 // FusionFix GGX lights: the view ray
+-    mad r1.xyz, v0, -r0.z, c15
++    mad r31.xyz, v0, -r0.z, c15 // receiver before shadow bias
+     texld r2, r0, s1
+@@ -144,4 +145,4 @@
+     mul r20.xy, r20.x, c8.xy
+-    mad r2.xyz, r3, r20.x, r1 // scale bias with resolution
+-    add r1.xyz, -r1, c78
++    mad r2.xyz, r3, r20.x, r31 // scale bias with resolution
++    add r1.xyz, -r31, c78
+     mul r4.xyz, r2.y, c73
+@@ -423,4 +424,4 @@
+     // --- while they are on); the depth is the game's own log depth (GBufferTextureSampler3, s2 here), decoded with c209.
++    mov r13.w, r31.w
+     mov r31.w, c157.y
+-    mov r27, c204 // projection _11, _22, _31, _32
+     mov r28, c203 // projection _34, -, -, magic
+@@ -433,30 +434,10 @@
+     cmp r13.x, -r13.y, c157.y, r13.x
++    add r13.z, r13.w, -r29.z
++    cmp r13.x, r13.z, c157.y, r13.x
+     if_lt r13.x, c157.y
+-      add r13.xy, vPos, c158.z
+-      mul r13.xy, r13, c84.zw
+-      mov r13.zw, c158.w
+-      texldl r14, r13, s2
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      mov r13.w, r14.x // this pixel's linear depth
+-      if_lt r14.x, r29.z
+-        // view space position from screen uv and depth, then world space
+-        mad r15.xy, r13, c160.x, c160.y
+-        mul r15.y, r15.y, c160.y
+-        mul r15.xy, r15, r14.x
+-        rcp r15.w, r28.x
+-        mul r15.z, r14.x, r15.w
+-        mad r15.x, -r15.z, r27.z, r15.x
+-        rcp r16.x, r27.x
+-        mul r15.x, r15.x, r16.x
+-        mad r15.y, -r15.z, r27.w, r15.y
+-        rcp r16.y, r27.y
+-        mul r15.y, r15.y, r16.y
+-        mul r16.xyz, r15.x, c12
+-        mad r16.xyz, r15.y, c13, r16
+-        mad r16.xyz, r15.z, c14, r16
+-        add r16.xyz, r16, c15
+-        // towards the light, stopping short of it
+-        add r17.xyz, c78, -r16
+-        dp3 r17.w, r17, r17
++      add r17.xyz, c78, -r31
++      dp3 r17.w, r17, r17
++      // Skip the half metre excluded around the lamp before normalization.
++      mul r18.x, c158.x, c158.x
++      if_gt r17.w, r18.x
+         rsq r17.w, r17.w
+@@ -465,8 +446,22 @@
+         add r17.w, r17.w, -c158.x // stop half a metre short of the light: its own fitting shadowed it
+-        max r17.w, r17.w, c158.w
+         min r17.w, r17.w, r29.x
+-        mul r30.xyz, r17, r17.w
+-        mul r30.xyz, r30, c157.z
+-        mad r18.x, r13.w, c161.x, c161.y // start offset grows with distance, against self shadowing
+-        mad r13.xyz, r17, r18.x, r16 // where both rays start
++        // Clip x, y and w advance linearly. Start at the original
++        // pixel centre and project the direction only once per ray pair.
++        mov r27, c204
++        add r13.xy, vPos, c158.z
++        mul r13.xy, r13, c84.zw
++        mad r13.xy, r13, c160.x, c160.y
++        mul r13.y, r13.y, c160.y
++        mul r13.xy, r13, r13.w
++        mov r13.z, r13.w
++        dp3 r14.x, r17, c12
++        dp3 r14.y, r17, c13
++        dp3 r14.z, r17, c14
++        mul r16.xy, r14, r27
++        mad r16.xy, r14.z, r27.zwzw, r16
++        mul r16.z, r14.z, r28.x
++        mad r18.x, r13.w, c161.x, c161.y
++        mad r13.xyz, r16, r18.x, r13
++        mul r17.w, r17.w, c157.z
++        mul r30.xyz, r16, r17.w
+         // interleaved gradient noise shifts each pixel's steps by up to one step, otherwise
+@@ -490,3 +485,3 @@
+           add r18.y, r18.y, c162.w
+-          mad r31.xyz, r30, r18.y, r13
++          mad r15.xyz, r30, r18.y, r13
+           mov r18.w, c158.w
+@@ -497,16 +492,7 @@
+         rep i0
+-          add r31.xyz, r31, r30
++          add r15.xyz, r15, r30
+           add r18.x, r18.x, c157.z
+-          add r14.xyz, r31, -c15
+-          dp3 r15.x, r14, c12
+-          dp3 r15.y, r14, c13
+-          dp3 r15.z, r14, c14
+-          mul r16.w, r15.z, r28.x
+-          break_le r16.w, c158.w // behind the camera
+-          mul r16.x, r15.x, r27.x
+-          mad r16.x, r15.z, r27.z, r16.x
+-          mul r16.y, r15.y, r27.y
+-          mad r16.y, r15.z, r27.w, r16.y
+-          rcp r16.z, r16.w
+-          mul r16.xy, r16, r16.z
++          break_le r15.z, c158.w
++          rcp r16.z, r15.z
++          mul r16.xy, r15, r16.z
+           mad r12.xy, r16, c158.xy, c158.zz
+@@ -520,3 +506,3 @@
+           mul r14.x, r19.x, c209.w
+-          add r14.y, r16.w, -r14.x
++          add r14.y, r15.z, -r14.x
+           // depth only knows the front of a ped, so a sample far behind it keeps marching
+@@ -524,6 +510,6 @@
+           // thickness grows by the depth the step covered, so no step jumps over an occluder
+-          add r18.y, r16.w, -r18.z
++          add r18.y, r15.z, -r18.z
+           abs r18.y, r18.y
+           add r18.y, r18.y, r29.y
+-          mov r18.z, r16.w
++          mov r18.z, r15.z
+           if_gt r14.y, c158.w
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS16.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS16.asm
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS16.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS16.asm
+@@ -109,3 +109,4 @@
+     mul r0.w, r0.w, r2.y
+-    mad r2.xyz, v0, -r0.w, c15
++    mov r31.w, r2.y // receiver depth for contact shadows
++    mad r31.xyz, v0, -r0.w, c15 // receiver before shadow bias
+     texld r4, r1, s4
+@@ -142,3 +143,3 @@
+     nrm r5.xyz, r4.xyww
+-    add r4.xyw, r2.xyzz, -c72.xyzz
++    add r4.xyw, r31.xyzz, -c72.xyzz
+     mov r6.xyz, c73
+@@ -176,3 +177,3 @@
+     mov r12.xyz, r7 // FusionFix GGX lights: the view ray
+-    add r2.xyz, -r2, c72
++    add r2.xyz, -r31, c72
+     dp3 r0.w, r2, r2
+@@ -255,4 +256,4 @@
+     // --- while they are on); the depth is the game's own log depth (GBufferTextureSampler3, s5 here), decoded with c209.
++    mov r13.w, r31.w
+     mov r31.w, c157.y
+-    mov r27, c204 // projection _11, _22, _31, _32
+     mov r28, c203 // projection _34, -, -, magic
+@@ -265,30 +266,10 @@
+     cmp r13.x, -r13.y, c157.y, r13.x
++    add r13.z, r13.w, -r29.z
++    cmp r13.x, r13.z, c157.y, r13.x
+     if_lt r13.x, c157.y
+-      add r13.xy, vPos, c158.z
+-      mul r13.xy, r13, c79.zw
+-      mov r13.zw, c158.w
+-      texldl r14, r13, s5
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      mov r13.w, r14.x // this pixel's linear depth
+-      if_lt r14.x, r29.z
+-        // view space position from screen uv and depth, then world space
+-        mad r15.xy, r13, c160.x, c160.y
+-        mul r15.y, r15.y, c160.y
+-        mul r15.xy, r15, r14.x
+-        rcp r15.w, r28.x
+-        mul r15.z, r14.x, r15.w
+-        mad r15.x, -r15.z, r27.z, r15.x
+-        rcp r16.x, r27.x
+-        mul r15.x, r15.x, r16.x
+-        mad r15.y, -r15.z, r27.w, r15.y
+-        rcp r16.y, r27.y
+-        mul r15.y, r15.y, r16.y
+-        mul r16.xyz, r15.x, c12
+-        mad r16.xyz, r15.y, c13, r16
+-        mad r16.xyz, r15.z, c14, r16
+-        add r16.xyz, r16, c15
+-        // towards the light, stopping short of it
+-        add r17.xyz, c72, -r16
+-        dp3 r17.w, r17, r17
++      add r17.xyz, c72, -r31
++      dp3 r17.w, r17, r17
++      // Skip the half metre excluded around the lamp before normalization.
++      mul r18.x, c158.x, c158.x
++      if_gt r17.w, r18.x
+         rsq r17.w, r17.w
+@@ -297,8 +278,22 @@
+         add r17.w, r17.w, -c158.x // stop half a metre short of the light: its own fitting shadowed it
+-        max r17.w, r17.w, c158.w
+         min r17.w, r17.w, r29.x
+-        mul r30.xyz, r17, r17.w
+-        mul r30.xyz, r30, c157.z
+-        mad r18.x, r13.w, c161.x, c161.y // start offset grows with distance, against self shadowing
+-        mad r13.xyz, r17, r18.x, r16 // where both rays start
++        // Clip x, y and w advance linearly. Start at the original
++        // pixel centre and project the direction only once per ray pair.
++        mov r27, c204
++        add r13.xy, vPos, c158.z
++        mul r13.xy, r13, c79.zw
++        mad r13.xy, r13, c160.x, c160.y
++        mul r13.y, r13.y, c160.y
++        mul r13.xy, r13, r13.w
++        mov r13.z, r13.w
++        dp3 r14.x, r17, c12
++        dp3 r14.y, r17, c13
++        dp3 r14.z, r17, c14
++        mul r16.xy, r14, r27
++        mad r16.xy, r14.z, r27.zwzw, r16
++        mul r16.z, r14.z, r28.x
++        mad r18.x, r13.w, c161.x, c161.y
++        mad r13.xyz, r16, r18.x, r13
++        mul r17.w, r17.w, c157.z
++        mul r30.xyz, r16, r17.w
+         // interleaved gradient noise shifts each pixel's steps by up to one step, otherwise
+@@ -322,3 +317,3 @@
+           add r18.y, r18.y, c162.w
+-          mad r31.xyz, r30, r18.y, r13
++          mad r15.xyz, r30, r18.y, r13
+           mov r18.w, c158.w
+@@ -329,16 +324,7 @@
+         rep i0
+-          add r31.xyz, r31, r30
++          add r15.xyz, r15, r30
+           add r18.x, r18.x, c157.z
+-          add r14.xyz, r31, -c15
+-          dp3 r15.x, r14, c12
+-          dp3 r15.y, r14, c13
+-          dp3 r15.z, r14, c14
+-          mul r16.w, r15.z, r28.x
+-          break_le r16.w, c158.w // behind the camera
+-          mul r16.x, r15.x, r27.x
+-          mad r16.x, r15.z, r27.z, r16.x
+-          mul r16.y, r15.y, r27.y
+-          mad r16.y, r15.z, r27.w, r16.y
+-          rcp r16.z, r16.w
+-          mul r16.xy, r16, r16.z
++          break_le r15.z, c158.w
++          rcp r16.z, r15.z
++          mul r16.xy, r15, r16.z
+           mad r12.xy, r16, c158.xy, c158.zz
+@@ -352,3 +338,3 @@
+           mul r14.x, r19.x, c209.w
+-          add r14.y, r16.w, -r14.x
++          add r14.y, r15.z, -r14.x
+           // depth only knows the front of a ped, so a sample far behind it keeps marching
+@@ -356,6 +342,6 @@
+           // thickness grows by the depth the step covered, so no step jumps over an occluder
+-          add r18.y, r16.w, -r18.z
++          add r18.y, r15.z, -r18.z
+           abs r18.y, r18.y
+           add r18.y, r18.y, r29.y
+-          mov r18.z, r16.w
++          mov r18.z, r15.z
+           if_gt r14.y, c158.w
+@@ -398,8 +384,3 @@
+       mov r13.zw, c138.x
+-      texldl r14, r13, s5
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      rcp r14.y, v0.w
+-      mul r14.y, r14.y, r14.x
+-      mad r15.xyz, v0, -r14.y, c15 // this pixel's world position
++      mov r15.xyz, r31 // this pixel's world position
+       add r16.xyz, c72, -r15 // and the way to the light
+diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS17.asm b/win32_30_nv8/deferred_lighting/deferred_lightingPS17.asm
+--- a/win32_30_nv8/deferred_lighting/deferred_lightingPS17.asm
++++ b/win32_30_nv8/deferred_lighting/deferred_lightingPS17.asm
+@@ -143,3 +143,4 @@
+     mul r0.w, r0.w, r2.y
+-    mad r2.xyz, v0, -r0.w, c15
++    mov r31.w, r2.y // receiver depth for contact shadows
++    mad r31.xyz, v0, -r0.w, c15 // receiver before shadow bias
+     texld r4, r1, s4
+@@ -176,3 +177,3 @@
+     nrm r5.xyz, r4
+-    add r4.xyz, r2, -c79
++    add r4.xyz, r31, -c79
+     mov r6.xyz, c80
+@@ -210,3 +211,3 @@
+     mov r12.xyz, r7 // FusionFix GGX lights: the view ray
+-    add r4.xyz, -r2, c79
++    add r4.xyz, -r31, c79
+     dp3 r0.w, r4, r4
+@@ -228,3 +229,3 @@
+     mul r20.xy, r20.x, c8.xy
+-    mad r2.xyz, r5, r20.x, r2 // scale bias with resolution
++    mad r2.xyz, r5, r20.x, r31 // scale bias with resolution
+     mul r4.xyz, r2.y, c73
+@@ -478,4 +479,4 @@
+     // --- while they are on); the depth is the game's own log depth (GBufferTextureSampler3, s5 here), decoded with c209.
++    mov r13.w, r31.w
+     mov r31.w, c157.y
+-    mov r27, c204 // projection _11, _22, _31, _32
+     mov r28, c203 // projection _34, -, -, magic
+@@ -488,30 +489,10 @@
+     cmp r13.x, -r13.y, c157.y, r13.x
++    add r13.z, r13.w, -r29.z
++    cmp r13.x, r13.z, c157.y, r13.x
+     if_lt r13.x, c157.y
+-      add r13.xy, vPos, c158.z
+-      mul r13.xy, r13, c86.zw
+-      mov r13.zw, c158.w
+-      texldl r14, r13, s5
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      mov r13.w, r14.x // this pixel's linear depth
+-      if_lt r14.x, r29.z
+-        // view space position from screen uv and depth, then world space
+-        mad r15.xy, r13, c160.x, c160.y
+-        mul r15.y, r15.y, c160.y
+-        mul r15.xy, r15, r14.x
+-        rcp r15.w, r28.x
+-        mul r15.z, r14.x, r15.w
+-        mad r15.x, -r15.z, r27.z, r15.x
+-        rcp r16.x, r27.x
+-        mul r15.x, r15.x, r16.x
+-        mad r15.y, -r15.z, r27.w, r15.y
+-        rcp r16.y, r27.y
+-        mul r15.y, r15.y, r16.y
+-        mul r16.xyz, r15.x, c12
+-        mad r16.xyz, r15.y, c13, r16
+-        mad r16.xyz, r15.z, c14, r16
+-        add r16.xyz, r16, c15
+-        // towards the light, stopping short of it
+-        add r17.xyz, c79, -r16
+-        dp3 r17.w, r17, r17
++      add r17.xyz, c79, -r31
++      dp3 r17.w, r17, r17
++      // Skip the half metre excluded around the lamp before normalization.
++      mul r18.x, c158.x, c158.x
++      if_gt r17.w, r18.x
+         rsq r17.w, r17.w
+@@ -520,8 +501,22 @@
+         add r17.w, r17.w, -c158.x // stop half a metre short of the light: its own fitting shadowed it
+-        max r17.w, r17.w, c158.w
+         min r17.w, r17.w, r29.x
+-        mul r30.xyz, r17, r17.w
+-        mul r30.xyz, r30, c157.z
+-        mad r18.x, r13.w, c161.x, c161.y // start offset grows with distance, against self shadowing
+-        mad r13.xyz, r17, r18.x, r16 // where both rays start
++        // Clip x, y and w advance linearly. Start at the original
++        // pixel centre and project the direction only once per ray pair.
++        mov r27, c204
++        add r13.xy, vPos, c158.z
++        mul r13.xy, r13, c86.zw
++        mad r13.xy, r13, c160.x, c160.y
++        mul r13.y, r13.y, c160.y
++        mul r13.xy, r13, r13.w
++        mov r13.z, r13.w
++        dp3 r14.x, r17, c12
++        dp3 r14.y, r17, c13
++        dp3 r14.z, r17, c14
++        mul r16.xy, r14, r27
++        mad r16.xy, r14.z, r27.zwzw, r16
++        mul r16.z, r14.z, r28.x
++        mad r18.x, r13.w, c161.x, c161.y
++        mad r13.xyz, r16, r18.x, r13
++        mul r17.w, r17.w, c157.z
++        mul r30.xyz, r16, r17.w
+         // interleaved gradient noise shifts each pixel's steps by up to one step, otherwise
+@@ -545,3 +540,3 @@
+           add r18.y, r18.y, c162.w
+-          mad r31.xyz, r30, r18.y, r13
++          mad r15.xyz, r30, r18.y, r13
+           mov r18.w, c158.w
+@@ -552,16 +547,7 @@
+         rep i0
+-          add r31.xyz, r31, r30
++          add r15.xyz, r15, r30
+           add r18.x, r18.x, c157.z
+-          add r14.xyz, r31, -c15
+-          dp3 r15.x, r14, c12
+-          dp3 r15.y, r14, c13
+-          dp3 r15.z, r14, c14
+-          mul r16.w, r15.z, r28.x
+-          break_le r16.w, c158.w // behind the camera
+-          mul r16.x, r15.x, r27.x
+-          mad r16.x, r15.z, r27.z, r16.x
+-          mul r16.y, r15.y, r27.y
+-          mad r16.y, r15.z, r27.w, r16.y
+-          rcp r16.z, r16.w
+-          mul r16.xy, r16, r16.z
++          break_le r15.z, c158.w
++          rcp r16.z, r15.z
++          mul r16.xy, r15, r16.z
+           mad r12.xy, r16, c158.xy, c158.zz
+@@ -575,3 +561,3 @@
+           mul r14.x, r19.x, c209.w
+-          add r14.y, r16.w, -r14.x
++          add r14.y, r15.z, -r14.x
+           // depth only knows the front of a ped, so a sample far behind it keeps marching
+@@ -579,6 +565,6 @@
+           // thickness grows by the depth the step covered, so no step jumps over an occluder
+-          add r18.y, r16.w, -r18.z
++          add r18.y, r15.z, -r18.z
+           abs r18.y, r18.y
+           add r18.y, r18.y, r29.y
+-          mov r18.z, r16.w
++          mov r18.z, r15.z
+           if_gt r14.y, c158.w
+@@ -621,8 +607,3 @@
+       mov r13.zw, c138.x
+-      texldl r14, r13, s5
+-      pow r19.x, c209_abs.z, r14.x // linear = near * (far / near)^raw
+-      mul r14.x, r19.x, c209.w
+-      rcp r14.y, v0.w
+-      mul r14.y, r14.y, r14.x
+-      mad r15.xyz, v0, -r14.y, c15 // this pixel's world position
++      mov r15.xyz, r31 // this pixel's world position
+       add r16.xyz, c79, -r15 // and the way to the light

@@ -248,6 +248,8 @@ At night, stand in a headlight beam facing the vehicle with a wall running along
 
 For a capture with the camera inside the beam, check VS3 or VS6. Vertex b5 should be zero when the light reaches a clip plane, even with LightVolumeDepth on. Point the camera at a distant lamp wholly between both planes and check that b5 returns to one. Compare GPU time for the local lighting pass in both positions.
 
+For local contact shadows, compare a nearby lamp, the edge of a vehicle and the player under an interior filler light. Check both the single and double ray ranges while moving across the screen. The march shares the light shader's original depth and world position with the shape tests. It advances in clip space and divides by W for each depth lookup. Check the player exclusion sphere and a wall within half a metre of the light, where the ray has no usable length.
+
 ## Windshield at the screen edge
 
 From the driver’s seat, look across the A-pillar at a patterned facade or lettering. Turn the camera both ways so the same details enter and leave through the side window and the windshield. Compare a stationary view and a slow pan with FSR at 1920 × 1080. Repeat with SSRCarWindows off to isolate the forward glass reflection. SSR debug view 6 shows the view-angle weight in blue on participating panes. The car glass has its own screen-space trace even when the main SSR profiler row shows only resolve.
