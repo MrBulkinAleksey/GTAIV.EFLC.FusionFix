@@ -603,13 +603,14 @@ export void DrawSSRDebugOverlay()
 
     auto& h = R.SSREffectHandles;
     ID3DXEffect* effect = R.SSREffect;
-    effect->SetTexture(h.DebugTex2D, R.SSRDebugTex->mD3DTexture);
+    effect->SetTexture(h.DebugTex2D, R.SSRDebugTex);
     UINT passes = 0;
     if (SUCCEEDED(effect->SetTechnique(h.techSSRDebugCopy)) && SUCCEEDED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
     {
         if (passes) DrawBoundEffectPass(pDevice, effect, 0, screenQuad);
         effect->End();
     }
+    effect->SetTexture(h.DebugTex2D, nullptr);
 
     SAFE_RELEASE(rt0);
 }

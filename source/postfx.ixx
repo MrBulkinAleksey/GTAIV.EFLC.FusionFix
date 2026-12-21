@@ -167,13 +167,39 @@ private:
         R.SkyMultiScatterTex = rage::CreateEmptyRenderTarget("SkyMultiScatterTex", 32, 32, 64, desc, R.SkyMultiScatterSurf);
         R.SkyViewTex = rage::CreateEmptyRenderTarget("SkyViewTex", R.SkyViewWidth, R.SkyViewHeight, 64, desc, R.SkyViewSurf);
         // Keep the side radiance at full precision before the palette match.
-        auto* device = RealDevice(rage::grcDevice::GetD3DDevice());
-        if (device && R.SkyViewSurf && SUCCEEDED(device->CreateTexture(1, R.SkyViewHeight, 1, D3DUSAGE_RENDERTARGET,
-            D3DFMT_A32B32G32R32F, D3DPOOL_DEFAULT, &R.SkySideTex, nullptr)) && R.SkySideTex)
+        if (R.SkyViewSurf)
+            CreatePassTarget(rage::grcDevice::GetD3DDevice(), 1, R.SkyViewHeight,
+                R.SkySideTex, R.SkySideSurf, D3DFMT_A32B32G32R32F);
+    }
+
+    static void ReleaseDebugTarget()
+    {
+        auto& R = PostFxResources;
+        SAFE_RELEASE(R.SSRDebugSurf);
+        SAFE_RELEASE(R.SSRDebugTex);
+        R.debugTargetRetryStart = 0;
+        R.bSSRDebugValid = false;
+    }
+
+    // The full-size debug overlay is shared by reflections, shadows,
+    // indirect light and skin. Glass writes its debug view directly.
+    static void UpdateDebugTarget(IDirect3DDevice9* device)
+    {
+        auto& R = PostFxResources;
+        const int mode = R.SSRDebugMode();
+        if (!mode || mode == R.kGlassDebugMode || !R.SSREffect)
         {
-            if (FAILED(R.SkySideTex->GetSurfaceLevel(0, &R.SkySideSurf)))
-                SAFE_RELEASE(R.SkySideTex);
+            if (R.SSRDebugTex || R.debugTargetRetryStart) ReleaseDebugTarget();
+            return;
         }
+        if (R.SSRDebugTex || PassTargetCoolingDown(R.debugTargetRetryStart)) return;
+        auto* scene = R.SSRSurf ? R.SSRSurf : R.SceneDepthSurf;
+        D3DSURFACE_DESC desc{};
+        if (!scene || FAILED(scene->GetDesc(&desc))) return;
+        if (CreatePassTarget(device, desc.Width, desc.Height, R.SSRDebugTex, R.SSRDebugSurf))
+            R.debugTargetRetryStart = 0;
+        else
+            R.debugTargetRetryStart = GetTickCount();
     }
 
     // D3DX holds references to its texture parameters after End. Both
@@ -221,7 +247,7 @@ private:
         ReleaseTarget(R.SSRHalfTex, R.SSRHalfSurf);
         ReleaseTarget(R.SSRHalfDenoisedTex, R.SSRHalfDenoisedSurf);
         ReleaseTarget(R.SSRMarchDepthTex, R.SSRMarchDepthSurf);
-        ReleaseTarget(R.SSRDebugTex, R.SSRDebugSurf);
+        ReleaseDebugTarget();
         for (int half = 0; half < 2; ++half)
         {
             ReleaseTarget(R.SSRTraceTex[half], R.SSRTraceSurf[half]);
@@ -234,7 +260,7 @@ private:
         R.SSRResult = nullptr;
         R.nSSRAccumFrame = R.nSSRHistoryFrame = 0;
         R.bSSRTraceHalfValid = R.bSSRValidThisFrame = R.bSSRHistoryThisFrame = false;
-        R.bSSRDenoised = R.bSSRDebugValid = R.bSSRReprojValid = false;
+        R.bSSRDenoised = R.bSSRReprojValid = false;
 
         for (auto*& surface : R.AOCamDepthSurf)
             SAFE_RELEASE(surface);
@@ -549,8 +575,6 @@ private:
             {
                 PostFxResources.SkinLightTex[i] = rage::CreateEmptyRenderTarget(i ? "SkinLightTex1" : "SkinLightTex0", width, height, 64, aoDesc, PostFxResources.SkinLightSurf[i]);
             }
-
-            PostFxResources.SSRDebugTex = rage::CreateEmptyRenderTarget("SSRDebugTex", width, height, 64, aoDesc, PostFxResources.SSRDebugSurf);
 
             // Clear only the new surfaces. A device Clear would also hit
             // any other bound colour targets and reset the game viewport.
@@ -2483,6 +2507,7 @@ private:
         }
         if (auto vp = rage::GetCurrentViewport())
             SSRTrace::Line("lighting phase: vp %p %dx%d", static_cast<void*>(vp), int(vp->mWidth), int(vp->mHeight));
+        UpdateDebugTarget(pDevice);
         ProfilerMark(pDevice, kProfAO, true);
         RenderAmbientOcclusion();
         ProfilerMark(pDevice, kProfAO, false);

@@ -1273,7 +1273,8 @@ public:
     float fSSRTemporalBlend = 0.85f;
     // What deferred_lighting gets this frame: one of the textures above.
     IDirect3DTexture9* SSRResult = nullptr;
-    rage::grcRenderTargetPC* SSRDebugTex = nullptr;
+    IDirect3DTexture9* SSRDebugTex = nullptr;
+    DWORD debugTargetRetryStart = 0;
     IDirect3DSurface9* SSRDebugSurf = nullptr;
     bool bSSRDebugValid = false;
     bool bSSRTraceHalfValid = false; // SSRTraceTex[1] holds this frame's raw half-res SSR trace for DXR ray skipping

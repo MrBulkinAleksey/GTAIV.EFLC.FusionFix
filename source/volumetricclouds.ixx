@@ -81,25 +81,6 @@ static constexpr RenderStateValue kCloudRenderStates[] =
     { D3DRS_COLORWRITEENABLE1, 0xF },
 };
 
-// Create outside the game's streaming budget. A texture is usable only
-// after we also have its render surface.
-static bool CreateCloudTarget(IDirect3DDevice9* device, UINT width, UINT height,
-                              IDirect3DTexture9*& texture, IDirect3DSurface9*& surface)
-{
-    if (FAILED(RealDevice(device)->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET,
-        D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &texture, nullptr)) || !texture)
-        return false;
-    if (SUCCEEDED(texture->GetSurfaceLevel(0, &surface)) && surface)
-        return true;
-    SAFE_RELEASE(texture);
-    return false;
-}
-
-static bool CloudAllocationCoolingDown(DWORD failedAt)
-{
-    return failedAt && GetTickCount() - failedAt < 2000u;
-}
-
 static PostFxResource::CloudReflectionHalfTarget* ReflectionHalfTarget(IDirect3DDevice9* device, float width, float height)
 {
     auto& R = PostFxResources;
@@ -117,12 +98,12 @@ static PostFxResource::CloudReflectionHalfTarget* ReflectionHalfTarget(IDirect3D
         if (!target.surf || (slot->surf && uses - target.used > uses - slot->used))
             slot = &target;
     }
-    if (CloudAllocationCoolingDown(R.cloudHalfRetryStart))
+    if (PassTargetCoolingDown(R.cloudHalfRetryStart))
         return nullptr;
     SAFE_RELEASE(slot->surf);
     SAFE_RELEASE(slot->tex);
     *slot = {};
-    if (!CreateCloudTarget(device, w, h, slot->tex, slot->surf))
+    if (!CreatePassTarget(device, w, h, slot->tex, slot->surf))
     {
         R.cloudHalfRetryStart = GetTickCount();
         return nullptr;
@@ -164,14 +145,14 @@ static bool EnsureRayCloudMap(IDirect3DDevice9* device)
     if (R.rayCloudRequest == desired)
     {
         if (R.RayCloudSurf) return true;
-        if (CloudAllocationCoolingDown(R.rayCloudRetryStart)) return false;
+        if (PassTargetCoolingDown(R.rayCloudRetryStart)) return false;
     }
 
     ReleaseRayCloudMap();
     R.rayCloudRequest = desired;
     for (UINT candidate : { 1536u, 1024u, 768u, 512u })
     {
-        if (candidate <= desired && CreateCloudTarget(device, candidate, candidate, R.RayCloudTex, R.RayCloudSurf))
+        if (candidate <= desired && CreatePassTarget(device, candidate, candidate, R.RayCloudTex, R.RayCloudSurf))
         {
             R.rayCloudSize = candidate;
             R.rayCloudRetryStart = 0;
