@@ -256,6 +256,8 @@ Park near (-966, 901, 13.9) facing down the street with the left mirror visible 
 
 Use repeated material_inspect samples on a patched part of the road and the base of a wall. Include even and odd scene frames. In this scene the overlays on nj02road_33, sw18_plazaglu and sw24glue should keep blend 1 5/6. A jump to 1 2/2 on alternate frames brightens them before the sun or windshield draws. Check a frame with no REFLECTION_MAP_COLOUR update as well as a frame with one. MIRROR_RT should still show additive lamp coronas with depth testing and no depth writes. Compare with ReflectionsHalfRate at 0 and restore the original value.
 
+For a nearby lamp post, compare the packed normals on both sides of a vertical edge. Let the vehicle settle for two seconds with no camera input. The first-person log should now show a steady head offset in the parked car. Rotate the view, pull away, stop again and switch vehicles. Verify that steering, suspension motion and the mirror still follow the vehicle and that bike lean is unaffected.
+
 ## Windshield at the screen edge
 
 From the driver’s seat, look across the A-pillar at a patterned facade or lettering. Turn the camera both ways so the same details enter and leave through the side window and the windshield. Compare a stationary view and a slow pan with FSR at 1920 × 1080. Repeat with SSRCarWindows off to isolate the forward glass reflection. SSR debug view 6 shows the view-angle weight in blue on participating panes. The car glass has its own screen-space trace even when the main SSR profiler row shows only resolve.

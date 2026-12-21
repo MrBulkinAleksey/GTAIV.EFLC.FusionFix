@@ -450,6 +450,10 @@ namespace FirstPerson
         float matrices[History][16]{};
         int count = 0;
         uint32_t lastFrame = 0;
+        Vehicle lastVehicle = 0;
+        uint32_t parkedSince = 0, parkedSamples = 0;
+        static constexpr float ParkedSpeed = 0.05f; // m/s
+        static constexpr uint32_t SettleMs = 1000;
         std::map<uint32_t, std::array<float, 3>> learned; // by vehicle model
         std::array<float, 3> lastLearned[2]{ { 0.0f, -0.2f, 0.56f }, { 0.0f, 0.0f, 0.6f } }; // car, bike
 
@@ -466,9 +470,14 @@ namespace FirstPerson
         }
 
         // The ped's matrix of this frame; a gap of a few frames is a new stint in a vehicle.
-        void Push(const float* m, uint32_t frame)
+        void Push(const float* m, uint32_t frame, Vehicle vehicle)
         {
-            if (count && frame - lastFrame > 4) count = 0;
+            if (vehicle != lastVehicle || frame - lastFrame > 4)
+            {
+                count = 0;
+                parkedSamples = 0;
+                lastVehicle = vehicle;
+            }
             lastFrame = frame;
             for (int k = History - 1; k > 0; --k)
                 std::copy_n(matrices[k - 1], 16, matrices[k]);
@@ -476,25 +485,46 @@ namespace FirstPerson
             count = std::min(count + 1, History);
         }
 
-        void Update(const float (&head)[3], uint32_t model, bool bike, float speed, float (&out)[3])
+        bool Update(uintptr_t ped, uint32_t model, bool bike, float speed, float (&out)[3])
         {
-            // a ped just sat down may still be moving into the seat: learn once he has sat a moment
-            if (speed < LearnBelowSpeed && count == History)
+            // A parked driver's idle animation moves the eye sideways by
+            // several centimetres. Average the first second of valid samples,
+            // then hold only the local offset. PlaceFinal still follows the
+            // current vehicle transform and the player's look direction.
+            const bool parked = lastVehicle && model && !bike && speed < ParkedSpeed && CTimer::m_snTimeInMilliseconds;
+            const uint32_t now = parked ? uint32_t(*CTimer::m_snTimeInMilliseconds) : 0;
+            if (!parked) parkedSamples = 0;
+            const bool settled = parkedSamples >= History && now - parkedSince >= SettleMs;
+            auto it = learned.find(model);
+            const bool learn = !settled && speed < LearnBelowSpeed && count == History;
+            float head[3]{};
+            if ((learn || it == learned.end()) && !HeadBonePosition(ped, head))
+                return false;
+            if (learn)
             {
                 float local[3];
                 ToLocal(matrices[0], head, local);
                 if (Plausible(local))
                 {
-                    auto [it, fresh] = learned.try_emplace(model, std::array<float, 3>{ local[0], local[1], local[2] });
-                    if (!fresh)
-                        for (int i = 0; i < 3; ++i) it->second[i] += (local[i] - it->second[i]) * 0.1f;
+                    float weight = 0.1f;
+                    if (parked)
+                    {
+                        if (!parkedSamples) parkedSince = now;
+                        ++parkedSamples;
+                        // Keep the normal easing limit as the car stops.
+                        weight = 1.0f / (9.0f + float(parkedSamples));
+                    }
+                    if (it == learned.end())
+                        it = learned.emplace(model, std::array<float, 3>{ local[0], local[1], local[2] }).first;
+                    else
+                        for (int i = 0; i < 3; ++i) it->second[i] += (local[i] - it->second[i]) * weight;
                     lastLearned[bike] = it->second;
                 }
             }
-            if (auto it = learned.find(model); it != learned.end())
+            if (it != learned.end())
             {
                 std::copy(it->second.begin(), it->second.end(), out);
-                return;
+                return true;
             }
             const auto& guess = lastLearned[bike];
             std::copy(guess.begin(), guess.end(), out);
@@ -511,6 +541,7 @@ namespace FirstPerson
                     std::copy(std::begin(local), std::end(local), out);
                 }
             }
+            return true;
         }
     };
     static SeatTracker seatTracker;
@@ -565,16 +596,13 @@ namespace FirstPerson
         }
 
         const uint32_t frame = *CTimer::m_frameCount;
-        seatTracker.Push(pedMatrix, frame);
-        float head[3]{};
-        if (!HeadBonePosition(ped, head))
-            return skip("no head bone");
+        seatTracker.Push(pedMatrix, frame, vehicle);
         // The head in the ped's frame as the tracker has it this frame, then eased into the seat the eye is put
         // at: the car's own motion is in the ped's matrix, so this holds back only what the head itself does
         // (the driving animation, a pick of another of the tracker's frames before the model is learned).
         float raw[3]{};
-        const bool learned = seatTracker.learned.contains(model);
-        seatTracker.Update(head, model, Natives::IsCharOnAnyBike(handle), speed, raw);
+        if (!seatTracker.Update(ped, model, Natives::IsCharOnAnyBike(handle), speed, raw))
+            return skip("no head bone");
         static float lastRaw[3]{};
         if (frame - seatFrame > 4)
         {
@@ -593,7 +621,7 @@ namespace FirstPerson
         {
             jumpLogFrame = frame;
             FusionLog::Write("FirstPerson", "Vehicle", "head jumped %.3f m in the ped's frame (%s, speed %.1f): %.3f %.3f %.3f -> %.3f %.3f %.3f\n",
-                jump, learned ? "learned" : "not learned yet", speed, lastRaw[0], lastRaw[1], lastRaw[2], raw[0], raw[1], raw[2]);
+                jump, seatTracker.learned.contains(model) ? "learned" : "not learned yet", speed, lastRaw[0], lastRaw[1], lastRaw[2], raw[0], raw[1], raw[2]);
         }
         std::copy(std::begin(raw), std::end(raw), lastRaw);
         seatFrame = frame;
