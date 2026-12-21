@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <utility>
 
 namespace GtaIV::ScriptDisplay
 {
@@ -54,13 +53,4 @@ namespace GtaIV::ScriptDisplay
             return misses >= 2;
         }
     };
-
-    inline void ConvertRow(uint8_t* bgra, uint32_t width)
-    {
-        for (uint32_t i=0;i<width;++i, bgra+=4)
-        {
-            std::swap(bgra[0],bgra[2]);
-            bgra[3]=255;
-        }
-    }
 }

@@ -72,22 +72,12 @@ namespace TargetReads
                 const auto hr = s.staging->LockRect(&lock,nullptr,D3DLOCK_READONLY|D3DLOCK_DONOTWAIT);
                 if (hr == D3DERR_WASSTILLDRAWING) return Result::Pending;
                 if (FAILED(hr)) { s.Reset(); return Result::Unsupported; }
-                bool ok = lock.pBits && lock.Pitch >= int(desc.Width*4);
-                if (ok && display)
-                {
-                    // The screen writes depth even where the video is black.
-                    // Copy entire rows, respecting the staging surface pitch.
-                    ok = outW==desc.Width && outH==desc.Height;
-                    for (uint32_t y=0;ok && y<outH;++y)
-                    {
-                        auto* row = pixels+size_t(y)*outW*4;
-                        ok = Copy(row,reinterpret_cast<uintptr_t>(lock.pBits)+size_t(y)*lock.Pitch,outW*4);
-                        if (ok) GtaIV::ScriptDisplay::ConvertRow(row,outW);
-                    }
-                }
-                else if (ok)
-                    ok = DecodeRawPixels(static_cast<const uint8_t*>(lock.pBits),uint32_t(lock.Pitch),desc.Width,
-                        desc.Height,uint32_t(desc.Format),outW,outH,pixels,lens);
+                // Script screens occlude the backing even at black pixels.
+                // Keep alpha on ordinary render targets that provide it.
+                const bool ok = lock.pBits && lock.Pitch >= int(desc.Width*4) &&
+                    (!display || (outW == desc.Width && outH == desc.Height)) &&
+                    DecodeRawPixels(static_cast<const uint8_t*>(lock.pBits),uint32_t(lock.Pitch),desc.Width,
+                        desc.Height,display ? FmtX8R8G8B8 : uint32_t(desc.Format),outW,outH,pixels,lens);
                 s.staging->UnlockRect();
                 if (!ok) { s.Reset(); return Result::Unsupported; }
                 if (!s.consumed)

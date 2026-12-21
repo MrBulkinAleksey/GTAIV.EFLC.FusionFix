@@ -32,6 +32,7 @@ module;
 #include <skin_binding.hpp>
 #include <renderer/writer.hpp>
 #include <renderer/residency.hpp>
+#include <renderer/texture_decode.hpp>
 #include <renderer/reflector.hpp>
 #include <renderer/acceleration.hpp>
 #include <renderer/emission.hpp>
@@ -971,25 +972,18 @@ namespace
             }
             return true;
         }
-        if ((format != FmtA8R8G8B8 && format != FmtX8R8G8B8) || pitch < width*4u) return false;
-        for (uint32_t y = 0; y < outH; ++y)
+        if ((format != FmtA8R8G8B8 && format != FmtX8R8G8B8) || reinterpret_cast<uintptr_t>(src) < 0x10000)
+            return false;
+        // Streaming can retire the backing memory during a read. Guard the
+        // entire conversion so a failed decode can retry the device copy.
+        __try
         {
-            const uint32_t sy = (y * height) / outH;
-            for (uint32_t x = 0; x < outW; ++x)
-            {
-                const uint32_t sx = (x * width) / outW;
-                uint8_t bgra[4];
-                const uintptr_t addr = reinterpret_cast<uintptr_t>(src) + size_t(sy) * pitch + size_t(sx) * 4;
-                if (!Copy(bgra, addr, 4))
-                    return false;
-                auto* dst = &dstRgba[(size_t(y) * outW + x) * 4];
-                dst[0] = bgra[2];
-                dst[1] = bgra[1];
-                dst[2] = bgra[0];
-                dst[3] = format == FmtA8R8G8B8 ? bgra[3] : 255;
-            }
+            return RenderScene::DecodeBgra(src,pitch,width,height,outW,outH,dstRgba,format == FmtX8R8G8B8);
         }
-        return true;
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
     }
 
 #include "dxrtargetreads.inl"

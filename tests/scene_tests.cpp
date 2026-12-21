@@ -16,6 +16,7 @@
 #include "renderer/frame_pacing.hpp"
 #include "renderer/display_transfer.hpp"
 #include "renderer/residency.hpp"
+#include "renderer/texture_decode.hpp"
 #include "renderer/reflector.hpp"
 #include "renderer/screen_targets.hpp"
 #include "renderer/effect_cache.hpp"
@@ -2173,11 +2174,28 @@ TEST(scene_script_display_follows_the_current_named_render_target)
 
 TEST(scene_script_display_even_black_pixels_occlude_the_cracked_backing)
 {
-    uint8_t row[]{0,0,0,0, 12,25,100,127, 42};
-    GtaIV::ScriptDisplay::ConvertRow(row,2);
+    const uint8_t bgra[]{0,0,0,0, 12,25,100,127};
+    uint8_t row[9]{};
+    row[8] = 42;
+    CHECK(RS::DecodeBgra(bgra,8,2,1,2,1,row,true));
     CHECK(!row[0] && !row[1] && !row[2] && row[3] == 255);
     CHECK(row[4] == 100 && row[5] == 25 && row[6] == 12 && row[7] == 255);
     CHECK(row[8] == 42);
+}
+
+TEST(scene_bgra_upload_preserves_alpha_pitch_and_nearest_reduction)
+{
+    const uint8_t bgra[]{
+        1,2,3,4, 5,6,7,8, 9,10,11,12, 255,255,255,255,
+        13,14,15,16, 17,18,19,20, 21,22,23,24
+    };
+    uint8_t out[16]{};
+    CHECK(RS::DecodeBgra(bgra,16,3,2,2,2,out,false));
+    const uint8_t expected[]{3,2,1,4, 7,6,5,8, 15,14,13,16, 19,18,17,20};
+    CHECK(!std::memcmp(out,expected,sizeof(out)));
+    CHECK(!RS::DecodeBgra(bgra,11,3,2,2,2,out,false));
+    CHECK(!RS::DecodeBgra(bgra,16,3,2,0,2,out,false));
+    CHECK(!RS::DecodeBgra(bgra,16,3,2,4,1,out,false));
 }
 
 TEST(scene_script_display_requires_distinct_body_draws_to_detect_damage)
