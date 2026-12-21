@@ -437,7 +437,8 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, float blocker, float3 s
     bool flash = shape.z > 0.0;
     float t = centre - max(0.0,shape.z);
     bool planeHit = !flash && all(shape.xy > 0.001);
-    if (!planeHit && (t <= ray.TMin || t >= min(limit,blocker))) return;
+    const float endT = min(limit,blocker);
+    if (!planeHit && (t <= ray.TMin || t >= endT)) return;
     float3 delta = offset - ray.Direction*centre;
     float falloff = saturate(1.0 - dot(delta,delta) / max(flash ? 1e-6 : 0.001,s.radius*s.radius));
     if (falloff <= 0.0) return;
@@ -451,6 +452,7 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, float blocker, float3 s
         float denom=dot(front,ray.Direction);
         if (abs(denom)<0.001) return;
         t=dot(front,offset)/denom;
+        if (t <= ray.TMin || t >= endT) return;
         float3 right=normalize(cross(abs(front.z)<0.99 ? float3(0,0,1) : float3(0,1,0),front));
         float3 v=ray.Direction*t-offset;
         float2 local = float2(dot(v,right),dot(v,cross(front,right)));
@@ -462,7 +464,7 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, float blocker, float3 s
             const float2 cs = UnpackHalf2(atlas.w);
             const float2 coord = float2(dot(local,cs),dot(local,float2(cs.y,-cs.x))) / shape.xy;
             const float edge = max(abs(coord.x),abs(coord.y));
-            if (edge >= 1.0 || t <= ray.TMin || t >= min(limit,blocker)) return;
+            if (edge >= 1.0) return;
             const float2 uv = lerp(UnpackHalf2(atlas.y),UnpackHalf2(atlas.z),0.5 + 0.5 * coord);
             textureAlpha = saturate(SampleTextureAlpha(atlas.x,uv)) * (1.0 - smoothstep(0.90,1.0,edge));
         }
@@ -470,9 +472,9 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, float blocker, float3 s
         {
             const float2 coord = local / shape.xy;
             falloff = saturate(1.0-dot(coord,coord));
+            if (falloff <= 0.0) return;
         }
     }
-    if (t <= ray.TMin || t >= min(limit,blocker) || falloff <= 0.0) return;
     float alpha = (textureAlpha >= 0.0 ? textureAlpha : falloff*falloff)*abs(s.opacity);
     float3 color = flash ? s.color : min(s.color,6.0);
     bool blended = s.opacity < 0.0;
@@ -597,8 +599,18 @@ float4 SurfaceEmission(RayDesc ray, float solidDistance, out float firstDistance
     spriteKind = 0u;
     if (debugView == 8u && mainReflection && sprites.tag && (!hits.count || sprites.first.t < hits.depths[0]))
         spriteKind = sprites.first.layer.a < 1.0 ? 2u : 1u;
-    if (sprites.tag) dynamicEmission = sprites.tag;
-    if (!sprites.tag)
+    if (sprites.tag)
+    {
+        dynamicEmission = sprites.tag;
+        // SpriteGlow already applied inset haze at the actual depth.
+        // A single sprite needs neither a weighted tail nor pane intervals.
+        if (sprites.second.t == NoSprite && !hits.count && aperture.w <= 0.0)
+        {
+            firstDistance = sprites.first.t;
+            return sprites.first.layer;
+        }
+    }
+    else
     {
         if (!hits.count)
         {
