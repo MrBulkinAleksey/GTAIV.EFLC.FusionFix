@@ -1130,9 +1130,7 @@ public:
     {
         static constexpr DWORD StreamCount = Geometry ? MaxStreams : 1;
         IDirect3DDevice9* device = nullptr;
-        IDirect3DSurface9* rt[4]{};
-        IDirect3DSurface9* ds = nullptr;
-        D3DVIEWPORT9 viewport{};
+        SavedFrameTargets targets;
         IDirect3DVertexShader9* vs = nullptr;
         IDirect3DPixelShader9* ps = nullptr;
         IDirect3DVertexDeclaration9* decl = nullptr;
@@ -1165,12 +1163,8 @@ public:
         DWORD samplerStates0[std::size(SamplerStates)]{};
         DWORD vertexSamplerStates0[std::size(SamplerStates)]{};
 
-        explicit SavedState(IDirect3DDevice9* dev) : device(dev)
+        explicit SavedState(IDirect3DDevice9* dev) : device(dev), targets(dev)
         {
-            for (DWORD i = 0; i < 4; ++i)
-                device->GetRenderTarget(i, &rt[i]);
-            device->GetDepthStencilSurface(&ds);
-            device->GetViewport(&viewport);
             device->GetVertexShader(&vs);
             device->GetPixelShader(&ps);
             device->GetVertexDeclaration(&decl);
@@ -1198,10 +1192,7 @@ public:
 
         ~SavedState()
         {
-            for (DWORD i = 0; i < 4; ++i)
-                device->SetRenderTarget(i, rt[i]);
-            device->SetDepthStencilSurface(ds);
-            device->SetViewport(&viewport);
+            targets.Restore();
             device->SetVertexShader(vs);
             device->SetPixelShader(ps);
             if (decl)
@@ -1228,9 +1219,6 @@ public:
                     device->SetSamplerState(D3DVERTEXTEXTURESAMPLER0, SamplerStates[i], vertexSamplerStates0[i]);
             }
 
-            for (auto& s : rt)
-                SAFE_RELEASE(s);
-            SAFE_RELEASE(ds);
             SAFE_RELEASE(vs);
             SAFE_RELEASE(ps);
             SAFE_RELEASE(decl);
@@ -1635,8 +1623,7 @@ public:
             return false;
 
         StateBackup backup(device);
-        const bool bound = SUCCEEDED(device->SetRenderTarget(1, nullptr)) &&
-            SUCCEEDED(device->SetRenderTarget(2, nullptr)) && SUCCEEDED(device->SetRenderTarget(3, nullptr)) &&
+        const bool bound = backup.targets.DetachSecondary() &&
             SUCCEEDED(device->SetRenderTarget(0, atlasSurf)) && SUCCEEDED(device->SetDepthStencilSurface(PlayerShadowDS));
         atlasSurf->Release();
         D3DVIEWPORT9 fullVP{ 0, 0, AtlasW, AtlasH, 0.0f, 1.0f };

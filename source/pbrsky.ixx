@@ -129,7 +129,13 @@ static bool DrawTables(IDirect3DDevice9* pDevice, float sunHeight, float haze)
     pDevice->SetRenderTarget(1, nullptr);
     SavedFullscreenConstants constants(pDevice);
     SavedEffectPassStates states(pDevice);
-    SavedSamplerSlots samplers(pDevice);
+    SavedSamplerRange<0, 2> samplers(pDevice);
+    if (!samplers.saved || !constants.saved)
+    {
+        pDevice->SetRenderTarget(1, oldTarget1);
+        SAFE_RELEASE(oldTarget1);
+        return false;
+    }
     SavedVertexInput vertexInput(pDevice);
     pDevice->SetDepthStencilSurface(nullptr);
     // On the game's caching wrapper and on the device behind it: the wrapper leaves out a value it believes is set

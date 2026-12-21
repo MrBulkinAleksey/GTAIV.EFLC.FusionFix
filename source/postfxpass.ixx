@@ -81,39 +81,43 @@ namespace PostFxPass
     export constexpr DWORD kSSRSamplerSlots = 11;
     export constexpr DWORD kSSRTextureSlots = 11;
 
-    // The textures and the sampler states of the first kSSRTextureSlots samplers, saved on
-    // construction and put back on destruction: deferred_lighting draws right after FusionFix's
-    // passes and reads what the game bound there before them (the G-buffer normals on s1, and
-    // more on s4). The AO pass left its own textures on s1 to s4 once GTAO used them.
-    export struct SavedSamplerSlots
+    // Snapshot only the samplers a pass reads. D3DX may change their
+    // state, so restore the runtime values through both device interfaces.
+    export template<DWORD First, DWORD Count>
+    struct SavedSamplerRange
     {
         IDirect3DDevice9* device;
-        IDirect3DBaseTexture9* textures[kSSRTextureSlots] = {};
-        DWORD states[kSSRSamplerSlots][std::size(kSSRSamplerStates)] = {};
+        IDirect3DBaseTexture9* textures[Count]{};
+        DWORD states[Count][std::size(kSSRSamplerStates)]{};
+        bool saved = true;
 
-        explicit SavedSamplerSlots(IDirect3DDevice9* pDevice) : device(pDevice)
+        explicit SavedSamplerRange(IDirect3DDevice9* pDevice) : device(pDevice)
         {
-            for (DWORD slot = 0; slot < kSSRTextureSlots; ++slot)
-                device->GetTexture(slot, &textures[slot]);
-            for (DWORD slot = 0; slot < kSSRSamplerSlots; ++slot)
-                for (size_t i = 0; i < std::size(kSSRSamplerStates); ++i)
-                    device->GetSamplerState(slot, kSSRSamplerStates[i].state, &states[slot][i]);
-        }
-
-        ~SavedSamplerSlots()
-        {
-            for (DWORD slot = 0; slot < kSSRSamplerSlots; ++slot)
-                for (size_t i = 0; i < std::size(kSSRSamplerStates); ++i)
-                    device->SetSamplerState(slot, kSSRSamplerStates[i].state, states[slot][i]);
-            for (DWORD slot = 0; slot < kSSRTextureSlots; ++slot)
+            auto* real = RealDevice(device);
+            for (DWORD i = 0; i < Count; ++i)
             {
-                SetTextureBoth(device, slot, textures[slot]);
-                SAFE_RELEASE(textures[slot]);
+                if (FAILED(real->GetTexture(First + i, &textures[i]))) saved = false;
+                for (size_t j = 0; j < std::size(kSSRSamplerStates); ++j)
+                    if (FAILED(real->GetSamplerState(First + i, kSSRSamplerStates[j].state, &states[i][j]))) saved = false;
             }
         }
 
-        SavedSamplerSlots(const SavedSamplerSlots&) = delete;
-        SavedSamplerSlots& operator=(const SavedSamplerSlots&) = delete;
+        ~SavedSamplerRange()
+        {
+            for (DWORD i = 0; i < Count; ++i)
+            {
+                if (saved)
+                {
+                    for (size_t j = 0; j < std::size(kSSRSamplerStates); ++j)
+                        SetSamplerStateBoth(device, First + i, kSSRSamplerStates[j].state, states[i][j]);
+                    SetTextureBoth(device, First + i, textures[i]);
+                }
+                SAFE_RELEASE(textures[i]);
+            }
+        }
+
+        SavedSamplerRange(const SavedSamplerRange&) = delete;
+        SavedSamplerRange& operator=(const SavedSamplerRange&) = delete;
     };
 
     // For effects begun with D3DXFX_DONOTSAVESTATE. D3DX's own state saving goes through state blocks on the game's
@@ -187,26 +191,29 @@ namespace PostFxPass
     // SSR.fx, AO.fx, Clouds.fx and SkyAtmosphere.fx use a pass-through
     // vertex shader with no parameters. Save the pixel registers touched by
     // the effect, leaving the game's vertex constants and bone palette alone.
-    export struct SavedFullscreenConstants
+    export template<UINT First, UINT Count>
+    struct SavedPixelConstants
     {
         IDirect3DDevice9* device;
-        std::array<float, kPSConstCount * 4> ps;
+        std::array<float, Count * 4> ps;
         bool saved;
 
-        explicit SavedFullscreenConstants(IDirect3DDevice9* pDevice) : device(pDevice),
-            saved(SUCCEEDED(RealDevice(device)->GetPixelShaderConstantF(0, ps.data(), kPSConstCount))) {}
+        explicit SavedPixelConstants(IDirect3DDevice9* pDevice) : device(pDevice),
+            saved(SUCCEEDED(RealDevice(device)->GetPixelShaderConstantF(First, ps.data(), Count))) {}
 
-        ~SavedFullscreenConstants()
+        ~SavedPixelConstants()
         {
             if (!saved) return;
-            device->SetPixelShaderConstantF(0, ps.data(), kPSConstCount);
+            device->SetPixelShaderConstantF(First, ps.data(), Count);
             if (auto* real = RealDevice(device); real != device)
-                real->SetPixelShaderConstantF(0, ps.data(), kPSConstCount);
+                real->SetPixelShaderConstantF(First, ps.data(), Count);
         }
 
-        SavedFullscreenConstants(const SavedFullscreenConstants&) = delete;
-        SavedFullscreenConstants& operator=(const SavedFullscreenConstants&) = delete;
+        SavedPixelConstants(const SavedPixelConstants&) = delete;
+        SavedPixelConstants& operator=(const SavedPixelConstants&) = delete;
     };
+
+    export using SavedFullscreenConstants = SavedPixelConstants<0, kPSConstCount>;
 
     // Render target 0 (unless renderTarget is false), the depth buffer and the viewport, put back on destruction:
     // the target first, as setting it resets the viewport.
@@ -219,6 +226,7 @@ namespace PostFxPass
                 device->GetRenderTarget(0, &rt0);
             device->GetDepthStencilSurface(&ds);
             device->GetViewport(&viewport);
+            savedScissor = SUCCEEDED(RealDevice(device)->GetScissorRect(&scissor));
         }
 
         ~SavedTargets()
@@ -227,6 +235,7 @@ namespace PostFxPass
                 device->SetRenderTarget(0, rt0);
             device->SetDepthStencilSurface(ds);
             device->SetViewport(&viewport);
+            if (savedScissor) device->SetScissorRect(&scissor);
             SAFE_RELEASE(rt0);
             SAFE_RELEASE(ds);
         }
@@ -240,6 +249,8 @@ namespace PostFxPass
         IDirect3DSurface9* rt0 = nullptr;
         IDirect3DSurface9* ds = nullptr;
         D3DVIEWPORT9 viewport = {};
+        RECT scissor{};
+        bool savedScissor{};
     };
 
     // The textures of the first kSSRTextureSlots samplers, put back through the game's wrapper and the device both
@@ -282,17 +293,18 @@ namespace PostFxPass
         {
             for (size_t i = 0; i < N; ++i)
             {
-                device->GetRenderState(states[i].state, &saved[i]);
-                device->SetRenderState(states[i].state, states[i].value);
+                valid[i] = SUCCEEDED(device->GetRenderState(states[i].state, &saved[i]));
+                if (!valid[i] || FAILED(device->SetRenderState(states[i].state, states[i].value))) ready = false;
             }
         }
 
         ~AppliedRenderStates()
         {
             for (size_t i = 0; i < N; ++i)
-                device->SetRenderState(states[i].state, saved[i]);
+                if (valid[i]) device->SetRenderState(states[i].state, saved[i]);
         }
 
+        explicit operator bool() const { return ready; }
         AppliedRenderStates(const AppliedRenderStates&) = delete;
         AppliedRenderStates& operator=(const AppliedRenderStates&) = delete;
 
@@ -300,6 +312,7 @@ namespace PostFxPass
         IDirect3DDevice9* device;
         const RenderStateValue (&states)[N];
         DWORD saved[N] = {};
+        bool valid[N]{}, ready = true;
     };
 
     // Sets kSSRSamplerStates on the first kSSRSamplerSlots samplers and puts back what they were on destruction.

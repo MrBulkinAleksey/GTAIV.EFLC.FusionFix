@@ -54,8 +54,10 @@ public:
 
     ~SavedVertexInput()
     {
-        device->SetFVF(fvf);
-        device->SetVertexDeclaration(declaration);
+        if (fvf)
+            device->SetFVF(fvf);
+        else
+            device->SetVertexDeclaration(declaration);
         device->SetStreamSource(0, stream, offset, stride);
         if (declaration)
             declaration->Release();
@@ -72,4 +74,58 @@ private:
     IDirect3DVertexBuffer9* stream = nullptr;
     UINT offset = 0, stride = 0;
     DWORD fvf = 0;
+};
+
+// A pass inserted into a game draw can inherit several colour targets and
+// a smaller depth surface. SetRenderTarget also resets viewport and scissor.
+export class SavedFrameTargets
+{
+public:
+    explicit SavedFrameTargets(IDirect3DDevice9* device) : device(device)
+    {
+        for (DWORD i = 0; i < 4; ++i)
+        {
+            const HRESULT result = device->GetRenderTarget(i, &targets[i]);
+            saved[i] = SUCCEEDED(result) || (i && result == D3DERR_NOTFOUND);
+        }
+        const HRESULT result = device->GetDepthStencilSurface(&depth);
+        savedDepth = SUCCEEDED(result) || result == D3DERR_NOTFOUND;
+        savedViewport = SUCCEEDED(device->GetViewport(&viewport));
+        savedScissor = SUCCEEDED(device->GetScissorRect(&scissor));
+    }
+
+    bool DetachSecondary() const
+    {
+        if (!targets[0] || !saved[0] || !savedViewport || !savedScissor || !savedDepth) return false;
+        for (DWORD i = 1; i < 4; ++i)
+            if (!saved[i] || (targets[i] && FAILED(device->SetRenderTarget(i, nullptr)))) return false;
+        return !depth || SUCCEEDED(device->SetDepthStencilSurface(nullptr));
+    }
+
+    void Restore()
+    {
+        if (!device) return;
+        for (DWORD i = 0; i < 4; ++i)
+        {
+            if (saved[i] && (i || targets[i])) device->SetRenderTarget(i, targets[i]);
+            if (targets[i]) targets[i]->Release();
+        }
+        if (savedDepth) device->SetDepthStencilSurface(depth);
+        if (depth) depth->Release();
+        if (savedViewport) device->SetViewport(&viewport);
+        if (savedScissor) device->SetScissorRect(&scissor);
+        device = nullptr;
+    }
+
+    ~SavedFrameTargets() { Restore(); }
+    SavedFrameTargets(const SavedFrameTargets&) = delete;
+    SavedFrameTargets& operator=(const SavedFrameTargets&) = delete;
+
+private:
+    IDirect3DDevice9* device;
+    IDirect3DSurface9* targets[4]{};
+    IDirect3DSurface9* depth = nullptr;
+    D3DVIEWPORT9 viewport{};
+    RECT scissor{};
+    bool saved[4]{}, savedDepth{}, savedViewport{}, savedScissor{};
 };

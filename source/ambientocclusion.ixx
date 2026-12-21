@@ -235,7 +235,7 @@ export void RenderAmbientOcclusion()
     if (!device || !viewport || !depth || FAILED(R.mSpecularRT->mD3DTexture->GetSurfaceLevel(0, &specular)))
         return;
 
-    SavedSamplerSlots savedSamplers(device);
+    SavedSamplerRange<0, 8> savedSamplers(device);
     SavedFullscreenConstants savedConstants(device);
     SavedEffectPassStates savedStates(device);
     SavedShaders savedShaders(device);
@@ -249,7 +249,8 @@ export void RenderAmbientOcclusion()
     };
     AppliedRenderStates overrides(device, states);
     UINT passes = 0;
-    if (SUCCEEDED(device->SetDepthStencilSurface(nullptr)) && SUCCEEDED(device->SetStreamSource(0, nullptr, 0, 0)) &&
+    if (savedSamplers.saved && savedConstants.saved && overrides && SUCCEEDED(device->SetDepthStencilSurface(nullptr)) &&
+        SUCCEEDED(device->SetStreamSource(0, nullptr, 0, 0)) &&
         SUCCEEDED(device->SetVertexDeclaration(nullptr)) && SUCCEEDED(device->SetFVF(kScreenVertexFVF)) &&
         SUCCEEDED(R.AOEffect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
     {

@@ -91,15 +91,7 @@ export void CaptureRayEnvironment(IDirect3DTexture9* color, const float (*geomet
         return;
     }
 
-    RECT scissor{};
-    const bool savedScissor = SUCCEEDED(real->GetScissorRect(&scissor));
     SavedVertexInput input(device);
-    struct RestoreScissor
-    {
-        IDirect3DDevice9* device;
-        const RECT* rect;
-        ~RestoreScissor() { if (rect) device->SetScissorRect(rect); }
-    } restore{device, savedScissor ? &scissor : nullptr};
     SavedTargets targets(device);
     SavedShaders shaders(device);
     SavedTextures textures(device);

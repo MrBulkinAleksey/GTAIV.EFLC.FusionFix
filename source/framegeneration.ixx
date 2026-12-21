@@ -18,6 +18,7 @@ import comvars;
 import consolegamma;
 import hdr;
 import settings;
+import screenquad;
 import upscaler;
 import vtablepatch;
 import inireload;
@@ -689,15 +690,7 @@ namespace
             Mark(device, backBuffer, generated);
             // Present moves the images of the two back buffers around: what is bound to the device is bound again
             // afterwards, so that the rest of the frame draws into the back buffer it had
-            IDirect3DSurface9* targets[4]{};
-            IDirect3DSurface9* depth = nullptr;
-            D3DVIEWPORT9 viewport{};
-            RECT scissor{};
-            for (DWORD i = 0; i < 4; ++i)
-                device->GetRenderTarget(i, &targets[i]);
-            device->GetDepthStencilSurface(&depth);
-            device->GetViewport(&viewport);
-            device->GetScissorRect(&scissor);
+            SavedFrameTargets targets(device);
 
             // The game is inside its scene. Within a frame it stays so: D3D9, and DXVK as it, only lets go of the vertex
             // and index buffers the game unbound at EndScene, and the game goes on drawing with ones it unbound, which
@@ -732,15 +725,7 @@ namespace
                 current->Release();
             }
 
-            for (DWORD i = 0; i < 4; ++i)
-                if (targets[i] || i > 0)
-                    device->SetRenderTarget(i, targets[i]);
-            device->SetDepthStencilSurface(depth);
-            device->SetViewport(&viewport);
-            device->SetScissorRect(&scissor);
-            for (auto& target : targets)
-                SAFE_RELEASE(target);
-            SAFE_RELEASE(depth);
+            targets.Restore();
 
             if (retry)
                 (generated ? bPendingGenerated : bPending) = true;

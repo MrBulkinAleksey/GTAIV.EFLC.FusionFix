@@ -83,100 +83,43 @@ export bool SharpenShownFrame(IDirect3DDevice9* device, IDirect3DTexture9* frame
         FAILED(target->GetDesc(&desc)))
         return false;
 
-    static constexpr D3DRENDERSTATETYPE kStates[] =
+    static constexpr RenderStateValue states[] =
     {
-        D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_STENCILENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE,
-        D3DRS_SCISSORTESTENABLE, D3DRS_CULLMODE, D3DRS_SRGBWRITEENABLE, D3DRS_COLORWRITEENABLE,
+        { D3DRS_ZENABLE, FALSE }, { D3DRS_ZWRITEENABLE, FALSE }, { D3DRS_STENCILENABLE, FALSE },
+        { D3DRS_ALPHABLENDENABLE, FALSE }, { D3DRS_ALPHATESTENABLE, FALSE }, { D3DRS_SCISSORTESTENABLE, FALSE },
+        { D3DRS_CULLMODE, D3DCULL_NONE }, { D3DRS_SRGBWRITEENABLE, FALSE }, { D3DRS_COLORWRITEENABLE, 0xF },
+        { D3DRS_FOGENABLE, FALSE }, { D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_FILLMODE, D3DFILL_SOLID },
     };
-    static constexpr D3DSAMPLERSTATETYPE kSamplerStates[] =
-    {
-        D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_SRGBTEXTURE,
-    };
-    IDirect3DSurface9* oldTargets[4]{};
-    D3DVIEWPORT9 oldViewport{};
-    DWORD oldStates[std::size(kStates)]{};
-    IDirect3DBaseTexture9* oldTextures[3]{};
-    DWORD oldSamplerStates[3][std::size(kSamplerStates)]{};
-    float oldConstants[2 * 4]{};
-    IDirect3DPixelShader9* oldPixelShader = nullptr;
-    IDirect3DVertexShader9* oldVertexShader = nullptr;
-    for (DWORD i = 0; i < 4; ++i)
-        device->GetRenderTarget(i, &oldTargets[i]);
-    device->GetViewport(&oldViewport);
-    for (size_t i = 0; i < std::size(kStates); ++i)
-        device->GetRenderState(kStates[i], &oldStates[i]);
-    for (DWORD i = 0; i < 3; ++i)
-    {
-        device->GetTexture(2 + i, &oldTextures[i]);
-        for (size_t j = 0; j < std::size(kSamplerStates); ++j)
-            device->GetSamplerState(2 + i, kSamplerStates[j], &oldSamplerStates[i][j]);
-    }
-    device->GetPixelShaderConstantF(200, oldConstants, 2);
-    device->GetPixelShader(&oldPixelShader);
-    device->GetVertexShader(&oldVertexShader);
-    SavedVertexInput savedVertexInput(device);
+    SavedVertexInput input(device);
+    SavedShaders shaders(device);
+    SavedPixelConstants<200, 2> constants(device);
+    SavedSamplerRange<2, 3> samplers(device);
+    AppliedRenderStates renderStates(device, states);
+    SavedFrameTargets targets(device);
+    if (!samplers.saved || !constants.saved || !renderStates || !targets.DetachSecondary() ||
+        FAILED(device->SetRenderTarget(0, target))) return false;
 
-    const float w = float(desc.Width), h = float(desc.Height);
-    const float peak[4] = { SharpeningPeak(), 0.0f, 0.0f, 0.0f };
-    // scRGB: 1 is 80 nits
-    const float paperWhite = HDROutput::IsActive() ? HDROutput::GetPaperWhiteNits() : 0.0f;
-    const float masked[4] = { paperWhite > 0.0f ? 80.0f / paperWhite : 0.0f, 0.0f, 1.0f / w, 1.0f / h };
-
-    device->SetRenderTarget(0, target);
-    for (DWORD i = 1; i < 4; ++i)
-        device->SetRenderTarget(i, nullptr);
-    D3DVIEWPORT9 vp = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
-    device->SetViewport(&vp);
-    device->SetRenderState(D3DRS_ZENABLE, FALSE);
-    device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-    device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-    device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-    device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-    device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-    device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-    device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
-    device->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    const bool rendered = frame == present && R.CASRendered_PS;
     IDirect3DTexture9* textures[] = { frame, present, hudLess };
-    for (DWORD i = 0; i < 3; ++i)
+    for (DWORD i = 0; i < std::size(textures); ++i)
     {
-        device->SetTexture(2 + i, textures[i]);
-        device->SetSamplerState(2 + i, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-        device->SetSamplerState(2 + i, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-        device->SetSamplerState(2 + i, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-        device->SetSamplerState(2 + i, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-        device->SetSamplerState(2 + i, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-        device->SetSamplerState(2 + i, D3DSAMP_SRGBTEXTURE, FALSE);
+        if (rendered && i == 1) continue;
+        if (FAILED(device->SetTexture(2 + i, textures[i]))) return false;
+        for (const auto& [state, value] : kSSRSamplerStates)
+            if (FAILED(device->SetSamplerState(2 + i, state, value))) return false;
     }
-    device->SetPixelShaderConstantF(200, peak, 1);
-    device->SetPixelShaderConstantF(201, masked, 1);
-    device->SetPixelShader(frame == present && R.CASRendered_PS ? R.CASRendered_PS : R.CASMasked_PS);
-    device->SetVertexShader(nullptr);
-    device->SetFVF(kScreenVertexFVF);
-    const ScreenQuad quad = ScreenQuad::Full(w, h);
-    bool drawn = SUCCEEDED(quad.Draw(device));
 
-    for (DWORD i = 0; i < 4; ++i)
-        if (oldTargets[i] || i > 0)
-            device->SetRenderTarget(i, oldTargets[i]);
-    device->SetViewport(&oldViewport);
-    for (size_t i = 0; i < std::size(kStates); ++i)
-        device->SetRenderState(kStates[i], oldStates[i]);
-    for (DWORD i = 0; i < 3; ++i)
-    {
-        device->SetTexture(2 + i, oldTextures[i]);
-        for (size_t j = 0; j < std::size(kSamplerStates); ++j)
-            device->SetSamplerState(2 + i, kSamplerStates[j], oldSamplerStates[i][j]);
-    }
-    device->SetPixelShaderConstantF(200, oldConstants, 2);
-    device->SetPixelShader(oldPixelShader);
-    device->SetVertexShader(oldVertexShader);
-    for (auto& t : oldTargets)
-        SAFE_RELEASE(t);
-    for (auto& t : oldTextures)
-        SAFE_RELEASE(t);
-    SAFE_RELEASE(oldPixelShader);
-    SAFE_RELEASE(oldVertexShader);
-    return drawn;
+    // scRGB uses 80 nits per unit. Set both CAS registers in one call.
+    const float w = float(desc.Width), h = float(desc.Height);
+    const float paperWhite = HDROutput::IsActive() ? HDROutput::GetPaperWhiteNits() : 0.0f;
+    const float params[8] = {
+        SharpeningPeak(), 0.0f, 0.0f, 0.0f,
+        paperWhite > 0.0f ? 80.0f / paperWhite : 0.0f, 0.0f, 1.0f / w, 1.0f / h
+    };
+    return SUCCEEDED(device->SetPixelShaderConstantF(200, params, 2)) &&
+        SUCCEEDED(device->SetPixelShader(rendered ? R.CASRendered_PS : R.CASMasked_PS)) &&
+        SUCCEEDED(device->SetVertexShader(nullptr)) && SUCCEEDED(device->SetFVF(kScreenVertexFVF)) &&
+        SUCCEEDED(ScreenQuad::Full(w, h).Draw(device));
 }
 
 // Sharpening (CAS.hlsl) of the finished frame, after anti-aliasing and before the HUD, from
