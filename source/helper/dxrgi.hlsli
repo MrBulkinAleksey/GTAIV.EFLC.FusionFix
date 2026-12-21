@@ -147,19 +147,22 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
         const int2 center = prior.cell;
         const int2 side = (frame & 1u) ? int2(1,0) : int2(0,1);
         const int2 offset = (frame & 2u) ? side : -side;
-        uint candidates = budgetPressure > 0.5 ? 1u : (extended && budgetPressure < 0.25 ? 3u : 2u);
+        uint candidates = GiCandidateCount(budgetPressure,extended,false);
+        const uint noisyCount = GiCandidateCount(budgetPressure,extended,true);
+        const bool canReduce = candidates > 1u && prior.reactive < 0.02;
         // Spend reconnection tests on noisy receivers. Uninitialised history,
         // disocclusions and large movements keep the pressure-based policy.
-        [branch] if (!(qualityFlags & DisableAdaptiveGI) && HasShortLightingHistory() && (flags & FlagAdaptive) &&
+        [branch] if ((canReduce || noisyCount > candidates) && !(qualityFlags & DisableAdaptiveGI) &&
+            HasShortLightingHistory() && (flags & FlagAdaptive) &&
             UseGiVariance(all(center == int2(cell)),prior.speed,prior.nearest.x))
         {
             uint originalCandidates = candidates;
             float4 moments = oldFastLighting[cell];
             float noise = 0.006 + 0.04 * RadiancePeak(abs(moments.rgb));
-            if (moments.w >= 0.0 && moments.w < noise*noise && prior.reactive < 0.02)
+            if (canReduce && moments.w >= 0.0 && moments.w < noise*noise)
                 candidates = 1u;
-            else if (moments.w > 4.0*noise*noise && budgetPressure < 0.75)
-                candidates = max(candidates, extended && budgetPressure < 0.5 ? 3u : 2u);
+            else if (moments.w > 4.0*noise*noise)
+                candidates = noisyCount;
             if (candidates < originalCandidates) CountEvent(62);
             if (candidates > originalCandidates) CountEvent(63);
         }

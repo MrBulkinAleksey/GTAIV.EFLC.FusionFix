@@ -105,12 +105,16 @@ float2 MatchLightingSurface(int2 cell, float depth, float3 n)
     return float2(dot(UnpackOctNormal(guide.xy),n),abs(guide.w));
 }
 
-LightingProjection ProjectLighting(uint2 pixel, float3 relative, float3 n)
+LightingProjection ProjectLighting(uint2 pixel, float3 relative, float3 n, bool resample)
 {
     LightingProjection prior = (LightingProjection)0;
-    if (giMode || (flags & FlagLightingHistory)) prior.reactive = ReceiverReactivity(pixel);
+    const bool accumulate = (flags & FlagLightingHistory) && (flags & FlagHistoryValid);
+    // Seeding a GI reservoir still needs the mask on a cut. Screen hits,
+    // misses and direct-only samples have no other consumer for it.
+    [branch] if (!accumulate && !resample) return prior;
+    prior.reactive = ReceiverReactivity(pixel);
     if (prior.reactive >= 1.0) return prior;
-    if (!(flags & FlagHistoryValid) || (!(flags & FlagLightingHistory) && giMode != RasterGiReuse)) return prior;
+    if (!accumulate && (giMode != RasterGiReuse || !(flags & FlagHistoryValid))) return prior;
     if (!ProjectLightingReceiver(pixel,relative,prior.grid,prior.depth,prior.speed)) return prior;
     prior.cell = int2(prior.grid + 0.5);
     prior.nearest = MatchLightingSurface(prior.cell,prior.depth,n);

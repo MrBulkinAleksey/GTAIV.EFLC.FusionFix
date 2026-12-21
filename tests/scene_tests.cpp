@@ -1950,6 +1950,21 @@ TEST(gi_screen_coverage_scales_the_bounded_bounce)
     CHECK(limited * residual == 0.375f);
 }
 
+TEST(adaptive_gi_keeps_the_candidate_budget_at_pressure_boundaries)
+{
+    using DxrReflections::GiCandidateCount;
+    for (bool extended : {false,true})
+        for (float pressure : {0.f,0.249f,0.25f,0.499f,0.5f,0.501f,0.749f,0.75f,1.f})
+        {
+            const unsigned base = pressure > 0.5f ? 1u : (extended && pressure < 0.25f ? 3u : 2u);
+            const unsigned noisy = pressure < 0.75f ?
+                std::max(base,extended && pressure < 0.5f ? 3u : 2u) : base;
+            CHECK(GiCandidateCount(pressure,extended,false) == base);
+            CHECK(GiCandidateCount(pressure,extended,true) == noisy);
+            CHECK(noisy >= base);
+        }
+}
+
 TEST(adaptive_gi_uses_variance_only_on_the_matching_receiver)
 {
     using DxrReflections::UseGiVariance;

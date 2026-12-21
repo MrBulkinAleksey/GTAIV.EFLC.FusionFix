@@ -336,6 +336,14 @@ DXR_SHARED bool CompatibleGiSurface(float agreement)
     return agreement >= 0.95f;
 }
 
+// A noisy patch can keep a second or third connection for longer.
+// Skip its moments fetch when neither variance extreme changes the count.
+DXR_SHARED DXR_UINT GiCandidateCount(float pressure, bool extended, bool noisy)
+{
+    if (noisy ? pressure >= 0.75f : pressure > 0.5f) return 1u;
+    return extended && pressure < (noisy ? 0.5f : 0.25f) ? 3u : 2u;
+}
+
 DXR_SHARED bool UseGiVariance(bool sameCell, float speed, float agreement)
 {
     return sameCell && speed < 1.5f && CompatibleGiSurface(agreement);

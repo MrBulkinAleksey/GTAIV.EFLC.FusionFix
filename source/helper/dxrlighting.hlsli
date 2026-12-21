@@ -191,9 +191,7 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
     float3 glossy = 0.0, directEmission = 0.0;
     RayDesc ray = (RayDesc)0;
     HitInfo hit = (HitInfo)0;
-#ifdef DEFERRED_DIFFUSE
     bool resample = false;
-#endif
     uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u);
     const bool ao = (flags & FlagAmbientOcclusion) != 0u;
     const float contactFade = ao && !(qualityFlags & DisableContactGI) ?
@@ -294,7 +292,7 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
         resample = StoresGiReservoirs(giMode) && solid && !screenHit;
 #endif
     }
-    const LightingProjection prior = ProjectLighting(pixel,relativePos,n);
+    const LightingProjection prior = ProjectLighting(pixel,relativePos,n,resample);
 #ifdef DEFERRED_DIFFUSE
     // Only the diffuse bounce participates. Emissive sampling and native
     // storefront corrections stay current even when the bounce is reused.
