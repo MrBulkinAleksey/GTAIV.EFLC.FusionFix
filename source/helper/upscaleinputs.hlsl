@@ -37,6 +37,16 @@ float InputAlpha(int2 p)
     return isfinite(value) ? saturate(value) : 1.0;
 }
 
+float2 LightingSample(int2 p, float3 rgb, float z)
+{
+    const float3 luma = float3(0.2126, 0.7152, 0.0722);
+    const float3 base = max(scene[p].rgb, 0.0);
+    const float delta = dot(rgb - base, luma) / (0.12 + dot(base, luma));
+    const float light = isfinite(delta) ? clamp(delta, -1.0, 4.0) : 0.0;
+    const float invZ = z < 1.0 ? (1.0-z)*inverseDepth.x + inverseDepth.y : 0.0;
+    return float2(light, invZ);
+}
+
 // One 8x8 group shares the 3x3 neighbourhoods, with zero outside the active rectangle.
 groupshared float tileDepth[100];
 groupshared float tileTransparency[100];
@@ -175,12 +185,10 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     {
         // Compare the signed lighting contribution on the same receiver.
         // Reciprocal metres keep half precision independent of clip planes.
-        const float3 luma = float3(0.2126, 0.7152, 0.0722);
-        const float3 base = max(scene[p].rgb, 0.0);
-        const float delta = dot(rgb - base, luma) / (0.12 + dot(base, luma));
-        const float light = isfinite(delta) ? clamp(delta, -1.0, 4.0) : 0.0;
-        const float invZ = z < 1.0 ? (1.0-z)*inverseDepth.x + inverseDepth.y : 0.0;
-        currentLighting[p] = float2(light, invZ);
+        const float2 lighting = LightingSample(p,rgb,z);
+        const float light = lighting.x;
+        const float invZ = lighting.y;
+        currentLighting[p] = lighting;
         const float2 old = float2(LightingHistoryPixel(previousPx.x, previousScale.x, previousRasterOffset.x),
                                   LightingHistoryPixel(previousPx.y, previousScale.y, previousRasterOffset.y));
         [branch] if ((features & InputLightingHistory) && receiverInside && reactive < LightingMaskLimit &&
@@ -207,6 +215,77 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         reactiveOut[p] = saturate(reactive);
         compositionOut[p] = saturate(coverage);
     }
+}
+
+// The previous lighting field is immutable. When there is no upscaler
+// history, evaluate the neighbouring texel directly from the two colours
+// instead of reading a UAV another group could still be writing.
+float2 ShadowVelocity(int2 p, float2 now, float2 mv)
+{
+    if (!(now.y > 1.0 / 32.0)) return mv;
+
+    const float2 centre = float2(p) + sampleOffset;
+    const float2 old = centre + mv * float2(renderSize);
+    if (!MotionWithinViewport(mv.x,mv.y) || !MotionVisible(old.x,old.y,motionWindow)) return mv;
+    const float2 oldRaster = old * previousScale + previousRasterOffset;
+    if (!InsideRaster(oldRaster.x,oldRaster.y,previousSize.x,previousSize.y)) return mv;
+    const float2 prior = previousLighting[int2(oldRaster)];
+    if (min(now.x,prior.x) >= -0.06 || abs(now.x - prior.x) <= 0.035) return mv;
+
+    // Reject disocclusions, moving geometry, dilated silhouettes and
+    // reflections that already have a different motion estimate.
+    const float q = (now.y - inverseDepth.y) / inverseDepth.x;
+    const float3 camera = mul(previousXYW,float4(centre,q,1.0));
+    const float2 drift = camera.xy - camera.z * old;
+    const float limit = 0.04 * now.y;
+    if (!FollowsCameraProjection(drift.x,drift.y,camera.z) ||
+        abs(prior.y * camera.z - now.y) > limit || any(velocity[p] != mv)) return mv;
+    [branch] if (features & InputTransparency)
+        if (InputAlpha(p) >= 0.1) return mv;
+
+    // Zero reciprocal depth removes eye translation while retaining
+    // rotation and lens changes. A chase camera and its subject can share
+    // this translation. Accept the hypothesis only at a matching edge.
+    const float3 ray = mul(previousXYW,float4(centre,-inverseDepth.y / inverseDepth.x,1.0));
+    if (!(ray.z > 0.0)) return mv;
+    const float2 tracked = ray.xy / ray.z;
+    const float2 shift = old - tracked;
+    const float pixels = length(shift);
+    if (!(pixels >= 1.5 && pixels <= 64.0) || !MotionVisible(tracked.x,tracked.y,motionWindow)) return mv;
+    const float2 trackRaster = tracked * previousScale + previousRasterOffset;
+    if (!InsideRaster(trackRaster.x,trackRaster.y,previousSize.x,previousSize.y)) return mv;
+    const float2 match = previousLighting[int2(trackRaster)];
+    if (abs(match.y * ray.z - now.y) > limit) return mv;
+    const int2 tap = p + int2(round(shift * min(1.0,3.0 / pixels)));
+    if (any(tap < 0) || any(tap >= int2(renderSize))) return mv;
+#ifdef STORE_SHADOW_INPUTS
+    const float2 neighbour = LightingSample(tap,max(litScene[tap].rgb,0.0),depth[tap]);
+#else
+    const float2 neighbour = currentLighting[tap];
+#endif
+    if (abs(neighbour.y - now.y) > limit) return mv;
+    const float weight = ShadowEdgeWeight(now.x,neighbour.x,prior.x,match.x);
+    return mv - shift * weight / float2(renderSize);
+}
+
+// The upscaler has already consumed the original surface vectors.
+[numthreads(8,8,1)]
+void ShadowMotion(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= renderSize)) return;
+    const int2 p = int2(id.xy);
+#ifdef STORE_SHADOW_INPUTS
+    const float2 now = LightingSample(p,max(litScene[p].rgb,0.0),depth[p]);
+    currentLighting[p] = now;
+    const float2 mv = velocity[p];
+    float2 corrected = mv;
+    [branch] if (features & InputLightingHistory) corrected = ShadowVelocity(p,now,mv);
+    motionOut[p] = corrected;
+#else
+    const float2 mv = motionOut[p];
+    const float2 corrected = ShadowVelocity(p,currentLighting[p],mv);
+    if (any(corrected != mv)) motionOut[p] = corrected;
+#endif
 }
 
 // Only a failed SDK frame with different render and display sizes needs scaling.

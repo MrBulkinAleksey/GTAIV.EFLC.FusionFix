@@ -34,6 +34,8 @@ $shaders = @(
     @("cs_6_5", "Filter",              "-O3",                          "DxrFilterShader",             "dxr_Filter.h",              "dxrreflections.hlsl"),
     @("cs_6_5", "TraceGlass",          "-O3",                          "DxrTraceGlassShader",         "dxr_TraceGlass.h",          "dxrreflections.hlsl"),
     @("cs_6_0", "PrepareInputs",       "-O3",                          "PrepareInputsShader",         "PrepareInputs.h",           "upscaleinputs.hlsl"),
+    @("cs_6_0", "ShadowMotion",        "-O3",                          "ShadowMotionShader",          "ShadowMotion.h",            "upscaleinputs.hlsl"),
+    @("cs_6_0", "ShadowMotion",        "-O3 -D STORE_SHADOW_INPUTS=1", "StoreShadowMotionShader",     "StoreShadowMotion.h",       "upscaleinputs.hlsl"),
     @("cs_6_0", "SpatialFallback",     "-O3",                          "SpatialFallbackShader",       "SpatialFallback.h",         "upscaleinputs.hlsl"),
     @("cs_6_5", "UpdateProbes",        "-O3",                          "DxrUpdateProbesShader",       "dxr_UpdateProbes.h",        "dxrreflections.hlsl"),
     @("cs_6_5", "IntegrateFog",        "-O3 -enable-16bit-types",      "DxrIntegrateFogShader",       "dxr_IntegrateFog.h",        "dxrreflections.hlsl"),

@@ -1823,6 +1823,15 @@ TEST(upscale_lighting_reprojects_depth_and_pixels_across_camera_and_clip_changes
                     const auto& r = projection.previous[row];
                     return r[0]*x + r[1]*y + r[2]*q + r[3];
                 };
+                // Zero reciprocal depth cancels all three components
+                // of translation while following the previous rotation.
+                const auto ray = [&](int row)
+                {
+                    const auto& r = projection.previous[row];
+                    return r[0]*x + r[1]*y - r[2]*(projection.inverseFar/projection.inverseRange) + r[3];
+                };
+                CHECK(std::abs(ray(0)/ray(2)-x) < 0.001f);
+                CHECK(std::abs(ray(1)/ray(2)-y) < 0.001f);
                 const float ratio = project(2);
                 CHECK(std::abs(ratio - before/distance) < 1e-5f);
                 CHECK(std::abs(project(0)/ratio - (x*distance + width + 0.5f*height)/before) < 0.001f);
@@ -1845,6 +1854,21 @@ TEST(upscale_lighting_distinguishes_object_motion_sky_and_invalid_projection)
     CHECK(LightingDepthError(0.f,0.001f,1.f,0.f,0.f,limit) >= 2.f*limit);
     CHECK(LightingDepthError(0.001f,0.f,1.f,0.f,0.f,limit) >= 2.f*limit);
     CHECK(LightingDepthError(0.25f,0.25f,-1.f,4.f,0.f,limit) >= 2.f*limit);
+}
+
+TEST(interpolation_tracks_only_matching_moving_dark_edges)
+{
+    using UpscaleInput::ShadowEdgeWeight;
+    // The leading and trailing edges have opposite contrast.
+    CHECK(ShadowEdgeWeight(-0.2f,0.f,0.f,-0.2f) == 0.8f);
+    CHECK(ShadowEdgeWeight(0.f,-0.2f,-0.2f,0.f) == 0.8f);
+    const float partial = ShadowEdgeWeight(-0.2f,-0.1f,0.f,-0.21f);
+    CHECK(partial > 0.f && partial < 0.8f);
+    CHECK(ShadowEdgeWeight(-0.2f,0.f,-0.2f,-0.2f) == 0.f); // stationary
+    CHECK(ShadowEdgeWeight(-0.2f,-0.2f,0.f,-0.2f) == 0.f); // interior
+    CHECK(ShadowEdgeWeight(-0.2f,-0.4f,0.f,-0.2f) == 0.f); // wrong direction
+    CHECK(ShadowEdgeWeight(-0.2f,0.f,0.f,0.f) == 0.f); // bad match
+    CHECK(ShadowEdgeWeight(0.f,0.2f,0.2f,0.f) == 0.f); // highlight
 }
 
 TEST(upscale_highlights_follow_the_lit_scene_without_requiring_history)

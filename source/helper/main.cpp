@@ -52,6 +52,8 @@
 #include "upscaler_copy.hpp"
 #include "d3d12_fence.hpp"
 #include "PrepareInputs.h"
+#include "ShadowMotion.h"
+#include "StoreShadowMotion.h"
 #include "SpatialFallback.h"
 #include "gtaivscene.hpp"
 #include "renderer/materials.hpp"
@@ -975,8 +977,8 @@ namespace
         bool reactive = false;
         uint64_t frameId = 0;
 
-        // Both SDK passes use the same render grid and the same motion
-        // source. Keep the optional scratch pointers separate for barriers.
+        // Both SDK passes use the same grid. The motion scratch can be
+        // refined in place after upscaling and before generation.
         template<class Inputs>
         void BindTemporalInputs(Device& d, Inputs& in) const
         {
@@ -2464,7 +2466,8 @@ namespace
             // before allocating optional motion refinement and FSR masks.
             const bool mayResize = Protocol::NeedsSpatialFallback(width,height,outputWidth,outputHeight,dynamicResolution);
             if (!inputs.Init(device, maxWidth, maxHeight, !native && (flags & Protocol::ConfigureFlags::EnhancedInputs) != 0,
-                shared.ConfigureBackend == Protocol::Backend::FSR, mayResize))
+                shared.ConfigureBackend == Protocol::Backend::FSR, mayResize,
+                fsr.HasFrameGeneration() && (flags & Protocol::ConfigureFlags::RayTracingReflections)))
             {
                 connection.Message("Could not create the upscaler input or fallback pipeline");
                 return false;
@@ -2737,6 +2740,7 @@ namespace
                 generationStats.prepareGaps += preparation.frameId != 0 &&
                     !RenderScene::ConsecutiveFrames(preparation.frameId, frame.frameId);
                 preparation.Begin(frame.frameId, frame.reset || shared.GenerateReset != 0 || PairExpired(pairStart));
+                inputs.RefineShadowMotion(device, cmd, frame, dxrFrame ? rtFrame : nullptr, preparation.reset);
                 preparation.ready = fsr.PrepareFrame(cmd, device, frame.ForGeneration(device, shared, preparation.reset));
                 device.Stamp(cmd);
                 ++generationStats.prepares;
