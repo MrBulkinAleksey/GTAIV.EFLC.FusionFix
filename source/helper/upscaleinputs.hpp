@@ -14,7 +14,12 @@ class UpscaleInputs
     ComPtr<ID3D12Resource> lighting[2];
     uint64_t lastLitFrame = 0;
     UINT unlitFrames = 0;
-    bool lightingFailed = false;
+    struct ScratchRetry
+    {
+        RenderScene::RetryBackoff backoff;
+        bool disabled = false;
+    };
+    ScratchRetry maskRetry, lightingRetry;
     UINT lastWidth = 0, lastHeight = 0;
     float lastJitterX = 0.f, lastJitterY = 0.f;
     UINT stride = 0;
@@ -24,6 +29,7 @@ class UpscaleInputs
         UINT output = Empty;
         bool history = false;
         bool reflection = false;
+        bool masks = false;
     };
     PageViews pages[Device::Frames]{};
 
@@ -53,7 +59,7 @@ class UpscaleInputs
         }
     }
 
-    // Shared inputs and upscaler scratch textures live for the configuration.
+    // Once available, the enhanced masks live for the configuration.
     // The fallback shader only reads t0 and writes u3.
     void InitViews(Device& d)
     {
@@ -67,42 +73,79 @@ class UpscaleInputs
         static_assert(std::size(textures) == Count);
         for (UINT slot = 0; slot < Device::Frames; ++slot)
         {
+            pages[slot].masks = reactive != nullptr;
             for (UINT i = 0; i < Count; ++i) WriteView(d.device.Get(),cpu,i,textures[i]);
             cpu.ptr += SIZE_T(Count) * stride;
         }
     }
 
-    static bool CreateScratch(ID3D12Device* dev, const D3D12_RESOURCE_DESC& desc,
+    static HRESULT CreateScratch(ID3D12Device* dev, const D3D12_RESOURCE_DESC& desc,
         ComPtr<ID3D12Resource>& target, D3D12_RESOURCE_STATES state)
     {
         D3D12_HEAP_PROPERTIES props{};
         props.Type = D3D12_HEAP_TYPE_DEFAULT;
         props.CreationNodeMask = props.VisibleNodeMask = 1;
-        return SUCCEEDED(dev->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
-            state, nullptr, IID_PPV_ARGS(&target)));
+        return dev->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+            state, nullptr, IID_PPV_ARGS(&target));
     }
 
-    // Only the FSR masks compare two lighting contributions. Reflection
-    // motion alone needs neither history texture. Motion has the same
-    // RG16F UAV format and maximum extent, including dynamic resolution.
-    bool EnsureLighting(ID3D12Device* dev)
+    // A partial pair cannot be used. Retry only memory pressure and only
+    // query DXGI when the delay expires. Motion defines the maximum grid.
+    bool EnsurePair(Device& d, ScratchRetry& retry, const char* name, DXGI_FORMAT format,
+        D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& first, ComPtr<ID3D12Resource>& second)
     {
-        unlitFrames = 0;
-        if (lighting[0]) return true;
-        if (lightingFailed) return false;
-        const auto desc = motion->GetDesc();
-        for (auto& target : lighting)
+        if (first) return true;
+        if (retry.disabled) return false;
+        const bool recovering = retry.backoff.Pending();
+        if (recovering && !retry.backoff.Due(GetTickCount64())) return false;
+        auto* dev = d.device.Get();
+        auto desc = motion->GetDesc();
+        desc.Format = format;
+        if (recovering)
         {
-            if (!CreateScratch(dev, desc, target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+            const auto info = d.LocalVideoMemory();
+            const auto bytes = dev->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+            if (!RenderScene::FitsLocalBudget(info.Budget, info.CurrentUsage, bytes, 2))
             {
-                lighting[0].Reset();
-                lighting[1].Reset();
-                lightingFailed = true;
-                Log("Lighting history unavailable, keeping transparency and motion masks");
+                retry.backoff.Failed(GetTickCount64());
                 return false;
             }
         }
+        HRESULT hr = CreateScratch(dev, desc, first, state);
+        if (SUCCEEDED(hr)) hr = CreateScratch(dev, desc, second, state);
+        if (FAILED(hr))
+        {
+            first.Reset();
+            second.Reset();
+            retry.disabled = hr != E_OUTOFMEMORY;
+            if (retry.disabled) retry.backoff.Reset();
+            else retry.backoff.Failed(GetTickCount64());
+            if (!recovering || retry.disabled)
+                Log("%s unavailable (0x%08X), %s", name, unsigned(hr),
+                    retry.disabled ? "disabled until reconfiguration" : "will retry after memory pressure");
+            return false;
+        }
+        if (recovering)
+        {
+            retry.backoff.Reset();
+            Log("%s restored", name);
+        }
         return true;
+    }
+
+    void EnsureMasks(Device& d)
+    {
+        EnsurePair(d, maskRetry, "Enhanced FSR masks", DXGI_FORMAT_R16_FLOAT,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, reactive, composition);
+    }
+
+    // Only FSR compares lighting contributions. Reflection motion alone
+    // needs neither history texture.
+    bool EnsureLighting(Device& d)
+    {
+        unlitFrames = 0;
+        return EnsurePair(d, lightingRetry, "Lighting history", DXGI_FORMAT_R16G16_FLOAT,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, lighting[0], lighting[1]);
     }
 
     void RetireLighting()
@@ -162,26 +205,20 @@ public:
         desc.DepthOrArraySize = desc.MipLevels = 1;
         desc.SampleDesc.Count = 1;
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        auto create = [&](DXGI_FORMAT format, ComPtr<ID3D12Resource>& target)
-        {
-            desc.Format = format;
-            return CreateScratch(dev, desc, target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        };
+        desc.Format = DXGI_FORMAT_R16G16_FLOAT;
         ps.CS = { PrepareInputsShader, sizeof(PrepareInputsShader) };
-        if (!d.CanWrite(DXGI_FORMAT_R16G16_FLOAT) || !create(DXGI_FORMAT_R16G16_FLOAT, motion) ||
+        if (!d.CanWrite(desc.Format) ||
+            FAILED(CreateScratch(dev, desc, motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) ||
             FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&prepare))))
         {
             motion.Reset();
             Log("Enhanced motion unavailable, keeping game inputs");
         }
-        else if (masks && (!d.CanWrite(DXGI_FORMAT_R16_FLOAT) ||
-            !create(DXGI_FORMAT_R16_FLOAT, reactive) || !create(DXGI_FORMAT_R16_FLOAT, composition)))
+        else if (masks)
         {
-            // The motion-only shader path also works for FSR. ForUpscale
-            // will use the host's transparency mask when one was supplied.
-            reactive.Reset();
-            composition.Reset();
-            Log("Enhanced FSR masks unavailable, keeping refined motion and game transparency");
+            // Motion-only FSR still uses the host's transparency mask.
+            if (d.CanWrite(DXGI_FORMAT_R16_FLOAT)) EnsureMasks(d);
+            else Log("Enhanced FSR masks unavailable, unsupported R16F UAV");
         }
         InitViews(d);
         return true;
@@ -200,7 +237,14 @@ public:
         auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
         gpu.ptr += UINT64(base) * stride;
         auto* dev = d.device.Get();
-        const bool lit = !spatial && reactive && frame.litColor && EnsureLighting(dev);
+        if (!spatial && maskRetry.backoff.Pending())
+        {
+            EnsureMasks(d);
+            // After mask recovery, give DXGI time to account for both
+            // allocations before considering the larger history pair.
+            if (reactive) lightingRetry.backoff.Failed(GetTickCount64());
+        }
+        const bool lit = !spatial && reactive && frame.litColor && EnsureLighting(d);
         if (!lit) RetireLighting();
         const bool reuse = lit && !frame.reset && lastLitFrame && RenderScene::ConsecutiveFrames(lastLitFrame, frame.frameId);
         const UINT slot = UINT(frame.frameId & 1);
@@ -209,6 +253,14 @@ public:
         // DXR owns t4 and t5 and can recreate them between frames. The
         // local history pair and the host specular input have known lifetimes.
         auto& views = pages[page];
+        // An allocation retry may succeed while other pages are in use.
+        // Refresh each null UAV pair only after that page's fence retires.
+        if (reactive && !views.masks)
+        {
+            WriteView(dev,cpu,SrvCount+1,reactive.Get());
+            WriteView(dev,cpu,SrvCount+2,composition.Get());
+            views.masks = true;
+        }
         if (lit || views.output != PageViews::Empty)
             WriteView(dev,cpu,4,lit ? frame.litColor : nullptr);
         const UINT output = lit ? slot : PageViews::Empty;

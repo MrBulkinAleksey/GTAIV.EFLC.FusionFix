@@ -13,6 +13,13 @@
 
 namespace RenderScene
 {
+    // A missing DXGI budget leaves the allocation result authoritative.
+    // Divide the remaining bytes to avoid overflow on invalid size reports.
+    constexpr bool FitsLocalBudget(uint64_t budget, uint64_t usage, uint64_t bytes, uint32_t count)
+    {
+        return !budget || !count || (usage <= budget && bytes <= (budget - usage) / count);
+    }
+
     // Pick once when the renderer connects. Changing tier capacities in
     // flight would invalidate texture slots retained across motion packets.
     constexpr uint32_t SelectBlasBudgetMiB(int configured, uint64_t localBudgetBytes)

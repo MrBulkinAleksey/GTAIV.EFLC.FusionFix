@@ -55,6 +55,8 @@
 #include "gtaivscene.hpp"
 #include "renderer/materials.hpp"
 #include "renderer/frame_pacing.hpp"
+#include "renderer/residency.hpp"
+#include "renderer/retry.hpp"
 #include "renderer/view.hpp"
 #include "renderer_dx12.hpp"
 

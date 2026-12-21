@@ -1070,6 +1070,15 @@ TEST(scene_geometry_records_validate_streams_before_advancing)
     CHECK(!RS::ValidGeometry(mesh));
 }
 
+TEST(local_memory_budget_requires_room_for_both_scratch_textures)
+{
+    CHECK(RS::FitsLocalBudget(0, 100, 50, 2));
+    CHECK(RS::FitsLocalBudget(200, 100, 50, 2));
+    CHECK(!RS::FitsLocalBudget(199, 100, 50, 2));
+    CHECK(!RS::FitsLocalBudget(100, 101, 50, 2));
+    CHECK(!RS::FitsLocalBudget(200, 100, UINT64_MAX, 2));
+}
+
 TEST(scene_blas_budget_uses_the_render_adapter_and_preserves_overrides)
 {
     constexpr uint64_t mib = 1ull << 20;

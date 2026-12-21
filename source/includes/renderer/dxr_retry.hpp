@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cstdint>
+#include "retry.hpp"
 
 namespace RenderScene
 {
@@ -9,17 +9,15 @@ namespace RenderScene
     class DxrRetry
     {
         static constexpr uint32_t StableFrames = 60;
-        uint64_t deadline = 0;
-        uint32_t delayMs = 2000;
+        RetryBackoff retry;
         uint32_t frames = 0;
 
     public:
-        bool Suppressed() const { return deadline != 0; }
+        bool Suppressed() const { return retry.Pending(); }
 
         void Failed(uint64_t now)
         {
-            deadline = now + delayMs;
-            delayMs = delayMs >= 30000 ? 60000 : delayMs * 2;
+            retry.Failed(now);
             frames = 0;
         }
 
@@ -35,11 +33,11 @@ namespace RenderScene
             if (frames < StableFrames) return false;
             if (withDxr)
             {
-                delayMs = 2000;
+                retry.Reset();
                 return false;
             }
-            if (now < deadline) return false;
-            deadline = 0;
+            if (!retry.Due(now)) return false;
+            retry.Resume();
             frames = 0;
             return true;
         }
