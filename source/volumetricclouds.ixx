@@ -239,7 +239,8 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     const auto& sunsetColour = rage::grmShaderInfo::getShaderParamData(R.SunsetColorIdx);
     const float inscattering = rage::grmShaderInfo::getShaderParamData(R.CloudInscatteringIdx)[0];
     const auto& sunDirection = rage::grmShaderInfo::getShaderParamData(R.CloudSunDirectionIdx);
-    float exposure = rage::grmShaderInfo::getShaderParamData(R.CloudExposureIdx)[0] * R.fVolumetricCloudsBrightness;
+    const float skyExposure = rage::grmShaderInfo::getShaderParamData(R.CloudExposureIdx)[0];
+    float exposure = skyExposure * R.fVolumetricCloudsBrightness;
     if (exposure <= 0.0f)
         return status("HDRExposure of the sky reads zero");
     if (reflection) exposure *= R.fVolumetricCloudsReflectionBrightness;
@@ -418,28 +419,29 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
                                   R.fVolumetricCloudsSaturation };
         effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3SkyHue"), skyHue, 3);
     }
+    auto luminance = [](const float* rgb) {
+        return 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
+    };
     if (!skyRefRecent)
     {
         const auto& skyColour = rage::grmShaderInfo::getShaderParamData(R.CloudSkyColorIdx);
-        const float skyLuma = 0.2126f * skyColour[0] + 0.7152f * skyColour[1] + 0.0722f * skyColour[2];
-        const float shadeLuma = 0.2126f * shadeColour[0] + 0.7152f * shadeColour[1] + 0.0722f * shadeColour[2];
+        const float skyLuma = luminance(skyColour.data());
         if (skyLuma > 1e-4f)
+        {
+            const float shadeLuma = luminance(shadeColour);
+            const float litLuma = luminance(litColour);
             for (int i = 0; i < 3; ++i)
-                shadeColour[i] += ((std::max)(skyColour[i], 0.0f) / skyLuma * shadeLuma - shadeColour[i]) * R.fVolumetricCloudsSkyLight;
-    }
-    if (!skyRefRecent)
-    {
-        const auto& skyColour = rage::grmShaderInfo::getShaderParamData(R.CloudSkyColorIdx);
-        const float skyLuma = 0.2126f * skyColour[0] + 0.7152f * skyColour[1] + 0.0722f * skyColour[2];
-        const float litLuma = 0.2126f * litColour[0] + 0.7152f * litColour[1] + 0.0722f * litColour[2];
-        if (skyLuma > 1e-4f)
-            for (int i = 0; i < 3; ++i)
-                litColour[i] += ((std::max)(skyColour[i], 0.0f) / skyLuma * litLuma - litColour[i]) * litSkyHue;
+            {
+                const float hue = (std::max)(skyColour[i], 0.0f) / skyLuma;
+                shadeColour[i] += (hue * shadeLuma - shadeColour[i]) * R.fVolumetricCloudsSkyLight;
+                litColour[i] += (hue * litLuma - litColour[i]) * litSkyHue;
+            }
+        }
     }
     // VolumetricCloudsSaturation, about each colour's luma.
     for (float* colour : { litColour, shadeColour, sunsetLit })
     {
-        const float luma = 0.2126f * colour[0] + 0.7152f * colour[1] + 0.0722f * colour[2];
+        const float luma = luminance(colour);
         for (int i = 0; i < 3; ++i)
             colour[i] = (std::max)(luma + (colour[i] - luma) * R.fVolumetricCloudsSaturation, 0.0f);
     }
@@ -448,16 +450,17 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     // HDRExposureClamp unless FusionFix's volumetric fog or SkyHDR is on, and past that clamp our
     // clouds turned white while the sky around them stayed at it, so then the ceiling is the
     // clamp.
+    static auto volumetricFog = FusionFixSettings.GetRef("PREF_VOLUMETRICFOG");
+    const auto& clamp = rage::grmShaderInfo::getShaderParamData(R.CloudExposureClampIdx);
+    const float clampMin = (std::min)({ clamp[0], clamp[1], clamp[2] });
+    const bool clamped = !(volumetricFog && volumetricFog->get()) && !bSkyHDR && clampMin > 0.0f;
     float ceiling = 0.0f;
     {
-        static auto volumetricFog = FusionFixSettings.GetRef("PREF_VOLUMETRICFOG");
-        const auto& clamp = rage::grmShaderInfo::getShaderParamData(R.CloudExposureClampIdx);
         const float brightest = (std::max)({ litColour[0], litColour[1], litColour[2] });
         // Matched to the sky the lit side is VolumetricCloudsSkyMatch times its brightness, and the
         // rims and the glow next to the sun roll off below three times that.
         ceiling = brightest * (R.fVolumetricCloudsSkyMatch > 0.0f ? 3.0f : (1.0f + inscattering) * 1.5f);
-        const float clampMin = (std::min)({ clamp[0], clamp[1], clamp[2] });
-        if (!reflection && !(volumetricFog && volumetricFog->get()) && !bSkyHDR && clampMin > 0.0f)
+        if (!reflection && clamped)
             ceiling = (std::min)(ceiling, clampMin);
         ceiling = (std::max)(ceiling, 1e-3f);
         if (!reflection)
@@ -476,7 +479,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     effect->SetFloat(effect->GetParameterByName(nullptr, "fSilver"), inscattering);
     effect->SetFloat(effect->GetParameterByName(nullptr, "fCeiling"), ceiling);
     {
-        const float litLuma = 0.2126f * litColour[0] + 0.7152f * litColour[1] + 0.0722f * litColour[2];
+        const float litLuma = luminance(litColour);
         // Under the physical sky twice as bright against it, by its share: matched to its whole dome, a darker
         // blue than the timecycle's teal on screen, the clouds at twice its brightness came out grey on it.
         const float skyMatch = R.fVolumetricCloudsSkyMatch * R.Cloud.skyMatch * (1.0f + pbrShare);
@@ -512,7 +515,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     {
         static const float moonColour[3] = { 0.85f, 0.95f, 1.2f };
         const float* sunColour = moonlit ? moonColour : rage::grmShaderInfo::getShaderParamData(R.CloudSunColorIdx).data();
-        const float luma = 0.2126f * sunColour[0] + 0.7152f * sunColour[1] + 0.0722f * sunColour[2];
+        const float luma = luminance(sunColour);
         float hue[3] = { 1.0f, 1.0f, 1.0f };
         if (luma > 1e-4f)
             for (int i = 0; i < 3; ++i)
@@ -541,13 +544,10 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     // to the sky's clamp where the sky is. CloudsSkyRef takes the sky's colour from it, and CloudsLight the sky the
     // haze fades distant cloud into, each by the share.
     {
-        static auto volumetricFog = FusionFixSettings.GetRef("PREF_VOLUMETRICFOG");
-        const float units = PbrSkySunExposure() * rage::grmShaderInfo::getShaderParamData(R.CloudExposureIdx)[0];
+        const float units = PbrSkySunExposure() * skyExposure;
         const bool tableUsed = !reflection && pbrShare > 0.0f && units > 0.0f && R.SkyViewTex;
         const D3DXVECTOR4 skyTable(tableUsed ? pbrShare : 0.0f, units, 0.0f, 0.0f);
         effect->SetVector(effect->GetParameterByName(nullptr, "vec4SkyTable"), &skyTable);
-        const auto& clamp = rage::grmShaderInfo::getShaderParamData(R.CloudExposureClampIdx);
-        const bool clamped = !(volumetricFog && volumetricFog->get()) && !bSkyHDR && (std::min)({ clamp[0], clamp[1], clamp[2] }) > 0.0f;
         const float tableClamp[3] = { clamped ? clamp[0] : 1e6f, clamped ? clamp[1] : 1e6f, clamped ? clamp[2] : 1e6f };
         effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3SkyTableClamp"), tableClamp, 3);
         effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3TableSun"), &tableSun.x, 3);
