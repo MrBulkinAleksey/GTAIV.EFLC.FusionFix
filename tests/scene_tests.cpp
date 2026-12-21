@@ -610,6 +610,25 @@ TEST(gpu_stage_timings_require_an_ordered_written_range)
     CHECK(!OrderedGpuTimestamps(wrap, 2));
 }
 
+TEST(gpu_stage_queries_preserve_sparse_intervals_and_ignore_stale_tail)
+{
+    RS::GpuStageQueries<4> queries{};
+    double sums[4]{};
+    constexpr uint64_t ticks[] = {100, 103, 107, 101, 109};
+    CHECK(!queries.Accumulate(ticks, 0.5, sums));
+    CHECK(queries.Append(0) == 1);
+    CHECK(queries.Append(4) == 0);
+    CHECK(queries.Append(3) == 2);
+    CHECK(queries.Accumulate(ticks, 0.5, sums));
+    CHECK(sums[0] == 1.5 && sums[1] == 0 && sums[2] == 0 && sums[3] == 2.0);
+    queries.count = 0;
+    for (uint32_t i = 0; i < 4; ++i)
+        CHECK(queries.Append(i) == i + 1);
+    CHECK(queries.Append(0) == 0);
+    CHECK(!queries.Accumulate(ticks, 0.5, sums));
+    CHECK(sums[0] == 1.5 && sums[1] == 0 && sums[2] == 0 && sums[3] == 2.0);
+}
+
 TEST(frame_pacing_matches_linear_interpolation_with_sparse_queries)
 {
     constexpr size_t count = 128;

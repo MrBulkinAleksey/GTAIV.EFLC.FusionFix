@@ -586,6 +586,8 @@ With surface lighting enabled and world reflections disabled, classification cov
 
 The helper keeps the aggregate `resolve` interval for comparison. `DXR resolve GPU avg ms` splits it into queue join and setup, shader dispatch, and output transitions. These timestamps measure direct-queue intervals, including dependencies. Inspect the split before attributing a change to the shader. With bit 65536 clear, each half-resolution cell checks only its own nine taps for activity and bright outliers. Flashes still use full-resolution receivers.
 
+Check `DXR GPU window` alongside the 300-frame averages. It reports the median total, input width and height ranges, and how many measured frames ran probes or fog on the compute queue. The direct queue records only active optional stages. A zero probe or fog time can mean all of that work ran asynchronously. The total includes any wait at the queue join. Skipped stages contribute zero to the full-window averages. Use a fresh window after changing effect settings or resolution.
+
 For timing, turn off `RayTracingRayCounters` and the lens inspection view. Check `DXR active paths` in the helper log. Compare total time with `RayTracingPerfDisable` at 0 and 1024. The latter runs fog and probes on the direct queue, which makes the individual timestamps meaningful. Compare 32 with 0 for material and directional sorting, 128 for GPU compaction and 8 for blocker reuse. Keep the same resolution and adaptive pressure.
 
 ## Checking DXR world startup

@@ -270,6 +270,31 @@ namespace RenderScene
         return true;
     }
 
+    // Query zero starts the frame. Only stages with work append an end
+    // timestamp, so a single contiguous resolve covers the whole sequence.
+    template<size_t Stages>
+    struct GpuStageQueries
+    {
+        static_assert(Stages > 0 && Stages <= 255);
+        uint8_t stages[Stages]{};
+        uint32_t count = 0;
+
+        constexpr uint32_t Append(uint32_t stage)
+        {
+            if (stage >= Stages || count >= Stages) return 0;
+            stages[count++] = uint8_t(stage);
+            return count;
+        }
+
+        bool Accumulate(const uint64_t* ticks, double toMs, double (&sums)[Stages]) const
+        {
+            if (!OrderedGpuTimestamps(ticks, count + 1)) return false;
+            for (uint32_t i = 0; i < count; ++i)
+                sums[stages[i]] += double(ticks[i + 1] - ticks[i]) * toMs;
+            return true;
+        }
+    };
+
     // Evaluate timestamps end after upscale or optional generation Prepare.
     // The diagnostic end marker is outside this count. Four stamps can
     // mean either a split input pass or an unsplit pass with Prepare.

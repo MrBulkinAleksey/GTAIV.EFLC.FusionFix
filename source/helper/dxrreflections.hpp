@@ -327,7 +327,7 @@ namespace DxrReflections
             cacheCleared = false;
             glassFailed = false;
             sceneEpoch = 0;
-            std::fill_n(timingWritten, FrameSlots, false);
+            for (auto& queries : timingQueries) queries.count = 0;
         }
 
 
@@ -360,7 +360,7 @@ namespace DxrReflections
                     timingSamples = profiles = gridBuilds = gridReuses = 0;
                     std::fill_n(timingSumsMs, TimestampsPerFrame-1, 0.0);
                     std::fill_n(events, EventCount, 0ull);
-                    std::fill_n(timingWritten, FrameSlots, false);
+                    for (auto& queries : timingQueries) queries.count = 0;
                     std::fill_n(counterReady, FrameSlots, false);
                 }
                 if (!initialized)
@@ -1392,8 +1392,17 @@ namespace DxrReflections
                 const UINT gy = (height + 7) / 8;
 
                 const UINT qBase = slot * TimestampsPerFrame;
+                auto& queries = timingQueries[slot];
+                queries.count = 0;
+                // The resolve tail may switch command lists, but stays on the direct queue.
+                const auto mark = [&](UINT stage, bool active = true)
+                {
+                    if (!queryHeap || !active) return;
+                    if (const UINT index = queries.Append(stage))
+                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + index);
+                };
                 if (queryHeap)
-                    cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 0);
+                    cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase);
 
                 dispatchGrid();
                 rememberGrid();
@@ -1409,8 +1418,7 @@ namespace DxrReflections
                     cmd->SetPipelineState(classifyWater.Get());
                     cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
                 }
-                if (queryHeap)
-                    cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 1);
+                mark(0);
                 if (reflections || surfaceLighting)
                 {
                     UavBarrier(cmd, nullptr);
@@ -1421,8 +1429,7 @@ namespace DxrReflections
                 // Also orders a lighting-only frame against the preceding frame.
                 // TileArgs reads the counts and transitions its own indirect buffer.
                 UavBarrier(cmd, nullptr);
-                if (queryHeap)
-                    cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 2);
+                mark(1);
                 if (tiled || tiledWater)
                 {
                     cmd->SetPipelineState(tileArgs.Get());
@@ -1439,23 +1446,19 @@ namespace DxrReflections
                 };
                 const bool sorted = trace && trace == psoSorted.Get();
                 dispatch(trace);
-                if (queryHeap)
-                    cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 3);
+                mark(2, reflections || tiledWater);
 
                 dispatch(psoFill.Get());
-                if (queryHeap)
-                    cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 4);
+                mark(3, reflections);
 
                 dispatch(psoTemporal.Get());
-                if (queryHeap)
-                    cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 5);
+                mark(4, reflections);
 
                 // Lighting also reads reflection guides. With glass the glass
                 // dispatch supplies the global barrier before lighting.
                 dispatch(psoFilter.Get(), lighting && !traceGlass ? nullptr : output);
                 if (tiled && !tiledWater) BufferUse(cmd, dispatchArgs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, true);
-                if (queryHeap)
-                    cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 6);
+                mark(5, reflections);
 
                 if (traceGlass)
                 {
@@ -1463,8 +1466,7 @@ namespace DxrReflections
                     cmd->Dispatch(((std::max)(width / 2, 1u) + 7) / 8, ((std::max)(height / 2, 1u) + 7) / 8, 1);
                     UavBarrier(cmd, nullptr);
                 }
-                if (queryHeap)
-                    cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 7);
+                mark(6, traceGlass);
                 if (lighting)
                 {
                     auto updateProbes = [&](ID3D12GraphicsCommandList* target)
@@ -1478,11 +1480,9 @@ namespace DxrReflections
                     // Both dispatches read the last completed probe atlas.
                     const bool overlap = (cb.flags & (F::Fog | F::Probes)) && startAsync(updateProbes);
                     if (!overlap) updateProbes(cmd);
-                    if (queryHeap)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 8);
+                    mark(7, !overlap && (cb.flags & F::Probes));
                     if (!overlap) integrate(cmd);
-                    if (queryHeap)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 9);
+                    mark(8, !overlap && (cb.flags & F::Fog));
                     if (diffuseGi)
                     {
                         cmd->SetPipelineState(psoDiffuseHits.Get());
@@ -1490,8 +1490,7 @@ namespace DxrReflections
                         UavBarrier(cmd, giReservoirs.Get());
                         if (!(cb.qualityFlags & DisablePreparedReceivers)) UavBarrier(cmd, receivers.Get());
                     }
-                    if (queryHeap)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 10);
+                    mark(9, diffuseGi);
                     // The local pass consumes the sun sampler state and preserves
                     // the sun bits in the shared blocker word. The last pass reads
                     // both results before updating the temporal history.
@@ -1502,18 +1501,15 @@ namespace DxrReflections
                         UavBarrier(cmd, nullptr);
                     };
                     if (shadowPasses & SunShadowPass) dispatchSurface(psoSunShadows.Get());
-                    if (queryHeap)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 11);
+                    mark(10, (shadowPasses & SunShadowPass) != 0);
                     if (shadowPasses & LocalShadowPass) dispatchSurface(psoLocalShadows.Get());
-                    if (queryHeap)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 12);
+                    mark(11, (shadowPasses & LocalShadowPass) != 0);
                     if (surfaceLighting)
                     {
                         blockersValid = changes.blockerCount != 0;
                         dispatchSurface(surfacePipeline);
                     }
-                    if (queryHeap)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 13);
+                    mark(12, surfaceLighting);
                     if (traceWater)
                     {
                         cmd->SetPipelineState(psoWater.Get());
@@ -1525,18 +1521,15 @@ namespace DxrReflections
                         else cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
                         UavBarrier(cmd, nullptr);
                     }
-                    if (queryHeap)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 14);
+                    mark(13, traceWater);
                     if (overlap) joinAsync();
                     // The direct queue joins async integration before this transition.
                     if (cb.flags & F::Fog) RenderScene::DX12::TransitionCompute(cmd, true, froxels.Get());
                     if (layers && layerHistory) UavBarrier(cmd,layerHistory.Get());
-                    if (queryHeap)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 15);
+                    mark(14);
                     cmd->SetPipelineState(psoResolve.Get());
                     cmd->Dispatch(gx, gy, 1);
-                    if (queryHeap)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 16);
+                    mark(15);
                     if (cb.flags & F::Fog) RenderScene::DX12::TransitionCompute(cmd, false, froxels.Get());
                     if (surfaceLighting && previousLighting)
                     {
@@ -1558,19 +1551,17 @@ namespace DxrReflections
                     litColor = nativeOutput ? nativeOutput : litComposite.Get();
                     if (!nativeOutput) RenderScene::DX12::TransitionCompute(cmd, true, litColor);
                 }
+                const UINT asyncFlags = asyncFog && asyncFog->pending ? cb.flags & (F::Fog | F::Probes) : 0u;
                 if (queryHeap)
                 {
-                    if (lighting)
-                        cmd->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase + 17);
-                    cmd->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase, lighting ? TimestampsPerFrame : 8,
+                    mark(16, lighting);
+                    cmd->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase, queries.count + 1,
                         queryReadback.Get(), uint64_t(qBase) * sizeof(uint64_t));
                     targetAtSubmit[slot] = target;
                     epochAtSubmit[slot] = frame->SceneEpoch;
                     widthAtSubmit[slot] = width;
                     heightAtSubmit[slot] = height;
-                    timingWritten[slot] = true;
-                    timingGlass[slot] = traceGlass;
-                    timingLighting[slot] = lighting;
+                    asyncAtSubmit[slot] = asyncFlags;
                     gridAtSubmit[slot] = !changes.gridState ? GridWork::Off :
                         skipLightGridDispatch ? GridWork::Reuse : GridWork::Build;
                 }
@@ -1593,8 +1584,7 @@ namespace DxrReflections
                     waterProbeReady[slot] = detectWater;
                 }
                 const UINT paths = (sorted ? 1u : 0u) | (changes.gridState ? 2u : 0u) |
-                    (asyncFog && asyncFog->pending ? ((cb.flags & F::Fog ? 4u : 0u) |
-                        (cb.flags & F::Probes ? 8u : 0u)) : 0u);
+                    (asyncFlags & F::Fog ? 4u : 0u) | (asyncFlags & F::Probes ? 8u : 0u);
                 if (paths != lastPaths)
                 {
                     lastPaths = paths;
@@ -1820,8 +1810,10 @@ namespace DxrReflections
         float targetAtSubmit[FrameSlots]{};
         uint32_t epochAtSubmit[FrameSlots]{};
         UINT widthAtSubmit[FrameSlots]{}, heightAtSubmit[FrameSlots]{};
-        bool timingWritten[FrameSlots]{};
-        bool timingGlass[FrameSlots]{}, timingLighting[FrameSlots]{};
+        RenderScene::GpuStageQueries<TimestampsPerFrame - 1> timingQueries[FrameSlots]{};
+        UINT asyncAtSubmit[FrameSlots]{};
+        UINT minWidth = 0, minHeight = 0, maxWidth = 0, maxHeight = 0;
+        uint32_t asyncProbes = 0, asyncVolumes = 0;
         double timingSumsMs[TimestampsPerFrame - 1]{};
         enum class GridWork : uint8_t { Off, Build, Reuse };
         GridWork gridAtSubmit[FrameSlots]{};
@@ -2284,17 +2276,17 @@ namespace DxrReflections
 
         uint32_t ReadTimings(LogFunction log, uint32_t epoch)
         {
-            if (!mappedTicks || !timingWritten[slot]) return 0;
-            timingWritten[slot] = false;
-            // The allocator fence has retired this slot. Only these stages
-            // were written when lighting or the glass pass was absent.
+            auto& queries = timingQueries[slot];
+            if (!mappedTicks || !queries.count) return 0;
+            // The allocator fence has retired this slot. Consume it once,
+            // including when the timestamp sequence was invalid.
             const auto* ticks = mappedTicks + slot * TimestampsPerFrame;
-            const UINT measured = timingLighting[slot] ? TimestampsPerFrame - 1 : (timingGlass[slot] ? 7 : 6);
-            if (!RenderScene::OrderedGpuTimestamps(ticks, measured + 1)) return 0;
             const double toMs = 1000.0 / double(timestampFreq);
-            const double total = double(ticks[measured] - ticks[0]) * toMs;
-            for (UINT i = 0; i < measured; ++i)
-                timingSumsMs[i] += double(ticks[i + 1] - ticks[i]) * toMs;
+            const UINT last = queries.count;
+            const bool valid = queries.Accumulate(ticks, toMs, timingSumsMs);
+            queries.count = 0;
+            if (!valid) return 0;
+            const double total = double(ticks[last] - ticks[0]) * toMs;
             // Measure actual DXR submissions, never generated frames or presentation waits.
             // Normalize each sample by its submitted budget so moving targets cannot starve this window.
             uint32_t gpuUs = 0;
@@ -2314,11 +2306,23 @@ namespace DxrReflections
                     budgetSamples = 0;
                 }
             }
+            if (!timingSamples)
+            {
+                minWidth = maxWidth = widthAtSubmit[slot];
+                minHeight = maxHeight = heightAtSubmit[slot];
+                asyncProbes = asyncVolumes = 0;
+            }
+            minWidth = (std::min)(minWidth, widthAtSubmit[slot]);
+            minHeight = (std::min)(minHeight, heightAtSubmit[slot]);
+            maxWidth = (std::max)(maxWidth, widthAtSubmit[slot]);
+            maxHeight = (std::max)(maxHeight, heightAtSubmit[slot]);
+            asyncProbes += (asyncAtSubmit[slot] & Protocol::ReflectionFlags::Probes) != 0;
+            asyncVolumes += (asyncAtSubmit[slot] & Protocol::ReflectionFlags::Fog) != 0;
             gridBuilds += gridAtSubmit[slot] == GridWork::Build;
             gridReuses += gridAtSubmit[slot] == GridWork::Reuse;
             gpuMs[timingSamples] = total;
             ++timingSamples;
-            if (timingSamples >= 300)
+            if (timingSamples == std::size(gpuMs))
             {
                 const double inv = 1.0 / double(timingSamples);
                 // Preserve the aggregate trace time for existing log parsers.
@@ -2349,8 +2353,12 @@ namespace DxrReflections
                     log("DXR resolve GPU avg ms: join and setup %.3f, dispatch %.3f, output %.3f",
                         timingSumsMs[14]*inv, timingSumsMs[15]*inv, timingSumsMs[16]*inv);
                 std::sort(gpuMs, gpuMs + timingSamples);
+                const auto percentile = [&](UINT p) { return gpuMs[(timingSamples * p + 99) / 100 - 1]; };
+                const double median = (gpuMs[(timingSamples - 1) / 2] + gpuMs[timingSamples / 2]) * 0.5;
+                log("DXR GPU window: median %.2f ms, width %u-%u, height %u-%u, async probes %u frames, async fog %u frames",
+                    median, minWidth, maxWidth, minHeight, maxHeight, asyncProbes, asyncVolumes);
                 log("DXR GPU p95 %.2f ms p99 %.2f ms, target %.2f ms, pressure %.3f",
-                    gpuMs[284], gpuMs[296], target, pressure);
+                    percentile(95), percentile(99), target, pressure);
                 for (auto& s : timingSumsMs)
                     s = 0.0;
                 timingSamples = gridBuilds = gridReuses = 0;
