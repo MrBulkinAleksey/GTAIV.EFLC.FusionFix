@@ -187,7 +187,10 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         geometry = float4(encodedNormal, current.a, guide.z);
 
         // Mirror-image reprojection for smooth receivers, surface reprojection for rough receivers (FEAR ResolveReflection)
-        const bool virtualImage = !transientHit && guide.z > 0.0 && guide.w < 0.2;
+        // Roughness byte 51 can round to either side of 0.2 depending on
+        // the motion tag packed into the same half. Match the trace pass.
+        const bool smoothReceiver = SupportsSharpLayer(guide.w);
+        const bool virtualImage = !transientHit && guide.z > 0.0 && smoothReceiver;
         float4 objectMotion = reflectionMotion[coord];
         const bool interpolated = objectMotion.w < 0.0;
         const float3 receiverNormal = CurrentNormal(guide.xy,centreIndex);
@@ -279,7 +282,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                         dot(receiverNormal, UnpackOctNormal(old.xy)) < 0.94) continue;
                     const bool currentHit = guide.z > 0.0, oldHit = old.w > 0.0;
                     if (!transientHit && currentHit != oldHit) continue;
-                    if (!transientHit && currentHit && (movingHit || guide.w < 0.2) &&
+                    if (!transientHit && currentHit && (movingHit || smoothReceiver) &&
                         abs(guide.z - old.w) > max(0.2, min(guide.z, old.w) * 0.08)) continue;
                     const float4 oldColor = parity == 0u ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
                     // A car can move across the receiver with unchanged lights.
@@ -380,7 +383,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 blend *= 1.0 - 0.52 * stable * saturate(noise*2.0) * (1.0-motionFactor);
             }
             // Smooth reflections follow light changes separately from diffuse GI.
-            else if (guide.z > 0.0 && guide.w < 0.2)
+            else if (guide.z > 0.0 && smoothReceiver)
             {
                 const float change = RadiancePeak(abs(bounded - previousColor));
                 const float scale = 0.03 + sigmaPeak + 0.15 * meanPeak;

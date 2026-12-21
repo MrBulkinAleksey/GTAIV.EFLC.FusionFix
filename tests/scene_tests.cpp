@@ -406,6 +406,20 @@ TEST(sharp_layer_eligibility_survives_signed_half_guide_encoding)
     }
 }
 
+TEST(adaptive_reflection_contrast_uses_a_distinct_neighbour_at_the_border)
+{
+    using DxrReflections::ContrastNeighbour;
+    CHECK(ContrastNeighbour(0u, 1u) == 0u);
+    for (unsigned extent : {2u, 3u, 533u, 853u, 1280u})
+        for (unsigned x = 0; x < extent; ++x)
+        {
+            unsigned next = ContrastNeighbour(x, extent);
+            CHECK(next < extent);
+            CHECK(next + 1u == x || next == x + 1u);
+            if (x + 1u < extent) CHECK(next == x + 1u);
+        }
+}
+
 TEST(indirect_tiles_cover_the_list_without_padding_small_dispatches)
 {
     using namespace DxrReflections;

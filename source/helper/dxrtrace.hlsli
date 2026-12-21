@@ -414,8 +414,10 @@ void GatherReflection(uint3 id, out ReflectionJob job)
             stable = sameSurface && !followEmitter && needsVariance;
             [branch] if (stable)
             {
-                const int2 tap = int2(previousPixel);
-                const int2 side = min(tap + int2(1,0), int2(renderSize) - 1);
+                const uint2 tap = uint2(previousPixel);
+                const uint2 side = renderSize.x > 1u
+                    ? uint2(ContrastNeighbour(tap.x,renderSize.x),tap.y)
+                    : uint2(tap.x,ContrastNeighbour(tap.y,renderSize.y));
                 const float4 a = parity == 0u ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
                 const float4 b = parity == 0u ? reflectionHistoryA[side] : reflectionHistoryB[side];
                 variance = RadiancePeak(abs(a.rgb - b.rgb)) / (0.05 + RadiancePeak(a.rgb));

@@ -27,6 +27,13 @@ DXR_SHARED bool SupportsSharpLayer(float roughness)
     return roughness < 50.5f / 255.0f;
 }
 
+// The adaptive contrast estimate needs a distinct sample at the far
+// edge too. A one-pixel axis has no neighbour.
+DXR_SHARED DXR_UINT ContrastNeighbour(DXR_UINT coordinate, DXR_UINT extent)
+{
+    return coordinate + 1u < extent ? coordinate + 1u : (coordinate ? coordinate - 1u : 0u);
+}
+
 // A single row avoids dummy groups in every indirect pass. Larger lists
 // use the fixed pitch. In the single row case the Y term is always zero.
 static DXR_SHARED const DXR_UINT TileRowPitch = 256u;
