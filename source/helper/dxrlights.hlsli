@@ -744,7 +744,7 @@ float3 SampleSign(uint2 pixel, float3 origin, float3 n, float3 diffuseDir, inout
 }
 
 float ShadowReach(float distanceToSource, float gap);
-float3 LightTransmission(float3 origin, float3 direction, float minT, float limit);
+float3 LightTransmission(float3 origin, float3 direction, float minT, float limit, float weight);
 
 // Uniform point on a rectangle, ellipse or lateral cylinder. Colour is
 // the authored total strength, so the uniform area PDF cancels with the
@@ -961,12 +961,12 @@ float ShadowReach(float distanceToSource, float gap)
     return distanceToSource-min(gap,0.12*distanceToSource);
 }
 
-float3 LightTransmission(float3 origin, float3 direction, float minT, float limit)
+float3 LightTransmission(float3 origin, float3 direction, float minT, float limit, float weight)
 {
     RayDesc segment;
     segment.Origin = origin;
     segment.Direction = direction;
     segment.TMin = minT;
     segment.TMax = limit;
-    return PaneTransmission(segment,limit,ThinPaneMask);
+    return lerp(PaneTransmission(segment,limit,ThinPaneMask),1.0,1.0-weight);
 }

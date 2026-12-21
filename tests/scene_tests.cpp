@@ -2244,6 +2244,19 @@ TEST(storefront_reflection_matches_clear_sheet_transmission)
     CHECK(std::abs(previous - 1.f) < 1e-6f);
 }
 
+TEST(secondary_lighting_reaches_the_unmodified_base_at_the_ray_limit)
+{
+    using namespace DxrReflections;
+    for (float limit : {GlossyTransferLimit,LampTintLimit,InteriorSunTintLimit})
+    {
+        CHECK(LightingDetailWeight(0.f,limit) == 1.f);
+        CHECK(LightingDetailWeight(0.9f*limit,limit) == 1.f);
+        CHECK(std::abs(LightingDetailWeight(0.95f*limit,limit)-0.5f) < 1e-5f);
+        CHECK(LightingDetailWeight(limit,limit) == 0.f);
+        CHECK(LightingDetailWeight(limit+0.01f,limit) == 0.f);
+    }
+}
+
 TEST(windshield_focus_fades_to_ordinary_transmission_at_probe_limits)
 {
     using namespace DxrReflections;

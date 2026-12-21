@@ -67,8 +67,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         {
             float3 sunLight = sunColor * sunIntensity * TerminatorWeight(hit,sunDirection);
 #ifndef DXR_COMPACT_TRACE
-            if (!(qualityFlags & DisableVehicleTransmission) && hit.vehicleOwner && !nativePaint && reflection && hit.t < 24.0)
-                sunLight *= LightTransmission(sunOrigin,sunDirection,shadowMin,min(8.0,maxRayDistance));
+            if (!(qualityFlags & DisableVehicleTransmission) && hit.vehicleOwner && !nativePaint && reflection && hit.t < InteriorSunTintLimit)
+                sunLight *= LightTransmission(sunOrigin,sunDirection,shadowMin,min(8.0,maxRayDistance),
+                    LightingDetailWeight(hit.t,InteriorSunTintLimit));
 #endif
             // The game adds the sun after the shadow test, outside the
             // generic local-light rolloff and metallic diffuse attenuation.
@@ -259,8 +260,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
             float3 shadowDir = toSample / max(sampleDist,1e-5);
             float limit = ShadowReach(sampleDist,0.35);
             if (SecondaryShadow(shadowOrigin,shadowDir,limit,1u,probePass,shadowMin)) continue;
-            if (!sampled && hit.t < 20.0 && sampleDist > 0.4 && hitRoughness < 0.35 && budgetPressure < 0.5)
-                rad *= LightTransmission(shadowOrigin,shadowDir,shadowMin,limit);
+            if (!sampled && hit.t < LampTintLimit && sampleDist > 0.4 && hitRoughness < 0.35 && budgetPressure < 0.5)
+                rad *= LightTransmission(shadowOrigin,shadowDir,shadowMin,limit,LightingDetailWeight(hit.t,LampTintLimit));
         }
         float roughness = sampled ? hitRoughness : saturate(hitRoughness + LampRadius(light) / max(2.0 * dist, 0.5));
         ShadeLocalMaterial(hit,worldPos,viewDir,toLight/max(dist,1e-4),rad,f0,roughness,diffuse,highlight);

@@ -27,8 +27,6 @@ DXR_SHARED float PaneSheetReflection(float fresnel)
     return 2.0f * fresnel / (1.0f + fresnel);
 }
 
-// A side sample must agree with the central sheet. Ease out near
-// the existing limits to avoid a brightness step as the glass moves.
 DXR_SHARED float FadeAtLimit(float value, float start, float limit)
 {
     if (value <= start) return 1.0f;
@@ -37,6 +35,19 @@ DXR_SHARED float FadeAtLimit(float value, float start, float limit)
     return 1.0f - t*t*(3.0f-2.0f*t);
 }
 
+// Only fade the correction, preserving the underlying lighting. The
+// same limits gate the extra queries before the falloff is evaluated.
+static DXR_SHARED const float GlossyTransferLimit = 5.0f;
+static DXR_SHARED const float LampTintLimit = 20.0f;
+static DXR_SHARED const float InteriorSunTintLimit = 24.0f;
+
+DXR_SHARED float LightingDetailWeight(float distanceHit, float limit)
+{
+    return FadeAtLimit(distanceHit,0.9f*limit,limit);
+}
+
+// A side sample must agree with the central sheet. Ease out near
+// the existing limits to avoid a brightness step as the glass moves.
 DXR_SHARED float GlassFocusRange(float distanceHit)
 {
     return FadeAtLimit(distanceHit,2.5f,3.0f);

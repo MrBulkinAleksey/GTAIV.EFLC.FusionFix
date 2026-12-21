@@ -351,7 +351,7 @@ float3 SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tail
         }
         // Keep one pane query for the strongest visible endpoint. Never
         // absorb light already removed by the opaque visibility test.
-        if (!rank && !(qualityFlags & DisableVehicleTransmission) && occluded < 1.0 && d > 0.6 && d < 20.0 &&
+        if (!rank && !(qualityFlags & DisableVehicleTransmission) && occluded < 1.0 && d > 0.6 && d < LampTintLimit &&
             budgetPressure < 0.65 && power > incident * 0.12 && visible.w > 0.0)
         {
             RayDesc pane;
@@ -359,7 +359,7 @@ float3 SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tail
             pane.Direction = visible.xyz;
             pane.TMin = 0.04;
             pane.TMax = visible.w;
-            float3 loss = 1.0 - PaneTransmission(pane,pane.TMax);
+            float3 loss = (1.0 - PaneTransmission(pane,pane.TMax)) * LightingDetailWeight(d,LampTintLimit);
             absorption = loss * lamp.color * (0.32 * (1.0-occluded) * power / max(0.001,RadiancePeak(lamp.color)));
         }
     }

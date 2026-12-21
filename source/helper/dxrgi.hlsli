@@ -524,7 +524,7 @@ void ClearLightingSample(uint2 cell)
 // diffuse receiver. Keep this view-dependent term out of GI reservoirs.
 float3 GlossyTransfer(HitInfo hit, float3 at, float3 incoming, float cosine, float3 baseLight)
 {
-    if ((qualityFlags & DisableGlossyTransfer) || hit.t > 5.0 || hit.roughness >= 0.39 || cosine < 0.04 ||
+    if ((qualityFlags & DisableGlossyTransfer) || hit.t >= GlossyTransferLimit || hit.roughness >= 0.39 || cosine < 0.04 ||
         hit.foliage || hit.ticker || budgetPressure >= 0.6) return 0.0;
     float3 f0 = lerp(hit.specular.xxx,saturate(hit.albedo),hit.metallic);
     float3 response = f0 + (1.0-f0)*pow(1.0-cosine,5.0);
@@ -554,5 +554,6 @@ float3 GlossyTransfer(HitInfo hit, float3 at, float3 incoming, float cosine, flo
     [branch] if (!any(source > baseline)) return 0.0;
     source *= PaneTransmission(link,link.TMax);
     float3 extra = max(0.0,source - baseline);
-    return LimitRadiance(extra*response,0.45) * (1.0-smoothstep(0.18,0.39,hit.roughness));
+    return LimitRadiance(extra*response,0.45) * (1.0-smoothstep(0.18,0.39,hit.roughness)) *
+        LightingDetailWeight(hit.t,GlossyTransferLimit);
 }
