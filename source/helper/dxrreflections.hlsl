@@ -84,7 +84,7 @@ cbuffer SceneEffects : register(b2)
     uint4 visibilityColumns[128];
     uint4 fogHeightMasks[18];
     uint4 fogWordMasks[16];
-    uint sceneMetadataBounds, fogMaskEnabled, fogHasLamp, fogCache;
+    uint sceneInstanceCount, fogMaskEnabled, fogHasLamp, fogCache;
     float3 fogPreviousEye; float fogPreviousSlices;
     float2 fogCloudSlope, fogCloudInvStep;
     uint4 fogCloudShade[4];

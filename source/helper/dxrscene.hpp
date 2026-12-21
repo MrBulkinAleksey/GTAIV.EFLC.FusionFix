@@ -299,11 +299,10 @@ namespace DxrScene
                     if (hardwareOpacity)
                         log("DXR uniform opacity maps: %zu resident meshes",size_t(std::count_if(bottoms.begin(),bottoms.end(),
                             [](const auto& pair){ return pair.second.opacitySlot!=0; })));
-                    uint32_t smoothCount = 0;
-                    for (uint32_t slot = 0; slot < placedInstances; ++slot)
-                        smoothCount += (residentMeta[metadataRows.Row(slot)].motionAndNormals >> 1) != 0;
+                    const auto smoothCount = std::count_if(residentMeta.begin(),residentMeta.begin()+placedInstances,
+                        [](const auto& meta) { return (meta.motionAndNormals >> 1) != 0; });
                     log("DXR coverage serial %u: %u/%u placed, %u with vertex normals",
-                        shared->Serial,placedInstances,shared->InstanceCount,smoothCount);
+                        shared->Serial,placedInstances,shared->InstanceCount,uint32_t(smoothCount));
                     log("DXR scene: %u/%u placed instances (%u storefronts, %u emissive, %zu sign guides), %u resident meshes (%u new, %u rejected), %u textures (%.1f MiB payload), %.1f/%u MiB of geometry (%.1f MiB storefronts), %u instances skipped by budget",
                         shared->BuiltInstances, shared->InstanceCount, placedStorefronts, placedEmissive, signs.size(), shared->ResidentMeshes, built, rejectedMeshes,
                         textures.count, textures.payload / 1048576.0,
@@ -515,8 +514,6 @@ namespace DxrScene
         DXGI_FORMAT BindlessFormat(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessFormats[i] : DXGI_FORMAT_R8G8B8A8_UNORM; }
         const TextureDescriptorVersions& BindlessVersions() const { return bindlessVersions; }
         uint32_t PlacedInstances() const { return placedInstances; }
-        uint32_t MetadataExtent() const { return metadataRows.Extent(placedInstances); }
-        uint32_t MetadataBounds() const { return metadataRows.Bounds(placedInstances); }
         // Conservative lower bounds on view depth, including clipped boxes.
         bool ProjectGlass(float (&depth)[36][64]) const
         {
@@ -890,7 +887,6 @@ namespace DxrScene
         uint32_t blasBudgetMiB = Protocol::DefaultBlasBudgetMiB;
         uint32_t sceneEpoch = 0;
         uint32_t placedInstances = 0;
-        MetadataRows metadataRows{};
         uint32_t tlasPoolSize = 0;
         uint32_t placedStorefronts = 0;
         uint32_t placedEmissive = 0;
@@ -3396,10 +3392,8 @@ namespace DxrScene
                         if (lastTransforms[j].Owner)
                             previousSlots.emplace(TransformKey{lastTransforms[j].Id, lastTransforms[j].Owner}, j);
             }
-            const auto rows = MetadataRows::Plan(dynamic,total,ordered);
-            const auto known = residentMeta.empty() ? 0u : MetadataBounds();
-            const auto extent = rows.Extent(total);
-            if (residentMeta.size() < extent) residentMeta.resize(extent);
+            const size_t known = residentMeta.size();
+            if (known < total) residentMeta.resize(total);
             // Merge small holes. Bound the number of copies even on fragmented packets.
             struct Span { uint32_t start, end; };
             Span ranges[24]{};
@@ -3431,7 +3425,7 @@ namespace DxrScene
                 staticMeshes.BeginPacket(writeCount-dynamic);
             // Reuse of the static suffix requires a fully resident dynamic
             // prefix. Otherwise process both ranges together, keeping the
-            // input index for history and a separate row for shader metadata.
+            // input index for history and the dense ID for shader metadata.
             const bool preserveSlots = ordered && stableTopSupported;
             DescriptorSlots slots(writeCount,preserveSlots);
             uint32_t slotNumber;
@@ -3456,8 +3450,7 @@ namespace DxrScene
                 if (preserveSlots && slotNumber != placed) ++slotFills;
                 D3D12_RAYTRACING_INSTANCE_DESC desc{};
                 std::memcpy(desc.Transform, instance.Transform, sizeof(desc.Transform));
-                const uint32_t metaRow = rows.Row(placed);
-                desc.InstanceID = metaRow;
+                desc.InstanceID = placed;
                 desc.InstanceContributionToHitGroupIndex = TopPlan::HitAttributes(i < dynamic, instance.Flags, instance.Surface);
                 const bool storefront = (instance.Flags & Protocol::InstanceFlags::ThinTransmissive) != 0;
                 const bool emissive = (instance.Flags & Protocol::InstanceFlags::Emissive) != 0;
@@ -3803,16 +3796,16 @@ namespace DxrScene
                         meta.motionAndNormals |= 1u;
                     }
                 }
-                if (!LiveMetaRow(metaRow,known) || std::memcmp(&meta, &residentMeta[metaRow], sizeof(meta)) != 0)
+                if (placed >= known || std::memcmp(&meta, &residentMeta[placed], sizeof(meta)) != 0)
                 {
-                    residentMeta[metaRow] = meta;
+                    residentMeta[placed] = meta;
                     if (!rangeCount)
-                        ranges[rangeCount++] = {metaRow,metaRow+1};
+                        ranges[rangeCount++] = {placed,placed+1};
                     else
                     {
                         // Keep the largest gaps instead of uploading the entire tail
                         // once a burst of small changes exhausts the copy budget.
-                        const auto gap = metaRow-ranges[rangeCount-1].end;
+                        const auto gap = placed-ranges[rangeCount-1].end;
                         if (sparse && gap > 32 && rangeCount == std::size(ranges))
                         {
                             unsigned join = rangeCount;
@@ -3830,9 +3823,9 @@ namespace DxrScene
                             }
                         }
                         if (sparse && gap > 32 && rangeCount < std::size(ranges))
-                            ranges[rangeCount++] = {metaRow,metaRow+1};
+                            ranges[rangeCount++] = {placed,placed+1};
                         else
-                            ranges[rangeCount-1].end = metaRow+1;
+                            ranges[rangeCount-1].end = placed+1;
                     }
                 }
                 if (shared->Frame.Flags & Protocol::ReflectionFlags::Profile)
@@ -3941,8 +3934,7 @@ namespace DxrScene
                     std::memcpy(metaDst+start, residentMeta.data()+start, size);
                     dirtyBytes += size;
                 }
-                const D3D12_RANGE written{ranges[0].start*sizeof(InstanceMeta),ranges[rangeCount-1].end*sizeof(InstanceMeta)};
-                metaUpload->Unmap(0, &written);
+                metaUpload->Unmap(0, nullptr);
                 metaBytes += dirtyBytes;
                 metaCopies += rangeCount;
             }
@@ -4075,7 +4067,6 @@ namespace DxrScene
                     packetDone, newBottoms, uint32_t(updatedBottoms.size()), placed, tlasPoolSize,
                     subsetCounts[0], subsetCounts[1], shadowCount, gatherMask, mainAction };
             }
-            metadataRows = rows;
             placedInstances = placed;
             placedStorefronts = storefronts;
             placedEmissive = emissives;

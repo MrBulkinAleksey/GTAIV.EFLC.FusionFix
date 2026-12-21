@@ -214,58 +214,6 @@ TEST(scene_slot_keys_distinguish_mirrored_placements_and_ignore_orientation)
     CHECK(DxrScene::SlotLocation(item) != original);
 }
 
-TEST(scene_world_metadata_survives_actor_changes_and_rejects_retired_blockers)
-{
-    using namespace DxrScene;
-    constexpr auto before = MetadataRows::Plan(705,17705,true);
-    constexpr auto after = MetadataRows::Plan(693,17693,true);
-    CHECK(before.Row(704) == 704);
-    CHECK(after.Row(692) == 692);
-    CHECK(after.Row(693) == 768);
-    for (uint32_t world = 0; world < 17000; ++world)
-        CHECK(before.Row(705+world) == after.Row(693+world));
-
-    // Two missing BLAS shorten the live suffix. Hints for old actors, the
-    // alignment gap and the retired tail must all miss before a GPU load.
-    const auto bounds = after.Bounds(17691);
-    CHECK(LiveMetaRow(692,bounds));
-    CHECK(!LiveMetaRow(693,bounds));
-    CHECK(!LiveMetaRow(704,bounds));
-    CHECK(!LiveMetaRow(767,bounds));
-    CHECK(LiveMetaRow(768,bounds));
-    CHECK(LiveMetaRow(before.Row(17702),bounds));
-    CHECK(!LiveMetaRow(before.Row(17703),bounds));
-    CHECK(!LiveMetaRow(before.Row(17704),bounds));
-}
-
-TEST(scene_metadata_bounds_match_the_live_rows_at_alignment_and_capacity_limits)
-{
-    using namespace DxrScene;
-    constexpr uint32_t limit = RenderScene::MaxInstances;
-    CHECK(MetadataRows::Plan(1,limit-255,true).Row(1) == 256);
-    CHECK(MetadataRows::Plan(1,limit-254,true).Row(1) == 1);
-    CHECK(MetadataRows::Plan(1,500,false).Row(1) == 1);
-    for (uint32_t dynamic : {0u,1u,255u,256u,257u,limit-1,limit})
-        for (uint32_t total : {dynamic,(std::min)(dynamic+350u,limit),limit})
-        {
-            const auto plan = MetadataRows::Plan(dynamic,total,true);
-            for (uint32_t count : {0u,dynamic/2u,dynamic,total})
-            {
-                const auto bounds = plan.Bounds(count);
-                CHECK(plan.Extent(count) <= limit);
-                CHECK(plan.Extent(count) == (count ? plan.Row(count-1)+1 : 0u));
-                uint32_t placed = 0;
-                for (uint32_t row = 0; row <= plan.Extent(count); ++row)
-                {
-                    if (!LiveMetaRow(row,bounds)) continue;
-                    CHECK(placed < count && plan.Row(placed) == row);
-                    ++placed;
-                }
-                CHECK(placed == count);
-            }
-        }
-}
-
 TEST(scene_sparse_slots_preserve_every_live_descriptor_below_the_new_count)
 {
     // Exhaust all pin/missing masks, including consecutive holes at both

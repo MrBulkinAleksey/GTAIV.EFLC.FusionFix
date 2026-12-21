@@ -361,38 +361,6 @@ namespace DxrScene
         }
     };
 
-    // Map dense TLAS positions, including any descriptors filling holes.
-    // The same packet dimensions always produce the same mapping, so a
-    // prefix-only update can leave the entire world untouched.
-    struct MetadataRows
-    {
-        static_assert(RenderScene::MaxInstances <= 32768u); // 15-bit receiver IDs
-        uint32_t prefix = 0, gap = 0;
-
-        static constexpr MetadataRows Plan(uint32_t dynamic, uint32_t total, bool stable)
-        {
-            const uint32_t spare = MetaWorldBase(dynamic) - dynamic;
-            if (!stable || dynamic == total || total + spare > RenderScene::MaxInstances)
-                return {};
-            return {dynamic,spare};
-        }
-
-        constexpr uint32_t Row(uint32_t placed) const
-        {
-            return placed < prefix ? placed : placed + gap;
-        }
-
-        constexpr uint32_t Extent(uint32_t count) const
-        {
-            return count <= prefix ? count : count + gap;
-        }
-
-        constexpr uint32_t Bounds(uint32_t count) const
-        {
-            return (prefix << 16u) | Extent(count);
-        }
-    };
-
     // A pin or a missing BLAS consumes an input but emits no descriptor.
     // Fill its hole from the far end of the permutation until a live entry
     // is found. Every surviving slot below the final count stays in place.
