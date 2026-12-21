@@ -437,19 +437,22 @@ namespace DxrReflections
                         log("DXR storefront reflections disabled: %s", ex.what());
                     }
                 }
-                if (glass && psoGlass && !glassHitDistance && !glassFailed)
+                const bool traceGlass = glass && psoGlass;
+                if (traceGlass && glassHistoryAvailable && !glassHitDistance && !glassHistoryFailed)
                 {
                     try
                     {
-                        glassHitDistance=CreateUavTexture((texWidth+1)/2,(texHeight+1)/2,DXGI_FORMAT_R32_FLOAT);
+                        glassHitDistance = CreateUavTexture((std::max)(texWidth / 2,1u),
+                            (std::max)(texHeight / 2,1u),DXGI_FORMAT_R32_FLOAT);
                     }
-                    catch (const std::exception& e)
+                    catch (const std::exception& ex)
                     {
-                        glassFailed=true;
-                        log("DXR glass history allocation failed: %s",e.what());
+                        if (FAILED(device->GetDeviceRemovedReason())) throw;
+                        glassHistoryFailed = true;
+                        log("DXR glass tracing every frame without history: %s",ex.what());
                     }
                 }
-                const bool traceGlass = glass && psoGlass && glassHitDistance;
+                const bool storeGlass = traceGlass && glassHistoryAvailable && glassHitDistance;
                 namespace F = Protocol::ReflectionFlags;
                 bool traceWater = water && frame->Water && frame->Water != Protocol::WaterFlags::GuideOnly &&
                     !waterFailed && !lightingFailed;
@@ -840,8 +843,7 @@ namespace DxrReflections
                         travel < 1.f && alignment > 0.995f ? 2u : 1u;
                 // The depth guide is local, but only the host knows whether
                 // the colour target still contains the matching frame.
-                if (glassHistoryAvailable && previousGlass && traceGlass && stableLighting &&
-                    (cb.flags & F::HistoryValid) && !resetCache)
+                if (storeGlass && previousGlass && stableLighting && (cb.flags & F::HistoryValid) && !resetCache)
                     cb.flags |= ReuseGlass;
                 if (!ssr)
                     cb.flags &= ~Protocol::ReflectionFlags::HasSsrMask;
@@ -1188,7 +1190,7 @@ namespace DxrReflections
                     (scene.HasLodTransitions() ? HasLodTransitions : 0u) | (useMaterials ? HasReceiverMaterials : 0u) |
                     receiverGuides | (storefrontEmission ? HasStorefrontEmission : 0u) |
                     (reuseReservoirs ? HasLocalShadowHistory : 0u) | (surfaceLighting ? HasSurfaceDispatch : 0u) |
-                    (reuseEnvironment ? HasEnvironmentHistory : 0u) |
+                    (reuseEnvironment ? HasEnvironmentHistory : 0u) | (storeGlass ? StoreGlassDistance : 0u) |
                     (captureLenses ? CaptureLensReport : 0u) | shadowPasses };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
@@ -1603,7 +1605,7 @@ namespace DxrReflections
                 probeReady = lighting && (cb.flags & F::Probes);
                 if (probeReady) probes.Swap(nextProbes);
                 finishFog();
-                previousGlass = traceGlass;
+                previousGlass = storeGlass;
                 wroteReflection = reflections;
                 wroteMotion = reflections && (cb.flags & F::EnhancedInputs);
                 parity ^= 1u;
@@ -1871,7 +1873,8 @@ namespace DxrReflections
         uint32_t lastDebugView = 0;
         bool lastEnvironment = false, reportedEnvironment = false;
         bool cacheCleared = false;
-        bool glassFailed = false, lightingFailed = false, shortHistoryFailed = false;
+        bool glassFailed = false, glassHistoryFailed = false;
+        bool lightingFailed = false, shortHistoryFailed = false;
 
         static void Check(HRESULT hr, const char* msg)
         {
@@ -2559,6 +2562,7 @@ namespace DxrReflections
             reflectionGuide.Reset();
             reflectionMotion.Reset();
             glassHitDistance.Reset();
+            glassHistoryFailed = false;
             previousGlass = wroteReflection = wroteMotion = false;
             mirrorLayer.Reset();
             for (auto& target : reflectionHistory) target = {};

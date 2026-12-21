@@ -948,7 +948,7 @@ void TraceGlass(uint3 id : SV_DispatchThreadID)
     const float2 samplePosition = (float2(id.xy) + 0.5) * float2(renderSize) / float2(size);
     float remoteDepth;
     outputGlassReflection[id.xy] = TraceStorefrontPixel(samplePosition,id.xy,size,remoteDepth);
-    glassHitDistance[id.xy]=remoteDepth;
+    if (passOptions.w & StoreGlassDistance) glassHitDistance[id.xy] = remoteDepth;
 }
 
 #include "dxrclassify.hlsli"
