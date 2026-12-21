@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -21,8 +20,7 @@
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers.h>
 
-#include <ffx_api.h>
-#include <ffx_api_loader.h>
+#include "renderer_fidelityfx.hpp"
 #include <ffx_upscale.h>
 #include <ffx_framegeneration.h>
 #include <dx12/ffx_api_dx12.h>
@@ -418,8 +416,7 @@ namespace RenderScene::DX12
         ID3D12Device* device = nullptr;
 
         // FSR / FidelityFX state
-        HMODULE ffxModule = nullptr;
-        ffxFunctions ffx{};
+        FidelityFxRuntime runtime;
         ffxContext fsrContext = nullptr;
         ffxContext fgContext = nullptr;
         bool fsrAvailable = false;
@@ -440,23 +437,10 @@ namespace RenderScene::DX12
 
         void InitFsr(const std::vector<std::wstring>& searchPaths, UpscalerLog log)
         {
-            for (const auto& dir : searchPaths)
-            {
-                for (const wchar_t* name : { L"amd_fidelityfx_loader_dx12.dll", L"amd_fidelityfx_dx12.dll" })
-                {
-                    auto path = std::filesystem::path(dir) / name;
-                    if (!std::filesystem::exists(path)) continue;
-                    SetDllDirectoryW(dir.c_str());
-                    AddDllDirectory(dir.c_str());
-                    ffxModule = LoadLibraryExW(path.c_str(), nullptr,
-                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-                    if (ffxModule) break;
-                }
-                if (ffxModule) break;
-            }
-            if (!ffxModule) return;
-            ffxLoadFunctions(&ffx, ffxModule);
-            const auto support = QueryFidelityFxSupport(ffx, device);
+            if (!runtime.Open(searchPaths, log)) return;
+            runtime.LoadAdjacentProviders();
+            const auto support = QueryFidelityFxSupport(runtime.api, device);
+            if (!support.upscale && !support.generate) runtime.Close();
             fsrAvailable = support.upscale;
             fgAvailable = support.generate;
             if (log)
@@ -537,7 +521,7 @@ namespace RenderScene::DX12
 
             if (target == UpscalerBackend::FSR && fsrAvailable)
             {
-                auto result = CreateFsrUpscaleContext(ffx, device, fsrContext, maxRenderW, maxRenderH,
+                auto result = CreateFsrUpscaleContext(runtime.api, device, fsrContext, maxRenderW, maxRenderH,
                     displayW, displayH, dynamicRes);
                 if (result == FFX_API_RETURN_OK && fsrContext)
                 {
@@ -572,7 +556,7 @@ namespace RenderScene::DX12
             {
                 auto dispatch = MakeFsrDispatch(cmd, in);
 
-                auto result = ffx.Dispatch(&fsrContext, &dispatch.header);
+                auto result = runtime.api.Dispatch(&fsrContext, &dispatch.header);
                 if (result != FFX_API_RETURN_OK)
                 {
                     if (log) log("RenderScene::DX12::Upscaler FSR dispatch failed: %u", result);
@@ -591,7 +575,7 @@ namespace RenderScene::DX12
             ReleaseFrameGen();
             if (!device || !fgAvailable || !maxRenderW || !maxRenderH || !displayW || !displayH) return false;
 
-            auto result = CreateFsrFrameGenContext(ffx, device, fgContext, maxRenderW, maxRenderH,
+            auto result = CreateFsrFrameGenContext(runtime.api, device, fgContext, maxRenderW, maxRenderH,
                 displayW, displayH, hdr, eightBit, false);
             if (result != FFX_API_RETURN_OK || !fgContext)
             {
@@ -618,12 +602,12 @@ namespace RenderScene::DX12
             cfg.frameID = in.frameId;
             if (in.hudLess)
                 cfg.HUDLessColor = ffxApiGetResourceDX12(in.hudLess, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            if (ffx.Configure(&fgContext, &cfg.header) != FFX_API_RETURN_OK)
+            if (runtime.api.Configure(&fgContext, &cfg.header) != FFX_API_RETURN_OK)
                 return false;
 
             auto prepare = MakeFrameGenPrepare(cmd, in);
 
-            auto result = ffx.Dispatch(&fgContext, &prepare.header);
+            auto result = runtime.api.Dispatch(&fgContext, &prepare.header);
             if (result != FFX_API_RETURN_OK)
             {
                 if (log) log("RenderScene::DX12::Upscaler FSR-FG prepare failed: %u", result);
@@ -641,7 +625,7 @@ namespace RenderScene::DX12
             auto dispatch = MakeFrameGenDispatch(cmd, in, fgDisplayWidth, fgDisplayHeight);
             dispatch.reset = dispatch.reset || preparation.reset;
 
-            auto result = ffx.Dispatch(&fgContext, &dispatch.header);
+            auto result = runtime.api.Dispatch(&fgContext, &dispatch.header);
             if (result != FFX_API_RETURN_OK)
             {
                 if (log) log("RenderScene::DX12::Upscaler FSR-FG dispatch failed: %u", result);
@@ -652,7 +636,7 @@ namespace RenderScene::DX12
 
         void ReleaseUpscaler()
         {
-            if (fsrContext) ffx.DestroyContext(&fsrContext, nullptr);
+            if (fsrContext) runtime.api.DestroyContext(&fsrContext, nullptr);
             fsrContext = nullptr;
             if (dlssFeature) NVSDK_NGX_D3D12_ReleaseFeature(dlssFeature);
             dlssFeature = nullptr;
@@ -661,7 +645,7 @@ namespace RenderScene::DX12
 
         void ReleaseFrameGen()
         {
-            if (fgContext) ffx.DestroyContext(&fgContext, nullptr);
+            if (fgContext) runtime.api.DestroyContext(&fgContext, nullptr);
             fgContext = nullptr;
             preparation = {};
             fgDisplayWidth = fgDisplayHeight = 0;
@@ -683,9 +667,7 @@ namespace RenderScene::DX12
             if (ngxInitialized && device) NVSDK_NGX_D3D12_Shutdown1(device);
             ngxInitialized = false;
             dlssAvailable = false;
-            if (ffxModule) FreeLibrary(ffxModule);
-            ffxModule = nullptr;
-            ffx = {};
+            runtime.Close();
             fsrAvailable = false;
             fgAvailable = false;
             device = nullptr;

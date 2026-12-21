@@ -1061,8 +1061,9 @@ namespace
 
     class FSR
     {
-        HMODULE module = nullptr;
-        ffxFunctions functions{};
+        RenderScene::DX12::FidelityFxRuntime runtime;
+        DLL_DIRECTORY_COOKIE providerCookie = nullptr;
+        bool providerPathSet = false;
         ffxContext context = nullptr;
         ffxContext frameGeneration = nullptr;
         ID3D12Device* device = nullptr;
@@ -1085,62 +1086,43 @@ namespace
 
         bool Init(ID3D12Device* d3d, const std::vector<std::wstring>& searchPaths, std::string& message)
         {
+            Shutdown();
             device = d3d;
-
-            // FidelityFX SDK 2.x ships a small loader next to the effect libraries, 1.1 a single library
-            for (auto& dir : searchPaths)
+            if (!runtime.Open(searchPaths, Log))
             {
-                for (auto name : { L"amd_fidelityfx_loader_dx12.dll", L"amd_fidelityfx_dx12.dll" })
-                {
-                    auto path = std::filesystem::path(dir) / name;
-                    if (!std::filesystem::exists(path))
-                        continue;
-                    // The loader loads amd_fidelityfx_upscaler_dx12.dll by name later, which has to find it next to the
-                    // loader and not only in the helper's folder
-                    SetDllDirectoryW(dir.c_str());
-                    AddDllDirectory(dir.c_str());
-                    module = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-                    if (module)
-                    {
-                        Log("FidelityFX runtime: %ls", path.c_str());
-                        break;
-                    }
-                }
-                if (module)
-                    break;
-            }
-
-            if (!module)
-            {
-                message = "FSR is not available: amd_fidelityfx_loader_dx12.dll not found";
+                message = "FSR is not available: no usable FidelityFX runtime";
                 return false;
             }
 
-            ffxLoadFunctions(&functions, module);
-            if (!functions.CreateContext || !functions.DestroyContext || !functions.Query || !functions.Dispatch)
+            // Only the dedicated process owns its DLL search path. Keep
+            // delayed provider loads working on Windows and Wine.
+            const auto& folder = runtime.ProviderDirectory();
+            if (!folder.empty())
             {
-                message = "FSR is not available: the FidelityFX runtime has no FidelityFX API exports";
-                return false;
+                providerPathSet = SetDllDirectoryW(folder.c_str()) != FALSE;
+                providerCookie = AddDllDirectory(folder.c_str());
+                if (!providerPathSet) runtime.LoadAdjacentProviders();
             }
-
-            const auto support = RenderScene::DX12::QueryFidelityFxSupport(functions, device, Log);
+            const auto support = RenderScene::DX12::QueryFidelityFxSupport(runtime.api, device, Log);
             available = support.upscale;
             frameGenerationAvailable = support.generate;
             if (!frameGenerationAvailable)
-                Log("Frame generation unavailable: %s", functions.Configure ?
+                Log("Frame generation unavailable: %s", runtime.api.Configure ?
                     "no compatible FidelityFX provider" : "missing ffxConfigure");
 
             message = available ? "FSR available" : "FSR is not available: the FidelityFX runtime has no upscaler for this GPU";
             if (!available && frameGenerationAvailable)
                 Log("Frame generation remains available with a separate upscaler");
-            return available || frameGenerationAvailable;
+            if (available || frameGenerationAvailable) return true;
+            Shutdown();
+            return false;
         }
 
         bool Create(uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight, bool dynamic)
         {
             Release();
 
-            auto result = RenderScene::DX12::CreateFsrUpscaleContext(functions, device, context,
+            auto result = RenderScene::DX12::CreateFsrUpscaleContext(runtime.api, device, context,
                 width, height, outputWidth, outputHeight, dynamic);
             if (result != FFX_API_RETURN_OK || !context)
             {
@@ -1151,7 +1133,7 @@ namespace
 
             ffxQueryGetProviderVersion provider{};
             provider.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-            if (functions.Query(&context, &provider.header) == FFX_API_RETURN_OK && provider.versionName)
+            if (runtime.api.Query(&context, &provider.header) == FFX_API_RETURN_OK && provider.versionName)
                 Log("FSR provider: %s", provider.versionName);
             return true;
         }
@@ -1162,7 +1144,7 @@ namespace
                 return false;
 
             auto dispatch = RenderScene::DX12::MakeFsrDispatch(cmd, frame.ForUpscale(d));
-            auto result = functions.Dispatch(&context, &dispatch.header);
+            auto result = runtime.api.Dispatch(&context, &dispatch.header);
             if (result != FFX_API_RETURN_OK)
             {
                 Log("FSR dispatch failed: %u", result);
@@ -1174,7 +1156,7 @@ namespace
         void Release()
         {
             if (context)
-                functions.DestroyContext(&context, nullptr);
+                runtime.api.DestroyContext(&context, nullptr);
             context = nullptr;
         }
 
@@ -1188,7 +1170,7 @@ namespace
             if (!frameGenerationAvailable)
                 return false;
 
-            auto result = RenderScene::DX12::CreateFsrFrameGenContext(functions, device, frameGeneration,
+            auto result = RenderScene::DX12::CreateFsrFrameGenContext(runtime.api, device, frameGeneration,
                 width, height, outputWidth, outputHeight, hdr, eightBit, async);
             if (result != FFX_API_RETURN_OK || !frameGeneration)
             {
@@ -1201,7 +1183,7 @@ namespace
 
             ffxQueryGetProviderVersion provider{};
             provider.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-            if (functions.Query(&frameGeneration, &provider.header) == FFX_API_RETURN_OK && provider.versionName)
+            if (runtime.api.Query(&frameGeneration, &provider.header) == FFX_API_RETURN_OK && provider.versionName)
                 Log("Frame generation provider: %s", provider.versionName);
             return true;
         }
@@ -1232,7 +1214,7 @@ namespace
             }
 
             auto prepare = RenderScene::DX12::MakeFrameGenPrepare(cmd, frame);
-            auto result = functions.Dispatch(&frameGeneration, &prepare.header);
+            auto result = runtime.api.Dispatch(&frameGeneration, &prepare.header);
             if (result != FFX_API_RETURN_OK)
             {
                 static uint32_t reported = 0;
@@ -1257,7 +1239,7 @@ namespace
             in.maxLuminance = hdr ? maxLuminance : 0.0f;
             in.hdr = in.maxLuminance > 0.0f;
             auto dispatch = RenderScene::DX12::MakeFrameGenDispatch(cmd, in, displayWidth, displayHeight);
-            auto result = functions.Dispatch(&frameGeneration, &dispatch.header);
+            auto result = runtime.api.Dispatch(&frameGeneration, &dispatch.header);
             if (result != FFX_API_RETURN_OK)
             {
                 static uint32_t reported = 0;
@@ -1289,7 +1271,7 @@ namespace
             configure.frameID = frameId;
             if (hudLess)
                 configure.HUDLessColor = ffxApiGetResourceDX12(hudLess, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            auto result = functions.Configure(&frameGeneration, &configure.header);
+            auto result = runtime.api.Configure(&frameGeneration, &configure.header);
             if (result != FFX_API_RETURN_OK)
             {
                 static uint32_t reported = 0;
@@ -1339,7 +1321,7 @@ namespace
             if (f.swapChainHudLess)
                 cmd->ResourceBarrier(1, &barrier);
             const bool reset = params->reset;
-            auto result = f.functions.Dispatch(&f.frameGeneration, &params->header);
+            auto result = f.runtime.api.Dispatch(&f.frameGeneration, &params->header);
             if (result != FFX_API_RETURN_OK)
             {
                 ++f.callbackFailed;
@@ -1381,7 +1363,7 @@ namespace
                 version.version = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_MAKE_VERSION(3, 1, patch);
                 created = nullptr;
                 swapChainContext = nullptr;
-                result = functions.CreateContext(&swapChainContext, &create.header, nullptr);
+                result = runtime.api.CreateContext(&swapChainContext, &create.header, nullptr);
                 if (result == FFX_API_RETURN_OK && created)
                 {
                     Log("AMD's frame generation swap chain, API version 3.1.%u", patch);
@@ -1423,13 +1405,13 @@ namespace
                 configure.swapChain = amdSwapChain;
                 configure.frameGenerationEnabled = false;
                 configure.generationRect = { 0, 0, static_cast<int32_t>(displayWidth), static_cast<int32_t>(displayHeight) };
-                const auto result = functions.Configure(&frameGeneration, &configure.header);
+                const auto result = runtime.api.Configure(&frameGeneration, &configure.header);
                 detached = result == FFX_API_RETURN_OK;
                 if (!detached) Log("AMD swap chain callback detach failed (%u), discarding the chain", result);
             }
             ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 wait{};
             wait.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12;
-            const auto result = functions.Dispatch(&swapChainContext, &wait.header);
+            const auto result = runtime.api.Dispatch(&swapChainContext, &wait.header);
             if (result != FFX_API_RETURN_OK)
             {
                 Log("AMD swap chain wait failed (%u), discarding the chain", result);
@@ -1446,7 +1428,7 @@ namespace
         void DestroySwapChain()
         {
             if (swapChainContext)
-                functions.DestroyContext(&swapChainContext, nullptr);
+                runtime.api.DestroyContext(&swapChainContext, nullptr);
             swapChainContext = nullptr;
             amdSwapChain = nullptr;
             swapChainHudLess = nullptr;
@@ -1461,7 +1443,7 @@ namespace
         void ReleaseFrameGeneration()
         {
             if (frameGeneration)
-                functions.DestroyContext(&frameGeneration, nullptr);
+                runtime.api.DestroyContext(&frameGeneration, nullptr);
             frameGeneration = nullptr;
         }
 
@@ -1470,9 +1452,13 @@ namespace
             ReleaseFrameGeneration();
             DestroySwapChain();
             Release();
-            if (module)
-                FreeLibrary(module);
-            module = nullptr;
+            runtime.Close();
+            if (providerCookie) RemoveDllDirectory(providerCookie);
+            if (providerPathSet) SetDllDirectoryW(nullptr);
+            providerCookie = nullptr;
+            providerPathSet = false;
+            available = frameGenerationAvailable = false;
+            device = nullptr;
         }
     };
 
