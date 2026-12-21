@@ -303,7 +303,7 @@ namespace UpscalerProtocol
 
         // Generate (WaitValue and SignalValue as for Evaluate)
         float MaxLuminance;           // nits, HDR output
-        uint32_t GenerateReset;      // Evaluate returns the effective Prepare reset. Generate/Present can add a late cut.
+        uint32_t GenerateReset;      // Evaluate and Generate return their effective resets, including late cuts.
 
         // Presentation by the helper. Configure: the game's window; answer: the helper's child window over it and its
         // present fence, duplicated into the game.

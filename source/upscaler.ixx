@@ -2089,6 +2089,8 @@ namespace
     {
         if (pendingCommand == Protocol::Command::Evaluate)
             EvaluationSucceeded();
+        else if (pendingCommand == Protocol::Command::Generate)
+            generatedReset = generatedReset || helper.shared->GenerateReset != 0;
         else if (pendingCommand == Protocol::Command::Present && helper.shared->PresentGenerate && !helper.shared->GenerationAccepted)
             RetryGeneration();
     }
@@ -2947,27 +2949,30 @@ export namespace Upscaler
                 RetryGeneration();
             return false;
         }
+        generatedReset = shared.GenerateReset != 0;
         generatedValue = outputValue;
         return true;
     }
 
+    enum class GeneratedResult { Skipped, Copied, Failed };
+
     // Render thread, any time before the next PostGenerate: the frame it posted into generated, once the helper is done
-    // with it, which the GPU waits for. False leaves generated untouched.
-    // afterPost: right after PostGenerate, with no D3D9 call in between
-    bool TakeGenerated(IDirect3DTexture9* generated, bool afterPost = false)
+    // with it. A reset discovered after posting needs no copy or retry.
+    // Only the explicit generated-frame view displays the reset output.
+    GeneratedResult TakeGenerated(IDirect3DTexture9* generated, bool afterPost = false, bool showReset = false)
     {
         auto value = generatedValue;
         generatedValue = 0;
         if (!value || !generated || state != State::Ready)
-            return false;
-        // The helper answered long ago; a failed Generate leaves nothing to take
+            return GeneratedResult::Failed;
         if (!CollectPending() || generationFailed)
-            return false;
+            return GeneratedResult::Failed;
+        if (generatedReset && !showReset) return GeneratedResult::Skipped;
         Textures outputs{};
         outputs[size_t(Protocol::Texture::Generated)] = generated;
-        if (bridge->SubmitOutputs(outputs, value, afterPost)) return true;
+        if (bridge->SubmitOutputs(outputs, value, afterPost)) return GeneratedResult::Copied;
         RetryGeneration();
-        return false;
+        return GeneratedResult::Failed;
     }
 
     // The frame PostGenerate posted won't be taken

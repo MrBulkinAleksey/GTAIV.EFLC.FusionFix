@@ -190,6 +190,29 @@ TEST(frame_generation_consumes_only_the_matching_preparation_once)
     CHECK(!frame.reset);
 }
 
+TEST(frame_generation_expires_after_consumption_before_sdk_dispatch)
+{
+    RS::FramePreparation frame{41, true, false};
+    CHECK(frame.Consume(41));
+    CHECK(!frame.ExpireBeforeDispatch(1000,1249,1000));
+    CHECK(!frame.reset);
+    CHECK(frame.ExpireBeforeDispatch(1000,1250,1000));
+    CHECK(!frame.ExpireBeforeDispatch(1000,1251,1000));
+    frame.Finish(true);
+    CHECK(frame.reset && !frame.Interpolated());
+    frame.Begin(42,false);
+    frame.ready = true;
+    CHECK(frame.Consume(42));
+    CHECK(!frame.ExpireBeforeDispatch(1260,1261,1000));
+    frame.Finish(true);
+    CHECK(frame.Interpolated());
+    frame.Begin(43,true);
+    frame.ready = true;
+    CHECK(frame.Consume(43));
+    CHECK(!frame.ExpireBeforeDispatch(1280,1281,1000));
+    CHECK(frame.reset);
+}
+
 TEST(frame_generation_restarts_after_a_skipped_or_failed_pair)
 {
     RS::FramePreparation frame;

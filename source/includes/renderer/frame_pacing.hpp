@@ -68,6 +68,15 @@ namespace RenderScene
             return match;
         }
 
+        // A matched request can still stall on the command allocator.
+        // Report a new cut once, preserving any earlier reset.
+        bool ExpireBeforeDispatch(int64_t prepared, int64_t now, int64_t frequency)
+        {
+            if (reset || !FrameExpired(prepared, now, frequency)) return false;
+            reset = true;
+            return true;
+        }
+
         // Only a successful generation supplies the next frame's history.
         // Call with false also when the host only presents the real frame.
         void Finish(bool accepted)

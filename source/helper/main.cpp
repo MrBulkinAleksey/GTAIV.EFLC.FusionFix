@@ -2767,7 +2767,15 @@ namespace
 
         bool RecordGenerationCommands(ID3D12GraphicsCommandList* cmd)
         {
-            const auto& shared = *connection.shared;
+            auto& shared = *connection.shared;
+            // BeginFrame can block on this allocator after the host has
+            // submitted a fresh request. Seed the SDK instead of blending
+            // across that wait, including on the manual presentation path.
+            if (preparation.ExpireBeforeDispatch(preparedAt,FrameQpc(),Win32FrameClock::Frequency()))
+            {
+                device.current->trace[device.current->frame].reset = true;
+                shared.GenerateReset = 1;
+            }
             using T = Protocol::Texture;
             device.Transition(cmd, true, { T::Present, T::Generated, T::HudLess });
             device.Stamp(cmd);
@@ -2852,6 +2860,7 @@ namespace
                 {
                     auto cmd = device.BeginFrame(Device::Work::Generate, shared.TimingFrameId, preparation.reset);
                     ok = RecordGenerationCommands(cmd);
+                    job.reset = preparation.reset;
                     shared.GenerationAccepted = ok;
                     job.generatedValue = device.SubmitGenerated(shared.WaitValue, ok);
                     job.showGenerated = ok && !job.reset;

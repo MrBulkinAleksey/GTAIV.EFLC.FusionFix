@@ -802,11 +802,13 @@ namespace
         if (generated && !bGeneratedTaken)
         {
             // A retry uses the same copy. TakeGenerated consumes the fence value.
-            bGeneratedTaken = Upscaler::TakeGenerated(GeneratedRT.texture);
+            const auto result = Upscaler::TakeGenerated(GeneratedRT.texture);
+            bGeneratedTaken = result == Upscaler::GeneratedResult::Copied;
             if (ExpirePair(pendingSince)) return;
             if (!bGeneratedTaken)
             {
-                LogOnce(9, "A generated frame could not be taken from the helper: the rendered frame goes alone");
+                if (result == Upscaler::GeneratedResult::Failed)
+                    LogOnce(9, "A generated frame could not be taken from the helper: the rendered frame goes alone");
                 bPendingGenerated = false;
                 GeneratedAt = {};
                 if (!bPending) return;
@@ -1356,15 +1358,18 @@ namespace
             const bool show = paced || mode == Mode::ShowGenerated;
             const bool measurePair = compare && comparison.Consecutive(FrameNumber) && !Upscaler::WasGenerateReset();
             const bool take = posted && !deferred && (show || measurePair);
-            const bool taken = take && Upscaler::TakeGenerated(GeneratedRT.texture, true);
+            const auto result = take ? Upscaler::TakeGenerated(GeneratedRT.texture, true, mode == Mode::ShowGenerated)
+                                     : Upscaler::GeneratedResult::Skipped;
+            const bool taken = result == Upscaler::GeneratedResult::Copied;
             const bool fresh = !paced || !ExpirePair(Cadence.last);
             const bool waiting = deferred && paced && fresh;
             if (!waiting && !take) Upscaler::DropGenerated();
             Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, false);
 
-            if (!posted || (take && !taken))
+            if (!posted || result == Upscaler::GeneratedResult::Failed)
                 LogOnce(2, "Generate failed, see GTAIV.EFLC.FusionFix.Upscaler.log and GTAIV.EFLC.FusionFix.UpscalerHelper.log");
-            if (fresh && posted && compare && (!take || taken) && !CompareGenerated(device, measurePair))
+            if (fresh && posted && compare && result != Upscaler::GeneratedResult::Failed &&
+                !CompareGenerated(device, measurePair && taken && !Upscaler::WasGenerateReset()))
             {
                 comparison.Reset();
                 comparisonFailedAt = PostFxPass::PassTargetFailureTime();
