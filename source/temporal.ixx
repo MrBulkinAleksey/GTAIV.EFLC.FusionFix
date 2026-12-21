@@ -905,8 +905,35 @@ public:
     static inline std::unordered_map<void*, EntityRecord> EntitiesPrevious;
     static inline std::vector<float> BonesCurrent;
     static inline std::vector<float> BonesPrevious;
-    static inline std::vector<Capture> Captures;
-    static inline std::vector<Capture> PlayerShadowCaptures;
+
+    // Track the state touched by replay while recording each draw. Motion
+    // and player shadows have separate lifetimes and can use different poses.
+    struct CaptureBatch
+    {
+        std::vector<Capture> draws;
+        UINT streams;
+        bool skinned, previousPose;
+
+        CaptureBatch() : streams(0), skinned(false), previousPose(false) {}
+
+        void Append(const Capture& capture)
+        {
+            draws.push_back(capture);
+            streams = (std::max)(streams, capture.StreamCount);
+            skinned |= capture.Skinned;
+            previousPose |= capture.PrevBones >= 0;
+        }
+
+        void Clear()
+        {
+            for (auto& capture : draws) capture.ReleaseBuffers();
+            draws.clear();
+            streams = 0;
+            skinned = previousPose = false;
+        }
+    };
+    static inline CaptureBatch Captures;
+    static inline CaptureBatch PlayerShadowCaptures;
     static inline uint32_t PlayerShadowFrame = 0;
     static inline void* PlayerShadowEntity = nullptr;
     static inline bool bCapturingPlayerShadow = false;
@@ -919,9 +946,7 @@ public:
 
     static void ClearPlayerShadowCaptures()
     {
-        for (auto& capture : PlayerShadowCaptures)
-            capture.ReleaseBuffers();
-        PlayerShadowCaptures.clear();
+        PlayerShadowCaptures.Clear();
         PlayerShadowFrame = 0;
     }
 
@@ -961,9 +986,7 @@ public:
 
     static void EndCaptureCleanup()
     {
-        for (auto& capture : Captures)
-            capture.ReleaseBuffers();
-        Captures.clear();
+        Captures.Clear();
         EntityStack.clear();
         SAFE_RELEASE(SceneDepthSurface);
     }
@@ -1086,7 +1109,7 @@ public:
             return;
 
         auto entity = EntityStack.back();
-        const bool shadow = bCapturingPlayerShadow && entity == PlayerShadowEntity && PlayerShadowCaptures.size() < 48;
+        const bool shadow = bCapturingPlayerShadow && entity == PlayerShadowEntity && PlayerShadowCaptures.draws.size() < 48;
         if (!bCapturing && !shadow) return;
 
         // What every draw is recorded with: most entities stand still, and the rest of the state is taken only for
@@ -1177,7 +1200,7 @@ public:
         if (shadow)
         {
             if (moved) capture.RetainBuffers();
-            PlayerShadowCaptures.push_back(capture);
+            PlayerShadowCaptures.Append(capture);
         }
         if (!moved) return;
         if (FAILED(device->GetVertexShaderConstantF(8, capture.WorldViewProj, 4)) ||
@@ -1191,7 +1214,7 @@ public:
         std::memcpy(capture.PrevWorld, previous->World, sizeof(capture.PrevWorld));
         if (!SceneDepthSurface)
             device->GetDepthStencilSurface(&SceneDepthSurface);
-        Captures.push_back(capture);
+        Captures.Append(capture);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1228,12 +1251,15 @@ public:
     // changes higher streams and the vertex constants used by the poses.
     enum class DrawKind { Camera, Objects, PlayerShadow };
 
+    using PoseSampler = PostFxPass::SavedSamplerRange<D3DVERTEXTEXTURESAMPLER0, 1>;
+
     struct StateBackup
     {
         IDirect3DDevice9* device;
-        const UINT vsRegisters;
+        const UINT vsRegisters, streamCount;
+        const bool saveBones;
         PostFxPass::SavedSamplerRange<0, 1> scene;
-        PostFxPass::SavedSamplerRange<D3DVERTEXTEXTURESAMPLER0, 1> poses;
+        PoseSampler poses;
         PostFxPass::SavedPixelConstants<0, 7> pixels;
         PostFxPass::SavedSceneDraw draw;
         IDirect3DVertexBuffer9* streams[MaxStreams]{};
@@ -1241,27 +1267,29 @@ public:
         float vsConstants[21 * 4], vsBones[BoneFloats];
         bool saved;
 
-        StateBackup(IDirect3DDevice9* dev, DrawKind kind) : device(dev),
-            vsRegisters(kind == DrawKind::Objects ? 21 : kind == DrawKind::PlayerShadow ? 12 : 0),
-            scene(dev, kind == DrawKind::PlayerShadow ? 0u : 1u), poses(dev, kind == DrawKind::Objects ? 1u : 0u),
+        StateBackup(IDirect3DDevice9* dev, DrawKind kind, const CaptureBatch& batch) : device(dev),
+            vsRegisters(kind == DrawKind::Objects ? (batch.skinned ? 21u : 20u) : kind == DrawKind::PlayerShadow ? 12u : 0u),
+            streamCount(batch.streams), saveBones(batch.skinned),
+            scene(dev, kind == DrawKind::PlayerShadow ? 0u : 1u),
+            poses(dev, kind == DrawKind::Objects && batch.previousPose ? 1u : 0u),
             pixels(dev, kind == DrawKind::PlayerShadow ? 0 : 7), draw(dev, kind != DrawKind::Camera),
             saved(draw && scene.saved && poses.saved && pixels.saved)
         {
             if (!saved || !vsRegisters) return;
-            for (DWORD i = 1; i < MaxStreams; ++i)
+            for (DWORD i = 1; i < streamCount; ++i)
                 if (FAILED(device->GetStreamSource(i, &streams[i], &offsets[i], &strides[i]))) saved = false;
             if (FAILED(device->GetVertexShaderConstantF(0, vsConstants, vsRegisters)) ||
-                FAILED(device->GetVertexShaderConstantF(64, vsBones, BoneTexels))) saved = false;
+                (saveBones && FAILED(device->GetVertexShaderConstantF(64, vsBones, BoneTexels)))) saved = false;
         }
 
         ~StateBackup()
         {
             if (saved && vsRegisters)
             {
-                for (DWORD i = 1; i < MaxStreams; ++i)
+                for (DWORD i = 1; i < streamCount; ++i)
                     device->SetStreamSource(i, streams[i], offsets[i], strides[i]);
                 device->SetVertexShaderConstantF(0, vsConstants, vsRegisters);
-                device->SetVertexShaderConstantF(64, vsBones, BoneTexels);
+                if (saveBones) device->SetVertexShaderConstantF(64, vsBones, BoneTexels);
             }
             for (auto& stream : streams) SAFE_RELEASE(stream);
         }
@@ -1381,13 +1409,13 @@ public:
         {
             bInternalDraw = true;
             {
-                const bool objects = capturing && !Captures.empty();
-                StateBackup backup(device, objects ? DrawKind::Objects : DrawKind::Camera);
+                const bool objects = capturing && !Captures.draws.empty();
+                StateBackup backup(device, objects ? DrawKind::Objects : DrawKind::Camera, Captures);
                 if (ProfileMotion)
                     ProfileMotion(device, true);
-                if (backup.DetachSecondary() && RenderCameraMotion(device, sceneDepth, writtenDepth))
+                if (backup.DetachSecondary() && RenderCameraMotion(device, backup.scene, sceneDepth, writtenDepth))
                 {
-                    const bool replayed = !objects || RenderObjectMotion(device);
+                    const bool replayed = !objects || RenderObjectMotion(device, backup.poses);
                     // The camera pass always writes a velocity texture. Only
                     // consecutive captures can identify moving receivers.
                     PartialMotion = PartialMotion || !capturing || !CanReproject(ObjectCaptureFrame) || !replayed;
@@ -1436,7 +1464,8 @@ public:
     static inline uint32_t MotionFrame = 0;
     static inline bool PartialMotion = false;
 
-    static bool RenderCameraMotion(IDirect3DDevice9* device, IDirect3DSurface9* sceneDepth, IDirect3DSurface9*& writtenDepth)
+    static bool RenderCameraMotion(IDirect3DDevice9* device, PostFxPass::SavedSamplerRange<0, 1>& sampler,
+        IDirect3DSurface9* sceneDepth, IDirect3DSurface9*& writtenDepth)
     {
         using namespace TemporalAA;
 
@@ -1475,7 +1504,7 @@ public:
             return false;
         const bool ready = SetFullscreenStates(device, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN) &&
             SUCCEEDED(device->SetRenderState(D3DRS_COLORWRITEENABLE1, 0x0F)) &&
-            PostFxPass::BindDataSampler(device, 0, depthRT->mD3DTexture, D3DTEXF_POINT) &&
+            sampler.BindForDraw(0, depthRT->mD3DTexture, D3DTEXF_POINT) &&
             SUCCEEDED(device->SetPixelShaderConstantF(0, constants, 7));
         const auto draw = [&](IDirect3DPixelShader9* shader)
         {
@@ -1511,7 +1540,7 @@ public:
     // can still reuse a row after the texture fills up.
     static inline IDirect3DSurface9* BoneUpload = nullptr;
 
-    static bool UploadPreviousBones(IDirect3DDevice9* device)
+    static bool UploadPreviousBones(IDirect3DDevice9* device, PoseSampler& sampler)
     {
         if (!bVertexTextureSupported || BonesPrevious.empty())
             return false;
@@ -1520,7 +1549,7 @@ public:
         rowByPose.assign(BonesPrevious.size() / BoneFloats, -1);
         int32_t rows = 0;
         D3DLOCKED_RECT locked{};
-        for (auto& capture : Captures)
+        for (auto& capture : Captures.draws)
         {
             if (capture.PrevBones < 0) continue;
             auto& row = rowByPose[capture.PrevBones / BoneFloats];
@@ -1547,7 +1576,7 @@ public:
         const RECT rect = { 0, 0, BoneTexels, rows };
         const POINT origin = { 0, 0 };
         const HRESULT uploaded = device->UpdateSurface(BoneUpload, &rect, BoneRT.Surface(), &origin);
-        return SUCCEEDED(uploaded) && PostFxPass::BindDataSampler(device, D3DVERTEXTEXTURESAMPLER0, BoneRT.Texture(), D3DTEXF_POINT);
+        return SUCCEEDED(uploaded) && sampler.BindForDraw(D3DVERTEXTEXTURESAMPLER0, BoneRT.Texture(), D3DTEXF_POINT);
     }
 
     // Rigid draws and the head proxy leave c64 and above untouched.
@@ -1561,7 +1590,7 @@ public:
         return true;
     }
 
-    static bool RenderObjectMotion(IDirect3DDevice9* device)
+    static bool RenderObjectMotion(IDirect3DDevice9* device, PoseSampler& sampler)
     {
         using namespace TemporalAA;
 
@@ -1591,10 +1620,10 @@ public:
             FAILED(device->SetVertexShaderConstantF(12, viewProjections, 8)))
             return false;
 
-        const bool previousReady = bSkinnedMotionVectors && UploadPreviousBones(device);
+        const bool previousReady = Captures.previousPose && bSkinnedMotionVectors && UploadPreviousBones(device, sampler);
         size_t drawn = 0;
         int32_t boundPose = -1;
-        for (auto& capture : Captures)
+        for (auto& capture : Captures.draws)
         {
             if (!capture.BindGeometry(device) || FAILED(device->SetRenderState(D3DRS_CULLMODE, capture.CullMode))) continue;
 
@@ -1628,14 +1657,14 @@ public:
                 ++drawn;
         }
 
-        device->SetTexture(D3DVERTEXTEXTURESAMPLER0, nullptr);
-        return drawn == Captures.size();
+        if (Captures.previousPose) device->SetTexture(D3DVERTEXTEXTURESAMPLER0, nullptr);
+        return drawn == Captures.draws.size();
     }
 
     static bool RenderPlayerShadowAtlas(IDirect3DDevice9* device, TemporalAA::PlayerShadowTileRequest* tiles, uint32_t count,
         bool drawHeadProxy, const float headPos[3])
     {
-        if (!device || !tiles || !count || PlayerShadowCaptures.empty() ||
+        if (!device || !tiles || !count || PlayerShadowCaptures.draws.empty() ||
             !PlayerShadowFrame || PlayerShadowFrame != TemporalAA::SceneFrame)
             return false;
         device = RageDirect3DDevice9::RealDevice(device);
@@ -1658,7 +1687,7 @@ public:
         if (FAILED(PlayerShadowTex->GetSurfaceLevel(0, &atlasSurf)) || !atlasSurf)
             return false;
 
-        StateBackup backup(device, DrawKind::PlayerShadow);
+        StateBackup backup(device, DrawKind::PlayerShadow, PlayerShadowCaptures);
         const bool bound = backup.DetachSecondary() &&
             SUCCEEDED(device->SetRenderTarget(0, atlasSurf)) && SUCCEEDED(device->SetDepthStencilSurface(PlayerShadowDS));
         atlasSurf->Release();
@@ -1746,7 +1775,7 @@ public:
 
             // Incomplete tiles must leave the capsule fallback active for this light.
             bool complete = true;
-            for (const auto& capture : PlayerShadowCaptures)
+            for (const auto& capture : PlayerShadowCaptures.draws)
             {
                 if (!capture.BindGeometry(device) || FAILED(device->SetVertexShaderConstantF(0, capture.World, 4)) ||
                     (capture.Skinned && !BindBonePalette(device, BonesPrevious, capture.Bones, boundPose)) ||
