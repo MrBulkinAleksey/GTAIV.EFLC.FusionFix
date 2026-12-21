@@ -79,6 +79,33 @@ TEST(scene_static_tail_comparison_is_lazy_and_caches_mismatches_too)
     }
 }
 
+TEST(scene_descriptor_lookups_follow_input_indices_and_expire_between_packets)
+{
+    DxrScene::DescriptorMeshes<int> meshes;
+    int data[4]{};
+    unsigned calls = 0;
+    bool gap = false;
+    auto resolve = [&](uint32_t i) { ++calls; return gap && i == 1 ? nullptr : data + i; };
+
+    meshes.BeginPacket(3);
+    CHECK(meshes.Dense(resolve));
+    for (uint32_t i : {2u,0u,1u}) CHECK(meshes.Get(i,resolve) == data + i);
+    CHECK(calls == 3);
+    CHECK(meshes.Get(3,resolve) == data + 3 && calls == 4);
+
+    gap = true;
+    meshes.BeginPacket(3);
+    CHECK(!meshes.Dense(resolve));
+    CHECK(!meshes.Dense(resolve));
+    CHECK(!meshes.Get(1,resolve) && calls == 6);
+    CHECK(meshes.Get(2,resolve) == data + 2 && calls == 7);
+
+    gap = false;
+    meshes.BeginPacket(0);
+    CHECK(meshes.Dense(resolve));
+    CHECK(meshes.Get(1,resolve) == data + 1 && calls == 8);
+}
+
 TEST(scene_attribute_growth_copies_only_the_old_prefix_and_preserves_offsets)
 {
     using Plan = DxrScene::AttributePlan;

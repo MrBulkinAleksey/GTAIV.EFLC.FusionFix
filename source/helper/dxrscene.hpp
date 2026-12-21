@@ -820,6 +820,7 @@ namespace DxrScene
         {
             float bounds[2][3]{};
             ComPtr<ID3D12Resource> result;
+            D3D12_GPU_VIRTUAL_ADDRESS address = 0;
             uint64_t bytes;
             uint32_t sourceFlags = 0, requestedAt = 0;
             uint64_t availableAfter = 0;
@@ -911,6 +912,7 @@ namespace DxrScene
         uint32_t normalWords = 0;
         std::unordered_map<uint64_t, Bottom> bottoms;
         PosePlan<Bottom> poses;
+        DescriptorMeshes<Bottom> descriptorMeshes;
         EmissionControls emissionControls;
         struct MeshUpload
         {
@@ -2402,6 +2404,7 @@ namespace DxrScene
             Bottom entry{};
             entry.sourceFlags = mesh.Flags;
             entry.result = std::move(result);
+            entry.address = build.DestAccelerationStructureData;
             entry.bytes = bytes;
             entry.normals = std::move(normals);
             entry.emitters = std::move(guides);
@@ -2507,8 +2510,8 @@ namespace DxrScene
             build.Inputs.NumDescs = 1;
             build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
             build.Inputs.pGeometryDescs = &geometry;
-            build.SourceAccelerationStructureData = bottom.result->GetGPUVirtualAddress();
-            build.DestAccelerationStructureData = bottom.result->GetGPUVirtualAddress();
+            build.SourceAccelerationStructureData = bottom.address;
+            build.DestAccelerationStructureData = bottom.address;
             build.ScratchAccelerationStructureData = dynamicScratch->GetGPUVirtualAddress() + scratchOffset;
             list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
         }
@@ -3194,13 +3197,14 @@ namespace DxrScene
             shared->MeshResultCount = 0;
             rejectedMeshes = 0;
             skinDispatches.clear();
+            const auto poseBase = poses.jobs.empty() ? 0 : dynamicUpload->GetGPUVirtualAddress();
             for (const auto& job : poses.jobs)
             {
                 auto& bottom = *job.target;
                 if (job.copy) std::memcpy(dynMapped + job.offset,job.palette,job.bones * 48u);
                 else sharedPaletteBytes += job.bones * 48u;
                 skinDispatches.push_back({bottom.indexBuffer.Get(),bottom.vertexBuffer.Get(),
-                    dynamicUpload->GetGPUVirtualAddress()+job.offset,bottom.vertices,bottom.indices,
+                    poseBase+job.offset,bottom.vertices,bottom.indices,
                     job.deform ? 0u : job.bones,bottom.poseFlags | Bottom::Refit,bottom.vertexState});
             }
             const bool batch = skinDispatches.size() > 1 && !(disabled & Protocol::PerfDisable::PoseCopies);
@@ -3257,11 +3261,16 @@ namespace DxrScene
             const auto dynamic = detail.dynamic;
             const auto total = detail.active ? uint32_t(detail.expanded.size()) : shared->InstanceCount;
             sceneInput = detail.active ? detail.expanded.data() : shared->Instances;
-            const auto* prefixBegin = sceneInput;
-            const auto dense = [&](const auto& inst) {
-                const auto role = detail.active ? detail.roles[&inst-prefixBegin] : 0;
-                const bool page = role==1 || role==2;
-                return !inst.ResidencyOnly() && (page ? detail.pages : bottoms).contains(inst.Id);
+            // All mesh uploads and evictions for this packet are complete.
+            descriptorMeshes.BeginPacket(dynamic);
+            const auto resolveMesh = [&](uint32_t i) -> Bottom*
+            {
+                const auto& inst = sceneInput[i];
+                if (inst.ResidencyOnly()) return nullptr;
+                const auto role = detail.active ? detail.roles[i] : 0;
+                auto& pool = (role == 1 || role == 2) ? detail.pages : bottoms;
+                const auto found = pool.find(inst.Id);
+                return found == pool.end() ? nullptr : &found->second;
             };
             // Feedback can change topology even on a producer motion packet.
             const bool canonical = !(RasterDisabled() & Protocol::RasterDisable::DetailKeys);
@@ -3269,7 +3278,7 @@ namespace DxrScene
             canonicalDetail = canonical;
             const bool sameLayout = detail.layout==detail.previousLayout;
             const bool motionPacket = sameKeys && shared->MotionOnly && sameLayout;
-            const auto* fixed = prefixBegin + dynamic;
+            const auto* fixed = sceneInput + dynamic;
             StaticTailMatch tail;
             const auto compareTail = [&] {
                 return staticPacket.size() == total-dynamic &&
@@ -3286,7 +3295,7 @@ namespace DxrScene
             const bool sameOrdering = options.stableSlots == !slotOrder.empty();
             const bool motion = motionPacket && sameOrdering && !evicted && !staticTexturesChanged && !newBottoms && !pageUpload &&
                 dynamic <= total && comparable && previousDynamicCount == dynamic &&
-                std::all_of(prefixBegin,fixed,dense);
+                descriptorMeshes.Dense(resolveMesh);
             const bool ordered = options.stableSlots;
             staticReject = unsigned(!shared->MotionOnly) | (unsigned(!sameLayout)<<1) |
                 (unsigned(evicted)<<2) | (unsigned(staticTexturesChanged)<<3) |
@@ -3307,7 +3316,7 @@ namespace DxrScene
                     total > dynamic && !geometryChanged;
                 reuseStatic = sameKeys && sameTail && comparable && !newBottoms && !pageUpload && !staticTexturesChanged && !evicted &&
                     !(disabled & (Protocol::PerfDisable::StableVisibility | Protocol::PerfDisable::EmitterGeometry)) &&
-                    std::all_of(prefixBegin,fixed,dense);
+                    descriptorMeshes.Dense(resolveMesh);
                 if (ordered)
                 {
                     const bool movedTail = !geometryChanged && dynamic != previousDynamicCount &&
@@ -3424,21 +3433,20 @@ namespace DxrScene
             {
                 const uint32_t i = slotOrder.empty() ? slotNumber : slotOrder[slotNumber];
                 const auto& instance = sceneInput[i];
-                if (instance.ResidencyOnly())
+                auto* mesh = descriptorMeshes.Get(i,resolveMesh);
+                if (!mesh)
                 {
-                    ++pinnedSlots;
-                    if (i >= dynamic) ++previousStaticPins;
+                    if (instance.ResidencyOnly())
+                    {
+                        ++pinnedSlots;
+                        if (i >= dynamic) ++previousStaticPins;
+                    }
+                    else ++missingSlots;
                     continue;
                 }
                 const auto role = detail.active ? detail.roles[i] : 0;
                 const bool page = role==1 || role==2;
-                auto& pool = page ? detail.pages : bottoms;
-                const auto found = pool.find(instance.Id);
-                if (found == pool.end())
-                {
-                    ++missingSlots;
-                    continue;
-                }
+                auto& bottom = *mesh;
                 if (preserveSlots && slotNumber != placed) ++slotFills;
                 D3D12_RAYTRACING_INSTANCE_DESC desc{};
                 std::memcpy(desc.Transform, instance.Transform, sizeof(desc.Transform));
@@ -3490,7 +3498,7 @@ namespace DxrScene
                         box.lo[a] = box.hi[a] = m[3];
                         for (int k=0; k<3; ++k)
                         {
-                            float u = m[k]*found->second.bounds[0][k], v = m[k]*found->second.bounds[1][k];
+                            float u = m[k]*bottom.bounds[0][k], v = m[k]*bottom.bounds[1][k];
                             box.lo[a] += std::min(u,v);
                             box.hi[a] += std::max(u,v);
                         }
@@ -3518,7 +3526,7 @@ namespace DxrScene
                 // A rigid pane may be in the motion packet. Refresh its box
                 // with its transform. Deforming BLASes lack safe bind bounds
                 // and deliberately fail the completeness check in ProjectGlass.
-                if (storefront && !found->second.dynamic)
+                if (storefront && !bottom.dynamic)
                 {
                     auto& box = glassBounds[i < dynamic].emplace_back();
                     for (int j = 0; j < 8; ++j)
@@ -3527,11 +3535,11 @@ namespace DxrScene
                             const auto& m = desc.Transform[r];
                             float x = m[3];
                             for (int k = 0; k < 3; ++k)
-                                x += m[k] * found->second.bounds[(j >> k) & 1][k];
+                                x += m[k] * bottom.bounds[(j >> k) & 1][k];
                             box.corners[j][r] = x;
                         }
                 }
-                if (storefront || emissive || found->second.cutout ||
+                if (storefront || emissive || bottom.cutout ||
                     (instance.Flags & (Protocol::InstanceFlags::StaticArchitecture | Protocol::InstanceFlags::StaticProp)) == 0)
                     desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
                 else
@@ -3553,13 +3561,13 @@ namespace DxrScene
                 if ((desc.InstanceMask & 8u) || fading)
                     desc.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
 #ifdef FF_DXR_OMM
-                const auto omm=found->second.opacitySlot;
-                if (omm && (instance.DiffuseTextureSlot!=omm || coverage[omm-1].version!=found->second.opacityVersion ||
+                const auto omm=bottom.opacitySlot;
+                if (omm && (instance.DiffuseTextureSlot!=omm || coverage[omm-1].version!=bottom.opacityVersion ||
                     (instance.Surface & (Protocol::SurfaceFlags::Opaque|Protocol::SurfaceFlags::LodTransition)) ||
                     (instance.Flags & (Protocol::InstanceFlags::Layer|Protocol::InstanceFlags::ThinGlass))))
                     desc.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_DISABLE_OMMS;
 #endif
-                desc.AccelerationStructure = found->second.result->GetGPUVirtualAddress();
+                desc.AccelerationStructure = bottom.address;
 
                 // A released allocation can be reused at the same GPU address.
                 const bool replaced = placed < placedInstances && previousMeshes[placed] != instance.Id;
@@ -3608,13 +3616,12 @@ namespace DxrScene
                 if (!comparable) subsetBlocks[placed/64].Adjust(desc.InstanceMask,1);
                 if (different || (disabled & Protocol::PerfDisable::DescriptorBlocks))
                     previousDescs[placed] = desc;
-                if (found->second.dynamic) found->second.instanceMasks |= desc.InstanceMask;
+                if (bottom.dynamic) bottom.instanceMasks |= desc.InstanceMask;
                 const uint32_t slot = instance.DiffuseTextureSlot;
                 const uint32_t texSlot = textures.Find(slot);
                 if ((desc.InstanceMask & 4u) && texSlot && (instance.Flags & Protocol::MaterialTraits::ControlledEmitter))
                     emissionControls.Add(instance,coverage[texSlot-1].version,i < dynamic);
                 InstanceMeta meta{};
-                const auto& bottom = found->second;
                 // Both pane masks share one conservative visibility grid.
                 if (desc.InstanceMask & (14u | 16u))
                 {

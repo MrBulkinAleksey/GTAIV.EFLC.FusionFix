@@ -229,6 +229,42 @@ namespace DxrScene
         constexpr bool Main(bool compact) const { return !compact || (build & World); }
     };
 
+    // Inspect the moving prefix only when the static tail can be reused.
+    // The slot permutation changes output order, so cache by input index.
+    // Keep a failed lookup too. A gap forces a full descriptor pass.
+    template<class Mesh>
+    class DescriptorMeshes
+    {
+        std::vector<Mesh*> prefix;
+        uint32_t count = 0;
+
+    public:
+        void BeginPacket(uint32_t moving)
+        {
+            prefix.clear();
+            count = moving;
+        }
+
+        template<class Resolve>
+        bool Dense(Resolve resolve)
+        {
+            if (!prefix.empty()) return prefix.back() != nullptr;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                auto* mesh = resolve(i);
+                prefix.push_back(mesh);
+                if (!mesh) return false;
+            }
+            return true;
+        }
+
+        template<class Resolve>
+        Mesh* Get(uint32_t input, Resolve resolve) const
+        {
+            return input < prefix.size() ? prefix[input] : resolve(input);
+        }
+    };
+
     // A pin or a missing BLAS consumes an input but emits no descriptor.
     // Fill its hole from the far end of the permutation until a live entry
     // is found. Every surviving slot below the final count stays in place.
