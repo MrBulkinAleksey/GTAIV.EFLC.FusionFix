@@ -439,14 +439,17 @@ struct ScreenHit
 bool ScreenContact(float3 start, float3 dir, float reach, out ScreenHit hit, uint steps = 8u)
 {
     hit = (ScreenHit)0;
+    // A ray is linear in clip space until the perspective divide. Project
+    // both vectors once, including for the three possible refinement steps.
+    const float4 clipStart = mul(worldToClip, float4(start,0.0));
+    const float4 clipStep = mul(worldToClip, float4(dir,0.0));
     float lo = 0.0, hi = reach;
     uint refinement = 0u;
     [loop] for (uint i = 1u; i <= steps + 3u; ++i)
     {
         if (!refinement && i > steps) break;
         float t = refinement ? 0.5*(lo+hi) : reach * (float(i*i) / float(steps*steps));
-        float3 at = start + dir*t;
-        float4 clip = mul(worldToClip, float4(at,0.0));
+        const float4 clip = clipStart + clipStep*t;
         if (clip.w <= 0.01) return false;
         float2 uv = clip.xy / clip.w * float2(0.5,-0.5) + 0.5;
         int2 q = int2(floor(uv * float2(renderSize) + jitter));
