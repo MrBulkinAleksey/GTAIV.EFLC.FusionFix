@@ -161,6 +161,85 @@ namespace RenderScene::DX12
         bool hdr = true;
     };
 
+    inline NVSDK_NGX_PerfQuality_Value DlssQuality(uint32_t width, uint32_t outputWidth)
+    {
+        if (width >= outputWidth) return NVSDK_NGX_PerfQuality_Value_DLAA;
+        const float scale = float(width) / float(outputWidth);
+        if (scale >= 0.62f) return NVSDK_NGX_PerfQuality_Value_MaxQuality;
+        if (scale >= 0.54f) return NVSDK_NGX_PerfQuality_Value_Balanced;
+        if (scale >= 0.42f) return NVSDK_NGX_PerfQuality_Value_MaxPerf;
+        return NVSDK_NGX_PerfQuality_Value_UltraPerformance;
+    }
+
+    inline auto CreateDlssFeature(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* ngxParameters,
+        NVSDK_NGX_Handle*& dlssFeature, uint32_t maxRenderW, uint32_t maxRenderH,
+        uint32_t displayW, uint32_t displayH, uint32_t dlssPreset)
+    {
+        for (auto hint : { NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
+                           NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
+                           NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,
+                           NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
+                           NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance,
+                           NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality })
+            NVSDK_NGX_Parameter_SetUI(ngxParameters, hint, dlssPreset);
+
+        NVSDK_NGX_DLSS_Create_Params create{};
+        create.Feature.InWidth = maxRenderW;
+        create.Feature.InHeight = maxRenderH;
+        create.Feature.InTargetWidth = displayW;
+        create.Feature.InTargetHeight = displayH;
+        create.Feature.InPerfQualityValue = DlssQuality(maxRenderW, displayW);
+        create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
+            NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
+        create.InEnableOutputSubrects = false;
+
+        return NGX_D3D12_CREATE_DLSS_EXT(cmd, 1, 1, &dlssFeature, ngxParameters, &create);
+    }
+
+    // Create immediately while the chained backend and version descriptors
+    // are alive. Dynamic frames use an active rectangle in the max allocation.
+    inline auto CreateFsrUpscaleContext(const ffxFunctions& ffx, ID3D12Device* device, ffxContext& fsrContext,
+        uint32_t maxRenderW, uint32_t maxRenderH, uint32_t displayW, uint32_t displayH, bool dynamicRes)
+    {
+        ffxCreateBackendDX12Desc backend{};
+        backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+        backend.device = device;
+
+        ffxCreateContextDescUpscale create{};
+        create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+        create.header.pNext = &backend.header;
+        create.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+        if (dynamicRes) create.flags |= FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
+        create.maxRenderSize = { maxRenderW, maxRenderH };
+        create.maxUpscaleSize = { displayW, displayH };
+
+        return ffx.CreateContext(&fsrContext, &create.header, nullptr);
+    }
+
+    inline auto CreateFsrFrameGenContext(const ffxFunctions& ffx, ID3D12Device* device, ffxContext& fgContext,
+        uint32_t maxRenderW, uint32_t maxRenderH, uint32_t displayW, uint32_t displayH, bool hdr, bool eightBit, bool async)
+    {
+        ffxCreateBackendDX12Desc backend{};
+        backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+        backend.device = device;
+
+        ffxCreateContextDescFrameGenerationVersion version{};
+        version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
+        version.header.pNext = &backend.header;
+        version.version = FFX_FRAMEGENERATION_VERSION;
+
+        ffxCreateContextDescFrameGeneration create{};
+        create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
+        create.header.pNext = &version.header;
+        create.flags = hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0;
+        if (async) create.flags |= FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT;
+        create.displaySize = { displayW, displayH };
+        create.maxRenderSize = { maxRenderW, maxRenderH };
+        create.backBufferFormat = eightBit ? FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM : FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+
+        return ffx.CreateContext(&fgContext, &create.header, nullptr);
+    }
+
     // Shared by the standalone renderer and the IPC helper. Resource
     // selection, command submission and presentation remain host-owned.
     inline NVSDK_NGX_D3D12_DLSS_Eval_Params MakeDlssEvaluation(const UpscaleInputs& in)
@@ -291,16 +370,6 @@ namespace RenderScene::DX12
 
         UpscalerBackend activeBackend = UpscalerBackend::None;
 
-        static NVSDK_NGX_PerfQuality_Value DlssQuality(uint32_t width, uint32_t outputWidth)
-        {
-            if (width >= outputWidth) return NVSDK_NGX_PerfQuality_Value_DLAA;
-            const float scale = float(width) / float(outputWidth);
-            if (scale >= 0.62f) return NVSDK_NGX_PerfQuality_Value_MaxQuality;
-            if (scale >= 0.54f) return NVSDK_NGX_PerfQuality_Value_Balanced;
-            if (scale >= 0.42f) return NVSDK_NGX_PerfQuality_Value_MaxPerf;
-            return NVSDK_NGX_PerfQuality_Value_UltraPerformance;
-        }
-
         uint64_t QueryFfxVersions(uint64_t createType) const
         {
             if (!ffx.Query) return 0;
@@ -399,7 +468,7 @@ namespace RenderScene::DX12
 
             UpscalerBackend target = requested;
             if (target == UpscalerBackend::Auto)
-                target = dlssAvailable ? UpscalerBackend::DLSS : (fsrAvailable ? UpscalerBackend::FSR : UpscalerBackend::None);
+                target = dlssAvailable && cmd ? UpscalerBackend::DLSS : (fsrAvailable ? UpscalerBackend::FSR : UpscalerBackend::None);
             if (target == UpscalerBackend::DLSS && !dlssAvailable && fsrAvailable)
                 target = UpscalerBackend::FSR;
             if (target == UpscalerBackend::FSR && !fsrAvailable && dlssAvailable)
@@ -407,25 +476,8 @@ namespace RenderScene::DX12
 
             if (target == UpscalerBackend::DLSS && dlssAvailable && cmd)
             {
-                for (auto hint : { NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
-                                   NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
-                                   NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,
-                                   NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
-                                   NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance,
-                                   NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality })
-                    NVSDK_NGX_Parameter_SetUI(ngxParameters, hint, dlssPreset);
-
-                NVSDK_NGX_DLSS_Create_Params create{};
-                create.Feature.InWidth = maxRenderW;
-                create.Feature.InHeight = maxRenderH;
-                create.Feature.InTargetWidth = displayW;
-                create.Feature.InTargetHeight = displayH;
-                create.Feature.InPerfQualityValue = DlssQuality(maxRenderW, displayW);
-                create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
-                    NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
-                create.InEnableOutputSubrects = false;
-
-                auto result = NGX_D3D12_CREATE_DLSS_EXT(cmd, 1, 1, &dlssFeature, ngxParameters, &create);
+                auto result = CreateDlssFeature(cmd, ngxParameters, dlssFeature, maxRenderW, maxRenderH,
+                    displayW, displayH, dlssPreset);
                 if (!NVSDK_NGX_FAILED(result) && dlssFeature)
                 {
                     activeBackend = UpscalerBackend::DLSS;
@@ -439,19 +491,8 @@ namespace RenderScene::DX12
 
             if (target == UpscalerBackend::FSR && fsrAvailable)
             {
-                ffxCreateBackendDX12Desc backend{};
-                backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
-                backend.device = device;
-
-                ffxCreateContextDescUpscale create{};
-                create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-                create.header.pNext = &backend.header;
-                create.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
-                if (dynamicRes) create.flags |= FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
-                create.maxRenderSize = { maxRenderW, maxRenderH };
-                create.maxUpscaleSize = { displayW, displayH };
-
-                auto result = ffx.CreateContext(&fsrContext, &create.header, nullptr);
+                auto result = CreateFsrUpscaleContext(ffx, device, fsrContext, maxRenderW, maxRenderH,
+                    displayW, displayH, dynamicRes);
                 if (result == FFX_API_RETURN_OK && fsrContext)
                 {
                     activeBackend = UpscalerBackend::FSR;
@@ -504,24 +545,8 @@ namespace RenderScene::DX12
             ReleaseFrameGen();
             if (!device || !fgAvailable || !maxRenderW || !maxRenderH || !displayW || !displayH) return false;
 
-            ffxCreateBackendDX12Desc backend{};
-            backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
-            backend.device = device;
-
-            ffxCreateContextDescFrameGenerationVersion version{};
-            version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
-            version.header.pNext = &backend.header;
-            version.version = FFX_FRAMEGENERATION_VERSION;
-
-            ffxCreateContextDescFrameGeneration create{};
-            create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-            create.header.pNext = &version.header;
-            create.flags = hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0;
-            create.displaySize = { displayW, displayH };
-            create.maxRenderSize = { maxRenderW, maxRenderH };
-            create.backBufferFormat = eightBit ? FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM : FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
-
-            auto result = ffx.CreateContext(&fgContext, &create.header, nullptr);
+            auto result = CreateFsrFrameGenContext(ffx, device, fgContext, maxRenderW, maxRenderH,
+                displayW, displayH, hdr, eightBit, false);
             if (result != FFX_API_RETURN_OK || !fgContext)
             {
                 fgContext = nullptr;

@@ -1017,43 +1017,13 @@ namespace
             return true;
         }
 
-        // The quality mode nearest to the render scale; DLAA when nothing is upscaled
-        static NVSDK_NGX_PerfQuality_Value PerfQuality(uint32_t width, uint32_t outputWidth)
-        {
-            if (width >= outputWidth)
-                return NVSDK_NGX_PerfQuality_Value_DLAA;
-            auto scale = static_cast<float>(width) / static_cast<float>(outputWidth);
-            if (scale >= 0.62f)
-                return NVSDK_NGX_PerfQuality_Value_MaxQuality;
-            if (scale >= 0.54f)
-                return NVSDK_NGX_PerfQuality_Value_Balanced;
-            if (scale >= 0.42f)
-                return NVSDK_NGX_PerfQuality_Value_MaxPerf;
-            return NVSDK_NGX_PerfQuality_Value_UltraPerformance;
-        }
-
         bool Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight, uint32_t preset)
         {
             Release();
 
-            // The preset applies to whichever quality mode the scale picks
-            for (auto hint : { NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
-                NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
-                NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality })
-                NVSDK_NGX_Parameter_SetUI(parameters, hint, preset);
-
-            NVSDK_NGX_DLSS_Create_Params create{};
-            create.Feature.InWidth = width;
-            create.Feature.InHeight = height;
-            create.Feature.InTargetWidth = outputWidth;
-            create.Feature.InTargetHeight = outputHeight;
-            create.Feature.InPerfQualityValue = PerfQuality(width, outputWidth);
-            // HDR scene color, motion vectors at render resolution without jitter, standard depth
-            create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
-            create.InEnableOutputSubrects = false;
-
-            auto result = NGX_D3D12_CREATE_DLSS_EXT(cmd, 1, 1, &feature, parameters, &create);
-            if (NVSDK_NGX_FAILED(result))
+            auto result = RenderScene::DX12::CreateDlssFeature(cmd, parameters, feature,
+                width, height, outputWidth, outputHeight, preset);
+            if (NVSDK_NGX_FAILED(result) || !feature)
             {
                 Log("DLSS feature creation failed: 0x%08X", static_cast<uint32_t>(result));
                 feature = nullptr;
@@ -1210,23 +1180,9 @@ namespace
         {
             Release();
 
-            ffxCreateBackendDX12Desc backend{};
-            backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
-            backend.device = device;
-
-            ffxCreateContextDescUpscale create{};
-            create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-            create.header.pNext = &backend.header;
-            create.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
-            // Dynamic resolution: the context is made for the largest render size and each dispatch reads the
-            // top-left renderSize part of the inputs, so a smaller frame needs no new context (no history reset)
-            if (dynamic)
-                create.flags |= FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
-            create.maxRenderSize = { width, height };
-            create.maxUpscaleSize = { outputWidth, outputHeight };
-
-            auto result = functions.CreateContext(&context, &create.header, nullptr);
-            if (result != FFX_API_RETURN_OK)
+            auto result = RenderScene::DX12::CreateFsrUpscaleContext(functions, device, context,
+                width, height, outputWidth, outputHeight, dynamic);
+            if (result != FFX_API_RETURN_OK || !context)
             {
                 Log("FSR context creation failed: %u", result);
                 context = nullptr;
@@ -1272,26 +1228,8 @@ namespace
             if (!frameGenerationAvailable)
                 return false;
 
-            ffxCreateBackendDX12Desc backend{};
-            backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
-            backend.device = device;
-
-            ffxCreateContextDescFrameGenerationVersion version{};
-            version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
-            version.header.pNext = &backend.header;
-            version.version = FFX_FRAMEGENERATION_VERSION;
-
-            // Standard depth, motion vectors at the render size without jitter
-            ffxCreateContextDescFrameGeneration create{};
-            create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-            create.header.pNext = &version.header;
-            create.flags = hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0;
-            if (async) create.flags |= FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT;
-            create.displaySize = { outputWidth, outputHeight };
-            create.maxRenderSize = { width, height };
-            create.backBufferFormat = eightBit ? FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM : FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
-
-            auto result = functions.CreateContext(&frameGeneration, &create.header, nullptr);
+            auto result = RenderScene::DX12::CreateFsrFrameGenContext(functions, device, frameGeneration,
+                width, height, outputWidth, outputHeight, hdr, eightBit, async);
             if (result != FFX_API_RETURN_OK || !frameGeneration)
             {
                 Log("Frame generation context creation failed: %u", result);
