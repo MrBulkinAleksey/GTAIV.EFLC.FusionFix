@@ -419,7 +419,7 @@ float3 SampleHistoryBlurred(float2 uv, float radiusPixels)
 }
 
 #ifndef NUM_STEPS
-#define NUM_STEPS 48
+#define NUM_STEPS 32
 #endif
 #ifndef NUM_REFINE_STEPS
 #define NUM_REFINE_STEPS 8

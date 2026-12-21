@@ -1439,8 +1439,8 @@ public:
         D3DXHANDLE iPreviousMip;
     } AOEffectHandles = {};
 
-    // D3DXCreateEffectFromResourceW, with the compiled effect kept in FusionFixShaderCache next to the plugin. D3DX took
-    // seconds compiling the larger effects from their HLSL on the first frame of the world, each time the game started.
+    // Stock effects use the FXO resource built alongside the plugin. Custom
+    // settings and driver fallbacks use the source and a local bytecode cache.
     // The file's name holds hashes of the source and of the defines with the flags: a new build or other settings
     // compile again, and the files of this effect for another source (other builds) are removed.
     static HRESULT CreateEffectCached(IDirect3DDevice9* pDevice, HMODULE hm, int resource, const char* name, const D3DXMACRO* defines,
@@ -1452,6 +1452,26 @@ public:
         constexpr DWORD createFlags = D3DXFX_LARGEADDRESSAWARE;
         const auto start = std::chrono::steady_clock::now();
         auto elapsedMs = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
+
+        if (!defines)
+        {
+            HRSRC binary = FindResourceW(hm, MAKEINTRESOURCEW(resource), L"FXO");
+            HGLOBAL data = binary ? LoadResource(hm, binary) : nullptr;
+            const void* bytes = data ? LockResource(data) : nullptr;
+            const DWORD size = binary ? SizeofResource(hm, binary) : 0;
+            if (bytes && size)
+            {
+                const auto hr = D3DXCreateEffect(pDevice, bytes, size, nullptr, nullptr, createFlags, nullptr, effect, nullptr);
+                if (hr == S_OK && *effect)
+                {
+                    FusionLog::Write("PostFx", "Shaders", "%s embedded bytecode in %.1f ms", name, elapsedMs());
+                    return S_OK;
+                }
+                SAFE_RELEASE(*effect);
+                FusionLog::Write("PostFx", "Shaders", "%s embedded bytecode rejected (0x%08lX), trying local variant",
+                                 name, static_cast<unsigned long>(hr));
+            }
+        }
 
         HRSRC info = FindResourceW(hm, MAKEINTRESOURCEW(resource), RT_RCDATA);
         HGLOBAL handle = info ? LoadResource(hm, info) : nullptr;
@@ -1644,12 +1664,12 @@ public:
         if (!AOEffect && !aoEffectTried)
         {
             aoEffectTried = true;
-            static std::string sampleCount = std::to_string((std::max)(1, nAmbientOcclusionSamples));
-            static std::string logMaxOffset = std::to_string(nAmbientOcclusionLogMaxOffset);
-            static std::string maxMipLevel = std::to_string(nAmbientOcclusionMaxMipLevel);
-            static std::string farClip = std::to_string(fAmbientOcclusionFarClip);
-            static std::string gtaoSlices = std::to_string(nAmbientOcclusionGTAOSlices);
-            static std::string gtaoSteps = std::to_string(nAmbientOcclusionGTAOSteps);
+            const auto sampleCount = std::to_string((std::max)(1, nAmbientOcclusionSamples));
+            const auto logMaxOffset = std::to_string(nAmbientOcclusionLogMaxOffset);
+            const auto maxMipLevel = std::to_string(nAmbientOcclusionMaxMipLevel);
+            const auto farClip = std::to_string(fAmbientOcclusionFarClip);
+            const auto gtaoSlices = std::to_string(nAmbientOcclusionGTAOSlices);
+            const auto gtaoSteps = std::to_string(nAmbientOcclusionGTAOSteps);
             D3DXMACRO defines[] = {
                 {"GTAO_SLICES", gtaoSlices.c_str()},
                 {"GTAO_STEPS", gtaoSteps.c_str()},
@@ -1659,7 +1679,11 @@ public:
                 {"FAR_CLIP", farClip.c_str()},
                 {} // last must be empty
             };
-            if (loadEffect(AOEffect, IDR_AO_FX, "AO", defines) == S_OK)
+            // Match the compile-time defaults in AO.fx.
+            const bool standard = nAmbientOcclusionGTAOSlices == 2 && nAmbientOcclusionGTAOSteps == 4 &&
+                nAmbientOcclusionSamples == 9 && nAmbientOcclusionLogMaxOffset == 3 &&
+                nAmbientOcclusionMaxMipLevel == 5 && fAmbientOcclusionFarClip == 150.0f;
+            if (loadEffect(AOEffect, IDR_AO_FX, "AO", standard ? nullptr : defines) == S_OK)
             {
                 AOEffectHandles.AOTexture2D = AOEffect->GetParameterByName(nullptr, "AOTexture2D");
                 AOEffectHandles.AOCamDepthTexture2D = AOEffect->GetParameterByName(nullptr, "AOCamDepthTexture2D");
@@ -1697,10 +1721,10 @@ public:
         if (!SSREffect && !ssrEffectTried)
         {
             ssrEffectTried = true;
-            static std::string steps = std::to_string(nSSRSteps);
-            static std::string refineSteps = std::to_string(nSSRRefineSteps);
-            static std::string giRays = std::to_string(nGIRays);
-            static std::string giSteps = std::to_string(nGISteps);
+            const auto steps = std::to_string(nSSRSteps);
+            const auto refineSteps = std::to_string(nSSRRefineSteps);
+            const auto giRays = std::to_string(nGIRays);
+            const auto giSteps = std::to_string(nGISteps);
             D3DXMACRO defines[] = {
                 {"NUM_STEPS", steps.c_str()},
                 {"NUM_REFINE_STEPS", refineSteps.c_str()},
@@ -1708,7 +1732,9 @@ public:
                 {"GI_STEPS", giSteps.c_str()},
                 {} // last must be empty
             };
-            if (loadEffect(SSREffect, IDR_SSR_FX, "SSR", defines) == S_OK)
+            // Match the compile-time defaults in SSR.fx.
+            const bool standard = nSSRSteps == 32 && nSSRRefineSteps == 8 && nGIRays == 4 && nGISteps == 8;
+            if (loadEffect(SSREffect, IDR_SSR_FX, "SSR", standard ? nullptr : defines) == S_OK)
             {
                 ReadSamplerStates(hm, IDR_SSR_FX, SSRSamplerStates);
                 auto& h = SSREffectHandles;

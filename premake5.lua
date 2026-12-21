@@ -139,6 +139,8 @@ workspace "GTAIV.EFLC.FusionFix"
 
    -- Compile hlsl shaders to .fxo (Output to "../source/resources/shaders/win32_30"). Assembly variants are still output for convenience to "../shaders/external/%shadername%/asm".
    prebuildcommands {
+      -- Package the default D3D9 effects beside their configurable sources.
+      "for %%f in (\"..\\source\\resources\\*.fx\") do (\"..\\source\\dxsdk\\lib\\x86\\fxc.exe\" /T fx_2_0 /nologo /Fo \"%%~dpnf.fxo\" \"%%~ff\" || exit /b 1)",
       -- ConsoleGamma
       "\"../source/dxsdk/lib/x86/fxc.exe\" /T fx_2_0 /nologo /Fo \"../source/resources/shaders/win32_30/ConsoleGamma.fxo\" /Fc \"../shaders/external/gamma/asm/ConsoleGamma.asm\" \"../shaders/external/gamma/fx/ConsoleGamma.fx\"",
       "\"../source/dxsdk/lib/x86/fxc.exe\" /T fx_2_0 /nologo /Fo \"../source/resources/shaders/win32_30/ConsoleGamma_Dither.fxo\" /Fc \"../shaders/external/gamma/asm/ConsoleGamma_Dither.asm\" \"../shaders/external/gamma/fx/ConsoleGamma_Dither.fx\"",

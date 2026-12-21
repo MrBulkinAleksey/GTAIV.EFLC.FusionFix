@@ -143,7 +143,7 @@ uniform float fUpsample;
 #define NUM_SPIRAL_TURNS 7
 #endif
 #ifndef GTAO_SLICES
-#define GTAO_SLICES 3
+#define GTAO_SLICES 2
 #endif
 #ifndef GTAO_STEPS
 #define GTAO_STEPS 4
