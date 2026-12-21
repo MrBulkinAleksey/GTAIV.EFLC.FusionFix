@@ -28,6 +28,15 @@ INPUT_SHARED bool InputForeground(float candidate, float depth, float tolerance)
     return candidate > 0.0f && candidate < depth-tolerance;
 }
 
+// A strict majority of the neighbours that exist in the active rectangle.
+// The interior requires five votes, a straight edge three and a corner two.
+INPUT_SHARED bool ThinForeground(INPUT_UINT farther, INPUT_UINT x, INPUT_UINT y, INPUT_UINT width, INPUT_UINT height)
+{
+    INPUT_UINT columns = 1u + (x > 0u ? 1u : 0u) + (x + 1u < width ? 1u : 0u);
+    INPUT_UINT rows = 1u + (y > 0u ? 1u : 0u) + (y + 1u < height ? 1u : 0u);
+    return 2u * farther >= columns * rows;
+}
+
 // Reactive starts at alpha and only grows. Even a saturated HDR peak
 // cannot raise it unless half the neighbourhood coverage exceeds it.
 INPUT_SHARED float InputHighlightWeight(bool gatherAlpha, float coverage, float reactive)

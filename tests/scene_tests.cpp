@@ -408,6 +408,24 @@ TEST(upscale_highlight_culling_preserves_the_full_reactive_mask)
                 }
 }
 
+TEST(upscale_thin_foreground_counts_only_visible_neighbours)
+{
+    using UpscaleInput::ThinForeground;
+    for (unsigned w : {1u,2u,3u,9u})
+        for (unsigned h : {1u,2u,3u,7u})
+            for (unsigned y = 0; y < h; ++y)
+                for (unsigned x = 0; x < w; ++x)
+                {
+                    unsigned neighbours = 0;
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx)
+                            if ((dx || dy) && unsigned(int(x)+dx) < w && unsigned(int(y)+dy) < h)
+                                ++neighbours;
+                    for (unsigned farCount = 0; farCount <= neighbours; ++farCount)
+                        CHECK(ThinForeground(farCount,x,y,w,h) == (farCount > neighbours/2u));
+                }
+}
+
 TEST(upscale_reflection_motion_ignores_depth_slope_but_preserves_silhouettes)
 {
     using namespace UpscaleInput;

@@ -65,7 +65,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float coverage = alpha;
     const float tolerance = InputDepthTolerance(z);
     int nearCount = 0;
-    int farCount = 0;
+    uint farCount = 0u;
     [unroll]
     for (int i = 0; i < 9; ++i)
     {
@@ -92,7 +92,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float2 mv = all(isfinite(receiver)) ? receiver : 0.0;
     float reactive = validMotion ? alpha : 1.0;
     // Keep a wire's own motion even where a second silhouette crosses it.
-    const bool thin = farCount >= 5;
+    const bool thin = ThinForeground(farCount,id.x,id.y,renderSize.x,renderSize.y);
     const bool dilate = nearCount >= 2 && !thin;
     [branch] if (dilate || (masks && nearCount > 0))
     {
