@@ -65,24 +65,16 @@ bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough,
     const float3 offset = ray.Origin - environmentOrigin.xyz;
     const float3 dir = sky ? ray.Direction : normalize(offset + ray.Direction * old.w);
     if (dir.z < 0.18 || dot(dir, ray.Direction) < 0.985) return false;
-    const float2 uv = 0.5 + float2(dot(dir.xy, environmentBasis.xy), dot(dir.xy, environmentBasis.zw)) *
-        (0.5 / (1.0 + dir.z));
-    uint width, height;
-    environmentMap.GetDimensions(width, height);
-    const float2 p = uv * float2(width,height) - 0.5;
-    const int2 base = int2(floor(p));
-    if (any(base < 0) || any(base + 1 >= int2(width,height))) return false;
-    const float4 a = environmentMap[base], b = environmentMap[base + int2(1,0)];
-    const float4 c = environmentMap[base + int2(0,1)], d = environmentMap[base + int2(1,1)];
-    const float4 depths = float4(a.w,b.w,c.w,d.w);
+    EnvironmentFootprint taps;
+    if (!ReadEnvironment(dir,taps)) return false;
+    const float4 depths = EnvironmentDepths(taps);
     if (sky)
     {
         if (!all(depths == -1.0)) return false;
     }
     else
     {
-        const float2 f = frac(p);
-        const float4 sampleValue = lerp(lerp(a,b,f.x), lerp(c,d,f.x), f.y);
+        const float4 sampleValue = FilterEnvironment(taps);
         if (!all(isfinite(sampleValue)) || sampleValue.w < 30.0 ||
             any(abs(depths - sampleValue.w) > 0.04 * sampleValue.w)) return false;
         const float3 hit = dir * sampleValue.w - offset;
@@ -336,6 +328,16 @@ bool OpticalPrimary(uint2 pixel, float3 direction, inout float reach, out float3
             contact,normal,oldCentre,oldNormal,tracked && !tag && source < 0.0,radiance,guide);
     return all(isfinite(radiance));
 }
+
+// Carry receiver classification through the tile sort. JobVehicle also
+// covers bodywork beyond the 35 m range of the close paint path.
+static const uint JobPaint = 1u;
+static const uint JobMirror = 2u;
+static const uint JobMapped = 4u;
+static const uint JobForeground = 8u;
+static const uint JobCoarse = 16u;
+static const uint JobSurface = 32u;
+static const uint JobVehicle = 64u;
 
 struct ReflectionJob
 {
@@ -598,8 +600,8 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         job.viewDepth = viewDepth;
         job.rough = rough;
         bool coarse = savings > 0.25;
-        job.options = (paint ? 1u : 0u) | (mirror ? 2u : 0u) | (mappedHit ? 4u : 0u) |
-            (foreground ? 8u : 0u) | (coarse ? 16u : 0u);
+        job.options = (paint ? JobPaint : 0u) | (mirror ? JobMirror : 0u) | (mappedHit ? JobMapped : 0u) |
+            (foreground ? JobForeground : 0u) | (coarse ? JobCoarse : 0u) | (vehicle ? JobVehicle : 0u);
         job.remote = remote;
         job.mapped = mapped;
         if (!mappedHit || foreground)
@@ -607,7 +609,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
             CountEvent(2);
             float3x4 unused;
             SurfaceHit endpoint;
-            if (IntersectMaterial(primary,RAY_FLAG_NONE,coarse,rough < 0.3,endpoint,unused)) job.options |= 32u;
+            if (IntersectMaterial(primary,RAY_FLAG_NONE,coarse,rough < 0.3,endpoint,unused)) job.options |= JobSurface;
             job.surfaceHit = endpoint;
         }
     }
@@ -632,18 +634,17 @@ void FinishReflection(ReflectionJob job)
     float3 radiance = 0.0;
 
     {
-        int2 pixel = int2(id);
         float3 eye = EyePosition();
         RayDesc ray = job.ray;
         float3 reflDir = ray.Direction;
         float remote = job.remote;
         float3 mapped = job.mapped;
-        bool mappedHit = (job.options & 4u) != 0u, foreground = (job.options & 8u) != 0u;
-        bool paint = (job.options & 1u) != 0u, mirror = (job.options & 2u) != 0u;
-        bool solid = (job.options & 32u) != 0u;
+        bool mappedHit = (job.options & JobMapped) != 0u, foreground = (job.options & JobForeground) != 0u;
+        bool paint = (job.options & JobPaint) != 0u, mirror = (job.options & JobMirror) != 0u;
+        bool solid = (job.options & JobSurface) != 0u;
         HitInfo hit = (HitInfo)0;
         if (solid)
-            solid = EvaluateSurface(ray,(job.options & 16u) != 0u,job.surfaceHit,InstanceTransform(job.surfaceHit.instanceId),hit);
+            solid = EvaluateSurface(ray,(job.options & JobCoarse) != 0u,job.surfaceHit,InstanceTransform(job.surfaceHit.instanceId),hit);
         float confidence = 0.0;
         if (solid)
         {
@@ -654,8 +655,7 @@ void FinishReflection(ReflectionJob job)
             // 0.25 m cache cell. Keep a depth-validated screen sample, but
             // rebuild hidden road lighting locally instead of borrowing it.
             float screenCacheWeight = 1.0;
-            if ((hit.family & 8388608u) && hit.t < 6.0 &&
-                (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u)
+            if ((hit.family & 8388608u) && hit.t < 6.0 && (job.options & JobVehicle))
                 screenCacheWeight = smoothstep(3.0, 6.0, hit.t);
             radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false, confidence, screenCacheWeight, true);
             movingHit = hit.dynamic;
@@ -807,7 +807,7 @@ void TraceSorted(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     GatherReflection(id,job);
     bool active = job.viewDepth > 0.0;
     uint bin = 3u, rank = 0u;
-    if (job.options & 32u)
+    if (job.options & JobSurface)
     {
         uint family = instanceMeta.Load(job.surfaceHit.instanceId*MetaStride+MetaAlbedoAndFlags) >> 24u;
         bin = (family & 4u) ? 1u : (family & (8u|32u)) ? 2u : 0u;

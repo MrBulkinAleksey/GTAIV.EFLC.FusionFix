@@ -511,13 +511,17 @@ float3 ReflectionNormal(int2 pixel, float3 centre)
 }
 
 
-// The host hemisphere contains both depth-tested geometry and sky. Only use
-// sky here: the reflected ray has already resolved visibility at its origin.
-bool EnvironmentSky(float3 dir, out float3 sky)
+// All consumers use the same four samples. Keep each signed depth so
+// geometry cannot bleed into a sky lookup across a building silhouette.
+struct EnvironmentFootprint
 {
-    sky = 0.0;
-    if ((qualityFlags & DisablePaintGlassSky) || environmentOrigin.w <= 0.0 || dir.z <= 0.0) return false;
-    // Reject the whole footprint at a building edge or on an empty map.
+    float4 a, b, c, d;
+    float2 f;
+};
+
+bool ReadEnvironment(float3 dir, out EnvironmentFootprint taps)
+{
+    taps = (EnvironmentFootprint)0;
     uint width, height;
     environmentMap.GetDimensions(width,height);
     float2 uv = 0.5 + float2(dot(dir.xy,environmentBasis.xy),dot(dir.xy,environmentBasis.zw)) *
@@ -525,11 +529,33 @@ bool EnvironmentSky(float3 dir, out float3 sky)
     float2 p = uv * float2(width,height) - 0.5;
     if (!all(p >= 0.0) || !all(p+1.0 < float2(width,height))) return false;
     int2 at = int2(p);
-    float4 a = environmentMap[at], b = environmentMap[at+int2(1,0)];
-    float4 c = environmentMap[at+int2(0,1)], d = environmentMap[at+1];
-    if (any(float4(a.w,b.w,c.w,d.w) != -1.0)) return false;
-    float2 f = frac(p);
-    sky = lerp(lerp(a.rgb,b.rgb,f.x),lerp(c.rgb,d.rgb,f.x),f.y);
+    taps.a = environmentMap[at];
+    taps.b = environmentMap[at+int2(1,0)];
+    taps.c = environmentMap[at+int2(0,1)];
+    taps.d = environmentMap[at+1];
+    taps.f = frac(p);
+    return true;
+}
+
+float4 EnvironmentDepths(EnvironmentFootprint taps)
+{
+    return float4(taps.a.w,taps.b.w,taps.c.w,taps.d.w);
+}
+
+float4 FilterEnvironment(EnvironmentFootprint taps)
+{
+    return lerp(lerp(taps.a,taps.b,taps.f.x),lerp(taps.c,taps.d,taps.f.x),taps.f.y);
+}
+
+// The reflected ray already resolved visibility at its origin.
+bool EnvironmentSky(float3 dir, out float3 sky)
+{
+    sky = 0.0;
+    if ((qualityFlags & DisablePaintGlassSky) || environmentOrigin.w <= 0.0 || dir.z <= 0.0) return false;
+    EnvironmentFootprint taps;
+    if (!ReadEnvironment(dir,taps)) return false;
+    if (any(EnvironmentDepths(taps) != -1.0)) return false;
+    sky = FilterEnvironment(taps).rgb;
     if (!all(isfinite(sky)) || RadiancePeak(sky) <= 0.0001) return false;
     sky = max(sky,0.0);
     return true;
