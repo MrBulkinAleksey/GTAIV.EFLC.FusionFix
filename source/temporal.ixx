@@ -3018,6 +3018,15 @@ export namespace TemporalAA
         return Temporal::FilterStipple(scene, filter);
     }
 
+    // Borrow the matching surface for the render-scale fallback. A mode
+    // change can skip Resolve altogether while a rain layer is pending.
+    IDirect3DSurface9* UnresolvedSurface(IDirect3DTexture9* source, IDirect3DSurface9* original)
+    {
+        auto* surface = source == Temporal::SceneCopy.texture ? Temporal::SceneCopy.surface : original;
+        Temporal::AddRain(surface, false);
+        return surface;
+    }
+
     // When nothing resolved the scene: the filtered copy goes into it
     void KeepStipple(IDirect3DTexture9* scene)
     {

@@ -2027,28 +2027,22 @@ private:
 
         auto pDevice = rage::grcDevice::GetD3DDevice();
         ProfilerScope timed(pDevice, kProfResolve);
-        IDirect3DTexture9* scene = nullptr;
-        IDirect3DSurface9* sceneSurface = nullptr;
-        IDirect3DSurface9* output = nullptr;
-        if (!RenderScale::BeginPost(pDevice, scene, sceneSurface, output))
+        RenderScale::PostTargets targets{};
+        if (!RenderScale::BeginPost(pDevice, targets))
             return;
-        // The scene at the render size is not read past here: the filtered copy stands in for it
-        auto source = FilterStippleBeforeResolve(scene);
-
-        // DLSS and FSR write straight into the full size texture
-        IDirect3DTexture9* outputTexture = nullptr;
-        output->GetContainer(__uuidof(IDirect3DTexture9), reinterpret_cast<void**>(&outputTexture));
-
+        auto source = FilterStippleBeforeResolve(targets.scene);
         auto mode = TemporalAA::GetMode();
-        if (!outputTexture || (mode != TemporalAA::Mode::DLAA && mode != TemporalAA::Mode::FSR) ||
-            !TemporalAA::Resolve(pDevice, source, outputTexture, output))
+        if ((mode == TemporalAA::Mode::DLAA || mode == TemporalAA::Mode::FSR) &&
+            TemporalAA::Resolve(pDevice, source, targets.output, targets.outputSurface))
+            return;
+
+        auto surface = TemporalAA::UnresolvedSurface(source, targets.sceneSurface);
+        if (!surface || FAILED(pDevice->StretchRect(surface, nullptr, targets.outputSurface, nullptr, D3DTEXF_LINEAR)))
         {
-            IDirect3DSurface9* sourceSurface = nullptr;
-            if (SUCCEEDED(source->GetSurfaceLevel(0, &sourceSurface)) && sourceSurface)
-                pDevice->StretchRect(sourceSurface, nullptr, output, nullptr, D3DTEXF_LINEAR);
-            SAFE_RELEASE(sourceSurface);
+            if (source != targets.scene)
+                TemporalAA::KeepStipple(targets.scene);
+            RenderScale::AbortPost();
         }
-        SAFE_RELEASE(outputTexture);
     }
 
     // Temporal anti-aliasing resolves the scene before the game computes bloom from it, which would otherwise
@@ -2065,22 +2059,27 @@ private:
         auto pDevice = rage::grcDevice::GetD3DDevice();
         ProfilerScope timed(pDevice, kProfResolve);
         auto scene = PostFxResources.mFullScreenRT->mD3DTexture;
-        auto resolved = PostFxResources.FullScreenTex_temp1->mD3DTexture;
         IDirect3DSurface9* sceneSurface = nullptr;
-        IDirect3DSurface9* resolvedSurface = nullptr;
-        scene->GetSurfaceLevel(0, &sceneSurface);
-        resolved->GetSurfaceLevel(0, &resolvedSurface);
+        if (FAILED(scene->GetSurfaceLevel(0, &sceneSurface)) || !sceneSurface) return;
         auto source = FilterStippleBeforeResolve(scene);
         // The helper copies inputs before writing outputs. Only the local TAA pass
         // needs a separate target when its input is the scene itself.
         auto mode = TemporalAA::GetMode();
         const bool directOutput = mode != TemporalAA::Mode::TAA;
-        bool direct = sceneSurface && (source != scene || directOutput) && TemporalAA::Resolve(pDevice, source, scene, sceneSurface);
+        const bool direct = (source != scene || directOutput) && TemporalAA::Resolve(pDevice, source, scene, sceneSurface);
         if (!direct && source != scene)
             TemporalAA::KeepStipple(scene);
-        else if (!direct && sceneSurface && resolvedSurface && TemporalAA::Resolve(pDevice, scene, resolved, resolvedSurface))
-            pDevice->StretchRect(resolvedSurface, nullptr, sceneSurface, nullptr, D3DTEXF_POINT);
-        SAFE_RELEASE(resolvedSurface);
+        else if (!direct)
+        {
+            auto resolved = PostFxResources.FullScreenTex_temp1->mD3DTexture;
+            IDirect3DSurface9* resolvedSurface = nullptr;
+            if (SUCCEEDED(resolved->GetSurfaceLevel(0, &resolvedSurface)) && resolvedSurface &&
+                TemporalAA::Resolve(pDevice, scene, resolved, resolvedSurface))
+                pDevice->StretchRect(resolvedSurface, nullptr, sceneSurface, nullptr, D3DTEXF_POINT);
+            else
+                TemporalAA::UnresolvedSurface(scene, sceneSurface);
+            SAFE_RELEASE(resolvedSurface);
+        }
         SAFE_RELEASE(sceneSurface);
     }
 

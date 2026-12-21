@@ -18,6 +18,7 @@ import common;
 import comvars;
 import hdr;
 import inireload;
+import postfxstate;
 import settings;
 import upscaler;
 import vtablepatch;
@@ -115,8 +116,7 @@ namespace
 
     // FullScreenCopy at the screen size, and the targets FullScreenCopy had at the render size. The game
     // leaves mD3DSurface of its targets empty at times, the scene's surface is taken from its texture.
-    IDirect3DTexture9* OutputTexture = nullptr;
-    IDirect3DSurface9* OutputSurface = nullptr;
+    PostFxPass::ColorTarget PostOutput;
     rage::grcRenderTargetPC* SwappedRT = nullptr;
     IDirect3DTexture9* SceneTexture = nullptr;
     IDirect3DSurface9* SceneSurface = nullptr;      // mD3DSurface as the game had it
@@ -405,13 +405,13 @@ namespace
         auto depthFlags = flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL);
         if (depthFlags && RenderScale::TraceDepth)
             RenderScale::TraceDepth(count ? "clear of part of" : "clear of", DepthBound(device).surface, BoundTarget.surface, flags);
-        if (bActive && depthFlags && count == 0 && FullDepth && SceneDepth && DepthBound(device).surface == FullDepth)
+        if (SUCCEEDED(hr) && bActive && depthFlags && count == 0 && FullDepth && SceneDepth &&
+            DepthBound(device).surface == FullDepth && SUCCEEDED(RealSetDepthStencilSurface(device, SceneDepth)))
         {
-            RealSetDepthStencilSurface(device, SceneDepth);
             RealClear(device, 0, nullptr, depthFlags, 0, z, stencil);
             if (RenderScale::TraceDepth)
                 RenderScale::TraceDepth("clear passed on to the scene's depth", SceneDepth, BoundTarget.surface, depthFlags);
-            RealSetDepthStencilSurface(device, FullDepth);
+            if (FAILED(RealSetDepthStencilSurface(device, FullDepth))) BoundDepth = {};
         }
         return hr;
     }
@@ -689,10 +689,7 @@ namespace
     void ReleaseOutput()
     {
         RestoreScene();
-        if (OutputSurface)
-            OutputSurface->Release();
-        if (OutputTexture)
-            OutputTexture->Release();
+        PostOutput.Release();
         ReleaseRetired();
         for (auto& t : timers) t.Release();
         timerUnsupported = timing = bDynamic = false;
@@ -707,8 +704,6 @@ namespace
                 FullDepth->Release();
             FullDepth = nullptr;
         }
-        OutputSurface = nullptr;
-        OutputTexture = nullptr;
         SceneDepth = nullptr;
         BoundTarget = {};
         BoundDepth = {};
@@ -891,12 +886,18 @@ export namespace RenderScale
         return screen && bActive ? RenderHeight : (fScale < 1.0f && screen ? Scaled(height) : height);
     }
 
-    // Render thread, at the start of post processing: FullScreenCopy becomes a texture of the screen size
-    // for the rest of the frame. Returns the scene at the render size; the caller fills the returned
-    // full size surface from it.
-    bool BeginPost(IDirect3DDevice9* device, IDirect3DTexture9*& scene, IDirect3DSurface9*& sceneSurface, IDirect3DSurface9*& output)
+    // Borrowed until EndFrame restores the game's FullScreenCopy.
+    struct PostTargets
     {
-        if (!bActive || bInPost || rage::grcDevice::IsDeviceLost())
+        IDirect3DTexture9* scene;
+        IDirect3DSurface9* sceneSurface;
+        IDirect3DTexture9* output;
+        IDirect3DSurface9* outputSurface;
+    };
+
+    bool BeginPost(IDirect3DDevice9* device, PostTargets& targets)
+    {
+        if (!device || !bActive || bInPost || rage::grcDevice::IsDeviceLost() || Upscaler::IsDxvkDeviceLost())
             return false;
         auto rt = rage::grcTextureFactoryPC::GetRTByName("FullScreenCopy");
         if (!rt || !rt->mD3DTexture)
@@ -905,26 +906,26 @@ export namespace RenderScale
             return false;
         }
         D3DSURFACE_DESC desc{};
-        rt->mD3DTexture->GetLevelDesc(0, &desc);
-        if (!IsRenderSize(desc.Width, desc.Height))
+        if (FAILED(rt->mD3DTexture->GetLevelDesc(0, &desc)) || !IsRenderSize(desc.Width, desc.Height))
         {
             LogOnce(1, "post: FullScreenCopy is not at the render size");
             return false;
         }
 
-        if (!OutputTexture)
+        // The display size is fixed until reset. Never replace a live output
+        // while the game or an asynchronous helper copy can still use it.
+        if (PostOutput && !PostOutput.Matches(DisplayWidth, DisplayHeight, desc.Format))
         {
-            // On the real device: made through the game's wrapper it went on the game's video memory books at every
-            // reset, and the plain Release in ReleaseOutput never took it off
-            if (FAILED(RageDirect3DDevice9::RealDevice(device)->CreateTexture(DisplayWidth, DisplayHeight, 1, D3DUSAGE_RENDERTARGET, desc.Format,
-                    D3DPOOL_DEFAULT, &OutputTexture, nullptr)) || !OutputTexture)
+            LogOnce(3, "post: FullScreenCopy format changed before reset");
+            return false;
+        }
+        if (!PostOutput)
+        {
+            if (!PostOutput.Ensure(device, DisplayWidth, DisplayHeight, desc.Format))
             {
-                LogOnce(2, "post: the full size texture could not be created");
+                LogOnce(2, "post: the full size texture or surface could not be created");
                 return false;
             }
-            OutputTexture->GetSurfaceLevel(0, &OutputSurface);
-            if (!OutputSurface)
-                return false;
             Log("post: FullScreenCopy is %ux%u from the post processing on (mD3DSurface %s)", DisplayWidth, DisplayHeight, rt->mD3DSurface ? "set" : "empty");
         }
 
@@ -932,9 +933,9 @@ export namespace RenderScale
             return false;
         SceneTexture = rt->mD3DTexture;
         SceneSurface = rt->mD3DSurface;
-        rt->mD3DTexture = OutputTexture;
+        rt->mD3DTexture = PostOutput.texture;
         if (rt->mD3DSurface)
-            rt->mD3DSurface = OutputSurface;
+            rt->mD3DSurface = PostOutput.surface;
         rt->mWidth = static_cast<uint16_t>(DisplayWidth);
         rt->mHeight = static_cast<uint16_t>(DisplayHeight);
         SwappedRT = rt;
@@ -949,18 +950,30 @@ export namespace RenderScale
         if (FullDepth && RealSetDepthStencilSurface && RealGetDepthStencilSurface && RealClear && realDevice)
         {
             IDirect3DSurface9* oldDepth = nullptr;
-            RealGetDepthStencilSurface(realDevice, &oldDepth);
-            RealSetDepthStencilSurface(realDevice, FullDepth);
-            RealClear(realDevice, 0, nullptr, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 1.0f, 0);
-            RealSetDepthStencilSurface(realDevice, oldDepth);
+            const auto saved = RealGetDepthStencilSurface(realDevice, &oldDepth);
+            if ((SUCCEEDED(saved) || saved == D3DERR_NOTFOUND) && SUCCEEDED(RealSetDepthStencilSurface(realDevice, FullDepth)))
+            {
+                RealClear(realDevice, 0, nullptr, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 1.0f, 0);
+                if (FAILED(RealSetDepthStencilSurface(realDevice, oldDepth))) BoundDepth = {};
+            }
             if (oldDepth)
                 oldDepth->Release();
         }
 
-        scene = SceneTexture;
-        sceneSurface = SceneLevel;
-        output = OutputSurface;
+        targets = { SceneTexture, SceneLevel, PostOutput.texture, PostOutput.surface };
         return true;
+    }
+
+    // The downsample has not bound FullScreenCopy yet. On a failed
+    // stretch, keep this frame's scene instead of displaying stale output.
+    void AbortPost()
+    {
+        if (!bInPost) return;
+        RestoreScene();
+        bInPost = false;
+        bInScene = true;
+        ApplyGlobalScreenSize(true);
+        LogOnce(4, "post: upscale and stretch failed, keeping the render-size scene");
     }
 
     bool IsInPost()
