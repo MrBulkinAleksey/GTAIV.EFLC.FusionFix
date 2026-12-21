@@ -151,6 +151,13 @@ static DXR_SHARED const DXR_UINT SirenTag = 2047u; // never reuse a previous fla
 static DXR_SHARED const DXR_UINT FirstBandTag = 1025u;
 static DXR_SHARED const DXR_UINT FirstLampTag = FirstBandTag + 16u * 32u;
 
+// Only a fully opaque source in front replaces the surface motion.
+// A controlled emitter may also sit behind its own moving housing.
+DXR_SHARED bool EmissionHidesSurface(float source, float distanceHit, float transmission)
+{
+    return source > 0.0f && source < distanceHit && transmission == 0.0f;
+}
+
 DXR_SHARED float EmissionReplayWeight(DXR_UINT tag, DXR_UINT replayMask, bool preFog, float screenWeight)
 {
     const DXR_UINT replay = tag == SirenTag ? 4u : tag >= FirstBandTag && tag < FirstLampTag ? 2u :

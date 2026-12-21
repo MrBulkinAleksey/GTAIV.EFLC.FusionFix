@@ -690,9 +690,13 @@ void FinishReflection(ReflectionJob job)
                 InterlockedMax(workList[LENS_START + (key >> 4u) * LensWords + 4u + (key & 15u)],
                     (level << 24u) | (id.y << 12u) | id.x);
         }
-        // A scrolling dot can switch on stationary backing, including
-        // ordinary facade geometry matched by TickerAt.
-        if (solid && (hit.ticker || hit.emissionChanged) && dynamicEmission != SirenTag) dynamicEmission = 1u;
+        // A hidden ticker or vehicle must not replace the visible source's
+        // tag or suppress its static reflection motion for the upscaler.
+        const bool combineEmission = (!debugView || debugView == 6u) && emissionDistance >= 0.0;
+        if (combineEmission && EmissionHidesSurface(emissionDistance,hitDist,emission.a))
+            movingHit = false;
+        else if (solid && (hit.ticker || hit.emissionChanged) && dynamicEmission != SirenTag)
+            dynamicEmission = 1u;
         if (dynamicEmission)
         {
             movingHit = true;
@@ -705,12 +709,12 @@ void FinishReflection(ReflectionJob job)
         }
         float3 sharp = solid && hit.ticker ? radiance : 0.0;
         float3 foregroundEmission = 0.0;
-        if ((!debugView || debugView == 6u) && emissionDistance >= 0.0)
+        if (combineEmission)
         {
             if (hitDist < 0.0)
             {
                 hitDist = emissionDistance;
-                radiance = SkyRadiance(ray.Direction);
+                [branch] if (emission.a > 0.0) radiance = SkyRadiance(ray.Direction);
             }
             if (emission.a <= 0.001 && emissionDistance < hitDist)
             {

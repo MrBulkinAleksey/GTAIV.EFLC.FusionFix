@@ -1492,6 +1492,18 @@ TEST(dxr_motion_ignores_jitter_when_selecting_rays_and_weighting_history)
     CHECK(MotionFromRaster(2.f - shift, 0.9375f, 0.0625f) == 2.f);
 }
 
+TEST(only_opaque_foreground_emission_replaces_surface_motion)
+{
+    using DxrReflections::EmissionHidesSurface;
+    CHECK(EmissionHidesSurface(3.f,5.f,0.f));
+    CHECK(!EmissionHidesSurface(3.f,5.f,0.0005f));
+    CHECK(!EmissionHidesSurface(3.f,5.f,1.f));
+    CHECK(!EmissionHidesSurface(5.f,5.f,0.f));
+    CHECK(!EmissionHidesSurface(5.01f,5.f,0.f));
+    CHECK(!EmissionHidesSurface(-1.f,5.f,0.f));
+    CHECK(!EmissionHidesSurface(3.f,-1.f,0.f));
+}
+
 TEST(screen_reflection_replay_requires_matching_lens_and_pre_fog_contribution)
 {
     using namespace DxrReflections;
