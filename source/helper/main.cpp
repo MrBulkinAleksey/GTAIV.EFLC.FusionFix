@@ -614,20 +614,28 @@ namespace
             return true;
         }
 
-        void SubmitFrame(uint64_t waitValue, uint64_t signalValue, bool execute)
+        // Both submission paths must consume the game's input even when
+        // generation was rejected. Never read timestamps from a discarded list.
+        void EnqueueFrame(uint64_t waitValue, bool execute)
         {
             auto& r = *current;
-            ResolveStamps();
+            if (execute) ResolveStamps();
+            else r.stampCounts[r.frame] = 0;
             RequireGpu(SUCCEEDED((fog.pending ? fog.tail.Get() : r.list.Get())->Close()), "queue submission");
             if (execute && r.trace[r.frame].id) MarkBeforeInput(r);
             RequireGpu(SUCCEEDED(r.queue->Wait(inputFence.Get(), waitValue)), "queue submission");
-            if (!execute) r.stampCounts[r.frame] = 0;
             if (execute) ExecuteFrameLists(r);
-            // The output fence only goes up: the value given to the other queue before this one is signalled first, or
-            // this one's would let the game take that queue's frame before it is ready. The work itself still overlaps.
-            // Only this process signals it, so the wait can't be passed by a value of the game's.
-            auto& other = &r == &direct ? compute : direct;
-            if (other.queue && other.lastSignal)
+        }
+
+        void SubmitFrame(uint64_t waitValue, uint64_t signalValue, bool execute)
+        {
+            auto& r = *current;
+            EnqueueFrame(waitValue, execute);
+            // Serialize signals on the shared output fence, after the work
+            // has overlapped. A later signal already queued on this ring
+            // includes any earlier dependency on the other ring.
+            const auto& other = &r == &direct ? compute : direct;
+            if (other.lastSignal > r.lastSignal)
                 RequireGpu(SUCCEEDED(r.queue->Wait(outputFence.Get(), other.lastSignal)), "queue submission");
             RequireGpu(SUCCEEDED(r.queue->Signal(outputFence.Get(), signalValue)), "queue submission");
             r.lastSignal = signalValue;
@@ -640,15 +648,7 @@ namespace
         uint64_t SubmitGenerated(uint64_t waitValue, bool execute)
         {
             auto& r = *current;
-            ResolveStamps();
-            RequireGpu(SUCCEEDED(r.list->Close()), "queue submission");
-            RequireGpu(SUCCEEDED(r.queue->Wait(inputFence.Get(), waitValue)), "queue submission");
-            if (!execute) r.stampCounts[r.frame] = 0;
-            if (execute)
-            {
-                ID3D12CommandList* lists[] = { r.list.Get() };
-                r.queue->ExecuteCommandLists(1, lists);
-            }
+            EnqueueFrame(waitValue, execute);
             RequireGpu(SUCCEEDED(r.queue->Signal(generatedFence.Get(), ++generatedValue)), "queue submission");
             r.allocatorValues[r.frame] = generatedValue;
             r.allocatorFences[r.frame] = generatedFence.Get();
