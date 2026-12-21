@@ -416,7 +416,7 @@ groupshared float4 tileGuide[144];
 groupshared float2 tileDepthNormalZ[144];
 groupshared uint needHalo;
 
-void LoadFilterTap(uint index, int2 q)
+bool LoadFilterTap(uint index, int2 q)
 {
     // Reject outside taps once per tile. The same zero confidence and
     // depth exclude them from every kernel, even on a partial last tile.
@@ -425,9 +425,10 @@ void LoadFilterTap(uint index, int2 q)
         tileColor[index] = 0.0;
         tileDepthNormalZ[index] = 0.0;
         tileGuide[index] = 0.0;
-        return;
+        return false;
     }
-    tileColor[index] = currentReflectionColor[q];
+    const float4 color = currentReflectionColor[q];
+    tileColor[index] = color;
     const float depth = currentReflectionGeometry[q].z;
     float4 guide = reflectionGuide[q];
     float normalZ = 0.0;
@@ -439,6 +440,7 @@ void LoadFilterTap(uint index, int2 q)
     }
     tileDepthNormalZ[index] = float2(depth,normalZ);
     tileGuide[index] = guide;
+    return guide.w >= 0.25 && color.a > 0.08 && depth > 0.0;
 }
 
 float3 FilterNormal(float2 xy, int index)
@@ -473,12 +475,12 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const int2 origin = int2(id.xy & ~7u) - 2;
     const int centreIndex = int(lane / 8u + 2u) * 12 + int(lane % 8u + 2u);
     if (lane == 0u) needHalo = 0u;
-    LoadFilterTap(uint(centreIndex), int2(id.xy));
+    bool spatial = false;
+    if (dispatched) spatial = LoadFilterTap(uint(centreIndex), int2(id.xy));
     GroupMemoryBarrierWithGroupSync();
-    const bool spatial = dispatched && all(id.xy < renderSize) && tileGuide[centreIndex].w >= 0.25 &&
-        tileColor[centreIndex].a > 0.08 && tileDepthNormalZ[centreIndex].x > 0.0;
-    const uint edges = (disabledOptimizations & DisableFilterTile) ? 15u : FilterEdges(lane % 8u,lane / 8u,6u);
-    const uint waveEdges = WaveActiveBitOr(spatial ? edges : 0u);
+    const uint footprint = (disabledOptimizations & DisableFilterTile) ? 0xffffffu :
+        FilterBorderMask(lane % 8u, lane / 8u);
+    const uint waveEdges = WaveActiveBitOr(spatial ? footprint : 0u);
     if (waveEdges && WaveIsFirstLane()) InterlockedOr(needHalo,waveEdges);
     GroupMemoryBarrierWithGroupSync();
     if (needHalo != 0u)
@@ -487,9 +489,9 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         for (uint j = lane; j < 80u; j += 64u)
         {
             const TileBorderTap tap = ReflectionBorder(j,2u);
-            // Corner samples require both adjacent edges. The union can
-            // overfetch corners but never drops a tap requested by a lane.
-            const uint required = FilterEdges(tap.x,tap.y,10u);
+            // A tap must be in both a requested row and a requested column.
+            // Their union may cover extra intersections across lanes.
+            const uint required = FilterTapMask(tap.x,tap.y);
             if ((needHalo & required) == required)
                 LoadFilterTap(tap.y * 12u + tap.x, origin + int2(tap.x,tap.y));
         }

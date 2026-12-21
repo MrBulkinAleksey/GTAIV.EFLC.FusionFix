@@ -278,11 +278,18 @@ DXR_SHARED TileBorderTap ReflectionBorder(DXR_UINT index, DXR_UINT radius)
     return tap;
 }
 
-// Bits identify the left, right, top and bottom edges reached by a 5x5 filter.
-DXR_SHARED DXR_UINT FilterEdges(DXR_UINT x, DXR_UINT y, DXR_UINT upper)
+// The low 12 bits select columns and the next 12 select rows in the
+// padded tile. An interior kernel never needs to request a border tap.
+DXR_SHARED DXR_UINT FilterBorderMask(DXR_UINT x, DXR_UINT y)
 {
-    return (x < 2u ? 1u : x >= upper ? 2u : 0u) |
-           (y < 2u ? 4u : y >= upper ? 8u : 0u);
+    DXR_UINT footprint = (31u << x) | (31u << (12u + y));
+    const DXR_UINT border = 0xc03u | (0xc03u << 12u);
+    return (footprint & border) != 0u ? footprint : 0u;
+}
+
+DXR_SHARED DXR_UINT FilterTapMask(DXR_UINT x, DXR_UINT y)
+{
+    return (1u << x) | (1u << (12u + y));
 }
 
 // RayTracingQualityDisable (qualityFlags). Gaps belong to host-only options.
