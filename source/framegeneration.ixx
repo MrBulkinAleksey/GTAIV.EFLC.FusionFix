@@ -91,6 +91,7 @@ namespace
     {
         constexpr int32_t Similarity = 2;   // how much the generated frame differs from the rendered ones around it
         constexpr int32_t PacingLog = 8;    // the pacing on the CPU and the GPU, every 300 frames
+        constexpr int32_t StagePresent = 16; // force a D3D9 copy before helper presentation
     }
     int32_t nDebug = 0;
 
@@ -552,6 +553,7 @@ namespace
     // Add targets as needed without discarding a pre-HUD capture of this frame.
     bool CreateTargets(uint32_t width, uint32_t height, Targets use)
     {
+        const bool present = use != Targets::Capture;
         const bool hudLess = use != Targets::Present;
         const bool full = use == Targets::ManualGeneration;
         const bool save = full && mode == Mode::On;
@@ -561,7 +563,7 @@ namespace
             return false;
         bool eightBit = Upscaler::IsPresentEightBit();
         bool same = TargetWidth == width && TargetHeight == height && bTargetsEightBit == eightBit;
-        if (same && PresentRT && (!hudLess || HudLessRT) && (!full || GeneratedRT) && (!save || SavedRT))
+        if (same && (!present || PresentRT) && (!hudLess || HudLessRT) && (!full || GeneratedRT) && (!save || SavedRT))
             return true;
         if (!same)
         {
@@ -584,7 +586,8 @@ namespace
             rt = nullptr;
             return false;
         };
-        bool made = make(PresentRT, "FrameGenerationPresent") && (!hudLess || make(HudLessRT, "FrameGenerationHudLess")) &&
+        bool made = (!present || make(PresentRT, "FrameGenerationPresent")) &&
+            (!hudLess || make(HudLessRT, "FrameGenerationHudLess")) &&
             (!full || make(GeneratedRT, "FrameGenerationGenerated")) && (!save || make(SavedRT, "FrameGenerationSaved"));
         if (!made)
         {
@@ -593,8 +596,8 @@ namespace
             return false;
         }
         retryTargetsAfter = 0;
-        Log("Targets: %ux%u, %s%s", width, height, eightBit ? "A8R8G8B8" : "A16B16G16R16F",
-            full ? "" : HudLessRT ? ", the finished frame and the one before the HUD" : ", the finished frame");
+        Log("Targets %ux%u %s, present %d, pre-HUD %d, generated %d, saved %d", width, height,
+            eightBit ? "A8R8G8B8" : "A16B16G16R16F", !!PresentRT, !!HudLessRT, !!GeneratedRT, !!SavedRT);
         return true;
     }
 
@@ -931,7 +934,7 @@ namespace
         fDelay = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "FrameGenerationDelay", 0.5f), 0.0f, 1.0f);
         Upscaler::SetTimingLog(iniReader.ReadInteger("DEBUG", "UpscalerTimingLog", 0) != 0,
             iniReader.ReadInteger("DEBUG","RayTracingRayCounters",0)!=0);
-        nDebug = iniReader.ReadInteger("DEBUG", "FrameGenerationDebug", 0) & (Debug::Similarity | Debug::PacingLog);
+        nDebug = iniReader.ReadInteger("DEBUG", "FrameGenerationDebug", 0) & (Debug::Similarity | Debug::PacingLog | Debug::StagePresent);
         nPacing = std::clamp(iniReader.ReadInteger("ANTIALIASING", "FrameGenerationPacing", 2), 0, 2);
         bDeferredSetting = iniReader.ReadInteger("ANTIALIASING", "FrameGenerationDeferred", 1) != 0;
         bAsyncCompute = iniReader.ReadInteger("ANTIALIASING", "FrameGenerationAsyncCompute", 1) != 0;
@@ -1094,30 +1097,42 @@ namespace
         if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) || !backBuffer)
             return false;
         D3DSURFACE_DESC desc{};
-        backBuffer->GetDesc(&desc);
-        bool posted = false;
-        bool generated = false;
-        if (CreateTargets(desc.Width, desc.Height, Targets::Present) && CopyInto(device, backBuffer, PresentRT))
+        if (FAILED(backBuffer->GetDesc(&desc)))
         {
-            generate = generate && HudLessRT && HudLessFrame == FrameNumber;
-            auto hdr = HDROutput::IsActive();
-            posted = Upscaler::PostPresent(PresentRT->mD3DTexture, generate ? HudLessRT->mD3DTexture : nullptr, GameSyncInterval,
-                generate, hdr ? HDROutput::GetPeakNits() : 0.0f, fDelay, &generated);
+            backBuffer->Release();
+            return false;
         }
+        // DXVK exposes the back buffer through the same interop interface
+        // as a texture. Staging is still needed for a conversion or resolve.
+        using Result = Upscaler::PresentResult;
+        bool requested = false;
+        auto post = [&](IDirect3DResource9* frame)
+        {
+            auto* hud = generate && HudLessRT && HudLessFrame == FrameNumber ? HudLessRT->mD3DTexture : nullptr;
+            return Upscaler::PostPresent(frame, hud, GameSyncInterval,
+                HDROutput::IsActive() ? HDROutput::GetPeakNits() : 0.0f, fDelay, requested);
+        };
+        auto result = (nDebug & Debug::StagePresent) || desc.MultiSampleType != D3DMULTISAMPLE_NONE
+            ? Result::NeedsCopy : post(backBuffer);
+        const bool direct = result == Result::Posted;
+        if (result == Result::NeedsCopy && CreateTargets(desc.Width, desc.Height, Targets::Present) &&
+            CopyInto(device, backBuffer, PresentRT))
+            result = post(PresentRT->mD3DTexture);
         backBuffer->Release();
-        if (!posted)
+        if (result != Result::Posted)
         {
             LogOnce(10, "A frame could not be handed to the helper to present: the game presents it");
             return false;
         }
-        static bool first = true, firstGenerated = true;
-        if (first)
-            Log("First frame presented by the helper at %ux%u, sync interval %u", desc.Width, desc.Height, GameSyncInterval);
-        if (firstGenerated && generated)
-            Log("First generated frame presented by the helper");
-        first = false;
-        firstGenerated = firstGenerated && !generated;
-        FusionFix::bFrameGenerationPresenting = generated;
+        static int previousPath = -1;
+        if (previousPath != int(direct))
+        {
+            Log("Helper presentation requested at %ux%u, interval %u, %s", desc.Width, desc.Height, GameSyncInterval,
+                direct ? "direct DXVK back buffer" : "staged D3D9 copy");
+            previousPath = int(direct);
+        }
+        if (requested) LogOnce(13, "First interpolated frame requested for helper presentation");
+        FusionFix::bFrameGenerationPresenting = requested;
         bSkipPresent = true;
         return true;
     }
@@ -1471,8 +1486,7 @@ export namespace FrameGeneration
             return;
 
         D3DSURFACE_DESC desc{};
-        backBuffer->GetDesc(&desc);
-        if (!CreateTargets(desc.Width, desc.Height, Targets::Capture))
+        if (FAILED(backBuffer->GetDesc(&desc)) || !CreateTargets(desc.Width, desc.Height, Targets::Capture))
             return;
         // The console gamma it needs is drawn at the end of the frame (ApplyFinishingPasses), not here in the middle of the
         // post processing, where its effect's state saving would go through the game's device wrapper

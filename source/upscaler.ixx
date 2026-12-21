@@ -266,7 +266,8 @@ namespace
 {
     constexpr size_t TextureCount = static_cast<size_t>(Protocol::Texture::Count);
 
-    // Game textures copied into the shared ones, by their index; null ones are skipped
+    // A DXVK presentation input can also be the swap chain's back buffer.
+    using Inputs = std::array<IDirect3DResource9*, TextureCount>;
     using Textures = std::array<IDirect3DTexture9*, TextureCount>;
 
     // Determine the required result before the bridge drops invalid optional destinations.
@@ -360,7 +361,7 @@ namespace
         // given twice is copied from once into both. waitValue: of the present fence, the helper done with the textures
         // before (the frame it presented); 0 for none. activeW/activeH: the render size of this frame's inputs, copied
         // into the top-left of the (possibly larger) shared textures; 0 keeps the configured size.
-        virtual bool SubmitInputs(const Textures& inputs, uint64_t signalValue, uint64_t waitValue = 0, uint32_t activeW = 0, uint32_t activeH = 0) = 0;
+        virtual bool SubmitInputs(const Inputs& inputs, uint64_t signalValue, uint64_t waitValue = 0, uint32_t activeW = 0, uint32_t activeH = 0) = 0;
         // Output, Generated or reflection-only textures are copied after waitValue. afterInputs: right after
         // SubmitInputs, with no D3D9 call in between, so the game's work has reached the queue already.
         virtual bool SubmitOutputs(Textures& outputs, uint64_t waitValue, bool afterInputs) = 0;
@@ -493,7 +494,7 @@ namespace
         VkSampleCountFlagBits samples{};
     };
 
-    bool GetGameImage(IDirect3DTexture9* texture, GameImage& out)
+    bool GetGameImage(IDirect3DResource9* texture, GameImage& out)
     {
         if (!texture)
             return false;
@@ -552,6 +553,7 @@ namespace
         Vulkan vk;
         std::atomic<bool> deviceLost = false;
         uint32_t copyFailures = 0;
+        bool directPresent = false;
 
         bool CopyOk(VkResult result, const char* operation, uint64_t waitValue = 0, uint64_t signalValue = 0)
         {
@@ -599,7 +601,7 @@ namespace
         VkSemaphore outputSemaphore = VK_NULL_HANDLE;   // the helper signals it, the game waits
         VkSemaphore presentSemaphore = VK_NULL_HANDLE;  // presentation: the helper is done with Present and HudLess
 
-        bool CopyImageInfo(IDirect3DTexture9* texture, size_t index, VkImageUsageFlagBits use, GameImage& image)
+        bool CopyImageInfo(IDirect3DResource9* texture, size_t index, VkImageUsageFlagBits use, GameImage& image)
         {
             const auto& shared = images[index];
             if (shared.image && GetGameImage(texture, image) && (image.usage & use) &&
@@ -959,6 +961,7 @@ namespace
             height = h;
             outputWidth = ow;
             outputHeight = oh;
+            directPresent = presentSemaphore != VK_NULL_HANDLE;
             frameGeneration = images[static_cast<size_t>(Protocol::Texture::Present)].image && images[static_cast<size_t>(Protocol::Texture::Generated)].image;
             return true;
         }
@@ -1080,7 +1083,7 @@ namespace
             return CopyOk(result, "vkQueueSubmit", waitValue, signalValue);
         }
 
-        bool SubmitInputs(const Textures& inputs, uint64_t signalValue, uint64_t waitValue, uint32_t activeW, uint32_t activeH) override
+        bool SubmitInputs(const Inputs& inputs, uint64_t signalValue, uint64_t waitValue, uint32_t activeW, uint32_t activeH) override
         {
             if (deviceLost) return false;
             // This frame's render size: the inputs are copied into the top-left of the shared textures, which dynamic
@@ -1106,7 +1109,14 @@ namespace
                 if (!inputs[i])
                     continue;
                 if (!CopyImageInfo(inputs[i], i, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, sources[i]))
+                {
+                    // This is the only point that requests staging. No slot
+                    // has been acquired and no GPU wait has been submitted.
+                    if (i == size_t(Protocol::Texture::Present) && inputs[i]->GetType() == D3DRTYPE_SURFACE)
+                        directPresent = false;
+                    Timing::Add(Upscaler::TimingPart::Images, imagesStart);
                     return false;
+                }
             }
             Timing::Add(Upscaler::TimingPart::Images, imagesStart);
 
@@ -1378,7 +1388,7 @@ namespace
             return fenceValue;
         }
 
-        bool Return(IDirect3DTexture9* texture, ID3D12Resource*& resource, size_t index)
+        bool Return(IDirect3DResource9* texture, ID3D12Resource*& resource, size_t index)
         {
             ID3D12Fence* fences[] = { fence };
             UINT64 values[] = { fenceValue };
@@ -1487,7 +1497,7 @@ namespace
             return true;
         }
 
-        bool SubmitInputs(const Textures& inputs, uint64_t signalValue, uint64_t waitValue, uint32_t activeW, uint32_t activeH) override
+        bool SubmitInputs(const Inputs& inputs, uint64_t signalValue, uint64_t waitValue, uint32_t activeW, uint32_t activeH) override
         {
             // This frame's render size, copied into the top-left of the (possibly larger) shared textures
             if (activeW && activeH)
@@ -2544,7 +2554,7 @@ export namespace Upscaler
         auto inputValue = ++fenceValue;
         auto outputValue = ++fenceValue;
 
-        Textures inputs{};
+        Inputs inputs{};
         inputs[static_cast<size_t>(Protocol::Texture::Color)] = frame.Color;
         inputs[static_cast<size_t>(Protocol::Texture::Depth)] = frame.Depth;
         inputs[static_cast<size_t>(Protocol::Texture::Motion)] = frame.Motion;
@@ -2802,7 +2812,7 @@ export namespace Upscaler
         auto inputValue = ++fenceValue;
         auto outputValue = ++fenceValue;
 
-        Textures inputs{};
+        Inputs inputs{};
         inputs[static_cast<size_t>(Protocol::Texture::Present)] = present;
         inputs[static_cast<size_t>(Protocol::Texture::HudLess)] = hudLess;
         // A previous helper Present may still own both textures during handover.
@@ -2903,40 +2913,48 @@ export namespace Upscaler
         return bridge && bridge->eightBitFrames;
     }
 
-    // Render thread, at the frame's end: the helper presents frame (the back buffer's copy, at the output size). With generate
-    // and the frame generation prepared by this frame's Evaluate, it generates the frame between the one before and this
-    // one first, from hudLess as PostGenerate, and shows it delay of the frame time before this one. The game leaves its
-    // own Present out on true; *generated: a generated frame goes before it.
-    bool PostPresent(IDirect3DTexture9* frame, IDirect3DTexture9* hudLess, uint32_t syncInterval, bool generate, float maxLuminance, float delay,
-        bool* generated = nullptr)
+    enum class PresentResult { Posted, NeedsCopy, Failed };
+
+    // The helper reads Present after the input fence, with HudLess only
+    // when this frame also has a matching generation preparation.
+    PresentResult PostPresent(IDirect3DResource9* frame, IDirect3DTexture9* hudLess, uint32_t syncInterval,
+                              float maxLuminance, float delay, bool& requested)
     {
-        if (generated)
-            *generated = false;
+        requested = false;
         if (!IsPresentReady() || !frame)
-            return false;
-        bool withGeneration = generate && hudLess && IsFrameGenerationReady();
-        auto id = preparedFrameId;
-        preparedFrameId = 0;
+            return PresentResult::Failed;
+        const bool direct = frame->GetType() == D3DRTYPE_SURFACE;
+        if (direct && (bridge != &dxvkBridge || !dxvkBridge.directPresent))
+            return PresentResult::NeedsCopy;
         if (!CollectPending() || !IsPresentReady())
-            return false;
-        withGeneration = withGeneration && !generationFailed && lastPrepared;
+        {
+            preparedFrameId = 0;
+            return PresentResult::Failed;
+        }
+        const auto id = preparedFrameId;
+        const bool withGeneration = hudLess && IsFrameGenerationReady() && lastPrepared;
 
         auto inputValue = ++fenceValue;
         auto presentValue = ++fenceValue;
-        Textures inputs{};
+        Inputs inputs{};
         inputs[static_cast<size_t>(Protocol::Texture::Present)] = frame;
         if (withGeneration)
             inputs[static_cast<size_t>(Protocol::Texture::HudLess)] = hudLess;
         // The copies wait on the GPU for the helper to have copied the frame before out of Present
         if (!bridge->SubmitInputs(inputs, inputValue, presentedValue))
         {
+            // Retry only an incompatible back buffer. Preserve preparation
+            // for the staged call, never retry a failed queue submission.
+            if (direct && !dxvkBridge.directPresent) return PresentResult::NeedsCopy;
+            preparedFrameId = 0;
             static uint32_t reported = 0;
             if (Report(reported))
                 Log("The frame to present could not be submitted: the game presents");
             presentFailed = true;
-            return false;
+            return PresentResult::Failed;
         }
 
+        preparedFrameId = 0;
         auto& shared = *helper.shared;
         shared.WaitValue = inputValue;
         shared.SignalValue = presentValue;
@@ -2949,13 +2967,12 @@ export namespace Upscaler
         if (withGeneration)
         {
             SetGenerationRequest(shared,id,maxLuminance);
-            if (generated)
-                *generated = !generatedReset;
+            requested = !generatedReset;
         }
         Post(Protocol::Command::Present);
         presentedValue = presentValue;
         hideSent = false;
-        return true;
+        return PresentResult::Posted;
     }
 
     // Render thread: the game presented this frame itself, the helper's window would hide it
