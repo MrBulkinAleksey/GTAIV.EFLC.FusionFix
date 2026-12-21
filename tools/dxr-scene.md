@@ -824,6 +824,10 @@ When probes and world reflections share the environment map, the direct queue mu
 
 Fog can overlap on the compute queue when ray counters are off. In this mode the direct queue fog interval excludes integration. Any remaining wait appears in resolve. Use total frame time to evaluate overlap, including with frame generation active. Scene View bypasses the normal passes.
 
+Reconfiguring the helper starts fresh GPU timing windows for DXR screen passes, upscaling and generation. Switching the performance mask also restarts the DXR window. For a regression check, toggle frame generation near the end of a window. The next 300-frame DXR report should require 300 fresh samples. Compare the number of Prepare calls with the new setting.
+
+The target and pressure on the p95 line describe the controller at report time. Use `DXR submitted budget` to count misses against each frame's own target. The denominator excludes frames with the budget disabled. Effective pressure includes the host's shared pressure. A change in the target during the window can make a comparison between p95 and the final target misleading.
+
 Check the logged mask first. Allow at least one full 300-frame window after warmup. Compare average GPU time, p95, budget pressure and game frame time. The traversal timer is included in surface time. Scene build costs are logged separately. Repeat with `RayTracingRayCounters = 1` to investigate query counts. Keep counters off for timing runs. Restore the mask to 0 afterwards.
 
 Look across the hood at a sloping windscreen with a bright façade reflected in the glass. Pan slowly up and down and watch for horizontal steps that stick to screen rows. Repeat with DXR adaptive sampling under load, then with SSR alone. Compare the pane against the roof pillars and check that the rear window heater lines stay attached to the glass.

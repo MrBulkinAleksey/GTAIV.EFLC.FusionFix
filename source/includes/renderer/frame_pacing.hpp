@@ -307,6 +307,29 @@ namespace RenderScene
         }
     };
 
+    // A moving budget belongs to the submitted frame, even when it
+    // changes before the GPU readback completes.
+    struct GpuBudgetWindow
+    {
+        uint32_t samples = 0, over = 0;
+        double targetSum = 0, pressureSum = 0;
+        float minTarget = 0, maxTarget = 0;
+
+        constexpr void Record(double elapsed, float target, float pressure)
+        {
+            if (!(target > 0.f)) return;
+            if (!samples || target < minTarget) minTarget = target;
+            if (!samples || target > maxTarget) maxTarget = target;
+            ++samples;
+            over += elapsed > target;
+            targetSum += target;
+            pressureSum += pressure;
+        }
+
+        constexpr double MeanTarget() const { return samples ? targetSum / samples : 0.; }
+        constexpr double MeanPressure() const { return samples ? pressureSum / samples : 0.; }
+    };
+
     // Evaluate timestamps end after upscale or optional generation Prepare.
     // The diagnostic end marker is outside this count. Four stamps can
     // mean either a split input pass or an unsplit pass with Prepare.

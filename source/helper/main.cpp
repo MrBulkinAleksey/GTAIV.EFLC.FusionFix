@@ -764,8 +764,12 @@ namespace
             inputFence.Reset();
             outputFence.Reset();
             presentFence.Reset();
+            // The next configuration may reuse both timestamp rings with
+            // different stages or move generation to another queue.
+            gpuStats = {};
             for (auto ring : { &direct, &compute })
             {
+                ring->stampCounts.fill(0);
                 ring->allocatorValues.fill(0);
                 ring->allocatorFences.fill(nullptr);
                 ring->lastSignal = 0;
@@ -2289,6 +2293,9 @@ namespace
             flags = shared.Flags;
             preparation = {};
             generationStats = {};
+            untilGenerate = {};
+            untilPresent = {};
+            pairStart = preparedAt = 0;
             OpenGameFence();
             const auto contextsDone = GetTickCount64();
             const auto releaseUnusedRayTracing = [&]

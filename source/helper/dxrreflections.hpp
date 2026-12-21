@@ -246,6 +246,8 @@ namespace DxrReflections
         // allocating the next shared textures, without discarding pipelines.
         void TrimTargets(UINT width, UINT height, bool reflections)
         {
+            // Even unchanged extents may switch the presentation path.
+            ResetMeasurements();
             if (width != texWidth || height != texHeight) ReleaseSizeDependent();
             else if (!reflections) ReleaseReflectionTargets();
             else lightingGbuffer.Reset();
@@ -272,13 +274,9 @@ namespace DxrReflections
             indirect.Reset();
             mappedCounters = nullptr;
             counters.Reset();
-            std::fill_n(counterReady, FrameSlots, false);
-            std::fill_n(lensReady, FrameSlots, false);
+            ResetMeasurements();
             lensSample = 0;
-            std::fill_n(timingSumsMs, TimestampsPerFrame - 1, 0.0);
-            std::fill_n(events, EventCount, 0ull);
-            timingSamples = profiles = budgetSamples = gridBuilds = gridReuses = 0;
-            budgetSum = pressure = target = 0;
+            pressure = target = 0;
             activeWidth = activeHeight = 0;
             previousGlass = lastFeedback = false;
             psoTrace.Reset();
@@ -305,7 +303,6 @@ namespace DxrReflections
             psoWater.Reset();
             classifyWater.Reset();
             waterTilesFailed = waterDetected = false;
-            std::fill_n(waterProbeReady, FrameSlots, false);
             psoResolve.Reset();
             lightingFailed = false;
             rootSig.Reset();
@@ -327,7 +324,6 @@ namespace DxrReflections
             cacheCleared = false;
             glassFailed = false;
             sceneEpoch = 0;
-            for (auto& queries : timingQueries) queries.count = 0;
         }
 
 
@@ -357,11 +353,7 @@ namespace DxrReflections
                 {
                     log("DXR performance comparison: disabled mask %u", disabled);
                     lastDisabled = disabled;
-                    timingSamples = profiles = gridBuilds = gridReuses = 0;
-                    std::fill_n(timingSumsMs, TimestampsPerFrame-1, 0.0);
-                    std::fill_n(events, EventCount, 0ull);
-                    for (auto& queries : timingQueries) queries.count = 0;
-                    std::fill_n(counterReady, FrameSlots, false);
+                    ResetMeasurements();
                 }
                 if (!initialized)
                     Init(scene.Device5(), queue, log);
@@ -1559,6 +1551,7 @@ namespace DxrReflections
                     cmd->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase, queries.count + 1,
                         queryReadback.Get(), uint64_t(qBase) * sizeof(uint64_t));
                     targetAtSubmit[slot] = target;
+                    pressureAtSubmit[slot] = cb.budgetPressure;
                     epochAtSubmit[slot] = frame->SceneEpoch;
                     widthAtSubmit[slot] = width;
                     heightAtSubmit[slot] = height;
@@ -1808,7 +1801,8 @@ namespace DxrReflections
         void* mappedNeeTriangles = nullptr;
         uint64_t timestampFreq = 0;
         UINT slot = 0;
-        float targetAtSubmit[FrameSlots]{};
+        float targetAtSubmit[FrameSlots]{}, pressureAtSubmit[FrameSlots]{};
+        RenderScene::GpuBudgetWindow budgetWindow{};
         uint32_t epochAtSubmit[FrameSlots]{};
         UINT widthAtSubmit[FrameSlots]{}, heightAtSubmit[FrameSlots]{};
         RenderScene::GpuStageQueries<TimestampsPerFrame - 1> timingQueries[FrameSlots]{};
@@ -2172,6 +2166,22 @@ namespace DxrReflections
             UavBarrier(cmd, resource);
         }
 
+        void ResetMeasurements()
+        {
+            // Forget unconsumed results as well as partial windows. A
+            // performance mask can change with older slots still in flight.
+            for (auto& queries : timingQueries) queries.count = 0;
+            std::fill_n(counterReady, FrameSlots, false);
+            std::fill_n(lensReady, FrameSlots, false);
+            std::fill_n(waterProbeReady, FrameSlots, false);
+            std::fill_n(timingSumsMs, TimestampsPerFrame - 1, 0.0);
+            std::fill_n(events, EventCount, 0ull);
+            timingSamples = profiles = gridBuilds = gridReuses = 0;
+            budgetWindow = {};
+            budgetSamples = 0;
+            budgetSum = 0;
+        }
+
         void ReadCounters(LogFunction log)
         {
             const bool probe = waterProbeReady[slot], profile = counterReady[slot];
@@ -2321,6 +2331,7 @@ namespace DxrReflections
             asyncVolumes += (asyncAtSubmit[slot] & Protocol::ReflectionFlags::Fog) != 0;
             gridBuilds += gridAtSubmit[slot] == GridWork::Build;
             gridReuses += gridAtSubmit[slot] == GridWork::Reuse;
+            budgetWindow.Record(total,targetAtSubmit[slot],pressureAtSubmit[slot]);
             gpuMs[timingSamples] = total;
             ++timingSamples;
             if (timingSamples == std::size(gpuMs))
@@ -2360,6 +2371,11 @@ namespace DxrReflections
                     median, minWidth, maxWidth, minHeight, maxHeight, asyncProbes, asyncVolumes);
                 log("DXR GPU p95 %.2f ms p99 %.2f ms, target %.2f ms, pressure %.3f",
                     percentile(95), percentile(99), target, pressure);
+                if (budgetWindow.samples)
+                    log("DXR submitted budget: %u/%u frames over target, average %.2f ms (%.2f to %.2f), average effective pressure %.3f",
+                        budgetWindow.over, budgetWindow.samples, budgetWindow.MeanTarget(),
+                        budgetWindow.minTarget, budgetWindow.maxTarget, budgetWindow.MeanPressure());
+                budgetWindow = {};
                 for (auto& s : timingSumsMs)
                     s = 0.0;
                 timingSamples = gridBuilds = gridReuses = 0;

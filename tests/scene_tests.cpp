@@ -630,6 +630,24 @@ TEST(gpu_stage_timings_require_an_ordered_written_range)
     CHECK(!OrderedGpuTimestamps(wrap, 2));
 }
 
+TEST(gpu_budget_window_compares_each_submission_with_its_own_target)
+{
+    RS::GpuBudgetWindow window{};
+    window.Record(9.0,0.f,1.f);
+    CHECK(!window.samples && window.MeanTarget() == 0. && window.MeanPressure() == 0.);
+    window.Record(7.5,6.f,0.75f);
+    window.Record(7.5,9.f,0.25f);
+    window.Record(6.0,6.f,0.5f);
+    CHECK(window.samples == 3 && window.over == 1);
+    CHECK(window.minTarget == 6.f && window.maxTarget == 9.f);
+    CHECK(window.MeanTarget() == 7. && window.MeanPressure() == 0.5);
+    window = {};
+    window.Record(4.0,5.f,0.f);
+    CHECK(window.samples == 1 && !window.over);
+    CHECK(window.minTarget == 5.f && window.maxTarget == 5.f);
+    CHECK(window.MeanTarget() == 5. && window.MeanPressure() == 0.);
+}
+
 TEST(gpu_stage_queries_preserve_sparse_intervals_and_ignore_stale_tail)
 {
     RS::GpuStageQueries<4> queries{};
