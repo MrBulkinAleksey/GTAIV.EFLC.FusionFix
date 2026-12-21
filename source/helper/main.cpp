@@ -2740,7 +2740,7 @@ namespace
                 device.MarkInputRefinement(cmd);
                 auto* reflected = rendered.reflectionMotion;
                 if (reflected) RenderScene::DX12::TransitionCompute(cmd, true, reflected);
-                inputs.Dispatch(device, cmd, frame, reflected, false, rtFrame);
+                inputs.Dispatch(device, cmd, frame, reflected, false, rtFrame, shared.HudLess != 0);
                 if (reflected) RenderScene::DX12::TransitionCompute(cmd, false, reflected);
             }
             device.Stamp(cmd);

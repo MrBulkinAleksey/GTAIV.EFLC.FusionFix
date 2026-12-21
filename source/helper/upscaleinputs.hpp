@@ -171,8 +171,8 @@ class UpscaleInputs
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS, reactive, std::addressof(composition));
     }
 
-    // Only FSR compares lighting contributions. Reflection motion alone
-    // needs neither history texture.
+    // FSR masks and moving sun shadows can share the same history.
+    // Reflection motion alone needs neither texture.
     bool EnsureLighting(Device& d)
     {
         unlitFrames = 0;
@@ -203,7 +203,7 @@ class UpscaleInputs
 public:
     bool Init(Device& d, UINT w, UINT h, bool enhance, bool masks, bool needSpatialFallback, bool generation)
     {
-        const bool shadows = generation && masks && d.CanWrite(DXGI_FORMAT_R16G16_FLOAT);
+        const bool shadows = generation && d.CanWrite(DXGI_FORMAT_R16G16_FLOAT);
         if (!enhance && !needSpatialFallback && !shadows) return true;
         auto dev = d.device.Get();
         stride = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -289,7 +289,7 @@ public:
     void DiscardHistory() { lastFrame = 0; }
 
     void Dispatch(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame, ID3D12Resource* reflected,
-        bool spatial, const RenderScene::FrameData* view = nullptr)
+        bool spatial, const RenderScene::FrameData* view = nullptr, bool generating = false)
     {
         using T = Protocol::Texture;
         const UINT page = d.direct.frame;
@@ -305,7 +305,11 @@ public:
             if (reactive) lightingRetry.backoff.Failed(GetTickCount64());
         }
         const bool shadowOnly = !spatial && !prepare;
-        const bool lit = !spatial && (reactive || shadowOnly) && frame.litColor;
+        // Interpolation can run with either upscaler. Give pending FSR
+        // mask allocations priority over the optional lighting history.
+        const bool track = generating && shadowMotion && view && (reactive || maskRetry.disabled) &&
+            RenderScene::CanTrackSunShadow(*view,frame.partialMotion);
+        const bool lit = !spatial && (reactive || shadowOnly || track) && frame.litColor;
         const auto depth = lit && view ? RenderScene::LightingDepthProjection::From(*view,frame.width,frame.height) :
             RenderScene::LightingDepthProjection{};
         const bool store = depth.inverseRange > 0.f && EnsureLighting(d);
@@ -321,7 +325,7 @@ public:
         // The motion window also applies to DLSS and motion-only FSR.
         const bool adjacent = !spatial && !frame.reset && lastFrame && RenderScene::ConsecutiveFrames(lastFrame, frame.frameId);
         const bool reuse = adjacent && lastLit && store && view && (view->Flags & RenderScene::ReflectionFlags::HistoryValid);
-        const UINT lightingFeatures = UpscaleInput::LightingFeatures(lit, frame.reactive, store, reuse);
+        const UINT lightingFeatures = UpscaleInput::LightingFeatures(lit, reactive && frame.reactive, store, reuse);
         const bool bindLit = (lightingFeatures & UpscaleInput::InputLighting) != 0;
         const UINT slot = UINT(frame.frameId & 1);
         auto* current = store ? lighting[slot].Get() : nullptr;
@@ -371,7 +375,7 @@ public:
             PreviousMotionWindow(frame.width, frame.height, scaleX, scaleY,
                 adjacent ? lastRasterOffsetX : 0.f, adjacent ? lastRasterOffsetY : 0.f)};
         shadowInputs = {};
-        if (reuse && shadowMotion && !shadowOnly && RenderScene::CanTrackSunShadow(*view,frame.partialMotion))
+        if (reuse && track)
             shadowInputs = constants;
         if (current) RenderScene::DX12::TransitionCompute(cmd, false, current);
         auto* pipeline = spatial ? fallback.Get() : (shadowOnly ? shadowMotion.Get() : prepare.Get());

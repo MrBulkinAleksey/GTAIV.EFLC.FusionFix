@@ -47,6 +47,15 @@ float2 LightingSample(int2 p, float3 rgb, float z)
     return float2(light, invZ);
 }
 
+float2 StoreShadowLighting(int2 p, float z)
+{
+    // Sky has no valid reciprocal depth, even as a future history tap.
+    float2 now = 0.0;
+    [branch] if (z < 1.0) now = LightingSample(p,max(litScene[p].rgb,0.0),z);
+    currentLighting[p] = now;
+    return now;
+}
+
 // One 8x8 group shares the 3x3 neighbourhoods, with zero outside the active rectangle.
 groupshared float tileDepth[100];
 groupshared float tileTransparency[100];
@@ -172,6 +181,13 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             mv = lerp(mv, hit.xy, 0.35 * weight);
     }
     const bool storeLighting = (features & OutputLighting) != 0;
+    motionOut[p] = all(isfinite(mv)) ? clamp(mv, -1.0, 1.0) : 0.0;
+    [branch] if (!masks)
+    {
+        // Only the later interpolation pass needs the previous field.
+        if (storeLighting) StoreShadowLighting(p,z);
+        return;
+    }
     const float highlight = InputHighlightWeight(gatherAlpha, coverage, reactive);
     // Measure peaks in the same colour that FSR receives. Reuse that
     // sample for the signed delta when we have lighting history storage.
@@ -208,13 +224,9 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             }
         }
     }
-    motionOut[p] = all(isfinite(mv)) ? clamp(mv, -1.0, 1.0) : 0.0;
-    if (masks)
-    {
-        reactive = max(reactive, saturate(Peak(rgb) - 1.0) * highlight);
-        reactiveOut[p] = saturate(reactive);
-        compositionOut[p] = saturate(coverage);
-    }
+    reactive = max(reactive, saturate(Peak(rgb) - 1.0) * highlight);
+    reactiveOut[p] = saturate(reactive);
+    compositionOut[p] = saturate(coverage);
 }
 
 static const float ShadowMinInverseDepth = 1.0 / 32.0;
@@ -279,10 +291,7 @@ void ShadowMotion(uint3 id : SV_DispatchThreadID)
     const int2 p = int2(id.xy);
 #ifdef STORE_SHADOW_INPUTS
     const float z = depth[p];
-    // Sky has no valid reciprocal depth, even as a future history tap.
-    float2 now = 0.0;
-    [branch] if (z < 1.0) now = LightingSample(p,max(litScene[p].rgb,0.0),z);
-    currentLighting[p] = now;
+    const float2 now = StoreShadowLighting(p,z);
     [branch] if (!WritesPreparedMotion(true,features)) return;
     const float2 mv = velocity[p];
     float2 corrected = mv;
