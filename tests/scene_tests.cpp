@@ -2341,6 +2341,33 @@ TEST(upscale_mask_limits_preserve_reactivity_and_composition_independently)
                     }
 }
 
+TEST(upscale_motion_dilation_requires_support_at_the_nearest_depth)
+{
+    using namespace UpscaleInput;
+    constexpr float z = 0.99f;
+    const auto gather = [](float receiver, const std::array<float,4>& taps)
+    {
+        ForegroundDepths depths{receiver,receiver};
+        for (float tap : taps)
+            if (InputForeground(tap,receiver,InputDepthTolerance(receiver)))
+                depths = AddForegroundDepth(depths,tap);
+        return depths;
+    };
+    const auto single = gather(z,{0.f,0.f,0.94f,1.f});
+    CHECK(single.closest < z && !ForegroundSupported(single,z));
+    CHECK(!ReflectionMotionCandidate(single.closest < z,false,true));
+    // The pair of farther pixels cannot confirm the nearest isolated one.
+    std::array<float,4> crossing{0.f,0.8f,0.94f,0.941f};
+    do
+    {
+        const auto depths = gather(z,crossing);
+        CHECK(depths.closest == 0.8f && depths.second == 0.94f);
+        CHECK(!ForegroundSupported(depths,z));
+    } while (std::next_permutation(crossing.begin(),crossing.end()));
+    CHECK(ForegroundSupported(gather(z,{0.94f,0.941f,0.f,1.f}),z));
+    CHECK(ForegroundSupported(gather(1.f,{0.f,0.f,0.999f,0.999f}),1.f));
+}
+
 TEST(upscale_thin_foreground_counts_only_visible_neighbours)
 {
     using UpscaleInput::ThinForeground;

@@ -65,6 +65,26 @@ INPUT_SHARED bool InputForeground(float candidate, float depth, float tolerance)
     return candidate > 0.0f && candidate < depth-tolerance;
 }
 
+// Start both depths at the receiver. Two foreground votes must support
+// the nearest layer, even when a thinner object crosses a wider one.
+struct ForegroundDepths
+{
+    float closest, second;
+};
+
+INPUT_SHARED ForegroundDepths AddForegroundDepth(ForegroundDepths depths, float candidate)
+{
+    const float farther = candidate < depths.closest ? depths.closest : candidate;
+    depths.second = farther < depths.second ? farther : depths.second;
+    depths.closest = candidate < depths.closest ? candidate : depths.closest;
+    return depths;
+}
+
+INPUT_SHARED bool ForegroundSupported(ForegroundDepths depths, float receiver)
+{
+    return depths.second < receiver && depths.second - depths.closest <= InputDepthTolerance(depths.closest);
+}
+
 // A strict majority of the neighbours that exist in the active rectangle.
 // The interior requires five votes, a straight edge three and a corner two.
 INPUT_SHARED bool ThinForeground(INPUT_UINT farther, INPUT_UINT x, INPUT_UINT y, INPUT_UINT width, INPUT_UINT height)
@@ -126,14 +146,14 @@ INPUT_SHARED bool InputBorrowInside(float x, float y, int dx, int dy, MotionWind
 
 // A slight depth slope across the receiver is not a silhouette. Protect
 // actual foreground edges, thin objects and transparent receivers.
-INPUT_SHARED bool ReflectionMotionCandidate(int nearCount, bool thin, bool receiverInside)
+INPUT_SHARED bool ReflectionMotionCandidate(bool foreground, bool thin, bool receiverInside)
 {
-    return !nearCount && !thin && receiverInside;
+    return !foreground && !thin && receiverInside;
 }
 
-INPUT_SHARED bool AllowReflectionMotion(int nearCount, bool thin, float alpha, bool receiverInside)
+INPUT_SHARED bool AllowReflectionMotion(bool foreground, bool thin, float alpha, bool receiverInside)
 {
-    return ReflectionMotionCandidate(nearCount, thin, receiverInside) && alpha < 0.1f;
+    return ReflectionMotionCandidate(foreground, thin, receiverInside) && alpha < 0.1f;
 }
 
 // The local edge can only lower this bound. Reject a bad tracked

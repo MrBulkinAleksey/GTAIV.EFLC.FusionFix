@@ -82,13 +82,12 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const int2 p = int2(id.xy);
     const int centre = int(lane / 8u) * 10 + int(lane % 8u) + 11;
     const float z = tileDepth[centre];
-    float closest = z;
+    ForegroundDepths layers = {z,z};
     int2 source = p;
     float alpha = 0.0;
     if (gatherAlpha) alpha = tileTransparency[centre];
     float neighbourAlpha = 0.0;
     const float tolerance = InputDepthTolerance(z);
-    int nearCount = 0;
     uint farCount = 0u;
     [unroll]
     for (int i = 0; i < 9; ++i)
@@ -99,12 +98,8 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const float candidate = tileDepth[index];
         if (InputForeground(candidate,z,tolerance))
         {
-            ++nearCount;
-            if (candidate < closest)
-            {
-                source = p + offset;
-                closest = candidate;
-            }
+            if (candidate < layers.closest) source = p + offset;
+            layers = AddForegroundDepth(layers,candidate);
         }
         if (candidate > z + tolerance) ++farCount;
         if (gatherAlpha) neighbourAlpha = max(neighbourAlpha, tileTransparency[index]);
@@ -123,9 +118,10 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float reactive = validMotion ? alpha : 1.0;
     // Keep a wire's own motion even where a second silhouette crosses it.
     const bool thin = ThinForeground(farCount,id.x,id.y,renderSize.x,renderSize.y);
-    const bool dilate = nearCount >= 2 && !thin && (receiverInside || !finiteMotion);
+    const bool hasForeground = layers.closest < z;
+    const bool dilate = ForegroundSupported(layers,z) && !thin && (receiverInside || !finiteMotion);
     const float edgeLimit = ForegroundMaskLimit(thin);
-    const bool maskEdge = masks && nearCount > 0 && reactive < edgeLimit;
+    const bool maskEdge = masks && hasForeground && reactive < edgeLimit;
     [branch] if (dilate || maskEdge)
     {
         const float2 foreground = velocity[source];
@@ -150,7 +146,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // needs transparency for eligible pixels with a usable reflected hit.
     float4 hit = 0.0;
     const bool needMasks = masks && ReflectionCanRaiseMasks(1.0, reactive, coverage);
-    bool mixReflection = AllowReflectionMotion(nearCount, thin, alpha, receiverInside);
+    bool mixReflection = AllowReflectionMotion(hasForeground, thin, alpha, receiverInside);
     [branch] if (reflected && (needMasks || mixReflection))
         hit = reflection[p];
     const bool validHit = hit.w > 0.0 && all(isfinite(hit));
@@ -161,7 +157,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const float2 oldHit = centrePx + hit.xy * float2(renderSize);
         mixReflection = MotionWithinViewport(hit.x, hit.y) && MotionVisible(oldHit.x, oldHit.y, motionWindow);
         [branch] if (mixReflection && !masks && (features & InputTransparency))
-            mixReflection = AllowReflectionMotion(nearCount, thin, InputAlpha(p), receiverInside);
+            mixReflection = AllowReflectionMotion(hasForeground, thin, InputAlpha(p), receiverInside);
     }
     const float hitConfidence = saturate(hit.w);
     const bool maskReflection = masks && ReflectionCanRaiseMasks(hitConfidence, reactive, coverage);
