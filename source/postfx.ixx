@@ -117,14 +117,19 @@ private:
         }
     }
 
-    static void ReleaseTarget(rage::grcRenderTargetPC*& texture, IDirect3DSurface9*& surface)
+    static void ReleaseTarget(rage::grcRenderTargetPC*& texture)
     {
-        SAFE_RELEASE(surface);
         if (texture)
         {
             texture->Destroy();
             texture = nullptr;
         }
+    }
+
+    static void ReleaseTarget(rage::grcRenderTargetPC*& texture, IDirect3DSurface9*& surface)
+    {
+        SAFE_RELEASE(surface);
+        ReleaseTarget(texture);
     }
 
     // These maps are in world directions or use the game's own reflection
@@ -171,15 +176,16 @@ private:
         }
     }
 
-    // SSR, contact shadow and debug targets are D3DPOOL_DEFAULT, and the SSR effect keeps a
-    // reference to every texture set on it. Reset fails while any of that is still held, so
-    // this runs on device loss, before Reset, and again ahead of recreating them.
+    // D3DX holds references to its texture parameters after End. Both
+    // effects sample scene targets that are replaced on an FSR resize.
     static void ReleaseScreenSpaceTargets()
     {
-        if (PostFxResources.bRTGlassBound)
+        auto& R = PostFxResources;
+        if (R.bRTGlassBound)
             UnbindGlassReflections();
-        if (auto effect = PostFxResources.SSREffect)
+        for (auto* effect : { R.SSREffect, R.AOEffect })
         {
+            if (!effect) continue;
             D3DXEFFECT_DESC effectDesc = {};
             if (SUCCEEDED(effect->GetDesc(&effectDesc)))
             {
@@ -200,168 +206,68 @@ private:
             SetTextureBoth(pDevice, 9, nullptr);
             SetTextureBoth(pDevice, 11, nullptr);
         }
-        PostFxResources.bGIBound = false;
-        PostFxResources.bMaterialIdBound = false;
-        SAFE_RELEASE(PostFxResources.SSRSurf);
-        if (PostFxResources.SSRTex)
-        {
-            PostFxResources.SSRTex->Destroy();
-            PostFxResources.SSRTex = nullptr;
-        }
-        SAFE_RELEASE(PostFxResources.vehicleGlassSurf);
-        SAFE_RELEASE(PostFxResources.vehicleGlassTex);
-        PostFxResources.vehicleGlassFrame = 0;
-        SAFE_RELEASE(PostFxResources.SSRHistorySurf);
-        if (PostFxResources.SSRHistoryTex)
-        {
-            PostFxResources.SSRHistoryTex->Destroy();
-            PostFxResources.SSRHistoryTex = nullptr;
-        }
-        SAFE_RELEASE(PostFxResources.RTReflectionSurf);
-        if (PostFxResources.RTReflectionTex)
-        {
-            PostFxResources.RTReflectionTex->Destroy();
-            PostFxResources.RTReflectionTex = nullptr;
-        }
-        PostFxResources.bRTReflectionValid = false;
-        PostFxResources.nRTReflectionFrame = 0;
-        if (PostFxResources.RTGlassReflectionTex)
-        {
-            PostFxResources.RTGlassReflectionTex->Destroy();
-            PostFxResources.RTGlassReflectionTex = nullptr;
-        }
-        PostFxResources.nRTGlassReflectionFrame = 0;
-        SAFE_RELEASE(PostFxResources.SSRDenoisedSurf);
-        if (PostFxResources.SSRDenoisedTex)
-        {
-            PostFxResources.SSRDenoisedTex->Destroy();
-            PostFxResources.SSRDenoisedTex = nullptr;
-        }
-        PostFxResources.bSSRDenoised = false;
-        SAFE_RELEASE(PostFxResources.SSRHalfSurf);
-        SAFE_RELEASE(PostFxResources.SSRHalfDenoisedSurf);
-        SAFE_RELEASE(PostFxResources.SSRMarchDepthSurf);
-        for (int i = 0; i < 2; ++i)
-        {
-            SAFE_RELEASE(PostFxResources.SSRTraceSurf[i]);
-            SAFE_RELEASE(PostFxResources.SSRFallbackSurf[i]);
-            SAFE_RELEASE(PostFxResources.SSRSpreadSurf[i]);
-            SAFE_RELEASE(PostFxResources.SSRHitDistSurf[i]);
-        }
-        for (auto* rt : { &PostFxResources.SSRHalfTex, &PostFxResources.SSRHalfDenoisedTex, &PostFxResources.SSRTraceTex[0],
-                          &PostFxResources.SSRTraceTex[1], &PostFxResources.SSRFallbackTex[0], &PostFxResources.SSRFallbackTex[1],
-                          &PostFxResources.SSRSpreadTex[0], &PostFxResources.SSRSpreadTex[1], &PostFxResources.SSRHitDistTex[0],
-                          &PostFxResources.SSRHitDistTex[1], &PostFxResources.SSRMarchDepthTex })
-        {
-            if (*rt)
-            {
-                (*rt)->Destroy();
-                *rt = nullptr;
-            }
-        }
-        PostFxResources.SSRResult = nullptr;
-        for (int i = 0; i < 2; ++i)
-        {
-            SAFE_RELEASE(PostFxResources.AOAccumSurf[i]);
-            if (PostFxResources.AOAccumTex[i])
-            {
-                PostFxResources.AOAccumTex[i]->Destroy();
-                PostFxResources.AOAccumTex[i] = nullptr;
-            }
-        }
-        PostFxResources.nAOAccumFrame = 0;
-        for (auto* rt : { &PostFxResources.ContactRawTex, &PostFxResources.ContactRawHalfTex, &PostFxResources.ContactTex,
-                          &PostFxResources.ContactAccumTex[0], &PostFxResources.ContactAccumTex[1] })
-        {
-            if (*rt)
-            {
-                (*rt)->Destroy();
-                *rt = nullptr;
-            }
-        }
-        SAFE_RELEASE(PostFxResources.ContactRawSurf);
-        SAFE_RELEASE(PostFxResources.ContactRawHalfSurf);
-        SAFE_RELEASE(PostFxResources.ContactSurf);
-        SAFE_RELEASE(PostFxResources.ContactAccumSurf[0]);
-        SAFE_RELEASE(PostFxResources.ContactAccumSurf[1]);
-        PostFxResources.ContactResult = nullptr;
-        PostFxResources.nContactAccumFrame = 0;
-        PostFxResources.bContactValid = false;
-        PostFxResources.bGlassFrameValid = false;
-        SAFE_RELEASE(PostFxResources.SSRDebugSurf);
-        if (PostFxResources.SSRDebugTex)
-        {
-            PostFxResources.SSRDebugTex->Destroy();
-            PostFxResources.SSRDebugTex = nullptr;
-        }
+        R.bGIBound = R.bMaterialIdBound = false;
+        SAFE_RELEASE(R.vehicleGlassSurf);
+        SAFE_RELEASE(R.vehicleGlassTex);
+        R.vehicleGlassFrame = 0;
+        ReleaseTarget(R.RTReflectionTex, R.RTReflectionSurf);
+        ReleaseTarget(R.RTGlassReflectionTex);
+        R.nRTReflectionFrame = R.nRTGlassReflectionFrame = 0;
+        R.bRTReflectionValid = R.bGlassFrameValid = false;
+
+        ReleaseTarget(R.SSRTex, R.SSRSurf);
+        ReleaseTarget(R.SSRHistoryTex, R.SSRHistorySurf);
+        ReleaseTarget(R.SSRDenoisedTex, R.SSRDenoisedSurf);
+        ReleaseTarget(R.SSRHalfTex, R.SSRHalfSurf);
+        ReleaseTarget(R.SSRHalfDenoisedTex, R.SSRHalfDenoisedSurf);
+        ReleaseTarget(R.SSRMarchDepthTex, R.SSRMarchDepthSurf);
+        ReleaseTarget(R.SSRDebugTex, R.SSRDebugSurf);
         for (int half = 0; half < 2; ++half)
+        {
+            ReleaseTarget(R.SSRTraceTex[half], R.SSRTraceSurf[half]);
+            ReleaseTarget(R.SSRFallbackTex[half], R.SSRFallbackSurf[half]);
+            ReleaseTarget(R.SSRSpreadTex[half], R.SSRSpreadSurf[half]);
+            ReleaseTarget(R.SSRHitDistTex[half], R.SSRHitDistSurf[half]);
             for (int i = 0; i < 2; ++i)
-            {
-                SAFE_RELEASE(PostFxResources.SSRAccumSurf[half][i]);
-                if (PostFxResources.SSRAccumTex[half][i])
-                {
-                    PostFxResources.SSRAccumTex[half][i]->Destroy();
-                    PostFxResources.SSRAccumTex[half][i] = nullptr;
-                }
-            }
-        PostFxResources.nSSRAccumFrame = 0;
-        for (auto* rt : { &PostFxResources.GIRawTex, &PostFxResources.GIDenoisedTex, &PostFxResources.GIAccumTex[0], &PostFxResources.GIAccumTex[1], &PostFxResources.GIFullTex })
-        {
-            if (*rt)
-            {
-                (*rt)->Destroy();
-                *rt = nullptr;
-            }
+                ReleaseTarget(R.SSRAccumTex[half][i], R.SSRAccumSurf[half][i]);
         }
-        SAFE_RELEASE(PostFxResources.GIRawSurf);
-        SAFE_RELEASE(PostFxResources.GIDenoisedSurf);
-        SAFE_RELEASE(PostFxResources.GIAccumSurf[0]);
-        SAFE_RELEASE(PostFxResources.GIAccumSurf[1]);
-        SAFE_RELEASE(PostFxResources.GIFullSurf);
-        PostFxResources.GIResult = nullptr;
-        PostFxResources.nGIResultFrame = 0;
-        SAFE_RELEASE(PostFxResources.SceneDepthSurf);
-        if (PostFxResources.SceneDepthTex)
-        {
-            PostFxResources.SceneDepthTex->Destroy();
-            PostFxResources.SceneDepthTex = nullptr;
-        }
-        PostFxResources.nSceneDepthFrame = 0;
-        for (int i = 0; i < 3; ++i)
-        {
-            SAFE_RELEASE(PostFxResources.CloudSurf[i]);
-            if (PostFxResources.CloudTex[i])
-            {
-                PostFxResources.CloudTex[i]->Destroy();
-                PostFxResources.CloudTex[i] = nullptr;
-            }
-        }
-        PostFxResources.nCloudAccumFrame = 0;
+        R.SSRResult = nullptr;
+        R.nSSRAccumFrame = R.nSSRHistoryFrame = 0;
+        R.bSSRTraceHalfValid = R.bSSRValidThisFrame = R.bSSRHistoryThisFrame = false;
+        R.bSSRDenoised = R.bSSRDebugValid = R.bSSRReprojValid = false;
+
+        for (auto*& surface : R.AOCamDepthSurf)
+            SAFE_RELEASE(surface);
+        ReleaseTarget(R.AOCamDepthTex);
+        ReleaseTarget(R.AOTex, R.AOSurf);
+        ReleaseTarget(R.AOBlurTex, R.AOBlurSurf);
+        ReleaseTarget(R.SceneDepthTex, R.SceneDepthSurf);
+        R.nAOAccumFrame = R.nAOAppliedFrame = 0;
+        R.nSceneDepthFrame = R.nPreAlphaDepthFrame = 0;
+
+        ReleaseTarget(R.ContactRawTex, R.ContactRawSurf);
+        ReleaseTarget(R.ContactRawHalfTex, R.ContactRawHalfSurf);
+        ReleaseTarget(R.ContactTex, R.ContactSurf);
+        R.ContactResult = nullptr;
+        R.nContactAccumFrame = 0;
+        R.bContactValid = false;
+        ReleaseTarget(R.GIRawTex, R.GIRawSurf);
+        ReleaseTarget(R.GIDenoisedTex, R.GIDenoisedSurf);
+        ReleaseTarget(R.GIFullTex, R.GIFullSurf);
+        R.GIResult = nullptr;
+        R.nGIAccumFrame = R.nGIResultFrame = 0;
+
         for (int i = 0; i < 2; ++i)
         {
-            SAFE_RELEASE(PostFxResources.CloudMarchSurf[i]);
-            if (PostFxResources.CloudMarchTex[i])
-            {
-                PostFxResources.CloudMarchTex[i]->Destroy();
-                PostFxResources.CloudMarchTex[i] = nullptr;
-            }
+            ReleaseTarget(R.AOAccumTex[i], R.AOAccumSurf[i]);
+            ReleaseTarget(R.ContactAccumTex[i], R.ContactAccumSurf[i]);
+            ReleaseTarget(R.GIAccumTex[i], R.GIAccumSurf[i]);
+            ReleaseTarget(R.CloudMarchTex[i], R.CloudMarchSurf[i]);
+            ReleaseTarget(R.SkinLightTex[i], R.SkinLightSurf[i]);
         }
-        for (int i = 0; i < 2; ++i)
-        {
-            SAFE_RELEASE(PostFxResources.SkinLightSurf[i]);
-            if (PostFxResources.SkinLightTex[i])
-            {
-                PostFxResources.SkinLightTex[i]->Destroy();
-                PostFxResources.SkinLightTex[i] = nullptr;
-            }
-        }
-        PostFxResources.nGIAccumFrame = 0;
-        PostFxResources.bSSRDebugValid = false;
-        PostFxResources.bSSRTraceHalfValid = false;
-        PostFxResources.bSSRValidThisFrame = false;
-        PostFxResources.nSSRHistoryFrame = 0;
-        PostFxResources.nPreAlphaDepthFrame = 0;
-        PostFxResources.bSSRReprojValid = false;
+        for (size_t i = 0; i < std::size(R.CloudTex); ++i)
+            ReleaseTarget(R.CloudTex[i], R.CloudSurf[i]);
+        R.nCloudAccumFrame = 0;
     }
 
     // From OnDeviceLost until OnDeviceReset has made the targets again. The game resets the device on the main thread
@@ -427,27 +333,6 @@ private:
         PostFxResources.ReleaseHiZ();
         PostFxResources.ReleaseWetCopies();
         ReleaseProfiler();
-
-        for (auto*& surface : PostFxResources.AOCamDepthSurf)
-            SAFE_RELEASE(surface);
-        SAFE_RELEASE(PostFxResources.AOSurf);
-        SAFE_RELEASE(PostFxResources.AOBlurSurf);
-
-        if (PostFxResources.AOCamDepthTex)
-        {
-            PostFxResources.AOCamDepthTex->Destroy();
-            PostFxResources.AOCamDepthTex = nullptr;
-        }
-        if (PostFxResources.AOTex)
-        {
-            PostFxResources.AOTex->Destroy();
-            PostFxResources.AOTex = nullptr;
-        }
-        if (PostFxResources.AOBlurTex)
-        {
-            PostFxResources.AOBlurTex->Destroy();
-            PostFxResources.AOBlurTex = nullptr;
-        }
     }
 
     // The G-buffer targets, looked up by name once a frame (lighting phase, fog pass) and not only at a
@@ -536,26 +421,6 @@ private:
 
     static void CreateScreenSpaceTargets(int32_t width, int32_t height)
     {
-        for (auto*& surface : PostFxResources.AOCamDepthSurf)
-            SAFE_RELEASE(surface);
-        SAFE_RELEASE(PostFxResources.AOSurf);
-        SAFE_RELEASE(PostFxResources.AOBlurSurf);
-
-        if (PostFxResources.AOCamDepthTex)
-        {
-            PostFxResources.AOCamDepthTex->Destroy();
-            PostFxResources.AOCamDepthTex = nullptr;
-        }
-        if (PostFxResources.AOTex)
-        {
-            PostFxResources.AOTex->Destroy();
-            PostFxResources.AOTex = nullptr;
-        }
-        if (PostFxResources.AOBlurTex)
-        {
-            PostFxResources.AOBlurTex->Destroy();
-            PostFxResources.AOBlurTex = nullptr;
-        }
         ReleaseScreenSpaceTargets();
 
         auto pDevice = rage::grcDevice::GetD3DDevice();
@@ -687,20 +552,11 @@ private:
 
             PostFxResources.SSRDebugTex = rage::CreateEmptyRenderTarget("SSRDebugTex", width, height, 64, aoDesc, PostFxResources.SSRDebugSurf);
 
-            IDirect3DSurface9* oldRT = nullptr;
-            pDevice->GetRenderTarget(0, &oldRT);
-            for (auto* surf : { PostFxResources.SSRSurf, PostFxResources.SSRHistorySurf })
-            {
-                if (!surf)
-                    continue;
-                pDevice->SetRenderTarget(0, surf);
-                pDevice->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(0, 0, 0, 0), 1.0f, 0);
-            }
-            if (oldRT)
-            {
-                pDevice->SetRenderTarget(0, oldRT);
-                oldRT->Release();
-            }
+            // Clear only the new surfaces. A device Clear would also hit
+            // any other bound colour targets and reset the game viewport.
+            if (pDevice)
+                for (auto* surf : { PostFxResources.SSRSurf, PostFxResources.SSRHistorySurf })
+                    if (surf) RealDevice(pDevice)->ColorFill(surf, nullptr, 0);
         }
 
         auto& R = PostFxResources;
