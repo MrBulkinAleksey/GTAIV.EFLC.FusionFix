@@ -222,6 +222,20 @@ static DXR_SHARED const DXR_UINT SirenTag = 2047u; // never reuse a previous fla
 static DXR_SHARED const DXR_UINT FirstBandTag = 1025u;
 static DXR_SHARED const DXR_UINT FirstLampTag = FirstBandTag + 16u * 32u;
 
+// A sprite with negligible coverage and negligible light must not turn
+// a native sky miss into a finite, history-rejecting reflection hit.
+DXR_SHARED bool InvisibleSkyLayer(float distanceHit, float transmission, float peak)
+{
+    return distanceHit < 0.f && transmission >= 1.f - 1.f / 255.f && peak < 1.f / 1024.f;
+}
+
+// The open sky already includes scattering along the view ray. Only
+// the covered part of a sprite needs air up to its finite endpoint.
+DXR_SHARED float SkyLayerScatter(float transmission, bool openSky)
+{
+    return openSky ? 1.f - transmission : 1.f;
+}
+
 // Only a fully opaque source in front replaces the surface motion.
 // A controlled emitter may also sit behind its own moving housing.
 DXR_SHARED bool EmissionHidesSurface(float source, float distanceHit, float transmission)

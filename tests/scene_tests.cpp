@@ -2009,6 +2009,21 @@ TEST(dxr_motion_ignores_jitter_when_selecting_rays_and_weighting_history)
     CHECK(MotionFromRaster(2.f - shift, 0.9375f, 0.0625f) == 2.f);
 }
 
+TEST(transparent_sky_sprites_do_not_replace_the_background_or_double_fog)
+{
+    using DxrReflections::InvisibleSkyLayer;
+    using DxrReflections::SkyLayerScatter;
+    CHECK(InvisibleSkyLayer(-1.f,1.f,0.f));
+    CHECK(InvisibleSkyLayer(-1.f,0.999f,0.0001f));
+    CHECK(!InvisibleSkyLayer(-1.f,1.f,0.01f)); // additive light
+    CHECK(!InvisibleSkyLayer(-1.f,0.95f,0.f)); // dark smoke
+    CHECK(!InvisibleSkyLayer(5.f,1.f,0.f));
+    CHECK(SkyLayerScatter(1.f,true) == 0.f);
+    CHECK(SkyLayerScatter(0.75f,true) == 0.25f);
+    CHECK(SkyLayerScatter(0.f,true) == 1.f);
+    CHECK(SkyLayerScatter(1.f,false) == 1.f);
+}
+
 TEST(only_opaque_foreground_emission_replaces_surface_motion)
 {
     using DxrReflections::EmissionHidesSurface;

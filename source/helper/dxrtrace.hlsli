@@ -692,7 +692,13 @@ void FinishReflection(ReflectionJob job)
         }
         // A hidden ticker or vehicle must not replace the visible source's
         // tag or suppress its static reflection motion for the upscaler.
+        if (emissionDistance >= 0.0 && InvisibleSkyLayer(hitDist,emission.a,RadiancePeak(emission.rgb)))
+        {
+            emissionDistance = -1.0;
+            dynamicEmission = 0u;
+        }
         const bool combineEmission = (!debugView || debugView == 6u) && emissionDistance >= 0.0;
+        const bool openSky = combineEmission && hitDist < 0.0 && emission.a > 0.0;
         if (combineEmission && EmissionHidesSurface(emissionDistance,hitDist,emission.a))
             movingHit = false;
         else if (solid && (hit.ticker || hit.emissionChanged) && dynamicEmission != SirenTag)
@@ -714,7 +720,14 @@ void FinishReflection(ReflectionJob job)
             if (hitDist < 0.0)
             {
                 hitDist = emissionDistance;
-                [branch] if (emission.a > 0.0) radiance = SkyRadiance(ray.Direction);
+                // Keep the captured sky (including lamp glow) behind
+                // translucent exhaust. A facade in the map cannot stand
+                // in for sky, even when only one bilinear tap hits it.
+                [branch] if (emission.a > 0.0)
+                {
+                    float3 sky;
+                    radiance = EnvironmentSky(ray.Direction,sky) ? sky : SkyRadiance(ray.Direction);
+                }
             }
             if (emission.a <= 0.001 && emissionDistance < hitDist)
             {
@@ -751,7 +764,7 @@ void FinishReflection(ReflectionJob job)
                 [branch] if (weight > PaneBounceMin)
                 {
                     float3 reflected = VehiclePaneRadiance(ray, pane, eye) * weight;
-                    radiance += reflected;
+                    foregroundEmission += reflected;
                     sharp += reflected;
                 }
                 if (hitDist < 0.0 || weight > PaneMotionMin)
@@ -762,10 +775,12 @@ void FinishReflection(ReflectionJob job)
                 movingHit = true;
             }
             else radiance *= through;
-            radiance += foregroundEmission;
         }
-        float4 air = ReflectedAir(ray, hitDist);
-        radiance = radiance * air.a + air.rgb;
+        const float scatter = SkyLayerScatter(emission.a,openSky);
+        float4 air = ReflectedAir(ray, hitDist, scatter == 0.0);
+        // Keep extinction on the foreground even for additive glows.
+        // On open sky the transmitted background already includes air.
+        radiance = radiance * (openSky ? 1.0 : air.a) + foregroundEmission * air.a + air.rgb * scatter;
         sharp *= air.a;
         // Keep the deterministic lobe separate from stochastic lighting.
         // Reconstruct checker holes per layer, then filter only the residual.
