@@ -788,6 +788,12 @@ namespace
         uint16_t width, height;
         uint32_t format;
 
+        uint32_t Dimensions() const { return uint32_t(width) | (uint32_t(height) << 16); }
+        bool Matches(const Connection::TextureSlot& slot) const
+        {
+            return Dimensions() == slot.dimensions && format == slot.format;
+        }
+
         bool Valid() const
         {
             return width >= 4 && height >= 4 && width <= 4096 && height <= 4096 && IsSupportedTexFormat(format);
@@ -911,6 +917,7 @@ namespace
         if (isDxt1 || isDxt35)
         {
             const uint32_t blockBytes = isDxt1 ? 8u : 16u;
+            if (pitch < ((width+3u)/4u)*blockBytes) return false;
             const uint32_t colorOffset = isDxt1 ? 0u : 8u;
             // Native lens atlases typically shrink from 256 to 128 or 64.
             // These integral footprints never cross a compressed block.
@@ -964,6 +971,7 @@ namespace
             }
             return true;
         }
+        if ((format != FmtA8R8G8B8 && format != FmtX8R8G8B8) || pitch < width*4u) return false;
         for (uint32_t y = 0; y < outH; ++y)
         {
             const uint32_t sy = (y * height) / outH;
@@ -1129,29 +1137,15 @@ namespace
         }
     }
 
-    uint32_t SafeGetD3DFormat(IDirect3DTexture9* d3dTex)
-    {
-        if (!d3dTex) return 0;
-        __try
-        {
-            D3DSURFACE_DESC desc{};
-            if (d3dTex->GetType() == D3DRTYPE_TEXTURE && SUCCEEDED(d3dTex->GetLevelDesc(0, &desc)))
-                return static_cast<uint32_t>(desc.Format);
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER) {}
-        return 0;
-    }
-
     // A stream-in can reuse the resource and pixel addresses. Sample the CPU
     // backing only, never lock a GPU texture just to test for changes.
-    uint32_t Signature(const TextureKey& key)
+    uint32_t Signature(const TextureKey& key, const TextureHeader& header)
     {
-        if (key.display || !key.texture) return static_cast<uint32_t>(key.d3d ^ (uint64_t(key.d3d) >> 32));
-        const auto size = Read<uint32_t>(key.texture + 0x1c);
-        const auto format = Read<uint32_t>(key.texture + 0x20);
-        uint32_t hash = size * 16777619u ^ format;
-        const uint32_t w = size & 65535, h = size >> 16;
-        if (!key.pixels || !w || !h || w > 16384 || h > 16384) return hash;
+        const uint32_t w = header.width, h = header.height, format = header.format;
+        uint32_t hash = header.Dimensions() * 16777619u ^ format;
+        // The key already includes the device pointer. A recycled address
+        // can still describe a new size or format, even without CPU pixels.
+        if (!key.pixels) return hash;
         const uint32_t words = (format == FmtDxt1 || format == FmtDxt3 || format == FmtDxt5)
             ? ((w+3)/4)*((h+3)/4)*(format == FmtDxt1 ? 2 : 4) : w*h;
         for (uint32_t i = 0; i < 7; ++i)
@@ -1205,14 +1199,11 @@ namespace
             {
                 const auto& key = it->first;
                 if (!key.texture || it->second.lastUsedSerial != tier.lastFull) continue;
-                if (key.display)
-                {
-                    if (DisplayHeader(key.texture).d3d!=key.d3d) return true;
-                    continue;
-                }
-                if (Read<uintptr_t>(key.texture + 0x48) != key.pixels || Read<uintptr_t>(key.texture + 0x18) != key.d3d)
-                    return true;
-                if (!link.failedTextures.contains(key) && Signature(key) != it->second.signature) return true;
+                const auto header = key.display ? DisplayHeader(key.texture) : Read<TextureHeader>(key.texture + 0x18);
+                if (!header.Valid() || header.d3d != key.d3d || !header.Matches(it->second)) return true;
+                if (key.display) continue;
+                if (Read<uintptr_t>(key.texture + 0x48) != key.pixels) return true;
+                if (!link.failedTextures.contains(key) && Signature(key,header) != it->second.signature) return true;
             }
         }
         return false;
@@ -1231,9 +1222,10 @@ namespace
         bool largeDecoded = false;
     };
 
-    uint32_t PublishTextureTier(const TextureKey& key, uint32_t width, uint32_t height, Protocol::TextureTier level,
+    uint32_t PublishTextureTier(const TextureKey& key, const TextureHeader& header, Protocol::TextureTier level,
         uint32_t serial, uint64_t now, TextureDecodeBudget& budget, size_t& bytes, bool refreshOnly = false)
     {
+        const uint32_t width = header.width, height = header.height, format = header.format;
         auto& tier = link.textures[uint32_t(level)];
         const uint32_t maxSlots = Protocol::TextureSlots(link.blasBudgetMiB, level);
         const uint32_t maxSide = Protocol::TextureSide(level);
@@ -1247,7 +1239,7 @@ namespace
                 if (slot.lastUsedSerial == serial) return slot.index;
                 slot.lastUsedSerial = serial;
                 tier.age.splice(tier.age.end(), tier.age, slot.age);
-                if (!slot.dirty && Signature(key) == slot.signature) return slot.index;
+                if (!slot.dirty && header.Matches(slot) && Signature(key,header) == slot.signature) return slot.index;
             }
             else if (!slot.dirty) return slot.index;
             recycle = found;
@@ -1278,15 +1270,10 @@ namespace
             link.failedTextures.erase(failed);
         }
 
-        uint32_t format = key.display ? FmtA8R8G8B8 : key.texture ? Read<uint32_t>(key.texture + 0x20) : 0u;
-        if (!format && key.d3d)
-            format = SafeGetD3DFormat(reinterpret_cast<IDirect3DTexture9*>(key.d3d));
-        if (!format) return previousSlot;
-
         // A refresh never removes a slot or changes full-packet membership.
         // In particular, keep the age iterator and write observer alive.
         const auto commit = [&](size_t size, bool fullRes) {
-            const uint32_t dimensions = width | (height << 16);
+            const uint32_t dimensions = header.Dimensions();
             if (updating)
             {
                 auto& slot = recycle->second;
@@ -1294,7 +1281,7 @@ namespace
                 link.textureBytes -= slot.bytes;
                 link.textureBytes += size;
                 slot.bytes = size;
-                slot.signature = Signature(key);
+                slot.signature = Signature(key,header);
                 slot.dimensions = dimensions;
                 slot.format = format;
                 slot.fullRes = fullRes;
@@ -1312,7 +1299,7 @@ namespace
                 tier.slots.erase(recycle);
             }
             const auto age = tier.age.insert(tier.age.end(),key);
-            tier.slots.emplace(key,Connection::TextureSlot{index,serial,size,age,Signature(key),dimensions,format,fullRes});
+            tier.slots.emplace(key,Connection::TextureSlot{index,serial,size,age,Signature(key,header),dimensions,format,fullRes});
             TextureWrites::Watch(key.d3d);
             link.textureBytes += size;
             return index;
@@ -1451,7 +1438,7 @@ namespace
         uint32_t highest = Protocol::TextureTierCount - 1;
         while (highest && (std::max)(width, height) <= Protocol::TextureSide(Tier(highest - 1))) --highest;
         const uint32_t required = (std::min)(highest, uint32_t(target));
-        const uint32_t dimensions = width | (height << 16);
+        const uint32_t dimensions = header.Dimensions();
         size_t bucket = 0;
         if (budget.reuse)
         {
@@ -1476,7 +1463,7 @@ namespace
             if (found != tier.slots.end() && found->second.fullRes)
             {
                 auto& slot = found->second;
-                if (slot.lastUsedSerial == serial || (!slot.dirty && Signature(key) == slot.signature))
+                if (slot.lastUsedSerial == serial || (!slot.dirty && header.Matches(slot) && Signature(key,header) == slot.signature))
                 {
                     if (slot.lastUsedSerial != serial)
                     {
@@ -1502,7 +1489,7 @@ namespace
                     slot = found->second.index;
             }
             else
-                slot = PublishTextureTier(key, width, height, Tier(i), serial, now, budget, bytes);
+                slot = PublishTextureTier(key, header, Tier(i), serial, now, budget, bytes);
             if (!slot) continue;
             // Do not cache a fallback after a failed higher-detail request.
             if (budget.reuse && i >= required)
@@ -4832,16 +4819,10 @@ namespace
     {
         uint32_t frame;
         Protocol::Billboard effect{};
-        uintptr_t d3dTex;
-        uint32_t texW, texH;
+        TextureHeader texture{};
         std::shared_ptr<IDirect3DBaseTexture9> textureRef;
     };
-    struct PendingBillboardTex
-    {
-        uintptr_t d3d = 0;
-        uint32_t width = 0, height = 0;
-    };
-    std::array<PendingBillboardTex, Protocol::MaxBillboards> pendingBillboardTex{};
+    std::array<TextureHeader, Protocol::MaxBillboards> pendingBillboardTex{};
     std::vector<CapturedSprite> spriteDraws;
     uint32_t capturedSpriteCount = 0;
 
@@ -4850,7 +4831,7 @@ namespace
         return id==2536 || id==2537 || id==2538 || id==2540 || id==2541;
     }
 
-    struct EffectBinding : PendingBillboardTex
+    struct EffectBinding : TextureHeader
     {
         std::shared_ptr<IDirect3DBaseTexture9> owner;
     };
@@ -4858,8 +4839,7 @@ namespace
     EffectBinding EffectTexture(IDirect3DDevice9* real)
     {
         if (!real) return {};
-        uintptr_t boundD3D = 0;
-        uint32_t boundW = 0, boundH = 0;
+        TextureHeader header{};
         std::shared_ptr<IDirect3DBaseTexture9> textureRef;
         IDirect3DBaseTexture9* baseTex = nullptr;
         if (SUCCEEDED(real->GetTexture(0, &baseTex)) && baseTex)
@@ -4870,33 +4850,37 @@ namespace
                 D3DSURFACE_DESC td{};
                 if (SUCCEEDED(tex2d->GetLevelDesc(0, &td)) &&
                     (td.Pool == D3DPOOL_MANAGED || td.Pool == D3DPOOL_SYSTEMMEM) &&
-                    td.Width >= 8 && td.Height >= 8 && td.Width <= 4096 && td.Height <= 4096)
+                    td.Width >= 8 && td.Height >= 8 && td.Width <= 4096 && td.Height <= 4096 &&
+                    IsSupportedTexFormat(td.Format))
                 {
                     TextureWrites::Identify(tex2d);
-                    boundD3D = reinterpret_cast<uintptr_t>(tex2d);
-                    boundW = td.Width;
-                    boundH = td.Height;
+                    header = {uint32_t(reinterpret_cast<uintptr_t>(tex2d)),uint16_t(td.Width),
+                        uint16_t(td.Height),uint32_t(td.Format)};
                 }
             }
-            if (boundD3D) textureRef.reset(baseTex,[](auto* tex){ tex->Release(); });
+            if (header.d3d) textureRef.reset(baseTex,[](auto* tex){ tex->Release(); });
             else baseTex->Release();
         }
-        return {{boundD3D,boundW,boundH},std::move(textureRef)};
+        return {header,std::move(textureRef)};
     }
 
-    void BindEffectTexture(uint32_t idx, const PendingBillboardTex& binding, bool streaming)
+    void BindEffectTexture(uint32_t idx, const TextureHeader& binding)
     {
         pendingBillboardTex[idx] = binding;
         if (!binding.d3d) return;
         const auto& slots = link.textures[uint32_t(Protocol::TextureTier::Standard)].slots;
         const TextureKey key{0,binding.d3d,0,false};
         const auto found = slots.find(key);
-        if (found != slots.end()) link.shared->Billboards[idx].TextureSlot = found->second.index;
-        if (streaming && !link.failedTextures.contains(key))
+        if (found == slots.end()) return;
+        if (!binding.Matches(found->second))
         {
-            if (found == slots.end()) link.moreToSend = true;
-            else if (found->second.dirty) link.refreshEffects = true;
+            link.moreToSend = true;
+            return;
         }
+        link.shared->Billboards[idx].TextureSlot = found->second.index;
+        // A write can arrive while a sprite is off screen or after this
+        // packet has spent its decode budget. Retry when visible again.
+        if (found->second.dirty && !link.failedTextures.contains(key)) link.refreshEffects = true;
     }
 
     // Texture-only packets share the stable-membership path with pose refits.
@@ -4915,12 +4899,12 @@ namespace
             const auto& slot = it->second;
             const auto header = key.display ? DisplayHeader(key.texture) : Read<TextureHeader>(key.texture+0x18);
             if (!header.Valid() || header.d3d != key.d3d || (!key.display && Read<uintptr_t>(key.texture+0x48) != key.pixels) ||
-                (uint32_t(header.width) | (uint32_t(header.height)<<16)) != slot.dimensions || header.format != slot.format)
+                !header.Matches(slot))
             {
                 link.moreToSend = true;
                 return true;
             }
-            PublishTextureTier(key,header.width,header.height,work.level,tier.lastFull,now,budget,bytes,true);
+            PublishTextureTier(key,header,work.level,tier.lastFull,now,budget,bytes,true);
             return !slot.dirty || link.failedTextures.contains(key);
         });
         if (link.refreshEffects)
@@ -4938,7 +4922,7 @@ namespace
                 const TextureKey key{0,binding.d3d,0,false};
                 const auto it = tier.slots.find(key);
                 if (it == tier.slots.end() || it->second.index != index || !it->second.dirty) continue;
-                PublishTextureTier(key,binding.width,binding.height,level,tier.lastFull,now,budget,bytes,true);
+                PublishTextureTier(key,binding,level,tier.lastFull,now,budget,bytes,true);
             }
         }
         if (bytes)
@@ -5132,9 +5116,7 @@ namespace
             }
             if (!(b.Radius > 0.006f && b.Radius < 5.f)) continue;
             draw.frame = frame;
-            draw.d3dTex = binding.d3d;
-            draw.texW = binding.width;
-            draw.texH = binding.height;
+            draw.texture = binding;
             draw.textureRef = binding.owner;
             spriteDraws.push_back(std::move(draw));
         }
@@ -5191,7 +5173,7 @@ namespace
                 const uint32_t idx = billboardCount++;
                 auto& b = link.shared->Billboards[idx];
                 b = s;
-                BindEffectTexture(idx,{it->d3dTex,it->texW,it->texH},false);
+                BindEffectTexture(idx,it->texture);
             }
             if ((s.Flags & Protocol::BillboardFlags::Triangle) || fx.Particles >= 56 || distance2(s.Position,out.EyePosition) > 60.f*60.f) continue;
             bool duplicate = false;
@@ -8527,7 +8509,7 @@ namespace
                     else
                     {
                         const TextureKey key{mesh.diffuseParameter,header.d3d,0,false,true};
-                        diffuseSlot = PublishTextureTier(key,header.width,header.height,Protocol::TextureTier::Close,
+                        diffuseSlot = PublishTextureTier(key,header,Protocol::TextureTier::Close,
                             serial,now,decodeBudget,texBytes);
                         if (diffuseSlot && link.signs.size() < Protocol::MaxEmissiveDraws)
                         {
@@ -8829,7 +8811,7 @@ namespace
             if (pt.width < 8 || pt.height < 8) continue;
             const TextureKey bkey{ 0, pt.d3d, 0, false };
             shared.Billboards[bi].TextureSlot = PublishTextureTier(
-                bkey, pt.width, pt.height, Protocol::TextureTier::Standard, serial, now, decodeBudget, texBytes);
+                bkey, pt, Protocol::TextureTier::Standard, serial, now, decodeBudget, texBytes);
         }
         shared.GeometryBytes = static_cast<uint32_t>(bytes);
         shared.TextureBytes = static_cast<uint32_t>(texBytes);
