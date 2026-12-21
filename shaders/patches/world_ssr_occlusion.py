@@ -19,7 +19,7 @@ ROOT = Path(sys.argv[1]) / 'win32_30_nv8' / 'deferred_lighting'
 TAG = 'FusionFix world_ssr_occlusion.patch'
 SHADERS = [f'deferred_lightingPS{i}.asm' for i in (1, 2, 3, 4)]
 
-DEF = f'    def c192, 1, 0, 0.15, 0.125 // {TAG}: one, zero, vertical limit, highlight compression\n'
+DEF = f'    def c192, 1, 0, 0.15, 0.125 // {TAG}: one, zero, vertical limit, window Fresnel and highlight adjustment\n'
 
 
 def block(ao):
@@ -59,6 +59,9 @@ def patch(path):
     if not source:
         sys.exit(f'{path.name}: missing SSR blend')
     sky = source.group(1)
+    fresnel = 'r0.x' if sky == 'r2' else 'r1.x'
+    if not any(line.strip().startswith(f'mad {fresnel}, {fresnel}, c') for line in lines[:j]):
+        sys.exit(f'{path.name}: missing environment Fresnel')
     lines[j] = f"""\
       // --- {TAG}: only the sky map goes dark in tunnels
       mul {sky}.xyz, {sky}, c39.w
@@ -69,6 +72,9 @@ def patch(path):
     lines[j + 1] += f'''\
       // Square-root roll-off keeps bright sky and scene reflections distinct before direct sun.
       if_gt r26.y, c192.y
+        // Lower the facade Fresnel from 0.25 to 0.15625 head on, keeping unity at grazing.
+        mad r11.y, {fresnel}, c192.w, -c192.w
+        mad {fresnel}, r11.y, r26.y, {fresnel}
         max r11.x, {sky}.x, {sky}.y
         max r11.x, r11.x, {sky}.z
         mad r11.x, r11.x, c192.w, -c192.w

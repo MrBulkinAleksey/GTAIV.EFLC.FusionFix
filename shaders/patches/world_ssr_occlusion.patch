@@ -5,7 +5,7 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS1.asm b/win32_30_
      def c172, 0.125, 512, 0, 100000000 // FusionFix GGX lights: the reflectance head on, the gloss scale, the sun's distance squared
      def c173, 0.00100000005, 0.00130000005, 0.000699999975, 0.5 // FusionFix GGX lights: keeps the tangent of a surface facing the light from vanishing; a half
      def c180, 12.5, -2, 3, 0.5 // FusionFix GGX lights: one over the view angle's fade, the smoothstep's terms, a half
-+    def c192, 1, 0, 0.15, 0.125 // FusionFix world_ssr_occlusion.patch: one, zero, vertical limit, highlight compression
++    def c192, 1, 0, 0.15, 0.125 // FusionFix world_ssr_occlusion.patch: one, zero, vertical limit, window Fresnel and highlight adjustment
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      dcl_texcoord v0.xy
      dcl_texcoord1 v1
@@ -26,7 +26,7 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS1.asm b/win32_30_
        mov r18.x, r4.y // FusionFix specular sheen: the G-buffer gloss before it is decoded
        // --- FusionFix specular sheen (c197.x, SpecularSheen in postfx.ixx): materials with no specular map
        // --- (gta_default and its kind write specular 0, and gloss 258 / 1023 as world_no_specular_mark.patch
-@@ -635,13 +646,31 @@
+@@ -635,13 +646,34 @@
        texldl r10, r10, s3
 -      add r11.xyz, r10, -r3
 +      // --- FusionFix world_ssr_occlusion.patch: only the sky map goes dark in tunnels
@@ -37,6 +37,9 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS1.asm b/win32_30_
        mad r3.xyz, r11, r10.w, r3
 +      // Square-root roll-off keeps bright sky and scene reflections distinct before direct sun.
 +      if_gt r26.y, c192.y
++        // Lower the facade Fresnel from 0.25 to 0.15625 head on, keeping unity at grazing.
++        mad r11.y, r1.x, c192.w, -c192.w
++        mad r1.x, r11.y, r26.y, r1.x
 +        max r11.x, r3.x, r3.y
 +        max r11.x, r11.x, r3.z
 +        mad r11.x, r11.x, c192.w, -c192.w
@@ -68,7 +71,7 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS2.asm b/win32_30_
      def c172, 0.125, 512, 0, 100000000 // FusionFix GGX lights: the reflectance head on, the gloss scale, the sun's distance squared
      def c173, 0.00100000005, 0.00130000005, 0.000699999975, 0.5 // FusionFix GGX lights: keeps the tangent of a surface facing the light from vanishing; a half
      def c180, 12.5, -2, 3, 0.5 // FusionFix GGX lights: one over the view angle's fade, the smoothstep's terms, a half
-+    def c192, 1, 0, 0.15, 0.125 // FusionFix world_ssr_occlusion.patch: one, zero, vertical limit, highlight compression
++    def c192, 1, 0, 0.15, 0.125 // FusionFix world_ssr_occlusion.patch: one, zero, vertical limit, window Fresnel and highlight adjustment
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      dcl_texcoord v0.xy
      dcl_texcoord1 v1
@@ -89,7 +92,7 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS2.asm b/win32_30_
        mov r18.x, r4.y // FusionFix specular sheen: the G-buffer gloss before it is decoded
        // --- FusionFix specular sheen (c197.x, SpecularSheen in postfx.ixx): materials with no specular map
        // --- (gta_default and its kind write specular 0, and gloss 258 / 1023 as world_no_specular_mark.patch
-@@ -649,13 +660,31 @@
+@@ -649,13 +660,34 @@
        texldl r10, r10, s3
 -      add r11.xyz, r10, -r7
 +      // --- FusionFix world_ssr_occlusion.patch: only the sky map goes dark in tunnels
@@ -100,6 +103,9 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS2.asm b/win32_30_
        mad r7.xyz, r11, r10.w, r7
 +      // Square-root roll-off keeps bright sky and scene reflections distinct before direct sun.
 +      if_gt r26.y, c192.y
++        // Lower the facade Fresnel from 0.25 to 0.15625 head on, keeping unity at grazing.
++        mad r11.y, r1.x, c192.w, -c192.w
++        mad r1.x, r11.y, r26.y, r1.x
 +        max r11.x, r7.x, r7.y
 +        max r11.x, r11.x, r7.z
 +        mad r11.x, r11.x, c192.w, -c192.w
@@ -131,7 +137,7 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS3.asm b/win32_30_
      def c176, -9.28, -1.04, 1.04, 0.25 // FusionFix GGX lights: the environment BRDF fit; the game's reflectance head on
      def c177, 2, 512, 5, 4 // FusionFix GGX lights: the gloss scale, unused, four
      def c179, 0.360000014, 11.1111107, -2, 3 // FusionFix GGX lights: where rough begins, over how much, the smoothstep's terms
-+    def c192, 1, 0, 0.15, 0.125 // FusionFix world_ssr_occlusion.patch: one, zero, vertical limit, highlight compression
++    def c192, 1, 0, 0.15, 0.125 // FusionFix world_ssr_occlusion.patch: one, zero, vertical limit, window Fresnel and highlight adjustment
      dcl_texcoord v0.xy
      dcl_texcoord1 v1
      dcl_2d s0
@@ -152,7 +158,7 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS3.asm b/win32_30_
        mul r12.w, r3.y, r3.y
        mul r12.w, r12.w, c177.y
        mad r12.x, r12.w, c177.w, c177.x
-@@ -138,13 +149,31 @@
+@@ -138,13 +149,34 @@
        texldl r10, r10, s3
 -      add r11.xyz, r10, -r2
 +      // --- FusionFix world_ssr_occlusion.patch: only the sky map goes dark in tunnels
@@ -163,6 +169,9 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS3.asm b/win32_30_
        mad r2.xyz, r11, r10.w, r2
 +      // Square-root roll-off keeps bright sky and scene reflections distinct before direct sun.
 +      if_gt r26.y, c192.y
++        // Lower the facade Fresnel from 0.25 to 0.15625 head on, keeping unity at grazing.
++        mad r11.y, r0.x, c192.w, -c192.w
++        mad r0.x, r11.y, r26.y, r0.x
 +        max r11.x, r2.x, r2.y
 +        max r11.x, r11.x, r2.z
 +        mad r11.x, r11.x, c192.w, -c192.w
@@ -194,7 +203,7 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS4.asm b/win32_30_
      def c176, -9.28, -1.04, 1.04, 0.25 // FusionFix GGX lights: the environment BRDF fit; the game's reflectance head on
      def c177, 2, 512, 5, 4 // FusionFix GGX lights: the gloss scale, unused, four
      def c179, 0.360000014, 11.1111107, -2, 3 // FusionFix GGX lights: where rough begins, over how much, the smoothstep's terms
-+    def c192, 1, 0, 0.15, 0.125 // FusionFix world_ssr_occlusion.patch: one, zero, vertical limit, highlight compression
++    def c192, 1, 0, 0.15, 0.125 // FusionFix world_ssr_occlusion.patch: one, zero, vertical limit, window Fresnel and highlight adjustment
      dcl_texcoord v0.xy
      dcl_texcoord1 v1
      dcl_2d s0
@@ -215,7 +224,7 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS4.asm b/win32_30_
        mul r0.z, r3.y, r3.y
        mul r3.yw, r0.z, c0.xyzz
        min r4.x, r3.w, c2.x
-@@ -151,13 +162,31 @@
+@@ -151,13 +162,34 @@
        texldl r10, r10, s3
 -      add r11.xyz, r10, -r2
 +      // --- FusionFix world_ssr_occlusion.patch: only the sky map goes dark in tunnels
@@ -226,6 +235,9 @@ diff --git a/win32_30_nv8/deferred_lighting/deferred_lightingPS4.asm b/win32_30_
        mad r2.xyz, r11, r10.w, r2
 +      // Square-root roll-off keeps bright sky and scene reflections distinct before direct sun.
 +      if_gt r26.y, c192.y
++        // Lower the facade Fresnel from 0.25 to 0.15625 head on, keeping unity at grazing.
++        mad r11.y, r0.x, c192.w, -c192.w
++        mad r0.x, r11.y, r26.y, r0.x
 +        max r11.x, r2.x, r2.y
 +        max r11.x, r11.x, r2.z
 +        mad r11.x, r11.x, c192.w, -c192.w
