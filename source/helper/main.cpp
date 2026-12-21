@@ -1195,9 +1195,11 @@ namespace
             }
 
             // amd_fidelityfx_framegeneration_dx12.dll next to the loader
-            frameGenerationAvailable = LogVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, "Frame generation") != 0;
+            frameGenerationAvailable = functions.Configure &&
+                LogVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, "Frame generation") != 0;
             if (!frameGenerationAvailable)
-                Log("Frame generation is not available: no frame generation in the FidelityFX runtime");
+                Log("Frame generation unavailable: %s", functions.Configure ?
+                    "no compatible FidelityFX provider" : "missing ffxConfigure");
 
             available = true;
             message = "FSR available";
@@ -1290,7 +1292,7 @@ namespace
             create.backBufferFormat = eightBit ? FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM : FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
 
             auto result = functions.CreateContext(&frameGeneration, &create.header, nullptr);
-            if (result != FFX_API_RETURN_OK)
+            if (result != FFX_API_RETURN_OK || !frameGeneration)
             {
                 Log("Frame generation context creation failed: %u", result);
                 frameGeneration = nullptr;
@@ -2345,8 +2347,7 @@ namespace
             width = shared.Width;
             height = shared.Height;
             flags = shared.Flags;
-            preparedFrame = false;
-            preparedFrameId = 0;
+            preparation = {};
             generationStats = {};
             OpenGameFence();
             const auto contextsDone = GetTickCount64();
@@ -2785,7 +2786,8 @@ namespace
             // Recorded into the same command list, which is not executed when the upscaler failed
             const bool prepareGeneration = evaluated && fsr.HasFrameGeneration() && shared.HudLess;
             const bool resetGeneration = frame.reset || shared.GenerateReset != 0;
-            preparedFrame = prepareGeneration && fsr.PrepareFrame(cmd, device, frame.ForGeneration(device, shared, resetGeneration));
+            const bool preparedFrame = prepareGeneration &&
+                fsr.PrepareFrame(cmd, device, frame.ForGeneration(device, shared, resetGeneration));
             shared.Prepared = preparedFrame ? 1u : 0u;
             preparedAt = preparedFrame ? ClockMs() : 0.0;
             if (prepareGeneration)
@@ -2794,9 +2796,10 @@ namespace
                 ++generationStats.prepares;
                 generationStats.prepareFailed += !preparedFrame;
                 generationStats.prepareResets += resetGeneration;
-                generationStats.prepareGaps += preparedFrameId != 0 && frame.frameId != preparedFrameId + 1;
-                preparedFrameId = frame.frameId;
+                generationStats.prepareGaps += preparation.frameId != 0 && frame.frameId != preparation.frameId + 1;
+                preparation = { frame.frameId, preparedFrame, resetGeneration };
             }
+            else preparation.ready = false;
             RenderScene::DX12::TransitionCompute(cmd, false, frame.motion, frame.mask, frame.composition,
                 native ? nullptr : frame.litColor);
             transitionFrame(false);
@@ -2896,8 +2899,7 @@ namespace
 
         CpuInterval untilGenerate, untilPresent;
         double preparedAt = 0.0;
-        bool preparedFrame = false;
-        uint64_t preparedFrameId = 0;
+        RenderScene::FramePreparation preparation;
 
         // What the frame generation was asked, logged every 300 Generate requests
         struct GenerationStats
@@ -2911,9 +2913,7 @@ namespace
         // including a Present that chooses to display only the rendered frame.
         bool ConsumePreparation()
         {
-            const bool ready = preparedFrame && preparedFrameId == connection.shared->FrameId;
-            preparedFrame = false;
-            return ready;
+            return preparation.Consume(connection.shared->FrameId);
         }
 
         void RecordGeneration(const char* request, bool prepared, bool accepted)
@@ -2942,7 +2942,7 @@ namespace
             using T = Protocol::Texture;
             device.Transition(cmd, true, { T::Present, T::Generated, T::HudLess });
             device.Stamp(cmd);
-            const bool generated = fsr.GenerateFrame(cmd, device, shared.FrameId, shared.GenerateReset != 0,
+            const bool generated = fsr.GenerateFrame(cmd, device, shared.FrameId, preparation.reset || shared.GenerateReset != 0,
                 (flags & Protocol::ConfigureFlags::HighDynamicRange) != 0, shared.MaxLuminance);
             device.Stamp(cmd);
             device.Transition(cmd, false, { T::Present, T::Generated, T::HudLess });
@@ -3009,7 +3009,7 @@ namespace
                 job.preparedAt = preparedAt;
                 untilPresent.Record("Prepare to Present request", preparedAt);
             }
-            job.reset = shared.GenerateReset != 0;
+            job.reset = shared.GenerateReset != 0 || (prepared && preparation.reset);
             job.inputValue = shared.WaitValue;
             job.presentValue = shared.SignalValue;
             job.syncInterval = std::min(shared.SyncInterval, 4u);

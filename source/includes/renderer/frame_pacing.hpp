@@ -32,6 +32,23 @@ namespace RenderScene
         }
     };
 
+    // A generation request consumes one preparation, including on an ID
+    // mismatch. Keep the last attempted ID for gap diagnostics. Hosts can
+    // start at frame zero, so an ID alone cannot indicate readiness.
+    struct FramePreparation
+    {
+        uint64_t frameId = 0;
+        bool ready = false;
+        bool reset = false;
+
+        bool Consume(uint64_t id)
+        {
+            const bool match = ready && frameId == id;
+            ready = false;
+            return match;
+        }
+    };
+
     // One completed, non-disjoint frame. Timestamps on the same command
     // stream are ordered. Read only the brackets of the desired fractions
     // and share any common checkpoints between the two presents.

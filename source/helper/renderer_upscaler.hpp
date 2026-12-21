@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "renderer/frame_pacing.hpp"
+
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers.h>
 
@@ -290,6 +292,7 @@ namespace RenderScene::DX12
         ffxContext fgContext = nullptr;
         bool fsrAvailable = false;
         bool fgAvailable = false;
+        FramePreparation preparation;
         uint32_t fgDisplayWidth = 0;
         uint32_t fgDisplayHeight = 0;
 
@@ -347,7 +350,7 @@ namespace RenderScene::DX12
             ffxLoadFunctions(&ffx, ffxModule);
             if (!ffx.CreateContext || !ffx.DestroyContext || !ffx.Query || !ffx.Dispatch) return;
             fsrAvailable = QueryFfxVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE) != 0;
-            fgAvailable = QueryFfxVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION) != 0;
+            fgAvailable = ffx.Configure && QueryFfxVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION) != 0;
             if (log)
                 log("RenderScene::DX12::Upscaler FSR=%u, FSR-FG=%u", unsigned(fsrAvailable), unsigned(fgAvailable));
         }
@@ -515,7 +518,7 @@ namespace RenderScene::DX12
                             bool hdr = true, bool eightBit = false, UpscalerLog log = nullptr)
         {
             ReleaseFrameGen();
-            if (!device || !fgAvailable) return false;
+            if (!device || !fgAvailable || !maxRenderW || !maxRenderH || !displayW || !displayH) return false;
 
             ffxCreateBackendDX12Desc backend{};
             backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
@@ -535,7 +538,7 @@ namespace RenderScene::DX12
             create.backBufferFormat = eightBit ? FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM : FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
 
             auto result = ffx.CreateContext(&fgContext, &create.header, nullptr);
-            if (result != FFX_API_RETURN_OK)
+            if (result != FFX_API_RETURN_OK || !fgContext)
             {
                 fgContext = nullptr;
                 if (log) log("RenderScene::DX12::Upscaler FSR-FG create failed: %u", result);
@@ -548,7 +551,8 @@ namespace RenderScene::DX12
 
         bool PrepareFrameGen(ID3D12GraphicsCommandList* cmd, const FrameGenInputs& in, UpscalerLog log = nullptr)
         {
-            if (!cmd || !fgContext || !in.depth || !in.motion) return false;
+            preparation = { in.frameId, false, in.reset };
+            if (!cmd || !fgContext || !in.depth || !in.motion || !in.renderWidth || !in.renderHeight) return false;
 
             ffxConfigureDescFrameGeneration cfg{};
             cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
@@ -559,7 +563,7 @@ namespace RenderScene::DX12
             cfg.frameID = in.frameId;
             if (in.hudLess)
                 cfg.HUDLessColor = ffxApiGetResourceDX12(in.hudLess, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            if (ffx.Configure && ffx.Configure(&fgContext, &cfg.header) != FFX_API_RETURN_OK)
+            if (ffx.Configure(&fgContext, &cfg.header) != FFX_API_RETURN_OK)
                 return false;
 
             auto prepare = MakeFrameGenPrepare(cmd, in);
@@ -570,14 +574,17 @@ namespace RenderScene::DX12
                 if (log) log("RenderScene::DX12::Upscaler FSR-FG prepare failed: %u", result);
                 return false;
             }
+            preparation.ready = true;
             return true;
         }
 
         bool GenerateFrame(ID3D12GraphicsCommandList* cmd, const FrameGenInputs& in, UpscalerLog log = nullptr)
         {
-            if (!cmd || !fgContext || !in.presentColor || !in.generatedOutput) return false;
+            if (!preparation.Consume(in.frameId) || !cmd || !fgContext || !in.presentColor || !in.generatedOutput)
+                return false;
 
             auto dispatch = MakeFrameGenDispatch(cmd, in, fgDisplayWidth, fgDisplayHeight);
+            dispatch.reset = dispatch.reset || preparation.reset;
 
             auto result = ffx.Dispatch(&fgContext, &dispatch.header);
             if (result != FFX_API_RETURN_OK)
@@ -601,6 +608,7 @@ namespace RenderScene::DX12
         {
             if (fgContext) ffx.DestroyContext(&fgContext, nullptr);
             fgContext = nullptr;
+            preparation = {};
             fgDisplayWidth = fgDisplayHeight = 0;
         }
 

@@ -140,6 +140,26 @@ TEST(presentation_cadence_restarts_after_a_cut_pause_or_invalid_interval)
     CHECK(timing.milliseconds == 16.0);
 }
 
+TEST(frame_generation_consumes_only_the_matching_preparation_once)
+{
+    RS::FramePreparation frame;
+    CHECK(!frame.Consume(0));
+    frame = { 0, true, true };
+    CHECK(frame.Consume(0));
+    CHECK(frame.reset);
+    CHECK(!frame.Consume(0));
+
+    const uint64_t id = (uint64_t(1) << 40) + 1;
+    frame = { id, true, false };
+    CHECK(!frame.Consume(1));
+    CHECK(!frame.Consume(id));
+    frame = { id + 1, false, false };
+    CHECK(!frame.Consume(id + 1));
+    frame = { id + 2, true, false };
+    CHECK(frame.Consume(id + 2));
+    CHECK(!frame.reset);
+}
+
 TEST(frame_pacing_matches_linear_interpolation_with_sparse_queries)
 {
     constexpr size_t count = 128;
