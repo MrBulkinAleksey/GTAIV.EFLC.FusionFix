@@ -688,6 +688,26 @@ TEST(scene_release_requires_room_for_one_overlapping_epoch)
     CHECK(!CanDeferSceneRelease(2048*mib,512*mib,true));
 }
 
+TEST(smooth_reflection_fill_keeps_the_receiver_across_checker_phases)
+{
+    using namespace DxrReflections;
+    for (unsigned code = 0; code < 255u; ++code)
+    {
+        const float rough = float(code) / 255.0f;
+        CHECK(PreserveFillNormal(rough,0u) == (code < 64u));
+        for (float tag : {rough,-rough,-1.f-rough})
+        {
+            const float stored = std::abs(RS::DecodeHalf(RS::PackHalfUV(tag)));
+            CHECK(PreserveFillNormal(stored - std::floor(stored),0u) == PreserveFillNormal(rough,0u));
+        }
+        CHECK(!PreserveFillNormal(rough,DisableCloseReflection));
+    }
+    CHECK(CompatibleFillNormal(1.0f));
+    CHECK(CompatibleFillNormal(0.92f));
+    CHECK(!CompatibleFillNormal(0.91f));
+    CHECK(!CompatibleFillNormal(-1.0f));
+}
+
 TEST(scene_checker_motion_sources_never_write_in_the_same_phase)
 {
     using namespace DxrReflections;

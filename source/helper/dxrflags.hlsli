@@ -189,6 +189,18 @@ DXR_SHARED bool ValidRadiance(DXR_UINT packed, DXR_UINT stamp, DXR_UINT tag, DXR
         (stamp & 16383u) == tag && (packed >> 18u) == tag;
 }
 
+// Smooth receivers bypass the spatial filter. Keep their own normal when
+// reconstructing a missing ray and reject taps across a crease.
+DXR_SHARED bool PreserveFillNormal(float roughness, DXR_UINT disabled)
+{
+    return roughness < 0.25f && !(disabled & DisableCloseReflection);
+}
+
+DXR_SHARED bool CompatibleFillNormal(float alignment)
+{
+    return alignment >= 0.92f;
+}
+
 DXR_SHARED bool CheckerHole(DXR_UINT x, DXR_UINT y, DXR_UINT frameId)
 {
     return ((x ^ y ^ frameId) & 1u) != 0u;

@@ -47,7 +47,14 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
     const float2 f = float2(int2(id.xy) - base) / float(stride);
     float3 sum = 0.0, sharpSum = 0.0;
     float total = 0.0, hitSum = 0.0, hitWeight = 0.0, best = 0.0;
+    const bool preserve = PreserveFillNormal(rough,qualityFlags);
     float2 normal = 0.0;
+    float3 receiver = 0.0;
+    [branch] if (preserve)
+    {
+        normal = reflectionGuide[id.xy].xy;
+        receiver = UnpackOctNormal(normal);
+    }
     bool dynamicTap = false, transientTap = false;
     [unroll]
     for (int i = 0; i < 4; ++i)
@@ -62,8 +69,9 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
         const float4 guide = reflectionGuide[tap];
         const float tapRoughness = GuideRoughness(guide.w);
         if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(tapRoughness - rough) > 0.12 || !all(isfinite(value))) continue;
+        if (preserve && !CompatibleFillNormal(dot(receiver,UnpackOctNormal(guide.xy)))) continue;
         total += weight;
-        if (weight > best)
+        if (!preserve && weight > best)
         {
             best = weight;
             normal = guide.xy;
@@ -182,6 +190,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const bool virtualImage = !transientHit && guide.z > 0.0 && guide.w < 0.2;
         float4 objectMotion = reflectionMotion[coord];
         const bool interpolated = objectMotion.w < 0.0;
+        const float3 receiverNormal = CurrentNormal(guide.xy,centreIndex);
         // Fill never writes the motion UAV. Follow a matching traced neighbour for checkerboard car hits.
         if (movingHit && !transientHit && virtualImage && objectMotion.w == -1.0)
         {
@@ -195,12 +204,15 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
                 const float4 other = CurrentGuide(tap,slot);
                 const float difference = abs(other.z - guide.z);
-                if (other.w < 0.0 && difference < best && reflectionMotion[tap].w > 0.0 &&
-                    abs(CurrentTap(tap,slot).a - current.a) < max(0.08, current.a * 0.02))
-                {
-                    best = difference;
-                    objectMotion = reflectionMotion[tap];
-                }
+                if (!(other.w < 0.0 && difference < best &&
+                    abs(CurrentTap(tap,slot).a - current.a) < max(0.08, current.a * 0.02))) continue;
+                if (PreserveFillNormal(guide.w,qualityFlags) &&
+                    (abs(GuideRoughness(other.w) - guide.w) > 0.12 ||
+                     !CompatibleFillNormal(dot(receiverNormal,CurrentNormal(other.xy,slot))))) continue;
+                const float4 motion = reflectionMotion[tap];
+                if (!(motion.w > 0.0)) continue;
+                best = difference;
+                objectMotion = motion;
             }
             // Only -1 checker holes write. Their four axial neighbours have
             // opposite parity and remain read-only until the Filter dispatch.
@@ -240,7 +252,6 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 }
             }
         }
-        const float3 receiverNormal = CurrentNormal(guide.xy,centreIndex);
         const float3 followed = virtualImage ?
             PreviousMirrorPoint(relativePos,guide.z,receiverNormal,objectMotion) : relativePos;
 
@@ -332,7 +343,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     if (val.a <= 0.0 || abs(val.a - current.a) > tolerance || !all(isfinite(val))) continue;
                     const float4 nearby = CurrentGuide(tap,slot);
                     if ((nearby.w < 0.0) != movingHit || abs(GuideRoughness(nearby.w) - guide.w) > 0.12 ||
-                        dot(receiverNormal, CurrentNormal(nearby.xy,slot)) < 0.92 ||
+                        !CompatibleFillNormal(dot(receiverNormal, CurrentNormal(nearby.xy,slot))) ||
                         (nearby.z > 0.0) != (guide.z > 0.0)) continue;
                     if (guide.w < 0.3 && abs(nearby.z-guide.z) > max(0.25, 0.12*guide.z)) continue;
                     m1 += val.rgb;

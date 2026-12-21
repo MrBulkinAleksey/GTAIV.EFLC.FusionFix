@@ -324,7 +324,7 @@ Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in 
 | --- | --- | --- |
 | 1 | Indirect light returned to probes, reflections and fog | With GI and `RayTracedProbes = 1`, put a coloured surface beside a pale wall and move it out of view. Check bounce colour, leakage through the wall and persistence after a camera cut. |
 | 2 | Sun transmission into reflected vehicle interiors and tint from the dominant local light | Look from a bonnet through a second car towards the sun. At night, move a tinted window between a lamp and a wall. |
-| 4 | Close reflection priority, reduced paint bias and tighter hit distance filtering | Inspect wipers, mirrors, trim and paint for detachment or self-intersections while turning slowly. |
+| 4 | Close reflection priority, reduced paint bias, tighter hit distance filtering and crease rejection on smooth checker fills | Inspect wipers, mirrors, trim and paint for detachment or self-intersections while turning slowly. With checker sampling active, follow a bright sign across a bonnet crease and check for alternating highlights or holes. |
 | 8 | Finite radius of the strongest local lamp | Compare shadows at the foot of a post and farther away. Check for shimmer with history active. |
 | 16 | Additional fog scattering | With nonlegacy volume fog, compare sun shafts and overlapping headlamps. Check that flashing lights leave no trail. |
 | 32 | Variable water film on reflected surfaces | Stop the rain and compare drying across pavement and moving paint. |

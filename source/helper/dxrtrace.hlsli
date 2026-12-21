@@ -489,7 +489,10 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     {
         // Negative w reserves this vector for Fill. Preserve the exact
         // roughness byte and the same half-float depth as traced neighbours.
-        StoreTrace(id.xy,0.0,0.0,float4(roughnessByte,viewDepth,0,-float(skip)));
+        // Fill reads the guide for its own hole before replacing it. The
+        // motion tag prevents other lanes from using this as a traced tap.
+        float2 encoded = PreserveFillNormal(rough,qualityFlags) ? PackOctNormal(normal) : 0.0;
+        StoreTrace(id.xy,0.0,float4(encoded,0,0),float4(roughnessByte,viewDepth,0,-float(skip)));
         return;
     }
 
