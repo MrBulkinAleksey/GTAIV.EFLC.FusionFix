@@ -1,4 +1,5 @@
 #include "check.hpp"
+#include <limits>
 #include "helper/dxrbuildplan.hpp"
 #include "helper/dxremittercluster.hpp"
 #include "renderer/acceleration.hpp"
@@ -264,6 +265,49 @@ TEST(scene_world_slot_permutation_survives_actor_arrivals_and_departures)
             }
             CHECK(seen == 63u);
         }
+}
+
+TEST(scene_pose_bounds_follow_only_weighted_matrices_and_keep_bind_positions)
+{
+    DxrScene::PoseState mesh;
+    mesh.bindPaletteBytes = 192*48;
+    mesh.pose.resize(mesh.bindPaletteBytes);
+    mesh.weightedBones[2] = uint64_t{1} << 63;
+    const float bounds[2][3]{{-1,-2,-3},{2,3,4}};
+    float box[2][3]{};
+    const float matrix[12]{-2,0,0, 0,1,0, 0,0,1, 8,-1,2};
+    std::memcpy(mesh.pose.data()+191*48,matrix,sizeof(matrix));
+    const float invalid = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(mesh.pose.data()+36,&invalid,sizeof(invalid));
+    CHECK(mesh.LocalPoseBounds(bounds,box));
+    CHECK(box[0][0] == -1 && box[1][0] == 10);
+    CHECK(box[0][1] == -3 && box[1][1] == 3);
+    CHECK(box[0][2] == -3 && box[1][2] == 6);
+    mesh.weightedBones[0] = 1u;
+    CHECK(!mesh.LocalPoseBounds(bounds,box));
+    mesh.weightedBones = {};
+    CHECK(mesh.LocalPoseBounds(bounds,box));
+    CHECK(!std::memcmp(box,bounds,sizeof(box)));
+    // A changed palette length invalidates the bind-time mask.
+    mesh.bindPaletteBytes = 48;
+    CHECK(!mesh.LocalPoseBounds(bounds,box));
+}
+
+TEST(scene_pose_bounds_include_the_last_deformation_node)
+{
+    DxrScene::PoseState mesh;
+    mesh.deform = true;
+    mesh.pose.resize(8*48);
+    const float delta[3]{-4,2,1};
+    std::memcpy(mesh.pose.data()+48+26*12,delta,sizeof(delta));
+    const float bounds[2][3]{{-1,-2,-3},{2,3,4}};
+    float box[2][3]{};
+    CHECK(mesh.LocalPoseBounds(bounds,box));
+    CHECK(box[0][0] == -5 && box[1][0] == 2);
+    CHECK(box[0][1] == -2 && box[1][1] == 5);
+    CHECK(box[0][2] == -3 && box[1][2] == 5);
+    mesh.pose.resize(7*48);
+    CHECK(!mesh.LocalPoseBounds(bounds,box));
 }
 
 TEST(scene_pose_batch_filters_before_sizing_gpu_buffers)

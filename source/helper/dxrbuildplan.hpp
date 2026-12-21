@@ -6,6 +6,7 @@
 #include <array>
 #include <type_traits>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -385,15 +386,72 @@ namespace DxrScene
         size_t bindPaletteBytes = 0;
         size_t pendingPose = 0;
 
-        bool SameWeightedPose(const uint8_t* palette, size_t bytes) const
+        template<class Visit>
+        bool VisitWeightedBones(Visit visit) const
         {
-            if (deform || pose.size() != bytes || bindPaletteBytes != bytes) return false;
             for (size_t word = 0; word < weightedBones.size(); ++word)
                 for (auto mask = weightedBones[word]; mask; mask &= mask-1)
                 {
                     const size_t offset = (64*word + std::countr_zero(mask))*48;
-                    if (offset >= bytes || std::memcmp(pose.data()+offset, palette+offset, 48)) return false;
+                    if (offset+48 > pose.size() || !visit(offset)) return false;
                 }
+            return true;
+        }
+
+        bool SameWeightedPose(const uint8_t* palette, size_t bytes) const
+        {
+            if (deform || pose.size() != bytes || bindPaletteBytes != bytes) return false;
+            return VisitWeightedBones([&](size_t offset) {
+                return !std::memcmp(pose.data()+offset, palette+offset, 48);
+            });
+        }
+
+        // Match Skin in dxrskin.hlsl. Each vertex is either in bind position
+        // or a convex combination of transforms with nonzero byte weights.
+        bool LocalPoseBounds(const float (&bounds)[2][3], float (&out)[2][3]) const
+        {
+            std::memcpy(out, bounds, sizeof(bounds));
+            if (pose.empty() || pose.size() % 48) return false;
+            auto includeAxis = [&](int a, float lo, float hi) {
+                if (!std::isfinite(lo) || !std::isfinite(hi)) return false;
+                out[0][a] = (std::min)(out[0][a],lo);
+                out[1][a] = (std::max)(out[1][a],hi);
+                return true;
+            };
+            if (deform)
+            {
+                // All 27 nodes can contribute to the trilinear dent field.
+                if (pose.size() < 48 + 27*12) return false;
+                for (size_t offset = 48; offset < 48 + 27*12; offset += 12)
+                {
+                    float delta[3];
+                    std::memcpy(delta, pose.data()+offset, sizeof(delta));
+                    for (int a = 0; a < 3; ++a)
+                        if (!includeAxis(a,bounds[0][a]+delta[a],bounds[1][a]+delta[a])) return false;
+                }
+                return true;
+            }
+
+            auto expand = [&](size_t offset) {
+                float m[12];
+                std::memcpy(m, pose.data()+offset, sizeof(m));
+                for (int a = 0; a < 3; ++a)
+                {
+                    float lo = m[9+a], hi = lo;
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        const float u = m[3*k+a]*bounds[0][k], v = m[3*k+a]*bounds[1][k];
+                        lo += (std::min)(u,v);
+                        hi += (std::max)(u,v);
+                    }
+                    if (!includeAxis(a,lo,hi)) return false;
+                }
+                return true;
+            };
+            // A resized palette can activate indices skipped at bind time.
+            if (pose.size() == bindPaletteBytes) return VisitWeightedBones(expand);
+            for (size_t offset = 0; offset < pose.size(); offset += 48)
+                if (!expand(offset)) return false;
             return true;
         }
     };

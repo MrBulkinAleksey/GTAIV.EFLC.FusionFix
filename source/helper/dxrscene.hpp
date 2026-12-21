@@ -864,32 +864,8 @@ namespace DxrScene
             bool dynamic = false;
             bool LocalBounds(float (&out)[2][3]) const
             {
-                std::memcpy(out, bounds, sizeof(bounds));
-                if (!dynamic) return true;
-                if (pose.empty() || pose.size() % 48) return false;
-                // Trilinear dents and normalised skin weights are convex
-                // combinations. Include bind positions for unweighted vertices.
-                if (deform && pose.size() < 48 + 27*12) return false;
-                for (size_t i = deform ? 48 : 0; i < (deform ? 48 + 27*12 : pose.size()); i += deform ? 12 : 48)
-                {
-                    float m[12]{};
-                    std::memcpy(m, pose.data()+i, deform ? 12 : 48);
-                    for (int a = 0; a < 3; ++a)
-                    {
-                        float lo = deform ? bounds[0][a]+m[a] : m[9+a];
-                        float hi = deform ? bounds[1][a]+m[a] : m[9+a];
-                        if (!deform)
-                            for (int k = 0; k < 3; ++k)
-                            {
-                                const float u = m[3*k+a]*bounds[0][k], v = m[3*k+a]*bounds[1][k];
-                                lo += (std::min)(u,v);
-                                hi += (std::max)(u,v);
-                            }
-                        if (!std::isfinite(lo) || !std::isfinite(hi)) return false;
-                        out[0][a] = (std::min)(out[0][a],lo);
-                        out[1][a] = (std::max)(out[1][a],hi);
-                    }
-                }
+                if (dynamic) return LocalPoseBounds(bounds,out);
+                std::memcpy(out,bounds,sizeof(bounds));
                 return true;
             }
             bool cutout = false;
