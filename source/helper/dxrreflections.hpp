@@ -277,7 +277,7 @@ namespace DxrReflections
             lensSample = 0;
             std::fill_n(timingSumsMs, TimestampsPerFrame - 1, 0.0);
             std::fill_n(events, EventCount, 0ull);
-            timingSamples = profiles = budgetSamples = 0;
+            timingSamples = profiles = budgetSamples = gridBuilds = gridReuses = 0;
             budgetSum = pressure = target = 0;
             activeWidth = activeHeight = 0;
             previousGlass = lastFeedback = false;
@@ -357,7 +357,7 @@ namespace DxrReflections
                 {
                     log("DXR performance comparison: disabled mask %u", disabled);
                     lastDisabled = disabled;
-                    timingSamples = profiles = 0;
+                    timingSamples = profiles = gridBuilds = gridReuses = 0;
                     std::fill_n(timingSumsMs, TimestampsPerFrame-1, 0.0);
                     std::fill_n(events, EventCount, 0ull);
                     std::fill_n(timingWritten, FrameSlots, false);
@@ -1264,31 +1264,7 @@ namespace DxrReflections
                             if (scene.PlacedInstances())
                             {
                                 changes.gridState = retain ? 2u : 1u;
-                                curLightGridHash = 14695981039346656037ull ^ cb.lightCount;
-                                auto mixGrid = [&](uint32_t word) { curLightGridHash = (curLightGridHash ^ word) * 1099511628211ull; };
-                                mixGrid(cb.qualityFlags & (DisableClusterCulling | DisableWorldBlockers));
-                                mixGrid(disabled & Protocol::PerfDisable::SparseLights);
-                                for (uint32_t li = 0; li < cb.lightCount; ++li)
-                                {
-                                    const auto& l = cb.lights[li];
-                                    const uint32_t words[] = {
-                                        std::bit_cast<uint32_t>(l.Position[0]),
-                                        std::bit_cast<uint32_t>(l.Position[1]),
-                                        std::bit_cast<uint32_t>(l.Position[2]),
-                                        std::bit_cast<uint32_t>(l.InverseRadius),
-                                        std::bit_cast<uint32_t>(l.Direction[0]),
-                                        std::bit_cast<uint32_t>(l.Direction[1]),
-                                        std::bit_cast<uint32_t>(l.Direction[2]),
-                                        std::bit_cast<uint32_t>(l.Color[0]),
-                                        std::bit_cast<uint32_t>(l.Color[1]),
-                                        std::bit_cast<uint32_t>(l.Color[2]),
-                                        l.Flags & ~Protocol::LightFlags::VolumeMask,
-                                        std::bit_cast<uint32_t>(l.HalfSpacing),
-                                        std::bit_cast<uint32_t>(l.OuterCos)
-                                    };
-                                    for (uint32_t w : words)
-                                        mixGrid(w);
-                                }
+                                curLightGridHash = LightGridKey(cb.lights,cb.lightCount,cb.qualityFlags,disabled,useTree);
                                 // Hints tolerate small vertical shifts. Cluster masks do not.
                                 if (retain && gridAnchor[2] == cb.eyePosition[2] &&
                                     lastLightGridHash != 0 && curLightGridHash == lastLightGridHash)
@@ -1589,6 +1565,8 @@ namespace DxrReflections
                     timingWritten[slot] = true;
                     timingGlass[slot] = traceGlass;
                     timingLighting[slot] = lighting;
+                    gridAtSubmit[slot] = !changes.gridState ? GridWork::Off :
+                        skipLightGridDispatch ? GridWork::Reuse : GridWork::Build;
                 }
 
                 if (profile || detectWater)
@@ -1834,7 +1812,9 @@ namespace DxrReflections
         bool timingWritten[FrameSlots]{};
         bool timingGlass[FrameSlots]{}, timingLighting[FrameSlots]{};
         double timingSumsMs[TimestampsPerFrame - 1]{};
-        uint32_t timingSamples = 0;
+        enum class GridWork : uint8_t { Off, Build, Reuse };
+        GridWork gridAtSubmit[FrameSlots]{};
+        uint32_t timingSamples = 0, gridBuilds = 0, gridReuses = 0;
 
         ComPtr<ID3D12Resource> reflectionGuide, reflectionMotion, lightingDelta, litComposite;
         ComPtr<ID3D12Resource> mirrorLayer;
@@ -2323,6 +2303,8 @@ namespace DxrReflections
                     budgetSamples = 0;
                 }
             }
+            gridBuilds += gridAtSubmit[slot] == GridWork::Build;
+            gridReuses += gridAtSubmit[slot] == GridWork::Reuse;
             gpuMs[timingSamples] = total;
             ++timingSamples;
             if (timingSamples >= 300)
@@ -2332,6 +2314,9 @@ namespace DxrReflections
                 const double tTrace = (timingSumsMs[0]+timingSumsMs[1]+timingSumsMs[2]) * inv;
                 log("DXR trace GPU avg ms: prepare %.3f, classify %.3f, reflections %.3f",
                     timingSumsMs[0]*inv, timingSumsMs[1]*inv, timingSumsMs[2]*inv);
+                if (gridBuilds || gridReuses)
+                    log("DXR light grid: %u builds, %u reused, %u inactive",
+                        gridBuilds, gridReuses, timingSamples - gridBuilds - gridReuses);
                 const double tFill = timingSumsMs[3] * inv;
                 const double tTemp = timingSumsMs[4] * inv;
                 const double tFilter = timingSumsMs[5] * inv;
@@ -2357,7 +2342,7 @@ namespace DxrReflections
                     gpuMs[284], gpuMs[296], target, pressure);
                 for (auto& s : timingSumsMs)
                     s = 0.0;
-                timingSamples = 0;
+                timingSamples = gridBuilds = gridReuses = 0;
             }
             return gpuUs;
         }

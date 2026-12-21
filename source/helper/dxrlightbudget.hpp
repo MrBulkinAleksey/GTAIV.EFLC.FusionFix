@@ -186,6 +186,39 @@ namespace DxrReflections
         return (key ^ (key >> 16u)) * 0x85ebca6bu;
     }
 
+    // BuildLightGrid stores membership and shadow eligibility, never RGB.
+    // Sparse masks use only geometry. ClusterLeafMask also rejects a dense
+    // tree leaf when none of its lamps has positive power.
+    inline uint64_t LightGridKey(const RenderScene::Light* lights, uint32_t count,
+        uint32_t quality, uint32_t disabled, bool useTree)
+    {
+        namespace F = RenderScene::LightFlags;
+        static_assert(DisableSparseLights == RenderScene::PerfDisable::SparseLights);
+        uint64_t key = 14695981039346656037ull ^ count;
+        auto mix = [&](uint32_t word) { key = (key ^ word) * 1099511628211ull; };
+        mix(quality & (DisableClusterCulling | DisableWorldBlockers));
+        mix(disabled & DisableSparseLights);
+        const bool dense = useTree && !(disabled & DisableSparseLights);
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const auto& l = lights[i];
+            uint32_t flags = l.Flags & ~F::VolumeMask;
+            // Volume gain only multiplies leaf power by a positive factor.
+            if (dense && (l.Color[0] > 0.f || l.Color[1] > 0.f || l.Color[2] > 0.f))
+                flags |= 0x80000000u;
+            mix(flags);
+            for (float v : l.Position) mix(std::bit_cast<uint32_t>(v));
+            mix(std::bit_cast<uint32_t>(l.InverseRadius));
+            mix(std::bit_cast<uint32_t>(l.HalfSpacing));
+            if (flags & F::Spot)
+            {
+                for (float v : l.Direction) mix(std::bit_cast<uint32_t>(v));
+                mix(std::bit_cast<uint32_t>(l.OuterCos));
+            }
+        }
+        return key;
+    }
+
     // A window can emit independently of any matching native fill. Include
     // its geometry, intensity and texture mapping only in the cells it covers.
     inline uint32_t WindowCellKey(const RenderScene::WindowEmitter& window)

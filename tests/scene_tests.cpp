@@ -4753,6 +4753,51 @@ TEST(scene_light_cell_keys_track_shape_and_window_emission)
     CHECK(WindowCellKey(pane) != lit);
 }
 
+TEST(scene_light_grid_tracks_membership_separately_from_radiance)
+{
+    using namespace DxrReflections;
+    namespace F = RS::LightFlags;
+    RS::Light lamps[64]{};
+    auto& lamp = lamps[63];
+    lamp.InverseRadius = 0.1f;
+    lamp.Color[0] = 1.f;
+    auto dense = [&] { return LightGridKey(lamps,64,0,0,true); };
+    const auto lit = dense();
+    const auto radiance = LightCellKey(lamp);
+    lamp.Color[0] = 0.f;
+    lamp.Color[2] = 2.f;
+    lamp.Flags = F::Volume(0.5f,1.f);
+    CHECK(dense() == lit);
+    CHECK(LightCellKey(lamp) != radiance);
+    const auto legacy = LightGridKey(lamps,64,0,DisableSparseLights,true);
+    CHECK(legacy != lit);
+    lamp.Color[2] = 0.f;
+    CHECK(dense() != lit);
+    CHECK(LightGridKey(lamps,64,0,DisableSparseLights,true) == legacy);
+    lamp.Color[0] = 1.f;
+    lamp.Direction[0] = 1.f;
+    CHECK(dense() == lit);
+    lamp.Flags |= F::Emergency;
+    CHECK(dense() != lit);
+    lamp.Flags = F::Spot;
+    const auto spot = dense();
+    CHECK(spot != lit);
+    lamp.Direction[0] = -1.f;
+    CHECK(dense() != spot);
+    lamp.Direction[0] = 1.f;
+    lamp.OuterCos = 0.7f;
+    CHECK(dense() != spot);
+    lamp.OuterCos = 0.f;
+    lamp.HalfSpacing = 0.75f;
+    CHECK(dense() != spot);
+    lamp.HalfSpacing = 0.f;
+    lamp.Position[1] = 0.001f;
+    CHECK(dense() != spot);
+    lamp.Position[1] = 0.f;
+    CHECK(LightGridKey(lamps,64,DisableClusterCulling,0,true) != spot);
+    CHECK(LightGridKey(lamps,64,DisableWorldBlockers,0,true) != spot);
+}
+
 TEST(scene_light_mask_bounds_preserve_spot_pairs_and_reject_unlit_corners)
 {
     using DxrReflections::LightBounds;
