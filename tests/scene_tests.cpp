@@ -1842,8 +1842,12 @@ TEST(scene_transmission_keeps_geometry_and_animates_control_channels)
             for (size_t cursor=0; cursor<r.geometry;)
             {
                 RS::Geometry mesh{};
+                CHECK(r.geometry - cursor >= sizeof(mesh));
                 std::memcpy(&mesh,packet->GeometryData+cursor,sizeof(mesh));
-                cursor += sizeof(mesh)+RS::GeometryPayload(mesh);
+                cursor += sizeof(mesh);
+                const auto payload = RS::GeometryPayload(mesh);
+                CHECK(payload <= r.geometry - cursor);
+                cursor += static_cast<size_t>(payload);
                 if (!(mesh.Flags & RS::GeometryFlags::Emissive)) continue;
                 ++panels;
                 CHECK(mesh.Id == items[4].Id || mesh.Id == items[5].Id);

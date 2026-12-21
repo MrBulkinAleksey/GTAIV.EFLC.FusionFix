@@ -469,19 +469,26 @@ public:
         ColorHistory.written = 0;
     }
 
+    // Shared by the pre-reset hook and PostFX resource teardown. Only a
+    // render-size change may defer the scene copy until the bridge is done.
+    static void ReleaseSceneTargets(bool resizing = false)
+    {
+        SceneCopy.Release(resizing);
+        RainLayer.Release();
+        RainFrame = 0;
+        StippleFrame = 0;
+    }
+
     static void ReleaseResources(bool resizing = false)
     {
         MotionRT.Release(resizing);
         DepthRT.Release(resizing);
         ReactiveRT.Release(resizing);
-        SceneCopy.Release(resizing);
+        ReleaseSceneTargets(resizing);
         OpaqueRT.Release();
-        RainLayer.Release();
         ColorHistory.Release();
         DepthHistory.Release();
         ClearPlayerShadowCaptures();
-        RainFrame = 0;
-        StippleFrame = 0;
         MotionFrame = 0;
         OpaqueFrame = 0;
         HistoryWidth = HistoryHeight = 0;
