@@ -11,15 +11,16 @@ struct LightingReceiver
     uint tag;
 };
 
-bool LoadLightingReceiver(uint2 cell, out LightingReceiver r)
+bool LoadLightingReceiver(uint2 cell, bool directOnly, out LightingReceiver r)
 {
     r = (LightingReceiver)0;
-    r.pixel = LightingPixel(cell);
     if (giMode)
     {
         r.tag = giReservoirs[cell * uint2(4,2) + uint2(3,0)];
-        if (r.tag == InvalidDiffuseTag) return false;
+        // Only the final pass needs a surface when copying previous lighting.
+        if (r.tag == InvalidDiffuseTag || (directOnly && r.tag == ReusedDiffuseTag)) return false;
     }
+    r.pixel = LightingPixel(cell);
     if (giMode && !(qualityFlags & DisablePreparedReceivers))
     {
         uint index = ReceiverIndex(cell);
@@ -64,8 +65,7 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
     const uint2 slot = uint2(id.x * 2u,id.y);
     ResetShadowKeys(slot);
     LightingReceiver r;
-    if (!LoadLightingReceiver(id.xy,r)) return;
-    if (r.tag == ReusedDiffuseTag) return;
+    if (!LoadLightingReceiver(id.xy,true,r)) return;
     const uint2 pixel = r.pixel;
     const float3 relativePos = r.relative, n = r.n, origin = r.origin;
     const float3 eye = EyePosition();
@@ -74,29 +74,31 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
     float sunShadow = 0.0;
     bool building = false;
     uint shadowState = ShadowSeed(pixel);
-    if (dot(n, sunDirection) > 0.0)
+    const float sunCosine = saturate(dot(n, sunDirection));
+    if (sunCosine > 0.0)
     {
         const uint2 sunSlot = slot + uint2(1u,0u);
         uint high = 0u;
         if (blockerCount && reuseBlockers) high = shadowBlockers[sunSlot];
         uint sunHint = high & ShadowKeyMask;
-        const float direct = RadiancePeak(sunColor) * sunIntensity * saturate(dot(n, sunDirection));
+        const float direct = RadiancePeak(sunColor) * sunIntensity * sunCosine;
         float3 direction = sunDirection;
         if (flags & FlagLightingHistory)
             direction = normalize(direction + LightDisk(direction, shadowState) * SunTangent());
+        const float sampleCosine = saturate(dot(n, direction));
         bool blocked = ReuseBuildingShadow(pixel, relativePos, n);
-        if (!blocked && distanceToEye < 18.0 && dot(n,direction) > 0.0)
+        if (!blocked && distanceToEye < 18.0 && sampleCosine > 0.0)
         {
             uint2 occluder;
             float travel;
             blocked = ScreenContact(origin-eye,direction,min(maxRayDistance,1.25),occluder,travel);
             if (blocked) CountEvent(67);
         }
-        if (!blocked && dot(n, direction) > 0.0)
+        if (!blocked && sampleCosine > 0.0)
             blocked = SunShadowSegment(sunHint, origin, direction, min(120.0, maxRayDistance), building);
         if (blocked)
             sunShadow = 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
-        else if (budgetPressure < 0.75)
+        else if (sampleCosine > 0.0 && budgetPressure < 0.75)
         {
             RayDesc paneRay;
             paneRay.Origin = origin;
@@ -104,7 +106,7 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
             paneRay.TMin = 0.04;
             paneRay.TMax = min(maxRayDistance, 45.0);
             windowAbsorption = (1.0 - SunThroughGlass(paneRay)) * sunColor *
-                (0.32 * sunIntensity * saturate(dot(n,direction)));
+                (0.32 * sunIntensity * sampleCosine);
         }
         if (blockerCount && sunHint != (high & ShadowKeyMask))
             shadowBlockers[sunSlot] = UpdateSunKey(high,sunHint);
@@ -125,14 +127,14 @@ void TraceLocalShadows(uint3 id : SV_DispatchThreadID)
     if (!(passOptions.w & SunShadowPass)) ResetShadowKeys(slot);
     if (flags & FlagReservoirs) reservoirs[slot] = 0u;
     LightingReceiver r;
-    if (!LoadLightingReceiver(id.xy,r)) return;
-    if (r.tag == ReusedDiffuseTag) return;
+    if (!LoadLightingReceiver(id.xy,true,r)) return;
 
     // The sun pass has already advanced the disk sampler and updated its
     // part of the shared high word, including on the first frame of a cut.
     uint index = ReceiverIndex(id.xy);
-    uint shadowState = ShadowSeed(r.pixel);
+    uint shadowState;
     if (passOptions.w & SunShadowPass) shadowState = directLighting[index].shadowState;
+    else shadowState = ShadowSeed(r.pixel);
     uint2 oldKeys = 0u;
     if (blockerCount && (reuseBlockers || (passOptions.w & SunShadowPass)))
         oldKeys = uint2(shadowBlockers[slot],shadowBlockers[sunSlot]);
@@ -153,7 +155,7 @@ void TraceLocalShadows(uint3 id : SV_DispatchThreadID)
 bool WriteLightingSample(uint3 id)
 {
     LightingReceiver r;
-    bool valid = LoadLightingReceiver(id.xy,r);
+    bool valid = LoadLightingReceiver(id.xy,false,r);
 #ifdef DEFERRED_DIFFUSE
     const uint2 hitTag = id.xy * uint2(4,2) + uint2(3,0);
     const uint tag = r.tag;
