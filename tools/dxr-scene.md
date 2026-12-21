@@ -282,6 +282,10 @@ Face the shop window with the OPEN and NO SMOKING signs near (-1069, 1014, 14). 
 
 Compare `[REFLECTIONS] RayTracedGlassBlend` at 0, 0.25 and 1. At 1, a matching frame stamp suppresses the native environment RGB even at a newly exposed edge. Look through the glass at signs and merchandise to check that the original opacity is intact. On a sky miss the helper returns pane depth and the same directional sky used on vehicle glass. An invalid frame stamp or a disabled helper must retain the native reflection.
 
+In normal rendering the storefront target stores reflected linear HDR radiance in RGB and pane depth in A. The helper applies the two-interface reflectance once, including for sky misses. An uncoated clear sheet with IOR 1.5 reflects about 1/13 of the incident light head-on, increasing towards grazing angles. Peaks above 1 roll off gradually. Compare a stationary patch of the reflected street at both angles, away from direct sun glints and printed signs.
+
+The forward shader adds this radiance after lighting the glass and lettering and before applying fog. It keeps the original inverse-alpha compensation. The OPEN storefront material has specular and reflection factors of 0.5 and 0.75. Their product sets the full-strength reference for this adapter. Materials with a lower product reduce the reflection proportionally. When comparing sunlit and shaded panes, check that the local light on the pane does not multiply the brightness of the reflected street again.
+
 Repeat with `dxr_view` mode 7. Its alpha reports visible panes even if the secondary ray misses. Restore the original mode, pan along the frame and look for movement of reflected objects over the native environment. Car glass alone must leave the storefront texture empty. Compare the CPU and GPU instance lists with the same camera when testing changes to scene compaction.
 
 ## Headlight contour during camera turns

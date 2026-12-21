@@ -849,7 +849,8 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
             }
         }
     }
-    const uint triangleIndex = instanceMeta.Load(receiver.CommittedInstanceID() * MetaStride) + receiver.CommittedPrimitiveIndex();
+    const uint address = receiver.CommittedInstanceID() * MetaStride;
+    const uint triangleIndex = instanceMeta.Load(address) + receiver.CommittedPrimitiveIndex();
     const float3 normal = TriangleNormal(triangleIndex, receiver.CommittedObjectToWorld3x4(), viewRay.Direction);
     RayDesc reflected;
     reflected.Origin = eye + (relativePos + normal * 0.03);
@@ -894,7 +895,17 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     }
     else if (debugView) return 0.0;
     if (solid && !hit.dynamic && !dynamicEmission && emissionDistance<0.0) remoteDepth=hit.t;
-    return float4(light / (1.0 + 0.5 * RadiancePeak(light)), depthGlass);
+    // Return the reflected part of the incident HDR light. The host
+    // lights the ink and glass separately. Reused texels already carry
+    // this response, and diagnostic colours must bypass it.
+    if (!debugView || debugView == 6u)
+    {
+        const float cosine = saturate(-dot(viewRay.Direction, normal));
+        const float fresnel = PaneFresnel(cosine, PaneOptics(address, false).y);
+        light *= PaneSheetReflection(fresnel);
+        light /= 1.0 + 0.125 * max(RadiancePeak(light) - 1.0, 0.0);
+    }
+    return float4(light, depthGlass);
 }
 
 [numthreads(8, 8, 1)]

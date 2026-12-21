@@ -11,6 +11,22 @@ namespace DxrReflections
 #define DXR_SHARED
 #endif
 
+// Schlick reflectance of one air/glass interface and the sum of
+// repeated internal reflections in a clear parallel-sided sheet.
+DXR_SHARED float PaneFresnel(float cosine, float ior)
+{
+    if (ior == 1.0f) return 0.0f;
+    float r = (ior - 1.0f) / (ior + 1.0f);
+    float t = 1.0f - cosine;
+    float t2 = t * t;
+    return r * r + (1.0f - r * r) * (t2 * t2 * t);
+}
+
+DXR_SHARED float PaneSheetReflection(float fresnel)
+{
+    return 2.0f * fresnel / (1.0f + fresnel);
+}
+
 // Reflect the incoming sun ray in a horizontal water plane. The source
 // moves towards the sun from the receiver by rise * sun.xy / sun.z.
 DXR_SHARED bool WaterBounceRange(float eyeHeight, float sunZ, float intensity)

@@ -85,13 +85,12 @@ float3 TracePaneLayers(RayDesc ray, float limit, uint mask, bool captureVehicle,
         float cosine = saturate(-dot(ray.Direction,normal));
         float4 optics = PaneOptics(address,rigid);
         float cosInside = sqrt(max(0.01,1.0 - (1.0-cosine*cosine)/(optics.y*optics.y)));
-        float r = (optics.y-1.0)/(optics.y+1.0);
-        float fresnel = optics.y == 1.0 ? 0.0 : lerp(r*r,1.0,pow(1.0-cosine,5.0));
+        float fresnel = PaneFresnel(cosine, optics.y);
         // A pigmented sheet reflects at the front interface even over
         // clear parts of the print. Split the remaining energy between
         // diffuse pigment and the clear two-interface path.
         bool pigmented = optics.w > 0.0;
-        float sheetReflection = 2.0*fresnel/(1.0+fresnel);
+        float sheetReflection = PaneSheetReflection(fresnel);
         float3 attenuation;
         if (pigmented)
             attenuation = (1.0-coverage)*(1.0-sheetReflection);

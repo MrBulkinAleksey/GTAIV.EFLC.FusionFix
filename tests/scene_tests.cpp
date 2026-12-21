@@ -1538,6 +1538,24 @@ TEST(local_shadow_work_keeps_flashes_separate_and_only_samples_the_tail)
     CHECK(PlanLocalShadows(F::Reservoirs, lights, 7).reservoirs);
 }
 
+TEST(storefront_reflection_matches_clear_sheet_transmission)
+{
+    using DxrReflections::PaneFresnel;
+    using DxrReflections::PaneSheetReflection;
+    CHECK(std::abs(PaneFresnel(1.f,1.5f) - 0.04f) < 1e-6f);
+    CHECK(std::abs(PaneSheetReflection(PaneFresnel(1.f,1.5f)) - 1.f/13.f) < 1e-6f);
+    float previous = 0.f;
+    for (unsigned i = 0; i <= 100; ++i)
+    {
+        const float cosine = 1.f - float(i)/100.f;
+        const float reflected = PaneSheetReflection(PaneFresnel(cosine,1.5f));
+        CHECK(reflected >= previous && reflected <= 1.f);
+        CHECK(PaneSheetReflection(PaneFresnel(cosine,1.f)) == 0.f);
+        previous = reflected;
+    }
+    CHECK(std::abs(previous - 1.f) < 1e-6f);
+}
+
 TEST(storefront_scratch_requires_a_matching_resident_pane_and_drawn_fill)
 {
     using DxrReflections::NeedsStorefrontEmission;

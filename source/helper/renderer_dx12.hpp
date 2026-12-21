@@ -33,7 +33,10 @@ namespace RenderScene::DX12
     struct Targets
     {
         UINT width{}, height{};
-        ID3D12Resource *hdr{}, *reflection{}, *glass{};
+        ID3D12Resource *hdr{}, *reflection{};
+        // RGB is prelit linear radiance weighted by sheet reflectance.
+        // Add after local lighting. Alpha carries the pane depth.
+        ID3D12Resource *glass{};
         bool exportReflectionMotion = true;
     };
 
