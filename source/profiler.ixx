@@ -29,6 +29,7 @@ module;
 export module profiler;
 
 import common;
+import cpuscopes;
 
 // A sampling profiler ([DEBUG] Profiler in the ini): a thread of its own stops the busiest threads of the game
 // Profiler times a second for an instant each, takes where each one is (its instruction and the return addresses
@@ -65,8 +66,7 @@ namespace Profiler
     int32_t nRate = 0;                      // samples a second of each sampled thread, 0: off
     int32_t nThreads = 4;                   // how many of the busiest threads are sampled
     int32_t nInterval = 30;                 // seconds a report
-    int32_t nSpikeMs = 50;                  // a frame longer than this is reported on its own, 0: off
-    std::atomic<DWORD> nMainThread = 0;      // the thread of CGame::Process, from its first frame
+    std::atomic<int32_t> nSpikeMs = 50;     // a frame longer than this is reported on its own, 0: off
     std::atomic<bool> bRunning = false;
     std::atomic<bool> bThreadAlive = false; // the sampler's thread has not returned yet
 
@@ -74,6 +74,7 @@ namespace Profiler
     export struct SessionSettings
     {
         int seconds = 10, rate = 1000, threads = 8, spikeMs = 50, functions = 40, stacks = 40, spikes = 10;
+        bool includeWaits = false;
     };
     std::mutex sessionMutex;
     std::condition_variable sessionDone;
@@ -628,7 +629,7 @@ namespace Profiler
         if (pNtQueryInformationThread)
             pNtQueryInformationThread(handle, 9 /* ThreadQuerySetWin32StartAddress */, &start, sizeof(start), nullptr);
         auto at = start ? Name(start) : std::string("?");
-        if (id == nMainThread)
+        if (id == CpuScopes::MainThreadId())
             return name.empty() ? "main, " + at : name + ", main, " + at;
         return name.empty() ? at : name + ", " + at;
     }
@@ -665,7 +666,7 @@ namespace Profiler
                     thread.cpuLast = CpuTime(thread.handle);
                 }
                 thread.alive = true;
-                if (!thread.main && thread.id == nMainThread)
+                if (!thread.main && thread.id == CpuScopes::MainThreadId())
                 {
                     thread.main = true;
                     thread.name = ThreadName(thread.id, thread.handle);
@@ -698,9 +699,6 @@ namespace Profiler
         std::sort(busiest.begin(), busiest.end(), [](auto a, auto b) { return a->cpuSecond > b->cpuSecond; });
         for (size_t i = 0; i < busiest.size() && i < size_t(nThreads); i++)
             busiest[i]->sampled = true;
-        // The main thread always, for its frames
-        if (auto main = threads.find(nMainThread); nSpikeMs > 0 && main != threads.end() && main->second.alive)
-            main->second.sampled = true;
     }
 
     // Reads of memory that isn't ours: false when it faulted
@@ -762,7 +760,7 @@ namespace Profiler
     bool bModulesStale = false;
 
     // One sample of a thread: stopped, its instruction and the top of its stack copied, let go
-    void Sample(Thread& thread)
+    void Sample(Thread& thread, std::string& stackKey)
     {
         alignas(16) uint8_t stack[StackCopy];
         uint32_t copied = 0;
@@ -835,25 +833,25 @@ namespace Profiler
                 thread.total[frames[i]]++;
         }
 
-        std::string key((const char*)&thread.id, sizeof(thread.id));
-        key.append((const char*)frames, count * sizeof(uintptr_t));
-        if (auto it = folded.find(key); it != folded.end())
-            it->second++;
-        else if (folded.size() < FoldedLimit)
-            folded.emplace(std::move(key), 1);
-        else
-            foldedOther++;
-        if (!foldedNames.contains(thread.id))
-            foldedNames.emplace(thread.id, thread.name);
-        if (bInSession)
+        // The lifetime and session histograms use identical binary keys.
+        // Reuse the sampler's scratch string for repeated stacks.
+        stackKey.assign(reinterpret_cast<const char*>(&thread.id), sizeof(thread.id));
+        stackKey.append(reinterpret_cast<const char*>(frames), count * sizeof(uintptr_t));
+        const auto record = [&](auto& histogram)
         {
-            std::string sessionKey((const char*)&thread.id, sizeof(thread.id));
-            sessionKey.append((const char*)frames, count * sizeof(uintptr_t));
-            if (auto it = sessionFolded.find(sessionKey); it != sessionFolded.end())
-                it->second++;
-            else if (sessionFolded.size() < FoldedLimit)
-                sessionFolded.emplace(std::move(sessionKey), 1);
-        }
+            if (histogram.size() < FoldedLimit)
+            {
+                ++histogram[stackKey];
+                return true;
+            }
+            const auto it = histogram.find(stackKey);
+            if (it == histogram.end()) return false;
+            ++it->second;
+            return true;
+        };
+        if (!record(folded)) ++foldedOther;
+        foldedNames.try_emplace(thread.id, thread.name);
+        if (bInSession) record(sessionFolded);
 
         if (nSpikeMs > 0)
         {
@@ -978,7 +976,8 @@ namespace Profiler
         }
         nSpikes++;
         std::string text = std::format("frame of {:.1f} ms\n", double(end - start) * 1000.0 / double(frequency));
-        if (auto main = threads.find(nMainThread); main != threads.end())
+        const DWORD mainId = CpuScopes::MainThreadId();
+        if (auto main = threads.find(mainId); main != threads.end())
         {
             auto window = Gather(main->second, start, end, true);
             text += std::format("  main thread: {} samples, working {:.0f}%\n", window.samples,
@@ -989,7 +988,7 @@ namespace Profiler
         // The others by their work in it, waits left out: the two that worked most
         std::vector<std::pair<const Thread*, Window>> others;
         for (auto& [id, thread] : threads)
-            if (id != nMainThread)
+            if (id != mainId)
                 if (auto window = Gather(thread, start, end, false); window.working >= 3)
                     others.emplace_back(&thread, std::move(window));
         std::sort(others.begin(), others.end(), [](auto& a, auto& b) { return a.second.working > b.second.working; });
@@ -1070,7 +1069,7 @@ namespace Profiler
             top(thread->total, thread->samples, "on the stack (total)");
         }
         if (nSpikeMs > 0)
-            text += std::format("frames over {} ms: {} reported{}\n", nSpikeMs, nSpikes,
+            text += std::format("frames over {} ms: {} reported{}\n", nSpikeMs.load(), nSpikes,
                 nSpikesSkipped ? std::format(", {} more not ({} at most a report)", nSpikesSkipped, SpikesPerReport) : std::string());
         nSpikes = nSpikesSkipped = 0;
         if (nFaults)
@@ -1091,6 +1090,9 @@ namespace Profiler
     std::string SessionText(double seconds)
     {
         std::string text = ReportText(seconds, size_t(session.functions));
+        if (session.includeWaits)
+            text = std::format("Frame threads including waits (0 if unknown)  main {}  render {}\n",
+                CpuScopes::MainThreadId(), CpuScopes::RenderThreadId()) + text;
         std::vector<std::pair<const std::string*, uint64_t>> sorted;
         uint64_t all = 0;
         for (auto& [key, count] : sessionFolded)
@@ -1112,7 +1114,7 @@ namespace Profiler
             text += line + "\n";
         }
         std::sort(sessionSpikes.begin(), sessionSpikes.end(), [](auto& a, auto& b) { return a.first > b.first; });
-        text += std::format("frames over {} ms: {}{}\n", nSpikeMs, sessionSpikes.size(),
+        text += std::format("frames over {} ms: {}{}\n", nSpikeMs.load(), sessionSpikes.size(),
             sessionSpikes.empty() ? std::string() : std::format(", the {} longest:", (std::min)(sessionSpikes.size(), size_t(session.spikes))));
         for (size_t i = 0; i < sessionSpikes.size() && i < size_t(session.spikes); i++)
             text += sessionSpikes[i].second;
@@ -1186,6 +1188,8 @@ namespace Profiler
         selfCpuLast = CpuTime(GetCurrentThread());
         RefreshThreads();
         uint64_t moduleRefresh = 0;
+        std::string stackKey;
+        stackKey.reserve(sizeof(DWORD) + (MaxFrames + 1) * sizeof(uintptr_t));
         LARGE_INTEGER sessionStart{};
         SessionSettings before;     // the ini's, put back after a session
         while (bRunning)
@@ -1197,7 +1201,7 @@ namespace Profiler
                 {
                     bSessionAsked = false;
                     bInSession = true;
-                    before = { 0, nRate, nThreads, nSpikeMs };
+                    before = { 0, nRate, nThreads, nSpikeMs.load() };
                     nRate = session.rate, nThreads = session.threads, nSpikeMs = session.spikeMs;
                     lock.unlock();
                     QueryPerformanceCounter(&sessionStart);
@@ -1248,9 +1252,14 @@ namespace Profiler
             }
             const auto tick = frequency.QuadPart / std::max(nRate, 1);
 
+            // The busiest list omits blocked threads. Include the frame
+            // owners on request even if no frame ran during the session.
+            const bool waits = bInSession && session.includeWaits;
+            const DWORD mainId = (waits || nSpikeMs > 0) ? CpuScopes::MainThreadId() : 0;
+            const DWORD renderId = waits ? CpuScopes::RenderThreadId() : 0;
             for (auto& [id, thread] : threads)
-                if (thread.sampled && thread.alive)
-                    Sample(thread);
+                if (thread.alive && !thread.excluded && (thread.sampled || id == mainId || id == renderId))
+                    Sample(thread, stackKey);
             if (nSpikeMs > 0)
                 CheckFrames(frequency.QuadPart);
 
@@ -1343,7 +1352,7 @@ public:
             bThreadAlive = true;
             std::thread(Run).detach();
             FusionLog::Write("Profiler", "Settings", "%d samples a second of the %d busiest threads, a report every %d s, frames over %d ms on their own\n",
-                nRate, nThreads, nInterval, nSpikeMs);
+                nRate, nThreads, nInterval, nSpikeMs.load());
         };
 
         // Each frame of the main thread starts here
@@ -1351,8 +1360,6 @@ public:
         {
             if (!Profiler::bRunning)
                 return;
-            if (!Profiler::nMainThread)
-                Profiler::nMainThread = GetCurrentThreadId();
             if (Profiler::nSpikeMs <= 0)
                 return;
             LARGE_INTEGER now;

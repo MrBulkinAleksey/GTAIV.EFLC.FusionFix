@@ -77,6 +77,10 @@ export namespace CpuScopes
         std::vector<Row> rows;  // the busiest first
     };
 
+    // Remain available when a profiler session starts during a stall.
+    DWORD MainThreadId();
+    DWORD RenderThreadId();
+
     // Measures `frames` presented frames (debug server's thread; blocks, at most timeoutSeconds)
     Report Measure(int frames, int timeoutSeconds);
 }
@@ -92,6 +96,9 @@ namespace CpuScopes
     std::atomic<int> nScopes = 0;
 
     std::atomic<DWORD> mainThread = 0, renderThread = 0;
+
+    DWORD MainThreadId() { return mainThread.load(std::memory_order_relaxed); }
+    DWORD RenderThreadId() { return renderThread.load(std::memory_order_relaxed); }
 
     // This frame's sums, by any thread
     std::atomic<int64_t> frameTicks[MaxScopes][Kinds] = {};
@@ -157,8 +164,8 @@ namespace CpuScopes
     {
         // The first present of a new measurement drains stale counters.
         // Avoid hundreds of atomic exchanges during ordinary gameplay.
-        if (!bOn.load(std::memory_order_relaxed)) return;
         renderThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        if (!bOn.load(std::memory_order_relaxed)) return;
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
         const bool reset = bResetAsked.exchange(false);

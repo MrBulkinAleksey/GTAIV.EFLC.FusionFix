@@ -643,6 +643,7 @@ namespace DebugServer
         settings.functions = number("functions", settings.functions, 5, 500);
         settings.stacks = number("stacks", settings.stacks, 0, 1000);
         settings.spikes = number("spikes", settings.spikes, 0, 100);
+        settings.includeWaits = request.Number("include_waits", 0) != 0;
         const std::string report = Profiler::Session(settings);
         return Object({{"seconds", std::to_string(settings.seconds)}, {"rate", std::to_string(settings.rate)},
             {"threads", std::to_string(settings.threads)}, {"folded", Quote(Utf8(FusionLog::PathFor("Profiler", L".folded")))},
