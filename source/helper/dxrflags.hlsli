@@ -1082,6 +1082,22 @@ DXR_SHARED DXR_UINT LightingSampleAxis(DXR_UINT cell, DXR_UINT extent, DXR_UINT 
     return samplePixel < extent ? samplePixel : extent - 1u;
 }
 
+// ClassifyPixel uses lane bits 4 and 5 to flip the lighting phase in
+// X and Y. The unpaired pixel on an odd edge owns either phase. Rounding
+// an even extent down to even leaves the exception outside the viewport.
+// The compact lighting dispatch already contains only owners.
+DXR_SHARED bool ClassifyOwner(DXR_UINT lane, bool reflections, DXR_UINT x, DXR_UINT y,
+    DXR_UINT width, DXR_UINT height)
+{
+    return !reflections || ((!(lane & 16u) || x == (width & ~1u)) &&
+                            (!(lane & 32u) || y == (height & ~1u)));
+}
+
+DXR_SHARED bool ClassifyAnchor(DXR_UINT lane, bool reflections)
+{
+    return lane < (reflections ? 4u : 16u);
+}
+
 DXR_SHARED DXR_UINT ClassifyPatch(DXR_UINT x, DXR_UINT y)
 {
     return ((x >> 2u) & 3u) | (y & 12u);

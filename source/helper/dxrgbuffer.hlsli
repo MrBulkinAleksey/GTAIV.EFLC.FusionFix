@@ -322,7 +322,7 @@ uint PatchReceiver(uint2 p, uint patchIndex, float3 relative, float3 host)
     return LightSurface | (witness & 0x3fffffu);
 }
 
-uint ResolveVisibility(uint2 p, uint2 nominal, bool inside, bool sharedMask, bool owner, out uint2 material)
+uint ResolveVisibility(uint2 p, uint2 nominal, bool inside, bool sharedMask, bool owner, bool anchor, out uint2 material)
 {
     float3 relative = 0.0, host = 0.0;
     float distanceToEye = 0.0;
@@ -334,7 +334,6 @@ uint ResolveVisibility(uint2 p, uint2 nominal, bool inside, bool sharedMask, boo
     // A clamped odd edge still owns the initialisation of its patch,
     // but cannot stand in for a witness outside the original viewport.
     const uint patchIndex = ClassifyPatch(nominal.x,nominal.y);
-    const bool anchor = all((nominal & 3u) == uint2(frame & 1u,(frame >> 1u) & 1u));
     const bool pending = share && !anchor && request == LightSurface;
     uint result = 0u;
     material = 0u;

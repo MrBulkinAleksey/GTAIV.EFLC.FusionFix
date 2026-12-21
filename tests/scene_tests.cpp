@@ -5824,7 +5824,7 @@ TEST(scene_classification_visits_each_pixel_and_groups_lighting_owners)
             seen[pixel] = true;
             const unsigned x = pixel % 8, y = pixel / 8;
             CHECK((x % 2 + 2 * (y % 2) == phase) == (lane < 16));
-            CHECK((x % 4 == phase % 2 && y % 4 == phase / 2) == (lane < 4));
+            CHECK((x % 4 == phase % 2 && y % 4 == phase / 2) == DxrReflections::ClassifyAnchor(lane,true));
         }
     }
 }
@@ -5844,7 +5844,7 @@ TEST(scene_lighting_classification_preserves_phase_witnesses_and_odd_edges)
             CHECK(local < 256u);
             CHECK(x % 2 + 2 * (y % 2) == phase);
             const bool anchor = x % 4 == phase % 2 && y % 4 == phase / 2;
-            CHECK(anchor == (lane < 16u));
+            CHECK(anchor == ClassifyAnchor(lane,false));
             const unsigned patch = ClassifyPatch(x,y);
             CHECK(patch == x/4 + 4*(y/4));
             if (anchor && patch < 16) ++witnesses[patch];
@@ -5864,6 +5864,7 @@ TEST(scene_lighting_classification_preserves_phase_witnesses_and_odd_edges)
                             const unsigned u = gx + local % 16, v = gy + local / 16;
                             if ((u & ~1u) >= w || (v & ~1u) >= h) continue;
                             const unsigned x = (std::min)(u,w-1), y = (std::min)(v,h-1);
+                            CHECK(ClassifyOwner(lane,false,x,y,w,h));
                             const unsigned index = SurfaceWord(x,y,w,false);
                             CHECK(index < samples.size());
                             if (index >= samples.size()) continue;
@@ -5874,11 +5875,18 @@ TEST(scene_lighting_classification_preserves_phase_witnesses_and_odd_edges)
                 // owners. They must match the compact dispatch even when
                 // an odd edge moves the owner outside the first 16 lanes.
                 unsigned writes = 0;
-                for (unsigned y = 0; y < h; ++y)
-                    for (unsigned x = 0; x < w; ++x)
+                const unsigned columns = (w+7)/8, rows = (h+7)/8;
+                for (unsigned group = 0; group < columns*rows; ++group)
+                    for (unsigned lane = 0; lane < 64; ++lane)
                     {
-                        if (x != LightingSampleAxis(x/2,w,phase) ||
-                            y != LightingSampleAxis(y/2,h,phase >> 1u)) continue;
+                        const unsigned local = ClassifyPixel(lane,phase);
+                        const unsigned x = (group % columns)*8 + local % 8;
+                        const unsigned y = (group / columns)*8 + local / 8;
+                        if (x >= w || y >= h) continue;
+                        const bool owner = ClassifyOwner(lane,true,x,y,w,h);
+                        CHECK(owner == (x == LightingSampleAxis(x/2,w,phase) &&
+                                        y == LightingSampleAxis(y/2,h,phase >> 1u)));
+                        if (!owner) continue;
                         const unsigned cell = SurfaceWord(x,y,w,false);
                         CHECK(cell < samples.size() && samples[cell] == SurfaceWord(x,y,w,true));
                         ++writes;

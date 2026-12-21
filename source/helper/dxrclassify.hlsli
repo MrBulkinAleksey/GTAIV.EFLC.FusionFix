@@ -139,9 +139,10 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
             InterlockedAdd(workList[76],renderSize.x * renderSize.y - ReceiverCells(renderSize.x,renderSize.y));
     }
     const uint2 p = min(nominal,renderSize - 1u);
-    const bool owner = (passOptions.w & HasSurfaceDispatch) && all(p == LightingPixel(p >> 1u));
+    const bool owner = (passOptions.w & HasSurfaceDispatch) &&
+        ClassifyOwner(lane,reflections,p.x,p.y,renderSize.x,renderSize.y);
     uint2 material;
-    uint receiver = ResolveVisibility(p,nominal,inside,sharedMask,owner,material);
+    uint receiver = ResolveVisibility(p,nominal,inside,sharedMask,owner,ClassifyAnchor(lane,reflections),material);
     if ((passOptions.w & HasReceiverMaterials) && (receiver & LightSurface))
     {
         uint index = ReceiverIndex(p >> 1u);
