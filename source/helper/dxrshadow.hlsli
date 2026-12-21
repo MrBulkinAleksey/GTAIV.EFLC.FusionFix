@@ -39,7 +39,7 @@ bool OccludesSpan(uint key, float3 origin, float3 dir, float limit,
 {
     distanceHit = limit;
     coversSpan = false;
-    if (!key || (key-1u)/4u >= sceneInstanceCount) return false;
+    if (!key || !LiveMetaRow((key-1u)/4u,sceneMetadataBounds)) return false;
     uint address = ((key-1u)/4u) * MetaStride;
     uint offset = instanceMeta.Load(address+MetaBlockerInfo) >> 1u;
     if (!offset) return false;

@@ -7,8 +7,12 @@
 namespace DxrScene
 {
 #define DXR_META inline constexpr unsigned
+#define DXR_META_UINT unsigned
+#define DXR_META_FN inline constexpr
 #else
 #define DXR_META static const uint
+#define DXR_META_UINT uint
+#define DXR_META_FN
 #endif
 
 // A pane can receive a dedicated reflection and transmit other rays.
@@ -21,6 +25,24 @@ DXR_META MainInstanceMask = 1u | ThinPaneMask | 16u | 32u | 64u | 128u;
 // Inline queries have no shader table. Use bit zero of the instance
 // contribution to request object coordinates for deferred diffuse hits.
 DXR_META LocalHitPosition = 1u;
+
+// InstanceID addresses the metadata row, even in compacted TLAS lists.
+// Reserve at most 255 rows between the actor prefix and the world.
+DXR_META_FN DXR_META_UINT MetaWorldBase(DXR_META_UINT prefix)
+{
+    return (prefix + 255u) & ~255u;
+}
+
+// Cached shadow hints can outlive a change in the actor count. Exclude
+// both the unused gap and the retired end before reading a triangle.
+DXR_META_FN bool LiveMetaRow(DXR_META_UINT row, DXR_META_UINT bounds)
+{
+    DXR_META_UINT prefix = bounds >> 16u;
+    return row < (bounds & 65535u) && (row < prefix || row >= MetaWorldBase(prefix));
+}
+
+#undef DXR_META_UINT
+#undef DXR_META_FN
 
 DXR_META MetaStride = 168u;
 DXR_META MetaTriangleOffset = 0u;

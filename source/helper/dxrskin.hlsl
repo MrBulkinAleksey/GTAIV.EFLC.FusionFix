@@ -175,10 +175,11 @@ void GatherInstances(uint i : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     if (lane < 8u) membership[lane] = 0u;
     GroupMemoryBarrierWithGroupSync();
-    uint mask = 0u;
+    uint idAndMask = 0u;
     bool packed = (poseFlags & 16u) != 0u;
     uint tail = packed ? i*16u : i*64u+48u;
-    if (i < (vertices & 65535u)) mask = bindMesh.Load(tail) >> 24u;
+    if (i < (vertices & 65535u)) idAndMask = bindMesh.Load(tail);
+    uint mask = idAndMask >> 24u;
     uint word = lane >> 5u;
     uint bit = 1u << (lane & 31u);
     bool pane = (mask & PaneMask) != 0u && !(mask & 4u) && (indices & 65535u) != 0u;
@@ -206,9 +207,9 @@ void GatherInstances(uint i : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     {
         uint source = vertices >> 16u;
         uint dst = (bindMesh.Load(offsets+12u) + (bones >> 16u) + i) * 64u;
-        uint src = source*MetaStride + MetaCurrent;
         uint4 pad = bindMesh.Load4(source*16u);
         pad.x &= 0x00ffffffu;
+        uint src = pad.x*MetaStride + MetaCurrent;
         posed.Store4(dst,palette.Load4(src));
         posed.Store4(dst+16u,palette.Load4(src+16u));
         posed.Store4(dst+32u,palette.Load4(src+32u));
@@ -218,10 +219,11 @@ void GatherInstances(uint i : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint4 starts = bindMesh.Load4(offsets+(i >> 6u)*16u);
     // The metadata copy precedes this dispatch. Read the same row-major
     // transform that the hit shader sees, once for all output lists.
-    uint4 row0 = palette.Load4(i*MetaStride+MetaCurrent);
-    uint4 row1 = palette.Load4(i*MetaStride+MetaCurrent+16u);
-    uint4 row2 = palette.Load4(i*MetaStride+MetaCurrent+32u);
-    uint4 header = bindMesh.Load4(tail);
+    uint4 header = uint4(idAndMask,bindMesh.Load3(tail+4u));
+    uint transform = (idAndMask & 0x00ffffffu)*MetaStride + MetaCurrent;
+    uint4 row0 = palette.Load4(transform);
+    uint4 row1 = palette.Load4(transform+16u);
+    uint4 row2 = palette.Load4(transform+32u);
     starts.yz += uint2(indices & 65535u, (indices & 65535u)+(indices >> 16u));
     [unroll] for (uint k=0u; k<4u; ++k)
     {

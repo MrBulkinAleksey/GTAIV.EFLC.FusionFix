@@ -974,7 +974,7 @@ namespace DxrReflections
                     return int(std::clamp(std::floor(v), -1.0f, 16.0f));
                 };
                 FogGuides fog{};
-                fog.instances = scene.PlacedInstances();
+                fog.metadataBounds = scene.MetadataBounds();
                 fog.enabled = (cb.flags & F::Fog) && !(disabled & Protocol::PerfDisable::FogLights);
                 fog.cache = (cb.flags & F::Fog) && !frame->LegacyFog && fogCells;
                 if (fog.cache)
@@ -1718,7 +1718,7 @@ namespace DxrReflections
         struct FogGuides
         {
             uint32_t height[9][8], words[64];
-            uint32_t instances, enabled, anyLamp, cache;
+            uint32_t metadataBounds, enabled, anyLamp, cache;
             float previousEye[3], previousSlices;
             Protocol::FogCloudTile cloud;
         };
@@ -2715,7 +2715,7 @@ namespace DxrReflections
                 device->CreateShaderResourceView(res, &desc, CpuHandle(slot));
             };
             makeRawSrv(5, scene.SurfaceNormals(), scene.SurfaceNormalWords());
-            makeRawSrv(6, scene.InstanceMetaBuffer(), scene.PlacedInstances() * UINT(sizeof(DxrScene::InstanceMeta) / 4));
+            makeRawSrv(6, scene.InstanceMetaBuffer(), scene.MetadataExtent() * UINT(sizeof(DxrScene::InstanceMeta) / 4));
             makeRawSrv(7, scene.SurfaceUvs(), scene.SurfaceUvWords());
             makeRawSrv(8, scene.TexturePool(), scene.TexturePoolWords());
             D3D12_SHADER_RESOURCE_VIEW_DESC atlas{};
