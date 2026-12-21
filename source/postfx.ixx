@@ -137,18 +137,9 @@ private:
         R.bSkySideUsed = false;
         ReleaseTarget(R.RTEnvironmentTex, R.RTEnvironmentSurf);
         R.environmentFrame = 0;
-        for (auto& target : R.CloudReflectionHalf)
-        {
-            SAFE_RELEASE(target.surf);
-            SAFE_RELEASE(target.tex);
-            target = {};
-        }
-        R.cloudHalfRetryStart = R.rayCloudRetryStart = 0;
-        SAFE_RELEASE(R.RayCloudSurf);
-        SAFE_RELEASE(R.RayCloudTex);
-        R.nRayCloudFrame = 0;
-        R.rayCloudFullUpdates = R.rayCloudTileUpdates = 0;
-        R.carCloudSize = R.rayCloudSize = R.rayCloudRequest = 0;
+        ReleaseHalfCloudMaps();
+        ReleaseRayCloudMap();
+        R.carCloudSize = 0;
         ReleaseTarget(R.CloudSkyRefTex, R.CloudSkyRefSurf);
         R.nCloudSkyRefFrame = 0;
         ReleaseTarget(R.SkyTransmittanceTex, R.SkyTransmittanceSurf);

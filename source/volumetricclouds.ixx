@@ -134,6 +134,28 @@ static PostFxResource::CloudReflectionHalfTarget* ReflectionHalfTarget(IDirect3D
     return slot;
 }
 
+export void ReleaseRayCloudMap()
+{
+    auto& R = PostFxResources;
+    SAFE_RELEASE(R.RayCloudSurf);
+    SAFE_RELEASE(R.RayCloudTex);
+    R.nRayCloudFrame = R.rayCloudSize = R.rayCloudRequest = 0;
+    R.rayCloudFullUpdates = R.rayCloudTileUpdates = R.rayCloudRetryStart = 0;
+}
+
+export void ReleaseHalfCloudMaps()
+{
+    auto& R = PostFxResources;
+    for (auto& target : R.CloudReflectionHalf)
+    {
+        if (!target.surf && !target.tex) continue;
+        SAFE_RELEASE(target.surf);
+        SAFE_RELEASE(target.tex);
+        target = {};
+    }
+    R.cloudHalfRetryStart = 0;
+}
+
 // Only retry a larger map on a settings change or device reset.
 static bool EnsureRayCloudMap(IDirect3DDevice9* device)
 {
@@ -145,9 +167,7 @@ static bool EnsureRayCloudMap(IDirect3DDevice9* device)
         if (CloudAllocationCoolingDown(R.rayCloudRetryStart)) return false;
     }
 
-    SAFE_RELEASE(R.RayCloudSurf);
-    SAFE_RELEASE(R.RayCloudTex);
-    R.nRayCloudFrame = R.rayCloudSize = 0;
+    ReleaseRayCloudMap();
     R.rayCloudRequest = desired;
     for (UINT candidate : { 1536u, 1024u, 768u, 512u })
     {
@@ -175,7 +195,20 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     ProfilerScope timed(pDevice, reflection ? reflectionSection : kProfClouds);
     auto& R = PostFxResources;
     auto status = [&](const char* why) { (reflection ? R.szCloudsReflectionStatus : R.szCloudsStatus) = why; };
-    if (!R.VolumetricCloudsEnabled())
+    const bool enabled = R.VolumetricCloudsEnabled();
+    const bool reflectClouds = enabled && R.CloudsEffect && R.bVolumetricCloudsReflections &&
+        R.fVolumetricCloudsReflectionBrightness > 0.0f;
+    bool rayClouds = !reflection && reflectClouds && R.RTReflectionsEnabled();
+    // Drop unused maps in the main fog pass, after SSR has finished reading
+    // them. Keep them across short gaps, nightfall and dynamic resizes.
+    if (!reflection)
+    {
+        if (!rayClouds && R.rayCloudRequest)
+            ReleaseRayCloudMap();
+        if (!reflectClouds || (!R.bVolumetricCloudsReflectionsHalfRes && !R.bCarCloudReflectionsHalfRes))
+            ReleaseHalfCloudMaps();
+    }
+    if (!enabled)
         return status("off in the ini");
     if (!R.CloudsEffect)
         return status("no effect");
@@ -189,8 +222,6 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         return status("cloud reflection brightness is zero");
     // At night cloud reflections showed nothing for some 2.6 GPU milliseconds. The sun-shadow cutoff
     // is higher than the horizon, however, and also hid brightly lit clouds at sunrise and sunset.
-    bool rayClouds = !reflection && R.RTReflectionsEnabled() && R.bVolumetricCloudsReflections &&
-                     R.fVolumetricCloudsReflectionBrightness > 0.0f;
     if ((reflection || rayClouds) && !R.bVolumetricCloudsReflectionsAtNight)
     {
         const float elevation = RenderSkip::SunElevation();
@@ -370,8 +401,8 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     }
     // Matched to the sky in the scene behind them, while the march has targets of its own to draw
     // into and can read the scene; the reflections keep the game's cloud colour.
-    const bool halfSize = !reflection && R.CloudSurf[0] && R.CloudSurf[1] && R.CloudSurf[2] && R.CloudMarchSurf[0] && R.CloudMarchSurf[1];
-    const bool canReadScene = halfSize && R.CloudSkyRefSurf;
+    const bool multiPass = !reflection && R.CloudSurf[0] && R.CloudSurf[1] && R.CloudSurf[2] && R.CloudMarchSurf[0] && R.CloudMarchSurf[1];
+    const bool canReadScene = multiPass && R.CloudSkyRefSurf;
     // The shaded side is lit by the sky above it rather than the sun: it takes the sky's hue at its
     // own brightness, by VolumetricCloudsSkyLight, and the sunlit side some of it too. The hue of
     // the sky on screen (CloudsSkyRef, in Clouds.fx), the reflections that of the frame before:
@@ -594,14 +625,14 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     const int prevAccum = 1 + R.nCloudAccumIndex;
     const int nextAccum = 1 + (R.nCloudAccumIndex ^ 1);
     D3DSURFACE_DESC halfDesc = {};
-    if (halfSize)
-        R.CloudSurf[0]->GetDesc(&halfDesc);
-    const float halfWidth = halfSize ? float(halfDesc.Width) : width, halfHeight = halfSize ? float(halfDesc.Height) : height;
+    if (multiPass && (FAILED(R.CloudSurf[0]->GetDesc(&halfDesc)) || !halfDesc.Width || !halfDesc.Height))
+        return fail("invalid cloud surface");
+    const float halfWidth = multiPass ? float(halfDesc.Width) : width, halfHeight = multiPass ? float(halfDesc.Height) : height;
     const float depthTexel[2] = { 1.0f / width, 1.0f / height };
     effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec2DepthTexel"), depthTexel, 2);
 
     // The fourth components carry camera motion and the wrapped coverage offset in metres.
-    const bool history = halfSize && FrameHistory::CanReproject(R.nCloudAccumFrame);
+    const bool history = multiPass && FrameHistory::CanReproject(R.nCloudAccumFrame);
     if (history)
     {
         const D3DXMATRIX& m = FrameHistory::Previous().ViewProjectionNoJitter;
@@ -650,7 +681,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             const bool recent = R.nCloudSkyRefFrame && FrameHistory::Frame() - R.nCloudSkyRefFrame <= 2;
             return SetTextureBoth(pDevice, 7, recent && R.CloudSkyRefTex ? R.CloudSkyRefTex->mD3DTexture : nullptr);
         };
-        if (!halfSize) // Full-size fallback or native reflections. Only planar rays sample depth.
+        if (!multiPass) // Full-size fallback or native reflections. Only planar rays sample depth.
             return (paraboloid || depth()) && noise() && brightness();
         if (target == R.CloudSkyRefSurf)
             return depth() && SetTextureBoth(pDevice, 6, sceneBase) && sky();
@@ -682,10 +713,10 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         const float x0 = target == sceneSurface ? originX : float(phase % side) * w;
         const float y0 = target == sceneSurface ? originY : float(phase / side) * h;
         // The light pass sampled the scene. Unbind it before compositing.
-        if (target == sceneSurface && halfSize && !SetTextureBoth(pDevice, 6, nullptr))
+        if (target == sceneSurface && multiPass && !SetTextureBoth(pDevice, 6, nullptr))
             return false;
         if (FAILED(real->SetRenderTarget(0, target)) ||
-            (halfSize && target == R.CloudMarchSurf[0] && FAILED(real->SetRenderTarget(1, R.CloudMarchSurf[1]))))
+            (multiPass && target == R.CloudMarchSurf[0] && FAILED(real->SetRenderTarget(1, R.CloudMarchSurf[1]))))
             return false;
         D3DVIEWPORT9 viewport = { DWORD(x0), DWORD(y0), DWORD(w), DWORD(h), 0.0f, 1.0f };
         if (FAILED(real->SetViewport(&viewport)))
@@ -743,7 +774,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         return true;
     };
 
-    if (halfSize)
+    if (multiPass)
     {
         // The sky's brightness first, blended into its 1 x 1 target; the march reads it.
         if (R.CloudSkyRefSurf)
