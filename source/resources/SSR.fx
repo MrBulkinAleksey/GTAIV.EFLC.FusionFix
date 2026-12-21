@@ -484,7 +484,9 @@ float2 TemporalHistoryUV(float2 uv, float4 clip, out bool checkDepth)
     [branch]
     if (fUseMotion > 0.0 && clip.w > 0.0)
     {
-        float2 moved = uv + tex2Dlod(MotionTex, float4(uv, 0, 0)).xy + vec2MotionJitter;
+        // MotionUV saturates off-screen vectors before the jitter correction.
+        float2 velocity = tex2Dlod(MotionTex, float4(uv, 0, 0)).xy;
+        float2 moved = all(abs(velocity) < 1.0) ? uv + velocity + vec2MotionJitter : -1.0;
         // More than a pixel and a half from where the camera alone takes it
         if (any(abs(moved - prevUV) > 1.5 * vec2InvViewportSize))
             checkDepth = false;

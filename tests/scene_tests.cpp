@@ -645,6 +645,22 @@ TEST(reflection_history_rejects_partial_footprints_outside_the_active_image)
     CHECK(!InsideRaster(852.75f + 0.375f, 0.5f, 853u, 533u));
 }
 
+TEST(saturated_motion_rejects_history_before_jitter_can_cross_the_opposite_edge)
+{
+    using RasterHistory::MotionWithinViewport;
+    using RasterHistory::InsideRaster;
+    // A three-quarter pixel jitter shift would hide the disocclusion.
+    CHECK(InsideRaster(0.5f + 853.f - 0.75f, 20.5f, 853u, 533u));
+    CHECK(InsideRaster(20.5f, 532.5f - 533.f + 0.75f, 853u, 533u));
+    CHECK(!MotionWithinViewport(1.f, 0.f));
+    CHECK(!MotionWithinViewport(0.f, -1.f));
+    CHECK(!MotionWithinViewport(-1.f, 0.f));
+    CHECK(!MotionWithinViewport(0.f, 1.f));
+    CHECK(!MotionWithinViewport(1.f, 1.f));
+    CHECK(!MotionWithinViewport(std::numeric_limits<float>::quiet_NaN(), 0.f));
+    CHECK(MotionWithinViewport(-0.99951171875f, 0.99951171875f));
+}
+
 TEST(upscale_camera_pan_keeps_disocclusions_outside_history)
 {
     using namespace UpscaleInput;

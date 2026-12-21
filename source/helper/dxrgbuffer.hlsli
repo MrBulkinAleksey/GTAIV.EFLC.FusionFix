@@ -415,7 +415,10 @@ float ReceiverReactivity(uint2 pixel)
 bool ReceiverDisplacement(uint2 pixel, out float2 delta)
 {
     float2 velocity = receiverMotion[pixel];
-    delta = velocity * float2(renderSize) + previousJitter - jitter;
+    // A saturated vector explicitly rejects history. Preserve its full
+    // displacement so PreviousReceiver cannot fall back to camera motion.
+    float2 shift = MotionWithinViewport(velocity.x, velocity.y) ? previousJitter - jitter : 0.0;
+    delta = velocity * float2(renderSize) + shift;
     return (passOptions.w & HasReceiverMotion) && all(isfinite(velocity)) && all(abs(velocity) <= 1.0);
 }
 

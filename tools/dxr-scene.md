@@ -425,7 +425,7 @@ Compare `DXR TLAS decisions` with `DXR TLAS packing` on a streaming route. The p
 
 Half-resolution lighting, shadow and water history use the previous frame's rotated sample positions. Reprojection rejects pixels outside the active image before mapping to the nearest valid grid edge. With odd dimensions the final pair of centres can be just one pixel apart. The nearest and bilinear lighting reads share that coordinate.
 
-A missing or invalid motion vector allows camera reprojection for temporal filtering. It cannot authorize skipping a lighting or building shadow trace, using a stationary screen hit or borrowing a vehicle reflection from the environment map.
+A motion vector saturated to one viewport signals disocclusion. Reject it before jitter can move the lookup onto the opposite edge. A missing or malformed motion vector allows camera reprojection for temporal filtering. It cannot authorize skipping a lighting or building shadow trace, using a stationary screen hit or borrowing a vehicle reflection from the environment map.
 
 Stable lighting reuse covers receivers 12–35 m away. Adaptive GI can reuse one phase out to 50 m for low-variance surfaces outside penumbrae. Camera travel and the current and previous pressure limit this extension to the unfaded range. A five-frame pattern selects one phase below 0.5 pressure and two nonconsecutive phases at or above 0.5. Adaptive sampling also admits a second phase at low pressure on converged patches away from penumbrae. Reprojection, local light and caster hashes, depth, normals, luminance and short-term variance must pass. Check for one-frame lag at shadow boundaries. Debug views disable this path.
 

@@ -462,7 +462,9 @@ float4 TemporalAO_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     bool checkDepth = true;
     if (fUseMotion > 0.0)
     {
-        float2 moved = uv + tex2Dlod(MotionTex, float4(uv, 0, 0)).xy + vec2MotionJitter;
+        // MotionUV saturates off-screen vectors before the jitter correction.
+        float2 velocity = tex2Dlod(MotionTex, float4(uv, 0, 0)).xy;
+        float2 moved = all(abs(velocity) < 1.0) ? uv + velocity + vec2MotionJitter : -1.0;
         if (any(abs(moved - prevUV) > 1.5 * vec2InvViewportSize))
             checkDepth = false;
         prevUV = moved;

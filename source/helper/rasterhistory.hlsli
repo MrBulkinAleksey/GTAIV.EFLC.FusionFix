@@ -15,6 +15,16 @@ bool InsideRaster(float x, float y, float width, float height)
     return x >= 0.0f && x < float(width) && y >= 0.0f && y < float(height);
 }
 
+// MotionUV clamps to one viewport and writes (1,1) behind the eye.
+// Test before jitter, which can pull a saturated vector back on screen.
+#ifdef __cplusplus
+inline constexpr
+#endif
+bool MotionWithinViewport(float x, float y)
+{
+    return x > -1.0f && x < 1.0f && y > -1.0f && y < 1.0f;
+}
+
 // Standard perspective depth, before transparent geometry. The tolerance
 // scales with reciprocal distance so an ordinary slope keeps its own motion.
 #ifdef __cplusplus

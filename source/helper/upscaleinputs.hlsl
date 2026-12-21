@@ -88,7 +88,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const float2 receiver = velocity[p];
     // Keep an off-screen vector for disocclusion, but never mix it with
     // reflection motion or spread it to adjacent background pixels.
-    const bool validMotion = all(abs(receiver) < 1.0);
+    const bool validMotion = MotionWithinViewport(receiver.x, receiver.y);
     const float2 centrePx = float2(p) + sampleOffset;
     const float2 previousPx = centrePx + receiver * float2(renderSize);
     const bool receiverInside = validMotion && InsideRaster(previousPx.x, previousPx.y, renderSize.x, renderSize.y);
@@ -101,7 +101,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     [branch] if (dilate || (masks && nearCount > 0))
     {
         const float2 foreground = velocity[source];
-        if (all(abs(foreground) < 1.0))
+        if (MotionWithinViewport(foreground.x, foreground.y))
         {
             const float2 offset = (mv - foreground) * float2(renderSize);
             const float distanceSq = dot(offset, offset);
