@@ -715,20 +715,19 @@ private:
         }
     }
 
-    // Hi-Z for occlusion culling (occlusion.ixx), right after PublishSceneDepth: the farthest depth of every 4 x 4 pixels of
-    // the world into HiZTex[0], of every 4 x 4 of those into the next, until it's no wider than kHiZMaxWidth; the last
-    // copied to system memory with an event query after it. A copy the GPU is done with goes to Occlusion::Publish,
-    // oldest first. Nothing is waited for: with every copy still in flight, this frame has no grid.
-    static void BuildHiZ(IDirect3DDevice9* pDevice)
+    // Retire queries in submission order without waiting. After a GPU backlog
+    // only the newest usable grid needs a CPU pyramid and a publication.
+    static void PollHiZ()
     {
         auto& R = PostFxResources;
-        if (!pDevice)
-            return;
+        PostFxResource::HiZReadback* completed[R.kHiZReadbacks]{};
+        size_t count = 0;
+        const auto frame = FrameHistory::Frame();
         for (;;)
         {
             PostFxResource::HiZReadback* oldest = nullptr;
             for (auto& r : R.HiZReadbacks)
-                if (r.pending && (!oldest || r.frame < oldest->frame))
+                if (r.pending && (!oldest || frame - r.frame > frame - oldest->frame))
                     oldest = &r;
             if (!oldest)
                 break;
@@ -736,18 +735,36 @@ private:
             if (hr == S_FALSE)
                 break;
             oldest->pending = false;
-            D3DLOCKED_RECT locked = {};
-            if (hr == S_OK && SUCCEEDED(oldest->memory->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-            {
-                if (locked.Pitch >= int(oldest->width * sizeof(float)))
-                    Occlusion::Publish((const uint8_t*)locked.pBits, UINT(locked.Pitch), int(oldest->width), int(oldest->height),
-                                       oldest->scaleU, oldest->scaleV, oldest->viewProjection, oldest->position, oldest->nearPlane,
-                                       oldest->farPlane, oldest->frame);
-                oldest->memory->UnlockRect();
-            }
+            if (hr == S_OK && oldest->occluders == Occlusion::nOccluderCategories)
+                completed[count++] = oldest;
         }
+        while (count)
+        {
+            auto& ready = *completed[--count];
+            D3DLOCKED_RECT locked{};
+            if (FAILED(ready.memory->LockRect(&locked, nullptr, D3DLOCK_READONLY))) continue;
+            const bool valid = locked.pBits && locked.Pitch >= int(ready.width * sizeof(float));
+            if (valid)
+                Occlusion::Publish(static_cast<const uint8_t*>(locked.pBits), UINT(locked.Pitch), int(ready.width), int(ready.height),
+                                   ready.scaleU, ready.scaleV, ready.viewProjection, ready.position, ready.nearPlane,
+                                   ready.farPlane, ready.frame, ready.occluders);
+            ready.memory->UnlockRect();
+            if (valid) break;
+        }
+    }
 
-        if (!Occlusion::Enabled() || !R.HiZEffect || PassTargetCoolingDown(R.hiZFailedAt) ||
+    // Reduce 4 x 4 blocks of world depth until the grid fits the readback budget.
+    static void BuildHiZ(IDirect3DDevice9* pDevice)
+    {
+        auto& R = PostFxResources;
+        if (!pDevice) return;
+        if (!Occlusion::Enabled())
+        {
+            if (R.nHiZLevels || R.hiZFailedAt) R.ReleaseHiZ();
+            return;
+        }
+        PollHiZ();
+        if (!R.HiZEffect || PassTargetCoolingDown(R.hiZFailedAt) ||
             !R.SceneDepthTex || !R.SceneDepthTex->mD3DTexture || !R.SceneDepthSurf ||
             !R.nSceneDepthFrame || R.nSceneDepthFrame != FrameHistory::Frame() ||
             !R.mMaterialIdRT || !R.mMaterialIdRT->mD3DTexture)
@@ -855,6 +872,7 @@ private:
         {
             slot->pending = true;
             slot->frame = FrameHistory::Frame();
+            slot->occluders = occluders;
             slot->width = R.HiZWidth[last];
             slot->height = R.HiZHeight[last];
             // A texel of the last level covers 4^levels pixels of the depth

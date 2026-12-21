@@ -754,6 +754,7 @@ public:
         float position[3] = {};
         float nearPlane = 0.0f, farPlane = 0.0f;
         uint32_t frame = 0;
+        int occluders = 0;
     } HiZReadbacks[kHiZReadbacks];
     void ReleaseHiZ()
     {

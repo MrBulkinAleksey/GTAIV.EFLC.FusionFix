@@ -75,7 +75,7 @@ export namespace Occlusion
     // scaleU / scaleV how many texels of the grid one width / height of the screen takes (a texel covers 4^n pixels
     // where the screen took no whole number of them: the last one is cut short)
     void Publish(const uint8_t* texels, uint32_t pitchBytes, int width, int height, float scaleU, float scaleV,
-                 const float viewProjection[16], const float position[3], float nearPlane, float farPlane, uint32_t renderFrame);
+                 const float viewProjection[16], const float position[3], float nearPlane, float farPlane, uint32_t renderFrame, int occluders);
 }
 
 namespace Occlusion
@@ -98,6 +98,7 @@ namespace Occlusion
         float wLength = 1.0f;       // length of the w column's xyz: w of a point moves by this per metre along the view
         float forward[3]{};         // where the camera looked: the w column, normalised
         float turnU = 0.0f, turnV = 0.0f; // how far the screen slides, in widths / heights, per radian the camera turns
+        int occluders = 0;
         uint32_t renderFrame = 0;
         uint64_t published = 0;     // GetTickCount64
 
@@ -212,7 +213,7 @@ namespace Occlusion
     LARGE_INTEGER qpcFrequency{};
 
     void Publish(const uint8_t* texels, uint32_t pitchBytes, int width, int height, float scaleU, float scaleV,
-                 const float viewProjection[16], const float position[3], float nearPlane, float farPlane, uint32_t renderFrame)
+                 const float viewProjection[16], const float position[3], float nearPlane, float farPlane, uint32_t renderFrame, int occluders)
     {
         if (!texels || width <= 0 || height <= 0 || pitchBytes / sizeof(float) < size_t(width))
             return;
@@ -272,6 +273,7 @@ namespace Occlusion
             g->forward[i] = m[3 + 4 * i] / g->wLength;
         g->turnU = 0.5f * std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]) / g->wLength;
         g->turnV = 0.5f * std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]) / g->wLength;
+        g->occluders = occluders;
         g->renderFrame = renderFrame;
         g->published = GetTickCount64();
         {
@@ -311,7 +313,7 @@ namespace Occlusion
     // Whether the probe can tell anything at all: Visible when it can
     Outcome Precheck(const Probe& p)
     {
-        if (!p.grid)
+        if (!p.grid || p.grid->occluders != nOccluderCategories)
             return NoGrid;
         if (GetTickCount64() - p.grid->published > StaleMs)
             return Stale;
