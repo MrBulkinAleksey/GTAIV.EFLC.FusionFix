@@ -383,6 +383,12 @@ namespace DxrReflections
                     if (glass) ClearOutput(cmd, glass, 7);
                     return glass != nullptr;
                 }
+                // World-space waves do not depend on the active render grid.
+                // Capture host continuity before discarding screen histories.
+                const bool sceneChanged = sceneEpoch != frame->SceneEpoch;
+                const bool consecutive = lastFrame + 1u == frame->FrameIndex;
+                const bool keepWakes = hasHistory && !sceneChanged && consecutive &&
+                    (frame->Flags & Protocol::ReflectionFlags::HistoryValid);
                 // Lighting-only configurations share the same maximum render
                 // extent through the normal buffer, including dynamic resolution.
                 const auto capacity = (output ? output : normal)->GetDesc();
@@ -415,7 +421,7 @@ namespace DxrReflections
                 }
 
                 const float requested = (frame->Flags & Protocol::ReflectionFlags::Budget) ? frame->TargetMs : 0.f;
-                if ((requested > 0) != (target > 0) || frame->SceneEpoch != sceneEpoch || !hasHistory)
+                if ((requested > 0) != (target > 0) || sceneChanged || !hasHistory)
                 {
                     if (requested != target || frame->SceneEpoch != sceneEpoch) pressure = 0;
                     budgetSum = 0;
@@ -603,7 +609,6 @@ namespace DxrReflections
 
                 ID3D12DescriptorHeap* heaps[] = { srvUavHeap.Get() };
                 cmd->SetDescriptorHeaps(1, heaps);
-                const bool sceneChanged = sceneEpoch != frame->SceneEpoch;
                 // Diagnostic colours and depths are incompatible with the
                 // previous view, including the alternating storefront samples.
                 if (sceneChanged || frame->Fx.Debug != lastDebugView)
@@ -835,7 +840,7 @@ namespace DxrReflections
                 constexpr uint32_t coverage = F::ScreenAO | F::ScreenGI;
                 const ScreenGiCoverage screenGi{cb.gridOrigin[3], cb.screenGIRange, cb.screenGIRayLength};
                 extras.changedCoverage = ChangedCoverage(sampling, lastSampling, screenGi, lastScreenGi);
-                if (!hasHistory || lastFrame + 1u != frame->FrameIndex || ((sampling ^ lastSampling) & ~coverage))
+                if (!hasHistory || !consecutive || ((sampling ^ lastSampling) & ~coverage))
                     cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
                 // Each GI reservoir holds the residual after screen coverage.
                 // Rebuild it on handover without dropping unrelated histories.
@@ -865,10 +870,9 @@ namespace DxrReflections
                 const bool simulateWaves = cb.waterFlags != 0;
                 if (simulateWaves)
                 {
-                    const bool continuous = lastWater == cb.waterFlags && travel < 64.f && alignment > 0.8f &&
-                        (cb.flags & F::HistoryValid);
+                    const bool continuous = keepWakes && lastWater == cb.waterFlags && travel < 64.f && alignment > 0.8f;
                     const auto update = wakeClock.Advance(frame->WaterTimeMs,continuous);
-                    if (previousWater && !update.reset && lastWaterIntensity == cb.waterIntensity)
+                    if (previousWater && !update.reset && (cb.flags & F::HistoryValid) && lastWaterIntensity == cb.waterIntensity)
                         cb.waterHistory |= 1u;
                     cb.rippleCount = ripples.Prepare(scene, cb.eyePosition, cb.gridOrigin, frame->WaterTimeMs,
                         update, frame->Fx);
