@@ -46,6 +46,34 @@
 
 namespace RS = RenderScene;
 
+TEST(presentation_cadence_restarts_after_a_cut_pause_or_invalid_interval)
+{
+    RS::PresentationCadence timing;
+    const int64_t start = int64_t(1) << 55;
+    timing.Advance(start,1000);
+    CHECK(timing.milliseconds == 0.0);
+    timing.Advance(start+10,1000);
+    timing.Advance(start+40,1000);
+    CHECK(timing.milliseconds == 12.0);
+    timing.Advance(start+60,1000,true);
+    CHECK(timing.milliseconds == 0.0);
+    timing.Advance(start+80,1000);
+    CHECK(timing.milliseconds == 20.0);
+    timing.Advance(start+330,1000);
+    CHECK(timing.milliseconds == 0.0);
+    timing.Advance(start+338,1000);
+    CHECK(timing.milliseconds == 8.0);
+    timing.Advance(start+338,1000);
+    CHECK(timing.milliseconds == 0.0);
+    timing.Advance(start+339,0);
+    CHECK(timing.milliseconds == 0.0);
+    timing = {};
+    timing.Advance(start+380,1000);
+    CHECK(timing.milliseconds == 0.0);
+    timing.Advance(start+396,1000);
+    CHECK(timing.milliseconds == 16.0);
+}
+
 TEST(frame_pacing_matches_linear_interpolation_with_sparse_queries)
 {
     constexpr size_t count = 128;

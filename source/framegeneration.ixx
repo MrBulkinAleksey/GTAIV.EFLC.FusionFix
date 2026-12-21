@@ -160,8 +160,7 @@ namespace
 
     // Pacing, render thread
     LARGE_INTEGER Frequency{};
-    LARGE_INTEGER LastFrameEnd{};   // the previous frame's OnBeforePresent, 0 before the first
-    double FrameMs = 0.0;           // smoothed time between two rendered frames
+    RenderScene::PresentationCadence Cadence;
     DWORD RenderThread = 0;
 
     // The rendered frame waiting in PresentRT for its Present, after the generated one went
@@ -219,7 +218,7 @@ namespace
         {
             ++frames;
             late += wasLate;
-            frameMs += FrameMs;
+            frameMs += Cadence.milliseconds;
             gapMs += gap;
             delayMs += delay;
             gapMin = std::min(gapMin, gap);
@@ -513,10 +512,10 @@ namespace
         return true;
     }
 
-    void ResetPacing()
+    void ResetPacing(int64_t anchor = 0)
     {
-        LastFrameEnd = {};
-        FrameMs = DrawsEma = 0.0;
+        Cadence = {anchor};
+        DrawsEma = 0.0;
         ResetPacingTargets();
         // Keep the disjoint query paired until the next boundary. Its
         // timestamps no longer refer to one continuous draw counter.
@@ -785,7 +784,7 @@ namespace
         if (generated)
         {
             GeneratedAt = presentedAt;
-            PendingDue = After(presentedAt, std::clamp(FrameMs * fDelay, 0.0, 50.0));
+            PendingDue = After(presentedAt, std::clamp(Cadence.milliseconds * fDelay, 0.0, 50.0));
         }
         else if ((nDebug & Debug::PacingLog) && GeneratedAt.QuadPart)
             Stats.Add(Ms(GeneratedAt, presentedAt), Ms(GeneratedAt, PendingDue), late);
@@ -845,6 +844,7 @@ namespace
         if (GetCurrentThreadId() != RenderThread || bInPresent) return;
         // The hooks remain installed after a switch to helper presentation.
         if (mode != Mode::On || bPresentedByHelper || bEndOfFrameOnly) return;
+        if (!Cadence.last && !bPending) return;
         ++DrawsThisFrame;
         // The targets and the queries go at the Reset
         if (rage::grcDevice::IsDeviceLost())
@@ -1240,21 +1240,25 @@ namespace
         }
 
         RenderThread = GetCurrentThreadId();
-        auto now = Now();
-        if (LastFrameEnd.QuadPart)
+        // Menu draws and frames without a prepared pair cannot predict
+        // either the interval or the draw count after interpolation resumes.
+        const bool eligible = hudLess && Upscaler::IsFrameGenerationReady() && !IsMenuActive() && !WaitingForTargets();
+        if (eligible || bPending)
         {
-            auto frame = Ms(LastFrameEnd, now);
-            if (frame > 0.0 && frame < 250.0)
-                FrameMs = FrameMs > 0.0 ? FrameMs + (frame - FrameMs) * 0.1 : frame;
-            else
-                ResetPacing();
+            const auto now = Now();
+            const bool running = Cadence.last != 0;
+            Cadence.Advance(now.QuadPart, Frequency.QuadPart);
+            // Never replay a stale pair after a long pause, even if the
+            // first returning frame is the menu itself.
+            if (running && Cadence.milliseconds == 0.0) ResetPacing(eligible ? now.QuadPart : 0);
         }
-        LastFrameEnd = now;
-
-        if (DrawsThisFrame > 100)
-            DrawsEma = DrawsEma > 0.0 ? DrawsEma + (DrawsThisFrame - DrawsEma) * 0.1 : DrawsThisFrame;
-        if (IsMenuActive() || WaitingForTargets()) ReleaseGpuTiming();
-        else NextGpuFrame(device);
+        if (eligible)
+        {
+            if (Cadence.milliseconds > 0.0 && DrawsThisFrame > 100)
+                DrawsEma = DrawsEma > 0.0 ? DrawsEma + (DrawsThisFrame - DrawsEma) * 0.1 : DrawsThisFrame;
+            NextGpuFrame(device);
+        }
+        else ReleaseGpuTiming();
         DrawsThisFrame = 0;
 
         // The game's Present after the last frame should have been left out: it went another way, and the frames would be
@@ -1278,9 +1282,11 @@ namespace
         bBackBufferDrawn = false;
 
         // Finish the previous pair before invalidating its generated texture.
-        if (!Upscaler::IsFrameGenerationReady() || IsMenuActive() || !hudLess || WaitingForTargets())
+        // Taking a deferred frame can itself suspend generation.
+        if (!eligible || !Upscaler::IsFrameGenerationReady() || WaitingForTargets())
         {
-            Upscaler::ResetGenerationHistory();
+            if (Cadence.last) ResetPacing();
+            else Upscaler::ResetGenerationHistory();
             if (sharpen)
                 SharpenBackBuffer(device, hudLess);
             return;
@@ -1339,7 +1345,7 @@ namespace
             // Seed the helper after a cut, but only fetch a frame we can
             // show or compare. Keep the immediate copy adjacent to the post
             // so DXVK can skip a second flush.
-            const bool paced = posted && pacing && !Upscaler::WasGenerateReset() && FrameMs > 0.0;
+            const bool paced = posted && pacing && !Upscaler::WasGenerateReset() && Cadence.milliseconds > 0.0;
             const bool show = paced || mode == Mode::ShowGenerated;
             const bool measurePair = compare && comparison.Consecutive(FrameNumber) && !Upscaler::WasGenerateReset();
             const bool take = posted && !deferred && (show || measurePair);
@@ -1387,12 +1393,12 @@ namespace
                     bGeneratedTaken = false;
                     bPendingGenerated = true;
                     bSkipPresent = true;
-                    PendingGeneratedDue = After(Now(), std::clamp(FrameMs * fShowGeneratedAt, 0.0, 50.0));
+                    PendingGeneratedDue = After(Now(), std::clamp(Cadence.milliseconds * fShowGeneratedAt, 0.0, 50.0));
                 }
                 else
                 {
                     GeneratedAt = Now();
-                    PendingDue = After(GeneratedAt, std::clamp(FrameMs * fDelay, 0.0, 50.0));
+                    PendingDue = After(GeneratedAt, std::clamp(Cadence.milliseconds * fDelay, 0.0, 50.0));
                 }
             }
             Profile(device, Upscaler::ProfilePart::FrameGenerationShow, false);

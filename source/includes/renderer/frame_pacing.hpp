@@ -6,6 +6,24 @@
 
 namespace RenderScene
 {
+    // A cut seeds the clock with the current rendered frame. The first
+    // usable interval after a gap must not contain any time spent paused.
+    struct PresentationCadence
+    {
+        int64_t last = 0;
+        double milliseconds = 0.0;
+
+        void Advance(int64_t now, int64_t frequency, bool reset = false)
+        {
+            const double elapsed = !reset && last > 0 && now > last && frequency > 0 ?
+                double(now - last) * 1000.0 / double(frequency) : 0.0;
+            last = now;
+            if (!(elapsed > 0.0 && elapsed < 250.0)) milliseconds = 0.0;
+            else if (milliseconds > 0.0) milliseconds += (elapsed - milliseconds) * 0.1;
+            else milliseconds = elapsed;
+        }
+    };
+
     // One completed, non-disjoint frame. Timestamps on the same command
     // stream are ordered. Read only the brackets of the desired fractions
     // and share any common checkpoints between the two presents.

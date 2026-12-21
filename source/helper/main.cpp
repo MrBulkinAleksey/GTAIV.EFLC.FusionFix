@@ -53,6 +53,7 @@
 #include "SpatialFallback.h"
 #include "gtaivscene.hpp"
 #include "renderer/materials.hpp"
+#include "renderer/frame_pacing.hpp"
 #include "renderer/view.hpp"
 #include "renderer_dx12.hpp"
 
@@ -1699,9 +1700,8 @@ namespace
         bool showRequested = false;          // SW_HIDE may still be pending on the window thread
 
         // Pacing, the present thread's
-        double frameMs = 0.0;               // smoothed time between two frames' jobs
+        RenderScene::PresentationCadence cadence;
         CpuInterval untilShow;
-        LARGE_INTEGER lastJob{};
         LARGE_INTEGER frequency{};
 
         // Logged every 300 frames
@@ -1890,16 +1890,8 @@ namespace
             }
             FollowParent();
 
-            if (job.reset) frameMs = 0.0;
-            else if (lastJob.QuadPart)
-            {
-                auto frame = static_cast<double>(job.arrived.QuadPart - lastJob.QuadPart) * 1000.0 / static_cast<double>(frequency.QuadPart);
-                if (frame > 0.0 && frame < 250.0)
-                    frameMs = frameMs > 0.0 ? frameMs + (frame - frameMs) * 0.1 : frame;
-                else frameMs = 0.0;
-            }
-            lastJob = job.arrived;
-
+            cadence.Advance(job.arrived.QuadPart,frequency.QuadPart,job.reset);
+            const double frameMs = cadence.milliseconds;
             untilShow.Record("Prepare to display processing", job.preparedAt);
             if (job.showGenerated && generatedTexture && frameMs > 0.0)
             {
@@ -2181,8 +2173,7 @@ namespace
             // Bind runs after draining the preceding configuration. Keep the
             // two presentation modes and their timing windows separate.
             stats = {};
-            lastJob = {};
-            frameMs = 0.0;
+            cadence = {};
             untilShow = {};
             if (amd) amd->TakeCallbackCounts();
             presentTexture = present;
