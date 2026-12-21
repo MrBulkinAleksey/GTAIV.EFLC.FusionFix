@@ -5,12 +5,13 @@
 #include "resources/temporal/TemporalIds.h"
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <string>
 
-// Inspect the SM3 resources actually loaded by the motion pass. Instruction
-// lengths exclude the opcode token. Skip comments, including the constant table.
-static bool CameraMotionOutputs(HMODULE plugin, int id, DWORD expected)
+// Read the SM3 resources used by the game. Count static texture instructions
+// per sampler, including those guarded by runtime branches.
+static bool TemporalPass(HMODULE plugin, int id, std::initializer_list<DWORD> channels, std::initializer_list<DWORD> reads)
 {
     auto info = FindResourceW(plugin, MAKEINTRESOURCEW(id), RT_RCDATA);
     auto loaded = info ? LoadResource(plugin, info) : nullptr;
@@ -21,32 +22,47 @@ static bool CameraMotionOutputs(HMODULE plugin, int id, DWORD expected)
     std::memcpy(shader.data(), bytes, size);
     if (shader[0] != D3DPS_VERSION(3, 0)) return false;
 
-    DWORD writes[4]{}, outputs = 0, samples = 0;
+    DWORD writes[4]{}, samples[16]{};
+    if (channels.size() > 4 || reads.size() > 16) return false;
+    auto registerType = [](DWORD token)
+    {
+        return ((token & D3DSP_REGTYPE_MASK) >> D3DSP_REGTYPE_SHIFT) |
+               ((token & D3DSP_REGTYPE_MASK2) >> D3DSP_REGTYPE_SHIFT2);
+    };
     for (size_t i = 1; i < shader.size();)
     {
         const DWORD token = shader[i++];
         const DWORD op = token & D3DSI_OPCODE_MASK;
         if (op == D3DSIO_END)
         {
-            constexpr DWORD motion = D3DSP_WRITEMASK_0 | D3DSP_WRITEMASK_1;
-            return outputs == expected && samples == 1 && (writes[0] & motion) == motion &&
-                (writes[1] & D3DSP_WRITEMASK_0) && (!(expected & 4u) || (writes[2] & D3DSP_WRITEMASK_0));
+            for (size_t slot = 0; slot < 4; ++slot)
+            {
+                const DWORD mask = slot < channels.size() ? channels.begin()[slot] : 0;
+                if (mask ? (writes[slot] & mask) != mask : writes[slot] != 0) return false;
+            }
+            for (size_t slot = 0; slot < 16; ++slot)
+                if (samples[slot] != (slot < reads.size() ? reads.begin()[slot] : 0)) return false;
+            return true;
         }
         const DWORD count = op == D3DSIO_COMMENT
             ? (token & D3DSI_COMMENTSIZE_MASK) >> D3DSI_COMMENTSIZE_SHIFT
             : (token & D3DSI_INSTLENGTH_MASK) >> D3DSI_INSTLENGTH_SHIFT;
         if (count > shader.size() - i) return false;
-        if (op == D3DSIO_TEX || op == D3DSIO_TEXLDD || op == D3DSIO_TEXLDL) ++samples;
+        if (op == D3DSIO_TEX || op == D3DSIO_TEXLDD || op == D3DSIO_TEXLDL)
+        {
+            // Destination, coordinates, sampler, then optional gradients.
+            if (count < 3 || registerType(shader[i + 2]) != D3DSPR_SAMPLER) return false;
+            const DWORD sampler = shader[i + 2] & D3DSP_REGNUM_MASK;
+            if (sampler >= 16) return false;
+            ++samples[sampler];
+        }
         if (op != D3DSIO_COMMENT && op != D3DSIO_DCL && count)
         {
             const DWORD dst = shader[i];
-            const DWORD type = ((dst & D3DSP_REGTYPE_MASK) >> D3DSP_REGTYPE_SHIFT) |
-                               ((dst & D3DSP_REGTYPE_MASK2) >> D3DSP_REGTYPE_SHIFT2);
-            if (type == D3DSPR_COLOROUT)
+            if (registerType(dst) == D3DSPR_COLOROUT)
             {
                 const DWORD slot = dst & D3DSP_REGNUM_MASK;
                 if (slot >= 4) return false;
-                outputs |= 1u << slot;
                 writes[slot] |= dst & D3DSP_WRITEMASK_ALL;
             }
         }
@@ -91,8 +107,17 @@ TEST(packaged_effects_match_their_source_and_default_bytecode)
         CHECK(matches(RT_RCDATA, ".fx"));
         CHECK(matches(L"FXO", ".fxo"));
     }
-    CHECK(CameraMotionOutputs(plugin, IDR_TEMPORAL_PS_CAMERA, 0b011));
-    CHECK(CameraMotionOutputs(plugin, IDR_TEMPORAL_PS_CAMERA_DEPTH, 0b111));
+    constexpr DWORD red = D3DSP_WRITEMASK_0;
+    constexpr DWORD rg = red | D3DSP_WRITEMASK_1;
+    constexpr DWORD rgb = rg | D3DSP_WRITEMASK_2;
+    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_CAMERA, {rg, red}, {1}));
+    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_CAMERA_DEPTH, {rg, red, red}, {1}));
+    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_RESOLVE, {rgb, rgb}, {9, 5, 1, 9, 1}));
+    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_STEADY_DEPTH, {red}, {9, 1, 1}));
+    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_OPAQUE_LUMA, {red}, {1}));
+    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_REACTIVE, {red}, {1, 1}));
+    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_RAIN_LAYER, {rgb}, {1, 1}));
+    CHECK(TemporalPass(plugin, IDR_TEMPORAL_PS_RAIN_COMPOSITE, {rgb}, {1}));
     FreeLibrary(plugin);
 }
 #endif
