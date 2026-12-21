@@ -272,7 +272,6 @@ public:
     static inline bool bSkinnedMotionVectors = true;
     static inline float fCameraCutDistance = 25.0f;
     static inline int32_t nDLSSPreset = 0;
-    static inline float fFSRSharpness = 0.0f;
     static inline float sharpnessByScale[3]{};
     static inline bool bReactiveMask = true;
     static inline float fReactiveScale = 2.0f;
@@ -2217,17 +2216,7 @@ public:
         frame.CameraFar = CurrentCamera.Far;
         frame.CameraFovY = CurrentCamera.FovY;
         frame.FrameTimeMs = std::clamp(frameTime, 1.0f, 200.0f);
-        const float renderScale = RenderScale::GetScale();
-        const int profile = renderScale >= 0.62f ? 0 : (renderScale >= 0.54f ? 1 : 2);
-        frame.Sharpness = backend == Upscaler::Backend::FSR ? sharpnessByScale[profile] : 0.0f;
-        if (frame.DynamicResolution)
-        {
-            // Interpolate between profile anchors to avoid sharpening jumps at scale changes.
-            const float lo = std::clamp((renderScale - 0.5f) / (1.0f / 1.7f - 0.5f), 0.0f, 1.0f);
-            const float hi = std::clamp((renderScale - 1.0f / 1.7f) / (1.0f / 1.5f - 1.0f / 1.7f), 0.0f, 1.0f);
-            const float balanced = sharpnessByScale[2] + lo * (sharpnessByScale[1] - sharpnessByScale[2]);
-            frame.Sharpness = balanced + hi * (sharpnessByScale[0] - balanced);
-        }
+        frame.Sharpness = backend == Upscaler::Backend::FSR ? RenderScale::QualityValue(sharpnessByScale) : 0.0f;
         frame.DLSSPreset = static_cast<uint32_t>(nDLSSPreset);
         frame.Reset = !CanReproject(UpscalerFrame);
 
@@ -2714,24 +2703,24 @@ public:
     static void ReadSettings(CIniReader& iniReader)
     {
         nJitterPhases = std::clamp(iniReader.ReadInteger("ANTIALIASING", "JitterPhases", 8), 2, 128);
-        fCurrentWeightMin = std::clamp(iniReader.ReadFloat("ANTIALIASING", "CurrentFrameWeightMin", 0.08f), 0.01f, 1.0f);
-        fCurrentWeightMax = std::clamp(iniReader.ReadFloat("ANTIALIASING", "CurrentFrameWeightMax", 0.2f), fCurrentWeightMin, 1.0f);
-        fCurrentWeightPerPixel = std::max(iniReader.ReadFloat("ANTIALIASING", "CurrentFrameWeightPerPixelOfMotion", 0.1f), 0.0f);
-        fVarianceClipGamma = std::clamp(iniReader.ReadFloat("ANTIALIASING", "VarianceClipGamma", 1.25f), 0.5f, 4.0f);
-        fLumaWeight = std::clamp(iniReader.ReadFloat("ANTIALIASING", "LumaWeight", 1.0f), 0.0f, 16.0f);
-        fObjectDepthBias = std::clamp(iniReader.ReadFloat("ANTIALIASING", "ObjectDepthBias", 0.00002f), 0.0f, 0.01f);
+        fCurrentWeightMin = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "CurrentFrameWeightMin", 0.08f), 0.01f, 1.0f);
+        fCurrentWeightMax = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "CurrentFrameWeightMax", 0.2f), fCurrentWeightMin, 1.0f);
+        fCurrentWeightPerPixel = std::max(IniReload::ReadFinite(iniReader, "ANTIALIASING", "CurrentFrameWeightPerPixelOfMotion", 0.1f), 0.0f);
+        fVarianceClipGamma = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "VarianceClipGamma", 1.25f), 0.5f, 4.0f);
+        fLumaWeight = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "LumaWeight", 1.0f), 0.0f, 16.0f);
+        fObjectDepthBias = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "ObjectDepthBias", 0.00002f), 0.0f, 0.01f);
         bObjectMotionVectors = iniReader.ReadInteger("ANTIALIASING", "ObjectMotionVectors", 1) != 0;
-        fCameraCutDistance = std::max(iniReader.ReadFloat("ANTIALIASING", "CameraCutDistance", 25.0f), 1.0f);
+        fCameraCutDistance = std::max(IniReload::ReadFinite(iniReader, "ANTIALIASING", "CameraCutDistance", 25.0f), 1.0f);
         nDLSSPreset = std::clamp(iniReader.ReadInteger("ANTIALIASING", "DLSSPreset", 0), 0, 15);
-        fFSRSharpness = std::clamp(iniReader.ReadFloat("ANTIALIASING", "FSRSharpness", 0.0f), 0.0f, 1.0f);
+        const float defaultSharpness = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "FSRSharpness", 0.0f), 0.0f, 1.0f);
         const char* names[] = { "FSRSharpnessQuality", "FSRSharpnessBalanced", "FSRSharpnessPerformance" };
         for (size_t i = 0; i < std::size(names); ++i)
         {
-            const float value = iniReader.ReadFloat("ANTIALIASING", names[i], -1.0f);
-            sharpnessByScale[i] = value < 0.0f ? fFSRSharpness : std::clamp(value, 0.0f, 1.0f);
+            const float value = IniReload::ReadFinite(iniReader, "ANTIALIASING", names[i], -1.0f);
+            sharpnessByScale[i] = value < 0.0f ? defaultSharpness : std::clamp(value, 0.0f, 1.0f);
         }
-        fReactiveScale = std::clamp(iniReader.ReadFloat("ANTIALIASING", "ReactiveMaskScale", 2.0f), 0.0f, 64.0f);
-        fReactiveMax = std::clamp(iniReader.ReadFloat("ANTIALIASING", "ReactiveMaskMaximum", 0.75f), 0.0f, 1.0f);
+        fReactiveScale = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "ReactiveMaskScale", 2.0f), 0.0f, 64.0f);
+        fReactiveMax = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "ReactiveMaskMaximum", 0.75f), 0.0f, 1.0f);
         bRainLayer = iniReader.ReadInteger("ANTIALIASING", "RainAfterAntialiasing", 1) != 0;
     }
 

@@ -928,14 +928,14 @@ namespace
     // The frame generation's settings, at startup and on Ctrl+Shift+F10 (IniReload)
     void ReadSettings(CIniReader& iniReader)
     {
-        fDelay = std::clamp(iniReader.ReadFloat("ANTIALIASING", "FrameGenerationDelay", 0.5f), 0.0f, 1.0f);
+        fDelay = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "FrameGenerationDelay", 0.5f), 0.0f, 1.0f);
         Upscaler::SetTimingLog(iniReader.ReadInteger("DEBUG", "UpscalerTimingLog", 0) != 0,
             iniReader.ReadInteger("DEBUG","RayTracingRayCounters",0)!=0);
         nDebug = iniReader.ReadInteger("DEBUG", "FrameGenerationDebug", 0) & (Debug::Similarity | Debug::PacingLog);
         nPacing = std::clamp(iniReader.ReadInteger("ANTIALIASING", "FrameGenerationPacing", 2), 0, 2);
         bDeferredSetting = iniReader.ReadInteger("ANTIALIASING", "FrameGenerationDeferred", 1) != 0;
         bAsyncCompute = iniReader.ReadInteger("ANTIALIASING", "FrameGenerationAsyncCompute", 1) != 0;
-        fShowGeneratedAt = std::clamp(iniReader.ReadFloat("ANTIALIASING", "FrameGenerationShowGeneratedAt", 0.2f), 0.0f, 0.9f);
+        fShowGeneratedAt = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "FrameGenerationShowGeneratedAt", 0.2f), 0.0f, 0.9f);
         auto helperPresent = std::clamp(iniReader.ReadInteger("ANTIALIASING", "HelperPresent", 1), 0, 2);
         bHelperPresent = helperPresent != 0;
         bAmdPacing = helperPresent == 1;

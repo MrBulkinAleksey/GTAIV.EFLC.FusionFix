@@ -517,10 +517,10 @@ namespace
     // scene renders at (1 = the max). Read at startup and on Ctrl+Shift+F10; the size itself is applied between frames.
     void ReadSettings(CIniReader& iniReader)
     {
-        const float limit = iniReader.ReadFloat("ANTIALIASING", "DynamicResolutionScale", 1.0f);
-        const float minimum = iniReader.ReadFloat("ANTIALIASING", "DynamicResolutionMinimum", 0.7f);
-        dynamicLimit = std::isfinite(limit) ? std::clamp(limit, 0.5f, 1.0f) : 1.0f;
-        dynamicFloor = std::clamp(std::isfinite(minimum) ? minimum : 0.7f, 0.5f, dynamicLimit);
+        const float limit = IniReload::ReadFinite(iniReader, "ANTIALIASING", "DynamicResolutionScale", 1.0f);
+        const float minimum = IniReload::ReadFinite(iniReader, "ANTIALIASING", "DynamicResolutionMinimum", 0.7f);
+        dynamicLimit = std::clamp(limit, 0.5f, 1.0f);
+        dynamicFloor = std::clamp(minimum, 0.5f, dynamicLimit);
         const int previousFps = targetFps;
         const float previousMs = configuredRayMs;
         targetFps = std::clamp(iniReader.ReadInteger("ANTIALIASING", "DynamicResolutionTargetFPS", 60), 0, 240);
@@ -747,6 +747,18 @@ export namespace RenderScale
     float GetScale()
     {
         return bActive ? static_cast<float>(RenderWidth) / static_cast<float>(DisplayWidth) : 1.0f;
+    }
+
+    // Use the same anchors that sized the game targets. At the maximum
+    // resolution the selected profile is exact even after pixel rounding.
+    float QualityValue(const float (&values)[3])
+    {
+        if (!bActive || !MaxRenderWidth) return values[0];
+        const float scale = fScale * (float(RenderWidth) / float(MaxRenderWidth));
+        const int high = scale >= QualityScales[2] ? 0 : 1;
+        const float upper = QualityScales[high + 1], lower = QualityScales[high + 2];
+        const float t = std::clamp((scale - lower) / (upper - lower), 0.0f, 1.0f);
+        return std::lerp(values[high + 1], values[high], t);
     }
 
     // DLAA or FSR is the antialiasing and its upscaler is there or still starting: the scene is jittered for it

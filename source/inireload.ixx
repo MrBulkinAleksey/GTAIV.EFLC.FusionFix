@@ -2,6 +2,7 @@ module;
 
 #include <common.hxx>
 #include <atomic>
+#include <cmath>
 #include <functional>
 #include <mutex>
 #include <vector>
@@ -17,6 +18,14 @@ namespace IniReload
     static std::recursive_mutex mutex; // a reader may add one
     static std::vector<std::function<void(CIniReader&)>> readers;
     static std::atomic<bool> requested{false}; // the debug server's reload, done by the next Poll
+
+    // Floating point parsers can accept NaN and infinity. Clamp only after
+    // substituting a finite default so render constants and timings stay valid.
+    export float ReadFinite(CIniReader& reader, const char* section, const char* key, float fallback)
+    {
+        const float value = reader.ReadFloat(section, key, fallback);
+        return std::isfinite(value) ? value : fallback;
+    }
 
     export void Add(std::function<void(CIniReader&)> reader)
     {
