@@ -602,7 +602,11 @@ private:
                 out.Enabled = true;
                 out.Normal = R.mNormalRT->mD3DTexture;
                 out.Specular = R.mSpecularRT->mD3DTexture;
-                out.MaterialId = reflections && R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr;
+                // Lighting shares planar hits only within a material and
+                // rejects car paint when reusing indirect light.
+                const auto guides = RenderScene::ScreenGuides::Required(out.FeatureFlags, out.Water ? out.WaterFlags : 0u);
+                out.MaterialId = guides.material && R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr;
+                out.Diffuse = guides.diffuse && R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
                 const uint32_t age = FrameHistory::Frame() - R.environmentFrame;
                 if (R.bRTEnvironment && !R.bInteriorScene && R.environmentFrame && age <= 2 &&
                     R.RTEnvironmentTex && (reflections && R.fGameReflectionScale > 0.f))
@@ -613,11 +617,9 @@ private:
                 }
                 // Only secondary hits sample the pre-fog scene. Shadows,
                 // AO and fog alone do not need an FP16 scene transfer.
-                if ((reflections || out.Water || (out.FeatureFlags & F::DiffuseGI)) &&
-                    R.SSRHistoryTex && R.nSSRHistoryFrame == FrameHistory::Frame())
+                if (guides.preFog && R.SSRHistoryTex && R.nSSRHistoryFrame == FrameHistory::Frame())
                     out.GlassSceneColor = R.SSRHistoryTex->mD3DTexture;
                 out.Ssr = reflections && R.SSREnabled() ? R.reflectionWork.Guide(FrameHistory::Frame()) : nullptr;
-                out.Diffuse = R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
                 // High preserves the configured scene and sampling density. Scale the live
                 // inputs only, so changing presets never overwrites the user's ini tuning.
                 static auto qualityPref = FusionFixSettings.GetRef("PREF_RT_QUALITY");
@@ -1209,7 +1211,10 @@ private:
             }
 
             const bool restored = SUCCEEDED(pDevice->SetRenderTarget(0, prevSurface));
-            if ((R.SSREnabled() || R.RTReflectionsEnabled() || R.RTWaterFlags() || R.SSGIEnabled()) && R.SSRHistorySurf)
+            // Screen hits in RT GI must also see the scene before fog when
+            // all screen-space effects and reflections are switched off.
+            if (R.SSRHistorySurf && (R.SSREnabled() || R.RTReflectionsEnabled() || R.RTWaterFlags() || R.SSGIEnabled() ||
+                (R.RTDiffuseGIEnabled() && Upscaler::IsAvailable(Upscaler::Backend::Native))))
             {
                 bool captured = false;
                 if (scene && RenderScale::IsActive() && scene->GetType() == D3DRTYPE_TEXTURE)

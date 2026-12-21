@@ -2486,8 +2486,7 @@ public:
                 material.Width == frame.Width && material.Height == frame.Height)
                 frame.RtMaterial = rtTargets.MaterialId;
             D3DSURFACE_DESC diffuse{};
-            if ((rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Lighting) &&
-                rtTargets.Diffuse && SUCCEEDED(rtTargets.Diffuse->GetLevelDesc(0, &diffuse)) &&
+            if (rtTargets.Diffuse && SUCCEEDED(rtTargets.Diffuse->GetLevelDesc(0, &diffuse)) &&
                 diffuse.Width == frame.Width && diffuse.Height == frame.Height && diffuse.Format == D3DFMT_A8R8G8B8)
             {
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HasDiffuse;

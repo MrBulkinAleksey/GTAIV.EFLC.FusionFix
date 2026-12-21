@@ -609,6 +609,22 @@ TEST(scene_radiance_rejects_mismatched_colour_and_stamp)
     CHECK(RadianceTime(RadiancePeriod) == 1u);
 }
 
+TEST(scene_raster_guides_follow_active_ray_consumers)
+{
+    namespace F = RS::ReflectionFlags;
+    namespace W = RS::WaterFlags;
+    const auto fog = RS::ScreenGuides::Required(F::Fog | F::ScreenGI, W::Shadow | W::Refraction | W::Caustics);
+    CHECK(!fog.material && !fog.diffuse && !fog.preFog);
+    const auto shadows = RS::ScreenGuides::Required(F::SunShadows | F::LocalShadows, 0);
+    CHECK(shadows.material && shadows.diffuse && !shadows.preFog);
+    const auto gi = RS::ScreenGuides::Required(F::DiffuseGI, 0);
+    CHECK(gi.material && gi.diffuse && gi.preFog);
+    const auto water = RS::ScreenGuides::Required(F::Fog, W::Reflection);
+    CHECK(water.material && !water.diffuse && water.preFog);
+    const auto world = RS::ScreenGuides::Required(F::Reflections, 0);
+    CHECK(world.material && !world.diffuse && world.preFog);
+}
+
 TEST(scene_lighting_drops_only_diffuse_gi_when_unavailable)
 {
     using DxrReflections::SurfaceLightingFlags;

@@ -461,7 +461,7 @@ namespace DxrReflections
                         hasMirrors |= RenderScene::ProjectReflector(pane.Transform,frame->EyePosition,frame->WorldToClip,&mirrorTiles);
                 const bool hasMedia = scene.HasMedia();
                 const bool resolveColour = hasMedia || hasMirrors || (frame->Flags & F::Lighting);
-                const bool wantsSurface = (frame->Flags & (F::Lighting & ~F::Fog)) != 0;
+                const bool wantsSurface = (frame->Flags & F::SurfaceLighting) != 0;
                 if (detectWater) traceWater = false;
                 if (traceWater)
                 {

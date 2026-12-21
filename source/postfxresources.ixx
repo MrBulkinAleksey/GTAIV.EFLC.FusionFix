@@ -452,6 +452,7 @@ public:
     // PREF_SSR: 0 off, 1 half resolution, 2 full resolution.
     static bool SSREnabled() { static auto p = FusionFixSettings.GetRef("PREF_SSR"); return p && p->get() != 0; }
     static bool SSRHalfRes() { static auto p = FusionFixSettings.GetRef("PREF_SSR"); return p && p->get() == 1; }
+    static bool RTDiffuseGIEnabled() { static auto p = FusionFixSettings.GetRef("PREF_RT_DIFFUSE_GI"); return p && p->get() != 0; }
     static bool RTReflectionsEnabled() { static auto p = FusionFixSettings.GetRef("PREF_RT_REFLECTIONS"); return p && p->get() != 0; }
     // SSR debug view from the graphics menu (PREF_SSR_DEBUG), see SSRDebug_PS in SSR.fx.
     // Built after the SSR pass and shown over the finished frame.
@@ -1140,7 +1141,6 @@ public:
         static auto pAmbientOcclusion = FusionFixSettings.GetRef("PREF_RT_AO");
         static auto pSunShadows = FusionFixSettings.GetRef("PREF_RT_SUN_SHADOWS");
         static auto pLocalShadows = FusionFixSettings.GetRef("PREF_RT_LOCAL_SHADOWS");
-        static auto pDiffuseGI = FusionFixSettings.GetRef("PREF_RT_DIFFUSE_GI");
         static auto pEmissive = FusionFixSettings.GetRef("PREF_RT_EMISSIVE");
         static auto pAdaptive = FusionFixSettings.GetRef("PREF_RT_ADAPTIVE");
         static auto pRoughRays = FusionFixSettings.GetRef("PREF_RT_ROUGH_RAYS");
@@ -1157,7 +1157,7 @@ public:
         if (probes && probes->get()) result |= F::Probes;
         if (fog && fog->get()) result |= F::Fog;
         if (reservoirs && reservoirs->get()) result |= F::Reservoirs | F::LocalShadows;
-        if (pDiffuseGI && pDiffuseGI->get()) result |= RayTracingSceneProtocol::ReflectionFlags::DiffuseGI;
+        if (RTDiffuseGIEnabled()) result |= F::DiffuseGI;
         if (pEmissive && pEmissive->get()) result |= RayTracingSceneProtocol::ReflectionFlags::Emissive;
         static auto pTiles = FusionFixSettings.GetRef("PREF_RT_TILES");
         if (pTiles && pTiles->get()) result |= RayTracingSceneProtocol::ReflectionFlags::Tiles;

@@ -528,7 +528,8 @@ namespace RenderScene
         constexpr uint32_t Probes = 1u << 28;
         constexpr uint32_t Fog = 1u << 29;
         constexpr uint32_t Reservoirs = 1u << 30;
-        constexpr uint32_t Lighting = AmbientOcclusion | SunShadows | LocalShadows | DiffuseGI | Emissive | Probes | Fog;
+        constexpr uint32_t SurfaceLighting = AmbientOcclusion | SunShadows | LocalShadows | DiffuseGI | Emissive | Probes;
+        constexpr uint32_t Lighting = SurfaceLighting | Fog;
     }
 
     // A previous packet may still be recording while the next host scene
@@ -557,6 +558,21 @@ namespace RenderScene
         constexpr uint32_t Caustics = 8u;
         constexpr uint32_t GuideOnly = 16u; // scene inspection with ordinary water effects off
     }
+
+    // Optional raster inputs for the current dispatch. Pass zero for
+    // water when the producer has no matching guide for this camera.
+    struct ScreenGuides
+    {
+        bool material, diffuse, preFog;
+
+        static constexpr ScreenGuides Required(uint32_t flags, uint32_t water)
+        {
+            namespace F = ReflectionFlags;
+            const bool reflection = (flags & F::Reflections) || (water & WaterFlags::Reflection);
+            const bool surface = (flags & F::SurfaceLighting) != 0;
+            return { reflection || surface, surface, reflection || (flags & F::DiffuseGI) };
+        }
+    };
 
     // Five rows of native billboard dots, one byte per column. Each straight
     // run has its own world origin and column step, including around corners.
