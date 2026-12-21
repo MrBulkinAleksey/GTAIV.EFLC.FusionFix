@@ -2549,9 +2549,12 @@ namespace
             frame.cameraNear = shared.CameraNear;
             frame.cameraFar = shared.CameraFar;
             frame.cameraFovY = shared.CameraFovY;
-            frame.frameTimeMs = shared.FrameTimeMs;
+            // The enhanced input history and Generate response need the
+            // same cut as the SDK, even before recording its descriptors.
+            const auto timing = RenderScene::ResolveTemporalTiming(shared.FrameTimeMs, shared.Reset != 0);
+            frame.frameTimeMs = timing.milliseconds;
             frame.sharpness = shared.Sharpness;
-            frame.reset = shared.Reset != 0;
+            frame.reset = timing.reset;
             frame.reactive = shared.HasReactive != 0 && device.Texture(T::Reactive);
             frame.frameId = shared.FrameId;
 

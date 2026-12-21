@@ -315,12 +315,13 @@ namespace RenderScene::DX12
         eval.InJitterOffsetX = in.jitterX;
         eval.InJitterOffsetY = in.jitterY;
         eval.InRenderSubrectDimensions = { in.renderWidth, in.renderHeight };
-        eval.InReset = in.reset ? 1 : 0;
+        const auto timing = ResolveTemporalTiming(in.frameTimeMs,in.reset);
+        eval.InReset = timing.reset ? 1 : 0;
         eval.InMVScaleX = in.motionScaleX;
         eval.InMVScaleY = in.motionScaleY;
         eval.InPreExposure = 1.0f;
         eval.InExposureScale = 1.0f;
-        eval.InFrameTimeDeltaInMsec = in.frameTimeMs;
+        eval.InFrameTimeDeltaInMsec = timing.milliseconds;
         return eval;
     }
 
@@ -343,9 +344,10 @@ namespace RenderScene::DX12
         dispatch.upscaleSize = { in.displayWidth, in.displayHeight };
         dispatch.enableSharpening = in.sharpness > 0.0f;
         dispatch.sharpness = in.sharpness;
-        dispatch.frameTimeDelta = in.frameTimeMs;
+        const auto timing = ResolveTemporalTiming(in.frameTimeMs,in.reset);
+        dispatch.frameTimeDelta = timing.milliseconds;
         dispatch.preExposure = 1.0f;
-        dispatch.reset = in.reset;
+        dispatch.reset = timing.reset;
         dispatch.cameraNear = in.cameraNear;
         dispatch.cameraFar = in.cameraFar;
         dispatch.cameraFovAngleVertical = in.cameraFovY;
@@ -363,8 +365,9 @@ namespace RenderScene::DX12
         prepare.renderSize = { in.renderWidth, in.renderHeight };
         prepare.jitterOffset = { in.jitterX, in.jitterY };
         prepare.motionVectorScale = { in.motionScaleX, in.motionScaleY };
-        prepare.frameTimeDelta = in.frameTimeMs;
-        prepare.reset = in.reset;
+        const auto timing = ResolveTemporalTiming(in.frameTimeMs,in.reset);
+        prepare.frameTimeDelta = timing.milliseconds;
+        prepare.reset = timing.reset;
         prepare.cameraNear = in.cameraNear;
         prepare.cameraFar = in.cameraFar;
         prepare.cameraFovAngleVertical = in.cameraFovY;
@@ -691,6 +694,8 @@ namespace RenderScene::DX12
                 return false;
 
             auto prepare = MakeFrameGenPrepare(cmd, in);
+            // The interval can force a cut even for consecutive IDs.
+            preparation.reset = preparation.reset || prepare.reset;
             prepare.reset = preparation.reset;
 
             auto result = runtime.api.Dispatch(&fgContext, &prepare.header);

@@ -20,6 +20,20 @@ namespace RenderScene
         return double(now - start) * 1000.0 / double(frequency);
     }
 
+    // Hosts that supply elapsed milliseconds directly have the same
+    // quarter-second continuity limit as the integer clock above.
+    struct TemporalTiming
+    {
+        float milliseconds;
+        bool reset;
+    };
+
+    constexpr TemporalTiming ResolveTemporalTiming(float elapsedMs, bool cut)
+    {
+        if (!(elapsedMs > 0.f && elapsedMs < 250.f)) return {1000.f / 60.f, true};
+        return {elapsedMs, cut};
+    }
+
     // A cut seeds the clock with the current rendered frame. The first
     // usable interval after a gap must not contain any time spent paused.
     struct PresentationCadence

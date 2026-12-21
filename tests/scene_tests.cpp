@@ -150,6 +150,30 @@ TEST(presentation_cadence_restarts_after_a_cut_pause_or_invalid_interval)
     CHECK(timing.milliseconds == 16.0);
 }
 
+TEST(temporal_sdk_timing_resets_at_discontinuities_and_keeps_valid_intervals)
+{
+    for (float dt : {0.5f, 16.f, 200.f, 249.99f})
+        for (bool cut : {false,true})
+        {
+            const auto timing = RS::ResolveTemporalTiming(dt,cut);
+            CHECK(timing.milliseconds == dt && timing.reset == cut);
+        }
+    for (float dt : {0.f, -1.f, 250.f, 1000.f, std::numeric_limits<float>::infinity(),
+                     std::numeric_limits<float>::quiet_NaN()})
+    {
+        const auto timing = RS::ResolveTemporalTiming(dt,false);
+        CHECK(timing.reset);
+        CHECK(timing.milliseconds == 1000.f / 60.f);
+        // A consecutive ID must not re-enable interpolation across a stall.
+        RS::FramePreparation frame{20, false, false, true};
+        frame.Begin(21,timing.reset);
+        frame.ready = true;
+        CHECK(frame.Consume(21));
+        frame.Finish(true);
+        CHECK(!frame.Interpolated());
+    }
+}
+
 TEST(temporal_rectangles_stay_inside_their_context)
 {
     const RS::RenderDimensions size{1280, 800};
