@@ -44,6 +44,7 @@ bool LoadLightingReceiver(uint2 cell, bool directOnly, out LightingReceiver r)
 
 RWStructuredBuffer<SunLighting> sunLighting : register(u39);
 RWStructuredBuffer<LocalLighting> localLighting : register(u40);
+RWStructuredBuffer<StorefrontEmission> storefrontEmission : register(u41);
 
 uint ShadowSeed(uint2 pixel)
 {
@@ -140,7 +141,8 @@ void TraceLocalShadows(uint3 id : SV_DispatchThreadID)
         oldKeys = uint2(shadowBlockers[slot],shadowBlockers[sunSlot]);
     uint2 hints = uint2(LocalShadowKey(oldKeys.x,oldKeys.y,0u),LocalShadowKey(oldKeys.x,oldKeys.y,1u));
     StorefrontLighting shop;
-    float3 occlusion = LocalOcclusion(id.xy, r.pixel, r.relative, r.n, r.origin, shadowState, hints, shop);
+    StorefrontEmission radiance;
+    float3 occlusion = LocalOcclusion(id.xy, r.pixel, r.relative, r.n, r.origin, shadowState, hints, shop, radiance);
     if (blockerCount)
     {
         uint low = LocalShadowKeys(hints.x,hints.y);
@@ -150,6 +152,7 @@ void TraceLocalShadows(uint3 id : SV_DispatchThreadID)
     }
     localLighting[index].localOcclusion = occlusion;
     localLighting[index].shop = shop;
+    [branch] if (shop.covered) storefrontEmission[index] = radiance;
 }
 
 bool WriteLightingSample(uint3 id)
@@ -290,8 +293,12 @@ bool WriteLightingSample(uint3 id)
             }
             // The same pane may already have contributed through either ray.
             // Use the area estimate as a floor instead of summing it twice.
-            const float3 direct = shop.area + WindowLight(origin, n, state, shop.covered);
-            directEmission = max(guided, direct) - shop.nativeFill;
+            // The local pass writes both terms only for a matched pane.
+            // Never read stale radiance after a light moves or disappears.
+            StorefrontEmission radiance = (StorefrontEmission)0;
+            [branch] if (shop.covered) radiance = storefrontEmission[index];
+            const float3 direct = radiance.area + WindowLight(origin, n, state, shop.covered);
+            directEmission = max(guided, direct) - radiance.nativeFill;
         }
 #ifdef DEFERRED_DIFFUSE
         resample = giMode && solid && !screenHit;

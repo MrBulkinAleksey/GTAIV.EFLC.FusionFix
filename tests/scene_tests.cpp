@@ -1277,9 +1277,39 @@ TEST(scene_direct_lighting_only_reads_dispatched_shadow_passes)
         (SunShadowPass | LocalShadowPass));
     CHECK(ReceiverCells(1280,800) * sizeof(PreparedReceiver) == 9216000u);
     CHECK(ReceiverCells(1280,800) * sizeof(SunLighting) == 6144000u);
-    CHECK(ReceiverCells(1280,800) * sizeof(LocalLighting) == 14336000u);
+    CHECK(ReceiverCells(1280,800) * sizeof(LocalLighting) == 8192000u);
+    CHECK(ReceiverCells(1280,800) * sizeof(StorefrontEmission) == 6144000u);
     CHECK(ReceiverCells(1279,801) == 640u * 401u);
     CHECK(ReceiverCells(1279,799) == ReceiverCells(1280,800));
+}
+
+TEST(storefront_scratch_requires_a_matching_resident_pane_and_drawn_fill)
+{
+    using DxrReflections::NeedsStorefrontEmission;
+    namespace F = RS::ReflectionFlags;
+    namespace L = RS::LightFlags;
+    constexpr uint32_t flags = F::LocalShadows | F::HasDiffuse | F::Emissive | F::HasEmissive;
+    RS::WindowEmitter windows[RS::MaxWindows]{};
+    RS::Light lights[2]{};
+    auto& fill = lights[1];
+    fill.Flags = L::Window | L::Fill;
+    auto& pane = windows[RS::MaxWindows - 1];
+    pane.Strength = 1.f;
+    fill.Pad[1] = float(RS::MaxWindows);
+    CHECK(!NeedsStorefrontEmission(flags, lights, 2, windows));
+    pane.TextureSlot = 7;
+    CHECK(NeedsStorefrontEmission(flags, lights, 2, windows));
+    CHECK(!NeedsStorefrontEmission(flags, lights, 1, windows));
+    for (auto bit : {F::LocalShadows, F::HasDiffuse, F::Emissive, F::HasEmissive})
+        CHECK(!NeedsStorefrontEmission(flags & ~bit, lights, 2, windows));
+    fill.Flags |= L::OutdoorFill;
+    CHECK(!NeedsStorefrontEmission(flags, lights, 2, windows));
+    fill.Flags = L::Window | L::Fill;
+    for (float slot : {0.f, 1.f, float(RS::MaxWindows + 1), std::numeric_limits<float>::quiet_NaN()})
+    {
+        fill.Pad[1] = slot;
+        CHECK(!NeedsStorefrontEmission(flags, lights, 2, windows));
+    }
 }
 
 TEST(scene_receiver_materials_keep_identity_and_finish_separate)

@@ -167,6 +167,7 @@ static DXR_SHARED const DXR_UINT HasReceiverMaterials = 32u;
 static DXR_SHARED const DXR_UINT SunShadowPass = 64u;
 static DXR_SHARED const DXR_UINT LocalShadowPass = 128u;
 static DXR_SHARED const DXR_UINT HasReceiverMotion = 256u;
+static DXR_SHARED const DXR_UINT HasStorefrontEmission = 512u;
 
 // Keep each structured UAV stride identical in C++ and HLSL.
 #ifdef __cplusplus
@@ -186,10 +187,15 @@ struct PreparedReceiver
 struct StorefrontLighting
 {
     float shadow;
-    LightingRgb nativeFill;
     LightingRgb absorption;
-    LightingRgb area;
     DXR_UINT covered;
+};
+
+// Only cells with a covered pane need the two radiance terms.
+struct StorefrontEmission
+{
+    LightingRgb nativeFill;
+    LightingRgb area;
 };
 
 // Full precision through composition, including the native storefront fill
@@ -211,7 +217,8 @@ struct LocalLighting
 #ifdef __cplusplus
 static_assert(sizeof(PreparedReceiver) == 36);
 static_assert(sizeof(SunLighting) == 24);
-static_assert(sizeof(LocalLighting) == 56);
+static_assert(sizeof(LocalLighting) == 32);
+static_assert(sizeof(StorefrontEmission) == 24);
 #else
 #undef LightingRgb
 #endif

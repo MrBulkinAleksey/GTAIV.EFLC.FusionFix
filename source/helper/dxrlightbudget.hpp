@@ -24,6 +24,27 @@ namespace DxrReflections
             ((flags & (F::LocalShadows | F::Reservoirs)) ? LocalShadowPass : 0u);
     }
 
+    // Window fill indices are one-based. A missing texture leaves a hole
+    // in the original pane array. Use the same slot as EvaluateStorefront.
+    inline bool NeedsStorefrontEmission(uint32_t flags, const RenderScene::Light* lights, uint32_t count,
+        const RenderScene::WindowEmitter (&windows)[RenderScene::MaxWindows])
+    {
+        namespace F = RenderScene::ReflectionFlags;
+        namespace L = RenderScene::LightFlags;
+        constexpr auto required = F::LocalShadows | F::HasDiffuse | F::Emissive | F::HasEmissive;
+        if ((flags & required) != required) return false;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const auto& light = lights[i];
+            if ((light.Flags & (L::Window | L::OutdoorFill | L::Emergency)) != L::Window) continue;
+            const float slot = light.Pad[1];
+            if (!(slot >= 1.f && slot < float(RenderScene::MaxWindows + 1u))) continue;
+            const auto& pane = windows[uint32_t(slot) - 1u];
+            if (pane.TextureSlot && pane.Strength > 0.f) return true;
+        }
+        return false;
+    }
+
     // Surface and fog spots use max(1.5 * (1 - d^2/r^2)^2 - 0.5, 0).
     // The last nonzero distance is just below 0.651r. Paired sources
     // can shift horizontally in either direction, never in height.

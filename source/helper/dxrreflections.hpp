@@ -1134,12 +1134,13 @@ namespace DxrReflections
                     }
                 }
                 const auto shadowPasses = surfaceLighting ? SurfaceShadowPasses(cb.flags, cb.sunIntensity) : 0u;
+                if (shadowPasses & LocalShadowPass) PrepareStorefrontEmission(cb, log);
                 const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u,
                     useShortHistory ? 1u : 0u, useTree ? 1u : 0u,
                     (spray ? HasSpray : 0u) | (layers && layerHistory ? HasLayerHistory : 0u) |
                     (hasMedia ? HasMedia : 0u) | (hasMirrors ? HasMirrors : 0u) |
                     (scene.HasLodTransitions() ? HasLodTransitions : 0u) | (useMaterials ? HasReceiverMaterials : 0u) |
-                    (motion ? HasReceiverMotion : 0u) | shadowPasses };
+                    (motion ? HasReceiverMotion : 0u) | (storefrontEmission ? HasStorefrontEmission : 0u) | shadowPasses };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));
                 auto* effects = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + EffectsOffset;
                 std::memcpy(effects, &frame->Fx, sizeof(frame->Fx));
@@ -1584,7 +1585,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
         static constexpr UINT SrvCount = 33;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 41;
+        static constexpr UINT UavCount = 42;
         static constexpr UINT BindlessBase = UavBase + UavCount;
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
@@ -1763,7 +1764,8 @@ namespace DxrReflections
         bool blockersValid = false, blockersFailed = false;
         ComPtr<ID3D12Resource> previousLighting, lightingSurface, previousSurface;
         ComPtr<ID3D12Resource> giReservoirs, oldGiReservoirs;
-        ComPtr<ID3D12Resource> receivers, sunLighting, localLighting;
+        ComPtr<ID3D12Resource> receivers, sunLighting, localLighting, storefrontEmission;
+        bool storefrontEmissionFailed = false;
         bool receiverFailed = false;
         ComPtr<ID3D12Resource> receiverMaterials;
         bool materialsFailed = false, lastReceiverMaterials = false;
@@ -1861,6 +1863,30 @@ namespace DxrReflections
             return ready;
         }
 
+        void AllocateShadowBuffer(ComPtr<ID3D12Resource>& scratch, UINT stride, const char* name, LogFunction log)
+        {
+            const uint64_t bytes = uint64_t(ReceiverCells(texWidth,texHeight)) * stride;
+            if (bytes > UINT32_MAX) throw std::runtime_error("direct lighting buffer too large");
+            scratch = MakeBuffer(UINT(bytes));
+            log("DXR %s buffer %.1f MiB", name, double(bytes)/1048576.0);
+        }
+
+        void PrepareStorefrontEmission(const Constants& cb, LogFunction log)
+        {
+            if (storefrontEmission || storefrontEmissionFailed ||
+                !NeedsStorefrontEmission(cb.flags, cb.lights, cb.lightCount, cb.windows)) return;
+            try
+            {
+                AllocateShadowBuffer(storefrontEmission, sizeof(StorefrontEmission), "storefront emission", log);
+            }
+            catch (const std::exception& ex)
+            {
+                if (FAILED(device->GetDeviceRemovedReason())) throw;
+                storefrontEmissionFailed = true;
+                log("DXR keeping visibility-only storefront shadows: %s", ex.what());
+            }
+        }
+
         bool PrepareShadows(uint32_t& flags, float sunIntensity, LogFunction log)
         {
             namespace F = Protocol::ReflectionFlags;
@@ -1882,13 +1908,7 @@ namespace DxrReflections
                         ready = false;
                         return;
                     }
-                    if (!scratch)
-                    {
-                        const uint64_t bytes = uint64_t(ReceiverCells(texWidth,texHeight)) * stride;
-                        if (bytes > UINT32_MAX) throw std::runtime_error("direct lighting buffer too large");
-                        scratch = MakeBuffer(UINT(bytes));
-                        log("DXR %s buffer %.1f MiB", name, double(bytes)/1048576.0);
-                    }
+                    if (!scratch) AllocateShadowBuffer(scratch, stride, name, log);
                 }
                 catch (const std::exception& ex)
                 {
@@ -2449,6 +2469,8 @@ namespace DxrReflections
             receivers.Reset();
             sunLighting.Reset();
             localLighting.Reset();
+            storefrontEmission.Reset();
+            storefrontEmissionFailed = false;
             receiverFailed = false;
             giFailed = lastGi = false;
             unavailable = 0;
@@ -2652,6 +2674,7 @@ namespace DxrReflections
             bufferView(38, receiverMaterials.Get());
             bufferView(39, sunLighting.Get(), sizeof(SunLighting));
             bufferView(40, localLighting.Get(), sizeof(LocalLighting));
+            bufferView(41, storefrontEmission.Get(), sizeof(StorefrontEmission));
             bufferView(32, fogCells.Get(), 16);
             bufferView(33, oldFogCells.Get(), 16);
             bufferView(12, dispatchArgs.Get());

@@ -151,7 +151,7 @@ float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed, bool 
 // Replace only the diffuse term of a drawn exterior filler with a resident
 // textured rectangle. Other fills retain the visibility-only correction.
 void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 origin, float3 n,
-    uint seed, bool split, inout StorefrontLighting result)
+    uint seed, bool split, inout StorefrontLighting result, inout StorefrontEmission radiance)
 {
     if (lamp.flags & LightFlagOutdoorFill)
     {
@@ -171,7 +171,7 @@ void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 or
     }
     const uint required = FlagHasDiffuse | FlagEmissive | FlagHasEmissive;
     const uint paneIndex = uint(lamp.pad.y) - 1u;
-    if ((flags & required) == required && paneIndex < 16u)
+    if ((passOptions.w & HasStorefrontEmission) && (flags & required) == required && paneIndex < 16u)
     {
         const WindowEmitter pane = windows[paneIndex];
         const float3 toPane = pane.center - position;
@@ -190,8 +190,8 @@ void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 or
             const float4 irradiance = SamplePane(pane, origin, n, seed, split);
             const float3 emission = irradiance.rgb * min(pane.strength, 8.0);
             const float3 area = LimitRadiance(emission * lamp.color, RadiancePeak(lamp.color));
-            result.nativeFill += nativeFill * blend;
-            result.area += lerp(LimitRadiance(emission, 1.5), area, blend);
+            radiance.nativeFill += nativeFill * blend;
+            radiance.area += lerp(LimitRadiance(emission, 1.5), area, blend);
             result.shadow += power * irradiance.w * (1.0 - blend);
             result.covered |= 1u << paneIndex;
             return;
@@ -365,9 +365,10 @@ float3 SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tail
 // Keep the two dominant lamps out of both the fresh and reused reservoirs.
 // Otherwise a visible lamp and an occluded one alternate across adjacent pixels.
 float3 LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, float3 origin, inout uint state,
-    inout uint2 hints, out StorefrontLighting shop)
+    inout uint2 hints, out StorefrontLighting shop, out StorefrontEmission radiance)
 {
     shop = (StorefrontLighting)0;
+    radiance = (StorefrontEmission)0;
     const float3 position = EyePosition() + relativePos;
     if (!lightCount) return 0.0;
     const uint shadowSeed = Hash(state ^ 0x31a789d5u);
@@ -440,9 +441,9 @@ float3 LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, flo
     {
         // Keep four rays per receiver even where two shops overlap.
         const bool split = reserved.y || windowPower.y >= max(0.002, 0.05 * windowPower.x);
-        EvaluateStorefront(lights[windowIndex.x], windowPower.x, position, origin, n, state, split, shop);
+        EvaluateStorefront(lights[windowIndex.x], windowPower.x, position, origin, n, state, split, shop, radiance);
         if (split)
-            EvaluateStorefront(lights[windowIndex.y], windowPower.y, position, origin, n, Hash(state), true, shop);
+            EvaluateStorefront(lights[windowIndex.y], windowPower.y, position, origin, n, Hash(state), true, shop, radiance);
         shop.shadow *= 0.9 / incident;
     }
     const float tailPower = ResampleLocalShadow(cell,pixel,relativePos,position,n,best,total,chosenPower,chosen,state);
