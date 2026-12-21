@@ -210,7 +210,11 @@ bool WriteLightingSample(uint3 id)
     bool resample = false;
 #endif
     uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u);
-    [branch] if (DiffuseRayReach() > 0.0)
+    const bool ao = (flags & FlagAmbientOcclusion) != 0u;
+    const float contactFade = ao && !(qualityFlags & DisableContactGI) ?
+        1.0 - smoothstep(12.0,18.0,distanceToEye) : 0.0;
+    const float visibility = ao && (flags & FlagScreenAO) ? saturate(gbufferSpecular[pixel].b) : 1.0;
+    [branch] if (NeedsDiffuseRay(DiffuseRayReach(),visibility,contactFade))
     {
 #ifdef DEFERRED_DIFFUSE
         [branch] if (giMode && !(qualityFlags & DisablePreparedReceivers))
@@ -231,20 +235,18 @@ bool WriteLightingSample(uint3 id)
 #endif
         if (screenHit) hit.t = screen.travel;
         const float hitFacing = screenHit ? screen.facing : saturate(-dot(ray.Direction,hit.worldNormal));
-        if (flags & FlagAmbientOcclusion)
+        if (ao)
         {
-            // The blue G-buffer channel already includes material and screen-space visibility.
-            const float visibility = (flags & FlagScreenAO) ? saturate(gbufferSpecular[pixel].b) : 1.0;
-            float obscured = solid ? 0.35 * saturate(1.0 - hit.t / 1.8) : 0.0;
-            if (solid && !(qualityFlags & DisableContactGI) && hit.t < 0.45 && distanceToEye < 18.0)
+            float obscured = solid ? AmbientRayLoss * saturate(1.0 - hit.t / AmbientRayReach) : 0.0;
+            if (solid && hit.t < 0.45 && contactFade > 0.0)
             {
                 // Short rays closing against the receiver have stronger
                 // contact. Keep grazing rays and native AO from doubling it.
                 float facing = (flags & FlagDiffuseGI) ? hitFacing : 1.0;
-                float close = (1.0-smoothstep(0.06,0.45,hit.t)) * (1.0-smoothstep(12.0,18.0,distanceToEye));
-                obscured += 0.14 * facing * close * saturate(dot(n,ray.Direction));
+                float close = (1.0-smoothstep(0.06,0.45,hit.t)) * contactFade;
+                obscured += AmbientContactLoss * facing * close * saturate(dot(n,ray.Direction));
             }
-            float contact = ContactHorizon(pixel,relativePos,n,distanceToEye);
+            float contact = ContactHorizon(pixel,relativePos,n,distanceToEye,contactFade,obscured);
             occlusion.a = ResidualOcclusion(obscured,contact,visibility);
         }
 #ifdef DEFERRED_DIFFUSE

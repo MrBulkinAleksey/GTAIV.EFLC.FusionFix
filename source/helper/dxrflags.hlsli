@@ -542,6 +542,18 @@ DXR_SHARED float BlockedChannel(float value, float peak)
     return value > 0.0f && peak > 0.0f ? value / peak : 0.0f;
 }
 
+static DXR_SHARED const float AmbientRayReach = 1.8f;
+static DXR_SHARED const float AmbientRayLoss = 0.35f;
+static DXR_SHARED const float AmbientContactLoss = 0.14f;
+
+// The host may already have removed more ambient light than even
+// a face-on contact at zero distance. GI and emitters share longer rays.
+DXR_SHARED bool NeedsDiffuseRay(float reach, float visibility, float contactFade)
+{
+    if (reach > AmbientRayReach) return true;
+    return reach > 0.f && AmbientRayLoss + AmbientContactLoss * contactFade > 1.f - visibility;
+}
+
 // Keep the stronger estimate of the same contact. The host may have
 // already multiplied the ambient term by a visibility below one.
 DXR_SHARED float ResidualOcclusion(float rayLoss, float horizonLoss, float visibility)
@@ -616,7 +628,7 @@ DXR_SHARED float ReceiverDiffuseWeight(float rough, float metal, float spec)
 DXR_SHARED float DiffuseReach(bool ao, bool gi, bool emissive, bool hasMeshes)
 {
     if (gi || (emissive && hasMeshes)) return 16.0f;
-    return ao ? 1.8f : 0.0f;
+    return ao ? AmbientRayReach : 0.0f;
 }
 
 DXR_SHARED bool EmissiveReceiver(bool enabled, bool hasMeshes, DXR_UINT areas)

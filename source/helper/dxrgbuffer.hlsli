@@ -384,11 +384,14 @@ float HorizonLoss(float horizon, float cosN, float sinN)
 
 // Two depths on either side of one rotating slice. Keep the world-space
 // reach short and fade the estimate out smoothly as pressure rises.
-float ContactHorizon(uint2 pixel, float3 relative, float3 n, float distanceToEye)
+float ContactHorizon(uint2 pixel, float3 relative, float3 n, float distanceToEye, float contactFade, float rayLoss)
 {
-    if (!(passOptions.w & HasReceiverMaterials) || (flags & FlagScreenAO) ||
-        (qualityFlags & DisableContactGI) || debugView || distanceToEye >= 18.0 || budgetPressure >= 0.9)
+    if (!(passOptions.w & HasReceiverMaterials) || (flags & FlagScreenAO) || debugView)
         return 0.0;
+    // The final loss is a maximum. An already stronger ray makes every
+    // horizon tap redundant, including the entire faded-out region.
+    const float limit = AmbientRayLoss * contactFade * (1.0-smoothstep(0.5,0.9,budgetPressure));
+    [branch] if (rayLoss >= limit) return 0.0;
     float3 view = -relative / max(distanceToEye,0.001);
     float facing = dot(view,n);
     if (facing <= 0.03) return 0.0;
@@ -433,8 +436,7 @@ float ContactHorizon(uint2 pixel, float3 relative, float3 n, float distanceToEye
         horizon[s] = max(horizon[s],lerp(low[s],sampleCos,weight));
     }
     float blocked = projected * (HorizonLoss(horizon.x,cosN,sinN) + HorizonLoss(horizon.y,cosN,-sinN));
-    return 0.35*saturate(blocked) * (1.0-smoothstep(12.0,18.0,distanceToEye)) *
-        (1.0-smoothstep(0.5,0.9,budgetPressure));
+    return limit * saturate(blocked);
 }
 
 float ReceiverReactivity(uint2 pixel)

@@ -2342,6 +2342,32 @@ TEST(scene_ambient_visibility_accounts_for_host_contacts_once)
     }
 }
 
+TEST(ambient_visibility_only_culls_rays_that_cannot_change_the_residual)
+{
+    using namespace DxrReflections;
+    CHECK(!NeedsDiffuseRay(0.f,1.f,1.f));
+    CHECK(!NeedsDiffuseRay(AmbientRayReach,0.5f,1.f));
+    CHECK(NeedsDiffuseRay(AmbientRayReach,0.6f,1.f));
+    CHECK(!NeedsDiffuseRay(AmbientRayReach,0.6f,0.f));
+    CHECK(NeedsDiffuseRay(AmbientRayReach,1.f,0.f));
+    CHECK(NeedsDiffuseRay(DiffuseReach(true,true,false,false),0.f,0.f));
+    CHECK(NeedsDiffuseRay(DiffuseReach(true,false,true,true),0.f,0.f));
+    for (unsigned v = 0; v <= 255; ++v)
+        for (float fade : {0.f,0.25f,0.5f,0.75f,1.f})
+        {
+            const float visibility = float(v) / 255.f;
+            const float limit = AmbientRayLoss + AmbientContactLoss * fade;
+            CHECK(NeedsDiffuseRay(AmbientRayReach,visibility,fade) ==
+                (ResidualOcclusion(limit,0.f,visibility) > 0.f));
+            for (float loss : {0.f,0.1f,0.35f,limit})
+            {
+                const float horizon = AmbientRayLoss * fade;
+                CHECK(ResidualOcclusion(loss,horizon,visibility) ==
+                    ResidualOcclusion(loss,loss >= horizon ? 0.f : horizon,visibility));
+            }
+        }
+}
+
 TEST(scene_diffuse_ray_reach_excludes_empty_emitters_and_preserves_edited_lights)
 {
     using DxrReflections::DiffuseReach;
