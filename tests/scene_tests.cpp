@@ -2009,6 +2009,38 @@ TEST(dxr_motion_ignores_jitter_when_selecting_rays_and_weighting_history)
     CHECK(MotionFromRaster(2.f - shift, 0.9375f, 0.0625f) == 2.f);
 }
 
+TEST(reflected_smoke_resolves_the_original_resident_billboard_after_sorting)
+{
+    using DxrReflections::SpriteTexture;
+    RS::Billboard draws[2]{};
+    auto& b = draws[1];
+    b.TextureSlot = 17;
+    b.Opacity = -0.5f;
+    b.UvMin[0] = 0.25f;
+    b.UvMax[0] = 0.5f;
+    b.UvMax[1] = 1.f;
+    auto resolve = [&](float index)
+    {
+        return SpriteTexture::Resolve(index,draws,2,[](uint32_t slot) { return slot == 17; });
+    };
+    const auto mapped = resolve(2.f);
+    CHECK(mapped.slot == 17);
+    CHECK(mapped.uvMin == RS::PackHalf2(0.25f,0.f));
+    CHECK(mapped.uvMax == RS::PackHalf2(0.5f,1.f));
+    CHECK(mapped.rotation == RS::PackHalf2(1.f,0.f));
+    CHECK(resolve(0.f).slot == 0 && resolve(1.f).slot == 0);
+    CHECK(resolve(1.5f).slot == 0 && resolve(3.f).slot == 0);
+    CHECK(resolve(std::numeric_limits<float>::quiet_NaN()).slot == 0);
+    b.TextureSlot = 18;
+    CHECK(resolve(2.f).slot == 0);
+    b.TextureSlot = 17;
+    b.Opacity = 1.f;
+    CHECK(resolve(2.f).slot == 0);
+    b.Opacity = -0.5f;
+    b.UvMin[0] = b.UvMax[0];
+    CHECK(resolve(2.f).slot == 0);
+}
+
 TEST(transparent_sky_sprites_do_not_replace_the_background_or_double_fog)
 {
     using DxrReflections::InvisibleSkyLayer;

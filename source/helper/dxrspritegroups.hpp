@@ -1,12 +1,38 @@
 #pragma once
 
 #include "renderer/sprites.hpp"
+#include "renderer/half.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
 
 namespace DxrReflections
 {
+    // Resolve the texture after the producer has assigned slots for this
+    // packet. The reflection list is a filtered subset of the draw list.
+    struct SpriteTexture
+    {
+        uint32_t slot, uvMin, uvMax, rotation;
+
+        template<class Resident>
+        static SpriteTexture Resolve(float index, const RenderScene::Billboard* draws, uint32_t count, Resident resident)
+        {
+            if (!(index >= 1.f && index <= float(count) && index <= float(RenderScene::MaxBillboards)) ||
+                index != float(uint32_t(index))) return {};
+            const auto& b = draws[uint32_t(index)-1];
+            namespace B = RenderScene::BillboardFlags;
+            if (!(b.Opacity < 0.f) || (b.Flags & (B::Triangle | B::Multiply | B::MeshFace | B::MeshInstance)) ||
+                !b.TextureSlot || b.TextureSlot > RenderScene::MaxBindlessTextures || !resident(b.TextureSlot) ||
+                !std::isfinite(b.Rotation)) return {};
+            for (int i=0; i<2; ++i)
+                if (!(b.UvMin[i] >= 0.f && b.UvMin[i] < b.UvMax[i] && b.UvMax[i] <= 1.f)) return {};
+            return {b.TextureSlot,RenderScene::PackHalf2(b.UvMin[0],b.UvMin[1]),
+                RenderScene::PackHalf2(b.UvMax[0],b.UvMax[1]),
+                RenderScene::PackHalf2(std::cos(b.Rotation),std::sin(b.Rotation))};
+        }
+    };
+    static_assert(sizeof(SpriteTexture) == 16);
+
     // Private b1 data. Masks refer to original slots so skipping a group
     // preserves submission order, including ties in the weighted sprite tail.
     struct SpriteGroups

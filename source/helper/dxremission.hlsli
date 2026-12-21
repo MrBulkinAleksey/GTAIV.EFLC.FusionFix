@@ -430,7 +430,7 @@ float4 InsetEmission(float4 layer, float t, float limit, float4 haze)
     return layer;
 }
 
-void SpriteGlow(SceneSprite s, RayDesc ray, float limit, float blocker, float3 shape, inout SpriteStack stack, float4 haze)
+void SpriteGlow(SceneSprite s, RayDesc ray, float limit, float blocker, float3 shape, uint spriteIndex, inout SpriteStack stack, float4 haze)
 {
     float3 offset = s.position - ray.Origin;
     float centre = dot(offset,ray.Direction);
@@ -441,6 +441,7 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, float blocker, float3 s
     float3 delta = offset - ray.Direction*centre;
     float falloff = saturate(1.0 - dot(delta,delta) / max(flash ? 1e-6 : 0.001,s.radius*s.radius));
     if (falloff <= 0.0) return;
+    float textureAlpha = -1.0;
     if (planeHit)
     {
         // A tilted billboard can straddle the blocker. Use its plane hit.
@@ -452,11 +453,27 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, float blocker, float3 s
         t=dot(front,offset)/denom;
         float3 right=normalize(cross(abs(front.z)<0.99 ? float3(0,0,1) : float3(0,1,0),front));
         float3 v=ray.Direction*t-offset;
-        float2 coord=float2(dot(v,right),dot(v,cross(front,right)))/shape.xy;
-        falloff=saturate(1.0-dot(coord,coord));
+        float2 local = float2(dot(v,right),dot(v,cross(front,right)));
+        const uint4 atlas = spriteTextures[spriteIndex];
+        [branch] if (atlas.x && s.opacity < 0.0)
+        {
+            // Undo the quad rotation in world units before dividing by
+            // the two different half extents. Texture V grows down.
+            const float2 cs = UnpackHalf2(atlas.w);
+            const float2 coord = float2(dot(local,cs),dot(local,float2(cs.y,-cs.x))) / shape.xy;
+            const float edge = max(abs(coord.x),abs(coord.y));
+            if (edge >= 1.0 || t <= ray.TMin || t >= min(limit,blocker)) return;
+            const float2 uv = lerp(UnpackHalf2(atlas.y),UnpackHalf2(atlas.z),0.5 + 0.5 * coord);
+            textureAlpha = saturate(SampleTextureAlpha(atlas.x,uv)) * (1.0 - smoothstep(0.90,1.0,edge));
+        }
+        else
+        {
+            const float2 coord = local / shape.xy;
+            falloff = saturate(1.0-dot(coord,coord));
+        }
     }
     if (t <= ray.TMin || t >= min(limit,blocker) || falloff <= 0.0) return;
-    float alpha = falloff*falloff*abs(s.opacity);
+    float alpha = (textureAlpha >= 0.0 ? textureAlpha : falloff*falloff)*abs(s.opacity);
     float3 color = flash ? s.color : min(s.color,6.0);
     bool blended = s.opacity < 0.0;
     if (blended)
@@ -524,7 +541,7 @@ SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, bool 
             idx = word*32u+firstbitlow(candidates[word]);
             candidates[word] &= candidates[word]-1u;
         }
-        SpriteGlow(particles[idx],ray,solidDistance,blocker,particleShape[idx].xyz,stack,haze);
+        SpriteGlow(particles[idx],ray,solidDistance,blocker,particleShape[idx].xyz,idx,stack,haze);
     }
 
     // Distant proxies extend misses beyond the resident geometry.
@@ -544,7 +561,7 @@ SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, bool 
                 uint idx = k*32u + firstbitlow(bits);
                 if (idx >= distantCount) break;
                 bits &= bits-1u;
-                SpriteGlow(farLights[idx],ray,limit,blocker,0.0,stack,haze);
+                SpriteGlow(farLights[idx],ray,limit,blocker,0.0,0u,stack,haze);
             }
         }
     }

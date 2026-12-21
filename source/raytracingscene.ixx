@@ -4692,6 +4692,7 @@ namespace
     {
         uint32_t frame;
         Protocol::Billboard effect{};
+        bool hasSpriteUV = false;
         TextureHeader texture{};
         std::shared_ptr<IDirect3DBaseTexture9> textureRef;
     };
@@ -4974,10 +4975,15 @@ namespace
                     b.UvMin[k] = 9.f;
                     b.UvMax[k] = -9.f;
                 }
+                draw.hasSpriteUV = true;
                 for (UINT v = 0; v < 6; ++v)
                 {
                     float uv[2];
-                    if (!vertex(tri+v/3,v%3,addr) || !readUV(addr,uv)) continue;
+                    if (!vertex(tri+v/3,v%3,addr) || !readUV(addr,uv))
+                    {
+                        draw.hasSpriteUV = false;
+                        continue;
+                    }
                     for (int k = 0; k < 2; ++k)
                     {
                         b.UvMin[k] = (std::min)(b.UvMin[k],uv[k]);
@@ -4985,7 +4991,12 @@ namespace
                     }
                 }
                 for (int k = 0; k < 2; ++k)
-                    if (b.UvMax[k] <= b.UvMin[k]+1e-4f) { b.UvMin[k] = 0.f; b.UvMax[k] = 1.f; }
+                    if (b.UvMax[k] <= b.UvMin[k]+1e-4f)
+                    {
+                        draw.hasSpriteUV = false;
+                        b.UvMin[k] = 0.f;
+                        b.UvMax[k] = 1.f;
+                    }
             }
             if (!(b.Radius > 0.006f && b.Radius < 5.f)) continue;
             draw.frame = frame;
@@ -5041,12 +5052,19 @@ namespace
         {
             const auto& s = it->effect;
             if (distance2(s.Position,out.EyePosition) > 85.f*85.f) continue;
+            uint32_t billboard = 0;
             if (link.shared && billboardCount < Protocol::MaxBillboards)
             {
                 const uint32_t idx = billboardCount++;
                 auto& b = link.shared->Billboards[idx];
                 b = s;
                 BindEffectTexture(idx,it->texture);
+                // An RGB-only or one-bit mask would turn soft smoke
+                // into a solid quad. Keep the analytic profile for those.
+                const auto format = it->texture.format;
+                if (it->hasSpriteUV && s.Opacity < 0.f && !(s.Flags & Protocol::BillboardFlags::Multiply) &&
+                    (format == FmtDxt3 || format == FmtDxt5 || format == FmtA8R8G8B8))
+                    billboard = idx + 1u;
             }
             if ((s.Flags & Protocol::BillboardFlags::Triangle) || fx.Particles >= 56 || distance2(s.Position,out.EyePosition) > 60.f*60.f) continue;
             bool duplicate = false;
@@ -5059,7 +5077,8 @@ namespace
                 std::copy_n(s.Color,3,particle.Color);
                 particle.Radius = s.Radius;
                 particle.Opacity = s.Opacity;
-                Sprites::Add(out,particle,s.Size[0],s.Size[1]);
+                if (Sprites::Add(out,particle,s.Size[0],s.Size[1]))
+                    fx.ParticleShape[fx.Particles-1][3] = float(billboard);
             }
         }
         if (link.shared) link.shared->BillboardCount = billboardCount;

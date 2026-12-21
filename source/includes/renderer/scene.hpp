@@ -770,7 +770,7 @@ namespace RenderScene
         uint32_t Sectors[64][4];
         float WaterWind[3]; // direction XY, weather strength
         uint32_t DisabledOptimizations; // formerly the reserved W component
-        float ParticleShape[64][4]; // billboard half extents XY, flash pull toward ray origin Z, reserved W
+        float ParticleShape[64][4]; // half extents XY, flash pull Z, optional one-based billboard index W
         float Blasts[8][4]; // water contact XYZ and monotonically increasing event number
         uint8_t Damage[64][64]; // local palette, first 56 bytes used per draw
         PaintLighting Paint;

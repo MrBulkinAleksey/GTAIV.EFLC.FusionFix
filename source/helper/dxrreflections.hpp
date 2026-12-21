@@ -1147,6 +1147,17 @@ namespace DxrReflections
                     mirrorTiles.data(),sizeof(mirrorTiles));
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + SecondaryDistantOffset,
                     frame->SecondaryDistant,sizeof(frame->SecondaryDistant));
+                if (frame->Fx.Particles)
+                {
+                    uint32_t count;
+                    const auto* draws = scene.Billboards(count);
+                    SpriteTexture textures[Protocol::ReflectionSprites::MaxLocal];
+                    const uint32_t active = (std::min)(frame->Fx.Particles,uint32_t(Protocol::ReflectionSprites::MaxLocal));
+                    for (uint32_t i=0; i<active; ++i)
+                        textures[i] = SpriteTexture::Resolve(frame->Fx.ParticleShape[i][3],draws,count,
+                            [&](uint32_t id) { return scene.HasTexture(id); });
+                    std::memcpy(frameBytes + SpriteTextureOffset,textures,active * sizeof(SpriteTexture));
+                }
                 if (SpriteGroups::Enabled(frame->Fx))
                 {
                     const auto groups = SpriteGroups::Build(frame->Fx);
@@ -1670,8 +1681,10 @@ namespace DxrReflections
         static constexpr UINT64 VerticalFinishOffset = WaterBounceOffset + 4 * sizeof(float);
         static constexpr UINT64 SprayOffset = VerticalFinishOffset + 4 * sizeof(float);
         static_assert(SprayOffset - NeeOffset == 30960);
-        static constexpr UINT64 GuideEnd = SprayOffset + sizeof(Ripples::SprayTable);
-        static_assert(GuideEnd - NeeOffset == 34032);
+        static constexpr UINT64 SpriteTextureOffset = SprayOffset + sizeof(Ripples::SprayTable);
+        static_assert(SpriteTextureOffset - NeeOffset == 34032);
+        static constexpr UINT64 GuideEnd = SpriteTextureOffset + Protocol::ReflectionSprites::MaxLocal * sizeof(SpriteTexture);
+        static_assert(GuideEnd - NeeOffset == 35056);
         static constexpr UINT64 EffectsOffset = (GuideEnd + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 30336);
         static_assert(ReflectorOffset - NeeOffset == 30528);

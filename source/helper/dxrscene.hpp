@@ -514,6 +514,11 @@ namespace DxrScene
                 return textures.Find(slot) != 0;
             });
         }
+        const Protocol::Billboard* Billboards(uint32_t& count) const
+        {
+            count = shared ? shared->BillboardCount : 0u;
+            return shared ? shared->Billboards : nullptr;
+        }
         bool HasTexture(uint32_t slot) const { return textures.Find(slot) != 0; }
         ID3D12Resource* BindlessTexture(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessTextures[i].Get() : nullptr; }
         DXGI_FORMAT BindlessFormat(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessFormats[i] : DXGI_FORMAT_R8G8B8A8_UNORM; }
