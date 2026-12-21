@@ -551,7 +551,7 @@ namespace DebugServer
         }
         else
         {
-            for (const char* key : { "kinds", "model", "ps", "vs", "target", "lines", "pictures", "draw_pictures", "draw_before", "constants", "stretch_pictures", "probes", "raw", "raw_ps", "rtglass", "rtreflection" })
+            for (const char* key : { "kinds", "model", "ps", "vs", "target", "lines", "pictures", "draw_pictures", "draw_before", "constants", "stretch_pictures", "probes", "raw", "raw_ps", "rtglass", "rtreflection", "rtprobes" })
                 if (request.Has(key))
                     FrameCapture::SetOption(options, key, request.Get(key));
         }

@@ -55,6 +55,7 @@ import upscaler;
 //                   whole too (the lighting pass, without every other stretch of its target's name)
 //  rtglass          1: save the previous DXR storefront result as a picture and raw RGBA16F (alpha is glass depth)
 //  rtreflection     1: save the previous DXR world reflection as a picture and raw RGBA16F (signed alpha is depth)
+//  rtprobes         world, glass or both: only sample the listed points, skipping image files and draw tracking
 export namespace FrameCapture
 {
     struct Options
@@ -68,6 +69,8 @@ export namespace FrameCapture
         bool drawBefore = false;
         bool rtGlass = false;
         bool rtReflection = false;
+        enum class RayProbes { Off, World, Glass, Both };
+        RayProbes rtProbes = RayProbes::Off;
         std::vector<DrawCapture::Point> probes;
         std::string raw;
         std::vector<uint32_t> rawPixelShaders;
@@ -186,6 +189,14 @@ namespace FrameCapture
             o.rtGlass = value != "0" && value != "false";
         else if (key == "rtreflection")
             o.rtReflection = value != "0" && value != "false";
+        else if (key == "rtprobes")
+        {
+            const auto mode = Lower(value);
+            if (mode == "world") o.rtProbes = Options::RayProbes::World;
+            else if (mode == "glass") o.rtProbes = Options::RayProbes::Glass;
+            else if (mode == "both") o.rtProbes = Options::RayProbes::Both;
+            else throw std::runtime_error("rtprobes requires world, glass or both");
+        }
         else if (key == "raw")
             o.raw = Lower(value);
         else if (key == "raw_ps")
@@ -220,10 +231,17 @@ namespace FrameCapture
             throw std::runtime_error("unknown frame capture option '" + key + "'");
     }
 
+    static void ValidateOptions(const Options& o)
+    {
+        if (o.inspect && o.probes.size() != 1) throw std::runtime_error("material inspection requires one point");
+        if (o.rtProbes != Options::RayProbes::Off && (o.probes.empty() || o.inspect || o.rtGlass || o.rtReflection))
+            throw std::runtime_error("rtprobes requires probes and cannot be combined with inspection or full reflection captures");
+    }
+
     uint32_t Arm(const Options& o)
     {
+        ValidateOptions(o);
         std::lock_guard lock(mutex);
-        if (o.inspect && o.probes.size() != 1) throw std::runtime_error("material inspection requires one point");
         armedOptions = o;
         armed = true;
         return ++asked;
@@ -364,21 +382,28 @@ namespace FrameCapture
             text += std::format("      camera at {:.2f} {:.2f} {:.2f}\n", -(v._41 * v._11 + v._42 * v._12 + v._43 * v._13),
                 -(v._41 * v._21 + v._42 * v._22 + v._43 * v._23), -(v._41 * v._31 + v._42 * v._32 + v._43 * v._33));
         }
+        using RayProbes = Options::RayProbes;
+        const bool pointsOnly = options.rtProbes != RayProbes::Off;
         const auto saveRayTexture = [&](IDirect3DTexture9* texture, const char* label, const char* suffix)
         {
+            std::string bmp, raw;
+            if (!pointsOnly)
+            {
+                const auto prefix = std::format("GTAIV.EFLC.FusionFix.FrameCapture.{}-{}.{}", RunStamp(), captureNumber, suffix);
+                bmp = prefix + ".bmp";
+                raw = prefix + ".raw";
+            }
             IDirect3DSurface9* surface = nullptr;
             if (texture && SUCCEEDED(texture->GetSurfaceLevel(0, &surface)) && surface)
             {
-                const auto prefix = std::format("GTAIV.EFLC.FusionFix.FrameCapture.{}-{}.{}", RunStamp(), captureNumber, suffix);
-                const auto bmp = prefix + ".bmp", raw = prefix + ".raw";
                 const auto result = DrawCapture::SaveSurface(real, surface, bmp, options.probes, raw);
+                surface->Release();
                 text += "      " + result + "\n";
                 summary += std::format("{} readback: {}\n", label, result);
-                if (result.find(bmp) != std::string::npos)
+                if (!pointsOnly && result.find(bmp) != std::string::npos)
                     pictureNames.push_back(bmp);
-                if (result.find(raw) != std::string::npos)
+                if (!pointsOnly && result.find(raw) != std::string::npos)
                     pictureNames.push_back(raw);
-                surface->Release();
             }
             else
             {
@@ -387,7 +412,7 @@ namespace FrameCapture
             }
         };
         const auto& R = PostFxResources;
-        if (options.rtGlass)
+        if (options.rtGlass || options.rtProbes == RayProbes::Glass || options.rtProbes == RayProbes::Both)
         {
             const auto line = std::format("DXR storefront result: scene frame {}, texture frame {}, copy submitted {}, reprojectable {}, blend {:.3f}",
                 frame, R.nRTGlassReflectionFrame, Upscaler::HasGlassReflectionCopy(),
@@ -396,7 +421,7 @@ namespace FrameCapture
             summary += line + "\n";
             saveRayTexture(R.RayStorefrontTexture(), "DXR storefront", "rt-glass");
         }
-        if (options.rtReflection)
+        if (options.rtReflection || options.rtProbes == RayProbes::World || options.rtProbes == RayProbes::Both)
         {
             const auto line = std::format("DXR world reflection: scene frame {}, texture frame {}, valid {}, reprojectable {}, SSR enabled {}",
                 frame, R.nRTReflectionFrame, R.bRTReflectionValid, FrameHistory::CanReproject(R.nRTReflectionFrame), R.SSREnabled());
@@ -515,6 +540,12 @@ namespace FrameCapture
             }
             armedFrame = 0;
             Begin(real, frame);
+            if (options.rtProbes != Options::RayProbes::Off)
+            {
+                // Both previous-frame textures are available at scene start.
+                End(real);
+                return;
+            }
         }
         else if (frame != captureFrame || draws >= 200000)
         {
@@ -632,6 +663,7 @@ namespace FrameCapture
             for (std::string pair; list >> pair;)
                 if (const auto equals = pair.find('='); equals != std::string::npos)
                     SetOption(o, pair.substr(0, equals), pair.substr(equals + 1));
+            ValidateOptions(o);
         }
         catch (const std::exception& e)
         {

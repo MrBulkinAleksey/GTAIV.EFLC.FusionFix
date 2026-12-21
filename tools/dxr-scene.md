@@ -322,6 +322,16 @@ The debug server accepts `draw_before` with `frame_capture`. For one pair, suppl
 
 Check that the two filenames end in `before-draw-N.bmp` and `after-draw-N.bmp` with the same draw number. Compare HDR probes in the log before judging the half-size previews. Each pair requires two synchronous readbacks. Keep captures separate from timings. Repeat without `draw_before` for one file per matching draw. Trigger a device reset mid-capture and verify the request reports an interruption and the next capture gets fresh targets.
 
+## Sampling a reflection without image files
+
+Send a `frame_capture` request with `rtprobes` set to `world`, `glass` or `both`. Use matching ASI and server versions. Older builds can silently ignore this option. For example, sample two points on opposite sides of a reflection boundary with
+
+```json
+{"cmd":"frame_capture","rtprobes":"world","probes":"0.435,0.750/0.450,0.750","lines":0,"pictures":0,"draw_pictures":0,"stretch_pictures":0}
+```
+
+Check the texture frame, validity and reprojection status in the summary. Each probe reports the texel coordinates and unfiltered RGBA values stored in the buffer. World alpha encodes signed depth. Glass alpha encodes pane depth. Expect an empty picture list and zero tracked draws. This mode still copies each selected surface to system memory once. Keep it separate from timing runs. Use `rtreflection=1` or `rtglass=1` in a separate request for full images.
+
 ## Storefront reflection visibility
 
 Face the shop window with the OPEN and NO SMOKING signs near (-1069, 1014, 14). Inspect the building with `material_inspect` and capture `frame_capture` with `rtglass=1`. A reflective thin pane carries both the storefront and thin-glass bits. Check the first texel for the previous frame stamp and the rest of the RGBA16F texture for positive pane depths. A valid stamp alone only confirms that the dispatch ran.

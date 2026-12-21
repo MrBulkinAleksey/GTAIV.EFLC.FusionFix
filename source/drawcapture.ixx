@@ -8,6 +8,7 @@ module;
 #include <cstring>
 #include <format>
 #include <iterator>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -168,6 +169,7 @@ namespace DrawCapture
 
     std::string SaveSurface(IDirect3DDevice9* real, IDirect3DSurface9* surface, const std::string& fileName, const std::vector<Point>& points,
         const std::string& rawFileName)
+    try
     {
         D3DSURFACE_DESC desc{};
         if (!real || !surface || FAILED(surface->GetDesc(&desc)) || !desc.Width || !desc.Height)
@@ -185,25 +187,38 @@ namespace DrawCapture
 
         // A multisampled one resolved first
         IDirect3DSurface9* source = surface;
-        IDirect3DSurface9* resolved = nullptr;
+        // A preview or the result string can fail to allocate in the x86
+        // process. Drop the lock and both temporary surfaces on every exit.
+        struct Readback
+        {
+            IDirect3DSurface9* resolved = nullptr;
+            IDirect3DSurface9* copy = nullptr;
+            bool locked = false;
+            ~Readback()
+            {
+                if (locked) copy->UnlockRect();
+                if (copy) copy->Release();
+                if (resolved) resolved->Release();
+            }
+        } readback;
+        auto& resolved = readback.resolved;
         if (desc.MultiSampleType != D3DMULTISAMPLE_NONE)
         {
             if (FAILED(real->CreateRenderTarget(desc.Width, desc.Height, desc.Format, D3DMULTISAMPLE_NONE, 0, FALSE, &resolved, nullptr)) || !resolved ||
                 FAILED(real->StretchRect(surface, nullptr, resolved, nullptr, D3DTEXF_NONE)))
             {
-                if (resolved)
-                    resolved->Release();
                 return where + ", not read (resolve)";
             }
             source = resolved;
         }
         std::string result = where + ", not read";
-        IDirect3DSurface9* copy = nullptr;
+        auto& copy = readback.copy;
         if (SUCCEEDED(real->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &copy, nullptr)) && copy)
         {
             D3DLOCKED_RECT locked{};
             if (SUCCEEDED(real->GetRenderTargetData(source, copy)) && SUCCEEDED(copy->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
             {
+                readback.locked = true;
                 auto pixelAt = [&](UINT x, UINT y, float (&v)[4])
                 {
                     Decode(desc.Format, static_cast<const uint8_t*>(locked.pBits) + size_t(locked.Pitch) * y + size_t(x) * bytesPerPixel, v);
@@ -298,12 +313,12 @@ namespace DrawCapture
                     else
                         result += ", raw not written";
                 }
-                copy->UnlockRect();
             }
-            copy->Release();
         }
-        if (resolved)
-            resolved->Release();
         return result;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return "out of memory";
     }
 }
