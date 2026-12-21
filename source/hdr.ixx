@@ -7,7 +7,6 @@ export module hdr;
 
 import common;
 import comvars;
-import consolegamma;
 import inireload;
 import screenquad;
 import postfxstate;
@@ -15,6 +14,7 @@ import settings;
 import vtablepatch;
 
 #define IDR_HDR_OUTPUT_PS 3101
+#define IDR_SDR_OUTPUT_PS 3102
 
 #ifndef SAFE_RELEASE
 #define SAFE_RELEASE(p) { if (p) { (p)->Release(); (p)=NULL; } }
@@ -42,7 +42,7 @@ namespace HDRBrightness
 
 export namespace HDROutput
 {
-    // Marks the HDR output's pass for the PostFx profiler (begin, then end), when it is set.
+    // The SDR gamma and scRGB output passes share one profiler slot.
     inline void (*ProfileOutput)(IDirect3DDevice9* device, bool begin) = nullptr;
 }
 
@@ -61,8 +61,12 @@ public:
     static inline D3DPRESENT_PARAMETERS* pPresentParams = nullptr;
     static inline D3DFORMAT OriginalBackBufferFormat = D3DFMT_UNKNOWN;
 
-    static inline rage::grcRenderTargetPC* CompositeRT = nullptr;
-    static inline IDirect3DPixelShader9* OutputPS = nullptr;
+    static inline D3DSURFACE_DESC outputDesc{};
+    static inline IDirect3DTexture9* composite = nullptr;
+    static inline IDirect3DSurface9* compositeSurface = nullptr;
+    static inline IDirect3DPixelShader9* hdrPS = nullptr;
+    static inline IDirect3DPixelShader9* sdrPS = nullptr;
+    static inline DWORD failedAt = 0;
 
     // The game has a preference named PREF_HDR of its own
     static constexpr auto PreferenceName = "PREF_HDR_OUTPUT";
@@ -233,6 +237,9 @@ public:
             return false;
         }
 
+        if (desc.Width != outputDesc.Width || desc.Height != outputDesc.Height || desc.Format != outputDesc.Format)
+            ReleaseComposite();
+        outputDesc = desc;
         bBackBufferFloat = desc.Format == D3DFMT_A16B16G16R16F;
         const bool wanted = IsEnabled() && bBackBufferFloat;
         bOutputActive = false;
@@ -269,52 +276,54 @@ public:
     // ---------------------------------------------------------------------------------------------
     // Output pass
 
-    static bool CreateResources(IDirect3DDevice9* device, const D3DSURFACE_DESC& desc)
+    static void ReleaseComposite()
     {
-        if (!OutputPS)
+        SAFE_RELEASE(compositeSurface);
+        SAFE_RELEASE(composite);
+        failedAt = 0;
+    }
+
+    static bool CreateResources(IDirect3DDevice9* device, IDirect3DPixelShader9*& shader)
+    {
+        if (shader && composite) return true;
+        if (PostFxPass::PassTargetCoolingDown(failedAt)) return false;
+        if (!shader)
         {
             HMODULE hm = nullptr;
             GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)&CreateResources, &hm);
-            if (auto hRes = FindResourceW(hm, MAKEINTRESOURCEW(IDR_HDR_OUTPUT_PS), RT_RCDATA))
+            const auto id = bOutputActive ? IDR_HDR_OUTPUT_PS : IDR_SDR_OUTPUT_PS;
+            if (auto hRes = FindResourceW(hm, MAKEINTRESOURCEW(id), RT_RCDATA))
                 if (auto hGlob = LoadResource(hm, hRes))
                     if (auto buffer = LockResource(hGlob))
-                        device->CreatePixelShader((DWORD*)buffer, &OutputPS);
+                        device->CreatePixelShader(static_cast<const DWORD*>(buffer), &shader);
         }
-
-        if (CompositeRT && (!CompositeRT->mD3DTexture || CompositeRT->mWidth != desc.Width || CompositeRT->mHeight != desc.Height))
-            ReleaseResources();
-
-        if (!CompositeRT)
+        // Keep the swap chain's quantization for both draws. The pre-HUD
+        // target may be FP16 even when the displayed frame is SDR.
+        if (!shader || (!composite && !PostFxPass::CreatePassTarget(device, outputDesc.Width, outputDesc.Height,
+            composite, compositeSurface, outputDesc.Format)))
         {
-            auto rtDesc = rage::OwnRenderTargetDesc(rage::GRCFMT_A16B16G16R16F);
-            CompositeRT = rage::CreateEmptyRenderTarget("HDRComposite", desc.Width, desc.Height, 64, rtDesc);
+            failedAt = PostFxPass::PassTargetFailureTime();
+            return false;
         }
-
-        return OutputPS && CompositeRT && CompositeRT->mD3DTexture;
-    }
-
-    static void ReleaseResources()
-    {
-        if (CompositeRT)
-        {
-            CompositeRT->Destroy();
-            CompositeRT = nullptr;
-        }
+        failedAt = 0;
+        return true;
     }
 
     static bool RenderOutput(bool replay)
     {
         if (!replay)
-            frameGamma = std::clamp(ConsoleGamma::nConsoleGammaMode, 0, 2);
-        if (!frameGamma && !bOutputActive && !colorSpaceDirty) return true;
+        {
+            static auto gamma = FusionFixSettings.GetRef("PREF_CONSOLE_GAMMA");
+            frameGamma = gamma ? std::clamp(gamma->get(), 0, 2) : 0;
+        }
         auto device = rage::grcDevice::GetD3DDevice();
+        if (!replay && colorSpaceDirty && (!device || !ApplyColorSpace(device))) return false;
+        if (!frameGamma && !bOutputActive)
+        {
+            if (composite || failedAt) ReleaseComposite();
+            return true;
+        }
         if (!device) return false;
-
-        // Only the swap chain determines the color space. A pre-HUD target
-        // may be FP16 even when the game presents an SDR back buffer.
-        if (!replay && colorSpaceDirty && !ApplyColorSpace(device)) return false;
-        if (!bOutputActive)
-            return !frameGamma || ConsoleGamma::Apply(device, frameGamma);
 
         if (HDROutput::ProfileOutput)
             HDROutput::ProfileOutput(device, true);
@@ -326,19 +335,14 @@ public:
 
     static bool RenderOutputPass(IDirect3DDevice9* device)
     {
+        auto& shader = bOutputActive ? hdrPS : sdrPS;
+        if (!CreateResources(device, shader)) return false;
         IDirect3DSurface9* target = nullptr;
         if (FAILED(device->GetRenderTarget(0, &target)) || !target) return false;
         D3DSURFACE_DESC desc{};
-        if (FAILED(target->GetDesc(&desc)) || desc.Format != D3DFMT_A16B16G16R16F || !CreateResources(device, desc))
-        {
-            target->Release();
-            return false;
-        }
-
-        IDirect3DSurface9* surface = nullptr;
-        const bool copied = SUCCEEDED(CompositeRT->mD3DTexture->GetSurfaceLevel(0, &surface)) && surface &&
-            SUCCEEDED(device->StretchRect(target, nullptr, surface, nullptr, D3DTEXF_POINT));
-        SAFE_RELEASE(surface);
+        const bool copied = SUCCEEDED(target->GetDesc(&desc)) && desc.Width == outputDesc.Width &&
+            desc.Height == outputDesc.Height && (!bOutputActive || desc.Format == D3DFMT_A16B16G16R16F) &&
+            SUCCEEDED(device->StretchRect(target, nullptr, compositeSurface, nullptr, D3DTEXF_POINT));
         target->Release();
         if (!copied) return false;
 
@@ -354,20 +358,19 @@ public:
         for (const auto& [state, value] : kSSRSamplerStates)
             if (!RageDirect3DDevice9::SetSamplerStateBoth(device, 0, state, value)) return false;
 
-        auto paperWhite = GetPaperWhite();
-        auto peak = std::max(GetPeak(), paperWhite);
-        float constants[4] =
+        float constants[4] = { float(desc.Width), float(desc.Height), 0.f, float(frameGamma) };
+        if (bOutputActive)
         {
-            paperWhite / 80.0f,
-            peak / paperWhite,
-            std::min(fRollOffStart * (peak / paperWhite), 1.0f),
-            float(frameGamma),
-        };
+            const float paperWhite = GetPaperWhite();
+            constants[0] = paperWhite / 80.0f;
+            constants[1] = std::max(GetPeak(), paperWhite) / paperWhite;
+            constants[2] = std::min(fRollOffStart * constants[1], 1.0f);
+        }
 
         D3DVIEWPORT9 viewport = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
         const bool drawn = SUCCEEDED(device->SetViewport(&viewport)) &&
-            RageDirect3DDevice9::SetTextureBoth(device, 0, CompositeRT->mD3DTexture) &&
-            SUCCEEDED(device->SetPixelShader(OutputPS)) && SUCCEEDED(device->SetPixelShaderConstantF(0, constants, 1)) &&
+            RageDirect3DDevice9::SetTextureBoth(device, 0, composite) &&
+            SUCCEEDED(device->SetPixelShader(shader)) && SUCCEEDED(device->SetPixelShaderConstantF(0, constants, 1)) &&
             SUCCEEDED(device->SetVertexShader(nullptr)) && SUCCEEDED(device->SetFVF(kScreenVertexFVF)) &&
             SUCCEEDED(ScreenQuad::Full(float(desc.Width), float(desc.Height)).Draw(device));
         return SUCCEEDED(device->SetViewport(&oldViewport)) && drawn;
@@ -449,7 +452,10 @@ public:
 
             FusionFix::onBeforeReset() += []()
             {
-                ReleaseResources();
+                ReleaseComposite();
+                SAFE_RELEASE(hdrPS);
+                SAFE_RELEASE(sdrPS);
+                outputDesc = {};
                 frameSucceeded = false;
                 bOutputActive = false;
                 ApplyBackBufferFormat(pPresentParams);

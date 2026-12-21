@@ -54,38 +54,6 @@ using namespace PostFxProfiler;
 // effects' samplers and constants, the camera parameters the screen space effects take, and their depth.
 namespace PostFxPass
 {
-    // Private render textures stay outside the game's streaming budget.
-    // Publish the texture and its render surface together.
-    export bool CreatePassTarget(IDirect3DDevice9* device, UINT width, UINT height,
-        IDirect3DTexture9*& texture, IDirect3DSurface9*& surface, D3DFORMAT format = D3DFMT_A16B16G16R16F, UINT levels = 1)
-    {
-        IDirect3DTexture9* created = nullptr;
-        if (!device || FAILED(RealDevice(device)->CreateTexture(width, height, levels, D3DUSAGE_RENDERTARGET,
-            format, D3DPOOL_DEFAULT, &created, nullptr)) || !created)
-            return false;
-        IDirect3DSurface9* level = nullptr;
-        if (FAILED(created->GetSurfaceLevel(0, &level)) || !level)
-        {
-            created->Release();
-            return false;
-        }
-        texture = created;
-        surface = level;
-        return true;
-    }
-
-    export bool PassTargetCoolingDown(DWORD failedAt)
-    {
-        return failedAt && GetTickCount() - failedAt < 2000u;
-    }
-
-    // Zero denotes a complete set, including when GetTickCount wraps.
-    export DWORD PassTargetFailureTime()
-    {
-        const DWORD now = GetTickCount();
-        return now ? now : MAXDWORD;
-    }
-
     export template<size_t N>
     bool EnsurePassTargets(IDirect3DDevice9* device, PostFxResource::PassTargets<N>& group, UINT width, UINT height)
     {

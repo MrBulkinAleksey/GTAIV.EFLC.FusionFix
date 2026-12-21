@@ -1,3 +1,5 @@
 #define IDR_HDR_OUTPUT_PS               3101
+#define IDR_SDR_OUTPUT_PS               3102
 
 IDR_HDR_OUTPUT_PS               RCDATA "HDROutput.pso"
+IDR_SDR_OUTPUT_PS               RCDATA "SDROutput.pso"

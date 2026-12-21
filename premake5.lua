@@ -134,19 +134,9 @@ workspace "GTAIV.EFLC.FusionFix"
    files { "source/gxt/src/**.h", "source/gxt/src/**.cpp" }
    files { "data/plugins/*.ini" }
 
-   os.mkdir("shaders/external/gamma/asm")
-   os.mkdir("source/resources/shaders/win32_30")
-
-   -- Compile hlsl shaders to .fxo (Output to "../source/resources/shaders/win32_30"). Assembly variants are still output for convenience to "../shaders/external/%shadername%/asm".
    prebuildcommands {
       -- Package the default D3D9 effects beside their configurable sources.
       "for %%f in (\"..\\source\\resources\\*.fx\") do (\"..\\source\\dxsdk\\lib\\x86\\fxc.exe\" /T fx_2_0 /nologo /Fo \"%%~dpnf.fxo\" \"%%~ff\" || exit /b 1)",
-      -- ConsoleGamma
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T fx_2_0 /nologo /Fo \"../source/resources/shaders/win32_30/ConsoleGamma.fxo\" /Fc \"../shaders/external/gamma/asm/ConsoleGamma.asm\" \"../shaders/external/gamma/fx/ConsoleGamma.fx\"",
-      "\"../source/dxsdk/lib/x86/fxc.exe\" /T fx_2_0 /nologo /Fo \"../source/resources/shaders/win32_30/ConsoleGamma_Dither.fxo\" /Fc \"../shaders/external/gamma/asm/ConsoleGamma_Dither.asm\" \"../shaders/external/gamma/fx/ConsoleGamma_Dither.fx\"",
-    }
-
-   prebuildcommands {
       "for /R \"../source/resources/snow/\" %%f in (*.ps) do (\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E main /Fo \"../source/resources/snow/%%~nfps.pso\" %%f)",
       "for /R \"../source/resources/snow/\" %%f in (*.vs) do (\"../source/dxsdk/lib/x86/fxc.exe\" /T vs_3_0 /nologo /E main /Fo \"../source/resources/snow/%%~nfvs.vso\" %%f)",
 
@@ -180,7 +170,8 @@ workspace "GTAIV.EFLC.FusionFix"
       "\"../source/dxsdk/lib/x86/fxc.exe\" /T vs_3_0 /nologo /E VS_PlayerShadowSkinned /Fo \"../source/resources/temporal/PlayerShadowSkinned.vso\" \"../source/resources/temporal/Temporal.hlsl\"",
       "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_PlayerShadow /Fo \"../source/resources/temporal/PlayerShadow.pso\" \"../source/resources/temporal/Temporal.hlsl\"",
 
-      -- HDR output
+      -- Final SDR and HDR output
+      "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_SDROutput /Fo \"../source/resources/hdr/SDROutput.pso\" \"../source/resources/hdr/HDR.hlsl\"",
       "\"../source/dxsdk/lib/x86/fxc.exe\" /T ps_3_0 /nologo /E PS_HDROutput /Fo \"../source/resources/hdr/HDROutput.pso\" \"../source/resources/hdr/HDR.hlsl\"",
    }
 

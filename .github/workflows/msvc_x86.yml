@@ -136,7 +136,6 @@ jobs:
           ./premake5 vs2026 --with-version=${{ steps.versioning.outputs.version }}
         else
           echo "Skipping premake5: project files unchanged since $old"
-          mkdir -p shaders/external/gamma/asm source/resources/shaders/win32_30
           ver="${{ steps.versioning.outputs.version }}"
           IFS=. read -r v1 v2 v3 v4 <<< "${ver//[^0-9.]/}"
           major=$(( ${v1:-0} > 255 ? 255 : ${v1:-0} ))
@@ -238,7 +237,6 @@ jobs:
           ./premake5 vs2026 --with-version=${{ steps.versioning.outputs.version }}
         else
           echo "Skipping premake5: project files unchanged since $old"
-          mkdir -p shaders/external/gamma/asm source/resources/shaders/win32_30
           ver="${{ steps.versioning.outputs.version }}"
           IFS=. read -r v1 v2 v3 v4 <<< "${ver//[^0-9.]/}"
           major=$(( ${v1:-0} > 255 ? 255 : ${v1:-0} ))

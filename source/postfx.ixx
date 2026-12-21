@@ -510,7 +510,7 @@ private:
         OnDeviceReset();
 
         TemporalAA::ProfileMotion = [](IDirect3DDevice9* device, bool begin) { ProfilerMark(device, kProfMotion, begin); };
-        HDROutput::ProfileOutput = [](IDirect3DDevice9* device, bool begin) { ProfilerMark(device, kProfHDROutput, begin); };
+        HDROutput::ProfileOutput = [](IDirect3DDevice9* device, bool begin) { ProfilerMark(device, kProfDisplayOutput, begin); };
         Upscaler::Profile = [](IDirect3DDevice9* device, Upscaler::ProfilePart part, bool begin)
         {
             static constexpr int kSections[] =

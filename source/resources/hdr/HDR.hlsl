@@ -5,11 +5,34 @@
 // drawn on top of it. This pass runs last and turns that into scRGB for the display: 1.0 in gamma space
 // becomes paper white, highlights above it roll off towards the peak brightness of the display.
 
-#include "../../../shaders/external/gamma/fx/ConsoleTransfer.hlsli"
+#include "ConsoleTransfer.hlsli"
 
 sampler2D Composite : register(s0);
 
 float4 gOutput : register(c0); // x: paper white / 80 nits, y: peak / paper white, z: roll-off start in paper whites, w: console gamma mode
+
+// Keep the final quantization noise fixed to the display. Offset the hash
+// from the earlier post-processing pass so the two errors do not reinforce.
+float GammaDither(float2 uv)
+{
+    float2 pixel = floor(gOutput.xy * uv) + float2(37.0f, 113.0f);
+    float3 p = frac(pixel.xyx * float3(0.1031f, 0.1030f, 0.0973f));
+    p += dot(p, p.yzx + 33.33f);
+    return (frac((p.x + p.y) * p.z) - 0.5f) * (1.0f / 255.0f);
+}
+
+// In SDR, xy is the display size. Both the finished and the pre-HUD
+// image use the same pixel coordinates and preserve the original alpha.
+float4 PS_SDROutput(float2 uv : TEXCOORD0) : COLOR0
+{
+    float4 color = tex2Dlod(Composite, float4(uv, 0.0, 0.0));
+    [branch] if (gOutput.w == 1.0)
+        color.rgb = Rec709Encode(SRGBDecode(color.rgb));
+    else
+        color.rgb = pow(max(color.rgb, 0.0), 1.2);
+    color.rgb += GammaDither(uv);
+    return color;
+}
 
 float4 PS_HDROutput(float2 uv : TEXCOORD0) : COLOR0
 {

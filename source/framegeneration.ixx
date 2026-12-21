@@ -1053,8 +1053,7 @@ namespace
 
     // Whatever is drawn over the whole frame after the HUD is part of the finished frame, and so has to be of the copy
     // before the HUD too: the frame generation takes what differs for the HUD, the whole frame otherwise. Drawn here,
-    // where the console gamma itself is drawn and nothing of the game follows; through the game's device wrapper, which
-    // its effect was made with.
+    // after the game has finished drawing, using the same output shader and scratch format as the displayed frame.
     bool ApplyFinishingPasses()
     {
         if (!HDROutput::HasOutputPass()) return true;
