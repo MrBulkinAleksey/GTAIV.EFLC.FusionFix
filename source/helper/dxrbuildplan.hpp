@@ -89,6 +89,42 @@ namespace DxrScene
         }
     };
 
+    // Each in-flight descriptor heap catches up independently. A streaming
+    // update usually touches only a few of the 8192 bindless slots.
+    struct TextureDescriptorVersions
+    {
+        static constexpr uint32_t GroupSize = 64;
+        std::array<uint32_t, RenderScene::MaxTextureSlots> slots{};
+        std::array<uint32_t, (RenderScene::MaxTextureSlots + GroupSize - 1) / GroupSize> groups{};
+        uint64_t revision = 0;
+
+        void Mark(uint32_t index)
+        {
+            ++slots[index];
+            ++groups[index / GroupSize];
+            ++revision;
+        }
+
+        template<class Write>
+        void SyncFrom(const TextureDescriptorVersions& scene, bool initialize, Write write)
+        {
+            if (!initialize && revision == scene.revision) return;
+            for (uint32_t group = 0; group < groups.size(); ++group)
+            {
+                if (!initialize && groups[group] == scene.groups[group]) continue;
+                const uint32_t end = (std::min)((group + 1u) * GroupSize, RenderScene::MaxTextureSlots);
+                for (uint32_t index = group * GroupSize; index < end; ++index)
+                {
+                    if (!initialize && slots[index] == scene.slots[index]) continue;
+                    write(index);
+                    slots[index] = scene.slots[index];
+                }
+                groups[group] = scene.groups[group];
+            }
+            revision = scene.revision;
+        }
+    };
+
     // Texture headers and opacity maps share slot indices. Only adjacent
     // writes can merge since untouched upload slots contain older packets.
     struct TextureUpdates

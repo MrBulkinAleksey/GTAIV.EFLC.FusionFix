@@ -755,6 +755,40 @@ TEST(scene_auxiliary_textures_keep_each_resident_map_and_validate_damage_rows)
     CHECK(!textures.Damage(pair));
 }
 
+TEST(texture_descriptor_heaps_catch_up_independently_across_group_boundaries)
+{
+    DxrScene::TextureDescriptorVersions scene, first, second;
+    std::vector<uint32_t> writes;
+    const auto sync = [&](auto& page, bool initialize = false)
+    {
+        writes.clear();
+        page.SyncFrom(scene,initialize,[&](uint32_t slot) { writes.push_back(slot); });
+    };
+    sync(first,true);
+    CHECK(writes.size() == RS::MaxTextureSlots);
+    sync(second,true);
+    CHECK(writes.size() == RS::MaxTextureSlots);
+    sync(first);
+    CHECK(writes.empty());
+
+    scene.Mark(63);
+    scene.Mark(64);
+    scene.Mark(63);
+    sync(first);
+    CHECK((writes == std::vector<uint32_t>{63,64}));
+    scene.Mark(64);
+    scene.Mark(RS::MaxTextureSlots-1);
+    sync(first);
+    CHECK((writes == std::vector<uint32_t>{64,RS::MaxTextureSlots-1}));
+    sync(second);
+    CHECK((writes == std::vector<uint32_t>{63,64,RS::MaxTextureSlots-1}));
+    sync(second);
+    CHECK(writes.empty());
+    // Recreating the heap invalidates even the untouched null descriptors.
+    sync(second,true);
+    CHECK(writes.size() == RS::MaxTextureSlots);
+}
+
 TEST(scene_texture_updates_skip_gaps_and_merge_across_words)
 {
     DxrScene::TextureUpdates updates;

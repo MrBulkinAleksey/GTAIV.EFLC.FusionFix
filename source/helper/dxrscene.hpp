@@ -503,8 +503,7 @@ namespace DxrScene
         bool HasTexture(uint32_t slot) const { return textures.Find(slot) != 0; }
         ID3D12Resource* BindlessTexture(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessTextures[i].Get() : nullptr; }
         DXGI_FORMAT BindlessFormat(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessFormats[i] : DXGI_FORMAT_R8G8B8A8_UNORM; }
-        uint32_t BindlessVersion() const { return bindlessVersion; }
-        uint32_t BindlessSlotVersion(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessSlotVersions[i] : 0u; }
+        const TextureDescriptorVersions& BindlessVersions() const { return bindlessVersions; }
         uint32_t PlacedInstances() const { return placedInstances; }
         // Conservative lower bounds on view depth, including clipped boxes.
         bool ProjectGlass(float (&depth)[36][64]) const
@@ -1189,8 +1188,7 @@ namespace DxrScene
 
         ComPtr<ID3D12Resource> bindlessTextures[Protocol::MaxBindlessTextures];
         DXGI_FORMAT bindlessFormats[Protocol::MaxBindlessTextures]{};
-        uint32_t bindlessSlotVersions[Protocol::MaxBindlessTextures]{};
-        uint32_t bindlessVersion = 0;
+        TextureDescriptorVersions bindlessVersions;
 
         // Keep committed resources on RDNA3 to avoid placed-heap aliasing.
         // Replaced textures retire against the next scene submission fence.
@@ -1939,8 +1937,7 @@ namespace DxrScene
                 RetireResource(std::move(bindlessTextures[index]),oldBytes ? oldBytes : UINT64_MAX);
                 bindlessFormats[index] = tex ? viewFormat : DXGI_FORMAT_UNKNOWN;
                 bindlessTextures[index] = std::move(tex);
-                ++bindlessSlotVersions[index];
-                ++bindlessVersion;
+                bindlessVersions.Mark(index);
                 textures.Set(index,bytes,bytes ? device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes : 0);
                 std::memcpy(coverage[index].words,header.opacity,sizeof(header.opacity));
                 ++coverage[index].version;
@@ -2925,13 +2922,15 @@ namespace DxrScene
             const auto geometryDone = GetTickCount64();
             for (uint32_t bi = 0; bi < Protocol::MaxBindlessTextures; ++bi)
             {
+                // Deferred release has already moved the resources. The view
+                // format still identifies every slot that needs a null SRV.
+                if (bindlessFormats[bi] == DXGI_FORMAT_UNKNOWN) continue;
                 bindlessTextures[bi].Reset();
                 bindlessFormats[bi] = DXGI_FORMAT_UNKNOWN;
-                ++bindlessSlotVersions[bi];
+                bindlessVersions.Mark(bi);
             }
             const auto texturesDone = GetTickCount64();
             frameCompactCount = 0;
-            ++bindlessVersion;
             residentBytes = residentStorefrontBytes = 0;
             placedInstances = placedStorefronts = placedEmissive = 0;
             tlasPoolSize = 0;

@@ -1580,8 +1580,7 @@ namespace DxrReflections
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount + BindlessCount;
-        uint32_t uploadedBindlessVersion[FrameSlots]{};
-        uint32_t uploadedBindlessSlots[FrameSlots][Protocol::MaxBindlessTextures]{};
+        DxrScene::TextureDescriptorVersions uploadedBindless[FrameSlots];
         bool bindlessInitialized[FrameSlots]{};
         static constexpr UINT TimestampsPerFrame = 18;
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
@@ -2533,25 +2532,17 @@ namespace DxrReflections
                 nd.Buffer.StructureByteStride = sizeof(NeeCache::Triangle);
                 device->CreateShaderResourceView(neeTriangleBuffer.Get(), &nd, CpuHandle(32));
             }
-            if (uploadedBindlessVersion[slot] != scene.BindlessVersion() || !bindlessInitialized[slot])
+            uploadedBindless[slot].SyncFrom(scene.BindlessVersions(), !bindlessInitialized[slot], [&](UINT bi)
             {
-                uploadedBindlessVersion[slot] = scene.BindlessVersion();
-                for (UINT bi = 0; bi < BindlessCount; ++bi)
-                {
-                    const uint32_t ver = scene.BindlessSlotVersion(bi);
-                    if (bindlessInitialized[slot] && uploadedBindlessSlots[slot][bi] == ver)
-                        continue;
-                    uploadedBindlessSlots[slot][bi] = ver;
-                    ID3D12Resource* bt = scene.BindlessTexture(bi);
-                    D3D12_SHADER_RESOURCE_VIEW_DESC bd{};
-                    bd.Format = bt ? scene.BindlessFormat(bi) : DXGI_FORMAT_R8G8B8A8_UNORM;
-                    bd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                    bd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                    bd.Texture2D.MipLevels = bt ? UINT(-1) : 1u;
-                    device->CreateShaderResourceView(bt, &bd, CpuHandle(BindlessBase + bi));
-                }
-                bindlessInitialized[slot] = true;
-            }
+                ID3D12Resource* bt = scene.BindlessTexture(bi);
+                D3D12_SHADER_RESOURCE_VIEW_DESC bd{};
+                bd.Format = bt ? scene.BindlessFormat(bi) : DXGI_FORMAT_R8G8B8A8_UNORM;
+                bd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                bd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                bd.Texture2D.MipLevels = bt ? UINT(-1) : 1u;
+                device->CreateShaderResourceView(bt, &bd, CpuHandle(BindlessBase + bi));
+            });
+            bindlessInitialized[slot] = true;
             makeTexSrv(1, depth, DXGI_FORMAT_R32_FLOAT);
             makeTexSrv(2, color, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(3, normal, DXGI_FORMAT_B8G8R8A8_UNORM);
