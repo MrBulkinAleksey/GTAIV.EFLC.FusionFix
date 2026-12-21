@@ -1319,7 +1319,11 @@ namespace DxrReflections
                     }
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TickerOffset, cells, sizeof(cells));
                 }
-                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr, glassColor, diffuse, material, water, environment, motion, reactive, nativeOutput);
+                // Choose one HDR source for all secondary taps. The flag still
+                // distinguishes a real pre-fog capture for panes and lens replay.
+                auto* secondaryColor = (cb.flags & F::HasGlassSceneColor) ? glassColor : color;
+                WriteDescriptors(scene, color, depth, normal, specular, ssr, output, traceGlass ? glass : nullptr,
+                    secondaryColor, diffuse, material, water, environment, motion, reactive, nativeOutput);
 
                 if (glass && !traceGlass) ClearOutput(cmd, glass, 7);
                 const auto address = constantBuffer->GetGPUVirtualAddress() + slot * ConstantStride;
@@ -2609,7 +2613,7 @@ namespace DxrReflections
 
         void WriteDescriptors(const DxrScene::Scene& scene, ID3D12Resource* color, ID3D12Resource* depth,
             ID3D12Resource* normal, ID3D12Resource* specular, ID3D12Resource* ssr, ID3D12Resource* output,
-            ID3D12Resource* glass, ID3D12Resource* glassColor, ID3D12Resource* diffuse, ID3D12Resource* material, ID3D12Resource* water, ID3D12Resource* environment, ID3D12Resource* motion, ID3D12Resource* reactive,
+            ID3D12Resource* glass, ID3D12Resource* secondaryColor, ID3D12Resource* diffuse, ID3D12Resource* material, ID3D12Resource* water, ID3D12Resource* environment, ID3D12Resource* motion, ID3D12Resource* reactive,
             ID3D12Resource* nativeOutput)
         {
             // t0: TLAS
@@ -2683,7 +2687,7 @@ namespace DxrReflections
             atlas.Texture2DArray.MipLevels = SurfaceAtlas::Levels;
             device->CreateShaderResourceView(scene.SurfaceDetails(),&atlas,CpuHandle(21));
             makeTexSrv(9, ssr, DXGI_FORMAT_R16G16B16A16_FLOAT);
-            makeTexSrv(10, glassColor, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            makeTexSrv(10, secondaryColor, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexSrv(11, diffuse, DXGI_FORMAT_B8G8R8A8_UNORM);
             makeTexSrv(12, motion, DXGI_FORMAT_R16G16_FLOAT);
             makeTexSrv(13, reactive, DXGI_FORMAT_R16_FLOAT);

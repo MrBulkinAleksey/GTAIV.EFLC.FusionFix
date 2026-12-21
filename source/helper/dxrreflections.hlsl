@@ -257,7 +257,7 @@ SamplerState anisoSampler : register(s1);
 SamplerState linearSampler : register(s2);
 Texture2D<float4> bindlessTextures[TextureSlotCount] : register(t0, space1);
 Texture2D<float4> ssrTrace : register(t9);
-Texture2D<float4> glassSceneColor : register(t10);
+Texture2D<float4> secondaryColor : register(t10); // pre-fog capture or the current HDR scene
 Texture2D<float4> gbufferDiffuse : register(t11);
 Texture2D<float2> receiverMotion : register(t12);
 Texture2D<float> receiverReactive : register(t13);

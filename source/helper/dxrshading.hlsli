@@ -37,13 +37,10 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
     }
     if (storefront && spread <= 0.0)
     {
-        light = max(glassSceneColor[pixel].rgb, 0.0);
+        light = max(secondaryColor[pixel].rgb, 0.0);
         return true;
     }
-    // The pre-fog scene is the same colour source SSR stored for this frame. Fall back to the upscaler input only
-    // when the optional pre-fog copy is unavailable.
-    const bool hasPreFog = (flags & FlagHasGlassSceneColor) != 0u;
-    light = clamp(hasPreFog ? glassSceneColor[pixel].rgb : sceneColor[pixel].rgb, 0.0, 8.0);
+    light = clamp(secondaryColor[pixel].rgb, 0.0, 8.0);
     // Resolve subpixel hits on polished paint and the windscreen bounce
     // around texel centres. Reject neighbours on a different depth layer.
     [branch] if (!storefront && spread <= 0.002)
@@ -66,7 +63,7 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
             bool tapValid;
             const float3 other = RelativeWorldAt(tap, tapValid);
             if (!tapValid || abs(length(other) - seenDistance) > layerTolerance) continue;
-            sum += clamp(hasPreFog ? glassSceneColor[tap].rgb : sceneColor[tap].rgb, 0.0, 8.0) * tapWeight;
+            sum += clamp(secondaryColor[tap].rgb, 0.0, 8.0) * tapWeight;
             weight += tapWeight;
         }
         light = sum / weight;
@@ -92,7 +89,7 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
             if (!tapValid) continue;
             const float w = saturate(1.0 - abs(length(tapSeen) - expected) / depthTolerance);
             if (w <= 0.0) continue;
-            sum += clamp(hasPreFog ? glassSceneColor[tap].rgb : sceneColor[tap].rgb, 0.0, 8.0) * w;
+            sum += clamp(secondaryColor[tap].rgb, 0.0, 8.0) * w;
             weight += w;
         }
         light = sum / weight;

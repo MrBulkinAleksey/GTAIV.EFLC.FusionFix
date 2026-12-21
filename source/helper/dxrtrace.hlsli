@@ -563,7 +563,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
             float reach = mainSearch ? lerp(6.0,3.0,budgetPressure) : 2.0;
             if (StaticScreenContact(ray.Origin-eye,reflDir,min(ray.TMax,reach),8u,0.1,screen))
             {
-                mapped = (flags & FlagHasGlassSceneColor) ? glassSceneColor[screen.pixel].rgb : sceneColor[screen.pixel].rgb;
+                mapped = secondaryColor[screen.pixel].rgb;
                 mappedHit = all(isfinite(mapped));
                 if (mappedHit)
                 {

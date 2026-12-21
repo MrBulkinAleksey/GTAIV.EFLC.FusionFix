@@ -255,7 +255,7 @@ bool WriteLightingSample(uint3 id)
             float3 bounce;
             if (screenHit)
             {
-                bounce = (flags & FlagHasGlassSceneColor) ? glassSceneColor[screen.pixel].rgb : sceneColor[screen.pixel].rgb;
+                bounce = secondaryColor[screen.pixel].rgb;
                 bounce = all(isfinite(bounce)) ? max(bounce,0.0) : 0.0;
             }
             else bounce = ShadeHit(hit, at, eye, -ray.Direction, 0.08, false, confidence);
