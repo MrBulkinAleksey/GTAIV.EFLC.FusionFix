@@ -2651,6 +2651,7 @@ void FullscreenQuadVS(in float4 iPos : POSITION, in float2 iUV : TEXCOORD0,
 // The exterior paraboloid stores z = distance / (1 + distance).
 // Linearize before conversion to FP16. A negative distance denotes clear sky.
 texture EnvironmentColorTex2D, EnvironmentDepthTex2D;
+uniform float fEnvironmentDepthSide; // zero when the two grids have matching texel centres
 sampler2D EnvironmentColorTex
 {
     Texture = <EnvironmentColorTex2D>;
@@ -2672,7 +2673,30 @@ sampler2D EnvironmentDepthTex
 
 float4 Environment_PS(float2 uv : TEXCOORD0) : COLOR0
 {
-    float z = tex2Dlod(EnvironmentDepthTex, float4(uv, 0, 0)).r;
+    float z;
+    [branch] if (fEnvironmentDepthSide > 0.0)
+    {
+        // Match the native colour sampler's bilinear footprint. INTZ
+        // is point sampled, so a single depth could label a roof as sky.
+        float2 p = uv * fEnvironmentDepthSide - 0.5;
+        float texel = rcp(max(1.0, fEnvironmentDepthSide));
+        float2 lo = (floor(p) + 0.5) * texel;
+        float2 hi = (ceil(p) + 0.5) * texel;
+        float a = tex2Dlod(EnvironmentDepthTex, float4(lo, 0, 0)).r;
+        float b = tex2Dlod(EnvironmentDepthTex, float4(hi.x, lo.y, 0, 0)).r;
+        float c = tex2Dlod(EnvironmentDepthTex, float4(lo.x, hi.y, 0, 0)).r;
+        float d = tex2Dlod(EnvironmentDepthTex, float4(hi, 0, 0)).r;
+        float minZ = min(min(a,b), min(c,d));
+        float maxZ = max(max(a,b), max(c,d));
+        // Zero cannot pass either sky or geometry reuse. Compare radial
+        // distances within 4% in projected space before interpolating.
+        if (minZ < 0.999999 && (maxZ >= 0.999999 || maxZ-minZ > 0.04 * minZ * (1.0-maxZ)))
+            return 0.0;
+        float2 f = frac(p);
+        z = lerp(lerp(a,b,f.x), lerp(c,d,f.x), f.y);
+    }
+    else
+        z = tex2Dlod(EnvironmentDepthTex, float4(uv, 0, 0)).r;
     float radial = z >= 0.999999 ? -1.0 : z / max(1.0 - z, 0.0001);
     return float4(tex2Dlod(EnvironmentColorTex, float4(uv, 0, 0)).rgb, radial);
 }

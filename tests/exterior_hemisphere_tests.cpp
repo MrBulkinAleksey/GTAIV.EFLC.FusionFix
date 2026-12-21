@@ -1,6 +1,25 @@
 #include "check.hpp"
 #include "exterior_hemisphere.hpp"
 
+TEST(exterior_capture_checks_depth_where_colour_filters_multiple_source_texels)
+{
+    using Sky = GtaIV::ExteriorHemisphere;
+    CHECK(Sky::DepthFootprintSide(256,256) == 0.f);
+    CHECK(Sky::DepthFootprintSide(512,256) == 512.f);
+    CHECK(Sky::DepthFootprintSide(768,256) == 0.f);
+    CHECK(Sky::DepthFootprintSide(1024,256) == 1024.f);
+    CHECK(Sky::DepthFootprintSide(384,256) == 384.f);
+    // Compare with the exact source position of every destination centre.
+    for (unsigned target = 1; target <= 32; ++target)
+        for (unsigned source = target; source <= target * 5; ++source)
+        {
+            bool aligned = true;
+            for (unsigned x = 0; x < target; ++x)
+                if (((2*x+1)*source) % (2*target) != target) aligned = false;
+            CHECK(Sky::DepthFootprintSide(source,target) == (aligned ? 0.f : float(source)));
+        }
+}
+
 TEST(exterior_hemisphere_recovers_the_camera_and_orients_clouds)
 {
     // Captured exterior view. Its near-plane perspective covers only

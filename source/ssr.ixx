@@ -60,7 +60,8 @@ export void CaptureRayEnvironment(IDirect3DTexture9* color, const float (*geomet
     auto* effect = R.SSREffect;
     const auto& h = R.SSREffectHandles;
     if (!R.bRTEnvironment || !R.RTReflectionsEnabled() || R.bInteriorScene || !color ||
-        !R.RTEnvironmentSurf || !effect || !h.techEnvironment || !h.EnvironmentDepthTex2D || !h.EnvironmentColorTex2D) return;
+        !R.RTEnvironmentSurf || !effect || !h.techEnvironment || !h.EnvironmentDepthTex2D || !h.EnvironmentColorTex2D ||
+        !h.fEnvironmentDepthSide) return;
     if (R.environmentFrame && R.environmentFrame == FrameHistory::Frame()) return;
     R.environmentFrame = 0;
     auto* device = rage::grcDevice::GetD3DDevice();
@@ -94,7 +95,9 @@ export void CaptureRayEnvironment(IDirect3DTexture9* color, const float (*geomet
 
     ScreenSpacePass state(device, kSSRRenderStates);
     constexpr float side = float(Upscaler::EnvironmentSide);
-    const bool ok = state && SUCCEEDED(effect->SetTexture(h.EnvironmentColorTex2D, color)) &&
+    const float depthSide = GtaIV::ExteriorHemisphere::DepthFootprintSide(c.Width, Upscaler::EnvironmentSide);
+    const bool ok = state && SUCCEEDED(effect->SetFloat(h.fEnvironmentDepthSide, depthSide)) &&
+        SUCCEEDED(effect->SetTexture(h.EnvironmentColorTex2D, color)) &&
         SUCCEEDED(effect->SetTexture(h.EnvironmentDepthTex2D, radial)) &&
         DrawEffectPass(device, effect, h.techEnvironment, R.RTEnvironmentSurf, side, side);
     effect->SetTexture(h.EnvironmentColorTex2D, nullptr);

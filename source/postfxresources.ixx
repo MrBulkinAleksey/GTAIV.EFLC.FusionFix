@@ -380,7 +380,7 @@ public:
         D3DXHANDLE vec4WaterPlane, fWaterIntensity, fWaterBlur;
         D3DXHANDLE fWaterNormalStrength, vec4WaterToView, vec4WaterWorldX, vec4WaterWorldY, vec4WaterRings;
         D3DXHANDLE techSSR, techSSRWater;
-        D3DXHANDLE techEnvironment, EnvironmentColorTex2D, EnvironmentDepthTex2D;
+        D3DXHANDLE techEnvironment, EnvironmentColorTex2D, EnvironmentDepthTex2D, fEnvironmentDepthSide;
         D3DXHANDLE SSRAccumTex2D, fTemporalBlend, techSSRTemporal, SSRFallbackTex2D, SSRHitDistTex2D;
         D3DXHANDLE MarchDepthTex2D, fStepsPerPixel, fMarchFullDepth;
         D3DXHANDLE MotionTex2D, fUseMotion, vec2MotionJitter;
@@ -1770,6 +1770,7 @@ public:
                 h.techEnvironment = SSREffect->GetTechniqueByName("CaptureEnvironment");
                 h.EnvironmentColorTex2D = SSREffect->GetParameterByName(nullptr, "EnvironmentColorTex2D");
                 h.EnvironmentDepthTex2D = SSREffect->GetParameterByName(nullptr, "EnvironmentDepthTex2D");
+                h.fEnvironmentDepthSide = SSREffect->GetParameterByName(nullptr, "fEnvironmentDepthSide");
                 h.techSSRDebugCopy = SSREffect->GetTechniqueByName("SSRDebugCopy");
                 h.SSRAccumTex2D = SSREffect->GetParameterByName(nullptr, "SSRAccumTex2D");
                 h.SSRFallbackTex2D = SSREffect->GetParameterByName(nullptr, "SSRFallbackTex2D");

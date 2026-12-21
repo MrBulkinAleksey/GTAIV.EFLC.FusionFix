@@ -10,6 +10,13 @@ namespace GtaIV
     {
         float origin[3]{}, basis[4]{};
 
+        // An odd integer reduction maps every destination centre to
+        // a source centre. Otherwise colour spans multiple depth texels.
+        static constexpr float DepthFootprintSide(unsigned source, unsigned target)
+        {
+            return target && source % target == 0 && (source / target) % 2 == 1 ? 0.f : float(source);
+        }
+
         bool Read(const float (&view)[4][4])
         {
             for (const auto& row : view)
