@@ -236,7 +236,7 @@ At night, hold the camera still near two headlights and a traffic signal. Check 
 
 From the driver’s seat, look across the A-pillar at a patterned facade or lettering. Turn the camera both ways so the same details enter and leave through the side window and the windshield. Compare a stationary view and a slow pan with FSR at 1920 × 1080. Repeat with SSRCarWindows off to isolate the forward glass reflection. SSR debug view 6 shows the combined view-angle and pane-edge weight in blue. The car glass has its own screen-space trace even when the main SSR profiler row shows only resolve.
 
-On glass within 2.5 m in the seat view the screen-space reflection should fade over the outer 5% of each edge. Check that the tint and environment remain visible, then switch to an exterior camera and check passing windows. Check both rain and dry weather.
+On glass within 2.5 m in the seat view the screen-space reflection should fade over the outer 5% of each edge. Check that the tint and environment remain visible, then switch to an exterior camera and check passing windows. Turn toward low sunlight and pan across a bright sign. The seat view scales the dry pane’s premultiplied colour and coverage together by 0.4, after the game divides its specular term by alpha. Check the same view with SSRCarWindows off to separate sky and sunlight from the screen trace. Repeat in rain to check that droplets still catch the light. Check mirror visibility through the rear window as well.
 
 ## Vehicle glass reflected in paint
 

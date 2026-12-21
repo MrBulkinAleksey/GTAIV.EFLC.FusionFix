@@ -10,7 +10,7 @@
 #    environment map along the view reflected off it, and its rim, where the dome turns away from the glass, shows
 #    dark, as light there bends out of the drop or reflects inside it: refraction alone shows nothing on a dark window
 #    at night, the reflection at the rim and the dark ring are what make drops on glass seen;
-#  - from the driver's seat in first person the car's own glass keeps less of its tint (c204, source/postfx.ixx).
+#  - from the driver's seat in first person the car's own glass keeps less of its tint and glare (c204, source/postfx.ixx).
 # The drops need the glass reflections' parameter texture and scene copy; without them only the cover is left out too.
 #
 # Usage: vehicle_glass_reflections_wet.py <FusionShaders checkout with the other patches applied>; the patch is the
@@ -100,7 +100,6 @@ INSIDE = f'''\
     add r8.w, r8.w, -c204.y
     mov r8.x, c204.x
     cmp r8.w, r8.w, c187.w, r8.x
-    mul r0.x, r0.x, r8.w
 '''
 
 COMPOSE = f'''\
@@ -109,6 +108,10 @@ COMPOSE = f'''\
     mul r31.xyz, r0.yzww, r0.x
     add r29.y, -r0.x, c157.y
     mad r29.z, r29.y, r27.w, r0.x
+    // Scale the premultiplied glass and coverage together, before rain.
+    // Reducing alpha before the reciprocal leaves full-strength glare.
+    mul r31.xyz, r31, r8.w
+    mul r29.z, r29.z, r8.w
     add r29.y, -r29.z, c157.y
     mul r29.w, r29.y, r28.w
     add r29.z, r29.z, r29.w

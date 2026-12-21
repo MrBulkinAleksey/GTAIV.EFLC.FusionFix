@@ -12,7 +12,7 @@ index 3e5af028..e42960a5 100644
 +    texkill r26
      mov r8.x, c204.x
      cmp r8.w, r8.w, c187.w, r8.x
-     mul r0.x, r0.x, r8.w
+     mov_sat r0.x, r0.x
 diff --git a/win32_30_nv8/gta_vehicle_vehglass/gta_vehicle_vehglassPS3.asm b/win32_30_nv8/gta_vehicle_vehglass/gta_vehicle_vehglassPS3.asm
 index 8988f5b6..d1f0db62 100644
 --- a/win32_30_nv8/gta_vehicle_vehglass/gta_vehicle_vehglassPS3.asm
@@ -27,7 +27,7 @@ index 8988f5b6..d1f0db62 100644
 +    texkill r26
      mov r8.x, c204.x
      cmp r8.w, r8.w, c187.w, r8.x
-     mul r0.x, r0.x, r8.w
+     mov_sat r0.x, r0.x
 diff --git a/win32_30_nv8/gta_vehicle_vehglass/gta_vehicle_vehglassPS4.asm b/win32_30_nv8/gta_vehicle_vehglass/gta_vehicle_vehglassPS4.asm
 index 0fa1a7c2..c402ede8 100644
 --- a/win32_30_nv8/gta_vehicle_vehglass/gta_vehicle_vehglassPS4.asm
@@ -42,4 +42,4 @@ index 0fa1a7c2..c402ede8 100644
 +    texkill r26
      mov r8.x, c204.x
      cmp r8.w, r8.w, c187.w, r8.x
-     mul r0.x, r0.x, r8.w
+     mov_sat r0.x, r0.x

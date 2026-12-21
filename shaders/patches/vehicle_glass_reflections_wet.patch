@@ -345,7 +345,7 @@ index 5de051e3..f99613dd 100644
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      mul r7.xyz, r6, r5.w
      mul r7.xyz, r1.w, r7
-@@ -911,12 +1216,90 @@
+@@ -911,12 +1216,93 @@
      mul r0, r0.wxyz, r2.wxyz
      mul r2.xyz, r3, r1.y
      mul r1.xyz, r1.y, r4
@@ -357,7 +357,6 @@ index 5de051e3..f99613dd 100644
 +    add r8.w, r8.w, -c204.y
 +    mov r8.x, c204.x
 +    cmp r8.w, r8.w, c187.w, r8.x
-+    mul r0.x, r0.x, r8.w
      mov_sat r0.x, r0.x
      add r2.w, r0.x, c6.y
      rcp r3.x, r0.x
@@ -369,6 +368,10 @@ index 5de051e3..f99613dd 100644
 +    mul r31.xyz, r0.yzww, r0.x
 +    add r29.y, -r0.x, c157.y
 +    mad r29.z, r29.y, r27.w, r0.x
++    // Scale the premultiplied glass and coverage together, before rain.
++    // Reducing alpha before the reciprocal leaves full-strength glare.
++    mul r31.xyz, r31, r8.w
++    mul r29.z, r29.z, r8.w
 +    add r29.y, -r29.z, c157.y
 +    mul r29.w, r29.y, r28.w
 +    add r29.z, r29.z, r29.w
@@ -784,7 +787,7 @@ index 317652ff..076e2e0c 100644
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      mul r2.yzw, r6.xxyz, r3.x
      mul r2.yzw, r1.w, r2
-@@ -759,12 +1064,90 @@
+@@ -759,12 +1064,93 @@
      mul r0, r0.wxyz, r3.wxyz
      mul r2.xyz, r2, r1.y
      mul r1.xyz, r1.y, r1.xzww
@@ -796,7 +799,6 @@ index 317652ff..076e2e0c 100644
 +    add r8.w, r8.w, -c204.y
 +    mov r8.x, c204.x
 +    cmp r8.w, r8.w, c187.w, r8.x
-+    mul r0.x, r0.x, r8.w
      mov_sat r0.x, r0.x
      add r1.w, r0.x, c5.z
      rcp r2.w, r0.x
@@ -808,6 +810,10 @@ index 317652ff..076e2e0c 100644
 +    mul r31.xyz, r0.yzww, r0.x
 +    add r29.y, -r0.x, c157.y
 +    mad r29.z, r29.y, r27.w, r0.x
++    // Scale the premultiplied glass and coverage together, before rain.
++    // Reducing alpha before the reciprocal leaves full-strength glare.
++    mul r31.xyz, r31, r8.w
++    mul r29.z, r29.z, r8.w
 +    add r29.y, -r29.z, c157.y
 +    mul r29.w, r29.y, r28.w
 +    add r29.z, r29.z, r29.w
@@ -1223,7 +1229,7 @@ index 5aac5d8b..6bd28924 100644
      // ----------------------------------------------------------------------------------------------------------------------------------------------
      mul r7.xyz, r6, r5.w
      mul r7.xyz, r1.w, r7
-@@ -836,12 +1141,90 @@
+@@ -836,12 +1141,93 @@
      mul r0, r0.wxyz, r2.wxyz
      mul r2.xyz, r3, r1.y
      mul r1.xyz, r1.y, r4
@@ -1235,7 +1241,6 @@ index 5aac5d8b..6bd28924 100644
 +    add r8.w, r8.w, -c204.y
 +    mov r8.x, c204.x
 +    cmp r8.w, r8.w, c187.w, r8.x
-+    mul r0.x, r0.x, r8.w
      mov_sat r0.x, r0.x
      add r2.w, r0.x, c6.y
      rcp r3.x, r0.x
@@ -1247,6 +1252,10 @@ index 5aac5d8b..6bd28924 100644
 +    mul r31.xyz, r0.yzww, r0.x
 +    add r29.y, -r0.x, c157.y
 +    mad r29.z, r29.y, r27.w, r0.x
++    // Scale the premultiplied glass and coverage together, before rain.
++    // Reducing alpha before the reciprocal leaves full-strength glare.
++    mul r31.xyz, r31, r8.w
++    mul r29.z, r29.z, r8.w
 +    add r29.y, -r29.z, c157.y
 +    mul r29.w, r29.y, r28.w
 +    add r29.z, r29.z, r29.w
