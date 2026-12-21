@@ -575,20 +575,29 @@ namespace DxrReflections
                             return CreateUavTexture((texWidth + 1) / 2, (texHeight + 1) / 2, format);
                         };
                         auto delta = half(DXGI_FORMAT_R16G16B16A16_FLOAT);
-                        auto history = half(DXGI_FORMAT_R16G16B16A16_FLOAT);
                         auto normals = half(DXGI_FORMAT_R32_UINT);
-                        auto previous = half(DXGI_FORMAT_R32_UINT);
                         waterDelta.Swap(delta);
-                        previousWater.Swap(history);
                         waterNormals.Swap(normals);
+
+                        // Resolve needs both current textures, including sun visibility
+                        // for caustics. Only publish the optional history as a pair.
+                        auto history = half(DXGI_FORMAT_R16G16B16A16_FLOAT);
+                        auto previous = half(DXGI_FORMAT_R32_UINT);
+                        previousWater.Swap(history);
                         previousWaterNormals.Swap(previous);
                     }
                     catch (const std::exception& ex)
                     {
-                        traceWater = false;
-                        waterFailed = true;
-                        lighting = resolveColour;
-                        log("DXR water disabled: %s", ex.what());
+                        if (FAILED(device->GetDeviceRemovedReason())) throw;
+                        if (waterDelta)
+                            log("DXR water using spatial filtering only: %s", ex.what());
+                        else
+                        {
+                            traceWater = false;
+                            waterFailed = true;
+                            lighting = resolveColour;
+                            log("DXR water disabled: %s", ex.what());
+                        }
                     }
                 }
 
@@ -859,7 +868,8 @@ namespace DxrReflections
                     const bool continuous = lastWater == cb.waterFlags && travel < 64.f && alignment > 0.8f &&
                         (cb.flags & F::HistoryValid);
                     const auto update = wakeClock.Advance(frame->WaterTimeMs,continuous);
-                    if (!update.reset) cb.waterHistory |= 1u;
+                    if (previousWater && !update.reset && lastWaterIntensity == cb.waterIntensity)
+                        cb.waterHistory |= 1u;
                     cb.rippleCount = ripples.Prepare(scene, cb.eyePosition, cb.gridOrigin, frame->WaterTimeMs,
                         update, frame->Fx);
                 }
@@ -1555,7 +1565,7 @@ namespace DxrReflections
                         if (useReservoirs) reservoirs.Swap(previousReservoirs);
                         if (StoresGiReservoirs(cb.giMode)) giReservoirs.Swap(oldGiReservoirs);
                     }
-                    if (traceWater)
+                    if (traceWater && previousWater)
                     {
                         waterDelta.Swap(previousWater);
                         waterNormals.Swap(previousWaterNormals);
@@ -1615,6 +1625,7 @@ namespace DxrReflections
                 lastGi = StoresGiReservoirs(cb.giMode);
                 lastLocalReservoirs = useReservoirs;
                 lastWater = cb.waterFlags;
+                lastWaterIntensity = cb.waterIntensity;
                 std::memcpy(waterForward, cb.worldToClip[3], sizeof(waterForward));
                 lastSampling = sampling;
                 lastScreenGi = screenGi;
@@ -1860,6 +1871,7 @@ namespace DxrReflections
         ComPtr<ID3D12Resource> waterDelta, previousWater, waterNormals, previousWaterNormals;
         bool waterFailed = false;
         uint32_t lastWater = 0;
+        float lastWaterIntensity = 0.f;
         float waterEye[3]{}, waterForward[3]{};
         uint32_t unavailable = 0;
         ComPtr<ID3D12Resource> glassHitDistance;

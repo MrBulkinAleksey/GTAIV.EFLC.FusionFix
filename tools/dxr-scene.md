@@ -350,6 +350,8 @@ Both paths limit pane intersections to five metres from the reflecting paint on 
 
 ## Reflection and water regression route
 
+If only the current half-resolution water colour and normal targets fit, the helper logs `DXR water using spatial filtering only` once per allocation. Verify that reflections, waves and sun visibility for caustics continue without reading or swapping history. On a normal allocation, change RT water intensity with a visible wake. The old reflection should disappear on the first frame at the new setting and the wake should keep moving.
+
 Near wakes advance in 33 ms steps and swell in 100 ms steps. The CPU packs slopes when the field advances or shifts. Foam updates independently on new impulses. An inactive 96×96 grid uploads its 16-byte header. Two inactive grids therefore copy 32 bytes of wave data instead of 36,896. With a paused game clock, move the camera through whole grid cells on both axes. Wakes should stay aligned to the world and new rows should be clear.
 
 Use normal gameplay rendering and compare the same camera, weather, time and resolution. Capture both a still and a moving sequence. The experimental scene view has a separate composition path. Use the complete package, including the updated WetGround shader and helper.
