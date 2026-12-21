@@ -66,7 +66,9 @@ The four planes together cost `16 × ceil(width/2) × ceil(height/2)` bytes at a
 
 For comparison, keep `RayTracedScreenEffects = 15` and toggle **Surface Materials** after startup has completed. Check a cool headlight and warm lamp overlapping across a post, wheel contact against light pavement, bright signs and thin poles. Drive past the same surfaces and check for coloured trails, halos and flicker. Repeat with only AO enabled, then only local shadows. Compare an odd internal resolution and a resolution change. The last row and column should clear and reproject like the interior.
 
-Pan past a bright coloured surface close to a pale wall. A short screen hit, a moving source and a static traced hit share the same upper bound for diffuse transfer. Dim contacts retain the proximity boost. A single bright HDR source with RGB (16, 8, 2) should enter reflection filtering as (8, 4, 1). The direct and traced diffuse paths should keep the same hue across this limit. Repeat with host SSGI enabled to check that its share is removed after limiting the full bounce.
+Pan past a bright coloured surface close to a pale wall. Check a narrow red strip against the wall at nearly identical depth. The diffuse screen filter reduces the weight of neighbours with different chromaticity, retaining full weight for a dimmer patch of the same colour. Near black it falls back to depth filtering. Check the reflected image separately. Its prefilter keeps the original depth weights.
+
+Check diffuse brightness at close range. A short screen hit, a moving source and a static traced hit share the same upper bound for diffuse transfer. Dim contacts retain the proximity boost. A single bright HDR source with RGB (16, 8, 2) should enter reflection filtering as (8, 4, 1). The direct and traced diffuse paths should keep the same hue across this limit. Repeat with host SSGI enabled to check that its share is removed after limiting the full bounce.
 
 ## Local lighting and shadows
 

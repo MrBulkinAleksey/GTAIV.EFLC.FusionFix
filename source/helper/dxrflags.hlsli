@@ -90,6 +90,17 @@ static DXR_SHARED const float GiBounceLimit = GiIncidentLimit * GiBounceGain;
 static DXR_SHARED const float GiPeakWeight = 0.5f;
 static DXR_SHARED const float MaxGiBouncePeak = GiBounceLimit / GiPeakWeight;
 
+// Squared RGB cosine preserves exposure changes within one material.
+// Near black the colour direction is unreliable. Blend back to depth-only
+// filtering when either squared length falls below the noise floor.
+DXR_SHARED float GiChromaWeight(float centreSq, float tapSq, float agreement)
+{
+    const float noiseSq = 0.01f * 0.01f;
+    const float regularizer = noiseSq * (centreSq + tapSq + noiseSq);
+    const float cosineSq = (agreement * agreement + regularizer) / (centreSq * tapSq + regularizer);
+    return cosineSq < 1.0f ? cosineSq : 1.0f;
+}
+
 DXR_SHARED float GiLimitedGain(float peak, float luminance, float gain, float limit)
 {
     float energy = GiPeakWeight * peak + (1.0f - GiPeakWeight) * (luminance > 0.0f ? luminance : 0.0f);

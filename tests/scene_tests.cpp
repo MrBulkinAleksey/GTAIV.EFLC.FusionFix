@@ -1012,6 +1012,26 @@ TEST(reflection_filter_loads_the_entire_kernel_for_each_spatial_lane)
         }
 }
 
+TEST(gi_screen_filter_preserves_colour_boundaries_and_accepts_changes_in_brightness)
+{
+    using DxrReflections::GiChromaWeight;
+    // A red centre and a white backing at equal depth. The four neighbours
+    // should contribute less than the centre, even with full depth support.
+    const float backing = GiChromaWeight(1.f,3.f,1.f);
+    CHECK(backing > 0.33f && backing < 0.34f);
+    CHECK(4.f * backing < 2.f);
+    CHECK(GiChromaWeight(3.f,1.f,1.f) == backing);
+    CHECK(GiChromaWeight(1.f,1.f,0.f) < 0.001f);
+    CHECK(GiChromaWeight(0.f,0.f,0.f) == 1.f);
+    CHECK(GiChromaWeight(0.f,1.f,0.f) == 1.f);
+    CHECK(GiChromaWeight(1e-8f,1.f,0.f) > 0.99f);
+    for (float scale : {0.015625f,0.5f,1.f,8.f})
+    {
+        CHECK(GiChromaWeight(3.f,3.f*scale*scale,3.f*scale) == 1.f);
+        CHECK(GiChromaWeight(1.f,scale*scale,scale) == 1.f);
+    }
+}
+
 TEST(gi_limits_coloured_bounces_without_brightening_neutral_sources)
 {
     using namespace DxrReflections;

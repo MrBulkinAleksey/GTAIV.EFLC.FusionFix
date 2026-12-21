@@ -95,7 +95,7 @@ void ExtendGi(inout GiPath path, HitInfo hit, uint seed)
     float3 pos = ray.Origin + ray.Direction*d;
     float3 light;
     float confidence;
-    bool seen = ScreenLightAt(pos,EyePosition(),0.05,false,false,light,confidence);
+    bool seen = ScreenLightAt(pos,EyePosition(),0.05,false,false,light,confidence,ScreenFilterDiffuse);
     if (!seen || confidence < 0.8)
     {
         if (!useProbes) return;

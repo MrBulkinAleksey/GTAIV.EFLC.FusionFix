@@ -5,8 +5,14 @@ float3 ScreenRadiance(float3 sampleColor)
     return LimitRadiance(clamp(sampleColor,0.0,65504.0),ScreenRadianceLimit);
 }
 
-bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker, out float3 light, out float confidence, bool paintHit = false)
+static const uint ScreenFilterDefault = 0u;
+static const uint ScreenFilterPaint = 1u;
+static const uint ScreenFilterDiffuse = 2u;
+
+bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker,
+    out float3 light, out float confidence, uint filterMode = ScreenFilterDefault)
 {
+    const bool paintHit = filterMode == ScreenFilterPaint;
     light = 0.0;
     confidence = 0.0;
     if (!ticker && storefront && (flags & FlagHasGlassSceneColor) == 0u) return false;
@@ -82,6 +88,7 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
     {
         float3 sum = light * 2.0;
         float weight = 2.0;
+        const float centreSq = dot(light,light);
         const float depthTolerance = max(0.15, 0.02 * expected);
         // Pixel centres are half-integers. Use the same containing texel as
         // the centre tap so horizontal offsets never change the sample row.
@@ -94,9 +101,14 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
             bool tapValid;
             const float3 tapSeen = RelativeWorldAt(tap, tapValid);
             if (!tapValid) continue;
-            const float w = saturate(1.0 - abs(length(tapSeen) - expected) / depthTolerance);
+            float w = saturate(1.0 - abs(length(tapSeen) - expected) / depthTolerance);
             if (w <= 0.0) continue;
-            sum += ScreenRadiance(secondaryColor[tap].rgb) * w;
+            // A thin coloured source and its backing can share the same
+            // depth. Use the existing HDR taps to keep their bounces distinct.
+            const float3 colour = ScreenRadiance(secondaryColor[tap].rgb);
+            if (filterMode == ScreenFilterDiffuse)
+                w *= GiChromaWeight(centreSq,dot(colour,colour),dot(light,colour));
+            sum += colour * w;
             weight += w;
         }
         light = sum / weight;
@@ -208,7 +220,8 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     {
         const bool paintHit = !(qualityFlags & DisablePaintGlassSky) && reflection && (hit.family & 2048u) && !storefront;
         onScreen = ScreenLightAt(hitPos, eye, paintHit ? min(spread,0.002) : spread,
-            storefront, hit.ticker, screenLight, confidence, paintHit);
+            storefront, hit.ticker, screenLight, confidence,
+            paintHit ? ScreenFilterPaint : (reflection ? ScreenFilterDefault : ScreenFilterDiffuse));
     }
     if (onScreen && confidence >= 1.0)
     {
