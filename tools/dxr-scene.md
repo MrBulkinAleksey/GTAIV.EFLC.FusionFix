@@ -232,6 +232,12 @@ At night, hold the camera still near two headlights and a traffic signal. Check 
 5. Check water impulses, wakes and the reflection of a moving vehicle. Inspect windows while strafing. The two targets track reflected hit depth separately from receiver depth.
 6. Check the helper's opacity map log and the scene inspector. With recent headers and DXR 1.2 the helper can use uniform triangle indices. Coverage must agree through mip level two for both the shader shortcut and hardware micromaps. Mixed coverage uses shader evaluation. Compare foliage silhouettes, frame time and mesh rejection counts with a DXR 1.1 device.
 
+## Windshield at the screen edge
+
+From the driver’s seat, look across the A-pillar at a patterned facade or lettering. Turn the camera both ways so the same details enter and leave through the side window and the windshield. Compare a stationary view and a slow pan with FSR at 1920 × 1080. Repeat with SSRCarWindows off to isolate the forward glass reflection. SSR debug view 6 shows the combined view-angle and pane-edge weight in blue. The car glass has its own screen-space trace even when the main SSR profiler row shows only resolve.
+
+On glass within 2.5 m in the seat view the screen-space reflection should fade over the outer 5% of each edge. Check that the tint and environment remain visible, then switch to an exterior camera and check passing windows. Check both rain and dry weather.
+
 ## Vehicle glass reflected in paint
 
 Face a parked car from just above the bonnet in first person. Keep a bright building or sky above its windscreen and compare the bonnet as the viewing angle changes. Repeat with moving traffic.
