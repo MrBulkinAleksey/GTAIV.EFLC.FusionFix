@@ -250,13 +250,10 @@ private:
         R.bSSRValidThisFrame = R.bSSRHistoryThisFrame = false;
         R.bSSRReprojValid = false;
 
-        for (auto*& surface : R.AOCamDepthSurf)
-            SAFE_RELEASE(surface);
-        ReleaseTarget(R.AOCamDepthTex);
-        ReleaseTarget(R.AOTex, R.AOSurf);
-        ReleaseTarget(R.AOBlurTex, R.AOBlurSurf);
+        R.aoWork.Release();
+        R.wideOcclusion = false;
         ReleaseTarget(R.SceneDepthTex, R.SceneDepthSurf);
-        R.nAOAccumFrame = R.nAOAppliedFrame = 0;
+        R.nAOAppliedFrame = 0;
         R.nSceneDepthFrame = R.nPreAlphaDepthFrame = 0;
 
         R.contactWork.Release();
@@ -267,10 +264,6 @@ private:
         R.GIResult = nullptr;
         R.nGIResultFrame = 0;
 
-        for (int i = 0; i < 2; ++i)
-        {
-            ReleaseTarget(R.AOAccumTex[i], R.AOAccumSurf[i]);
-        }
         R.skinLight.Release();
         R.sceneWidth = R.sceneHeight = 0;
         R.SkinCamera[2] = 0.0f;
@@ -437,51 +430,24 @@ private:
 
         auto pDevice = rage::grcDevice::GetD3DDevice();
 
-        auto aoDesc = rage::OwnRenderTargetDesc(rage::GRCFMT_UNKNOWN);
-
-        aoDesc.mFormat = rage::GRCFMT_R32F;
-        // Match the allocated chain even after a resize to a smaller render grid.
-        int levels = 1;
-        for (int side = (std::max)(width, height); side > 1 && levels < PostFxResources.nAmbientOcclusionMaxMipLevel; side /= 2)
-            ++levels;
-        PostFxResources.AOCamDepthSurf.resize(levels);
-        aoDesc.mLevels = levels;
-        PostFxResources.AOCamDepthTex = rage::CreateEmptyRenderTarget("AOCamDepthTex", width, height, 32, aoDesc);
-
-        aoDesc.mLevels = 1;
-        PostFxResources.SceneDepthTex = rage::CreateEmptyRenderTarget("SceneDepthCopy", width, height, 32, aoDesc, PostFxResources.SceneDepthSurf);
+        auto sceneDesc = rage::OwnRenderTargetDesc(rage::GRCFMT_R32F);
+        sceneDesc.mLevels = 1;
+        PostFxResources.SceneDepthTex = rage::CreateEmptyRenderTarget("SceneDepthCopy", width, height, 32, sceneDesc, PostFxResources.SceneDepthSurf);
         PostFxResources.nSceneDepthFrame = 0;
 
-        aoDesc.mFormat = rage::GRCFMT_L8;
-        aoDesc.mLevels = 1;
-        // At half size, the size of AOCamDepthTex's first mip
-        const auto aoWidth = PostFxResources.bAmbientOcclusionHalfRes ? std::max(1, int(width) >> 1) : int(width);
-        const auto aoHeight = PostFxResources.bAmbientOcclusionHalfRes ? std::max(1, int(height) >> 1) : int(height);
-        PostFxResources.AOTex = rage::CreateEmptyRenderTarget("AOTex", aoWidth, aoHeight, 8, aoDesc);
-        PostFxResources.AOBlurTex = rage::CreateEmptyRenderTarget("AOBlurTex", aoWidth, aoHeight, 8, aoDesc);
-        if (PostFxResources.fAmbientOcclusionTemporal > 0.0f)
         {
-            // 16-bit: blending a small share of each frame into 8 bits gets stuck on its steps.
-            aoDesc.mFormat = rage::GRCFMT_R16F;
-            static const char* names[2] = { "AOAccumTex0", "AOAccumTex1" };
-            for (int i = 0; i < 2; ++i)
-                PostFxResources.AOAccumTex[i] = rage::CreateEmptyRenderTarget(names[i], aoWidth, aoHeight, 16, aoDesc, PostFxResources.AOAccumSurf[i]);
-        }
+            sceneDesc.mFormat = rage::GRCFMT_A16B16G16R16F;
+            PostFxResources.SSRTex = rage::CreateEmptyRenderTarget("SSRTex", width, height, 64, sceneDesc, PostFxResources.SSRSurf);
 
-        {
-            aoDesc.mFormat = rage::GRCFMT_A16B16G16R16F;
-            aoDesc.mLevels = 1;
-            PostFxResources.SSRTex = rage::CreateEmptyRenderTarget("SSRTex", width, height, 64, aoDesc, PostFxResources.SSRSurf);
+            PostFxResources.SSRHistoryTex = rage::CreateEmptyRenderTarget("SSRHistoryTex", width, height, 64, sceneDesc, PostFxResources.SSRHistorySurf);
 
-            PostFxResources.SSRHistoryTex = rage::CreateEmptyRenderTarget("SSRHistoryTex", width, height, 64, aoDesc, PostFxResources.SSRHistorySurf);
-
-            PostFxResources.RTReflectionTex = rage::CreateEmptyRenderTarget("RTReflectionTex", width, height, 64, aoDesc, PostFxResources.RTReflectionSurf);
+            PostFxResources.RTReflectionTex = rage::CreateEmptyRenderTarget("RTReflectionTex", width, height, 64, sceneDesc, PostFxResources.RTReflectionSurf);
             if (PostFxResources.RTReflectionSurf && pDevice)
                 pDevice->ColorFill(PostFxResources.RTReflectionSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
             PostFxResources.bRTReflectionValid = false;
             PostFxResources.nRTReflectionFrame = 0;
             PostFxResources.RTGlassReflectionTex = rage::CreateEmptyRenderTarget("RTGlassReflectionTex",
-                (std::max)(width / 2, 1), (std::max)(height / 2, 1), 64, aoDesc);
+                (std::max)(width / 2, 1), (std::max)(height / 2, 1), 64, sceneDesc);
 
             // Clear only the new surfaces. A device Clear would also hit
             // any other bound colour targets and reset the game viewport.
@@ -491,15 +457,8 @@ private:
         }
 
         auto& R = PostFxResources;
-        if (R.AOCamDepthTex && R.AOCamDepthTex->mD3DTexture)
-            for (UINT i = 0; i < R.AOCamDepthSurf.size(); ++i)
-                R.AOCamDepthTex->mD3DTexture->GetSurfaceLevel(i, &R.AOCamDepthSurf[i]);
-        if (R.AOTex && R.AOTex->mD3DTexture)
-            R.AOTex->mD3DTexture->GetSurfaceLevel(0, &R.AOSurf);
-        if (R.AOBlurTex && R.AOBlurTex->mD3DTexture)
-            R.AOBlurTex->mD3DTexture->GetSurfaceLevel(0, &R.AOBlurSurf);
-        FusionLog::Write("PostFx", "Device", "reset %dx%d, scene %dx%d, thread %lu, AO targets %s", int(*rage::grcDevice::ms_nActiveWidth),
-                         int(*rage::grcDevice::ms_nActiveHeight), int(width), int(height), GetCurrentThreadId(), R.AOCamDepthSurf[0] && R.AOSurf && R.AOBlurSurf ? "made" : "MISSING");
+        FusionLog::Write("PostFx", "Device", "reset %dx%d, scene %dx%d, thread %lu, scene depth %s", int(*rage::grcDevice::ms_nActiveWidth),
+                         int(*rage::grcDevice::ms_nActiveHeight), int(width), int(height), GetCurrentThreadId(), R.SceneDepthSurf ? "made" : "MISSING");
     }
 
     static void Init()
@@ -1916,6 +1875,12 @@ private:
                 };
                 lightingTargets("Contact shadows", R.contactWork);
                 lightingTargets("Indirect light", R.giWork);
+                using AO = PostFxResource::OcclusionLayout;
+                const auto ao = R.aoWork.layout.size[AO::Raw];
+                log.Printf("Ambient occlusion %ux%u %s, %u depth levels, %.2f MiB allocated, retry %d, history frame %u\n",
+                    ao.width, ao.height, !ao.width ? "off" : R.wideOcclusion ? "R16F" : "L8",
+                    ao.width ? R.aoWork.layout.size[AO::Depth].levels : 0u, double(R.aoWork.Bytes()) / (1024 * 1024),
+                    int(R.aoWork.failedAt != 0), R.aoWork.historyFrame);
                 log.Printf("Screen clouds %ux%u, %.2f MiB allocated, retry %d, history frame %u\n", R.screenClouds.width, R.screenClouds.height,
                     double(R.screenClouds.Bytes()) / (1024 * 1024), int(R.screenClouds.failedAt != 0), R.nCloudAccumFrame);
                 log.Printf("Skin scattering %ux%u, %.2f MiB allocated, retry %d\n", R.skinLight.width, R.skinLight.height,

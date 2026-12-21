@@ -38,6 +38,33 @@
 
 namespace RS = RenderScene;
 
+TEST(occlusion_targets_limit_depth_mips_and_only_accumulate_gtao)
+{
+    using T = RS::OcclusionTargets;
+    T::Options use{ true, false, true, true, false, 5, 3, 4 };
+    const auto sao = T::Plan(1280, 800, use);
+    CHECK(sao.Required(T::Depth) && sao.Required(T::Raw) && !sao.Required(T::Filter));
+    CHECK(sao.Bytes(T::Depth) == 5456000);
+    CHECK(sao.Bytes(T::Raw) == 640 * 400 && sao.Bytes(T::Filter) == sao.Bytes(T::Raw));
+    CHECK(!sao.Bytes(T::History0) && !sao.Bytes(T::History1));
+    use.gtao = true;
+    const auto gtao = T::Plan(1280, 800, use);
+    CHECK(gtao.size[T::Depth].levels == 4 && gtao.Bytes(T::Depth) == 5440000);
+    CHECK(gtao.Bytes(T::History0) == 640 * 400 * 2 && gtao.size[T::History0] == gtao.size[T::History1]);
+    use.blur = use.temporal = false;
+    use.wide = true;
+    const auto odd = T::Plan(1279, 799, use);
+    CHECK(odd.Bytes(T::Depth) == (1279 * 799 + 639 * 399 + 319 * 199 + 159 * 99) * 4);
+    CHECK(odd.Bytes(T::Raw) == 639 * 399 * 2 && !odd.Bytes(T::Filter) && !odd.Bytes(T::History0));
+    use.half = false;
+    use.maxLevels = 32;
+    use.steps = 16;
+    CHECK(T::Plan(1280, 800, use).size[T::Depth].levels == 5);
+    CHECK(T::Plan(16, 1, use).Bytes(T::Depth) == (16 + 8) * 4);
+    CHECK(T::Plan(1, 1, use).Bytes(T::Depth) == 4);
+    CHECK(T::Plan(0, 1, use) == T{});
+}
+
 TEST(screen_lighting_preserves_the_march_grid_and_uses_only_requested_targets)
 {
     using T = RS::LightingTargets;

@@ -153,8 +153,11 @@ public:
     {
         IDirect3DTexture9* texture = nullptr;
         IDirect3DSurface9* surface = nullptr;
+        std::vector<IDirect3DSurface9*> mips; // levels after the base surface
         void Release()
         {
+            for (auto*& mip : mips) SAFE_RELEASE(mip);
+            mips.clear();
             SAFE_RELEASE(surface);
             SAFE_RELEASE(texture);
         }
@@ -178,6 +181,7 @@ public:
     // A frame stamp belongs to the layout that produced it. Retain
     // allocations across camera cuts, never across incompatible grids.
     using ScreenFormat = RenderScene::ScreenGrid::Format;
+    using OcclusionLayout = RenderScene::OcclusionTargets;
     using LightingLayout = RenderScene::LightingTargets;
     using ReflectionLayout = RenderScene::ReflectionTargets;
     template<class Layout> struct ScreenTargets
@@ -247,18 +251,8 @@ public:
     IDirect3DSurface9* renderTargetSurf = nullptr;
     IDirect3DSurface9* surfaceRead = nullptr;
 
-    rage::grcRenderTargetPC* AOCamDepthTex = nullptr;
-    rage::grcRenderTargetPC* AOTex = nullptr;
-    rage::grcRenderTargetPC* AOBlurTex = nullptr;
-    std::vector<IDirect3DSurface9*> AOCamDepthSurf = {};
-    IDirect3DSurface9* AOSurf = nullptr;
-    IDirect3DSurface9* AOBlurSurf = nullptr;
-    // GTAO's accumulation over frames (TemporalAO_PS in AO.fx): each frame blends this frame's
-    // GTAO with the previous accumulation into the other target of the pair, before the blur.
-    rage::grcRenderTargetPC* AOAccumTex[2] = {};
-    IDirect3DSurface9* AOAccumSurf[2] = {};
-    int nAOAccumIndex = 0;
-    uint32_t nAOAccumFrame = 0; // FrameHistory::Frame() of AOAccumTex[nAOAccumIndex], 0 if none
+    ScreenTargets<OcclusionLayout> aoWork;
+    bool wideOcclusion = false;
     uint32_t nAOAppliedFrame = 0;
     bool AOEnabled = true;
 
@@ -2271,6 +2265,7 @@ public:
             IniInt("NIGHTSHADOWS", "FillerBodyShadowsMax", &PostFxResource::nFillerBodyShadowsMax, 4, 1, 64),
             IniFloat("NIGHTSHADOWS", "PlayerMeshShadowSoftness", &PostFxResource::fPlayerMeshShadowSoftness, 1.5f, 0.25f, 8.0f),
             IniFlag("NIGHTSHADOWS", "ShapeGroups", &PostFxResource::bShapeGroups, 1),
+            IniFlag("PERFORMANCE", "AmbientOcclusionHalfResolution", &PostFxResource::bAmbientOcclusionHalfRes, 1),
             IniFlag("PERFORMANCE", "ContactShadowsHalfResolution", &PostFxResource::bContactShadowsHalfRes, 1),
             IniFlag("PERFORMANCE", "FusedLightingPasses", &PostFxResource::bFusedLightingPasses, 1),
             IniFlag("PERFORMANCE", "DepthBoundsLights", &PostFxResource::bDepthBoundsLights, 1),
@@ -2422,6 +2417,7 @@ public:
             IniFloat("REFLECTIONS", "SSRCarWindowsLength", &PostFxResource::fGlassReflectionsLength, 15.0f, 1.0f, 100.0f),
             IniFloat("REFLECTIONS", "SSRCarWindowsThickness", &PostFxResource::fGlassReflectionsThickness, 0.5f, 0.05f, 10.0f),
             IniFlag("REFLECTIONS", "SSRCarWindowsStepJitter", &PostFxResource::bGlassStepJitter, 1),
+            IniFloat("POSTFX", "AmbientOcclusionGTAOTemporal", &PostFxResource::fAmbientOcclusionTemporal, 0.9f, 0.0f, 0.98f),
             IniFloat("POSTFX", "AmbientOcclusionGTAOStrength", &PostFxResource::fAmbientOcclusionGTAOStrength, 1.0f, 0.0f, 4.0f),
             IniFloat("POSTFX", "AmbientOcclusionGTAOThinOccluders", &PostFxResource::fAmbientOcclusionGTAOThinOccluders, 0.5f, 0.0f, 1.0f),
             IniFlag("POSTFX", "AmbientOcclusionGTAOMultiBounce", &PostFxResource::bAmbientOcclusionMultiBounce, 1),
@@ -2460,8 +2456,6 @@ public:
             IniFlag("LIGHTING", "VolumetricLightHeadlightShadow", &PostFxResource::bVolumetricLightHeadlightShadow, 0),
             IniInt("POSTFX", "AmbientOcclusionGTAOSlices", &PostFxResource::nAmbientOcclusionGTAOSlices, 2, 1, 8),
             IniInt("POSTFX", "AmbientOcclusionGTAOSteps", &PostFxResource::nAmbientOcclusionGTAOSteps, 4, 1, 16),
-            IniFloat("POSTFX", "AmbientOcclusionGTAOTemporal", &PostFxResource::fAmbientOcclusionTemporal, 0.9f, 0.0f, 0.98f),
-            IniFlag("PERFORMANCE", "AmbientOcclusionHalfResolution", &PostFxResource::bAmbientOcclusionHalfRes, 1),
         };
         ReadIniSettings(iniReader, kSettings);
 

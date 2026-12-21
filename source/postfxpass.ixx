@@ -16,6 +16,7 @@ module;
 #include <chrono>
 #include <filesystem>
 #include <vector>
+#include <type_traits>
 #include <unordered_map>
 #include "FusionLog.hpp"
 
@@ -55,10 +56,10 @@ namespace PostFxPass
     // Private render textures stay outside the game's streaming budget.
     // Publish the texture and its render surface together.
     export bool CreatePassTarget(IDirect3DDevice9* device, UINT width, UINT height,
-        IDirect3DTexture9*& texture, IDirect3DSurface9*& surface, D3DFORMAT format = D3DFMT_A16B16G16R16F)
+        IDirect3DTexture9*& texture, IDirect3DSurface9*& surface, D3DFORMAT format = D3DFMT_A16B16G16R16F, UINT levels = 1)
     {
         IDirect3DTexture9* created = nullptr;
-        if (!device || FAILED(RealDevice(device)->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET,
+        if (!device || FAILED(RealDevice(device)->CreateTexture(width, height, levels, D3DUSAGE_RENDERTARGET,
             format, D3DPOOL_DEFAULT, &created, nullptr)) || !created)
             return false;
         IDirect3DSurface9* level = nullptr;
@@ -111,11 +112,21 @@ namespace PostFxPass
         if (work.layout != plan)
         {
             auto& R = PostFxResources;
-            const auto& h = R.SSREffectHandles;
-            if (R.SSREffect)
-                for (auto handle : { h.SSRResultTex2D, h.SSRAccumTex2D, h.SSRHitDistTex2D, h.SSRFallbackTex2D,
-                                     h.MarchDepthTex2D, h.GIPrevTex2D, h.ContactInTex2D, h.ContactHistTex2D })
-                    if (handle) R.SSREffect->SetTexture(handle, nullptr);
+            if constexpr (std::is_same_v<Layout, PostFxResource::OcclusionLayout>)
+            {
+                const auto& h = R.AOEffectHandles;
+                if (R.AOEffect)
+                    for (auto handle : { h.AOTexture2D, h.AOHistoryTex2D, h.AOCamDepthTexture2D })
+                        if (handle) R.AOEffect->SetTexture(handle, nullptr);
+            }
+            else
+            {
+                const auto& h = R.SSREffectHandles;
+                if (R.SSREffect)
+                    for (auto handle : { h.SSRResultTex2D, h.SSRAccumTex2D, h.SSRHitDistTex2D, h.SSRFallbackTex2D,
+                                         h.MarchDepthTex2D, h.GIPrevTex2D, h.ContactInTex2D, h.ContactHistTex2D })
+                        if (handle) R.SSREffect->SetTexture(handle, nullptr);
+            }
             for (int i = 0; i < Layout::Count; ++i)
                 if (work.layout.size[i] != plan.size[i]) work.targets[i].Release();
             work.layout = plan;
@@ -136,9 +147,21 @@ namespace PostFxPass
             const auto size = plan.size[i];
             auto& target = work.targets[i];
             if (!size.width || target.surface) continue;
-            const auto format = size.format == Format::R16F ? D3DFMT_R16F :
+            const auto format = size.format == Format::L8 ? D3DFMT_L8 :
+                                size.format == Format::R16F ? D3DFMT_R16F :
                                 size.format == Format::R32F ? D3DFMT_R32F : D3DFMT_A16B16G16R16F;
-            if (CreatePassTarget(device, size.width, size.height, target.texture, target.surface, format)) continue;
+            if (CreatePassTarget(device, size.width, size.height, target.texture, target.surface, format, size.levels))
+            {
+                UINT level = 1;
+                for (; level < size.levels; ++level)
+                {
+                    IDirect3DSurface9* mip = nullptr;
+                    if (FAILED(target.texture->GetSurfaceLevel(level, &mip)) || !mip) break;
+                    target.mips.push_back(mip);
+                }
+                if (level == size.levels) continue;
+                target.Release();
+            }
             work.failedAt = PassTargetFailureTime();
             if (plan.Required(i)) return false;
         }

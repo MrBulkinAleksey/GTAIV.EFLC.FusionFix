@@ -2,20 +2,70 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 
 namespace RenderScene
 {
     struct ScreenGrid
     {
-        enum class Format : uint32_t { R16F = 2, R32F = 4, RGBA16F = 8 };
+        enum class Format : uint32_t { L8 = 1, R16F = 2, R32F = 4, RGBA16F = 8 };
         uint32_t width = 0, height = 0;
         Format format = Format::RGBA16F;
+        uint32_t levels = 1;
         constexpr bool operator==(const ScreenGrid&) const = default;
-        constexpr uint64_t Bytes() const { return uint64_t(width) * height * uint32_t(format); }
+        constexpr uint64_t Bytes() const
+        {
+            if (!width || !height) return 0;
+            uint64_t pixels = 0;
+            auto grid = *this;
+            for (uint32_t i = 0; i < levels; ++i)
+            {
+                pixels += uint64_t(grid.width) * grid.height;
+                grid = grid.Half();
+            }
+            return pixels * uint32_t(format);
+        }
         constexpr ScreenGrid Half() const
         {
             return { (std::max)(1u, width / 2), (std::max)(1u, height / 2), format };
+        }
+    };
+
+    struct OcclusionTargets
+    {
+        enum Slot { Depth, Raw, Filter, History0, History1, Count };
+        struct Options
+        {
+            bool half, gtao, blur, temporal, wide;
+            int maxLevels, logMaxOffset, steps;
+        };
+        std::array<ScreenGrid, Count> size{};
+        constexpr bool operator==(const OcclusionTargets&) const = default;
+        constexpr bool Required(int slot) const { return slot == Depth || slot == Raw; }
+        constexpr uint64_t Bytes(Slot slot) const { return size[slot].Bytes(); }
+
+        static constexpr OcclusionTargets Plan(uint32_t width, uint32_t height, Options use)
+        {
+            OcclusionTargets plan;
+            if (!width || !height) return plan;
+            const ScreenGrid full{ width, height, use.wide ? ScreenGrid::Format::R16F : ScreenGrid::Format::L8 };
+            const auto pass = use.half ? full.Half() : full;
+            int levels = (std::min)(use.maxLevels, int(std::bit_width((std::max)(width, height))));
+            if (use.gtao)
+            {
+                // Match ComputeGTAO and DepthMip in AO.fx. Each offset is
+                // bounded by the larger of step+1 and a quarter screen height.
+                const auto radius = (std::max)(uint32_t(use.steps), pass.height / 4);
+                levels = (std::min)(levels, int(std::bit_width(radius)) - use.logMaxOffset);
+            }
+            plan.size[Depth] = { width, height, ScreenGrid::Format::R32F, uint32_t((std::max)(1, levels)) };
+            plan.size[Raw] = pass;
+            if (use.blur) plan.size[Filter] = pass;
+            // Small temporal updates would stall at an 8-bit quantization step.
+            if (use.gtao && use.temporal)
+                plan.size[History0] = plan.size[History1] = { pass.width, pass.height, ScreenGrid::Format::R16F };
+            return plan;
         }
     };
 
