@@ -79,6 +79,45 @@ private:
     bool savedDeclaration = false, savedStream = false;
 };
 
+// Temporary instancing uses stream 1 for instance records and changes both
+// stream frequencies. The original draw can itself be instanced.
+export class InstanceStream
+{
+public:
+    InstanceStream(IDirect3DDevice9* device, IDirect3DVertexBuffer9* buffer, UINT offset, UINT stride, UINT count)
+        : device(device)
+    {
+        if (!buffer || !count || FAILED(device->GetStreamSourceFreq(0, &frequency0)) ||
+            FAILED(device->GetStreamSourceFreq(1, &frequency1)) ||
+            FAILED(device->GetStreamSource(1, &previous, &oldOffset, &oldStride))) return;
+        saved = true;
+        ready = SUCCEEDED(device->SetStreamSource(1, buffer, offset, stride)) &&
+            SUCCEEDED(device->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | count)) &&
+            SUCCEEDED(device->SetStreamSourceFreq(1, D3DSTREAMSOURCE_INSTANCEDATA | 1u));
+    }
+
+    ~InstanceStream()
+    {
+        if (saved)
+        {
+            device->SetStreamSourceFreq(0, frequency0);
+            device->SetStreamSourceFreq(1, frequency1);
+            device->SetStreamSource(1, previous, oldOffset, oldStride);
+        }
+        if (previous) previous->Release();
+    }
+
+    explicit operator bool() const { return ready; }
+    InstanceStream(const InstanceStream&) = delete;
+    InstanceStream& operator=(const InstanceStream&) = delete;
+
+private:
+    IDirect3DDevice9* device;
+    IDirect3DVertexBuffer9* previous = nullptr;
+    UINT frequency0 = 0, frequency1 = 0, oldOffset = 0, oldStride = 0;
+    bool saved = false, ready = false;
+};
+
 // A pass inserted into a game draw can inherit several colour targets and
 // a smaller depth surface. SetRenderTarget also resets viewport and scissor.
 export class SavedFrameTargets

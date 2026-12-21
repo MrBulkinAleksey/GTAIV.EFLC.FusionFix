@@ -28,6 +28,7 @@ import framehistory;
 import grasswind;
 import procedural;
 import shadowmerge;
+import screenquad;
 import temporal;
 import vtablepatch;
 
@@ -814,23 +815,26 @@ class FarPropInstancing
         }
         else
         {
-            UINT frequency0 = 1, offset1 = 0, stride1 = 0;
-            IDirect3DVertexBuffer9* stream1 = nullptr;
-            device->GetStreamSourceFreq(0, &frequency0);
-            device->GetStreamSource(1, &stream1, &offset1, &stride1);
-            device->SetVertexShader(instancedShader);
-            device->SetVertexDeclaration(instancedDecl);
-            device->SetStreamSource(1, instanceVB, offset, kInstanceStride);
-            device->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | batch.count);
-            device->SetStreamSourceFreq(1, D3DSTREAMSOURCE_INSTANCEDATA | 1u);
-            result = RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
-            device->SetStreamSourceFreq(0, frequency0);
-            device->SetStreamSourceFreq(1, 1);
-            device->SetStreamSource(1, stream1, offset1, stride1);
+            InstanceStream instances(device, instanceVB, offset, kInstanceStride, batch.count);
+            if (instances && SUCCEEDED(device->SetVertexShader(instancedShader)) &&
+                SUCCEEDED(device->SetVertexDeclaration(instancedDecl)))
+            {
+                result = RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count);
+                if (SUCCEEDED(result))
+                    ++batch.draws;
+                else
+                {
+                    batch.failed = true;
+                    batch.reason = "instanced draw failed";
+                }
+            }
+            else
+            {
+                batch.failed = true;
+                batch.reason = "could not bind the instanced draw";
+            }
             device->SetVertexShader(shader);
             device->SetVertexDeclaration(decl);
-            SAFE_RELEASE(stream1);
-            batch.draws++;
         }
         SAFE_RELEASE(shader);
         SAFE_RELEASE(decl);

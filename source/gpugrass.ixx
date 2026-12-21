@@ -1308,53 +1308,49 @@ export namespace GpuGrass
                                                                   D3DSAMP_MIPFILTER, D3DSAMP_SRGBTEXTURE, D3DSAMP_MAXANISOTROPY, D3DSAMP_MIPMAPLODBIAS };
         static constexpr DWORD kSamplerValues[] = { D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, D3DTEXF_POINT, D3DTEXF_POINT, D3DTEXF_NONE, FALSE, 1, 0 };
         static constexpr DWORD kTrampleValues[] = { D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, D3DTEXF_LINEAR, D3DTEXF_LINEAR, D3DTEXF_NONE, FALSE, 1, 0 };
-        static constexpr DWORD kEdgeValues[] = { D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, D3DTEXF_LINEAR, D3DTEXF_LINEAR, D3DTEXF_NONE, FALSE, 1, 0 };
         const float cardBias = (std::min)(std::log2(RenderScale::GetScale()) + (RenderScale::IsUpscalerAntialiasing() ? fUpscalerLodBias : 0.0f), 0.0f);
         const DWORD cardValues[] = { D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, D3DTEXF_LINEAR, D3DTEXF_ANISOTROPIC, D3DTEXF_LINEAR, FALSE, 16,
                                       std::bit_cast<DWORD>(cardBias) };
         static constexpr DWORD kSamplers[4] = { 0, D3DVERTEXTEXTURESAMPLER1, D3DVERTEXTEXTURESAMPLER2, 7 };
         IDirect3DBaseTexture9* oldTexture[4] = {};
         DWORD oldSampler[4][std::size(kSamplerStates)] = {};
-        for (int s = 0; s < 4; ++s)
+        // MotionPS reads the card only, with the same vertex inputs as GrassPS.
+        const int first = technique == h.motion ? 1 : 0;
+        bool saved = true;
+        for (int s = first; s < 4; ++s)
         {
-            pDevice->GetTexture(kSamplers[s], &oldTexture[s]);
+            if (FAILED(pDevice->GetTexture(kSamplers[s], &oldTexture[s]))) saved = false;
             for (size_t i = 0; i < std::size(kSamplerStates); ++i)
-                pDevice->GetSamplerState(kSamplers[s], kSamplerStates[i], &oldSampler[s][i]);
+                if (FAILED(pDevice->GetSamplerState(kSamplers[s], kSamplerStates[i], &oldSampler[s][i]))) saved = false;
         }
-        auto trample = GrassShared::TrampleTexture;
-
-        pDevice->SetVertexDeclaration(declaration);
-        pDevice->SetStreamSource(0, meshVB, 0, sizeof(MeshVertex));
-        pDevice->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | UINT(count));
-        const bool bound = SUCCEEDED(pDevice->SetStreamSource(1, instanceVB, instanceOffset, sizeof(Instance)));
-        pDevice->SetStreamSourceFreq(1, D3DSTREAMSOURCE_INSTANCEDATA | 1u);
-        pDevice->SetIndices(meshIB);
+        if (!saved)
+        {
+            for (auto& texture : oldTexture) SAFE_RELEASE(texture);
+            return false;
+        }
+        InstanceStream instances(pDevice, instanceVB, instanceOffset, sizeof(Instance), UINT(count));
+        const bool bound = instances && SUCCEEDED(pDevice->SetVertexDeclaration(declaration)) &&
+            SUCCEEDED(pDevice->SetStreamSource(0, meshVB, 0, sizeof(MeshVertex))) && SUCCEEDED(pDevice->SetIndices(meshIB));
 
         UINT passes = 0;
         const bool begun = bound && SUCCEEDED(effect->SetTechnique(technique)) &&
             SUCCEEDED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE));
         const bool active = begun && passes && SUCCEEDED(effect->BeginPass(0));
-        const bool ready = active && SUCCEEDED(effect->CommitChanges());
-        SetTextureBoth(pDevice, 0, ground);
-        SetTextureBoth(pDevice, D3DVERTEXTEXTURESAMPLER1, trample);
-        SetTextureBoth(pDevice, D3DVERTEXTEXTURESAMPLER2, edgeTexture);
-        SetTextureBoth(pDevice, 7, cardTexture);
-        for (size_t i = 0; i < std::size(kSamplerStates); ++i)
+        bool ready = active && SUCCEEDED(effect->CommitChanges());
+        IDirect3DBaseTexture9* textures[] = { ground, GrassShared::TrampleTexture, edgeTexture, cardTexture };
+        const DWORD* values[] = { kSamplerValues, kTrampleValues, kTrampleValues, cardValues };
+        for (int s = first; ready && s < 4; ++s)
         {
-            SetSamplerStateBoth(pDevice, 7, kSamplerStates[i], cardValues[i]);
-            SetSamplerStateBoth(pDevice, 0, kSamplerStates[i], kSamplerValues[i]);
-            SetSamplerStateBoth(pDevice, D3DVERTEXTEXTURESAMPLER1, kSamplerStates[i], kTrampleValues[i]);
-            SetSamplerStateBoth(pDevice, D3DVERTEXTEXTURESAMPLER2, kSamplerStates[i], kEdgeValues[i]);
+            ready = SetTextureBoth(pDevice, kSamplers[s], textures[s]);
+            for (size_t i = 0; ready && i < std::size(kSamplerStates); ++i)
+                ready = SetSamplerStateBoth(pDevice, kSamplers[s], kSamplerStates[i], values[s][i]);
         }
         const bool drawn = ready && SUCCEEDED(pDevice->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0,
             meshQuads * kVertsPerCard, 0, meshQuads * kIndicesPerCard / 3));
         if (active) effect->EndPass();
         if (begun) effect->End();
 
-        pDevice->SetStreamSourceFreq(0, 1);
-        pDevice->SetStreamSourceFreq(1, 1);
-        pDevice->SetStreamSource(1, nullptr, 0, 0);
-        for (int s = 0; s < 4; ++s)
+        for (int s = first; s < 4; ++s)
         {
             SetTextureBoth(pDevice, kSamplers[s], oldTexture[s]);
             SAFE_RELEASE(oldTexture[s]);
