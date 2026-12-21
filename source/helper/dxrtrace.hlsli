@@ -128,14 +128,6 @@ float GuideRoughness(float w)
     return frac(abs(w));
 }
 
-float3 PaneSky(float3 dir)
-{
-    float3 sky;
-    if (dir.z <= 0.12 || !EnvironmentSky(dir,sky)) return SkyRadiance(dir);
-    if (dir.z >= 0.28) return sky;
-    return lerp(SkyRadiance(dir),sky,smoothstep(0.12,0.28,dir.z));
-}
-
 // One specular bounce at a nearby windscreen or side window. Stop at
 // opaque geometry or sky, without recursively reflecting more panes.
 float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)

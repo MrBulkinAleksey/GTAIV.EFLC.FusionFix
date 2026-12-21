@@ -1330,7 +1330,7 @@ public:
     float fRTGlassRoughness = 0.12f;
     float fRTWaterIntensity = 1.0f;
     float fRTVolumeLightBoost = 2.0f;
-    float fRTGlassBlend = 0.25f;
+    float fRTGlassBlend = 1.0f;
     // SSRWetGround: while it rains, SSR on ground facing up that is under the
     // gloss cutoff, drawn this many times brighter (fWetGroundBoost in SSR.fx); 0 turns it off. The
     // wet ground pass gives only puddles water's specular: its film keeps about dry asphalt's (0.08),
@@ -2103,7 +2103,7 @@ public:
             IniFloat("REFLECTIONS", "RayTracedGlassRoughness", &PostFxResource::fRTGlassRoughness, 0.12f, 0.0f, 1.0f),
             IniFloat("REFLECTIONS", "RayTracedVolumeLightBoost", &PostFxResource::fRTVolumeLightBoost, 2.0f, 0.0f, 5.0f),
             IniFloat("REFLECTIONS", "RayTracedWaterIntensity", &PostFxResource::fRTWaterIntensity, 1.0f, 0.0f, 1.0f),
-            IniFloat("REFLECTIONS", "RayTracedGlassBlend", &PostFxResource::fRTGlassBlend, 0.25f, 0.0f, 1.0f),
+            IniFloat("REFLECTIONS", "RayTracedGlassBlend", &PostFxResource::fRTGlassBlend, 1.0f, 0.0f, 1.0f),
             IniFloat("REFLECTIONS", "SSRWaterIntensity", &PostFxResource::fSSRWaterIntensity, 1.0f, 0.0f, 1.0f),
             IniFloat("REFLECTIONS", "SSRWaterBlur", &PostFxResource::fSSRWaterBlur, 3.0f, 0.0f, 32.0f),
             IniFloat("REFLECTIONS", "SSRWaterRipple", &PostFxResource::fSSRWaterNormalStrength, 1.0f, 0.0f, 4.0f),

@@ -600,6 +600,14 @@ float3 SkyRadiance(float3 dir, float sunVisibility = 1.0)
     return max(sky, 0.0);
 }
 
+float3 PaneSky(float3 dir)
+{
+    float3 sky;
+    if (dir.z <= 0.12 || !EnvironmentSky(dir,sky)) return SkyRadiance(dir);
+    if (dir.z >= 0.28) return sky;
+    return lerp(SkyRadiance(dir),sky,smoothstep(0.12,0.28,dir.z));
+}
+
 struct HitInfo
 {
     float t;
@@ -866,13 +874,23 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
     uint dynamicEmission;
     const float4 emission = ReflectionEmission(reflected, solid ? hit.t : reflected.TMax, emissionDistance, dynamicEmission, EmitterCoverOwner(hit),ThinPaneMask);
     if (debugView == 7u) return float4(emission.rgb, depthGlass);
-    // A miss keeps the native environment. No pane traversal is needed.
-    [branch] if (!solid && emissionDistance < 0.0) return 0.0;
-    if (!debugView)
-        light = CompositeThroughPanes(reflected,solid ? hit.t : reflected.TMax,ThinPaneMask,
-            light,emission,emissionDistance,dynamicEmission,confidence);
-    float4 air = ReflectedAir(reflected, emissionDistance > 0.0 ? emissionDistance : hit.t);
-    light = light * air.a + air.rgb;
+    // Keep pane depth on a sky miss so the host can replace its environment
+    // completely. The sky already includes air along the open segment.
+    [branch] if (!solid && !debugView && emission.a > 0.0)
+    {
+        const float3 sky = PaneSky(reflected.Direction);
+        const float outdoor = smoothstep(-0.2,0.0,reflected.Direction.z) * (1.0 - interiorFactor);
+        light = lerp(min(sky,max(0.0,ambientColor * ambientScale)),sky,outdoor);
+    }
+    [branch] if (solid || emissionDistance >= 0.0)
+    {
+        if (!debugView)
+            light = CompositeThroughPanes(reflected,solid ? hit.t : reflected.TMax,ThinPaneMask,
+                light,emission,emissionDistance,dynamicEmission,confidence);
+        const float4 air = ReflectedAir(reflected, emissionDistance > 0.0 ? emissionDistance : hit.t);
+        light = light * air.a + air.rgb;
+    }
+    else if (debugView) return 0.0;
     if (solid && !hit.dynamic && !dynamicEmission && emissionDistance<0.0) remoteDepth=hit.t;
     return float4(light / (1.0 + 0.5 * RadiancePeak(light)), depthGlass);
 }

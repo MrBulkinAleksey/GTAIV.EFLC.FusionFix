@@ -270,6 +270,8 @@ Check that the two filenames end in `before-draw-N.bmp` and `after-draw-N.bmp` w
 
 Face the shop window with the OPEN and NO SMOKING signs near (-1069, 1014, 14). Inspect the building with `material_inspect` and capture `frame_capture` with `rtglass=1`. A reflective thin pane carries both the storefront and thin-glass bits. Check the first texel for the previous frame stamp and the rest of the RGBA16F texture for positive pane depths. A valid stamp alone only confirms that the dispatch ran.
 
+Compare `[REFLECTIONS] RayTracedGlassBlend` at 0, 0.25 and 1. At 1, a matching frame stamp suppresses the native environment RGB even at a newly exposed edge. Look through the glass at signs and merchandise to check that the original opacity is intact. On a sky miss the helper returns pane depth and the same directional sky used on vehicle glass. An invalid frame stamp or a disabled helper must retain the native reflection.
+
 Repeat with `dxr_view` mode 7. Its alpha reports visible panes even if the secondary ray misses. Restore the original mode, pan along the frame and look for movement of reflected objects over the native environment. Car glass alone must leave the storefront texture empty. Compare the CPU and GPU instance lists with the same camera when testing changes to scene compaction.
 
 ## Headlight contour during camera turns
