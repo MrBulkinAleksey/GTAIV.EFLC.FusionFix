@@ -222,7 +222,8 @@ export void RenderAmbientOcclusion()
     const auto mode = setting ? setting->get() : 0;
     auto& work = R.aoWork;
     R.nAOAppliedFrame = 0;
-    if (!mode || !R.AOEffect || !R.AOEnabled || R.fAmbientOcclusionRadius <= 0.0f ||
+    if (!mode || !R.AOEffect || R.fAmbientOcclusionRadius <= 0.0f ||
+        (mode == 2 && R.fAmbientOcclusionGTAOStrength <= 0.0f) ||
         (mode != 2 && (!R.nAmbientOcclusionSamples || R.fAmbientOcclusionIntensity <= 0.0f)))
     {
         PrepareScreenTargets(nullptr, work, Layout{});

@@ -6,6 +6,7 @@ module;
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cfloat>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -36,6 +37,7 @@ import d3dx9_43;
 import framegeneration;
 import framehistory;
 import hdr;
+import inireload;
 import natives;
 import occlusion;
 import settings;
@@ -261,7 +263,6 @@ public:
     ScreenTargets<OcclusionLayout> aoWork;
     bool wideOcclusion = false;
     uint32_t nAOAppliedFrame = 0;
-    bool AOEnabled = true;
 
     // Pre alpha pass depth texture copy
     rage::grcRenderTargetPC* PreAlphaDepthCopyRT = nullptr;
@@ -2034,7 +2035,7 @@ public:
             switch (s.kind)
             {
             case IniSetting::Kind::Float:
-                this->*s.floatField = std::clamp(iniReader.ReadFloat(s.section, s.key, s.floatDefault), s.floatMin, s.floatMax);
+                this->*s.floatField = std::clamp(IniReload::ReadFinite(iniReader, s.section, s.key, s.floatDefault), s.floatMin, s.floatMax);
                 break;
             case IniSetting::Kind::Int:
                 this->*s.intField = std::clamp(iniReader.ReadInteger(s.section, s.key, s.intDefault), s.intMin, s.intMax);
@@ -2047,9 +2048,13 @@ public:
     }
 
     // The settings used afresh every frame, which Ctrl+Shift+F10 reads again from the ini while the
-    // game runs (TickIniReload). Anything that sizes targets or builds shaders stays in Readini.
+    // game runs (TickIniReload). Shader defines and fixed allocations stay in Readini.
     void ReadLiveIni(CIniReader& iniReader)
     {
+        const auto gtaoInputs = [&] {
+            return std::array{ fAmbientOcclusionRadius, fAmbientOcclusionGTAOStrength, fAmbientOcclusionGTAOThinOccluders };
+        };
+        const auto previousGTAO = gtaoInputs();
         static constexpr IniSetting kSettings[] =
         {
             IniFloat("LIGHTING", "ContactShadowsIntensity", &PostFxResource::fContactShadowIntensity, 1.0f, 0.0f, 1.0f),
@@ -2244,15 +2249,22 @@ public:
             IniFloat("REFLECTIONS", "SSRCarWindowsLength", &PostFxResource::fGlassReflectionsLength, 15.0f, 1.0f, 100.0f),
             IniFloat("REFLECTIONS", "SSRCarWindowsThickness", &PostFxResource::fGlassReflectionsThickness, 0.5f, 0.05f, 10.0f),
             IniFlag("REFLECTIONS", "SSRCarWindowsStepJitter", &PostFxResource::bGlassStepJitter, 1),
+            // Each blur iteration issues two draws. Bound the total on malformed input.
+            IniInt("POSTFX", "AmbientOcclusionBlurPasses", &PostFxResource::nAmbientOcclusionBlurPasses, 1, 0, 16),
+            IniFloat("POSTFX", "AmbientOcclusionBlurRadius", &PostFxResource::fAmbientOcclusionBlurRadius, 2.0f, 0.0f, FLT_MAX),
+            IniFloat("POSTFX", "AmbientOcclusionRadius", &PostFxResource::fAmbientOcclusionRadius, 1.125f, 0.0f, FLT_MAX),
+            IniFloat("POSTFX", "AmbientOcclusionBias", &PostFxResource::fAmbientOcclusionBias, 0.03f, 0.0f, FLT_MAX),
+            IniFloat("POSTFX", "AmbientOcclusionIntensity", &PostFxResource::fAmbientOcclusionIntensity, 0.4f, 0.0f, FLT_MAX),
             IniFloat("POSTFX", "AmbientOcclusionGTAOTemporal", &PostFxResource::fAmbientOcclusionTemporal, 0.9f, 0.0f, 0.98f),
             IniFloat("POSTFX", "AmbientOcclusionGTAOStrength", &PostFxResource::fAmbientOcclusionGTAOStrength, 1.0f, 0.0f, 4.0f),
             IniFloat("POSTFX", "AmbientOcclusionGTAOThinOccluders", &PostFxResource::fAmbientOcclusionGTAOThinOccluders, 0.5f, 0.0f, 1.0f),
             IniFlag("POSTFX", "AmbientOcclusionGTAOMultiBounce", &PostFxResource::bAmbientOcclusionMultiBounce, 1),
         };
         ReadIniSettings(iniReader, kSettings);
-        fSSRMaxDistance = std::max(1.0f, iniReader.ReadFloat("REFLECTIONS", "SSRMaxDistance", 24.0f));
-        fSSRThickness = std::max(0.0f, iniReader.ReadFloat("REFLECTIONS", "SSRThickness", 0.3f));
-        fSSRWaterLevelOffset = iniReader.ReadFloat("REFLECTIONS", "SSRWaterLevelOffset", 0.0f);
+        if (previousGTAO != gtaoInputs()) aoWork.historyFrame = 0;
+        fSSRMaxDistance = std::max(1.0f, IniReload::ReadFinite(iniReader, "REFLECTIONS", "SSRMaxDistance", 24.0f));
+        fSSRThickness = std::max(0.0f, IniReload::ReadFinite(iniReader, "REFLECTIONS", "SSRThickness", 0.3f));
+        fSSRWaterLevelOffset = IniReload::ReadFinite(iniReader, "REFLECTIONS", "SSRWaterLevelOffset", 0.0f);
         nVolumetricLightHeadlightAddFlags = uint32_t(iniReader.ReadInteger("LIGHTING", "VolumetricLightHeadlightAddFlags", 0));
 
         if (bVehicleBoxShadowsBlend)
@@ -2261,9 +2273,9 @@ public:
         nVehicleBoxShadowFadeInMs = static_cast<uint32_t>(std::clamp(iniReader.ReadInteger("NIGHTSHADOWS", "VehicleBoxShadowsFadeIn", 300), 0, 5000));
         nVehicleBoxShadowFadeOutMs = static_cast<uint32_t>(std::clamp(iniReader.ReadInteger("NIGHTSHADOWS", "VehicleBoxShadowsFadeOut", 300), 0, 5000));
         nVehicleBoxShadowSlotFadeMs = static_cast<uint32_t>(std::clamp(iniReader.ReadInteger("NIGHTSHADOWS", "VehicleBoxShadowsSlotFade", 600), 0, 5000));
-        fVehicleBoxShadowScale[0] = std::clamp(iniReader.ReadFloat("NIGHTSHADOWS", "VehicleBoxShadowsLength", 1.0f), 0.3f, 1.2f);
-        fVehicleBoxShadowScale[1] = std::clamp(iniReader.ReadFloat("NIGHTSHADOWS", "VehicleBoxShadowsWidth", 0.95f), 0.3f, 1.2f);
-        fVehicleBoxShadowScale[2] = std::clamp(iniReader.ReadFloat("NIGHTSHADOWS", "VehicleBoxShadowsHeight", 0.95f), 0.3f, 1.2f);
+        fVehicleBoxShadowScale[0] = std::clamp(IniReload::ReadFinite(iniReader, "NIGHTSHADOWS", "VehicleBoxShadowsLength", 1.0f), 0.3f, 1.2f);
+        fVehicleBoxShadowScale[1] = std::clamp(IniReload::ReadFinite(iniReader, "NIGHTSHADOWS", "VehicleBoxShadowsWidth", 0.95f), 0.3f, 1.2f);
+        fVehicleBoxShadowScale[2] = std::clamp(IniReload::ReadFinite(iniReader, "NIGHTSHADOWS", "VehicleBoxShadowsHeight", 0.95f), 0.3f, 1.2f);
         fineReflections = !(iniReader.ReadInteger("DEBUG", "RayTracingQualityDisable", 0) & 536870912);
         PostFxProfiler::bEnabled = iniReader.ReadInteger("DEBUG", "PostFxProfiler", 0) != 0;
         nWetGroundMaterials = iniReader.ReadInteger("WEATHER", "WetGroundMaterials", 1) & 0xFF;
@@ -2281,42 +2293,18 @@ public:
             IniInt("LIGHTING", "IndirectLightRays", &PostFxResource::nGIRays, 4, 1, 16),
             IniInt("LIGHTING", "IndirectLightSteps", &PostFxResource::nGISteps, 8, 2, 32),
             IniFlag("LIGHTING", "VolumetricLightHeadlightShadow", &PostFxResource::bVolumetricLightHeadlightShadow, 0),
+            IniInt("POSTFX", "AmbientOcclusionSamples", &PostFxResource::nAmbientOcclusionSamples, 9, 0, 128),
+            IniInt("POSTFX", "AmbientOcclusionLogMaxOffset", &PostFxResource::nAmbientOcclusionLogMaxOffset, 3, 0, 31),
+            IniInt("POSTFX", "AmbientOcclusionMaxMipLevel", &PostFxResource::nAmbientOcclusionMaxMipLevel, 5, 1, 32),
+            IniFloat("POSTFX", "AmbientOcclusionFarClip", &PostFxResource::fAmbientOcclusionFarClip, 150.0f, 1.0f, FLT_MAX),
             IniInt("POSTFX", "AmbientOcclusionGTAOSlices", &PostFxResource::nAmbientOcclusionGTAOSlices, 2, 1, 8),
             IniInt("POSTFX", "AmbientOcclusionGTAOSteps", &PostFxResource::nAmbientOcclusionGTAOSteps, 4, 1, 16),
         };
         ReadIniSettings(iniReader, kSettings);
 
         EnablePostfx = iniReader.ReadInteger("SRF", "EnablePostfx", 1);
-
-
-
         ReadLiveIni(iniReader);
         nVolumetricLightHeadlightFlag = uint32_t(iniReader.ReadInteger("LIGHTING", "VolumetricLightHeadlightFlag", rage::LF_VEHICLE));
-
-        nAmbientOcclusionBlurPasses = iniReader.ReadInteger("POSTFX", "AmbientOcclusionBlurPasses", 1);
-        nAmbientOcclusionSamples = iniReader.ReadInteger("POSTFX", "AmbientOcclusionSamples", 9);
-        nAmbientOcclusionLogMaxOffset = iniReader.ReadInteger("POSTFX", "AmbientOcclusionLogMaxOffset", 3);
-        nAmbientOcclusionMaxMipLevel = iniReader.ReadInteger("POSTFX", "AmbientOcclusionMaxMipLevel", 5);
-        fAmbientOcclusionFarClip = iniReader.ReadFloat("POSTFX", "AmbientOcclusionFarClip", 150.0f);
-        fAmbientOcclusionBlurRadius = iniReader.ReadFloat("POSTFX", "AmbientOcclusionBlurRadius", 2.0f);
-
-        nAmbientOcclusionBlurPasses = std::max(0, nAmbientOcclusionBlurPasses);
-        nAmbientOcclusionSamples = std::clamp(nAmbientOcclusionSamples, 0, 128);
-        nAmbientOcclusionLogMaxOffset = std::max(0, nAmbientOcclusionLogMaxOffset);
-        nAmbientOcclusionMaxMipLevel = std::max(1, nAmbientOcclusionMaxMipLevel);
-        fAmbientOcclusionFarClip = std::max(1.0f, fAmbientOcclusionFarClip);
-        fAmbientOcclusionBlurRadius = std::max(0.0f, fAmbientOcclusionBlurRadius);
-
-        fAmbientOcclusionRadius = iniReader.ReadFloat("POSTFX", "AmbientOcclusionRadius", 1.125f);
-        fAmbientOcclusionBias = iniReader.ReadFloat("POSTFX", "AmbientOcclusionBias", 0.03f);
-        fAmbientOcclusionIntensity = iniReader.ReadFloat("POSTFX", "AmbientOcclusionIntensity", 0.4f);
-
-        fAmbientOcclusionRadius = std::max(fAmbientOcclusionRadius, 0.0f);
-        fAmbientOcclusionBias = std::max(fAmbientOcclusionBias, 0.0f);
-        fAmbientOcclusionIntensity = std::max(fAmbientOcclusionIntensity, 0.0f);
-        // 0 off, 1 horizontal, 2 vertical, 3 horizontal e vertical.
-        //useScreenSpaceShadowsBlur = iniReader.ReadInteger("SRF", "ScreenSpaceShadowsBlur", 0);
-        //useHardwareBilinearSampling = iniReader.ReadInteger("SRF", "NewShadowAtlas", 0) != 0;
     }
 
     void createTextures(UINT Width, UINT Height, HMODULE hm)
