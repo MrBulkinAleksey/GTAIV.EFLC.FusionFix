@@ -132,6 +132,9 @@ private:
     static void ReleaseSkyTargets()
     {
         auto& R = PostFxResources;
+        ReleaseSkyBindings();
+        R.nAerialFrame = 0;
+        R.bSkySideUsed = false;
         ReleaseTarget(R.RTEnvironmentTex, R.RTEnvironmentSurf);
         R.environmentFrame = 0;
         for (auto& target : R.CloudReflectionHalf)
@@ -150,6 +153,8 @@ private:
         R.nCloudSkyRefFrame = 0;
         ReleaseTarget(R.SkyTransmittanceTex, R.SkyTransmittanceSurf);
         ReleaseTarget(R.SkyMultiScatterTex, R.SkyMultiScatterSurf);
+        SAFE_RELEASE(R.SkySideSurf);
+        SAFE_RELEASE(R.SkySideTex);
         ReleaseTarget(R.SkyViewTex, R.SkyViewSurf);
         R.fSkyTablesHaze = -1.0f;
         R.nSkyViewFrame = 0;
@@ -164,7 +169,15 @@ private:
         R.CloudSkyRefTex = rage::CreateEmptyRenderTarget("CloudSkyRefTex", 1, 1, 64, desc, R.CloudSkyRefSurf);
         R.SkyTransmittanceTex = rage::CreateEmptyRenderTarget("SkyTransmittanceTex", 256, 64, 64, desc, R.SkyTransmittanceSurf);
         R.SkyMultiScatterTex = rage::CreateEmptyRenderTarget("SkyMultiScatterTex", 32, 32, 64, desc, R.SkyMultiScatterSurf);
-        R.SkyViewTex = rage::CreateEmptyRenderTarget("SkyViewTex", 192, 108, 64, desc, R.SkyViewSurf);
+        R.SkyViewTex = rage::CreateEmptyRenderTarget("SkyViewTex", R.SkyViewWidth, R.SkyViewHeight, 64, desc, R.SkyViewSurf);
+        // Keep the side radiance at full precision before the palette match.
+        auto* device = RealDevice(rage::grcDevice::GetD3DDevice());
+        if (device && R.SkyViewSurf && SUCCEEDED(device->CreateTexture(1, R.SkyViewHeight, 1, D3DUSAGE_RENDERTARGET,
+            D3DFMT_A32B32G32R32F, D3DPOOL_DEFAULT, &R.SkySideTex, nullptr)) && R.SkySideTex)
+        {
+            if (FAILED(R.SkySideTex->GetSurfaceLevel(0, &R.SkySideSurf)))
+                SAFE_RELEASE(R.SkySideTex);
+        }
     }
 
     // SSR, contact shadow and debug targets are D3DPOOL_DEFAULT, and the SSR effect keeps a
@@ -2172,10 +2185,10 @@ private:
                         rage::grmShaderInfo::getShaderParamData(R.CloudInscatteringIdx)[0], sunDir[0], sunDir[1], sunDir[2],
                         sky[0], sky[1], sky[2], moon[0], moon[1], moon[2]);
                 log.Component("PbrSky");
-                log.Printf("physical sky: %s; effect %s (hr 0x%08lX); share %.2f, sun height %.3f, haze %.2f; tables for haze %.2f, view drawn frame %u of %u; skies drawn %u\n",
+                log.Printf("physical sky: %s; effect %s (hr 0x%08lX); share %.2f, sun height %.3f, haze %.2f; tables for haze %.2f, view drawn frame %u of %u, skies drawn %u, side table %s\n",
                         R.szPbrSkyStatus, R.SkyEffect ? "built" : "missing", static_cast<unsigned long>(R.hrSkyEffect), R.fPbrSkyLastStrength,
                         R.fPbrSkyLastSunHeight, R.fPbrSkyLastHaze, R.fSkyTablesHaze, unsigned(R.nSkyViewFrame), unsigned(FrameHistory::Frame()),
-                        unsigned(R.nPbrSkyDraws));
+                        unsigned(R.nPbrSkyDraws), R.bSkySideUsed ? "used" : "inline");
                 log.Printf("physical sky in the clouds: share %.2f, table times %.2f on screen, sun hue %.2f %.2f %.2f\n",
                         R.CloudLastPbrShare, R.CloudLastSkyUnits, R.CloudLastSunHue[0], R.CloudLastSunHue[1], R.CloudLastSunHue[2]);
                 log.Printf("physical sky in the fog: share %.2f, aerial perspective %.2f (level %d%s), table times %.2f on screen, haze %.2f\n",

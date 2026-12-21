@@ -70,7 +70,8 @@ static float WeatherHaze()
     if (!CWeather::OldWeatherType || !CWeather::NewWeatherType || !CWeather::InterpolationValue)
         return 1.0f;
     const auto pick = [](uint32_t type) { return type < std::size(kWeatherHaze) ? kWeatherHaze[type] : 1.0f; };
-    const float t = std::clamp(*CWeather::InterpolationValue, 0.0f, 1.0f);
+    const float blend = *CWeather::InterpolationValue;
+    const float t = std::isfinite(blend) ? std::clamp(blend, 0.0f, 1.0f) : 0.0f;
     return pick(*CWeather::OldWeatherType) * (1.0f - t) + pick(*CWeather::NewWeatherType) * t;
 }
 
@@ -109,94 +110,85 @@ static void TimecycleSky(D3DXVECTOR4& sky, D3DXVECTOR4& azimuth)
 
 // What the tables are drawn with besides kSSRRenderStates. The frame's first sky can be the water reflection's, drawn
 // with a clip plane and scissors: a table cut by them stayed dark until the next device reset redrew it.
-static constexpr struct { D3DRENDERSTATETYPE state; DWORD value; } kTableRenderStates[] =
+static constexpr RenderStateValue kTableRenderStates[] =
 {
     { D3DRS_SCISSORTESTENABLE,        FALSE },
     { D3DRS_CLIPPLANEENABLE,          0 },
+    { D3DRS_FILLMODE,                 D3DFILL_SOLID },
     { D3DRS_SRGBWRITEENABLE,          FALSE },
     { D3DRS_SEPARATEALPHABLENDENABLE, FALSE },
 };
+
+static bool SetSkySampler(IDirect3DDevice9* device, DWORD slot, DWORD filter = D3DTEXF_LINEAR)
+{
+    return SetSamplerStateBoth(device, slot, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP) &&
+        SetSamplerStateBoth(device, slot, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP) &&
+        SetSamplerStateBoth(device, slot, D3DSAMP_MAGFILTER, filter) &&
+        SetSamplerStateBoth(device, slot, D3DSAMP_MINFILTER, filter) &&
+        SetSamplerStateBoth(device, slot, D3DSAMP_MIPFILTER, D3DTEXF_NONE) &&
+        SetSamplerStateBoth(device, slot, D3DSAMP_SRGBTEXTURE, FALSE);
+}
 
 // Draws the tables the frame needs into their targets. Leaves the device as it found it.
 static bool DrawTables(IDirect3DDevice9* pDevice, float sunHeight, float haze)
 {
     auto& R = PostFxResources;
     ID3DXEffect* effect = R.SkyEffect;
-
-    SavedTargets targets(pDevice);
-    IDirect3DSurface9* oldTarget1 = nullptr;
-    pDevice->GetRenderTarget(1, &oldTarget1);
-    pDevice->SetRenderTarget(1, nullptr);
+    R.bSkySideUsed = false;
+    auto* real = RealDevice(pDevice);
     SavedFullscreenConstants constants(pDevice);
-    SavedEffectPassStates states(pDevice);
-    SavedSamplerRange<0, 2> samplers(pDevice);
-    if (!samplers.saved || !constants.saved)
-    {
-        pDevice->SetRenderTarget(1, oldTarget1);
-        SAFE_RELEASE(oldTarget1);
-        return false;
-    }
+    SavedSamplerRange<0, 3> samplers(pDevice);
     SavedVertexInput vertexInput(pDevice);
-    pDevice->SetDepthStencilSurface(nullptr);
-    // On the game's caching wrapper and on the device behind it: the wrapper leaves out a value it believes is set
-    auto real = RealDevice(pDevice);
-    auto setBoth = [&](D3DRENDERSTATETYPE state, DWORD value)
-    {
-        pDevice->SetRenderState(state, value);
-        if (real && real != pDevice)
-            real->SetRenderState(state, value);
-    };
-    DWORD savedTableStates[std::size(kTableRenderStates)] = {};
-    for (size_t i = 0; i < std::size(kTableRenderStates); ++i)
-    {
-        (real ? real : pDevice)->GetRenderState(kTableRenderStates[i].state, &savedTableStates[i]);
-        setBoth(kTableRenderStates[i].state, kTableRenderStates[i].value);
-    }
-    for (const auto& [state, value] : kSSRRenderStates)
-        setBoth(state, value);
-    pDevice->SetFVF(kScreenVertexFVF);
+    SavedShaders shaders(pDevice);
+    SavedFrameTargets targets(real);
+    // SkyAtmosphere.fx only selects shaders. Keep the render states on the
+    // runtime device for the entire sequence without changing the game cache.
+    AppliedRenderStates states(real, kSSRRenderStates);
+    AppliedRenderStates overrides(real, kTableRenderStates);
+    if (!samplers.saved || !constants.saved || !states || !overrides || !targets.DetachSecondary() ||
+        FAILED(pDevice->SetFVF(kScreenVertexFVF)) || !SetSkySampler(pDevice, 0) || !SetSkySampler(pDevice, 1))
+        return false;
 
     const D3DXVECTOR4 air(haze, kCameraHeight, kGroundAlbedo, kMieG);
-    effect->SetVector(effect->GetParameterByName(nullptr, "vec4Air"), &air);
     const float sunCos = std::sqrt(std::max(0.0f, 1.0f - sunHeight * sunHeight));
     const D3DXVECTOR4 sun(sunCos, 0.0f, sunHeight, 0.0f);
-    effect->SetVector(effect->GetParameterByName(nullptr, "vec3Sun"), &sun);
     D3DXVECTOR4 skyColour, azimuth;
     TimecycleSky(skyColour, azimuth);
-    effect->SetVector(effect->GetParameterByName(nullptr, "vec3SkyColour"), &skyColour);
-    effect->SetVector(effect->GetParameterByName(nullptr, "vec4Azimuth"), &azimuth);
     const D3DXVECTOR4 match(kPalette, kSunCeiling, kKnee, kCeiling);
-    effect->SetVector(effect->GetParameterByName(nullptr, "vec4Match"), &match);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fHorizonPalette"), R.bPbrSkyHorizonHue ? 1.0f : 0.0f);
+    if (FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4Air"), &air)) ||
+        FAILED(effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3Sun"), &sun.x, 3)) ||
+        FAILED(effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3SkyColour"), &skyColour.x, 3)) ||
+        FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4Azimuth"), &azimuth)) ||
+        FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4Match"), &match)) ||
+        FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fHorizonPalette"), R.bPbrSkyHorizonHue ? 1.0f : 0.0f)))
+        return false;
 
-    auto draw = [&](const char* technique, IDirect3DSurface9* target, float width, float height)
+    auto draw = [&](const char* technique, IDirect3DSurface9* target, UINT width, UINT height, bool cached = false)
     {
-        pDevice->SetRenderTarget(0, target);
-        D3DVIEWPORT9 viewport = { 0, 0, DWORD(width), DWORD(height), 0.0f, 1.0f };
-        pDevice->SetViewport(&viewport);
-        SavedShaders shaders(pDevice);
+        const D3DVIEWPORT9 viewport = { 0, 0, width, height, 0.0f, 1.0f };
         UINT passes = 0;
-        // By handle: the effect is large address aware, a name would be taken for one.
-        effect->SetTechnique(effect->GetTechniqueByName(technique));
-        effect->Begin(&passes, D3DXFX_DONOTSAVESTATE);
-        effect->BeginPass(0);
-        effect->CommitChanges();
-        // s0 the transmittance, s1 the multiple scattering; never the table being drawn.
-        SetTextureBoth(pDevice, 0, target == R.SkyTransmittanceSurf ? nullptr : R.SkyTransmittanceTex->mD3DTexture);
-        SetTextureBoth(pDevice, 1, target == R.SkyTransmittanceSurf || target == R.SkyMultiScatterSurf ? nullptr : R.SkyMultiScatterTex->mD3DTexture);
-        for (DWORD slot = 0; slot < 2; ++slot)
+        auto handle = effect->GetTechniqueByName(technique);
+        if (!handle || FAILED(real->SetRenderTarget(0, target)) || FAILED(real->SetViewport(&viewport)) ||
+            FAILED(effect->SetTechnique(handle)) || FAILED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
+            return false;
+        bool ok = passes && SUCCEEDED(effect->BeginPass(0));
+        if (ok)
         {
-            SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-            SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-            SetSamplerStateBoth(pDevice, slot, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-            SetSamplerStateBoth(pDevice, slot, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-            SetSamplerStateBoth(pDevice, slot, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-            SetSamplerStateBoth(pDevice, slot, D3DSAMP_SRGBTEXTURE, FALSE);
+            // Read only finished tables, never the active render target.
+            const bool transmittance = target == R.SkyTransmittanceSurf;
+            const bool scatter = target == R.SkyMultiScatterSurf;
+            ok = SUCCEEDED(effect->CommitChanges()) &&
+                SetTextureBoth(pDevice, 0, transmittance ? nullptr : R.SkyTransmittanceTex->mD3DTexture) &&
+                SetTextureBoth(pDevice, 1, transmittance || scatter ? nullptr : R.SkyMultiScatterTex->mD3DTexture) &&
+                SetTextureBoth(pDevice, 2, cached ? R.SkySideTex : nullptr);
+            if (ok)
+            {
+                BindEffectConstantsOnly(pDevice, effect);
+                ok = SUCCEEDED(ScreenQuad::Full(float(width), float(height)).Draw(pDevice));
+            }
+            if (FAILED(effect->EndPass())) ok = false;
         }
-        BindEffectConstantsOnly(pDevice, effect);
-        ScreenQuad::Full(width, height).Draw(pDevice);
-        effect->EndPass();
-        effect->End();
+        return SUCCEEDED(effect->End()) && ok;
     };
 
     static uint32_t tablesFrame = 0;
@@ -204,32 +196,61 @@ static bool DrawTables(IDirect3DDevice9* pDevice, float sunHeight, float haze)
     if (R.fSkyTablesHaze < 0.0f || std::abs(haze - R.fSkyTablesHaze) > kHazeRedraw * R.fSkyTablesHaze ||
         frame - tablesFrame >= kTablesRedrawFrames)
     {
-        draw("SkyTransmittance", R.SkyTransmittanceSurf, 256.0f, 64.0f);
-        draw("SkyMultiScatter", R.SkyMultiScatterSurf, 32.0f, 32.0f);
+        R.fSkyTablesHaze = -1.0f;
+        if (!draw("SkyTransmittance", R.SkyTransmittanceSurf, 256, 64) ||
+            !draw("SkyMultiScatter", R.SkyMultiScatterSurf, 32, 32)) return false;
         R.fSkyTablesHaze = haze;
         tablesFrame = frame;
     }
-    draw("SkyView", R.SkyViewSurf, 192.0f, 108.0f);
 
-    for (size_t i = 0; i < std::size(kTableRenderStates); ++i)
-        setBoth(kTableRenderStates[i].state, savedTableStates[i]);
-    pDevice->SetRenderTarget(1, oldTarget1);
-    SAFE_RELEASE(oldTarget1);
-    return true;
+    R.bSkySideUsed = R.SkySideSurf && SetSkySampler(pDevice, 2, D3DTEXF_POINT) &&
+        draw("SkySide", R.SkySideSurf, 1, R.SkyViewHeight) &&
+        draw("SkyViewCached", R.SkyViewSurf, R.SkyViewWidth, R.SkyViewHeight, true);
+    return R.bSkySideUsed || draw("SkyView", R.SkyViewSurf, R.SkyViewWidth, R.SkyViewHeight);
 }
 
-// What s10 held before the sky's draw, put back after it.
-static IDirect3DBaseTexture9* pSavedTexture = nullptr;
-static DWORD savedSamplerStates[6] = {};
-static constexpr D3DSAMPLERSTATETYPE kBoundStates[6] =
-    { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MAGFILTER, D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER, D3DSAMP_SRGBTEXTURE };
-static bool bBound = false;
+// The sky and fog keep their bindings across separate game draw hooks.
+struct SkyBinding
+{
+    DWORD slot;
+    IDirect3DBaseTexture9* previous = nullptr;
+    DWORD states[std::size(kSSRSamplerStates)]{};
+    bool bound = false;
 
-// The aerial perspective's SkyView on s14, from the fog pass to the end of the frame (AerialPerspectiveBind below)
+    void Restore(IDirect3DDevice9* device)
+    {
+        if (bound && device)
+        {
+            SetTextureBoth(device, slot, previous);
+            for (size_t i = 0; i < std::size(states); ++i)
+                SetSamplerStateBoth(device, slot, kSSRSamplerStates[i].state, states[i]);
+        }
+        bound = false;
+        SAFE_RELEASE(previous);
+    }
+
+    bool Bind(IDirect3DDevice9* device, IDirect3DTexture9* view)
+    {
+        if (bound || !view) return false;
+        auto* real = RealDevice(device);
+        for (size_t i = 0; i < std::size(states); ++i)
+            if (FAILED(real->GetSamplerState(slot, kSSRSamplerStates[i].state, &states[i]))) return false;
+        if (FAILED(real->GetTexture(slot, &previous))) return false;
+        bound = true;
+        if (SetTextureBoth(device, slot, view) && SetSkySampler(device, slot)) return true;
+        Restore(device);
+        return false;
+    }
+};
+
 constexpr DWORD kAerialStage = 14;
-static IDirect3DBaseTexture9* pAerialSavedTexture = nullptr;
-static DWORD aerialSavedStates[6] = {};
-static bool bAerialBound = false;
+static SkyBinding skyBinding{kSkyViewStage}, aerialBinding{kAerialStage};
+
+export void ReleaseSkyBindings()
+{
+    skyBinding.Restore(nullptr);
+    aerialBinding.Restore(nullptr);
+}
 
 static void SetStrength(IDirect3DDevice9* pDevice, float strength)
 {
@@ -244,7 +265,7 @@ static void SetStrength(IDirect3DDevice9* pDevice, float strength)
 export void PbrSkyBeforeDraw(IDirect3DDevice9* pDevice)
 {
     auto& R = PostFxResources;
-    bBound = false;
+    skyBinding.Restore(pDevice);
     if (!pDevice)
         return;
     auto skip = [&](const char* why) { R.szPbrSkyStatus = why; R.fPbrSkyLastStrength = 0.0f; SetStrength(pDevice, 0.0f); };
@@ -254,14 +275,15 @@ export void PbrSkyBeforeDraw(IDirect3DDevice9* pDevice)
         return skip("no effect");
     if (!bParamsRegistered)
         return skip("sky parameters not registered");
-    if (!R.SkyTransmittanceSurf || !R.SkyMultiScatterSurf || !R.SkyViewSurf)
+    if (!R.SkyTransmittanceSurf || !R.SkyMultiScatterSurf || !R.SkyViewSurf ||
+        !R.SkyTransmittanceTex || !R.SkyMultiScatterTex || !R.SkyViewTex)
         return skip("no tables");
 
     // The sky's SunDirection is y up; until the sky has been drawn once it reads zero.
     const auto& sunDirection = rage::grmShaderInfo::getShaderParamData(nSunDirectionIdx);
     const float length = std::sqrt(sunDirection[0] * sunDirection[0] + sunDirection[1] * sunDirection[1] + sunDirection[2] * sunDirection[2]);
-    if (length <= 0.0f)
-        return skip("SunDirection of the sky reads zero");
+    if (!std::isfinite(length) || length <= 0.0f)
+        return skip("invalid sky SunDirection");
     const float sunHeight = sunDirection[1] / length;
     const float strength = Smoothstep(kNightEnd, kNightStart, sunHeight);
     R.fPbrSkyLastSunHeight = sunHeight;
@@ -269,6 +291,7 @@ export void PbrSkyBeforeDraw(IDirect3DDevice9* pDevice)
         return skip("night, the timecycle's sky");
 
     const uint32_t frame = FrameHistory::Frame();
+    if (!frame) return skip("no camera scene");
     if (R.nSkyViewFrame != frame)
     {
         const float haze = WeatherHaze();
@@ -278,26 +301,17 @@ export void PbrSkyBeforeDraw(IDirect3DDevice9* pDevice)
             R.fSkyTablesHaze = -1.0f;
         R.fPbrSkyLastHaze = haze;
         // Never into SkyView while it is bound for the fog
-        if (bAerialBound)
-            SetTextureBoth(pDevice, kAerialStage, nullptr);
-        DrawTables(pDevice, sunHeight, haze);
-        if (bAerialBound)
+        const bool detached = !aerialBinding.bound || SetTextureBoth(pDevice, kAerialStage, nullptr);
+        const bool drawn = detached && DrawTables(pDevice, sunHeight, haze);
+        if (aerialBinding.bound)
             SetTextureBoth(pDevice, kAerialStage, R.SkyViewTex->mD3DTexture);
+        if (!drawn) return skip("sky table draw failed");
         R.nSkyViewFrame = frame;
     }
 
-    pDevice->GetTexture(kSkyViewStage, &pSavedTexture);
-    for (size_t i = 0; i < std::size(kBoundStates); ++i)
-        pDevice->GetSamplerState(kSkyViewStage, kBoundStates[i], &savedSamplerStates[i]);
-    SetTextureBoth(pDevice, kSkyViewStage, R.SkyViewTex->mD3DTexture);
-    SetSamplerStateBoth(pDevice, kSkyViewStage, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-    SetSamplerStateBoth(pDevice, kSkyViewStage, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-    SetSamplerStateBoth(pDevice, kSkyViewStage, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-    SetSamplerStateBoth(pDevice, kSkyViewStage, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-    SetSamplerStateBoth(pDevice, kSkyViewStage, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-    SetSamplerStateBoth(pDevice, kSkyViewStage, D3DSAMP_SRGBTEXTURE, FALSE);
+    if (!skyBinding.Bind(pDevice, R.SkyViewTex->mD3DTexture))
+        return skip("sky sampler unavailable");
     SetStrength(pDevice, strength);
-    bBound = true;
     ++R.nPbrSkyDraws;
     R.fPbrSkyLastStrength = strength;
     R.szPbrSkyStatus = "drawn";
@@ -306,16 +320,8 @@ export void PbrSkyBeforeDraw(IDirect3DDevice9* pDevice)
 // After it: the share back to 0, so a sky drawn any other way keeps the timecycle's, and s10 as it was.
 export void PbrSkyAfterDraw(IDirect3DDevice9* pDevice)
 {
-    if (!pDevice)
-        return;
-    SetStrength(pDevice, 0.0f);
-    if (!bBound)
-        return;
-    bBound = false;
-    SetTextureBoth(pDevice, kSkyViewStage, pSavedTexture);
-    for (size_t i = 0; i < std::size(kBoundStates); ++i)
-        SetSamplerStateBoth(pDevice, kSkyViewStage, kBoundStates[i], savedSamplerStates[i]);
-    SAFE_RELEASE(pSavedTexture);
+    if (pDevice) SetStrength(pDevice, 0.0f);
+    skyBinding.Restore(pDevice);
 }
 
 // For the volumetric clouds (volumetricclouds.ixx), so they take their light from the same air as the sky.
@@ -402,7 +408,7 @@ constexpr float kLog2e = 1.44269504f;
 export float AerialExtinction()
 {
     const auto& R = PostFxResources;
-    if (R.fAerialLastStrength <= 0.0f) return 0.0f;
+    if (!R.nAerialFrame || R.nAerialFrame != FrameHistory::Frame() || R.fAerialLastStrength <= 0.0f) return 0.0f;
     const int level = std::clamp(R.AerialPerspectiveLevel(), 1, int(std::size(kAerialScale)));
     const float rayleigh = 0.2126f * 0.005802f + 0.7152f * 0.013558f + 0.0722f * 0.0331f;
     return R.fAerialLastStrength * kAerialScale[level - 1] * (rayleigh + 0.004440f * R.fAerialLastHaze) / 1000.0f;
@@ -419,12 +425,14 @@ static void SetAerialConstants(IDirect3DDevice9* pDevice, const float (&values)[
 export void AerialPerspectiveBind(IDirect3DDevice9* pDevice)
 {
     auto& R = PostFxResources;
+    if (aerialBinding.bound) return;
+    R.nAerialFrame = 0;
     R.fAerialLastShare = R.fAerialLastStrength = 0.0f;
-    if (!pDevice || bAerialBound || !bParamsRegistered || !R.SkyViewTex)
+    if (!pDevice || !bParamsRegistered || !R.SkyViewTex)
         return;
     const float share = PbrSkyShare();
     const float units = PbrSkySunExposure() * rage::grmShaderInfo::getShaderParamData(nExposureIdx)[0];
-    if (share <= 0.0f || units <= 0.0f)
+    if (share <= 0.0f || !std::isfinite(units) || units <= 0.0f)
         return;
 
     // The sun seen from above in the world (z up): the sky's SunDirection is y up, (x, -z, y) in the world.
@@ -446,18 +454,9 @@ export void AerialPerspectiveBind(IDirect3DDevice9* pDevice)
         sunX, sunY, 0.0f, share,
     };
 
-    pDevice->GetTexture(kAerialStage, &pAerialSavedTexture);
-    for (size_t i = 0; i < std::size(kBoundStates); ++i)
-        pDevice->GetSamplerState(kAerialStage, kBoundStates[i], &aerialSavedStates[i]);
-    SetTextureBoth(pDevice, kAerialStage, R.SkyViewTex->mD3DTexture);
-    SetSamplerStateBoth(pDevice, kAerialStage, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-    SetSamplerStateBoth(pDevice, kAerialStage, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-    SetSamplerStateBoth(pDevice, kAerialStage, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-    SetSamplerStateBoth(pDevice, kAerialStage, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-    SetSamplerStateBoth(pDevice, kAerialStage, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-    SetSamplerStateBoth(pDevice, kAerialStage, D3DSAMP_SRGBTEXTURE, FALSE);
+    if (!aerialBinding.Bind(pDevice, R.SkyViewTex->mD3DTexture)) return;
     SetAerialConstants(pDevice, values);
-    bAerialBound = true;
+    R.nAerialFrame = FrameHistory::Frame();
     R.fAerialLastShare = share;
     R.fAerialLastStrength = strength;
     R.fAerialLastUnits = units;
@@ -467,13 +466,8 @@ export void AerialPerspectiveBind(IDirect3DDevice9* pDevice)
 // At the end of the frame: the fog back to the game's and s14 as it was.
 export void AerialPerspectiveEndFrame(IDirect3DDevice9* pDevice)
 {
-    if (!pDevice || !bAerialBound)
-        return;
-    bAerialBound = false;
+    if (!aerialBinding.bound) return;
     static const float none[12] = {};
-    SetAerialConstants(pDevice, none);
-    SetTextureBoth(pDevice, kAerialStage, pAerialSavedTexture);
-    for (size_t i = 0; i < std::size(kBoundStates); ++i)
-        SetSamplerStateBoth(pDevice, kAerialStage, kBoundStates[i], aerialSavedStates[i]);
-    SAFE_RELEASE(pAerialSavedTexture);
+    if (pDevice) SetAerialConstants(pDevice, none);
+    aerialBinding.Restore(pDevice);
 }

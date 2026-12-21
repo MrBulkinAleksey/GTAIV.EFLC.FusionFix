@@ -1,9 +1,10 @@
 // PBR sky (pbrsky.ixx): the colour of the clear sky from light scattered in an Earth-like atmosphere, after
-// Hillaire, "A Scalable and Production Ready Sky and Atmosphere Rendering Technique" (EGSR 2020). Three tables:
+// Hillaire, "A Scalable and Production Ready Sky and Atmosphere Rendering Technique" (EGSR 2020). Four tables:
 //  - SkyTransmittance (256 x 64): how much sunlight gets through the air from a height towards a direction;
 //  - SkyMultiScatter (32 x 32): the light scattered more than once, as seen from a height with the sun at an angle;
+//  - SkySide (1 x 108): the reference radiance at a right angle to the sun for each SkyView row;
 //  - SkyView (192 x 108): the sky seen from the camera, by the angle away from the sun's side and the elevation.
-// The first two change only with the air (its haze), the third with the sun every frame. gta_atmoscatt_clouds
+// The first two change only with the air (its haze), the last two with the sun every frame. gta_atmoscatt_clouds
 // (sky_pbr.patch) reads SkyView in place of the timecycle's gradient. The table keeps the timecycle's brightness at
 // every height: each direction is scaled by what the sky at the same height a right angle from the sun needs to take
 // the timecycle's colour there (SkyColor, plus the azimuth colours towards the horizon, as the dome's vertex shader
@@ -39,6 +40,7 @@ static const float3 kOzoneAbsorption = float3(0.650e-3, 1.881e-3, 0.085e-3);
 
 sampler2D TransmittanceTex : register(s0);
 sampler2D MultiScatterTex : register(s1);
+sampler2D SkySideTex : register(s2);
 
 float4 vec4Air;       // x haze (Mie) multiplier, y camera height in km, z ground albedo, w Mie phase g
 float3 vec3Sun;       // towards the sun in the tables' frame: (cos elevation, 0, sin elevation)
@@ -295,12 +297,20 @@ float3 TimecycleSky(float up)
     return vec3SkyColour + vec4Azimuth.xyz * (1.0 - saturate(up * vec4Azimuth.w));
 }
 
-float4 SkyView_PS(float2 uv : TEXCOORD0) : COLOR0
+// All azimuths at this elevation share the same reference ray.
+float3 SideRadiance(float up)
 {
-    const float3 dir = SkyViewDir(uv);
+    return SkyRadiance(float3(0.0, sqrt(saturate(1.0 - up * up)), up));
+}
+
+float4 SkySide_PS(float2 uv : TEXCOORD0) : COLOR0
+{
+    return float4(SideRadiance(SkyViewDir(uv).z), 1.0);
+}
+
+float4 MatchSky(float3 dir, float3 side)
+{
     const float3 sky = SkyRadiance(dir);
-    // The same height a right angle from the sun takes the timecycle's colour there; below the horizon, the horizon's.
-    const float3 side = SkyRadiance(float3(0.0, sqrt(saturate(1.0 - dir.z * dir.z)), dir.z));
     const float3 target = TimecycleSky(max(dir.z, 0.0));
     // The haze's glow about the sun, within some 20 degrees of it, most within 10: held at twice the timecycle's
     // there it was a dull beige smudge, at the timecycle's hue. There the ceiling rises towards vec4Match.y and the
@@ -317,6 +327,18 @@ float4 SkyView_PS(float2 uv : TEXCOORD0) : COLOR0
     const float knee = vec4Match.z, room = lerp(vec4Match.w, vec4Match.y, nearSun) - vec4Match.z;
     const float rolled = l <= knee ? l : knee + room * (1.0 - exp(-(l - knee) / room));
     return float4(matched * (rolled / max(l, 1e-7)), 1.0);
+}
+
+float4 SkyViewCached_PS(float2 uv : TEXCOORD0) : COLOR0
+{
+    return MatchSky(SkyViewDir(uv), tex2Dlod(SkySideTex, float4(0.5, uv.y, 0.0, 0.0)).rgb);
+}
+
+// Devices without a floating-point reference target use the original two rays.
+float4 SkyView_PS(float2 uv : TEXCOORD0) : COLOR0
+{
+    const float3 dir = SkyViewDir(uv);
+    return MatchSky(dir, SideRadiance(dir.z));
 }
 
 void FullscreenQuadVS(in float4 iPos : POSITION, in float2 iUV : TEXCOORD0,
@@ -350,5 +372,23 @@ technique SkyView
     {
         VertexShader = compile vs_3_0 FullscreenQuadVS();
         PixelShader = compile ps_3_0 SkyView_PS();
+    }
+}
+
+technique SkySide
+{
+    pass Side
+    {
+        VertexShader = compile vs_3_0 FullscreenQuadVS();
+        PixelShader = compile ps_3_0 SkySide_PS();
+    }
+}
+
+technique SkyViewCached
+{
+    pass View
+    {
+        VertexShader = compile vs_3_0 FullscreenQuadVS();
+        PixelShader = compile ps_3_0 SkyViewCached_PS();
     }
 }

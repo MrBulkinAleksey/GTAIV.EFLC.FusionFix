@@ -2737,18 +2737,20 @@ export namespace RageDirect3DDevice9
         return real ? real : wrapper;
     }
 
-    void SetTextureBoth(IDirect3DDevice9* device, DWORD stage, IDirect3DBaseTexture9* texture)
+    bool SetTextureBoth(IDirect3DDevice9* device, DWORD stage, IDirect3DBaseTexture9* texture)
     {
-        device->SetTexture(stage, texture);
+        const HRESULT result = device->SetTexture(stage, texture);
         if (auto real = RealDevice(device); real != device)
-            real->SetTexture(stage, texture);
+            return SUCCEEDED(real->SetTexture(stage, texture));
+        return SUCCEEDED(result);
     }
 
-    void SetSamplerStateBoth(IDirect3DDevice9* device, DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD value)
+    bool SetSamplerStateBoth(IDirect3DDevice9* device, DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD value)
     {
-        device->SetSamplerState(sampler, type, value);
+        const HRESULT result = device->SetSamplerState(sampler, type, value);
         if (auto real = RealDevice(device); real != device)
-            real->SetSamplerState(sampler, type, value);
+            return SUCCEEDED(real->SetSamplerState(sampler, type, value));
+        return SUCCEEDED(result);
     }
 }
 

@@ -840,6 +840,11 @@ public:
     IDirect3DSurface9* SkyTransmittanceSurf = nullptr;
     rage::grcRenderTargetPC* SkyMultiScatterTex = nullptr;
     IDirect3DSurface9* SkyMultiScatterSurf = nullptr;
+    static constexpr UINT SkyViewWidth = 192, SkyViewHeight = 108;
+    IDirect3DTexture9* SkySideTex = nullptr;
+    IDirect3DSurface9* SkySideSurf = nullptr;
+    bool bSkySideUsed = false;
+    uint32_t nAerialFrame = 0;
     rage::grcRenderTargetPC* SkyViewTex = nullptr;
     IDirect3DSurface9* SkyViewSurf = nullptr;
     float fSkyTablesHaze = -1.0f;   // the haze the first two tables were drawn for, < 0 not drawn
