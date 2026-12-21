@@ -3784,7 +3784,12 @@ TEST(scene_resolve_activity_matches_all_owner_footprints_including_halo)
             for (unsigned i = 0; i < 16; ++i)
             {
                 unsigned u = i % 4, v = i / 4;
-                CHECK(bool(mask & (1u << i)) == (x >= u && x <= u+2 && y >= v && y <= v+2));
+                const bool affected = x >= u && x <= u+2 && y >= v && y <= v+2;
+                CHECK(bool(mask & (1u << i)) == affected);
+                const unsigned expected = affected ? (1u << i) : 0u;
+                CHECK(DxrReflections::ResolveOwnerActivity(mask,u,v) == expected);
+                CHECK(DxrReflections::ResolveOwnerActivity(mask << 16u,u+4u,v+8u) == (expected << 16u));
+                CHECK(DxrReflections::ResolveOwnerActivity(mask | (mask << 16u),u,v) == (expected | (expected << 16u)));
             }
         }
 }

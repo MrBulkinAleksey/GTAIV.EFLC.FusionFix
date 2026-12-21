@@ -1,7 +1,12 @@
+bool HasFlashShadows()
+{
+    return flashWords != 0u && (flags & FlagLocalShadows) != 0u;
+}
+
 uint FlashWordMask(float3 relativePos, float distanceToEye, out uint cellBase)
 {
     cellBase = ~0u;
-    if (!flashWords || !(flags & FlagLocalShadows) || distanceToEye >= LightingRange(budgetPressure)) return 0u;
+    if (!HasFlashShadows() || distanceToEye >= LightingRange(budgetPressure)) return 0u;
     const LightIterator grid = BeginLights(EyePosition() + relativePos);
     if (!grid.inGrid) return flashWords;
     cellBase = grid.cellBase;
@@ -63,11 +68,15 @@ float3 FlashShadow(float3 relativePos, float distanceToEye, float3 n, float3 tin
 
 // Evaluate small ballistic spray clusters only in tiles covered by live impacts.
 // The same ray distance test clips drops against water, hulls and the shoreline.
-float4 WaterSpray(uint2 pixel, float limit)
+uint WaterSprayMask(uint2 pixel)
 {
-    if (!(passOptions.w & HasSpray)) return 0.0;
+    if (!(passOptions.w & HasSpray)) return 0u;
     uint2 tile = pixel*16u/renderSize;
-    uint mask = sprayTiles[tile.y*4u+(tile.x>>2u)][tile.x & 3u];
+    return sprayTiles[tile.y*4u+(tile.x>>2u)][tile.x & 3u];
+}
+
+float4 WaterSpray(uint2 pixel, float limit, uint mask)
+{
     if (!mask) return 0.0;
     bool ok;
     float3 ray = ViewRay(UnjitteredUV(float2(pixel)+0.5),ok);
@@ -210,6 +219,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     if (any(id.xy >= renderSize)) return;
     const int2 pixel = int2(id.xy);
     const float4 source = sceneColor[pixel];
+    const uint sprayMask = WaterSprayMask(id.xy);
     if (waterFlags)
     {
         const float4 guide = waterGuide[pixel];
@@ -218,23 +228,35 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             const float3 litWater = max(0.0, source.rgb + ResolveWater(id.xy,guide));
             float4 air = float4(0,0,0,1);
             float reach = 0.0;
-            if ((flags & FlagFog) || (passOptions.w & HasSpray)) reach = length(WaterRelative(id.xy,guide.z));
+            if ((flags & FlagFog) || sprayMask) reach = length(WaterRelative(id.xy,guide.z));
             if (flags & FlagFog) air = FogAt(id.xy,reach);
-            float4 spray = WaterSpray(id.xy,reach);
+            float4 spray = WaterSpray(id.xy,reach,sprayMask);
             litComposite[id.xy] = float4(lerp(litWater * air.a + air.rgb,spray.rgb,spray.a), source.a);
             return;
         }
     }
-    bool valid;
-    const float3 relativePos = RelativeWorldAt(pixel, valid);
-    const float depth = dot(worldToClip[3].xyz, relativePos);
     const bool gi = (flags & (FlagDiffuseGI | FlagEmissive)) != 0u;
     const uint2 home = id.xy / 2u;
     const bool historyOwner = gi && (flags & FlagLightingHistory) && all(id.xy == LightingPixel(home));
+    const uint activity = tiled ? ResolveOwnerActivity(resolveActivity,home.x,home.y) : (surface ? 0xffffffffu : 0u);
+    const bool mirrorTile = MirrorTile(id.xy);
+    const bool optics = mirrorTile || (passOptions.w & HasMedia);
+    // Empty neighbourhoods need no depth or world reconstruction unless
+    // an independent full-resolution effect can still modify this pixel.
+    [branch] if (!activity && !optics && !(flags & FlagFog) && !sprayMask &&
+        !(waterBounce.w > 0.0) && !HasFlashShadows())
+    {
+        if (historyOwner) previousLighting[home] = 0.0;
+        litComposite[id.xy] = source;
+        return;
+    }
+    bool valid;
+    const float3 relativePos = RelativeWorldAt(pixel, valid);
+    const float depth = dot(worldToClip[3].xyz, relativePos);
     float reach = valid ? length(relativePos) : 96.0;
     float3 front = source.rgb;
     bool optical = false;
-    [branch] if (passOptions.w & (HasMedia | HasMirrors))
+    [branch] if (optics)
     {
         float opticalReach = valid ? reach : farClip;
         float3 opticalDir = relativePos/max(0.01,opticalReach);
@@ -248,7 +270,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         {
             float3 mirrorLight;
             LayerGuide mirrorGuide;
-            optical = OpticalPrimary(id.xy,opticalDir,opticalReach,mirrorLight,mirrorGuide);
+            optical = OpticalPrimary(id.xy,mirrorTile,opticalDir,opticalReach,mirrorLight,mirrorGuide);
             if (optical)
             {
                 RayDesc camera;
@@ -266,7 +288,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     }
     float4 fog = float4(0,0,0,1);
     if (flags & FlagFog) fog = FogAt(id.xy,reach);
-    float4 spray = WaterSpray(id.xy,(valid || optical) ? reach : 50.0);
+    float4 spray = WaterSpray(id.xy,(valid || optical) ? reach : 50.0,sprayMask);
     const float rise = relativePos.z + waterBounce.z;
     const bool nearWater = waterBounce.w > 0.0 && reach < 24.0 && rise > 0.025 && rise < 2.4;
     if (optical || !valid || (!surface && !nearWater) || depth <= 0.01 || depth > 100.0)
@@ -274,8 +296,6 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         litComposite[id.xy] = float4(lerp(front * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
         return;
     }
-    const uint ownerBit = 1u << ((home.x & 3u) + 4u * (home.y & 3u));
-    const uint activity = tiled ? resolveActivity & (ownerBit | (ownerBit << 16u)) : 0xffffffffu;
     uint flashCell;
     const uint flashes = FlashWordMask(relativePos,reach,flashCell);
     // Flashes use full-resolution receivers even on empty half-res tiles.

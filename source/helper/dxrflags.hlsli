@@ -609,6 +609,14 @@ DXR_SHARED DXR_UINT ResolveOwners(DXR_UINT x, DXR_UINT y)
     return (columns * 0x1111u) & rows;
 }
 
+// Filter both halves with the same owner bit. A direct dispatch has
+// no activity mask and always evaluates the complete neighbourhood.
+DXR_SHARED DXR_UINT ResolveOwnerActivity(DXR_UINT mask, DXR_UINT cellX, DXR_UINT cellY)
+{
+    const DXR_UINT bit = (cellX & 3u) + 4u * (cellY & 3u);
+    return mask & (0x10001u << bit);
+}
+
 // SSR uses floor(extent/2), unlike the lighting grid. Clamp the
 // centre before adding a neighbour or offsetting into the shared tile.
 DXR_SHARED DXR_UINT SsrGuideAxis(DXR_UINT pixel, DXR_UINT extent)

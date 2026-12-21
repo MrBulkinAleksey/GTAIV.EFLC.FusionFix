@@ -152,18 +152,25 @@ float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
 
 #include "dxrlayers.hlsli"
 
+// Reject uncovered tiles before reconstructing the primary ray. Media
+// can still request a ray outside the projected mirror footprint.
+bool MirrorTile(uint2 pixel)
+{
+    if (!(passOptions.w & HasMirrors)) return false;
+    uint2 tile = min(uint2(63,35),pixel*uint2(64,36)/renderSize);
+    return (reflectorTiles[tile.y>>1u][(tile.y&1u)*2u+(tile.x>>5u)] & (1u<<(tile.x&31u))) != 0u;
+}
+
 // Exact polygon coverage in a short segment around the visible receiver.
 // The inset is excluded from all world masks, including its own bounce.
-bool ProbeInset(uint2 pixel, float3 direction, float reach, out RayDesc ray,
+bool ProbeInset(bool mirrorTile, float3 direction, float reach, out RayDesc ray,
     out float3 contact, out float3 normal, out float3 oldCentre, out float3 oldNormal, out uint owner, out bool tracked)
 {
     ray = (RayDesc)0;
     contact = normal = oldCentre = oldNormal = 0.0;
     owner = 0u;
     tracked = false;
-    if (!(passOptions.w & HasMirrors)) return false;
-    uint2 tile = min(uint2(63,35),pixel*uint2(64,36)/renderSize);
-    if (!(reflectorTiles[tile.y>>1u][(tile.y&1u)*2u+(tile.x>>5u)] & (1u<<(tile.x&31u)))) return false;
+    if (!mirrorTile) return false;
     RayDesc probe;
     probe.Origin = EyePosition();
     probe.Direction = direction;
@@ -245,7 +252,7 @@ float4 InsetHaze(RayDesc ray)
     return float4(lerp(sky,enclosed,interiorFactor),opacity);
 }
 
-bool OpticalPrimary(uint2 pixel, float3 direction, inout float reach, out float3 radiance, out LayerGuide guide)
+bool OpticalPrimary(uint2 pixel, bool mirrorTile, float3 direction, inout float reach, out float3 radiance, out LayerGuide guide)
 {
     guide = (LayerGuide)0;
     radiance = 0.0;
@@ -255,7 +262,7 @@ bool OpticalPrimary(uint2 pixel, float3 direction, inout float reach, out float3
     RayDesc ray;
     SurfaceHit endpoint = (SurfaceHit)0;
     bool resolved = false;
-    bool mirror = ProbeInset(pixel,direction,reach,ray,contact,normal,oldCentre,oldNormal,owner,tracked);
+    bool mirror = ProbeInset(mirrorTile,direction,reach,ray,contact,normal,oldCentre,oldNormal,owner,tracked);
     float3 through = 1.0, specular = 0.0;
     [branch] if ((passOptions.w & HasMedia) && reach > nearClip && all(isfinite(direction)) && dot(direction,direction)>0.5)
     {
