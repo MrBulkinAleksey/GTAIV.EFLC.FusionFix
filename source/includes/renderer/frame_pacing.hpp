@@ -20,6 +20,20 @@ namespace RenderScene
         return double(now - start) * 1000.0 / double(frequency);
     }
 
+    // The latency slot for the rendered frame can take most of the gap
+    // after the generated copy. Only wait out the balance, and never extend
+    // the pair past the preparation's continuity window on purpose.
+    inline double RemainingPresentationDelay(double targetMs, int64_t prepared, int64_t copied,
+        int64_t acquired, int64_t frequency)
+    {
+        if (!(targetMs > 0.0) || copied < prepared || acquired < copied ||
+            FrameExpired(prepared, acquired, frequency)) return 0.0;
+        const double left = targetMs - FrameIntervalMs(copied, acquired, frequency);
+        if (left <= 0.0) return 0.0;
+        const double budget = 250.0 - FrameIntervalMs(prepared, acquired, frequency);
+        return left < budget ? left : budget;
+    }
+
     // Hosts that supply elapsed milliseconds directly have the same
     // quarter-second continuity limit as the integer clock above.
     struct TemporalTiming

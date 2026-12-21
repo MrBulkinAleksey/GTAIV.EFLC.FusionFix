@@ -1737,28 +1737,37 @@ namespace
                     WaitLocal(copied, 2000);
                     cut = interruptPacing.load(std::memory_order_relaxed);
                 }
-                const auto shownAt = Now();
-                if (!cut && aim > 1.5)
+                const auto shownAt = FrameQpc();
+                if (RetireIfStale(job)) return;
+                // A latency wait or allocator stall already separates the two
+                // presents. Acquire first so the delay includes that time.
+                AcquireSlot();
+                if (RetireIfStale(job)) return;
+                const auto acquired = FrameQpc();
+                const auto frequency = Win32FrameClock::Frequency();
+                const double delay = RenderScene::RemainingPresentationDelay(aim,job.preparedAt,shownAt,acquired,frequency);
+                const auto elapsed = [&] { return Win32FrameClock::Milliseconds(FrameQpc() - acquired); };
+                if (!cut && delay > 1.5)
                 {
                     std::unique_lock lock(mutex);
-                    const auto remaining = aim - (Now() - shownAt);
+                    const auto remaining = delay - elapsed();
                     if (remaining > 1.5)
                         cut = changed.wait_for(lock, std::chrono::microseconds(static_cast<int64_t>((remaining - 1.0) * 1000.0)),
                             [&] { return interruptPacing.load(std::memory_order_relaxed); });
                 }
                 // Do not contend with Post for the mutex in the last millisecond.
-                while (!cut && Now() - shownAt < aim)
+                while (!cut && elapsed() < delay)
                 {
                     YieldProcessor();
                     cut = interruptPacing.load(std::memory_order_relaxed);
                 }
+                if (RetireIfStale(job)) return;
+                const auto submit = FrameQpc();
+                if (RenderScene::FrameExpired(job.preparedAt,submit,frequency)) cadence = {};
                 ++stats.generated;
                 stats.cut += cut;
-                stats.gapMs += Now() - shownAt;
+                stats.gapMs += Win32FrameClock::Milliseconds(submit - shownAt);
                 stats.aimMs += aim;
-                if (RetireIfStale(job)) return;
-                AcquireSlot();
-                if (RetireIfStale(job)) return;
                 Show(job, presentTexture, nullptr, 0, presentFence, job.presentValue);
             }
             else
@@ -1767,7 +1776,7 @@ namespace
             if (++stats.frames >= 300)
             {
                 auto& s = stats;
-                Log("Present over %u frames (%.2f ms each, sync interval %u): %u generated frames shown (%u expired), the rendered one %.2f ms after them "
+                Log("Present over %u frames (%.2f ms each, sync interval %u): %u generated frames shown (%u expired), CPU gap to rendered frame %.2f ms "
                     "(aimed at %.2f, %u cut short by the next frame); Present %.3f ms of the CPU on average (%.3f at most), "
                     "the latency wait %.3f ms", s.frames, frameMs, job.syncInterval, s.generated, s.expired, s.generated ? s.gapMs / s.generated : 0.0,
                     s.generated ? s.aimMs / s.generated : 0.0, s.cut, s.presentMs / (s.frames + s.generated), s.presentMax,
