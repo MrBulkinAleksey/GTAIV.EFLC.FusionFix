@@ -317,6 +317,21 @@ static_assert(DxrReflections::DisableSignWeights == RS::PerfDisable::SignWeights
 static_assert(DxrReflections::DisableLightingStores == RS::PerfDisable::LightingStores);
 static_assert(DxrReflections::DisableLightingTaps == RS::PerfDisable::LightingTaps);
 
+TEST(sharp_layer_eligibility_survives_signed_half_guide_encoding)
+{
+    for (unsigned code = 0; code < 255; ++code)
+    {
+        const float rough = float(code) / 255.f;
+        const bool eligible = code < 51;
+        CHECK(DxrReflections::SupportsSharpLayer(rough) == eligible);
+        for (float tag : {rough,-rough,-1.f-rough})
+        {
+            const float stored = std::abs(RS::DecodeHalf(RS::PackHalfUV(tag)));
+            CHECK(DxrReflections::SupportsSharpLayer(stored - std::floor(stored)) == eligible);
+        }
+    }
+}
+
 TEST(indirect_tiles_cover_the_list_without_padding_small_dispatches)
 {
     using namespace DxrReflections;

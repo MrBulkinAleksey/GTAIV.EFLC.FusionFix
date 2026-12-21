@@ -19,6 +19,14 @@ static DXR_SHARED const DXR_UINT MirrorSlots = 262144u;
 static DXR_SHARED const DXR_UINT EventCount = 86u;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
 
+// Only roughness bytes below 51 (0.2) can carry a separate sharp layer.
+// Test halfway between codes so the signed FP16 guide, including its
+// emission tag, always agrees with the original receiver byte.
+DXR_SHARED bool SupportsSharpLayer(float roughness)
+{
+    return roughness < 50.5f / 255.0f;
+}
+
 // A single row avoids dummy groups in every indirect pass. Larger lists
 // use the fixed pitch. In the single row case the Y term is always zero.
 static DXR_SHARED const DXR_UINT TileRowPitch = 256u;

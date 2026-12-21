@@ -1,6 +1,6 @@
-float3 SharpRadiance(uint2 coord)
+float3 SharpRadiance(uint2 coord, float roughness)
 {
-    if (!passOptions.x) return 0.0;
+    [branch] if (!passOptions.x || !SupportsSharpLayer(roughness)) return 0.0;
     uint word = mirrorLayer[coord];
     uint3 rgb = uint3(word, word >> 10u, word >> 20u) & 1023u;
     return UnpackCacheHdr(float3(rgb) / 1023.0);
@@ -11,9 +11,11 @@ float3 SharpRadiance(uint2 coord)
 void StoreFilledReflection(uint2 texel, float rough, float viewDepth, float2 normal, bool hit,
     float hitWeight, float hitSum, float3 sum, float3 sharpSum, bool dynamicTap, bool transientTap)
 {
-    if (rough >= 0.2) sum += sharpSum;
-    else if (passOptions.x && hit && any(sharpSum > 0.0))
+    if (!SupportsSharpLayer(rough)) sum += sharpSum;
+    else if (passOptions.x && hit)
     {
+        // Gather did not touch this hole. Write zero for a smooth hit
+        // without sharp neighbours so old highlights cannot leak through.
         uint3 packed = uint3(round(PackCacheHdr(sharpSum / hitWeight) * 1023.0));
         mirrorLayer[texel] = packed.x | (packed.y << 10) | (packed.z << 20);
     }
@@ -58,7 +60,8 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
         if (reflectionMotion[tap].w < 0.0) continue;
         const float4 value = outputReflection[tap];
         const float4 guide = reflectionGuide[tap];
-        if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(GuideRoughness(guide.w) - rough) > 0.12 || !all(isfinite(value))) continue;
+        const float tapRoughness = GuideRoughness(guide.w);
+        if (value.a <= 0.0 || abs(value.a - viewDepth) > tolerance || abs(tapRoughness - rough) > 0.12 || !all(isfinite(value))) continue;
         total += weight;
         if (weight > best)
         {
@@ -70,7 +73,7 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
             dynamicTap = dynamicTap || guide.w < 0.0;
             transientTap = transientTap || guide.w < -1.0;
             sum += value.rgb * weight;
-            if (GuideRoughness(guide.w) < 0.201) sharpSum += SharpRadiance(tap) * weight;
+            sharpSum += SharpRadiance(tap, tapRoughness) * weight;
             hitSum += guide.z * weight;
             hitWeight += weight;
         }
@@ -565,5 +568,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // Bound each sample before the game reprojects it. Ordinary surfaces
     // retain the SSR ceiling. Native stop lamps can exceed 20 in this buffer.
     const float ceiling = overlay && displacement.w == 0.0 ? clamp(displacement.y, 8.0, 32.0) : 8.0;
-    outputReflection[coord] = float4(min(sum / weight + SharpRadiance(coord), ceiling), depthC);
+    float3 sharp = 0.0;
+    [branch] if (guide.z > 0.0) sharp = SharpRadiance(coord, guide.w);
+    outputReflection[coord] = float4(min(sum / weight + sharp, ceiling), depthC);
 }

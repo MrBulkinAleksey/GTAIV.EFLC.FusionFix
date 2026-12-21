@@ -347,14 +347,13 @@ struct ReflectionJob
     uint options;
 };
 
-// Gather owns rejected pixels and holes. The shading lane owns all four
+// Gather owns rejected pixels and holes. The shading lane owns the
 // outputs of a live job, even when sorting moves it to another wave.
-void StoreTrace(uint2 pixel, float4 value, float4 guide, float4 motion, uint sharp)
+void StoreTrace(uint2 pixel, float4 value, float4 guide, float4 motion)
 {
     outputReflection[pixel] = value;
     reflectionGuide[pixel] = guide;
     reflectionMotion[pixel] = motion;
-    if (passOptions.x) mirrorLayer[pixel] = sharp;
 }
 
 // Keep the traced endpoint and receiver together across the lane reorder.
@@ -372,7 +371,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     const float viewDepth = dot(worldToClip[3].xyz, relativePos);
     if (!valid || !(viewDepth > 0.01 && viewDepth <= 65000.0))
     {
-        StoreTrace(id.xy,0.0,0.0,0.0,0u);
+        StoreTrace(id.xy,0.0,0.0,0.0);
         return;
     }
 
@@ -483,14 +482,14 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     // Use one deterministic centre sample on nearby mirror lobes. Retain
     // the adaptive checkerboard when the frame is already over budget.
     const bool paint = dist < 35.0 && vehicle;
-    const bool mirror = rough <= 0.055 || (paint && rough < 0.2);
+    const bool mirror = rough <= 0.055 || (paint && SupportsSharpLayer(rough));
     if (mirror && dist < 18.0 && budgetPressure < 0.5) skip = 0;
     if (!(qualityFlags & DisablePaintGlassSky) && paint && mirror && dist < 4.0) skip = 0;
     if (skip != 0)
     {
         // Negative w reserves this vector for Fill. Preserve the exact
         // roughness byte and the same half-float depth as traced neighbours.
-        StoreTrace(id.xy,0.0,0.0,float4(roughnessByte,viewDepth,0,-float(skip)),0u);
+        StoreTrace(id.xy,0.0,0.0,float4(roughnessByte,viewDepth,0,-float(skip)));
         return;
     }
 
@@ -610,7 +609,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     else
     {
         StoreTrace(id.xy,float4(0,0,0,viewDepth),
-            float4(PackOctNormal(shading),-1.0,PackGuideRoughness(rough,false,false)),0.0,0u);
+            float4(PackOctNormal(shading),-1.0,PackGuideRoughness(rough,false,false)),0.0);
     }
 }
 
@@ -766,8 +765,11 @@ void FinishReflection(ReflectionJob job)
                 !mappedHit || solid ? 1 : foreground ? 2 : remote > 0.0 ? 3 : 4, 0);
     }
 
+    // Fill and Filter read the sharp layer only for smooth positive hits.
+    if (passOptions.x && hitDist > 0.0 && SupportsSharpLayer(rough))
+        mirrorLayer[id] = sharpWord;
     StoreTrace(id,float4(radiance,viewDepth),
-        float4(PackOctNormal(shading),hitDist,PackGuideRoughness(rough,movingHit,dynamicEmission != 0u)),motion,sharpWord);
+        float4(PackOctNormal(shading),hitDist,PackGuideRoughness(rough,movingHit,dynamicEmission != 0u)),motion);
 }
 
 [numthreads(8,8,1)]
