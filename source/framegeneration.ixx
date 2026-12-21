@@ -1667,7 +1667,7 @@ export namespace FrameGeneration
         auto* device = RageDirect3DDevice9::GetRuntimeDevice();
         if (!device) return;
         const bool split = nPacing == 2 && Pending && !bSkipPresent && !bRetryAtEnd && !bEndOfFrameOnly &&
-            EvaluateInterval.Separates(Aim(0), Aim(1));
+            EvaluateInterval.CanSplitPair(fShowGeneratedAt, fDelay);
         if (split && Pending.Generated()) PresentWaiting(device, false);
         if (!bGpuRecording || f.discard || DeviceUnavailable()) return;
         f.evaluate = f.count;

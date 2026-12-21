@@ -748,18 +748,28 @@ TEST(frame_pacing_uses_the_edges_of_a_long_draw_free_exchange)
     CHECK(timeline.Fetch(2, read) && timeline.Fetch(3, read));
     CHECK(reads[2] == 1 && reads[3] == 1 && !timeline.Fetch(6, read));
     RS::DrawFreeInterval gap;
-    CHECK(!gap.Separates(0.2,0.7));
+    CHECK(!gap.CanSplitPair(0.2,0.5));
     CHECK(gap.Observe(ticks[0],ticks[2],ticks[3],ticks[5]));
-    CHECK(gap.Separates(0.2,0.7));
-    CHECK(!gap.Separates(0.7,0.9) && !gap.Separates(0.1,0.2));
-    CHECK(!gap.Separates(0.5,0.5));
+    CHECK(gap.CanSplitPair(0.2,0.5));
+    CHECK(!gap.CanSplitPair(0.7,0.2) && !gap.CanSplitPair(0.1,0.1));
+    CHECK(!gap.CanSplitPair(0.5,0.0));
     CHECK(!gap.Observe(10,9,12,15) && !gap.Observe(10,13,12,15));
     CHECK(!gap.Observe(10,11,16,15) && !gap.Observe(10,10,10,10));
-    CHECK(gap.Separates(0.2,0.7));
+    CHECK(gap.CanSplitPair(0.2,0.5));
     CHECK(gap.Observe(0,49,51,100));
-    CHECK(gap.Separates(0.2,0.7));
+    CHECK(gap.CanSplitPair(0.2,0.5));
     for (int i = 0; i < 4; ++i) CHECK(gap.Observe(0,49,51,100));
-    CHECK(!gap.Separates(0.2,0.7));
+    CHECK(!gap.CanSplitPair(0.2,0.5));
+}
+
+TEST(frame_pacing_keeps_the_requested_gap_when_the_rendered_draw_is_clipped)
+{
+    RS::DrawFreeInterval gap;
+    CHECK(gap.Observe(0,75,95,100));
+    // The draw predictor caps 0.8 + 0.5 at 0.98. This exchange covers
+    // the clipped distance, but only 40% of the requested delay.
+    CHECK(!gap.CanSplitPair(0.8,0.5));
+    CHECK(gap.CanSplitPair(0.8,0.18));
 }
 
 TEST(frame_pacing_includes_late_pairs_without_spreading_flip_cost_over_draws)

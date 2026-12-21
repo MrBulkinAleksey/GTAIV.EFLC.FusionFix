@@ -69,11 +69,13 @@ namespace RenderScene
 
         // Use opposite edges only if they are the closer choices for
         // the two targets and the gap covers the normal early tolerance.
-        bool Separates(double generated, double rendered) const
+        // Clipping the draw prediction near frame end must not shorten
+        // the delay that starts at the actual generated Present.
+        bool CanSplitPair(double generated, double delay) const
         {
             const double middle = (begin + end) * 0.5;
-            return generated < rendered && generated <= middle && middle <= rendered &&
-                end - begin >= (rendered - generated) * 0.8;
+            return delay > 0.0 && generated <= middle && middle <= generated + delay &&
+                end - begin >= delay * 0.8;
         }
     };
 
