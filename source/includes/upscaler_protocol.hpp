@@ -220,6 +220,8 @@ namespace UpscalerProtocol
         constexpr uint32_t OmitWorldReflections = 1u << 14; // reflection outputs, SSR and environment
         constexpr uint32_t OmitPreFog = 1u << 15;
         constexpr uint32_t OmitMaterial = 1u << 16;
+        // Older v40 hosts require a reactive handle even for DLSS without DXR.
+        constexpr uint32_t OptionalReactive = 1u << 17;
         constexpr uint32_t RayTracingScene = RayTracingSceneDebug | RayTracingReflections;
         constexpr uint32_t RayTargets = RayTracingReflections | RayTracingDiffuse | RayTracingWater |
             OmitWorldReflections | OmitPreFog | OmitMaterial;
@@ -234,6 +236,18 @@ namespace UpscalerProtocol
                 (effects & RenderScene::ReflectionFlags::Reflections ? 0u : OmitWorldReflections) |
                 (guides.preFog ? 0u : OmitPreFog) | (guides.material ? 0u : OmitMaterial);
         }
+    }
+
+    constexpr bool MayOmitReactive(Backend backend, uint32_t flags)
+    {
+        return backend == Backend::DLSS && (flags & ConfigureFlags::OptionalReactive) &&
+            !(flags & ConfigureFlags::RayTracingReflections);
+    }
+
+    constexpr bool IsOptionalTexture(Texture texture, Backend backend, uint32_t flags)
+    {
+        return IsFrameGenerationTexture(texture) || IsRayTracingTexture(texture) ||
+            (texture == Texture::Reactive && MayOmitReactive(backend, flags));
     }
 
 #pragma pack(push, 8)

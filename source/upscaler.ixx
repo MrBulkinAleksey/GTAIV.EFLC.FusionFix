@@ -959,9 +959,8 @@ namespace
             for (size_t i = 0; i < images.size(); ++i)
             {
                 auto handle = reinterpret_cast<HANDLE>(shared.TextureHandles[i]);
-                // Without frame generation or ray tracing their optional textures don't exist
                 const auto tex = static_cast<Protocol::Texture>(i);
-                if (!handle && (Protocol::IsFrameGenerationTexture(tex) || Protocol::IsRayTracingTexture(tex)))
+                if (!handle && Protocol::IsOptionalTexture(tex, shared.ConfigureBackend, shared.Flags))
                     continue;
                 const auto iw = Protocol::TextureDimension(tex,w,ow);
                 const auto ih = Protocol::TextureDimension(tex,h,oh);
@@ -1504,9 +1503,8 @@ namespace
             for (size_t i = 0; i < images.size(); ++i)
             {
                 auto handle = reinterpret_cast<HANDLE>(shared.TextureHandles[i]);
-                // Without frame generation or ray tracing their optional textures don't exist
                 const auto tex = static_cast<Protocol::Texture>(i);
-                if (!handle && (Protocol::IsFrameGenerationTexture(tex) || Protocol::IsRayTracingTexture(tex)))
+                if (!handle && Protocol::IsOptionalTexture(tex, shared.ConfigureBackend, shared.Flags))
                     continue;
                 ok = ok && handle && SUCCEEDED(device->OpenSharedHandle(handle, IID_PPV_ARGS(&images[i]))) && images[i];
                 if (!ok) break;
@@ -2564,6 +2562,8 @@ export namespace Upscaler
 
         auto backendId = static_cast<uint32_t>(backend);
         uint32_t flags = frame.EnhancedInputs ? Protocol::ConfigureFlags::EnhancedInputs : 0u;
+        if (backend == Backend::DLSS)
+            flags |= Protocol::ConfigureFlags::OptionalReactive;
         if (frame.DynamicResolution && backend == Backend::FSR)
             flags |= Protocol::ConfigureFlags::DynamicResolution;
         const auto publishScene = publishRayTracingScene.load();
@@ -2646,7 +2646,9 @@ export namespace Upscaler
         inputs[static_cast<size_t>(Protocol::Texture::Color)] = frame.Color;
         inputs[static_cast<size_t>(Protocol::Texture::Depth)] = frame.Depth;
         inputs[static_cast<size_t>(Protocol::Texture::Motion)] = frame.Motion;
-        inputs[static_cast<size_t>(Protocol::Texture::Reactive)] = frame.Reactive;
+        constexpr auto reactiveIndex = static_cast<size_t>(Protocol::Texture::Reactive);
+        if (helper.shared->TextureSizes[reactiveIndex])
+            inputs[reactiveIndex] = frame.Reactive;
         const bool rtActive = wantRt && (helper.shared->Flags & Protocol::ConfigureFlags::RayTracingReflections);
         if (rtActive && helper.shared->TextureSizes[static_cast<size_t>(Protocol::Texture::RtEnvironment)])
             inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)] = frame.RtEnvironment;
@@ -2687,7 +2689,7 @@ export namespace Upscaler
         auto& shared = *helper.shared;
         shared.WaitValue = inputValue;
         shared.SignalValue = outputValue;
-        shared.HasReactive = frame.Reactive != nullptr;
+        shared.HasReactive = inputs[reactiveIndex] != nullptr;
         std::memcpy(shared.Environment, frame.EnvironmentView, sizeof(shared.Environment));
         if (!inputs[static_cast<size_t>(Protocol::Texture::RtEnvironment)]) shared.Environment[3] = 0.f;
         shared.HasRtMaterial = inputs[static_cast<size_t>(Protocol::Texture::RtMaterial)] != nullptr;

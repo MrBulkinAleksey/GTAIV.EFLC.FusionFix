@@ -604,6 +604,23 @@ TEST(shared_texture_dimensions_distinguish_dynamic_inputs_and_display_outputs)
         CHECK(TextureDimension(texture,799,1080) == 1080);
 }
 
+TEST(reactive_handle_requires_host_opt_in_and_dlss_without_ray_targets_to_be_optional)
+{
+    using T = UpscalerProtocol::Texture;
+    using B = UpscalerProtocol::Backend;
+    using UpscalerProtocol::IsOptionalTexture;
+    namespace C = UpscalerProtocol::ConfigureFlags;
+    constexpr auto flags = C::OptionalReactive | C::EnhancedInputs | C::FrameGeneration;
+    CHECK(IsOptionalTexture(T::Reactive, B::DLSS, flags));
+    CHECK(IsOptionalTexture(T::Reactive, B::DLSS, flags | C::RayTracingSceneDebug));
+    CHECK(!IsOptionalTexture(T::Reactive, B::DLSS, flags & ~C::OptionalReactive));
+    CHECK(!IsOptionalTexture(T::Reactive, B::DLSS, flags | C::RayTracingReflections));
+    CHECK(!IsOptionalTexture(T::Reactive, B::FSR, flags));
+    CHECK(!IsOptionalTexture(T::Reactive, B::Native, flags));
+    for (auto texture : {T::Color, T::Depth, T::Motion, T::Output})
+        CHECK(!IsOptionalTexture(texture, B::DLSS, flags));
+}
+
 TEST(shared_ray_targets_reserve_only_enabled_consumers_across_visibility_changes)
 {
     namespace C = UpscalerProtocol::ConfigureFlags;

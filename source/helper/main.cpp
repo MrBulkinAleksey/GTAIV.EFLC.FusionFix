@@ -2222,7 +2222,8 @@ namespace
             if (!device.CreateTexture(T::Color, maxWidth, maxHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, false) ||
                 !device.CreateTexture(T::Depth, maxWidth, maxHeight, DXGI_FORMAT_R32_FLOAT, false) ||
                 !device.CreateTexture(T::Motion, maxWidth, maxHeight, DXGI_FORMAT_R16G16_FLOAT, false) ||
-                !device.CreateTexture(T::Reactive, maxWidth, maxHeight, DXGI_FORMAT_R16_FLOAT, false) ||
+                (!Protocol::MayOmitReactive(shared.ConfigureBackend, flags) &&
+                    !device.CreateTexture(T::Reactive, maxWidth, maxHeight, DXGI_FORMAT_R16_FLOAT, false)) ||
                 !device.CreateTexture(T::Output, outputWidth, outputHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ||
                 (!device.wine && !device.CreateSharedFences()))
             {
@@ -2494,6 +2495,7 @@ namespace
                 }
             }
 
+            using T = Protocol::Texture;
             FrameParams frame;
             frame.width = dynamicResolution ? shared.RenderWidth : width;
             frame.height = dynamicResolution ? shared.RenderHeight : height;
@@ -2515,10 +2517,9 @@ namespace
             frame.frameTimeMs = shared.FrameTimeMs;
             frame.sharpness = shared.Sharpness;
             frame.reset = shared.Reset != 0;
-            frame.reactive = shared.HasReactive != 0;
+            frame.reactive = shared.HasReactive != 0 && device.Texture(T::Reactive);
             frame.frameId = shared.FrameId;
 
-            using T = Protocol::Texture;
             const auto* rtFrame = renderer.Frame();
             const bool runDxr = !rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingReflections) != 0 &&
                 rtFrame && renderer.Ready() &&
@@ -2539,7 +2540,7 @@ namespace
             shared.Progress = Protocol::EvaluateStage::Lighting;
             const auto reflectionsStart = GetTickCount64();
             // Specular stays readable through reflection motion refinement.
-            // PrepareInputs binds the transparency SRV even on a frame without a mask.
+            // PrepareInputs keeps any allocated transparency SRV bound between frames.
             // Async fog can replace cmd between these two transitions.
             const auto transitionFrame = [&](bool toUse)
             {
