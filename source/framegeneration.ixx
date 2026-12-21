@@ -78,6 +78,7 @@ namespace
     // next frame. The frame generation's sharpening of the shown frames is then left to the post processing.
     // HelperPresent 1: AMD's frame generation swap chain generates and paces the frames instead (FrameGenerationDelay
     // unused); 2: the helper's own pacing above.
+    bool bLocalPresentation = false;  // local AA, including native DXR
     bool bHelperPresent = false;
     bool bAmdPacing = false;
     bool bHelperPresentBroken = false;  // the game's Present did not come through the device
@@ -1035,7 +1036,7 @@ namespace
     {
         static auto pref = FusionFixSettings.GetRef("PREF_FRAME_GENERATION");
         auto previous = mode;
-        bool on = pref && pref->get() != 0 && Upscaler::IsFrameGenerationAvailable() && !IsDlssIvLoaded();
+        bool on = !bLocalPresentation && pref && pref->get() != 0 && Upscaler::IsFrameGenerationAvailable() && !IsDlssIvLoaded();
         mode = !on ? Mode::Off : (GetDebugView() & DebugView::ShowGenerated) ? Mode::ShowGenerated : Mode::On;
         if (mode != previous)
         {
@@ -1099,7 +1100,7 @@ namespace
     // HelperPresent: the presentation is set up
     bool IsHelperPresenting()
     {
-        return bHelperPresent && !bHelperPresentBroken && bGameWindowed && Upscaler::IsPresentReady();
+        return !bLocalPresentation && bHelperPresent && !bHelperPresentBroken && bGameWindowed && Upscaler::IsPresentReady();
     }
 
     // HelperPresent: the finished frame copied for the helper, which presents it, with generate the generated frame before
@@ -1225,7 +1226,7 @@ namespace
         static bool wasHelper = false;
         if (!wasHelper && IsHelperPresenting()) ResetPacing();
         // The helper presents the frames, and generates them: the game neither keeps nor presents any
-        if (bHelperPresent && !bHelperPresentBroken)
+        if (!bLocalPresentation && bHelperPresent && !bHelperPresentBroken)
         {
             // Frames of the game's own presentation still waiting are stale once the helper presents; while it does not
             // (Wine, exclusive fullscreen, before it is set up) they go below, as without HelperPresent
@@ -1456,6 +1457,15 @@ export namespace FrameGeneration
         Upscaler::DiscardFramePreparation();
         bHudLessCaptured = false;
         bSharpenDeferred = false;
+    }
+
+    // A previous helper window can remain valid until its copies retire.
+    // Stop posting immediately when the scene no longer uses an upscaler.
+    void SetLocalPresentation(bool local)
+    {
+        if (bLocalPresentation == local) return;
+        bLocalPresentation = local;
+        UpdateMode();
     }
 
     // Evaluate prepares the frame generation

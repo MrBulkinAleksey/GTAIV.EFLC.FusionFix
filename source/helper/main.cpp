@@ -2315,6 +2315,7 @@ namespace
                 {
                     renderer.Release(Log,renderer.SceneFence() ? device.ReportVideoMemory() : 0);
                     gameScene.Reset();
+                    capturedEpoch = 0;
                     rayTracingFailed = false;
                 }
                 else if (!(flags & Protocol::ConfigureFlags::RayTracingReflections))
@@ -2324,6 +2325,16 @@ namespace
             const auto releaseDone = GetTickCount64();
             Log("Configure teardown %llu ms (presentation %llu, queues %llu, contexts and textures %llu, DXR %llu)",
                 releaseDone-stopStart,presentDone-stopStart,queuesDone-presentDone,contextsDone-queuesDone,releaseDone-contextsDone);
+            if (shared.ConfigureBackend == Protocol::Backend::None)
+            {
+                display.Stop();
+                device.asyncGeneration = false;
+                dxrStartup = DxrStartup::Ready;
+                logFirstDxrEvaluate = false;
+                connection.Message("Local rendering, released helper targets and contexts");
+                device.ReportVideoMemory();
+                return true;
+            }
             outputWidth = shared.OutputWidth ? shared.OutputWidth : width;
             outputHeight = shared.OutputHeight ? shared.OutputHeight : height;
             // Dynamic resolution is FSR's: the inputs and the contexts are made for the largest render size and each

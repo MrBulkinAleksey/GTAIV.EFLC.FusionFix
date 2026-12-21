@@ -744,6 +744,14 @@ public:
         const bool local = mode == Mode::Off || mode == Mode::TAA;
         NativeRayTracing = camera.Valid && local && !RenderScale::IsActive() && Upscaler::IsAvailable(Upscaler::Backend::Native) &&
             Upscaler::RayTracingRequested && Upscaler::RayTracingRequested();
+        // Preserve the configuration through menus, loading and a pending
+        // render-scale reset. Only retire it for a deliberate local mode.
+        if (camera.Valid && (!local || !RenderScale::IsActive()) &&
+            !(CMenuManager::m_MenuActive && *CMenuManager::m_MenuActive))
+        {
+            FrameGeneration::SetLocalPresentation(local);
+            if (local && !NativeRayTracing) Upscaler::ReleaseConfiguration();
+        }
         if ((!camera.Valid || (local && !NativeRayTracing)) && PublishedRT)
             ClearRayTracing();
         BeginCapture();

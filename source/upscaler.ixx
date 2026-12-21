@@ -2200,6 +2200,46 @@ namespace
         return true;
     }
 
+    // After collecting the last request, retire the game side of either
+    // a configuration change or a switch to local rendering. Never wait
+    // on the render thread for the remaining GPU copies.
+    bool PrepareConfiguration()
+    {
+        if (!bridge->CopiesComplete()) return false;
+        bridge->ReleaseImports();
+        if (dxvkBridge.deviceLost) return false;
+        fenceValue = presentedValue = 0;
+        preparedFrameId = generatedFrameId = generatedValue = 0;
+        presentWindow = nullptr;
+        hideSent = presentFailed = lastPrepared = false;
+        firstEvaluation = firstDxrPending = false;
+        rtGlassCopySubmitted = rtCopySubmitted = false;
+        configureFailed = true;
+        auto& shared = *helper.shared;
+        for (auto& handle : shared.TextureHandles) handle = 0;
+        shared.InputFenceHandle = shared.OutputFenceHandle = shared.PresentFenceHandle = 0;
+        shared.ChildWindow = 0;
+        return true;
+    }
+
+    void PostConfiguration()
+    {
+        auto& shared = *helper.shared;
+        configuredBackend = static_cast<uint32_t>(shared.ConfigureBackend);
+        configuredMaxWidth = shared.MaxWidth;
+        configuredMaxHeight = shared.MaxHeight;
+        configuredOutputWidth = shared.OutputWidth;
+        configuredOutputHeight = shared.OutputHeight;
+        configuredPreset = shared.DLSSPreset;
+        configuredFlags = shared.Flags;
+        configuredWindow = reinterpret_cast<HWND>(shared.PresentWindow);
+        if (shared.ConfigureBackend != Protocol::Backend::None && bridge->PrepareGameFence(shared, helper.process))
+            shared.Flags |= Protocol::ConfigureFlags::GameFence;
+        configureStart = GetTickCount64();
+        configuring = true;
+        helper.Post(Protocol::Command::Configure);
+    }
+
     // A timed-out request retains exclusive use of the shared packet until acknowledged or retired.
     void PollConfiguration()
     {
@@ -2240,6 +2280,14 @@ namespace
             if (configuredFlags & Protocol::ConfigureFlags::RayTracingReflections) dxrRetry.Failed(GetTickCount64());
             Log("Configure failed: %s", shared.Message);
             ScheduleRetry();
+            return;
+        }
+        if (!configuredBackend)
+        {
+            configureFailed = generationFailed = false;
+            retryConfigureAt = 0;
+            dxrRetry = {};
+            Log("Local rendering, helper resources released in %llu ms", GetTickCount64() - configureStart);
             return;
         }
         const auto flags = configuredFlags;
@@ -2464,6 +2512,24 @@ export namespace Upscaler
         }
     }
 
+    // A valid scene switched to local AA with no native DXR. Keep the
+    // process and adapter capabilities available for the next selection.
+    void ReleaseConfiguration()
+    {
+        if (state != State::Ready || !configuredBackend || configuring || draining || IsDxvkDeviceLost()) return;
+        // The last Evaluate may still own a GPU wait. Keep its bounded
+        // response and process-exit handling even when AA is switched off.
+        if (!CollectPending() || !PrepareConfiguration()) return;
+        if (auto publish = publishRayTracingScene.load()) publish(Generation(), false);
+        auto& shared = *helper.shared;
+        shared.ConfigureBackend = Protocol::Backend::None;
+        shared.Width = shared.Height = shared.MaxWidth = shared.MaxHeight = 0;
+        shared.OutputWidth = shared.OutputHeight = shared.DLSSPreset = 0;
+        shared.Flags = 0;
+        shared.PresentWindow = 0;
+        PostConfiguration();
+    }
+
     // Render thread: upscales Frame.Color into Frame.Output, false leaves Output untouched
     bool Evaluate(Backend backend, const Frame& frame)
     {
@@ -2516,44 +2582,16 @@ export namespace Upscaler
         // change of it (or the backend, output, preset, flags) configures again; the render size itself varies per frame.
         auto maxWidth = (flags & Protocol::ConfigureFlags::DynamicResolution) && frame.MaxWidth >= frame.Width ? frame.MaxWidth : frame.Width;
         auto maxHeight = (flags & Protocol::ConfigureFlags::DynamicResolution) && frame.MaxHeight >= frame.Height ? frame.MaxHeight : frame.Height;
-        if (retryConfigureAt && GetTickCount64() >= retryConfigureAt)
-        {
-            retryConfigureAt = 0;
-            configuredBackend = 0;
-        }
-        bool reconfigure = configuredBackend != backendId || configuredMaxWidth != maxWidth || configuredMaxHeight != maxHeight ||
+        const bool retry = retryConfigureAt && GetTickCount64() >= retryConfigureAt;
+        const bool reconfigure = retry || configuredBackend != backendId || configuredMaxWidth != maxWidth || configuredMaxHeight != maxHeight ||
             configuredOutputWidth != outputWidth || configuredOutputHeight != outputHeight ||
             (backend == Backend::DLSS && configuredPreset != frame.DLSSPreset) || configuredFlags != flags ||
             ((flags & Protocol::ConfigureFlags::HelperPresent) && configuredWindow != frame.PresentWindow);
         if (reconfigure)
         {
-            // Leave this frame to temporal AA while the previous queue submissions finish.
-            if (!bridge->CopiesComplete())
-                return false;
-            bridge->ReleaseImports();
-            if (IsDxvkDeviceLost()) return false;
-            fenceValue = 0;
-            // A generated frame not taken yet went with the shared textures
-            generatedValue = 0;
-            // The helper hides its window without the presentation, or shows it again with its first frame
-            presentWindow = nullptr;
-            hideSent = false;
-            presentFailed = false;
-            presentedValue = 0;
-            configuredBackend = backendId;
-            configuredMaxWidth = maxWidth;
-            configuredMaxHeight = maxHeight;
-            configuredOutputWidth = outputWidth;
-            configuredOutputHeight = outputHeight;
-            configuredPreset = frame.DLSSPreset;
-            configuredFlags = flags;
-            configuredWindow = frame.PresentWindow;
-            generatedFrameId = 0;
-            lastPrepared = false;
-            configureFailed = true;
-
+            if (!PrepareConfiguration()) return false;
+            retryConfigureAt = 0;
             auto& shared = *helper.shared;
-            for (auto& handle : shared.TextureHandles) handle = 0;
             shared.ConfigureBackend = static_cast<Protocol::Backend>(backendId);
             shared.Width = frame.Width;
             shared.Height = frame.Height;
@@ -2563,15 +2601,8 @@ export namespace Upscaler
             shared.OutputHeight = outputHeight;
             shared.DLSSPreset = frame.DLSSPreset;
             shared.Flags = flags;
-            shared.InputFenceHandle = shared.OutputFenceHandle = 0;
             shared.PresentWindow = reinterpret_cast<uint64_t>(frame.PresentWindow);
-            shared.ChildWindow = 0;
-            shared.PresentFenceHandle = 0;
-            if (bridge->PrepareGameFence(shared, helper.process))
-                shared.Flags |= Protocol::ConfigureFlags::GameFence;
-            configureStart = GetTickCount64();
-            configuring = true;
-            helper.Post(Protocol::Command::Configure);
+            PostConfiguration();
             return false;
         }
         else if (configureFailed)

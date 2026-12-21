@@ -41,7 +41,7 @@
 
 namespace UpscalerProtocol
 {
-    constexpr uint32_t Version = 38;
+    constexpr uint32_t Version = 39;
 
     constexpr bool NeedsGenerationReset(uint64_t previous, uint64_t current, bool cut)
     {
@@ -73,7 +73,7 @@ namespace UpscalerProtocol
 
     enum class Backend : uint32_t
     {
-        None,
+        None, // Configure with zero flags and dimensions to release resources while keeping the helper available
         DLSS,
         FSR,
         Native, // DXR at scene resolution without an upscaler SDK
