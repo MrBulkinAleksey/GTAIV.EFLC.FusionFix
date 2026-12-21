@@ -651,15 +651,10 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     for (DWORD slot = 0; slot < 11; ++slot)
     {
         if (!(slots & (1u << slot))) continue;
-        const DWORD address = slot == 1 || slot == 2 ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP;
-        const DWORD filter = slot != 0 && slot != 3 && slot != 8 && slot != 9 ? D3DTEXF_LINEAR : D3DTEXF_POINT;
-        if (!SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSU, address) ||
-            !SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSV, address) ||
-            (slot == 2 && !SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSW, address)) ||
-            !SetSamplerStateBoth(pDevice, slot, D3DSAMP_MAGFILTER, filter) ||
-            !SetSamplerStateBoth(pDevice, slot, D3DSAMP_MINFILTER, filter) ||
-            !SetSamplerStateBoth(pDevice, slot, D3DSAMP_MIPFILTER, slot == 1 ? D3DTEXF_LINEAR : D3DTEXF_NONE) ||
-            !SetSamplerStateBoth(pDevice, slot, D3DSAMP_SRGBTEXTURE, FALSE))
+        const auto address = slot == 1 || slot == 2 ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP;
+        const auto filter = slot != 0 && slot != 3 && slot != 8 && slot != 9 ? D3DTEXF_LINEAR : D3DTEXF_POINT;
+        if (!SetDataSamplerStates(pDevice, slot, filter, address, slot == 1 ? D3DTEXF_LINEAR : D3DTEXF_NONE) ||
+            (slot == 2 && !SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSW, address)))
             return fail("cloud sampler setup failed");
     }
 

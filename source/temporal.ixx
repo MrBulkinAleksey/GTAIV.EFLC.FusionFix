@@ -1237,17 +1237,6 @@ public:
         bool DetachSecondary() { return saved && draw.targets.DetachSecondary(); }
     };
 
-    static bool BindSampler(IDirect3DDevice9* device, DWORD sampler, IDirect3DBaseTexture9* texture, D3DTEXTUREFILTERTYPE filter)
-    {
-        return SUCCEEDED(device->SetTexture(sampler, texture)) &&
-            SUCCEEDED(device->SetSamplerState(sampler, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP)) &&
-            SUCCEEDED(device->SetSamplerState(sampler, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP)) &&
-            SUCCEEDED(device->SetSamplerState(sampler, D3DSAMP_MINFILTER, filter)) &&
-            SUCCEEDED(device->SetSamplerState(sampler, D3DSAMP_MAGFILTER, filter)) &&
-            SUCCEEDED(device->SetSamplerState(sampler, D3DSAMP_MIPFILTER, D3DTEXF_NONE)) &&
-            SUCCEEDED(device->SetSamplerState(sampler, D3DSAMP_SRGBTEXTURE, FALSE));
-    }
-
     static bool DrawFullscreen(IDirect3DDevice9* device, float width, float height)
     {
         return SUCCEEDED(device->SetVertexShader(nullptr)) && SUCCEEDED(device->SetFVF(kScreenVertexFVF)) &&
@@ -1318,7 +1307,7 @@ public:
         if (pass.history && (!history.emplace(device, historyWrites) || FAILED(device->SetRenderTarget(1, pass.history))))
             return false;
         for (const auto& input : inputs)
-            if (!BindSampler(device, input.sampler, input.texture, input.filter)) return false;
+            if (!PostFxPass::BindDataSampler(device, input.sampler, input.texture, input.filter)) return false;
         if (FAILED(device->SetPixelShader(pass.shader)) ||
             (pass.registers && FAILED(device->SetPixelShaderConstantF(First, pass.constants, pass.registers))))
             return false;
@@ -1443,7 +1432,7 @@ public:
             return false;
         const bool ready = SetFullscreenStates(device, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN) &&
             SUCCEEDED(device->SetRenderState(D3DRS_COLORWRITEENABLE1, 0x0F)) &&
-            BindSampler(device, 0, depthRT->mD3DTexture, D3DTEXF_POINT) &&
+            PostFxPass::BindDataSampler(device, 0, depthRT->mD3DTexture, D3DTEXF_POINT) &&
             SUCCEEDED(device->SetPixelShaderConstantF(0, constants, 7));
         const auto draw = [&](IDirect3DPixelShader9* shader)
         {
@@ -1515,7 +1504,7 @@ public:
         const RECT rect = { 0, 0, BoneTexels, rows };
         const POINT origin = { 0, 0 };
         const HRESULT uploaded = device->UpdateSurface(BoneUpload, &rect, BoneRT.Surface(), &origin);
-        return SUCCEEDED(uploaded) && BindSampler(device, D3DVERTEXTEXTURESAMPLER0, BoneRT.Texture(), D3DTEXF_POINT);
+        return SUCCEEDED(uploaded) && PostFxPass::BindDataSampler(device, D3DVERTEXTEXTURESAMPLER0, BoneRT.Texture(), D3DTEXF_POINT);
     }
 
     // Rigid draws and the head proxy leave c64 and above untouched.

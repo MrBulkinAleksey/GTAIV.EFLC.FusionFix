@@ -450,13 +450,7 @@ namespace PostFxPass
             {
                 const auto& input = inputs[i];
                 const DWORD slot = First + i;
-                ok = SetTextureBoth(device, slot, input.texture) &&
-                    SetSamplerStateBoth(device, slot, D3DSAMP_ADDRESSU, input.address) &&
-                    SetSamplerStateBoth(device, slot, D3DSAMP_ADDRESSV, input.address) &&
-                    SetSamplerStateBoth(device, slot, D3DSAMP_MAGFILTER, input.filter) &&
-                    SetSamplerStateBoth(device, slot, D3DSAMP_MINFILTER, input.filter) &&
-                    SetSamplerStateBoth(device, slot, D3DSAMP_MIPFILTER, input.mip) &&
-                    SetSamplerStateBoth(device, slot, D3DSAMP_SRGBTEXTURE, FALSE);
+                ok = BindDataSampler(device, slot, input.texture, input.filter, input.address, input.mip);
             }
             ok = ok && BindEffectConstantsOnly(device, effect) && SUCCEEDED(quad.Draw(device));
             if (FAILED(effect->EndPass())) ok = false;

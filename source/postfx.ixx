@@ -2941,7 +2941,7 @@ public:
         // s9 is read by no game shader, and the car glass takes it over right after lighting.
         if (R.bContactValid && R.ContactResult)
         {
-            BindSampler(pDevice, 9, R.ContactResult, D3DTEXF_POINT);
+            BindDataSampler(pDevice, 9, R.ContactResult, D3DTEXF_POINT);
             R.bContactBound = true;
         }
         else if (R.bContactBound)
@@ -2996,7 +2996,7 @@ public:
             R.bGlintsDone = false;
             if (R.mSpecularRT && R.mSpecularRT->mD3DTexture)
             {
-                BindSampler(pDevice, 13, R.mSpecularRT->mD3DTexture, D3DTEXF_POINT);
+                BindDataSampler(pDevice, 13, R.mSpecularRT->mD3DTexture, D3DTEXF_POINT);
                 R.bSpecularBound = true;
             }
         }
@@ -3129,23 +3129,18 @@ public:
         // s10 is the game's StippleTexture, which the final post fx pass reads as its colour LUT.
         if (R.mMaterialIdRT && R.mMaterialIdRT->mD3DTexture)
         {
-            BindSampler(pDevice, 11, R.mMaterialIdRT->mD3DTexture, D3DTEXF_POINT);
+            BindDataSampler(pDevice, 11, R.mMaterialIdRT->mD3DTexture, D3DTEXF_POINT);
             R.bMaterialIdBound = true;
         }
 
         // Indirect light, black while there is none; unbound after lighting.
-        BindSampler(pDevice, 8, R.GIResult ? static_cast<IDirect3DBaseTexture9*>(R.GIResult) : R.TransparentTex(), D3DTEXF_LINEAR);
+        BindDataSampler(pDevice, 8, R.GIResult ? static_cast<IDirect3DBaseTexture9*>(R.GIResult) : R.TransparentTex(), D3DTEXF_LINEAR);
         R.bGIBound = true;
 
         IDirect3DBaseTexture9* tex = R.SSRResult ? R.SSRResult : R.TransparentTex();
-        SetTextureBoth(pDevice, 3, tex);
+        BindDataSampler(pDevice, 3, tex, D3DTEXF_LINEAR);
         if (SSRTrace::Active())
             SSRTrace::Line("bind for lighting: s3 %s, ssr valid this frame %d", SSRTrace::TextureName(tex).c_str(), int(R.bSSRValidThisFrame));
-        pDevice->SetSamplerState(3, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-        pDevice->SetSamplerState(3, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-        pDevice->SetSamplerState(3, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-        pDevice->SetSamplerState(3, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-        pDevice->SetSamplerState(3, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
     }
 
     // Runs as the first command of the lighting phase's list (OnBuildRenderList), before the
@@ -3162,16 +3157,6 @@ public:
             ProfilerMark(pDevice, kProfLighting, true);
             BindLightingInputs(pDevice);
         }
-    }
-
-    static void BindSampler(IDirect3DDevice9* pDevice, DWORD slot, IDirect3DBaseTexture9* tex, DWORD filter)
-    {
-        SetTextureBoth(pDevice, slot, tex);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MAGFILTER, filter);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MINFILTER, filter);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
     }
 
     // c204 for the car glass (vehicle_glass_reflections_wet.patch): from the driver's seat in first person the glass
@@ -3218,7 +3203,7 @@ public:
             { previous.JitterPixels[0] / previous.Width, previous.JitterPixels[1] / previous.Height, R.fRTGlassBlend, previous.Near }
         };
         SetStorefrontReflectionConstants(device, kStorefrontReflectionRegister, &constants[0][0], 5);
-        BindSampler(device, kStorefrontReflectionSampler, R.RayStorefrontTexture(), D3DTEXF_POINT);
+        BindDataSampler(device, kStorefrontReflectionSampler, R.RayStorefrontTexture(), D3DTEXF_POINT);
         R.bRTGlassBound = true;
     }
 
@@ -3313,9 +3298,9 @@ public:
 
         if (ok)
         {
-            BindSampler(pDevice, 9, R.GlassParamsTex, D3DTEXF_POINT);
-            BindSampler(pDevice, 11, R.PreAlphaDepthCopyRT->mD3DTexture, D3DTEXF_POINT);
-            BindSampler(pDevice, 13, R.SSRHistoryTex->mD3DTexture, D3DTEXF_LINEAR);
+            BindDataSampler(pDevice, 9, R.GlassParamsTex, D3DTEXF_POINT);
+            BindDataSampler(pDevice, 11, R.PreAlphaDepthCopyRT->mD3DTexture, D3DTEXF_POINT);
+            BindDataSampler(pDevice, 13, R.SSRHistoryTex->mD3DTexture, D3DTEXF_LINEAR);
             R.bGlassBound = true;
         }
         else

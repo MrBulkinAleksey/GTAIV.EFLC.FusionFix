@@ -153,6 +153,25 @@ namespace PostFxPass
     };
     export constexpr DWORD kSSRSamplerSlots = 11;
 
+    // These passes read linear light or numeric data. Keep the wrapper and
+    // runtime in agreement even after another pass changed the device directly.
+    export bool SetDataSamplerStates(IDirect3DDevice9* device, DWORD slot, D3DTEXTUREFILTERTYPE filter,
+        D3DTEXTUREADDRESS address = D3DTADDRESS_CLAMP, D3DTEXTUREFILTERTYPE mip = D3DTEXF_NONE)
+    {
+        return SetSamplerStateBoth(device, slot, D3DSAMP_ADDRESSU, address) &&
+            SetSamplerStateBoth(device, slot, D3DSAMP_ADDRESSV, address) &&
+            SetSamplerStateBoth(device, slot, D3DSAMP_MINFILTER, filter) &&
+            SetSamplerStateBoth(device, slot, D3DSAMP_MAGFILTER, filter) &&
+            SetSamplerStateBoth(device, slot, D3DSAMP_MIPFILTER, mip) &&
+            SetSamplerStateBoth(device, slot, D3DSAMP_SRGBTEXTURE, FALSE);
+    }
+
+    export bool BindDataSampler(IDirect3DDevice9* device, DWORD slot, IDirect3DBaseTexture9* texture,
+        D3DTEXTUREFILTERTYPE filter, D3DTEXTUREADDRESS address = D3DTADDRESS_CLAMP, D3DTEXTUREFILTERTYPE mip = D3DTEXF_NONE)
+    {
+        return SetTextureBoth(device, slot, texture) && SetDataSamplerStates(device, slot, filter, address, mip);
+    }
+
     // Snapshot only the samplers a pass reads. D3DX may change their
     // state, so restore the runtime values through both device interfaces.
     export template<DWORD First, DWORD Count>

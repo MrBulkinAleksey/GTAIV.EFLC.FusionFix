@@ -108,16 +108,6 @@ static void TimecycleSky(D3DXVECTOR4& sky, D3DXVECTOR4& azimuth)
                           0.5f * (west[2] + east[2]) * strength, azimuthHeight);
 }
 
-static bool SetSkySampler(IDirect3DDevice9* device, DWORD slot, DWORD filter = D3DTEXF_LINEAR)
-{
-    return SetSamplerStateBoth(device, slot, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP) &&
-        SetSamplerStateBoth(device, slot, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP) &&
-        SetSamplerStateBoth(device, slot, D3DSAMP_MAGFILTER, filter) &&
-        SetSamplerStateBoth(device, slot, D3DSAMP_MINFILTER, filter) &&
-        SetSamplerStateBoth(device, slot, D3DSAMP_MIPFILTER, D3DTEXF_NONE) &&
-        SetSamplerStateBoth(device, slot, D3DSAMP_SRGBTEXTURE, FALSE);
-}
-
 // Draws the tables the frame needs into their targets. Leaves the device as it found it.
 static bool DrawTables(IDirect3DDevice9* pDevice, float sunHeight, float haze)
 {
@@ -134,7 +124,8 @@ static bool DrawTables(IDirect3DDevice9* pDevice, float sunHeight, float haze)
     // runtime device for the entire sequence without changing the game cache.
     AppliedRenderStates states(real, kSSRRenderStates);
     if (!vertexInput || !samplers.saved || !shaders.saved || !constants.saved || !states || !targets.DetachSecondary() ||
-        FAILED(pDevice->SetFVF(kScreenVertexFVF)) || !SetSkySampler(pDevice, 0) || !SetSkySampler(pDevice, 1))
+        FAILED(pDevice->SetFVF(kScreenVertexFVF)) || !SetDataSamplerStates(pDevice, 0, D3DTEXF_LINEAR) ||
+        !SetDataSamplerStates(pDevice, 1, D3DTEXF_LINEAR))
         return false;
 
     const D3DXVECTOR4 air(haze, kCameraHeight, kGroundAlbedo, kMieG);
@@ -191,7 +182,7 @@ static bool DrawTables(IDirect3DDevice9* pDevice, float sunHeight, float haze)
         tablesFrame = frame;
     }
 
-    R.bSkySideUsed = R.SkySideSurf && SetSkySampler(pDevice, 2, D3DTEXF_POINT) &&
+    R.bSkySideUsed = R.SkySideSurf && SetDataSamplerStates(pDevice, 2, D3DTEXF_POINT) &&
         draw("SkySide", R.SkySideSurf, 1, R.SkyViewHeight) &&
         draw("SkyViewCached", R.SkyViewSurf, R.SkyViewWidth, R.SkyViewHeight, true);
     return R.bSkySideUsed || draw("SkyView", R.SkyViewSurf, R.SkyViewWidth, R.SkyViewHeight);
@@ -225,7 +216,7 @@ struct SkyBinding
             if (FAILED(real->GetSamplerState(slot, kSSRSamplerStates[i].state, &states[i]))) return false;
         if (FAILED(real->GetTexture(slot, &previous))) return false;
         bound = true;
-        if (SetTextureBoth(device, slot, view) && SetSkySampler(device, slot)) return true;
+        if (BindDataSampler(device, slot, view, D3DTEXF_LINEAR)) return true;
         Restore(device);
         return false;
     }
