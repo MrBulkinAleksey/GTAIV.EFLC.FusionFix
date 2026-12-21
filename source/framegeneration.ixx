@@ -45,7 +45,7 @@ import inireload;
 //   the rendered frame, which waits in PresentRT, both inside the game's scene, the back buffer left as it was found.
 //   Without it the game presents the generated frame in place of its own, which the GPU waits for before it goes on, and
 //   the rendered frame goes from a draw call FrameGenerationDelay into the next frame. A frame that ends before its
-//   waiting frames went presents them first.
+//   waiting frames went presents only the waiting rendered image.
 // - Sharpening (CAS) is left out of the post processing and drawn over the frames as they are shown, the rendered and
 //   the generated one, with the HUD left as it is (SharpenShownFrame in sharpening.ixx). Sharpened before the generation,
 //   the shadow under a moving car went along with the ground in the generated frames and was shown twice.
@@ -164,12 +164,9 @@ namespace
     RenderScene::PresentationCadence Cadence;
     DWORD RenderThread = 0;
 
-    // The rendered frame waiting in PresentRT for its Present, after the generated one went
-    bool bPending = false;
-    // Deferred: the generated frame waiting for the helper and its Present, before the rendered one, and the game's
-    // Present that is left out
-    bool bPendingGenerated = false;
-    bool bGeneratedTaken = false;           // copied out of the helper into GeneratedRT
+    // PresentRT holds the real frame until it has been shown. Only a
+    // deferred pair starts with an outstanding helper texture.
+    RenderScene::PendingPresentation Pending;
     bool bSkipPresent = false;
     bool bDeferredFlow = false;             // the waiting frames came from the deferred flow
     int64_t pendingSince = 0; // the original pair's timestamp, even during a late retry
@@ -185,7 +182,7 @@ namespace
                      : "Generated frames: shown by the game's Present at the frame's end, the rendered one inside the next frame");
     }
     bool bInPresent = false;
-    bool bRetryAtEnd = false;       // leave the pair intact until the last draw has finished
+    bool bRetryAtEnd = false;       // retry the real image after the final draw
     bool bEndOfFrameOnly = false;   // the runtime refused a Present inside the game's scene
     bool bBackBufferDrawn = false;  // the post processing of this frame began: the back buffer has the frame from then on
     RenderScene::PresentationWindow PendingWindow;
@@ -205,7 +202,7 @@ namespace
     // Statistics of the pacing, logged every few seconds
     struct PacingStats
     {
-        uint32_t frames = 0, late = 0;
+        uint32_t pairs = 0, late = 0, singles = 0, lateSingles = 0;
         double frameMs = 0.0, gapMs = 0.0, gapMin = 1e9, gapMax = 0.0, delayMs = 0.0;
 
         int64_t lastRendered = 0;
@@ -213,6 +210,20 @@ namespace
         double reverseMs = 0.0, reversePeak = 0.0;
 
         void Add(LARGE_INTEGER rendered, bool wasLate)
+        {
+            if (GeneratedAt.QuadPart)
+                AddPair(rendered, wasLate);
+            else
+            {
+                ++singles;
+                lateSingles += wasLate;
+            }
+            if (pairs + singles >= 300) Report();
+            lastRendered = GeneratedAt.QuadPart ? rendered.QuadPart : 0;
+            lastFrame = PendingFrame;
+        }
+
+        void AddPair(LARGE_INTEGER rendered, bool wasLate)
         {
             const double gap = Ms(GeneratedAt, rendered);
             const double delay = Win32FrameClock::Milliseconds(PendingWindow.target - GeneratedAt.QuadPart);
@@ -228,22 +239,22 @@ namespace
                     reversePeak = std::max(reversePeak, reverse);
                 }
             }
-            ++frames;
+            ++pairs;
             late += wasLate;
             frameMs += Cadence.milliseconds;
             gapMs += gap;
             delayMs += delay;
             gapMin = std::min(gapMin, gap);
             gapMax = std::max(gapMax, gap);
-            if (frames >= 300) Report();
-            lastRendered = rendered.QuadPart;
-            lastFrame = PendingFrame;
         }
 
         void Report()
         {
-            Log("Pacing over %u frames: frame %.2f ms, rendered frame %.2f ms after the generated one (%.2f..%.2f, aimed at %.2f), %u late",
-                frames, frameMs / frames, gapMs / frames, gapMin, gapMax, delayMs / frames, late);
+            if (pairs)
+                Log("Pacing over %u pairs: frame %.2f ms, rendered frame %.2f ms after the generated one (%.2f..%.2f, aimed at %.2f), %u late",
+                    pairs, frameMs / pairs, gapMs / pairs, gapMin, gapMax, delayMs / pairs, late);
+            if (singles)
+                Log("Rendered alone in %u waiting frames (%u at frame end)", singles, lateSingles);
             if (reverseSamples)
                 Log("Deferred rendered to generated Present: %.2f ms (peak %.2f, %u measured)",
                     reverseMs / reverseSamples, reversePeak, reverseSamples);
@@ -542,8 +553,9 @@ namespace
         for (auto& f : GpuFrames) f.issued = false;
         if (bGpuRecording) GpuFrames[GpuSlot].discard = true;
         DrawsThisFrame = 0;
-        bPending = bPendingGenerated = bRetryAtEnd = bSkipPresent = false;
-        bGeneratedTaken = bDeferredFlow = false;
+        Pending = {};
+        bRetryAtEnd = bSkipPresent = false;
+        bDeferredFlow = false;
         comparison.Reset();
         Upscaler::ResetGenerationHistory();
     }
@@ -595,7 +607,7 @@ namespace
         const bool releasePresent = !keepPresent && PresentRT;
         const bool releaseHud = mode == Mode::Off && HudLessRT;
         if (!releasePresent && !releaseHud && !GeneratedRT && !SavedRT && !SmallRT && !SmallMemory && !comparisonFailedAt) return;
-        if (bPending || bPendingGenerated || DeviceUnavailable()) return;
+        if (Pending || DeviceUnavailable()) return;
 
         bool changed = SavedRT != nullptr;
         SAFE_RELEASE(SavedRT);
@@ -613,7 +625,8 @@ namespace
     void ReleaseTargets(bool deviceReset = false)
     {
         // Device reset can run on the main thread. The render thread owns interpolation history.
-        bPending = bPendingGenerated = bRetryAtEnd = bSkipPresent = false;
+        Pending = {};
+        bRetryAtEnd = bSkipPresent = false;
         if (deviceReset) resetAfterDeviceLoss = true;
         else ResetPacing();
         ReleaseGpuTiming(deviceReset);
@@ -725,7 +738,6 @@ namespace
 
     void PresentFrame(IDirect3DDevice9* device, bool late);
 
-    // A late pair shares one render-target snapshot and one timing interval.
     void PresentWaiting(IDirect3DDevice9* device, bool late)
     {
         auto start = Upscaler::TimingStart();
@@ -756,8 +768,8 @@ namespace
 
     PresentOutcome PresentImage(IDirect3DDevice9* device, IDirect3DSurface9*& backBuffer, bool late, bool generated, bool keep)
     {
-        // The first Present of a late pair can block beyond its deadline.
-        if (late && !generated && RenderScene::FrameExpired(pendingSince, Now().QuadPart, Win32FrameClock::Frequency()))
+        // Saving the current scene can stall before a late fill.
+        if (late && RenderScene::FrameExpired(pendingSince, Now().QuadPart, Win32FrameClock::Frequency()))
             return PresentOutcome::Expired;
         const auto& mask = bMaskInGenerated ? GeneratedRT : (HudLessFrame == PendingFrame ? HudLessRT : PresentRT);
         if (!FillFrameBuffer(device, backBuffer, generated, bPendingSharpen, mask, PendingPaperWhite))
@@ -833,7 +845,7 @@ namespace
             GeneratedAt = presentedAt;
             SchedulePresent(presentedAt, fDelay);
         }
-        else if ((nDebug & Debug::PacingLog) && GeneratedAt.QuadPart)
+        else if (nDebug & Debug::PacingLog)
             Stats.Add(presentedAt, late);
         return PresentOutcome::Shown;
     }
@@ -851,12 +863,9 @@ namespace
             return PresentOutcome::RetryAtEnd;
         }
 
-        const auto outcome = RenderScene::PresentPending(late, bPendingGenerated, bPending, [&](bool generated) {
-            return PresentImage(device, backBuffer, late, generated, keep);
-        });
+        const auto outcome = PresentImage(device, backBuffer, late, Pending.Generated(), keep);
 
-        // Also restore after a failed second fill, a refused Present or a
-        // timeout. The last successful flip determines the current surface.
+        // A refused Present or a timeout still needs the original scene.
         const bool restored = !keep || (backBuffer && CopySurface(device, SavedRT, backBuffer));
         const bool rebound = targets.Restore(bound ? backBuffer : nullptr);
         if (!restored || !rebound)
@@ -881,20 +890,24 @@ namespace
     void PresentFrame(IDirect3DDevice9* device, bool late)
     {
         if (ExpirePair(pendingSince)) return;
-        if (bPendingGenerated && !bGeneratedTaken)
+        if (late && Pending.SkipGenerated())
         {
-            // A retry uses the same copy. TakeGenerated consumes the fence value.
+            // The real frame is already in PresentRT. No generated copy,
+            // second flip or history reset for a missed interpolation slot.
+            Upscaler::DropGenerated();
+            FusionFix::bFrameGenerationPresenting = false;
+        }
+        if (Pending.Generated())
+        {
             const auto result = Upscaler::TakeGenerated(GeneratedRT.texture, pendingSince, false);
-            bGeneratedTaken = result == Upscaler::GeneratedResult::Copied;
-            if (!bGeneratedTaken && AbortLostFrame()) return;
+            if (result != Upscaler::GeneratedResult::Copied && AbortLostFrame()) return;
             if (ExpirePair(pendingSince)) return;
-            if (!bGeneratedTaken)
+            if (result != Upscaler::GeneratedResult::Copied)
             {
                 if (result == Upscaler::GeneratedResult::Failed)
                     LogOnce(9, "A generated frame could not be taken from the helper: the rendered frame goes alone");
-                bPendingGenerated = false;
-                GeneratedAt = {};
-                if (!bPending) return;
+                Pending.SkipGenerated();
+                FusionFix::bFrameGenerationPresenting = false;
             }
         }
 
@@ -905,9 +918,13 @@ namespace
         else LogOnce(0, "The back buffer is not available");
         SAFE_RELEASE(backBuffer);
 
+        Pending.Finish(outcome);
         if (outcome == PresentOutcome::Shown) return;
         if (!late && outcome == PresentOutcome::RetryAtEnd)
+        {
+            if (!GeneratedAt.QuadPart) FusionFix::bFrameGenerationPresenting = false;
             bRetryAtEnd = true;
+        }
         else
         {
             // Never replace another rendered frame with an interpolation
@@ -941,7 +958,7 @@ namespace
         if (GetCurrentThreadId() != RenderThread || bInPresent) return;
         // The hooks remain installed after a switch to helper presentation.
         if (mode != Mode::On || bPresentedByHelper || bEndOfFrameOnly) return;
-        if (!Cadence.last && !bPending) return;
+        if (!Cadence.last && !Pending) return;
         ++DrawsThisFrame;
         // The targets and the queries go at the Reset
         if (DeviceUnavailable())
@@ -952,14 +969,8 @@ namespace
 
         // Wait until the hook has consumed the game's Present. If a
         // proxy bypasses it, the rendered image may already be visible.
-        if (bSkipPresent || bRetryAtEnd) return;
-        if (bPendingGenerated)
-        {
-            if (IsDue(0))
-                PresentWaiting(device, false);
-            return;
-        }
-        if (bPending && IsDue(1))
+        if (bSkipPresent || bRetryAtEnd || !Pending) return;
+        if (IsDue(Pending.Generated() ? 0 : 1))
             PresentWaiting(device, false);
     }
 
@@ -1336,7 +1347,7 @@ namespace
         // Menu draws and frames without a prepared pair cannot predict
         // either the interval or the draw count after interpolation resumes.
         const bool eligible = hudLess && Upscaler::IsFrameGenerationReady() && !IsMenuActive() && !WaitingForTargets();
-        if (eligible || bPending)
+        if (eligible || Pending)
         {
             const auto now = Now();
             const bool running = Cadence.last != 0;
@@ -1366,9 +1377,9 @@ namespace
                 vtable[17], ModuleOf(vtable[17]).c_str());
         }
 
-        // This frame ended before the last one's frames went: they go first, in their order
+        // The previous real image must precede the new one.
         bRetryAtEnd = false;
-        if (bPendingGenerated || bPending)
+        if (Pending)
         {
             PresentWaiting(device, true);
             if (AbortLostFrame()) return;
@@ -1508,15 +1519,14 @@ namespace
                 PendingPaperWhite = paperWhite;
                 PendingFrame = FrameNumber;
                 pendingSince = pairStart;
-                bPending = true;
+                Pending.Begin(waiting);
                 if (bDeferredFlow != waiting) ResetPacingTargets();
                 bDeferredFlow = waiting;
                 LogFlow(waiting);
                 FusionFix::bFrameGenerationPresenting = true;
                 if (waiting)
                 {
-                    bGeneratedTaken = false;
-                    bPendingGenerated = true;
+                    GeneratedAt = {};
                     bSkipPresent = true;
                     SchedulePresent(Now(), fShowGeneratedAt);
                 }
@@ -1634,7 +1644,7 @@ export namespace FrameGeneration
         // A late rendered frame still needs its own HUD mask. Once its
         // generated partner has gone, that texture is free for this capture.
         // Rotate before drawing because the draw can trigger a waiting Present.
-        if (bPending && !bPendingGenerated && bPendingSharpen && !bMaskInGenerated &&
+        if (Pending && !Pending.Generated() && bPendingSharpen && !bMaskInGenerated &&
             HudLessFrame == PendingFrame && GeneratedRT)
         {
             HudLessRT.Swap(GeneratedRT);

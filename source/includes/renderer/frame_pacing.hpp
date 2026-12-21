@@ -118,26 +118,36 @@ namespace RenderScene
 
     enum class PresentOutcome { Shown, Expired, RetryAtEnd, Failed };
 
-    // A draw presents at most one image. At the end of the frame both
-    // pending images can share a single save and restore of the game frame.
-    template<class Show>
-    PresentOutcome PresentPending(bool late, bool& generated, bool& rendered, Show show)
+    // A deferred pair has one slot per draw. At the final boundary only
+    // the real image still has a useful display interval. Select it before
+    // acquiring the generated texture, including after a refused draw.
+    class PendingPresentation
     {
-        if (generated)
+        enum class Image { None, Generated, Rendered };
+        Image next = Image::None;
+
+    public:
+        void Begin(bool deferred) { next = deferred ? Image::Generated : Image::Rendered; }
+        explicit operator bool() const { return next != Image::None; }
+        bool Generated() const { return next == Image::Generated; }
+
+        bool SkipGenerated()
         {
-            const auto outcome = show(true);
-            if (outcome != PresentOutcome::Shown) return outcome;
-            generated = false;
-            if (!late) return outcome;
+            if (!Generated()) return false;
+            next = Image::Rendered;
+            return true;
         }
-        if (rendered)
+
+        void Finish(PresentOutcome outcome)
         {
-            const auto outcome = show(false);
-            if (outcome != PresentOutcome::Shown) return outcome;
-            rendered = false;
+            // After a refused draw the generated transfer has already
+            // been consumed. Its target can now preserve the HUD mask.
+            if (outcome == PresentOutcome::RetryAtEnd)
+                SkipGenerated();
+            else
+                next = outcome == PresentOutcome::Shown && Generated() ? Image::Rendered : Image::None;
         }
-        return PresentOutcome::Shown;
-    }
+    };
 
     // Frame zero may start a new sequence. Never interpolate across a wrap.
     constexpr bool ConsecutiveFrames(uint64_t previous, uint64_t current)

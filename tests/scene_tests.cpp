@@ -103,36 +103,46 @@ TEST(cascade_reuse_checks_the_far_edge_even_when_the_centre_matches)
     CHECK(!drawn.Fits(current, camera, 256, 2048, texels, depth));
 }
 
-TEST(deferred_presentation_shares_a_batch_only_at_frame_end)
+TEST(deferred_presentation_has_one_slot_at_frame_end)
 {
     using Outcome = RS::PresentOutcome;
-    bool generated = true, rendered = true;
-    unsigned order = 0;
-    auto show = [&](bool interpolated) {
-        order = order*10 + (interpolated ? 1u : 2u);
-        return Outcome::Shown;
-    };
-    CHECK(RS::PresentPending(false,generated,rendered,show) == Outcome::Shown);
-    CHECK(order == 1 && !generated && rendered);
-    CHECK(RS::PresentPending(true,generated,rendered,show) == Outcome::Shown);
-    CHECK(order == 12 && !generated && !rendered);
-    generated = rendered = true;
-    order = 0;
-    CHECK(RS::PresentPending(false,generated,rendered,[](bool) { return Outcome::RetryAtEnd; }) == Outcome::RetryAtEnd);
-    CHECK(generated && rendered);
-    CHECK(RS::PresentPending(true,generated,rendered,show) == Outcome::Shown);
-    CHECK(order == 12 && !generated && !rendered);
-    for (const auto failure : {Outcome::Expired,Outcome::Failed,Outcome::RetryAtEnd})
+    RS::PendingPresentation pending;
+    CHECK(!pending && !pending.SkipGenerated());
+    pending.Begin(true);
+    CHECK(pending.Generated());
+    pending.Finish(Outcome::Shown);
+    CHECK(pending && !pending.Generated() && !pending.SkipGenerated());
+    pending.Finish(Outcome::Shown);
+    CHECK(!pending);
+
+    // Reaching the final boundary before the first slot drops the
+    // interpolation before taking its texture. A retry of the real
+    // frame cannot bring back the discarded interpolation.
+    pending.Begin(true);
+    CHECK(pending.SkipGenerated());
+    CHECK(pending && !pending.Generated() && !pending.SkipGenerated());
+    pending.Finish(Outcome::RetryAtEnd);
+    CHECK(pending && !pending.Generated());
+    pending.Finish(Outcome::Shown);
+    CHECK(!pending);
+
+    pending.Begin(false);
+    CHECK(pending && !pending.Generated() && !pending.SkipGenerated());
+    pending.Finish(Outcome::Shown);
+    CHECK(!pending);
+    pending.Begin(true);
+    pending.Finish(Outcome::RetryAtEnd);
+    CHECK(pending && !pending.Generated() && !pending.SkipGenerated());
+    pending.Finish(Outcome::Shown);
+    CHECK(!pending);
+    for (const auto failure : {Outcome::Expired,Outcome::Failed})
     {
-        generated = rendered = true;
-        order = 0;
-        auto first = [&](bool interpolated) { show(interpolated); return failure; };
-        CHECK(RS::PresentPending(true,generated,rendered,first) == failure);
-        CHECK(order == 1 && generated && rendered);
-        order = 0;
-        auto second = [&](bool interpolated) { show(interpolated); return interpolated ? Outcome::Shown : failure; };
-        CHECK(RS::PresentPending(true,generated,rendered,second) == failure);
-        CHECK(order == 12 && !generated && rendered);
+        pending.Begin(true);
+        pending.Finish(failure);
+        CHECK(!pending);
+        pending.Begin(false);
+        pending.Finish(failure);
+        CHECK(!pending);
     }
 }
 
