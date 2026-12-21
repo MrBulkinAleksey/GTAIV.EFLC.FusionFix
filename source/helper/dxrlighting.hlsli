@@ -160,9 +160,9 @@ bool WriteLightingSample(uint3 id)
     LightingReceiver r;
     bool valid = LoadLightingReceiver(id.xy,false,r);
 #ifdef DEFERRED_DIFFUSE
-    const uint2 hitTag = id.xy * uint2(4,2) + uint2(3,0);
+    // TraceDiffuseHits writes every cell with a zero sample count.
+    // Only successful resampling needs to replace that tag.
     const uint tag = r.tag;
-    if (!valid || tag == ReusedDiffuseTag) giReservoirs[hitTag] = 0u;
 #endif
     if (!valid) return false;
     const uint2 pixel = r.pixel;
@@ -225,7 +225,6 @@ bool WriteLightingSample(uint3 id)
         bool screenHit = tag == ScreenDiffuseTag;
         if (screenHit) screen = LoadScreenDiffuse(id.xy * uint2(4,2));
         else solid = ShadeDiffuseHit(id.xy, tag, ray, budgetPressure > 0.0 || (flags & FlagAdaptive), hit);
-        giReservoirs[hitTag] = 0u;
 #else
         bool screenHit = ScreenDiffuse(ray,screen);
         if (!screenHit) solid = TraceDistance(ray, hit.t);

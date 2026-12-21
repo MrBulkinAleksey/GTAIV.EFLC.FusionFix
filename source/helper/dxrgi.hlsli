@@ -36,7 +36,7 @@ void RejectGiOutlier(uint2 cell, float limit)
     if (!giMode || limit >= MaxGiBouncePeak) return;
     const uint2 dest = cell * uint2(4,2);
     const uint2 tagAt = dest + uint2(3,0);
-    if ((giReservoirs[tagAt] >> 24u) == 0u) return;
+    if (!GiReservoirCount(giReservoirs[tagAt])) return;
     const float4 bounce = UnpackGiRadiance(giReservoirs[dest + uint2(0,1)], giReservoirs[dest + uint2(1,1)]);
     if (RadiancePeak(bounce.rgb) * bounce.w > limit) giReservoirs[tagAt] = 0u;
 }
@@ -167,7 +167,7 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
             if (!CompatibleGiSurface(agreement)) continue;
             int2 a = tap * int2(4,2);
             uint tag = oldGiReservoirs[a + int2(3,0)];
-            uint count = min(tag >> 24u, j == 0 ? 4u : 1u);
+            uint count = min(GiReservoirCount(tag), j == 0 ? 4u : 1u);
             uint age = (tag >> 20u) & 15u;
             if (!count || age >= 4u) continue;
             GiPath candidate = (GiPath)0;
@@ -241,7 +241,7 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
     giReservoirs[dest] = asuint(chosen.position.x);
     giReservoirs[dest + uint2(1,0)] = asuint(chosen.position.y);
     giReservoirs[dest + uint2(2,0)] = asuint(chosen.position.z);
-    giReservoirs[dest + uint2(3,0)] = oct.x | (oct.y << 10u) | (chosen.age << 20u) | (samples << 24u);
+    giReservoirs[dest + uint2(3,0)] = oct.x | (oct.y << 10u) | (chosen.age << 20u) | (samples << GiCountShift);
     giReservoirs[dest + uint2(0,1)] = rgb.x | (rgb.y << 16u);
     giReservoirs[dest + uint2(1,1)] = rgb.z | (f32tof16(normalization) << 16u);
     giReservoirs[dest + uint2(2,1)] = extended ?
@@ -277,7 +277,6 @@ RayDesc DiffuseRay(uint2 cell, float3 origin, float3 n)
 
 // A five-frame cycle visits all four receiver offsets. Nonadjacent
 // phases force a fresh trace after every reused sample, even as pressure changes.
-static const uint ReusedDiffuseTag = 1u << 17; // outside instance and face bits
 bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, float3 n)
 {
     const uint required = FlagLightingHistory | FlagHistoryValid | FlagDiffuseGI | 0x80000000u;
@@ -326,8 +325,6 @@ bool CanReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
 }
 
 RWStructuredBuffer<PreparedReceiver> preparedReceivers : register(u35);
-static const uint InvalidDiffuseTag = 1u << 18;
-static const uint ScreenDiffuseTag = 1u << 19;
 
 // Share one short connection between ambient visibility and diffuse light.
 // Keep the full query for missing depth, moving sources and emissive-only
@@ -493,7 +490,7 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     giReservoirs[at] = asuint(t);
     giReservoirs[at+uint2(1,0)] = asuint(bary.x);
     giReservoirs[at+uint2(2,0)] = asuint(bary.y);
-    giReservoirs[at+uint2(3,0)] = (q.CommittedInstanceID()+1u) | (q.CommittedTriangleFrontFace() ? 65536u : 0u);
+    giReservoirs[at+uint2(3,0)] = DiffuseHitTag(q.CommittedInstanceID(),q.CommittedTriangleFrontFace());
     giReservoirs[at+uint2(0,1)] = q.CommittedPrimitiveIndex();
     giReservoirs[at+uint2(1,1)] = asuint(local.x);
     giReservoirs[at+uint2(2,1)] = asuint(local.y);

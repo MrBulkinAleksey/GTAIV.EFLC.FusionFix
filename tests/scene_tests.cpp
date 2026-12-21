@@ -901,6 +901,26 @@ TEST(gi_limits_coloured_bounces_without_brightening_neutral_sources)
         }
 }
 
+TEST(temporary_diffuse_hits_never_publish_gi_history)
+{
+    using namespace DxrReflections;
+    static_assert(RS::MaxInstances < 65536u);
+    for (unsigned tag : {0u, InvalidDiffuseTag, ScreenDiffuseTag, ReusedDiffuseTag})
+        CHECK(GiReservoirCount(tag) == 0u);
+    for (unsigned id : {0u, unsigned(RS::MaxInstances - 1u)})
+        for (bool front : {false,true})
+        {
+            const unsigned tag = DiffuseHitTag(id,front);
+            CHECK(GiReservoirCount(tag) == 0u);
+            CHECK(tag < ReusedDiffuseTag && (tag & 65535u) == id + 1u);
+            CHECK(bool(tag & 65536u) == front);
+        }
+    // Octahedral normal and age can occupy all of the low 24 bits.
+    CHECK(GiReservoirCount(0x00ffffffu) == 0u);
+    CHECK(GiReservoirCount(0x01ffffffu) == 1u);
+    CHECK(GiReservoirCount(0x07000000u) == 7u);
+}
+
 TEST(gi_coverage_handover_reseeds_only_the_diffuse_reservoir)
 {
     using namespace DxrReflections;

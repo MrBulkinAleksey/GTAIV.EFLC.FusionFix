@@ -89,6 +89,24 @@ DXR_SHARED float GiResidual(float relativeDistance, float coverage, float intens
 
 static DXR_SHARED const DXR_UINT RasterGiSeed = 1u;
 static DXR_SHARED const DXR_UINT RasterGiReuse = 2u;
+
+// A hit and a reservoir share a slot. Only a completed reservoir sets
+// the high byte, so a temporary hit is already empty for both readers.
+static DXR_SHARED const DXR_UINT ReusedDiffuseTag = 1u << 17;
+static DXR_SHARED const DXR_UINT InvalidDiffuseTag = 1u << 18;
+static DXR_SHARED const DXR_UINT ScreenDiffuseTag = 1u << 19;
+static DXR_SHARED const DXR_UINT GiCountShift = 24u;
+
+DXR_SHARED DXR_UINT DiffuseHitTag(DXR_UINT instanceId, bool frontFace)
+{
+    return (instanceId + 1u) | (frontFace ? 65536u : 0u);
+}
+
+DXR_SHARED DXR_UINT GiReservoirCount(DXR_UINT tag)
+{
+    return tag >> GiCountShift;
+}
+
 // MatchLightingSurface returns a negative agreement for invalid depth.
 // The variance estimate must belong to a usable reservoir receiver.
 DXR_SHARED bool CompatibleGiSurface(float agreement)
