@@ -27,7 +27,8 @@ class UpscaleInputs
         RenderScene::RetryBackoff backoff;
         bool disabled = false;
     };
-    ScratchRetry maskRetry, lightingRetry;
+    ScratchRetry motionRetry, maskRetry, lightingRetry;
+    D3D12_RESOURCE_DESC scratchDesc{};
     UINT lastWidth = 0, lastHeight = 0;
     float lastRasterOffsetX = 0.f, lastRasterOffsetY = 0.f;
     UINT stride = 0;
@@ -38,6 +39,7 @@ class UpscaleInputs
         bool litScene = false;
         bool history = false;
         bool reflection = false;
+        bool motion = false;
         bool masks = false;
     };
     PageViews pages[Device::Frames]{};
@@ -82,6 +84,7 @@ class UpscaleInputs
         static_assert(std::size(textures) == Count);
         for (UINT slot = 0; slot < Device::Frames; ++slot)
         {
+            pages[slot].motion = motion != nullptr;
             pages[slot].masks = reactive != nullptr;
             for (UINT i = 0; i < Count; ++i) WriteView(d.device.Get(),cpu,i,textures[i]);
             cpu.ptr += SIZE_T(Count) * stride;
@@ -98,34 +101,39 @@ class UpscaleInputs
             state, nullptr, IID_PPV_ARGS(&target));
     }
 
-    // A partial pair cannot be used. Retry only memory pressure and only
-    // query DXGI when the delay expires. Motion defines the maximum grid.
-    bool EnsurePair(Device& d, ScratchRetry& retry, const char* name, DXGI_FORMAT format,
-        D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& first, ComPtr<ID3D12Resource>& second)
+    // Check the maximum render grid only on an allocation attempt.
+    // Motion uses one UAV. Each optional pair must fit together.
+    bool EnsureScratch(Device& d, ScratchRetry& retry, const char* name, DXGI_FORMAT format,
+        D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& first, ComPtr<ID3D12Resource>* second = nullptr)
     {
         if (first) return true;
         if (retry.disabled) return false;
         const bool recovering = retry.backoff.Pending();
         if (recovering && !retry.backoff.Due(GetTickCount64())) return false;
         auto* dev = d.device.Get();
-        auto desc = motion->GetDesc();
+        auto desc = scratchDesc;
         desc.Format = format;
-        if (recovering)
+        const auto info = d.LocalVideoMemory();
+        if (info.Budget)
         {
-            const auto info = d.LocalVideoMemory();
             const auto bytes = dev->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
-            if (!RenderScene::FitsLocalBudget(info.Budget, info.CurrentUsage, bytes, 2))
+            // Leave an invalid size report to CreateCommittedResource so
+            // unsupported descriptions take the permanent failure path.
+            if (bytes != UINT64_MAX && !RenderScene::FitsLocalBudget(info.Budget, info.CurrentUsage, bytes, second ? 2u : 1u))
             {
+                if (!recovering)
+                    Log("%s deferred, local usage %.1f MiB, budget %.1f MiB", name,
+                        info.CurrentUsage / 1048576., info.Budget / 1048576.);
                 retry.backoff.Failed(GetTickCount64());
                 return false;
             }
         }
         HRESULT hr = CreateScratch(dev, desc, first, state);
-        if (SUCCEEDED(hr)) hr = CreateScratch(dev, desc, second, state);
+        if (SUCCEEDED(hr) && second) hr = CreateScratch(dev, desc, *second, state);
         if (FAILED(hr))
         {
             first.Reset();
-            second.Reset();
+            if (second) second->Reset();
             retry.disabled = hr != E_OUTOFMEMORY;
             if (retry.disabled) retry.backoff.Reset();
             else retry.backoff.Failed(GetTickCount64());
@@ -142,10 +150,16 @@ class UpscaleInputs
         return true;
     }
 
+    bool EnsureMotion(Device& d)
+    {
+        return EnsureScratch(d, motionRetry, "Enhanced motion", DXGI_FORMAT_R16G16_FLOAT,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, motion);
+    }
+
     void EnsureMasks(Device& d)
     {
-        EnsurePair(d, maskRetry, "Enhanced FSR masks", DXGI_FORMAT_R16_FLOAT,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, reactive, composition);
+        EnsureScratch(d, maskRetry, "Enhanced FSR masks", DXGI_FORMAT_R16_FLOAT,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, reactive, std::addressof(composition));
     }
 
     // Only FSR compares lighting contributions. Reflection motion alone
@@ -153,8 +167,8 @@ class UpscaleInputs
     bool EnsureLighting(Device& d)
     {
         unlitFrames = 0;
-        return EnsurePair(d, lightingRetry, "Lighting history", DXGI_FORMAT_R16G16_FLOAT,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, lighting[0], lighting[1]);
+        return EnsureScratch(d, lightingRetry, "Lighting history", DXGI_FORMAT_R16G16_FLOAT,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, lighting[0], std::addressof(lighting[1]));
     }
 
     void RetireLighting()
@@ -207,33 +221,37 @@ public:
             InitViews(d);
             return true;
         }
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Width = w;
-        desc.Height = h;
-        desc.DepthOrArraySize = desc.MipLevels = 1;
-        desc.SampleDesc.Count = 1;
-        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        desc.Format = DXGI_FORMAT_R16G16_FLOAT;
+        scratchDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        scratchDesc.Width = w;
+        scratchDesc.Height = h;
+        scratchDesc.DepthOrArraySize = scratchDesc.MipLevels = 1;
+        scratchDesc.SampleDesc.Count = 1;
+        scratchDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         ps.CS = { PrepareInputsShader, sizeof(PrepareInputsShader) };
-        if (!d.CanWrite(desc.Format) ||
-            FAILED(CreateScratch(dev, desc, motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) ||
+        if (!d.CanWrite(DXGI_FORMAT_R16G16_FLOAT) ||
             FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&prepare))))
-        {
-            motion.Reset();
             Log("Enhanced motion unavailable, keeping game inputs");
-        }
-        else if (masks)
+        else
         {
             // Motion-only FSR still uses the host's transparency mask.
-            if (d.CanWrite(DXGI_FORMAT_R16_FLOAT)) EnsureMasks(d);
-            else Log("Enhanced FSR masks unavailable, unsupported R16F UAV");
+            maskRetry.disabled = !masks || !d.CanWrite(DXGI_FORMAT_R16_FLOAT);
+            if (masks && maskRetry.disabled) Log("Enhanced FSR masks unavailable, unsupported R16F UAV");
+            if (EnsureMotion(d) && !maskRetry.disabled) EnsureMasks(d);
         }
         InitViews(d);
         return true;
     }
 
-    bool Available() const { return prepare != nullptr; }
+    bool PrepareMotion(Device& d)
+    {
+        if (motion) return true;
+        if (!prepare || !EnsureMotion(d)) return false;
+        // A recovered motion texture can be used immediately. Delay the
+        // next allocation so the budget reflects that new texture.
+        if (!maskRetry.disabled) maskRetry.backoff.Failed(GetTickCount64());
+        return true;
+    }
+
     void DiscardHistory() { lastLitFrame = 0; }
 
     void Dispatch(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame, ID3D12Resource* reflected,
@@ -270,7 +288,12 @@ public:
         // local history pair and the host specular input have known lifetimes.
         auto& views = pages[page];
         // An allocation retry may succeed while other pages are in use.
-        // Refresh each null UAV pair only after that page's fence retires.
+        // Refresh null UAVs only after that page's fence retires.
+        if (motion && !views.motion)
+        {
+            WriteView(dev,cpu,SrvCount,motion.Get());
+            views.motion = true;
+        }
         if (reactive && !views.masks)
         {
             WriteView(dev,cpu,SrvCount+1,reactive.Get());

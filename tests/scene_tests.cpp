@@ -1917,8 +1917,12 @@ TEST(scene_geometry_records_validate_streams_before_advancing)
     CHECK(!RS::ValidGeometry(mesh));
 }
 
-TEST(local_memory_budget_requires_room_for_both_scratch_textures)
+TEST(local_memory_budget_accounts_for_single_motion_and_paired_masks)
 {
+    CHECK(RS::FitsLocalBudget(150, 100, 50, 1));
+    CHECK(!RS::FitsLocalBudget(149, 100, 50, 1));
+    CHECK(!RS::FitsLocalBudget(150, 100, 50, 2));
+    CHECK(RS::FitsLocalBudget(0, 100, 50, 1));
     CHECK(RS::FitsLocalBudget(0, 100, 50, 2));
     CHECK(RS::FitsLocalBudget(200, 100, 50, 2));
     CHECK(!RS::FitsLocalBudget(199, 100, 50, 2));

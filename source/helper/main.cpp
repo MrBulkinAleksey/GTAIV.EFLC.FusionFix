@@ -2598,7 +2598,7 @@ namespace
             const bool native = backend == Protocol::Backend::Native;
             const bool sideOutputs = native && shared.NativeSideOutputs;
             RenderScene::DX12::Result rendered;
-            const bool enhance = inputs.Available();
+            const bool enhance = inputs.PrepareMotion(device);
             namespace F = RayTracingSceneProtocol::ReflectionFlags;
             auto* material = dxrFrame && shared.HasRtMaterial ? device.Texture(T::RtMaterial) : nullptr;
             auto* environment = dxrFrame && RenderScene::ScreenGuides::UseEnvironment(
