@@ -40,6 +40,18 @@ namespace PostFxPass
         return true;
     }
 
+    export bool PassTargetCoolingDown(DWORD failedAt)
+    {
+        return failedAt && GetTickCount() - failedAt < 2000u;
+    }
+
+    // Zero denotes a complete set, including when GetTickCount wraps.
+    export DWORD PassTargetFailureTime()
+    {
+        const DWORD now = GetTickCount();
+        return now ? now : MAXDWORD;
+    }
+
     // Owned by the render thread. Release explicitly before a D3D9
     // reset and only after retiring any outstanding bridge copies.
     export struct ColorTarget
@@ -54,29 +66,44 @@ namespace PostFxPass
 
         bool Create(IDirect3DDevice9* device, UINT width, UINT height, D3DFORMAT format)
         {
-            return !texture && CreatePassTarget(device, width, height, texture, surface, format);
+            if (texture || !CreatePassTarget(device, width, height, texture, surface, format)) return false;
+            targetWidth = width;
+            targetHeight = height;
+            targetFormat = format;
+            return true;
+        }
+
+        // Only for render-thread scratch targets without outstanding bridge copies.
+        bool Ensure(IDirect3DDevice9* device, UINT width, UINT height, D3DFORMAT format)
+        {
+            if (texture && targetWidth == width && targetHeight == height && targetFormat == format) return true;
+            if (PassTargetCoolingDown(failedAt)) return false;
+            Release();
+            if (Create(device, width, height, format)) return true;
+            failedAt = PassTargetFailureTime();
+            return false;
+        }
+
+        bool CopyFrom(IDirect3DDevice9* device, IDirect3DSurface9* source, const D3DSURFACE_DESC& desc)
+        {
+            return source && Ensure(device, desc.Width, desc.Height, desc.Format) &&
+                SUCCEEDED(device->StretchRect(source, nullptr, surface, nullptr, D3DTEXF_NONE));
         }
 
         bool Release()
         {
+            failedAt = 0;
             if (!texture) return false;
             SAFE_RELEASE(surface);
             SAFE_RELEASE(texture);
             return true;
         }
+
+    private:
+        DWORD failedAt = 0;
+        UINT targetWidth = 0, targetHeight = 0;
+        D3DFORMAT targetFormat = D3DFMT_UNKNOWN;
     };
-
-    export bool PassTargetCoolingDown(DWORD failedAt)
-    {
-        return failedAt && GetTickCount() - failedAt < 2000u;
-    }
-
-    // Zero denotes a complete set, including when GetTickCount wraps.
-    export DWORD PassTargetFailureTime()
-    {
-        const DWORD now = GetTickCount();
-        return now ? now : MAXDWORD;
-    }
 
     export struct RenderStateValue { D3DRENDERSTATETYPE state; DWORD value; };
     export struct SamplerStateValue { D3DSAMPLERSTATETYPE state; DWORD value; };

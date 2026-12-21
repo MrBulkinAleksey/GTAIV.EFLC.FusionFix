@@ -1527,23 +1527,8 @@ export namespace GpuGrass
         if (edgeTextureReady)
             TintGround(pDevice, targets[0], desc, depth);
         auto& R = PostFxResources;
-        bool groundCopied = false;
-        {
-            D3DSURFACE_DESC copyDesc{};
-            if (R.WetCopySurf[0] && SUCCEEDED(R.WetCopySurf[0]->GetDesc(&copyDesc)) &&
-                (copyDesc.Width != desc.Width || copyDesc.Height != desc.Height || copyDesc.Format != desc.Format))
-            {
-                SAFE_RELEASE(R.WetCopySurf[0]);
-                SAFE_RELEASE(R.WetCopyTex[0]);
-            }
-            if (!R.WetCopyTex[0] && (FAILED(RealDevice(pDevice)->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, desc.Format,
-                    D3DPOOL_DEFAULT, &R.WetCopyTex[0], nullptr)) || FAILED(R.WetCopyTex[0]->GetSurfaceLevel(0, &R.WetCopySurf[0]))))
-            {
-                SAFE_RELEASE(R.WetCopySurf[0]);
-                SAFE_RELEASE(R.WetCopyTex[0]);
-            }
-            groundCopied = R.WetCopySurf[0] && SUCCEEDED(pDevice->StretchRect(targets[0], nullptr, R.WetCopySurf[0], nullptr, D3DTEXF_NONE));
-        }
+        const bool groundCopied = desc.Width && desc.Height && R.wetCopies[0].CopyFrom(pDevice, targets[0], desc);
+        R.lastGrassCopy = FrameHistory::Frame();
 
         // Capture the same clipped fragments as the G-buffer. Rebuilding
         // small CPU subsets loses the card atlas, placement, wind and LOD.
@@ -1660,7 +1645,7 @@ export namespace GpuGrass
         effect->SetFloat(h.nearPlane, camera.Near);
         effect->SetFloat(h.farDivNear, camera.Far / camera.Near);
 
-        auto* groundCopy = groundCopied ? R.WetCopyTex[0] : nullptr;
+        auto* groundCopy = groundCopied ? R.wetCopies[0].texture : nullptr;
         bool drawn = DrawBlades(pDevice, capture ? h.coverage : h.technique, groundCopy, count);
         if (capture)
         {

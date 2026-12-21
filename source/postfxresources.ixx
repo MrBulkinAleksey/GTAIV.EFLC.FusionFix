@@ -47,6 +47,7 @@ import renderskip;
 import temporal;
 import upscaler;
 import postfxprofiler;
+import postfxstate;
 
 #define IDR_FXAA                                 101
 #define IDR_SMAA                                 102
@@ -772,11 +773,9 @@ public:
     HRESULT hrWetGroundEffect = S_OK;
     ID3DXEffect* HeadlightGlintsEffect = nullptr;
     HRESULT hrHeadlightGlintsEffect = S_OK;
-    IDirect3DTexture9* WetMaskTex = nullptr;
-    IDirect3DSurface9* WetMaskSurf = nullptr;
-    bool wetMaskValid = false;
-    IDirect3DTexture9* WetCopyTex[3] = {};
-    IDirect3DSurface9* WetCopySurf[3] = {};
+    PostFxPass::ColorTarget wetMask, wetCopies[3];
+    uint32_t wetMaskFrame = 0;
+    uint32_t lastGrassCopy = 0;
     // How wet the world is, 0..1: rises with the rain over WetGroundWetting seconds and dries over
     // WetGroundDrying once it stops; the time it was last brought up to date, in game seconds.
     float fWetness = 0.0f;
@@ -829,15 +828,16 @@ public:
         nHiZLevels = 0;
         nHiZSourceWidth = nHiZSourceHeight = 0;
     }
-    void ReleaseWetCopies()
+    void ReleaseWetCopies(bool keepGrass = false)
     {
-        wetMaskValid = false;
-        SAFE_RELEASE(WetMaskSurf);
-        SAFE_RELEASE(WetMaskTex);
-        for (int i = 0; i < 3; ++i)
+        wetMaskFrame = 0;
+        wetMask.Release();
+        wetCopies[2].Release();
+        wetCopies[1].Release();
+        if (!keepGrass)
         {
-            SAFE_RELEASE(WetCopySurf[i]);
-            SAFE_RELEASE(WetCopyTex[i]);
+            wetCopies[0].Release();
+            lastGrassCopy = 0;
         }
     }
     // Previous accumulation, two march outputs and lit clouds. The resolve

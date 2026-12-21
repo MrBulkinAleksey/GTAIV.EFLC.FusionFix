@@ -45,15 +45,10 @@ import postfxpass;
 #define SAFE_RELEASE(p) { if (p) { (p)->Release(); (p)=NULL; } }
 #endif
 
-using RageDirect3DDevice9::RealDevice;
-using RageDirect3DDevice9::SetTextureBoth;
-using RageDirect3DDevice9::SetSamplerStateBoth;
 using namespace PostFxProfiler;
 using namespace PostFxPass;
 
-// Wet ground (WetGround.fx) over the G-buffer in rain.
-
-// Wet ground (WetGround.fx), right after CopySceneDepth at the end of the G-buffer pass: copies
+// Wet ground (WetGround.fx), after depth capture at the end of the G-buffer pass. Copies
 // _DEFERRED_GBUFFER_0_ to _2_ and draws them back wet, darker and glossier, with puddles and the
 // rain's rings, before any light reads them. Only while anything is wet; the wetness follows
 // CWeather::Rain (0.3 drizzle, 0.7 rain, 1.0 a storm) up over WetGroundWetting seconds and down
@@ -61,7 +56,7 @@ using namespace PostFxPass;
 export void RenderWetGround(IDirect3DDevice9* pDevice)
 {
     auto& R = PostFxResources;
-    R.wetMaskValid = false;
+    R.wetMaskFrame = 0;
     auto skip = [&](const char* why) { R.szWetGroundStatus = why; };
 
     // The wetness, in game time, so it stands still while the game is paused.
@@ -75,7 +70,7 @@ export void RenderWetGround(IDirect3DDevice9* pDevice)
             R.fWetness = rain; // a game started or loaded in the rain starts wet
         else if (rain > R.fWetness)
             R.fWetness = R.fWetGroundWetting > 0.0f ? (std::min)(rain, R.fWetness + float(dt) / R.fWetGroundWetting) : rain;
-        else
+        else if (rain < R.fWetness)
         {
             // The sky direction remains solar when the directional light switches to the moon.
             const auto& sun = rage::grmShaderInfo::getShaderParamData(R.CloudSunDirectionIdx);
@@ -85,14 +80,21 @@ export void RenderWetGround(IDirect3DDevice9* pDevice)
         }
     }
 
+    // Grass also uses the albedo copy before motion. Keep it through brief
+    // gaps in visible blades, even when wet ground is disabled or has dried.
+    auto inactive = [&](const char* why)
+    {
+        R.ReleaseWetCopies(R.lastGrassCopy && FrameHistory::Frame() - R.lastGrassCopy < 60);
+        skip(why);
+    };
     if (R.fWetGround <= 0.0f)
-        return skip("off in the ini");
+        return inactive("off in the ini");
     if (!R.WetWeatherEnabled())
-        return skip("off in the menu");
+        return inactive("off in the menu");
     if (!R.WetGroundEffect)
-        return skip("no effect");
+        return inactive("no effect");
     if (R.fWetness <= 0.0f && R.WetGroundDebug() != 1)
-        return skip("dry");
+        return inactive("dry");
     if (R.bInteriorScene && R.WetGroundDebug() != 1)
         return skip("interior");
     if (!pDevice || !R.mDiffuseRT || !R.mNormalRT || !R.mSpecularRT || !R.mMaterialIdRT || !R.mDiffuseRT->mD3DTexture ||
@@ -105,51 +107,34 @@ export void RenderWetGround(IDirect3DDevice9* pDevice)
     if (!vp)
         return skip("no viewport");
 
+    auto* depth = LightingDepth();
+    if (!depth || !(vp->mNearClip > 0.0f) || !(vp->mFarClip > vp->mNearClip))
+        return skip("no depth");
+
     ProfilerScope timed(pDevice, kProfWetGround);
-    // The G-buffer's surfaces, and copies of them at their size and format.
-    ProfilerMark(pDevice, kProfWetGroundCopies, true);
-    IDirect3DTexture9* gbuffer[3] = { R.mDiffuseRT->mD3DTexture, R.mNormalRT->mD3DTexture, R.mSpecularRT->mD3DTexture };
-    IDirect3DSurface9* gbufferSurf[3] = {};
-    D3DSURFACE_DESC desc[3] = {};
-    bool ok = true;
-    for (int i = 0; i < 3 && ok; ++i)
-        ok = SUCCEEDED(gbuffer[i]->GetSurfaceLevel(0, &gbufferSurf[i])) && SUCCEEDED(gbufferSurf[i]->GetDesc(&desc[i]));
-    for (int i = 0; i < 3 && ok; ++i)
+    struct Surfaces
     {
-        D3DSURFACE_DESC copyDesc = {};
-        if (R.WetCopySurf[i] && SUCCEEDED(R.WetCopySurf[i]->GetDesc(&copyDesc)) &&
-            (copyDesc.Width != desc[i].Width || copyDesc.Height != desc[i].Height || copyDesc.Format != desc[i].Format))
+        IDirect3DSurface9* items[3]{};
+        ~Surfaces() { for (auto& item : items) SAFE_RELEASE(item); }
+    } targets;
+    D3DSURFACE_DESC desc[3]{};
+    {
+        ProfilerScope copies(pDevice, kProfWetGroundCopies);
+        IDirect3DTexture9* gbuffer[] = { R.mDiffuseRT->mD3DTexture, R.mNormalRT->mD3DTexture, R.mSpecularRT->mD3DTexture };
+        for (int i = 0; i < 3; ++i)
         {
-            SAFE_RELEASE(R.WetCopySurf[i]);
-            SAFE_RELEASE(R.WetCopyTex[i]);
+            auto& target = targets.items[i];
+            if (FAILED(gbuffer[i]->GetSurfaceLevel(0, &target)) || !target || FAILED(target->GetDesc(&desc[i])) ||
+                desc[i].Width != desc[0].Width || desc[i].Height != desc[0].Height ||
+                !R.wetCopies[i].CopyFrom(pDevice, target, desc[i]))
+                return skip("could not copy the G-buffer");
         }
-        if (!R.WetCopyTex[i])
-            ok = SUCCEEDED(RealDevice(pDevice)->CreateTexture(desc[i].Width, desc[i].Height, 1, D3DUSAGE_RENDERTARGET, desc[i].Format,
-                                                  D3DPOOL_DEFAULT, &R.WetCopyTex[i], nullptr)) &&
-                 SUCCEEDED(R.WetCopyTex[i]->GetSurfaceLevel(0, &R.WetCopySurf[i]));
-        if (ok)
-            ok = SUCCEEDED(pDevice->StretchRect(gbufferSurf[i], nullptr, R.WetCopySurf[i], nullptr, D3DTEXF_NONE));
     }
-    ProfilerMark(pDevice, kProfWetGroundCopies, false);
-    if (!ok)
-    {
-        for (auto& surf : gbufferSurf)
-            SAFE_RELEASE(surf);
-        return skip("could not copy the G-buffer");
-    }
-    R.szWetGroundStatus = "drawn";
-    // The reflection composite needs distinct puddle and film coverage even at neutral INI gains.
-    const bool wantMask = R.SSREnabled() || R.RTReflectionsEnabled();
-    D3DSURFACE_DESC maskDesc{};
-    if (R.WetMaskTex && (!wantMask || !R.WetMaskSurf || FAILED(R.WetMaskSurf->GetDesc(&maskDesc)) ||
-        maskDesc.Width != desc[0].Width || maskDesc.Height != desc[0].Height))
-    {
-        SAFE_RELEASE(R.WetMaskSurf);
-        SAFE_RELEASE(R.WetMaskTex);
-    }
-    if (wantMask && !R.WetMaskTex && SUCCEEDED(RealDevice(pDevice)->CreateTexture(desc[0].Width, desc[0].Height,
-        1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &R.WetMaskTex, nullptr)))
-        R.WetMaskTex->GetSurfaceLevel(0, &R.WetMaskSurf);
+    // A missing reflection mask must not disable the wet material.
+    if (R.SSREnabled() || R.RTReflectionsEnabled())
+        R.wetMask.Ensure(pDevice, desc[0].Width, desc[0].Height, D3DFMT_A8R8G8B8);
+    else
+        R.wetMask.Release();
 
     ID3DXEffect* effect = R.WetGroundEffect;
     const float width = float(desc[0].Width), height = float(desc[0].Height);
@@ -183,94 +168,42 @@ export void RenderWetGround(IDirect3DDevice9* pDevice)
     effect->SetVector(effect->GetParameterByName(nullptr, "vec4Allow1"), &allow1);
     effect->SetFloat(effect->GetParameterByName(nullptr, "fDebug"), float(R.WetGroundDebug()));
 
-    // Saved besides what StateBackup keeps around OnGBufferEnd: the textures, sampler states and
-    // constants the pass sets.
     auto tracks = GrassShared::TrampleTexture;
     const D3DXVECTOR4 trackGrid(tracks ? 1.0f / GrassShared::TrampleGridSide : 0.0f,
         GrassShared::TrampleUVOffset[0], GrassShared::TrampleUVOffset[1], RenderScale::EffectPressure());
     effect->SetVector(effect->GetParameterByName(nullptr, "vec4TrackGrid"), &trackGrid);
     const float pixelSize[] = { 1.0f / width, 1.0f / height };
     effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec2WetPixel"), pixelSize, 2);
-    static constexpr DWORD kSlots = 7;
-    static constexpr D3DSAMPLERSTATETYPE kSamplerStates[] = { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MAGFILTER,
-                                                               D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER, D3DSAMP_SRGBTEXTURE };
-    IDirect3DBaseTexture9* oldTextures[kSlots] = {};
-    DWORD savedSamplerStates[kSlots][std::size(kSamplerStates)] = {};
-    for (DWORD slot = 0; slot < kSlots; ++slot)
+    // OnGBufferEnd already saves sampler zero and the first two color masks.
+    SavedSamplerRange<1, 6> samplers(pDevice);
+    SavedFullscreenConstants constants(pDevice);
+    static constexpr RenderStateValue writes[] =
     {
-        pDevice->GetTexture(slot, &oldTextures[slot]);
-        for (size_t i = 0; i < std::size(kSamplerStates); ++i)
-            pDevice->GetSamplerState(slot, kSamplerStates[i], &savedSamplerStates[slot][i]);
-    }
-    pDevice->GetPixelShaderConstantF(0, savedPSConsts, kPSConstCount);
-    DWORD colorWrite[3] = {};
-    pDevice->GetRenderState(D3DRS_COLORWRITEENABLE1, &colorWrite[1]);
-    pDevice->GetRenderState(D3DRS_COLORWRITEENABLE2, &colorWrite[2]);
-
-    static constexpr struct { D3DRENDERSTATETYPE state; DWORD value; } kStates[] =
-    {
-        { D3DRS_ZENABLE, FALSE }, { D3DRS_ZWRITEENABLE, FALSE }, { D3DRS_ALPHABLENDENABLE, FALSE }, { D3DRS_ALPHATESTENABLE, FALSE },
-        { D3DRS_STENCILENABLE, FALSE }, { D3DRS_CULLMODE, D3DCULL_NONE }, { D3DRS_COLORWRITEENABLE, 0x0F },
-        { D3DRS_SCISSORTESTENABLE, FALSE }, { D3DRS_SRGBWRITEENABLE, FALSE }, { D3DRS_FILLMODE, D3DFILL_SOLID },
-        { D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_FOGENABLE, FALSE },
+        { D3DRS_COLORWRITEENABLE2, 0x0F }, { D3DRS_COLORWRITEENABLE3, 0x0F },
     };
-    for (auto [state, value] : kStates)
-        pDevice->SetRenderState(state, value);
-    pDevice->SetRenderState(D3DRS_COLORWRITEENABLE1, 0x0F);
-    pDevice->SetRenderState(D3DRS_COLORWRITEENABLE2, 0x0F);
+    AppliedRenderStates masks(pDevice, writes);
+    if (!samplers.saved || !constants.saved || !masks) return skip("could not save device state");
+    for (auto [state, value] : kSSRRenderStates)
+        if (FAILED(pDevice->SetRenderState(state, value))) return skip("render state failed");
+    if (FAILED(pDevice->SetRenderState(D3DRS_COLORWRITEENABLE1, 0x0F)) ||
+        FAILED(pDevice->SetDepthStencilSurface(nullptr)) || FAILED(pDevice->SetRenderTarget(3, nullptr)))
+        return skip("MRT setup failed");
     for (DWORD i = 0; i < 3; ++i)
-        pDevice->SetRenderTarget(i, gbufferSurf[i]);
-    DWORD savedWrite3 = 0;
-    pDevice->GetRenderState(D3DRS_COLORWRITEENABLE3, &savedWrite3);
-    const bool maskBound = SUCCEEDED(pDevice->SetRenderTarget(3, R.WetMaskSurf)) && R.WetMaskSurf;
-    if (maskBound)
-        pDevice->SetRenderState(D3DRS_COLORWRITEENABLE3, 0x0F);
-    else
-        pDevice->SetRenderTarget(3, nullptr);
-    pDevice->SetDepthStencilSurface(nullptr);
+        if (FAILED(pDevice->SetRenderTarget(i, targets.items[i]))) return skip("G-buffer bind failed");
     D3DVIEWPORT9 viewport = { 0, 0, desc[0].Width, desc[0].Height, 0.0f, 1.0f };
-    pDevice->SetViewport(&viewport);
-    pDevice->SetVertexShader(nullptr);
-    pDevice->SetFVF(kScreenVertexFVF);
+    if (FAILED(pDevice->SetViewport(&viewport)) || FAILED(pDevice->SetVertexShader(nullptr)) ||
+        FAILED(pDevice->SetFVF(kScreenVertexFVF))) return skip("quad setup failed");
 
     ProfilerScope timedPass(pDevice, kProfWetGroundPass);
-    UINT passes = 0;
-    effect->SetTechnique(effect->GetTechniqueByName("Wet"));
-    effect->Begin(&passes, D3DXFX_DONOTSAVESTATE);
-    effect->BeginPass(0);
-    effect->CommitChanges();
-    IDirect3DBaseTexture9* textures[kSlots] = { LightingDepth(), R.WetCopyTex[0], R.WetCopyTex[1], R.WetCopyTex[2],
-                                                R.mMaterialIdRT->mD3DTexture, noise, tracks };
-    for (DWORD slot = 0; slot < kSlots; ++slot)
+    const bool maskBound = R.wetMask && SUCCEEDED(pDevice->SetRenderTarget(3, R.wetMask.surface));
+    const FixedSampler inputs[] =
     {
-        const bool wrap = slot == 5;
-        SetTextureBoth(pDevice, slot, textures[slot]);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSU, wrap ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_ADDRESSV, wrap ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MAGFILTER, slot >= 5 ? D3DTEXF_LINEAR : D3DTEXF_POINT);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MINFILTER, slot >= 5 ? D3DTEXF_LINEAR : D3DTEXF_POINT);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_MIPFILTER, wrap ? D3DTEXF_LINEAR : D3DTEXF_NONE);
-        SetSamplerStateBoth(pDevice, slot, D3DSAMP_SRGBTEXTURE, FALSE);
-    }
-    BindEffectConstantsOnly(pDevice, effect);
-    const ScreenQuad quad = ScreenQuad::Full(width, height);
-    const HRESULT draw = quad.Draw(pDevice);
-    R.wetMaskValid = maskBound && SUCCEEDED(draw);
-    pDevice->SetRenderTarget(3, nullptr);
-    pDevice->SetRenderState(D3DRS_COLORWRITEENABLE3, savedWrite3);
-    effect->EndPass();
-    effect->End();
-
-    for (DWORD slot = 0; slot < kSlots; ++slot)
-    {
-        SetTextureBoth(pDevice, slot, oldTextures[slot]);
-        SAFE_RELEASE(oldTextures[slot]);
-        for (size_t i = 0; i < std::size(kSamplerStates); ++i)
-            SetSamplerStateBoth(pDevice, slot, kSamplerStates[i], savedSamplerStates[slot][i]);
-    }
-    pDevice->SetPixelShaderConstantF(0, savedPSConsts, kPSConstCount);
-    pDevice->SetRenderState(D3DRS_COLORWRITEENABLE1, colorWrite[1]);
-    pDevice->SetRenderState(D3DRS_COLORWRITEENABLE2, colorWrite[2]);
-    for (auto& surf : gbufferSurf)
-        SAFE_RELEASE(surf);
+        { depth }, { R.wetCopies[0].texture }, { R.wetCopies[1].texture }, { R.wetCopies[2].texture },
+        { R.mMaterialIdRT->mD3DTexture }, { noise, D3DTEXF_LINEAR, D3DTADDRESS_WRAP, D3DTEXF_LINEAR },
+        { tracks, D3DTEXF_LINEAR },
+    };
+    const bool drawn = DrawFixedSamplerPass(pDevice, effect, effect->GetTechniqueByName("Wet"), inputs, ScreenQuad::Full(width, height));
+    if (maskBound && SUCCEEDED(pDevice->SetRenderTarget(3, nullptr)) && drawn)
+        R.wetMaskFrame = FrameHistory::Frame();
+    R.szWetGroundStatus = drawn ? "drawn" : "draw failed";
 }

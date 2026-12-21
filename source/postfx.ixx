@@ -287,6 +287,7 @@ private:
         R.bSSRReprojValid = false;
 
         R.aoWork.Release();
+        R.ReleaseWetCopies();
         R.wideOcclusion = false;
         ReleaseTarget(R.SceneDepthTex, R.SceneDepthSurf);
         R.nAOAppliedFrame = 0;
@@ -369,7 +370,6 @@ private:
         if (PostFxResources.HiZEffect)
             PostFxResources.HiZEffect->OnLostDevice();
         PostFxResources.ReleaseHiZ();
-        PostFxResources.ReleaseWetCopies();
         ReleaseProfiler();
     }
 
