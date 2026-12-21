@@ -1155,7 +1155,7 @@ namespace
         const uint32_t words = (format == FmtDxt1 || format == FmtDxt3 || format == FmtDxt5)
             ? ((w+3)/4)*((h+3)/4)*(format == FmtDxt1 ? 2 : 4) : w*h;
         for (uint32_t i = 0; i < 7; ++i)
-            hash = (hash ^ Read<uint32_t>(key.pixels + ((words-1)*i/6)*4)) * 16777619u;
+            hash = RenderScene::MixSceneWord(hash,Read<uint32_t>(key.pixels + ((words-1)*i/6)*4));
         return hash;
     }
 
@@ -3642,9 +3642,9 @@ namespace
                             morph.clear();
                             break;
                         }
-                        for (float v : morph[i]) hash = (hash ^ std::bit_cast<uint32_t>(v)) * 16777619u;
+                        for (float v : morph[i]) hash = RenderScene::MixSceneWord(hash,std::bit_cast<uint32_t>(v));
                     }
-                    if (!morph.empty()) source.morphHash = hash | 1u;
+                    if (!morph.empty()) source.morphHash = hash ? hash : 1u;
                 }
                 // The bind stream is sent once. Subsequent poses carry only the palette.
                 // Leave room for the first pose. Dented rigid meshes also need

@@ -201,6 +201,19 @@ TEST(scene_compact_world_reserve_never_crosses_layout_or_buffer_boundaries)
     }
 }
 
+TEST(scene_slot_keys_distinguish_mirrored_placements_and_ignore_orientation)
+{
+    RenderScene::Instance item{};
+    item.Transform[0][3] = 12.f;
+    item.Transform[1][3] = 7.f;
+    const auto original = DxrScene::SlotLocation(item);
+    item.Transform[0][0] = -1.f;
+    CHECK(DxrScene::SlotLocation(item) == original);
+    item.Transform[0][3] = -12.f;
+    item.Transform[1][3] = -7.f;
+    CHECK(DxrScene::SlotLocation(item) != original);
+}
+
 TEST(scene_sparse_slots_preserve_every_live_descriptor_below_the_new_count)
 {
     // Exhaust all pin/missing masks, including consecutive holes at both

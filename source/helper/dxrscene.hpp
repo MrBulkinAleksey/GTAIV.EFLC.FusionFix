@@ -1442,11 +1442,7 @@ namespace DxrScene
             auto key = [&](uint32_t i)
             {
                 const auto& item = sceneInput[i];
-                uint32_t location = 0;
-                if (fixed)
-                    for (auto& row : item.Transform)
-                        location = location * 16777619u ^ std::bit_cast<uint32_t>(row[3]);
-                return SlotKey{item.Id,item.Owner,location};
+                return SlotKey{item.Id,item.Owner,fixed ? SlotLocation(item) : 0u};
             };
             // Only unmatched entries need hashing. A full packet can change
             // an arbitrary material without moving the underlying object.

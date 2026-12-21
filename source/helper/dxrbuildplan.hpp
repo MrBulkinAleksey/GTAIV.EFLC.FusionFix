@@ -372,6 +372,16 @@ namespace DxrScene
         }
     };
 
+    // Static copies of the same mesh can have the same owner. Keep their
+    // slots distinct even when placements are mirrored across two axes.
+    constexpr uint32_t SlotLocation(const RenderScene::Instance& instance)
+    {
+        uint32_t key = 0;
+        for (const auto& row : instance.Transform)
+            key = RenderScene::MixSceneWord(key,std::bit_cast<uint32_t>(row[3]));
+        return key;
+    }
+
     // When both actor count and static contents change, a surviving
     // static object's packet index often moved by exactly the actor count delta.
     // Probe this one-to-one translation before hashing unmatched keys.

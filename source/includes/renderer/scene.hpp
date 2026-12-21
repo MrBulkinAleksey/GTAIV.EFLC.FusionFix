@@ -263,6 +263,13 @@ namespace RenderScene
         return weights.rgb | (weights.exponent << 24);
     }
 
+    // Runtime scene keys frequently mix float bit patterns. Rotate between
+    // words so two changed sign bits cannot cancel through odd multiplication.
+    constexpr uint32_t MixSceneWord(uint32_t key, uint32_t word)
+    {
+        return std::rotl(key ^ word,13) * 16777619u;
+    }
+
     struct Instance
     {
         uint64_t Id;
