@@ -33,7 +33,7 @@ float3 ResolveSpecularLayer(uint2 pixel, uint branchId, HitInfo h, float3 endpoi
     float z = dot(worldToClip[3].xyz,image);
     if (!(z > nearClip) || z > 65504.0 || !all(isfinite(prev))) return radiance;
     float2 uv = (float2(pixel)+0.5-jitter)/float2(renderSize);
-    float2 oldUV = prev.xy/max(1e-5,prev.w)*float2(0.5,-0.5)+0.5;
+    float2 oldUV = PreviousUV(prev);
     float3 virtualN = reflect(h.worldNormal,n);
     guide.normal = virtualN;
     guide.roughness = SpecularRoughness(h);
@@ -58,7 +58,7 @@ float3 ResolveSpecularLayer(uint2 pixel, uint branchId, HitInfo h, float3 endpoi
     uint base = (frame&1u)*slots;
     bool consecutive = (flags & FlagHistoryValid) != 0u;
     float2 previous = oldUV*float2(renderSize)+previousJitter;
-    [branch] if (consecutive && prev.w > nearClip && all(previous >= 0.0) && all(previous < float2(renderSize)))
+    [branch] if (consecutive && prev.w > nearClip && InsideRenderRect(previous))
     {
         uint oldKey = LayerAddress(uint2(previous),branchId);
         LayerRecord old = layerHistory[(base^slots)+(oldKey&(slots-1u))];

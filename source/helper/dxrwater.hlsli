@@ -424,7 +424,7 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
         const float4 prev = remote ? mul(relativeWorldToPreviousClip,float4(virtualWaterHit,1.0)) : receiverPrev;
         if (prev.w > 0.01)
         {
-            const float2 q = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
+            const float2 q = PreviousRaster(prev);
             const int2 tap = PreviousCell(q);
             if (all(tap >= 0) && all(tap * 2 < int2(renderSize)))
             {

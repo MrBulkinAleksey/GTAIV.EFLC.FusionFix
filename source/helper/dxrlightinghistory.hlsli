@@ -16,15 +16,10 @@ float2 PreviousReceiver(uint2 pixel, float4 prev)
 {
     float2 delta;
     if (ReceiverDisplacement(pixel,delta)) return float2(pixel) + 0.5 + delta;
-    return (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
+    return PreviousRaster(prev);
 }
 
 #include "dxrlightinggrid.hlsli"
-
-bool InsideLightingHistory(float2 projected)
-{
-    return all(isfinite(projected)) && all(projected >= 0.0) && all(projected < float2(renderSize));
-}
 
 float2 PreviousGrid(float2 projected)
 {
@@ -36,7 +31,7 @@ float2 PreviousGrid(float2 projected)
 int2 PreviousCell(float2 projected)
 {
     // Local shadows also try the cells one step either side of the centre.
-    if (!InsideLightingHistory(projected)) return int2(-2,-2);
+    if (!InsideRenderRect(projected)) return int2(-2,-2);
     return int2(PreviousGrid(projected) + 0.5);
 }
 
@@ -48,7 +43,7 @@ bool ReuseBuildingShadow(uint2 pixel, float3 relativePos, float3 n)
         !(flags & FlagHistoryValid) || !(frame & 1u)) return false;
     const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
     if (!(prev.w >= 15.0)) return false;
-    const float2 projected = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
+    const float2 projected = PreviousRaster(prev);
     const float2 motion = projected - (float2(pixel) + 0.5);
     if (!(dot(motion,motion) <= 4.0) || !FollowsCamera(pixel,motion)) return false;
     const int2 tap = PreviousCell(projected);
@@ -106,7 +101,7 @@ LightingProjection ProjectLighting(uint2 pixel, float3 relative, float3 n)
     float4 prev = mul(relativeWorldToPreviousClip,float4(relative,1.0));
     if (!(prev.w > 0.01)) return prior;
     float2 projected = PreviousReceiver(pixel,prev);
-    if (!InsideLightingHistory(projected)) return prior;
+    if (!InsideRenderRect(projected)) return prior;
     prior.depth = prev.w;
     prior.speed = length(projected - (float2(pixel)+0.5));
     prior.grid = PreviousGrid(projected);

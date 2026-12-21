@@ -22,6 +22,7 @@
 #include "helper/lightingstudy.hpp"
 #include "helper/dxrflags.hlsli"
 #include "helper/upscaleinputflags.hlsli"
+#include "helper/rasterhistory.hlsli"
 #include "helper/dxrglassbounds.hpp"
 #include "helper/dxrbuildplan.hpp"
 #include "helper/dxropacity.hpp"
@@ -499,12 +500,28 @@ TEST(upscale_thin_foreground_counts_only_visible_neighbours)
                 }
 }
 
+TEST(reflection_history_rejects_partial_footprints_outside_the_active_image)
+{
+    using RasterHistory::InsideRaster;
+    // The sample centre is outside, but a bilinear gather still sees
+    // 25% of the last row or column on an odd-sized target.
+    CHECK(!InsideRaster(853.25f, 20.5f, 853u, 533u));
+    CHECK(!InsideRaster(99.5f, 533.25f, 853u, 533u));
+    CHECK(!InsideRaster(-0.25f, 0.5f, 1u, 1u));
+    CHECK(InsideRaster(0.25f, 0.5f, 1u, 1u));
+    CHECK(!InsideRaster(1.f, 0.5f, 1u, 1u));
+    CHECK(!InsideRaster(0.5f, 1.f, 1u, 1u));
+    // Jitter belongs to the history lookup, never to normalized motion.
+    CHECK(InsideRaster(852.75f - 0.375f, 0.5f, 853u, 533u));
+    CHECK(!InsideRaster(852.75f + 0.375f, 0.5f, 853u, 533u));
+}
+
 TEST(upscale_camera_pan_keeps_disocclusions_outside_history)
 {
     using namespace UpscaleInput;
     // At 853x533 a two-pixel pan is a small, valid velocity. The first
     // two pixels still have no previous sample to blend a reflection into.
-    const auto visible = [](float x, float y) { return InputPositionInside(x, y, 853u, 533u); };
+    const auto visible = [](float x, float y) { return RasterHistory::InsideRaster(x, y, 853u, 533u); };
     CHECK(!AllowReflectionMotion(0, false, 0.01f, visible(1.5f - 2.f, 99.f)));
     CHECK(AllowReflectionMotion(0, false, 0.01f, visible(2.5f - 2.f, 99.f)));
     CHECK(visible(0.f, 0.f));

@@ -258,10 +258,12 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         if ((flags & FlagHistoryValid) != 0u && valid && (!transientHit || expectedTag < TransientEmission))
         {
             const float4 previous = mul(relativeWorldToPreviousClip, float4(followed, 1.0));
-            if (previous.w > 0.01)
+            const float2 projected = PreviousRaster(previous);
+            // A partial bilinear footprint can still reach the last column
+            // after the reflected point has already left the image.
+            if (previous.w > 0.01 && InsideRenderRect(projected))
             {
-                const float2 ndc = previous.xy / previous.w;
-                const float2 pixel = (ndc * float2(0.5, -0.5) + 0.5) * float2(renderSize) + previousJitter - 0.5;
+                const float2 pixel = projected - 0.5;
                 const int2 base = int2(floor(pixel));
                 const float2 f = frac(pixel);
                 float4 history = 0.0;
@@ -448,8 +450,8 @@ float4 UpscalerReflectionMotion(uint2 coord, float travel, float roughness, floa
     if (!sky) relative = PreviousMirrorPoint(relative, travel, normal, displacement);
     const float4 clip = mul(relativeWorldToPreviousClip, float4(relative, sky ? 0.0 : 1.0));
     if (!(clip.w > 0.01)) return 0.0;
-    const float2 oldUv = clip.xy / clip.w * float2(0.5,-0.5) + 0.5;
-    if (!all(oldUv >= 0.0) || !all(oldUv <= 1.0)) return 0.0;
+    const float2 oldUv = PreviousUV(clip);
+    if (!InsideRaster(oldUv.x, oldUv.y, 1u, 1u)) return 0.0;
     const float2 nowUv = (float2(coord) + 0.5 - jitter) / float2(renderSize);
     return float4(oldUv - nowUv, 0.0, saturate(1.0 - roughness * 4.0));
 }

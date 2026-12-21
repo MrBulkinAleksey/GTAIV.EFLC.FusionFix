@@ -1,9 +1,12 @@
 #ifndef UPSCALE_INPUT_FLAGS
 #define UPSCALE_INPUT_FLAGS
 
+#include "rasterhistory.hlsli"
+
 #ifdef __cplusplus
 namespace UpscaleInput
 {
+using RasterHistory::InsideRaster;
 #define INPUT_UINT unsigned
 #define INPUT_SHARED inline constexpr
 #else
@@ -45,17 +48,11 @@ INPUT_SHARED float InputHighlightWeight(bool gatherAlpha, float coverage, float 
     return gatherAlpha && weight > reactive ? weight : 0.0f;
 }
 
-// A short pan can move the previous position outside the active rectangle
-// even when both normalized motion components are much smaller than one.
-INPUT_SHARED bool InputPositionInside(float x, float y, INPUT_UINT width, INPUT_UINT height)
-{
-    return x >= 0.0f && x < float(width) && y >= 0.0f && y < float(height);
-}
-
+// Only borrow from visible neighbours during a camera pan.
 INPUT_SHARED bool InputBorrowInside(float x, float y, int dx, int dy, INPUT_UINT width, INPUT_UINT height)
 {
-    return InputPositionInside(x, y, width, height) &&
-           InputPositionInside(x + float(dx), y + float(dy), width, height);
+    return InsideRaster(x, y, width, height) &&
+           InsideRaster(x + float(dx), y + float(dy), width, height);
 }
 
 // A slight depth slope across the receiver is not a silhouette. Protect

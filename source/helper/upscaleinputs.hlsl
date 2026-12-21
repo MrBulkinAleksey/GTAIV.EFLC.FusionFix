@@ -92,7 +92,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const bool validMotion = all(abs(receiver) < 1.0);
     const float2 centrePx = float2(p) + sampleOffset;
     const float2 previousPx = centrePx + receiver * float2(renderSize);
-    const bool receiverInside = validMotion && InputPositionInside(previousPx.x, previousPx.y, renderSize.x, renderSize.y);
+    const bool receiverInside = validMotion && InsideRaster(previousPx.x, previousPx.y, renderSize.x, renderSize.y);
     const bool finiteMotion = all(isfinite(receiver));
     float2 mv = finiteMotion ? receiver : 0.0;
     float reactive = validMotion ? alpha : 1.0;
@@ -153,7 +153,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         currentLighting[p] = float2(light, 1.0 - z);
         // Lighting history is a jittered raster, unlike upscaler motion.
         const float2 old = previousPx + previousJitter;
-        if ((features & InputLightingHistory) && validMotion && InputPositionInside(old.x, old.y, renderSize.x, renderSize.y))
+        if ((features & InputLightingHistory) && validMotion && InsideRaster(old.x, old.y, renderSize.x, renderSize.y))
         {
             const float2 prior = previousLighting[int2(old)];
             const float confidence = 1.0 - smoothstep(tolerance, 2.0 * tolerance, abs(prior.y - (1.0 - z)));

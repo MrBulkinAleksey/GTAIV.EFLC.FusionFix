@@ -236,6 +236,7 @@ static const uint LightFlagAsymmetricBeam = 4096u;
 static const uint LightFlagDxrContact = 256u;
 #include "dxrinstance.hlsli"
 #include "dxrflags.hlsli"
+#include "rasterhistory.hlsli"
 #include "dxrmis.hlsli"
 static const uint WorldMask = 0x01u;
 static const uint CameraMask = 0x20u; // DxrScene::CameraMask
@@ -421,6 +422,23 @@ float2 ReadNormalChannels(float4 texel, uint layoutIndex)
 float3 EyePosition()
 {
     return eyePosition.xyz;
+}
+
+// Velocity uses unjittered UVs. History textures use the previous
+// frame's sampling lattice, with pixel centres starting at (0.5, 0.5).
+float2 PreviousUV(float4 clip)
+{
+    return clip.xy / max(clip.w, 1e-5) * float2(0.5,-0.5) + 0.5;
+}
+
+float2 PreviousRaster(float4 clip)
+{
+    return PreviousUV(clip) * float2(renderSize) + previousJitter;
+}
+
+bool InsideRenderRect(float2 p)
+{
+    return all(isfinite(p)) && InsideRaster(p.x, p.y, renderSize.x, renderSize.y);
 }
 
 // World axes, origin at the current eye. Adding and subtracting the eye before
@@ -760,7 +778,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, out float remote
         const float4 pane=mul(relativeWorldToPreviousClip,float4(relativePos,1.0));
         if (remote>0.0 && prev.w>0.01 && pane.w>0.01)
         {
-            const float2 oldPixel = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5) * float2(renderSize);
+            const float2 oldPixel = PreviousUV(prev) * float2(renderSize);
             const float2 motion = oldPixel - (samplePosition - jitter);
             const float4 last = outputGlassReflection[texel];
             if (dot(motion, motion) < 0.25 && abs(last.w - pane.w) < 0.08 && last.w > 0.0)

@@ -11,9 +11,9 @@ ReflectionHistoryTap ProjectReflectionReceiver(float3 relativePos)
 {
     ReflectionHistoryTap tap = (ReflectionHistoryTap)0;
     float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos,1.0));
-    tap.pixel = (prev.xy / max(prev.w,0.01) * float2(0.5,-0.5) + 0.5) * float2(renderSize) + previousJitter;
-    if ((flags & FlagHistoryValid) && prev.w > 0.01 &&
-        all(tap.pixel >= 0.0) && all(tap.pixel < float2(renderSize)))
+    if (!(prev.w > 0.01)) return tap;
+    tap.pixel = PreviousRaster(prev);
+    if ((flags & FlagHistoryValid) && InsideRenderRect(tap.pixel))
     {
         tap.depth = prev.w;
         int2 p = int2(tap.pixel);
@@ -393,7 +393,6 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     {
         history = ProjectReflectionReceiver(relativePos);
         const float2 previousPixel = history.pixel;
-        const int2 tap = int2(floor(previousPixel));
         bool stable = false;
         float variance = 1.0;
         bool contact = false;
@@ -415,6 +414,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
             stable = sameSurface && !followEmitter && needsVariance;
             [branch] if (stable)
             {
+                const int2 tap = int2(previousPixel);
                 const int2 side = min(tap + int2(1,0), int2(renderSize) - 1);
                 const float4 a = parity == 0u ? reflectionHistoryA[tap] : reflectionHistoryB[tap];
                 const float4 b = parity == 0u ? reflectionHistoryA[side] : reflectionHistoryB[side];
