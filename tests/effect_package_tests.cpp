@@ -4,6 +4,7 @@
 #include <d3d9.h>
 #include "resources/temporal/TemporalIds.h"
 #include "resources/CASIds.h"
+#include "resources/SMAAIds.h"
 #include <cstring>
 #include <fstream>
 #include <initializer_list>
@@ -42,6 +43,7 @@ static bool PixelPass(HMODULE plugin, int id, std::initializer_list<DWORD> chann
                 const DWORD mask = slot < channels.size() ? channels.begin()[slot] : 0;
                 if (mask ? (writes[slot] & mask) != mask : writes[slot] != 0) return false;
             }
+            if (!reads.size()) return true;
             for (size_t slot = 0; slot < 16; ++slot)
                 if (samples[slot] != (slot < reads.size() ? reads.begin()[slot] : 0)) return false;
             return true;
@@ -50,6 +52,8 @@ static bool PixelPass(HMODULE plugin, int id, std::initializer_list<DWORD> chann
             ? (token & D3DSI_COMMENTSIZE_MASK) >> D3DSI_COMMENTSIZE_SHIFT
             : (token & D3DSI_INSTLENGTH_MASK) >> D3DSI_INSTLENGTH_SHIFT;
         if (count > shader.size() - i) return false;
+        // These full-screen passes must overwrite their destinations without a clear.
+        if (op == D3DSIO_TEXKILL) return false;
         // A runtime HDR check can leave a log/exp pair for every SDR channel.
         if (!allowPower && (op == D3DSIO_POW || op == D3DSIO_LOG || op == D3DSIO_EXP)) return false;
         if (op == D3DSIO_TEX || op == D3DSIO_TEXLDD || op == D3DSIO_TEXLDL)
@@ -114,6 +118,8 @@ TEST(packaged_effects_match_their_source_and_default_bytecode)
     constexpr DWORD red = D3DSP_WRITEMASK_0;
     constexpr DWORD rg = red | D3DSP_WRITEMASK_1;
     constexpr DWORD rgb = rg | D3DSP_WRITEMASK_2;
+    // The SMAA search loop varies across presets. Only require all four weights and no discard.
+    CHECK(PixelPass(plugin, IDR_SMAA_BlendingWeightsCalculation_compiled, {D3DSP_WRITEMASK_ALL}, {}));
     CHECK(PixelPass(plugin, IDR_CAS_PS_compiled, {rgb}, {0, 0, 9}, false));
     CHECK(PixelPass(plugin, IDR_CASMasked_PS_compiled, {rgb}, {0, 0, 9, 9, 9}));
     CHECK(PixelPass(plugin, IDR_CASRendered_PS_compiled, {rgb}, {0, 0, 9, 0, 9}));

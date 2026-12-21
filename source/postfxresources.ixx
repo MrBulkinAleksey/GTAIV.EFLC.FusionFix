@@ -27,6 +27,7 @@ module;
 #include <unordered_map>
 #include "FusionLog.hpp"
 #include "resources/CASIds.h"
+#include "resources/SMAAIds.h"
 #include "renderer/screen_targets.hpp"
 #include "renderer/effect_cache.hpp"
 
@@ -51,7 +52,6 @@ import postfxprofiler;
 import postfxstate;
 
 #define IDR_FXAA                                 101
-#define IDR_SMAA                                 102
 #define IDR_AreaTex                              103
 #define IDR_SearchTex                            104
 #define IDR_bluenoisevolume                      105
@@ -84,13 +84,6 @@ import postfxstate;
 #define IDR_SSPrepass_PS_compiled                2128
 #define IDR_SSAdd_PS_compiled                    2129
 #define IDR_FxaaPS_compiled                      2101
-#define IDR_SMAA_EdgeDetection_compiled          2102
-#define IDR_SMAA_BlendingWeightsCalculation_compiled 2103
-#define IDR_SMAA_NeighborhoodBlending_compiled   2104
-#define IDR_SMAA_NeighborhoodBlendingHDR_compiled   2140
-#define IDR_SMAA_EdgeDetectionVS_compiled        2105
-#define IDR_SMAA_BlendingWeightsCalculationVS_compiled 2106
-#define IDR_SMAA_NeighborhoodBlendingVS_compiled 2107
 
 #ifndef SAFE_RELEASE
 #define SAFE_RELEASE(p) { if (p) { (p)->Release(); (p)=NULL; } }

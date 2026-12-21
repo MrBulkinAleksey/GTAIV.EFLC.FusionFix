@@ -1176,11 +1176,13 @@ private:
         auto& R = PostFxResources;
         const auto& edges = R.smaaWork.targets[0];
         const auto& blend = R.smaaWork.targets[1];
-        static constexpr RenderStateValue states[] = { { D3DRS_SRGBWRITEENABLE, FALSE } };
-        AppliedRenderStates linear(device, states);
+        // The weight pass writes the right-hand weight in alpha. Neither
+        // game colour masks nor alpha testing may suppress those writes.
+        auto* real = RealDevice(device);
+        AppliedRenderStates fullscreen(real, kSSRRenderStates, StateScope::DirectDraw);
         auto* blendShader = R.SMAABlendShader();
         const auto colorFilter = blendShader == R.SMAA_NeighborhoodBlendingHDR ? D3DTEXF_POINT : D3DTEXF_LINEAR;
-        if (!linear || !SetDataSamplerStates(device, 0, colorFilter) ||
+        if (!fullscreen || !SetDataSamplerStates(device, 0, colorFilter) ||
             FAILED(device->SetVertexShader(R.SMAA_EdgeDetectionVS)) ||
             FAILED(device->SetRenderTarget(0, edges.surface)) ||
             FAILED(device->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 0, 0)) ||
@@ -1189,9 +1191,10 @@ private:
             FAILED(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2)))
             return false;
 
+        // Edge detection discards empty pixels. The weight shader instead
+        // writes zero on every empty pixel, covering the whole target.
         if (FAILED(device->SetVertexShader(R.SMAA_BlendingWeightsCalculationVS)) ||
             FAILED(device->SetRenderTarget(0, blend.surface)) ||
-            FAILED(device->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 0, 0)) ||
             FAILED(device->SetPixelShader(R.SMAA_BlendingWeightsCalculation)) ||
             !BindDataSampler(device, 1, edges.texture, D3DTEXF_LINEAR) ||
             !BindDataSampler(device, 2, R.SMAA_areaTex, D3DTEXF_LINEAR) ||
@@ -1202,9 +1205,10 @@ private:
         // SDR uses hardware sRGB conversion. FP16 keeps the game's gamma
         // encoding until the final output pass, so decode inside the shader.
         const DWORD srgb = HDROutput::IsBackBufferFloat() ? FALSE : TRUE;
-        return SUCCEEDED(device->SetVertexShader(R.SMAA_NeighborhoodBlendingVS)) &&
+        const RenderStateValue outputStates[] = { { D3DRS_SRGBWRITEENABLE, srgb } };
+        AppliedRenderStates outputEncoding(real, outputStates, StateScope::DirectDraw);
+        return outputEncoding && SUCCEEDED(device->SetVertexShader(R.SMAA_NeighborhoodBlendingVS)) &&
             SetSamplerStateBoth(device, 0, D3DSAMP_SRGBTEXTURE, srgb) &&
-            SUCCEEDED(device->SetRenderState(D3DRS_SRGBWRITEENABLE, srgb)) &&
             SetDataSamplerStates(device, 4, D3DTEXF_LINEAR) &&
             DrawPostPass(device, blendShader, backBuffer, 4, blend.texture);
     }
