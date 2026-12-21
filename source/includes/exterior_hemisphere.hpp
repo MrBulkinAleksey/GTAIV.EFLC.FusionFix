@@ -4,6 +4,25 @@
 
 namespace GtaIV
 {
+    // A cold hemisphere is seeded at lower resolution. Subsequent frames
+    // refresh one full-detail tile. Reuse the scene march targets in both cases.
+    struct RayCloudUpdate
+    {
+        unsigned x{}, y{}, extent{}, width{}, height{};
+        bool Upscale() const { return width < extent || height < extent; }
+
+        static RayCloudUpdate Plan(unsigned size, unsigned tile, unsigned frame, bool continuous,
+            unsigned availableWidth, unsigned availableHeight)
+        {
+            if (!size || !tile || size % tile || !availableWidth || !availableHeight) return {};
+            const unsigned side = continuous ? size / tile : 1;
+            const unsigned extent = size / side;
+            const unsigned limit = continuous ? tile : size / 2;
+            return {(frame % side) * extent, ((frame / side) % side) * extent, extent,
+                availableWidth < limit ? availableWidth : limit, availableHeight < limit ? availableHeight : limit};
+        }
+    };
+
     // REFLECTION_MAP_COLOUR uses a displaced eye and stereographic UVs.
     // Share the same origin and axes between the cloud draw and the DXR capture.
     struct ExteriorHemisphere

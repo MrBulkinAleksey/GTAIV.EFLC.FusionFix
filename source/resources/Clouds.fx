@@ -3,8 +3,8 @@
 // (CloudsLight, matched to the sky's brightness from CloudsSkyRef), accumulated over frames
 // (CloudsResolve) and blended into the lit scene at full size right before the fog pass
 // (CloudsComposite), so the fog, SSR's history and everything after see them. The march and the
-// light are apart so each has ps_3_0's 512 slots to itself; the reflections take both in one pass
-// (Clouds). Wherever the scene is nearer than the cloud the ray stops at it, so clouds show over
+// light are apart so each has ps_3_0's 512 slots to itself; the DXR map reuses both passes. Native reflections use one
+// shorter pass (Clouds). Wherever the scene is nearer than the cloud the ray stops at it, so clouds show over
 // the sky and over anything far enough behind them alike.
 //
 // The layer's coverage is CoverageTex, the same tiling noise, scale and wind as the cloud shadows on
@@ -64,8 +64,9 @@ float4 vec4ProjInfo;
 float fNearPlane;
 float fLogDepthRange;
 
-// The view's axes in world space (xyz of each row is a column of the view to world rotation) and the
-// camera position (w).
+float4 vec4RayRect;       // origin and extent of this update in hemisphere UVs
+float4 vec4RaySums;       // used extent and half texel in the scene march targets
+// View axes in world space and camera position in w.
 float4 vec4WorldX;
 float4 vec4WorldY;
 float4 vec4WorldZ;
@@ -400,7 +401,7 @@ float3 RayDirection(float2 vpos, out float rayScale)
 // 1, LIGHT_STEPS and 0.05; the reflections (Clouds_PS) a quarter of the steps, each four times as long,
 // and two steps towards the sun from a quarter of the layer: drawn at the full size of a 1024 x 1024
 // map every frame with the scene's budget, they cost five times the scene's clouds.
-CloudSums March(float2 vpos, float3 dir, float sceneLimit, bool full, int steps, float stepScale, float lightSteps, float lightStart)
+CloudSums March(float2 vpos, float3 dir, float sceneLimit, bool full, bool screen, int steps, float stepScale, float lightSteps, float lightStart)
 {
     CloudSums sums;
     sums.transmittance = 1.0;
@@ -435,17 +436,19 @@ CloudSums March(float2 vpos, float3 dir, float sceneLimit, bool full, int steps,
     // thin cloud between two of them went missing in whole bands across the screen. The reflections
     // accumulate nothing, and their few pixels are spread over a whole car, where one frame's noise
     // showed as a grid of dimples on a bonnet: they all start half a step in.
-    float jitter = full ? frac(PixelJitter(vpos + fFrameShift) + fFrameJitter) : 0.5;
+    float jitter = screen ? frac(PixelJitter(vpos + fFrameShift) + fFrameJitter) : 0.5;
     // The steps towards the sun, each twice the last, sample the cloud at fixed distances: as a sample point
     // moved down through a cloud, each of them in turn left its top and the light jumped by its whole step,
     // and the body came out in layers, each a copy of the top's outline (by up to a fifth of the sun's
     // light per few metres where the even steps gave at most half that). The scene's clouds slide the whole
     // series by up to a step, 2^u for u from a pixel's own noise that changes every frame, and the
-    // accumulation averages the layers away; the reflections, without it, keep the fixed steps.
+    // accumulation averages the layers away. Native one-pass reflections keep fixed steps.
     // Each sample along the ray slides by its own share (the golden ratio on from the pixel's): with one
     // share for the whole ray, neighbouring pixels' light differed by up to half, and the 0.15 of this
     // frame the accumulation takes showed the noise's pattern as a grid of dots on the sunlit sides.
-    float lightJitter = frac(PixelJitter(vpos + 37.0 + fFrameShift) + fFrameJitter * 1.618034);
+    // The hemisphere has no temporal resolve. Vary the light distances
+    // along the ray only, independent of the tile and the frame.
+    float lightJitter = screen ? frac(PixelJitter(vpos + 37.0 + fFrameShift) + fFrameJitter * 1.618034) : 0.0;
     float t = t0 + max(vec4Layer.y / 24.0, t0 * FAR_STEP) * stepScale * COARSE_STEP * jitter;
     float fineLeft = 0.0;
     float lightDepth = 0.0;
@@ -588,7 +591,7 @@ CloudSums March(float2 vpos, float3 dir, float sceneLimit, bool full, int steps,
             sums.glow += weight * exp(-tau) * fLightStrength;
             // VolumetricCloudsDebug 12 takes the tops' sum for the cloud the light's march found towards
             // the sun, in thicknesses of the layer at full density.
-            sums.top += weight * (full && fDebug == 12.0 ? saturate(lightDepth / vec4Layer.y) : sun * smoothstep(0.5, 1.0, h));
+            sums.top += weight * (screen && fDebug == 12.0 ? saturate(lightDepth / vec4Layer.y) : sun * smoothstep(0.5, 1.0, h));
             sums.height += weight * h;
             sums.depth += weight * t;
             sums.transmittance *= stepTransmittance;
@@ -600,7 +603,9 @@ CloudSums March(float2 vpos, float3 dir, float sceneLimit, bool full, int steps,
     float cover = 1.0 - sums.transmittance;
     // A mean distance, where the cloud stands for the haze in front of it: the first cloud the ray
     // met is nearer than that, for a thin far cloud by kilometres, and those took too little haze.
-    sums.depth = cover > 0.0 ? sums.depth / cover : -1.0;
+    // The DXR light pass filters the raw depth moment with opacity.
+    if (!full || screen)
+        sums.depth = cover > 0.0 ? sums.depth / cover : -1.0;
     // The reflections stop at a fifth of the view left and count that as none: the cloud is opaque
     // a little sooner, and dense cloud is crossed in fewer steps. Each sum by the same share as the
     // cover, so the light per cover stays as it was.
@@ -641,11 +646,17 @@ float3 SkyTable(float3 dir)
     return min(tex2Dlod(SkyViewTex, float4(u, v, 0, 0)).rgb * vec4SkyTable.y, vec3SkyTableClamp);
 }
 
+float3 CappedAtmosphere(float3 dir, float skyLuma)
+{
+    float3 air = SkyTable(dir);
+    return air * min(1.0, 2.0 * skyLuma / max(dot(air, float3(0.2126, 0.7152, 0.0722)), 1e-4));
+}
+
 // The clouds' colour from what the march gathered, premultiplied, with the share of the scene
 // behind that shows through in alpha. full is a constant: the one pass variant leaves the matching
 // to the sky (and its debug view), which the reflections do not use, the sun power, the tops'
 // light and the undersides' darkening out, for the slots.
-float4 Light(CloudSums sums, float3 dir, bool full, float2 uv)
+float4 Light(CloudSums sums, float3 dir, bool full, bool screen, float2 uv)
 {
     float cover = 1.0 - sums.transmittance;
     [branch]
@@ -744,7 +755,7 @@ float4 Light(CloudSums sums, float3 dir, bool full, float2 uv)
     float skyMul = fSkyMatch > 0.0 && skyLuma > 1e-4 ? clamp(fSkyMatch * skyLuma, 0.1, 2.0) : 1.0;
     colour *= skyMul;
     [branch]
-    if (full && fSkyMatch > 0.0)
+    if (screen && fSkyMatch > 0.0)
     {
         float3 sky = tex2Dlod(SceneTex, float4(uv, 0, 0)).rgb;
         float behind = dot(sky, float3(0.2126, 0.7152, 0.0722));
@@ -767,9 +778,7 @@ float4 Light(CloudSums sums, float3 dir, bool full, float2 uv)
         // game's sun and its halo, which the cap above only held down.
         // Held within twice the frame's sky as well: the table's glow about the sun is up to eight times the sky's,
         // and the whole cloud would take it.
-        float3 tableSky = SkyTable(dir);
-        tableSky *= min(1.0, 2.0 * skyLuma / max(dot(tableSky, float3(0.2126, 0.7152, 0.0722)), 1e-4));
-        hazeSky = lerp(hazeSky, tableSky, vec4SkyTable.x);
+        hazeSky = lerp(hazeSky, CappedAtmosphere(dir, skyLuma), vec4SkyTable.x);
         float3 termHaze = hazeSky * (cover * (1.0 - haze));
 
         // VolumetricCloudsDebug: 2 the clouds grey at the sky they are matched to; 3 to 10 one term of
@@ -799,6 +808,14 @@ float4 Light(CloudSums sums, float3 dir, bool full, float2 uv)
         }
         return float4(colour * haze + termHaze, 1.0 - cover);
     }
+    // Reflected directions have no scene backdrop. Use the same capped
+    // atmospheric haze as the sky and transmit the remaining environment.
+    [branch]
+    if (full && !screen && vec4SkyTable.x > 0.0 && skyLuma > 1e-4 && fSkyMatch > 0.0)
+    {
+        float scatter = cover * (1.0 - haze) * vec4SkyTable.x;
+        return float4(colour * haze + CappedAtmosphere(dir, skyLuma) * scatter, saturate(1.0 - cover * haze - scatter));
+    }
     return float4(colour * haze, 1.0 - cover * haze);
 }
 
@@ -807,19 +824,28 @@ float4 Clouds_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
 {
     float rayScale;
     float3 dir = RayDirection(vpos, rayScale);
-    return Light(March(vpos, dir, SceneDistance(uv, rayScale), false, CLOUD_STEPS / 4, 4.0 + 1.5 * fEffectPressure, 2.0, 0.25), dir, false, uv);
+    return Light(March(vpos, dir, SceneDistance(uv, rayScale), false, false, CLOUD_STEPS / 4, 4.0 + 1.5 * fEffectPressure, 2.0, 0.25), dir, false, false, uv);
 }
 
 // Inverse stereographic projection. No screen depth here, the traced ray already tested visibility.
-float4 RayClouds_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
+float3 HemisphereRay(float2 uv)
 {
     float2 p = uv * 2.0 - 1.0;
     float r2 = dot(p, p);
-    float3 dir = float3(2.0 * p, 1.0 - r2) / (1.0 + r2);
-    float4 cloud = Light(March(vpos, dir, 1e9, false, CLOUD_STEPS / 4, 4.0 + 1.5 * fEffectPressure, 2.0, 0.25), dir, false, uv);
-    // An invalid or unlit sample must not occlude the native reflection map.
+    return float3(2.0 * p, 1.0 - r2) / (1.0 + r2);
+}
+
+float4 ValidCloud(float4 cloud)
+{
     cloud.rgb = Finite(cloud.rgb);
     return any(cloud.rgb > 0.0) && cloud.a >= 0.0 && cloud.a <= 1.0 ? cloud : float4(0,0,0,1);
+}
+
+float4 RayClouds_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
+{
+    float3 dir = HemisphereRay(uv);
+    float4 cloud = Light(March(vpos, dir, 1e9, false, false, CLOUD_STEPS / 4, 4.0 + 1.5 * fEffectPressure, 2.0, 0.25), dir, false, false, uv);
+    return ValidCloud(cloud);
 }
 
 // The march at half size, its sums in two targets: (transmittance, sun, shade, silver) and (glow,
@@ -828,13 +854,28 @@ void CloudsMarch_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS, out float4 sums0 
 {
     float rayScale;
     float3 dir = RayDirection(vpos, rayScale);
-    CloudSums sums = March(vpos, dir, SceneDistance(uv, rayScale), true, CLOUD_STEPS, 1.0 + 0.35 * fEffectPressure, LIGHT_STEPS, 0.05);
+    CloudSums sums = March(vpos, dir, SceneDistance(uv, rayScale), true, true, CLOUD_STEPS, 1.0 + 0.35 * fEffectPressure, LIGHT_STEPS, 0.05);
     sums0 = float4(sums.transmittance, sums.sun, sums.shade, sums.silver);
     sums1 = float4(sums.glow, sums.depth, sums.top, sums.height);
 }
 
-// The light from the march's sums, at half size, for the accumulation.
-float4 CloudsLight_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
+// Keep the scene density profile, self-shadowing and physical opacity.
+// Four light steps cover the same distance as the scene's five on average.
+void RayCloudMarch_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS, out float4 sums0 : COLOR0, out float4 sums1 : COLOR1)
+{
+    float3 dir = HemisphereRay(vec4RayRect.xy + uv * vec4RayRect.zw);
+    if (dir.z <= -0.01)
+    {
+        sums0 = float4(1,0,0,0);
+        sums1 = 0.0;
+        return;
+    }
+    CloudSums sums = March(vpos, dir, 1e9, true, false, CLOUD_STEPS / 2, 2.0 + 1.5 * fEffectPressure, 4.0, 0.05 * (31.0 / 15.0));
+    sums0 = float4(sums.transmittance, sums.sun, sums.shade, sums.silver);
+    sums1 = float4(sums.glow, sums.depth, sums.top, sums.height);
+}
+
+CloudSums ReadCloudSums(float2 uv)
 {
     float4 sums0 = tex2Dlod(MarchTex0, float4(uv, 0, 0));
     float4 sums1 = tex2Dlod(MarchTex1, float4(uv, 0, 0));
@@ -847,7 +888,22 @@ float4 CloudsLight_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
     sums.depth = sums1.y;
     sums.top = sums1.z;
     sums.height = sums1.w;
-    return Light(sums, WorldRay(vpos), true, uv);
+    return sums;
+}
+
+float4 CloudsLight_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
+{
+    return Light(ReadCloudSums(uv), WorldRay(vpos), true, true, uv);
+}
+
+float4 RayCloudLight_PS(float2 uv : TEXCOORD0) : COLOR0
+{
+    float3 dir = HemisphereRay(vec4RayRect.xy + uv * vec4RayRect.zw);
+    float2 coord = clamp(uv * vec4RaySums.xy, vec4RaySums.zw, vec4RaySums.xy - vec4RaySums.zw);
+    CloudSums sums = ReadCloudSums(coord);
+    // Empty texels must not pull the cloud towards the eye during upscaling.
+    sums.depth /= max(1.0 - sums.transmittance, 1e-3);
+    return ValidCloud(Light(sums, dir, true, false, uv));
 }
 
 // The history read with a Catmull-Rom filter in five bilinear reads: read bilinearly each frame as the
@@ -958,6 +1014,24 @@ technique RayClouds
     {
         VertexShader = compile vs_3_0 FullscreenQuadVS();
         PixelShader = compile ps_3_0 RayClouds_PS();
+    }
+}
+
+technique RayCloudMarch
+{
+    pass March
+    {
+        VertexShader = compile vs_3_0 FullscreenQuadVS();
+        PixelShader = compile ps_3_0 RayCloudMarch_PS();
+    }
+}
+
+technique RayCloudLight
+{
+    pass Light
+    {
+        VertexShader = compile vs_3_0 FullscreenQuadVS();
+        PixelShader = compile ps_3_0 RayCloudLight_PS();
     }
 }
 

@@ -1390,7 +1390,7 @@ float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 
 // Reprojects last frame's DXR reflection result (RayReflectionsTex: HDR rgb, linear view depth in .a)
 // with depth-aware 2x2 bilinear filtering and ring-search disocclusion fallback (ported from FEAR).
-float4 SampleRayReflections(float2 uv, float3 C, float gloss)
+float4 SampleRayReflections(float2 uv, float3 C, float gloss, float surfaceWeight)
 {
     float4 old = HistoryClip(C);
     if (old.w <= 0.01)
@@ -1500,6 +1500,10 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss)
                     tex2Dlod(RayCloudTex,float4(cloudUV+float2(-r.y,r.x),0,0)) +
                     tex2Dlod(RayCloudTex,float4(cloudUV+float2(r.y,-r.x),0,0))) / 6.0;
             }
+            // Gloss boost raises confidence in scene hits. A cloud already
+            // has physical coverage. Cancel only the boost above unity before
+            // SSR_PS applies surfaceWeight, keeping RGB and opacity paired.
+            skyWeight /= max(surfaceWeight, 1.0);
             // RGB already includes opacity. Alpha stores transmittance.
             raySum += cloud.rgb * (skyWeight * fRayCloudBrightness);
             hitWeight += skyWeight * saturate(1.0 - cloud.a);
@@ -1545,7 +1549,7 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         [branch]
         if (nearWeight > 0.0)
         {
-            dxr = SampleRayReflections(uv, C, gloss);
+            dxr = SampleRayReflections(uv, C, gloss, surfaceWeight);
             dxr.a *= nearWeight;
         }
     }

@@ -663,6 +663,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     // reprojection. Resolve into the first, keeping the previous frame intact.
     auto& [previousClouds, sums, geometry, lit] = clouds.targets;
     auto& output = history ? sums : lit;
+    GtaIV::RayCloudUpdate update{};
     auto bindTextures = [&](IDirect3DSurface9* target, bool marching)
     {
         // Bind just the inputs read by this entry point in Clouds.fx. Each
@@ -681,7 +682,11 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         if (target == R.CloudSkyRefSurf)
             return depth() && SetTextureBoth(pDevice, 6, sceneBase) && sky();
         if (target == R.RayCloudSurf)
-            return noise() && brightness();
+        {
+            if (!R.fineReflections) return noise() && brightness();
+            return SetTextureBoth(pDevice, 2, detail) && brightness() && sky() &&
+                SetTextureBoth(pDevice, 8, sums.texture) && SetTextureBoth(pDevice, 9, geometry.texture);
+        }
         if (marching)
             return depth() && noise();
         if (target == lit.surface)
@@ -696,15 +701,9 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     auto drawPass = [&](const char* techniqueName, IDirect3DSurface9* target, float w, float h, bool blend, int profile,
                         bool projectHemisphere = false, IDirect3DSurface9* second = nullptr)
     {
-        // A camera cut, a new allocation or a gap needs a complete hemisphere.
-        // Screen-space accumulation has its own independent history.
-        const bool tile = target && target == R.RayCloudSurf && R.nRayCloudFrame &&
-            FrameHistory::CanReproject(R.nRayCloudFrame);
-        const UINT side = tile ? R.rayCloudSize / R.RayCloudTileSize() : 1u;
-        const UINT phase = FrameHistory::Frame() % (side * side);
-        if (tile) w = h = float(R.RayCloudTileSize());
-        const float x0 = target == sceneSurface ? originX : float(phase % side) * w;
-        const float y0 = target == sceneSurface ? originY : float(phase / side) * h;
+        const bool rayTarget = target && target == R.RayCloudSurf;
+        const float x0 = target == sceneSurface ? originX : rayTarget ? float(update.x) : 0.f;
+        const float y0 = target == sceneSurface ? originY : rayTarget ? float(update.y) : 0.f;
         // The light pass sampled the scene. Unbind it before compositing.
         if (target == sceneSurface && multiPass && !SetTextureBoth(pDevice, 6, nullptr))
             return false;
@@ -732,7 +731,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             for (auto& vertex : screenQuad.vertices)
                 hemisphere.WorldUV(vertex.u, vertex.v);
         }
-        else if (tile)
+        else if (rayTarget && !R.fineReflections)
         {
             for (auto& vertex : screenQuad.vertices)
             {
@@ -759,11 +758,6 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         }
         if (FAILED(effect->End()) || !drawn)
             return false;
-        if (target == R.RayCloudSurf)
-        {
-            if (tile) ++R.rayCloudTileUpdates;
-            else ++R.rayCloudFullUpdates;
-        }
         return true;
     };
 
@@ -785,9 +779,44 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         // in scene exposure for directions outside the camera frustum.
         if (rayClouds && EnsureRayCloudMap(pDevice) && R.nRayCloudFrame != FrameHistory::Frame())
         {
-            const float size = float(R.rayCloudSize);
-            R.nRayCloudFrame = drawPass("RayClouds", R.RayCloudSurf, size, size, false, kProfCloudsDXR)
-                ? FrameHistory::Frame() : 0;
+            const bool tile = R.nRayCloudFrame && FrameHistory::CanReproject(R.nRayCloudFrame);
+            update = GtaIV::RayCloudUpdate::Plan(R.rayCloudSize, R.RayCloudTileSize(), FrameHistory::Frame(),
+                tile, clouds.width, clouds.height);
+            const float extent = float(update.extent);
+            auto drawHemisphere = [&]
+            {
+                if (!update.width || !update.height) return false;
+                ProfilerScope timedRay(pDevice, kProfCloudsDXR);
+                if (!R.fineReflections)
+                    return drawPass("RayClouds", R.RayCloudSurf, extent, extent, false, -1);
+
+                // Scene history lives in previousClouds. The scene march below
+                // overwrites both scratch targets before reading them again.
+                const float size = float(R.rayCloudSize);
+                const D3DXVECTOR4 rect(update.x / size, update.y / size, extent / size, extent / size);
+                const D3DXVECTOR4 scratch(update.width / halfWidth, update.height / halfHeight,
+                    0.5f / halfWidth, 0.5f / halfHeight);
+                if (FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4RayRect"), &rect)) ||
+                    FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4RaySums"), &scratch)))
+                    return false;
+                const bool marched = drawPass("RayCloudMarch", sums.surface, float(update.width), float(update.height),
+                    false, -1, false, geometry.surface);
+                if (FAILED(real->SetRenderTarget(1, nullptr)) || !marched) return false;
+                auto filter = [&](D3DTEXTUREFILTERTYPE mode) {
+                    return !update.Upscale() || (SetDataSamplerStates(pDevice, 8, mode) &&
+                        SetDataSamplerStates(pDevice, 9, mode));
+                };
+                const bool drawn = filter(D3DTEXF_LINEAR) &&
+                    drawPass("RayCloudLight", R.RayCloudSurf, extent, extent, false, -1);
+                const bool unbound = SetTextureBoth(pDevice, 8, nullptr) && SetTextureBoth(pDevice, 9, nullptr);
+                return filter(D3DTEXF_POINT) && unbound && drawn;
+            };
+            R.nRayCloudFrame = drawHemisphere() ? FrameHistory::Frame() : 0;
+            if (R.nRayCloudFrame)
+            {
+                if (tile) ++R.rayCloudTileUpdates;
+                else ++R.rayCloudFullUpdates;
+            }
         }
         // The march into its two targets, then its light into the half size clouds.
         const bool marched = drawPass("CloudsMarch", sums.surface, halfWidth, halfHeight, false, kProfCloudsMarch, false, geometry.surface);

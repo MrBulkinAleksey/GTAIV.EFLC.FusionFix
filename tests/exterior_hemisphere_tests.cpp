@@ -1,6 +1,34 @@
 #include "check.hpp"
 #include "exterior_hemisphere.hpp"
 
+TEST(ray_clouds_cover_the_whole_dome_after_a_cut_and_update_each_tile_once)
+{
+    using Update = GtaIV::RayCloudUpdate;
+    const auto cold = Update::Plan(1536,512,7,false,960,540);
+    CHECK(!cold.x && !cold.y && cold.extent == 1536);
+    CHECK(cold.Upscale() && cold.width == 768 && cold.height == 540);
+    for (unsigned size : {512u,768u,1024u,1536u})
+    {
+        const unsigned tile = size >= 1024 ? 512 : 256;
+        const unsigned side = size / tile;
+        unsigned written = 0;
+        for (unsigned f = 5; f < 5 + side * side; ++f)
+        {
+            const auto update = Update::Plan(size,tile,f,true,960,540);
+            CHECK(!update.Upscale() && update.extent == tile);
+            CHECK(update.x + tile <= size && update.y + tile <= size);
+            CHECK(update.x % tile == 0 && update.y % tile == 0);
+            written |= 1u << (update.x / tile + side * (update.y / tile));
+        }
+        CHECK(written == (1u << (side * side)) - 1);
+    }
+    const auto small = Update::Plan(1536,512,8,true,640,400);
+    CHECK(small.Upscale() && small.width == 512 && small.height == 400);
+    CHECK(small.x == 1024 && small.y == 1024);
+    CHECK(!Update::Plan(768,512,0,true,640,400).extent);
+    CHECK(!Update::Plan(768,256,0,true,640,0).extent);
+}
+
 TEST(exterior_capture_checks_depth_where_colour_filters_multiple_source_texels)
 {
     using Sky = GtaIV::ExteriorHemisphere;
