@@ -8999,6 +8999,27 @@ export void PublishRayCoronas(const float (*batch)[8], uint32_t count)
     coronaTime = GetTickCount64();
 }
 
+// Render thread, only during a reflection capture. The texture can survive
+// a missing submission, so never attribute a newer packet to an older image.
+export std::string DescribeReflectionSprites(uint32_t textureFrame)
+{
+    const auto* packet = link.shared;
+    if (!packet || !packet->FrameSerial || packet->Frame.FrameIndex != textureFrame)
+        return "DXR sprite inputs unavailable for this texture frame";
+    const auto& fx = packet->Frame.Fx;
+    uint32_t blended = 0, atlas = 0, multiply = 0;
+    for (size_t i = 0; i < fx.Particles && i < std::size(fx.Particle); ++i)
+    {
+        if (fx.Particle[i].Opacity >= 0.f) continue;
+        ++blended;
+        if (fx.ParticleShape[i][3] > 0.f) ++atlas;
+    }
+    for (size_t i = 0; i < packet->BillboardCount && i < std::size(packet->Billboards); ++i)
+        if (packet->Billboards[i].Flags & RayTracingSceneProtocol::BillboardFlags::Multiply) ++multiply;
+    return std::format("DXR sprite inputs frame {} view {} local {} blended {} atlas requests {} distant {} raster multiply {}",
+        textureFrame,fx.Debug,fx.Particles,blended,atlas,fx.Distant,multiply);
+}
+
 export std::string InspectRayPlacement(uint16_t model, const float* position)
 {
     if (!reflectionsEnabled.load() || !link.shared || !link.sent)

@@ -427,6 +427,12 @@ namespace FrameCapture
                 frame, R.nRTReflectionFrame, R.bRTReflectionValid, FrameHistory::CanReproject(R.nRTReflectionFrame), R.SSREnabled());
             text += "      " + line + "\n";
             summary += line + "\n";
+            if (R.bRTReflectionValid)
+            {
+                const auto sprites = DescribeReflectionSprites(R.nRTReflectionFrame);
+                text += "      " + sprites + "\n";
+                summary += sprites + "\n";
+            }
             saveRayTexture(R.RayWorldTexture(), "DXR world reflection", "rt-reflection");
         }
     }

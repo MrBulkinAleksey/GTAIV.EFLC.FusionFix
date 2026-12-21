@@ -335,6 +335,8 @@ Send a `frame_capture` request with `rtprobes` set to `world`, `glass` or `both`
 
 Check the texture frame, validity and reprojection status in the summary. Each probe reports the texel coordinates and unfiltered RGBA values stored in the buffer. World alpha encodes signed depth. Glass alpha encodes pane depth. Expect an empty picture list and zero tracked draws. This mode still copies each selected surface to system memory once. Keep it separate from timing runs. Use `rtreflection=1` or `rtglass=1` in a separate request for full images.
 
+World captures include the matching packet's debug view, local and distant sprite counts, blended local sprites, alpha atlas requests and multiplicative draws in the raster list. Atlas requests do not guarantee residency. If the texture and packet frames differ, the counts are unavailable. These totals describe the scene. Use `dxr_view` mode 8 to identify the nearest layer at the probe itself.
+
 ## Storefront reflection visibility
 
 Face the shop window with the OPEN and NO SMOKING signs near (-1069, 1014, 14). Inspect the building with `material_inspect` and capture `frame_capture` with `rtglass=1`. A reflective thin pane carries both the storefront and thin-glass bits. Check the first texel for the previous frame stamp and the rest of the RGBA16F texture for positive pane depths. A valid stamp alone only confirms that the dispatch ran.
