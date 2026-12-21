@@ -141,24 +141,8 @@ namespace DxrReflections
                 if (update.reset) continue;
                 Source contact{b[0],b[1],b[2],time,0.f,8u};
                 waves.push_back({contact,0.16f});
-                for (auto layer:{field.get(),swell.get()})
-                {
-                    layer->Push(b[0],b[1],-0.1f,extended ? 0.65f : 0.f);
-                    if (extended)
-                    {
-                        for (int j=0; j<24; ++j)
-                        {
-                            const float angle = j*0.2617994f;
-                            const float radius = 3.5f*layer->cell;
-                            layer->Push(b[0]+radius*std::cos(angle),b[1]+radius*std::sin(angle),-0.014f,0.42f);
-                        }
-                    }
-                    for (int j=0;j<12;++j)
-                    {
-                        const float angle=j*0.5235988f;
-                        layer->Push(b[0]+2.f*layer->cell*std::cos(angle),b[1]+2.f*layer->cell*std::sin(angle),0.042f);
-                    }
-                }
+                for (auto* layer : {field.get(),swell.get()})
+                    layer->PushBlast(b[0],b[1],extended);
             }
             if (update.sample)
             {

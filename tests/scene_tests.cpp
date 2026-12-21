@@ -998,6 +998,28 @@ TEST(wake_grid_retains_world_positions_across_shifts_and_substeps)
     CHECK(grid.active && grid.slope[48*96+47] == 0x8080u);
 }
 
+TEST(water_blast_preserves_ring_spacing_in_both_wake_layers)
+{
+    using Field = RS::WaterWakeField;
+    for (bool large : {false,true})
+        for (bool extended : {false,true})
+        {
+            auto layer = std::make_unique<Field>(large,0u);
+            layer->Centre(0.f,0.f);
+            layer->PushBlast(0.f,0.f,extended);
+            layer->Advance(large ? 100u : 33u);
+            const auto& grid = layer->grid;
+            CHECK(grid.active == 1.f);
+            CHECK(std::abs(grid.scale * (large ? 2.5f : Field::Cell) - 1.f) < 1e-5f);
+            // The ring two cells from the centre rises above the trough.
+            CHECK((grid.slope[48*Field::Side+47] & 255u) > 128u);
+            CHECK((grid.slope[48*Field::Side+51] & 255u) > 128u);
+            uint32_t foam[288]{};
+            layer->UpdateFoam(foam);
+            CHECK((foam[24*6+3] != 0u) == (extended && !large));
+        }
+}
+
 TEST(wake_lifetime_can_end_exactly_at_clock_wrap)
 {
     auto layer = std::make_unique<RS::WaterWakeField>(true,0u-22000u);

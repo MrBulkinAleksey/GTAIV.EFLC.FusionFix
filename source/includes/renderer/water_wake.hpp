@@ -89,6 +89,23 @@ namespace RenderScene
             active = true;
         }
 
+        // Both layers use the same stencil in grid cells. Derive world
+        // radii here so the large swell keeps its wider footprint.
+        void PushBlast(float x, float y, bool extended)
+        {
+            Push(x,y,-0.1f,extended ? 0.65f : 0.f);
+            const auto ring = [&](int count, float angleStep, float radius, float amount, float bubbles)
+            {
+                for (int j = 0; j < count; ++j)
+                {
+                    const float angle = j * angleStep;
+                    Push(x + radius*std::cos(angle),y + radius*std::sin(angle),amount,bubbles);
+                }
+            };
+            if (extended) ring(24,0.2617994f,3.5f*cell,-0.014f,0.42f);
+            ring(12,0.5235988f,2.f*cell,0.042f,0.f);
+        }
+
         void Advance(uint32_t time)
         {
             if (active && time - lastPush >= lifetime)
