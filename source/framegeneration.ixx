@@ -1272,7 +1272,8 @@ namespace
         }
 
         // Deferred presentation takes the generated surface in the next frame.
-        const bool deferred = pacing && bDeferredSetting && !bDeferredBroken && !bEndOfFrameOnly && !(nDebug & Debug::Similarity);
+        const bool compare = (nDebug & Debug::Similarity) != 0;
+        const bool deferred = pacing && bDeferredSetting && !bDeferredBroken && !bEndOfFrameOnly && !compare;
         IDirect3DSurface9* presentSurface = nullptr;
         IDirect3DSurface9* generatedSurface = nullptr;
         PresentRT->mD3DTexture->GetSurfaceLevel(0, &presentSurface);
@@ -1284,105 +1285,75 @@ namespace
         auto hdr = HDROutput::IsActive();
         Profile(device, Upscaler::ProfilePart::FrameGenerationCopies, false);
 
-        // Deferred: the helper generates while the next frame renders, both frames go inside it, the game's Present not
-        if (copied && deferred)
+        if (copied && (deferred || generatedSurface))
         {
             Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, true);
-            bool posted = Upscaler::PostGenerate(PresentRT->mD3DTexture, HudLessRT->mD3DTexture, hdr ? HDROutput::GetPeakNits() : 0.0f);
+            const bool posted = Upscaler::PostGenerate(PresentRT->mD3DTexture, HudLessRT->mD3DTexture,
+                hdr ? HDROutput::GetPeakNits() : 0.0f);
+            // Seed the helper after a cut, but only fetch a frame we can
+            // show or compare. Keep the immediate copy adjacent to the post
+            // so DXVK can skip a second flush.
+            const bool paced = posted && pacing && !Upscaler::WasGenerateReset() && FrameMs > 0.0;
+            const bool show = paced || mode == Mode::ShowGenerated;
+            const bool take = posted && !deferred && (show || compare);
+            const bool taken = take && Upscaler::TakeGenerated(GeneratedRT->mD3DTexture, true);
+            const bool waiting = deferred && paced;
+            if (!waiting && !take) Upscaler::DropGenerated();
             Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, false);
-            // Not a frame generated without a previous one, nor before the frame time is known: the game's Present shows
-            // this frame as it is
-            bool paced = posted && !Upscaler::WasGenerateReset() && FrameMs > 0.0;
-            Profile(device, Upscaler::ProfilePart::FrameGenerationShow, true);
-            if (paced)
-            {
-                static bool first = true;
-                if (first)
-                    Log("First frame generated at %ux%u%s, shown inside the next frame", desc.Width, desc.Height, hdr ? ", HDR" : "");
-                first = false;
 
+            if (!posted || (take && !taken))
+                LogOnce(2, "Generate failed, see GTAIV.EFLC.FusionFix.Upscaler.log and GTAIV.EFLC.FusionFix.UpscalerHelper.log");
+            if (taken && compare)
+            {
+                if (Upscaler::WasGenerateReset())
+                {
+                    PreviousSmall.clear();
+                    OlderSmall.clear();
+                    GeneratedSmall.clear();
+                }
+                IDirect3DSurface9* hudLessSurface = nullptr;
+                HudLessRT->mD3DTexture->GetSurfaceLevel(0, &hudLessSurface);
+                CompareGenerated(device, presentSurface, generatedSurface, hudLessSurface);
+                SAFE_RELEASE(hudLessSurface);
+            }
+
+            Profile(device, Upscaler::ProfilePart::FrameGenerationShow, true);
+            bool shown = false;
+            if (taken && show)
+            {
+                shown = (sharpen && SharpenFrame(device, GeneratedRT, backBuffer, hudLess)) ||
+                    SUCCEEDED(device->StretchRect(generatedSurface, nullptr, backBuffer, nullptr, D3DTEXF_POINT));
+                if (shown) Mark(device, backBuffer, true);
+                else LogOnce(12, "Generated frame copy failed, showing the rendered frame once");
+            }
+            if (!waiting && !shown && sharpen)
+                SharpenRendered(device, backBuffer, hudLess);
+
+            // The rendered frame waits only if its partner was put in the
+            // back buffer or will be taken during the next frame.
+            if (waiting || (paced && shown))
+            {
                 bPendingRenderedSharpen = sharpen;
                 PendingFrame = FrameNumber;
-                bPendingGeneratedSharpen = sharpen;
-                bGeneratedTaken = false;
-                bPendingGenerated = true;
                 bPending = true;
-                bSkipPresent = true;
-                bDeferredFlow = true;
-                LogFlow(true);
+                bDeferredFlow = waiting;
+                LogFlow(waiting);
                 FusionFix::bFrameGenerationPresenting = true;
-                PendingGeneratedDue = After(Now(), std::clamp(FrameMs * fShowGeneratedAt, 0.0, 50.0));
-            }
-            else
-            {
-                if (!posted)
-                    LogOnce(2, "Generate failed, see GTAIV.EFLC.FusionFix.Upscaler.log and GTAIV.EFLC.FusionFix.UpscalerHelper.log");
-                Upscaler::DropGenerated();
-                if (sharpen)
-                    SharpenRendered(device, backBuffer, hudLess);
-            }
-            Profile(device, Upscaler::ProfilePart::FrameGenerationShow, false);
-        }
-        else if (copied && generatedSurface)
-        {
-            Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, true);
-            bool generated = Upscaler::Generate(PresentRT->mD3DTexture, HudLessRT->mD3DTexture, GeneratedRT->mD3DTexture,
-                hdr ? HDROutput::GetPeakNits() : 0.0f);
-            Profile(device, Upscaler::ProfilePart::FrameGenerationGenerate, false);
-            if (generated)
-            {
-                static bool first = true;
-                if (first)
-                    Log("First frame generated at %ux%u%s", desc.Width, desc.Height, hdr ? ", HDR" : "");
-                first = false;
-
-                if (nDebug & Debug::Similarity)
+                if (waiting)
                 {
-                    if (Upscaler::WasGenerateReset())
-                    {
-                        PreviousSmall.clear();
-                        OlderSmall.clear();
-                        GeneratedSmall.clear();
-                    }
-                    IDirect3DSurface9* hudLessSurface = nullptr;
-                    HudLessRT->mD3DTexture->GetSurfaceLevel(0, &hudLessSurface);
-                    CompareGenerated(device, presentSurface, generatedSurface, hudLessSurface);
-                    SAFE_RELEASE(hudLessSurface);
+                    bPendingGeneratedSharpen = sharpen;
+                    bGeneratedTaken = false;
+                    bPendingGenerated = true;
+                    bSkipPresent = true;
+                    PendingGeneratedDue = After(Now(), std::clamp(FrameMs * fShowGeneratedAt, 0.0, 50.0));
                 }
-
-                // The game presents the generated frame, the rendered one waits in PresentRT. Not a frame generated
-                // without a previous one, nor before the frame time is known.
-                bool paced = pacing && !Upscaler::WasGenerateReset() && FrameMs > 0.0;
-                Profile(device, Upscaler::ProfilePart::FrameGenerationShow, true);
-                bool shown = false;
-                if (mode == Mode::ShowGenerated || paced)
+                else
                 {
-                    shown = (sharpen && SharpenFrame(device, GeneratedRT, backBuffer, hudLess)) ||
-                        SUCCEEDED(device->StretchRect(generatedSurface, nullptr, backBuffer, nullptr, D3DTEXF_POINT));
-                    if (shown) Mark(device, backBuffer, true);
-                    else LogOnce(12, "Generated frame copy failed, showing the rendered frame once");
-                }
-                if (!shown && sharpen)
-                    SharpenRendered(device, backBuffer, hudLess);
-                Profile(device, Upscaler::ProfilePart::FrameGenerationShow, false);
-                if (paced && shown)
-                {
-                    bPendingRenderedSharpen = sharpen;
-                    PendingFrame = FrameNumber;
-                    bDeferredFlow = false;
-                    LogFlow(false);
-                    FusionFix::bFrameGenerationPresenting = true;
                     GeneratedAt = Now();
                     PendingDue = After(GeneratedAt, std::clamp(FrameMs * fDelay, 0.0, 50.0));
-                    bPending = true;
                 }
             }
-            else
-            {
-                LogOnce(2, "Generate failed, see GTAIV.EFLC.FusionFix.Upscaler.log and GTAIV.EFLC.FusionFix.UpscalerHelper.log");
-                if (sharpen)
-                    SharpenRendered(device, backBuffer, hudLess);
-            }
+            Profile(device, Upscaler::ProfilePart::FrameGenerationShow, false);
         }
         else
         {

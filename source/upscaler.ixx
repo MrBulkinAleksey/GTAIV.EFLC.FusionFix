@@ -2894,12 +2894,6 @@ export namespace Upscaler
         generatedValue = 0;
     }
 
-    // Both at once: generated receives the frame between the previous one and present
-    bool Generate(IDirect3DTexture9* present, IDirect3DTexture9* hudLess, IDirect3DTexture9* generated, float maxLuminance)
-    {
-        return generated && PostGenerate(present, hudLess, maxLuminance) && TakeGenerated(generated, true);
-    }
-
     // Presentation by the helper: set up, and no Present failed since
     bool IsPresentReady()
     {
