@@ -98,7 +98,9 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // Keep a wire's own motion even where a second silhouette crosses it.
     const bool thin = ThinForeground(farCount,id.x,id.y,renderSize.x,renderSize.y);
     const bool dilate = nearCount >= 2 && !thin && (receiverInside || !finiteMotion);
-    [branch] if (dilate || (masks && nearCount > 0))
+    const float edgeLimit = ForegroundMaskLimit(thin);
+    const bool maskEdge = masks && nearCount > 0 && reactive < edgeLimit;
+    [branch] if (dilate || maskEdge)
     {
         const float2 foreground = velocity[source];
         if (MotionWithinViewport(foreground.x, foreground.y))
@@ -114,8 +116,8 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 if (InputBorrowInside(borrowed.x, borrowed.y, donor.x, donor.y, renderSize.x, renderSize.y))
                     mv = foreground;
             }
-            if (masks)
-                reactive = max(reactive, (thin ? 0.18 : 0.45) * smoothstep(0.5, 5.0, sqrt(distanceSq)));
+            if (maskEdge)
+                reactive = max(reactive, edgeLimit * smoothstep(0.5, 5.0, sqrt(distanceSq)));
         }
     }
     // Mask generation already has the centre alpha. Motion alone only
@@ -127,12 +129,14 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     [branch] if (validHit && !masks && (features & InputTransparency))
         alpha = InputAlpha(p);
     const bool mixReflection = AllowReflectionMotion(nearCount,thin,alpha,receiverInside);
-    [branch] if (validHit && (masks || mixReflection))
+    const float hitConfidence = saturate(hit.w);
+    const bool maskReflection = masks && ReflectionCanRaiseMasks(hitConfidence, reactive, coverage);
+    [branch] if (validHit && (maskReflection || mixReflection))
     {
         const float4 spec = material[p];
         const float gloss = saturate(min(spec.r, spec.b) * spec.g * 2.0);
-        const float weight = saturate(hit.w) * gloss;
-        if (masks)
+        const float weight = hitConfidence * gloss;
+        if (maskReflection)
         {
             const float disagreement = saturate(length((hit.xy - mv) * float2(renderSize)) / 6.0);
             reactive = max(reactive, weight * disagreement);
@@ -156,12 +160,13 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         currentLighting[p] = float2(light, 1.0 - z);
         // Lighting history is a jittered raster, unlike upscaler motion.
         const float2 old = previousPx + previousJitter;
-        if ((features & InputLightingHistory) && validMotion && InsideRaster(old.x, old.y, renderSize.x, renderSize.y))
+        [branch] if ((features & InputLightingHistory) && validMotion && reactive < LightingMaskLimit &&
+            InsideRaster(old.x, old.y, renderSize.x, renderSize.y))
         {
             const float2 prior = previousLighting[int2(old)];
             const float confidence = 1.0 - smoothstep(tolerance, 2.0 * tolerance, abs(prior.y - (1.0 - z)));
             const float change = abs(light - prior.x) / (1.0 + max(abs(light), abs(prior.x)));
-            reactive = max(reactive, confidence * 0.75 * smoothstep(0.04, 0.5, change));
+            reactive = max(reactive, confidence * LightingMaskLimit * smoothstep(0.04, 0.5, change));
         }
     }
     motionOut[p] = all(isfinite(mv)) ? clamp(mv, -1.0, 1.0) : 0.0;

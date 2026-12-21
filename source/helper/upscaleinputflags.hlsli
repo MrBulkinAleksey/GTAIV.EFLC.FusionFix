@@ -35,6 +35,20 @@ INPUT_SHARED bool ThinForeground(INPUT_UINT farther, INPUT_UINT x, INPUT_UINT y,
     return 2u * farther >= columns * rows;
 }
 
+// These contributions only raise the existing masks. A motion vector
+// can still be needed independently of its contribution to either mask.
+static INPUT_SHARED const float LightingMaskLimit = 0.75f;
+
+INPUT_SHARED float ForegroundMaskLimit(bool thin)
+{
+    return thin ? 0.18f : 0.45f;
+}
+
+INPUT_SHARED bool ReflectionCanRaiseMasks(float confidence, float reactive, float coverage)
+{
+    return reactive < confidence || coverage < 0.5f * confidence;
+}
+
 // Reactive starts at alpha and only grows. Even a saturated HDR peak
 // cannot raise it unless half the neighbourhood coverage exceeds it.
 INPUT_SHARED float InputHighlightWeight(bool gatherAlpha, float coverage, float reactive)

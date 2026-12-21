@@ -703,6 +703,28 @@ TEST(upscale_highlight_culling_preserves_the_full_reactive_mask)
                 }
 }
 
+TEST(upscale_mask_limits_preserve_reactivity_and_composition_independently)
+{
+    using namespace UpscaleInput;
+    CHECK(ForegroundMaskLimit(true) == 0.18f);
+    CHECK(ForegroundMaskLimit(false) == 0.45f);
+    CHECK(LightingMaskLimit == 0.75f);
+    CHECK(ReflectionCanRaiseMasks(0.5f, 1.f, 0.24f));
+    CHECK(ReflectionCanRaiseMasks(0.5f, 0.49f, 1.f));
+    CHECK(!ReflectionCanRaiseMasks(0.5f, 0.5f, 0.25f));
+    for (float reactive : {0.f,0.18f,0.45f,0.75f,1.f})
+        for (float coverage : {0.f,0.125f,0.25f,0.5f,1.f})
+            for (float confidence : {0.f,0.25f,0.5f,0.75f,1.f})
+                for (float gloss : {0.f,0.3f,1.f})
+                    for (float disagreement : {0.f,0.7f,1.f})
+                    {
+                        const float weight = confidence * gloss;
+                        const float culled = ReflectionCanRaiseMasks(confidence, reactive, coverage) ? weight : 0.f;
+                        CHECK(std::max(reactive,weight*disagreement) == std::max(reactive,culled*disagreement));
+                        CHECK(std::max(coverage,weight*0.5f) == std::max(coverage,culled*0.5f));
+                    }
+}
+
 TEST(upscale_thin_foreground_counts_only_visible_neighbours)
 {
     using UpscaleInput::ThinForeground;
