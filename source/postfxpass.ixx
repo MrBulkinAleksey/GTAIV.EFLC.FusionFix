@@ -432,13 +432,13 @@ namespace PostFxPass
         D3DTEXTUREFILTERTYPE mip = D3DTEXF_NONE;
     };
 
-    // For pixel-only effects with explicit s0..sN registers. The caller saves
+    // For pixel-only effects with consecutive sampler registers. The caller saves
     // device state once per chain and binds the render targets and viewport.
-    export template<size_t N>
+    export template<DWORD First = 0, size_t N>
     bool DrawFixedSamplerPass(IDirect3DDevice9* device, ID3DXEffect* effect, D3DXHANDLE technique,
                               const FixedSampler (&inputs)[N], const ScreenQuad& quad)
     {
-        static_assert(N <= 16);
+        static_assert(First + N <= 16);
         UINT passes = 0;
         if (!technique || FAILED(effect->SetTechnique(technique)) ||
             FAILED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE))) return false;
@@ -449,13 +449,14 @@ namespace PostFxPass
             for (DWORD i = 0; i < N && ok; ++i)
             {
                 const auto& input = inputs[i];
-                ok = SetTextureBoth(device, i, input.texture) &&
-                    SetSamplerStateBoth(device, i, D3DSAMP_ADDRESSU, input.address) &&
-                    SetSamplerStateBoth(device, i, D3DSAMP_ADDRESSV, input.address) &&
-                    SetSamplerStateBoth(device, i, D3DSAMP_MAGFILTER, input.filter) &&
-                    SetSamplerStateBoth(device, i, D3DSAMP_MINFILTER, input.filter) &&
-                    SetSamplerStateBoth(device, i, D3DSAMP_MIPFILTER, input.mip) &&
-                    SetSamplerStateBoth(device, i, D3DSAMP_SRGBTEXTURE, FALSE);
+                const DWORD slot = First + i;
+                ok = SetTextureBoth(device, slot, input.texture) &&
+                    SetSamplerStateBoth(device, slot, D3DSAMP_ADDRESSU, input.address) &&
+                    SetSamplerStateBoth(device, slot, D3DSAMP_ADDRESSV, input.address) &&
+                    SetSamplerStateBoth(device, slot, D3DSAMP_MAGFILTER, input.filter) &&
+                    SetSamplerStateBoth(device, slot, D3DSAMP_MINFILTER, input.filter) &&
+                    SetSamplerStateBoth(device, slot, D3DSAMP_MIPFILTER, input.mip) &&
+                    SetSamplerStateBoth(device, slot, D3DSAMP_SRGBTEXTURE, FALSE);
             }
             ok = ok && BindEffectConstantsOnly(device, effect) && SUCCEEDED(quad.Draw(device));
             if (FAILED(effect->EndPass())) ok = false;

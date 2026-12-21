@@ -1203,75 +1203,34 @@ namespace GpuGrass
         effect->SetVector(h.tintAllow1, &allow1);
         effect->SetFloat(h.tintRange, fRange);
 
-        static constexpr DWORD kFirstSlot = 3, kSlots = 4;
-        static constexpr D3DSAMPLERSTATETYPE kSamplerStates[] = { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MAGFILTER, D3DSAMP_MINFILTER,
-                                                                  D3DSAMP_MIPFILTER, D3DSAMP_SRGBTEXTURE };
-        IDirect3DBaseTexture9* oldTexture[kSlots] = {};
-        DWORD oldSampler[kSlots][std::size(kSamplerStates)] = {};
-        for (DWORD s = 0; s < kSlots; ++s)
+        // Render saves geometry and constants across tint and blades. Only
+        // the additional samplers and blend factors are local to the tint.
+        PostFxPass::SavedSamplerRange<3, 4> samplers(pDevice);
+        static constexpr PostFxPass::RenderStateValue blend[] =
         {
-            pDevice->GetTexture(kFirstSlot + s, &oldTexture[s]);
-            for (size_t i = 0; i < std::size(kSamplerStates); ++i)
-                pDevice->GetSamplerState(kFirstSlot + s, kSamplerStates[i], &oldSampler[s][i]);
-        }
-        static constexpr D3DRENDERSTATETYPE kBlendStates[] = { D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP, D3DRS_SEPARATEALPHABLENDENABLE };
-        DWORD oldBlend[std::size(kBlendStates)] = {};
-        for (size_t i = 0; i < std::size(kBlendStates); ++i)
-            pDevice->GetRenderState(kBlendStates[i], &oldBlend[i]);
-        SavedVertexInput vertexInput(pDevice);
-
-        pDevice->SetRenderTarget(0, colour);
-        for (DWORD i = 1; i < 4; ++i)
-            pDevice->SetRenderTarget(i, nullptr);
-        pDevice->SetDepthStencilSurface(nullptr);
-        D3DVIEWPORT9 viewport = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
-        pDevice->SetViewport(&viewport);
-        // The ground's colour times the shader's
-        static constexpr struct { D3DRENDERSTATETYPE state; DWORD value; } kStates[] =
-        {
-            { D3DRS_ZENABLE, FALSE }, { D3DRS_ZWRITEENABLE, FALSE }, { D3DRS_ALPHABLENDENABLE, TRUE }, { D3DRS_SRCBLEND, D3DBLEND_ZERO },
-            { D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR }, { D3DRS_BLENDOP, D3DBLENDOP_ADD }, { D3DRS_SEPARATEALPHABLENDENABLE, FALSE },
-            { D3DRS_ALPHATESTENABLE, FALSE }, { D3DRS_STENCILENABLE, FALSE }, { D3DRS_CULLMODE, D3DCULL_NONE },
-            { D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE },
-            { D3DRS_SCISSORTESTENABLE, FALSE }, { D3DRS_SRGBWRITEENABLE, FALSE }, { D3DRS_FILLMODE, D3DFILL_SOLID },
-            { D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_FOGENABLE, FALSE },
+            { D3DRS_SRCBLEND, D3DBLEND_ZERO }, { D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR },
+            { D3DRS_BLENDOP, D3DBLENDOP_ADD },
         };
-        for (auto [state, value] : kStates)
-            pDevice->SetRenderState(state, value);
-        pDevice->SetVertexShader(nullptr);
-        pDevice->SetFVF(kScreenVertexFVF);
-
-        UINT passes = 0;
-        effect->SetTechnique(h.groundTint);
-        effect->Begin(&passes, D3DXFX_DONOTSAVESTATE);
-        effect->BeginPass(0);
-        effect->CommitChanges();
-        IDirect3DBaseTexture9* textures[kSlots] = { depthTexture, R.mNormalRT->mD3DTexture, R.mMaterialIdRT->mD3DTexture, edgeTexture };
-        for (DWORD s = 0; s < kSlots; ++s)
+        PostFxPass::AppliedRenderStates factors(pDevice, blend);
+        bool ready = samplers.saved && factors;
+        for (DWORD i = 1; ready && i < 4; ++i)
+            ready = SUCCEEDED(pDevice->SetRenderTarget(i, nullptr));
+        for (auto [state, value] : PostFxPass::kAdditiveRGBStates)
         {
-            const bool edges = s == 3;
-            SetTextureBoth(pDevice, kFirstSlot + s, textures[s]);
-            SetSamplerStateBoth(pDevice, kFirstSlot + s, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-            SetSamplerStateBoth(pDevice, kFirstSlot + s, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-            SetSamplerStateBoth(pDevice, kFirstSlot + s, D3DSAMP_MAGFILTER, edges ? D3DTEXF_LINEAR : D3DTEXF_POINT);
-            SetSamplerStateBoth(pDevice, kFirstSlot + s, D3DSAMP_MINFILTER, edges ? D3DTEXF_LINEAR : D3DTEXF_POINT);
-            SetSamplerStateBoth(pDevice, kFirstSlot + s, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-            SetSamplerStateBoth(pDevice, kFirstSlot + s, D3DSAMP_SRGBTEXTURE, FALSE);
+            // The multiplicative blend factors above replace the additive ones.
+            if (state == D3DRS_SRCBLEND || state == D3DRS_DESTBLEND || state == D3DRS_BLENDOP) continue;
+            if (FAILED(pDevice->SetRenderState(state, value))) ready = false;
         }
-        PostFxPass::BindEffectConstantsOnly(pDevice, effect);
-        ScreenQuad::Full(width, height).Draw(pDevice);
-        effect->EndPass();
-        effect->End();
-
-        pDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-        for (size_t i = 0; i < std::size(kBlendStates); ++i)
-            pDevice->SetRenderState(kBlendStates[i], oldBlend[i]);
-        for (DWORD s = 0; s < kSlots; ++s)
+        D3DVIEWPORT9 viewport = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
+        if (ready && SUCCEEDED(pDevice->SetDepthStencilSurface(nullptr)) &&
+            SUCCEEDED(pDevice->SetRenderTarget(0, colour)) && SUCCEEDED(pDevice->SetViewport(&viewport)) &&
+            SUCCEEDED(pDevice->SetVertexShader(nullptr)) && SUCCEEDED(pDevice->SetFVF(kScreenVertexFVF)))
         {
-            SetTextureBoth(pDevice, kFirstSlot + s, oldTexture[s]);
-            SAFE_RELEASE(oldTexture[s]);
-            for (size_t i = 0; i < std::size(kSamplerStates); ++i)
-                SetSamplerStateBoth(pDevice, kFirstSlot + s, kSamplerStates[i], oldSampler[s][i]);
+            const PostFxPass::FixedSampler inputs[] =
+            {
+                { depthTexture }, { R.mNormalRT->mD3DTexture }, { R.mMaterialIdRT->mD3DTexture }, { edgeTexture, D3DTEXF_LINEAR },
+            };
+            PostFxPass::DrawFixedSamplerPass<3>(pDevice, effect, h.groundTint, inputs, ScreenQuad::Full(width, height));
         }
         depthTexture->Release();
     }

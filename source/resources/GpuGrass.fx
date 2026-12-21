@@ -372,9 +372,12 @@ void ClipGrass(float alpha, float fade, float2 vPos)
 float4 MotionPS(MotionOutput input, float2 vPos : VPOS) : COLOR0
 {
     ClipGrass(tex2D(CardTex, input.uv).a, input.current.w, vPos);
-    float2 current = input.current.xy / input.current.z;
-    float2 previous = input.previous.xy / input.previous.z;
-    return float4((previous - current) * float2(0.5, -0.5), 0.0, 1.0);
+    // Match Temporal.hlsl MotionUV. Blades crossing the previous eye plane
+    // have no valid history, even if a negative w would project on screen.
+    float2 current = input.current.xy / max(input.current.z, 1e-5);
+    float2 previous = input.previous.xy / max(input.previous.z, 1e-5);
+    float2 motion = clamp((previous - current) * float2(0.5, -0.5), -1.0, 1.0);
+    return float4(input.previous.z > 1e-5 ? motion : float2(1.0, 1.0), 0.0, 1.0);
 }
 
 struct PSOutput
@@ -508,21 +511,23 @@ float4 GroundTintPS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
     [branch]
     if (raw <= 0.0 || raw >= 0.99999)
         return 1.0; // sky
-    float id = floor(tex2D(TintMaterialTex, uv).r * 255.0 + 0.4);
-    id -= id >= 128.0 ? 128.0 : 0.0;
-    float category = fmod(id, 8.0);
+    float z = pow(abs(fFarDivNear), raw) * fNearPlane;
+    [branch] if (z >= fTintRange) return 1.0;
+    float id = floor(tex2Dlod(TintMaterialTex, float4(uv, 0, 0)).r * 255.0 + 0.4);
+    float category = frac(id * 0.125) * 8.0;
     float allow = dot(vec4TintAllow0, float4(category == 0.0, category == 1.0, category == 2.0, category == 3.0)) +
                   dot(vec4TintAllow1, float4(category == 4.0, category == 5.0, category == 6.0, category == 7.0));
-    float3 n = tex2D(TintNormalTex, uv).xyz * 2.0 - 1.0;
+    [branch] if (allow == 0.0) return 1.0;
+    float3 n = tex2Dlod(TintNormalTex, float4(uv, 0, 0)).xyz * 2.0 - 1.0;
     float ground = smoothstep(0.6, 0.85, n.z * rsqrt(max(dot(n, n), 1e-4)));
-    float z = pow(abs(fFarDivNear), raw) * fNearPlane;
+    [branch] if (ground <= 0.0) return 1.0;
     float3 v = float3((vpos + 0.5) * vec4ProjInfo.xy + vec4ProjInfo.zw, 1.0);
     float3 dir = float3(dot(v, vec4WorldX.xyz), dot(v, vec4WorldY.xyz), dot(v, vec4WorldZ.xyz));
     float3 P = float3(vec4WorldX.w, vec4WorldY.w, vec4WorldZ.w) + dir * z;
     float2 g = (P.xy - vec4EdgeGrid.xy) * vec4EdgeGrid.z;
-    float cover = all(g == saturate(g)) ? saturate(tex2D(TintEdgeTex, g).r) : 0.0;
+    float cover = all(g == saturate(g)) ? saturate(tex2Dlod(TintEdgeTex, float4(g, 0, 0)).r) : 0.0;
     float fade = saturate((fTintRange - length(dir * z)) * 0.1);
-    float k = vec4GroundTint.w * allow * ground * cover * fade;
+    float k = vec4GroundTint.w * ground * cover * fade;
     return float4(lerp(1.0, vec4GroundTint.rgb, k), 1.0);
 }
 
