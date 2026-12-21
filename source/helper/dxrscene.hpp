@@ -612,17 +612,7 @@ namespace DxrScene
                 const float u = (x - origin[0]) / 24.f, v = (y - origin[1]) / 24.f;
                 const bool nearby = u > -1 && v > -1 && u < 17 && v < 17;
                 if (!nearby && !(local && trackBounds)) continue;
-                auto quantized = [](float v)
-                {
-                    return std::bit_cast<uint32_t>(std::floor(v));
-                };
-                uint32_t hash = inst.Owner ^ uint32_t(inst.Id) ^ uint32_t(inst.Id>>32u);
-                for (const auto& row : inst.Transform)
-                {
-                    hash = (hash ^ quantized(row[3]*4.f))*16777619u;
-                    for (int k=0;k<3;++k) hash = (hash ^ quantized(row[k]*8.f+0.5f))*16777619u;
-                }
-                hash ^= hash>>16u;
+                const uint32_t hash = DxrReflections::MovingCasterKey(inst);
                 if (local && trackBounds)
                 {
                     QueryBox box{};
@@ -3465,9 +3455,7 @@ namespace DxrScene
                     auto physical = instance;
                     if (canonical && role==3) physical.SetCameraVisible(true);
                     auto& box = footprints.emplace_back();
-                    box.key = 2166136261u;
-                    for (auto word : std::bit_cast<std::array<uint32_t,sizeof(instance)/4>>(physical))
-                        box.key = (box.key ^ word)*16777619u;
+                    box.key = DxrReflections::StaticCasterKey(physical);
                     // A missing map can arrive after this static placement.
                     // Track its slot even when it cannot be bound yet.
                     auto track = [&](uint32_t slot)

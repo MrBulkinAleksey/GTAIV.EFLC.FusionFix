@@ -3767,6 +3767,32 @@ TEST(scene_lighting_epoch_tracks_sky_interior_and_effective_inputs)
     CHECK(LightingEpoch(*frame,F::DiffuseGI,1u) != initial);
 }
 
+TEST(scene_lighting_keys_distinguish_half_turns_and_preserve_motion_quantization)
+{
+    using namespace DxrReflections;
+    RS::Instance object{};
+    object.Transform[0][0] = object.Transform[1][1] = object.Transform[2][2] = 1.f;
+    const auto fixed = StaticCasterKey(object);
+    const auto moving = MovingCasterKey(object);
+    object.Transform[0][3] = 0.125f;
+    CHECK(MovingCasterKey(object) == moving);
+    CHECK(StaticCasterKey(object) != fixed);
+    object.Transform[0][3] = 0.25f;
+    CHECK(MovingCasterKey(object) != moving);
+    object.Transform[0][3] = 0.f;
+    object.Transform[0][0] = object.Transform[1][1] = -1.f;
+    CHECK(MovingCasterKey(object) != moving);
+    CHECK(StaticCasterKey(object) != fixed);
+
+    RS::WindowEmitter pane{};
+    pane.Axis[0] = 3.f;
+    pane.Axis[1] = 4.f;
+    const auto forward = WindowCellKey(pane);
+    pane.Axis[0] = -3.f;
+    pane.Axis[1] = -4.f;
+    CHECK(WindowCellKey(pane) != forward);
+}
+
 TEST(scene_light_cell_keys_track_shape_and_window_emission)
 {
     using DxrReflections::LightCellKey;

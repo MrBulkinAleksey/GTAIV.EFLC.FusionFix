@@ -912,9 +912,7 @@ namespace DxrReflections
                             phase = b.texture;
                             const auto& draw = cb.emission[b.draw - 1];
                             auto hash = [&](float f) {
-                                uint32_t bits;
-                                std::memcpy(&bits, &f, sizeof(bits));
-                                phase = (phase ^ bits) * 16777619u;
+                                phase = MixLightingWord(phase,std::bit_cast<uint32_t>(f));
                             };
                             for (float f : draw.U) hash(f);
                             for (float f : draw.V) hash(f);

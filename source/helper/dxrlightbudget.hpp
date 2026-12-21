@@ -106,6 +106,36 @@ namespace DxrReflections
         return std::isfinite(value) ? uint32_t(int(std::clamp(value,-10000.f,10000.f)*32.f)) : 0u;
     }
 
+    // With XOR and odd multiplication alone, flipping two float sign
+    // bits cancels exactly (e.g. turning an axis-aligned caster by 180
+    // degrees). Move high bits down before combining the next word.
+    constexpr uint32_t MixLightingWord(uint32_t key, uint32_t word)
+    {
+        return std::rotl(key ^ word,13) * 16777619u;
+    }
+
+    inline uint32_t MovingCasterKey(const RenderScene::Instance& instance)
+    {
+        uint32_t key = instance.Owner ^ uint32_t(instance.Id) ^ uint32_t(instance.Id >> 32u);
+        auto mix = [&](float value) {
+            key = MixLightingWord(key,std::bit_cast<uint32_t>(std::floor(value)));
+        };
+        for (const auto& row : instance.Transform)
+        {
+            mix(row[3]*4.f);
+            for (int k = 0; k < 3; ++k) mix(row[k]*8.f+0.5f);
+        }
+        return key ^ (key >> 16u);
+    }
+
+    inline uint32_t StaticCasterKey(const RenderScene::Instance& instance)
+    {
+        uint32_t key = 2166136261u;
+        for (auto word : std::bit_cast<std::array<uint32_t,sizeof(instance)/4>>(instance))
+            key = MixLightingWord(key,word);
+        return key;
+    }
+
     // Include the environment sampled by probe misses and off-screen
     // specular lighting. Ignore small changes within a quantization step.
     // Use the effective pass flags after optional inputs and pipelines fall back.
@@ -113,7 +143,7 @@ namespace DxrReflections
     {
         namespace F = RenderScene::ReflectionFlags;
         uint32_t key = quality * 0x9e3779b9u;
-        auto mix = [&](uint32_t value) { key = (key ^ value) * 16777619u; };
+        auto mix = [&](uint32_t value) { key = MixLightingWord(key,value); };
         mix(flags & (F::Probes | F::Emissive | F::HasGlassSceneColor));
         mix(QuantizeLighting(frame.SunIntensity));
         mix(QuantizeLighting(frame.AmbientScale));
@@ -137,7 +167,7 @@ namespace DxrReflections
     {
         namespace F = RenderScene::LightFlags;
         uint32_t key = light.Flags & ~F::VolumeMask;
-        auto mix = [&](float value) { key = (key ^ std::bit_cast<uint32_t>(value)) * 16777619u; };
+        auto mix = [&](float value) { key = MixLightingWord(key,std::bit_cast<uint32_t>(value)); };
         mix(light.InverseRadius);
         mix(light.HalfSpacing);
         mix(light.InnerCos);
@@ -159,7 +189,7 @@ namespace DxrReflections
     {
         uint32_t key = 2166136261u;
         for (uint32_t word : std::bit_cast<std::array<uint32_t,12>>(window))
-            key = (key ^ word) * 16777619u;
+            key = MixLightingWord(key,word);
         return key ^ (key >> 16u);
     }
 
