@@ -1,7 +1,7 @@
 #pragma once
 
 #include "renderer/sprites.hpp"
-#include "renderer/half.hpp"
+#include "renderer/writer.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -21,13 +21,21 @@ namespace DxrReflections
                 index != float(uint32_t(index))) return {};
             const auto& b = draws[uint32_t(index)-1];
             if (!(b.Opacity < 0.f) || !RenderScene::ReflectionSprites::CanReflectBillboard(b.Flags) ||
-                !b.TextureSlot || b.TextureSlot > RenderScene::MaxBindlessTextures || !resident(b.TextureSlot) ||
                 !std::isfinite(b.Rotation)) return {};
+            // Streaming can evict an atlas between frames. The analytic
+            // ellipse still has the same orientation as the captured quad.
+            const uint32_t packedRotation = RenderScene::PackHalf2(std::cos(b.Rotation),std::sin(b.Rotation));
+            const SpriteTexture ellipse{0,0,0,packedRotation};
+            if (!b.TextureSlot || b.TextureSlot > RenderScene::MaxBindlessTextures || !resident(b.TextureSlot))
+                return ellipse;
             for (int i=0; i<2; ++i)
-                if (!(b.UvMin[i] >= 0.f && b.UvMin[i] < b.UvMax[i] && b.UvMax[i] <= 1.f)) return {};
-            return {b.TextureSlot,RenderScene::PackHalf2(b.UvMin[0],b.UvMin[1]),
-                RenderScene::PackHalf2(b.UvMax[0],b.UvMax[1]),
-                RenderScene::PackHalf2(std::cos(b.Rotation),std::sin(b.Rotation))};
+                if (!(b.UvMin[i] >= 0.f && b.UvMin[i] < b.UvMax[i] && b.UvMax[i] <= 1.f)) return ellipse;
+            // Both bounds are in [0,1]. Preserve narrow tiles near the
+            // upper atlas edge and reject quads collapsed by quantization.
+            const auto lo = RenderScene::PackUnitUV(b.UvMin[0],b.UvMin[1]);
+            const auto hi = RenderScene::PackUnitUV(b.UvMax[0],b.UvMax[1]);
+            if (!((lo ^ hi) & 65535u) || !((lo ^ hi) >> 16u)) return ellipse;
+            return {b.TextureSlot,lo,hi,packedRotation};
         }
     };
     static_assert(sizeof(SpriteTexture) == 16);

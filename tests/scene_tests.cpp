@@ -2307,20 +2307,33 @@ TEST(reflected_smoke_resolves_the_original_resident_billboard_after_sorting)
     b.Flags = RS::BillboardFlags::Multiply | RS::BillboardFlags::RequireTexture;
     CHECK(resolve(2.f).slot == 0);
     b.Flags = 0;
-    CHECK(mapped.uvMin == RS::PackHalf2(0.25f,0.f));
-    CHECK(mapped.uvMax == RS::PackHalf2(0.5f,1.f));
+    CHECK(mapped.uvMin == RS::PackUnitUV(0.25f,0.f));
+    CHECK(mapped.uvMax == RS::PackUnitUV(0.5f,1.f));
     CHECK(mapped.rotation == RS::PackHalf2(1.f,0.f));
     CHECK(resolve(0.f).slot == 0 && resolve(1.f).slot == 0);
     CHECK(resolve(1.5f).slot == 0 && resolve(3.f).slot == 0);
     CHECK(resolve(std::numeric_limits<float>::quiet_NaN()).slot == 0);
+    b.Rotation = 0.7f;
+    const auto rotated = resolve(2.f);
+    CHECK(rotated.slot == 17 && rotated.rotation != mapped.rotation);
     b.TextureSlot = 18;
-    CHECK(resolve(2.f).slot == 0);
+    const auto ellipse = resolve(2.f);
+    CHECK(!ellipse.slot && !ellipse.uvMin && !ellipse.uvMax);
+    CHECK(ellipse.rotation == rotated.rotation);
     b.TextureSlot = 17;
     b.Opacity = 1.f;
     CHECK(resolve(2.f).slot == 0);
     b.Opacity = -0.5f;
-    b.UvMin[0] = b.UvMax[0];
+    b.UvMin[0] = 0.75f;
+    b.UvMax[0] = 0.7502f;
+    const auto narrow = resolve(2.f);
+    CHECK(narrow.slot == 17 && (narrow.uvMin & 65535u) < (narrow.uvMax & 65535u));
+    b.UvMax[0] = 0.750001f;
     CHECK(resolve(2.f).slot == 0);
+    b.UvMin[0] = b.UvMax[0];
+    CHECK(resolve(2.f).slot == 0 && resolve(2.f).rotation == rotated.rotation);
+    b.Rotation = std::numeric_limits<float>::quiet_NaN();
+    CHECK(resolve(2.f).rotation == 0);
 }
 
 TEST(transparent_sky_sprites_do_not_replace_the_background_or_double_fog)

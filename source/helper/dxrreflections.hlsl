@@ -140,7 +140,7 @@ cbuffer NeeGuides : register(b1)
     float4 waterBounce; // xy source offset per metre, z eye height above plane, w solar gain
     float4 verticalFinish; // min gloss, mask start, inverse mask width, peak gloss
     float4 sprayDrops[192]; // six offsets and opacities per source
-    uint4 spriteTextures[64]; // resident slot, half2 UV bounds, half2 cosine/sine
+    uint4 spriteTextures[64]; // resident slot, UNORM16x2 UV bounds, half2 cosine/sine
 };
 
 cbuffer Constants : register(b0)

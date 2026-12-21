@@ -457,38 +457,29 @@ void SpriteGlow(SceneSprite s, RayDesc ray, float limit, float blocker, float3 s
         float3 v=ray.Direction*t-offset;
         float2 local = float2(dot(v,right),dot(v,cross(front,right)));
         const uint4 atlas = spriteTextures[spriteIndex];
+        // Undo rotation before scaling unequal half extents, even when
+        // the atlas is unavailable. Texture V grows down.
+        const float2 cs = atlas.w ? UnpackHalf2(atlas.w) : float2(1.0,0.0);
+        const float2 coord = float2(dot(local,cs),dot(local,float2(cs.y,-cs.x))) / shape.xy;
         [branch] if (atlas.x && s.opacity < 0.0)
         {
-            // Undo the quad rotation in world units before dividing by
-            // the two different half extents. Texture V grows down.
-            const float2 cs = UnpackHalf2(atlas.w);
-            const float2 coord = float2(dot(local,cs),dot(local,float2(cs.y,-cs.x))) / shape.xy;
             const float edge = max(abs(coord.x),abs(coord.y));
             if (edge >= 1.0) return;
-            const float2 uv = lerp(UnpackHalf2(atlas.y),UnpackHalf2(atlas.z),0.5 + 0.5 * coord);
+            const float2 lo = float2(atlas.y & 65535u,atlas.y >> 16u);
+            const float2 hi = float2(atlas.z & 65535u,atlas.z >> 16u);
+            const float2 uv = lerp(lo,hi,0.5 + 0.5 * coord) * (1.0 / 65535.0);
             textureAlpha = saturate(SampleTextureAlpha(atlas.x,uv)) * (1.0 - smoothstep(0.90,1.0,edge));
         }
         else
         {
-            const float2 coord = local / shape.xy;
             falloff = saturate(1.0-dot(coord,coord));
             if (falloff <= 0.0) return;
         }
     }
     float alpha = (textureAlpha >= 0.0 ? textureAlpha : falloff*falloff)*abs(s.opacity);
-    float3 color = flash ? s.color : min(s.color,6.0);
     bool blended = s.opacity < 0.0;
-    if (blended)
-    {
-        alpha = saturate(alpha*saturate((limit-t)/max(0.01,s.radius)));
-        color = s.color;
-        if (parity >= 21u)
-        {
-            float phase = 0.65 + 0.35 * saturate(dot(ray.Direction, sunDirection));
-            float3 env = ambientColor * ambientScale + sunColor * sunIntensity * (0.45 * phase);
-            color *= clamp(env, 0.15, 3.0);
-        }
-    }
+    float3 color = (flash || blended) ? s.color : min(s.color,6.0);
+    if (blended) alpha = saturate(alpha*saturate((limit-t)/max(0.01,s.radius)));
     // Fade at the actual depth before the weighted tail collapses several sprites.
     float opacity = blended ? alpha : 0.0;
     float4 layer = InsetEmission(float4(color*alpha,1.0-opacity),t,ray.TMax,haze);
