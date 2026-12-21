@@ -995,28 +995,18 @@ namespace
     // its effect was made with.
     bool ApplyFinishingPasses()
     {
-        const bool gamma = ConsoleGamma::IsActive();
+        const bool gamma = ConsoleGamma::FrameNeedsGamma();
         if (!gamma && !HDROutput::IsActive()) return true;
         auto device = rage::grcDevice::GetD3DDevice();
         if (!device || !HudLessRT || !HudLessRT->mD3DTexture) return false;
-        IDirect3DSurface9* oldTarget = nullptr;
-        IDirect3DSurface9* hudLessSurface = nullptr;
-        D3DVIEWPORT9 oldViewport{};
-        bool ok = SUCCEEDED(device->GetRenderTarget(0, &oldTarget)) && oldTarget &&
-            SUCCEEDED(device->GetViewport(&oldViewport)) &&
-            SUCCEEDED(HudLessRT->mD3DTexture->GetSurfaceLevel(0, &hudLessSurface)) && hudLessSurface &&
-            SUCCEEDED(device->SetRenderTarget(0, hudLessSurface));
-        if (ok)
-        {
-            // In their order at the end of the frame: console gamma, then HDR.
-            if (gamma) ConsoleGamma::Apply(device);
-            HDROutput::ApplyToRenderTarget();
-            ok = SUCCEEDED(device->SetRenderTarget(0, oldTarget));
-            if (FAILED(device->SetViewport(&oldViewport))) ok = false;
-        }
-        SAFE_RELEASE(hudLessSurface);
-        SAFE_RELEASE(oldTarget);
-        return ok;
+        SavedFrameTargets targets(device);
+        IDirect3DSurface9* surface = nullptr;
+        const bool ok = targets.DetachSecondary() &&
+            SUCCEEDED(HudLessRT->mD3DTexture->GetSurfaceLevel(0, &surface)) && surface &&
+            SUCCEEDED(device->SetRenderTarget(0, surface)) &&
+            (!gamma || ConsoleGamma::Apply(device)) && HDROutput::ApplyToRenderTarget();
+        SAFE_RELEASE(surface);
+        return targets.Restore() && ok;
     }
 
     // The frame in a target sharpened into target. The HUD is where PresentRT differs from HudLessRT, which has had the
@@ -1162,7 +1152,11 @@ namespace
         }
         // Finish a capture once, before choosing a presentation path. If
         // handoff fails, the same pixels may be used for local sharpening.
-        if (hudLess && !ApplyFinishingPasses()) hudLess = false;
+        if (hudLess && !ApplyFinishingPasses())
+        {
+            hudLess = false;
+            LogOnce(14, "Could not match pre-HUD color processing, skipping frame generation");
+        }
         static bool wasHelper = false;
         if (!wasHelper && IsHelperPresenting()) ResetPacing();
         // The helper presents the frames, and generates them: the game neither keeps nor presents any

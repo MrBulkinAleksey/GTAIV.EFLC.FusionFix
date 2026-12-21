@@ -8,6 +8,7 @@ export module hdr;
 import common;
 import comvars;
 import screenquad;
+import postfxstate;
 import settings;
 import vtablepatch;
 
@@ -49,6 +50,7 @@ public:
     static inline bool bFormatsUnlocked = false;
     static inline bool bBackBufferFloat = false;
     static inline bool bOutputActive = false;         // swap chain is in the extended sRGB color space
+    static inline bool frameSucceeded = false;
     static inline int32_t nAppliedState = -1;
     static inline float fPeak = HDRBrightness::PeakDefault;
     static inline float fPaperWhite = HDRBrightness::PaperWhiteDefault;
@@ -290,94 +292,57 @@ public:
         }
     }
 
-    static void RenderOutput()
+    static bool RenderOutput(bool replay)
     {
+        // SDR needs one color space update after creation or reset.
+        if (!replay && !bBackBufferFloat && nAppliedState == 0) return true;
         auto device = rage::grcDevice::GetD3DDevice();
-        if (!device)
-            return;
+        if (!device) return false;
         if (HDROutput::ProfileOutput)
             HDROutput::ProfileOutput(device, true);
-        RenderOutputPass(device);
+        const bool ok = RenderOutputPass(device, replay);
         if (HDROutput::ProfileOutput)
             HDROutput::ProfileOutput(device, false);
+        return ok;
     }
 
-    static void RenderOutputPass(IDirect3DDevice9* device)
+    static bool RenderOutputPass(IDirect3DDevice9* device, bool replay)
     {
-
-        IDirect3DSurface9* backBuffer = nullptr;
-        if (FAILED(device->GetRenderTarget(0, &backBuffer)) || !backBuffer)
-            return;
-
+        IDirect3DSurface9* target = nullptr;
+        if (FAILED(device->GetRenderTarget(0, &target)) || !target) return false;
         D3DSURFACE_DESC desc{};
-        backBuffer->GetDesc(&desc);
-        bBackBufferFloat = desc.Format == D3DFMT_A16B16G16R16F;
-
-        // Also with the 8-bit back buffer: after HDR was turned off, the swap chain goes back to sRGB
-        ApplyColorSpace(device);
-
-        if (!bOutputActive || !CreateResources(device, desc))
+        const bool described = SUCCEEDED(target->GetDesc(&desc));
+        if (described && !replay)
         {
-            backBuffer->Release();
-            return;
+            bBackBufferFloat = desc.Format == D3DFMT_A16B16G16R16F;
+            ApplyColorSpace(device);
         }
 
-        IDirect3DSurface9* compositeSurface = nullptr;
-        CompositeRT->mD3DTexture->GetSurfaceLevel(0, &compositeSurface);
-        if (!compositeSurface || FAILED(device->StretchRect(backBuffer, nullptr, compositeSurface, nullptr, D3DTEXF_POINT)))
+        // A pre-HUD target must never change the swap chain color space.
+        if (!described || !bOutputActive || desc.Format != D3DFMT_A16B16G16R16F || !CreateResources(device, desc))
         {
-            SAFE_RELEASE(compositeSurface);
-            backBuffer->Release();
-            return;
+            target->Release();
+            return described && !bOutputActive && !replay;
         }
 
-        // Save the state touched by the pass
-        IDirect3DPixelShader9* oldPS = nullptr;
-        IDirect3DVertexShader9* oldVS = nullptr;
-        IDirect3DVertexDeclaration9* oldDecl = nullptr;
-        IDirect3DBaseTexture9* oldTexture = nullptr;
-        DWORD oldFVF = 0;
+        IDirect3DSurface9* surface = nullptr;
+        const bool copied = SUCCEEDED(CompositeRT->mD3DTexture->GetSurfaceLevel(0, &surface)) && surface &&
+            SUCCEEDED(device->StretchRect(target, nullptr, surface, nullptr, D3DTEXF_POINT));
+        SAFE_RELEASE(surface);
+        target->Release();
+        if (!copied) return false;
+
+        using namespace PostFxPass;
+        SavedVertexInput input(device);
+        SavedShaders shaders(device);
+        SavedPixelConstants<0, 1> savedConstants(device);
+        SavedSamplerRange<0, 1> sampler(device);
+        AppliedRenderStates states(device, kSSRRenderStates);
         D3DVIEWPORT9 oldViewport{};
-        float oldConstant[4]{};
-        device->GetPixelShader(&oldPS);
-        device->GetVertexShader(&oldVS);
-        device->GetVertexDeclaration(&oldDecl);
-        device->GetFVF(&oldFVF);
-        device->GetTexture(0, &oldTexture);
-        device->GetViewport(&oldViewport);
-        device->GetPixelShaderConstantF(0, oldConstant, 1);
-
-        constexpr D3DRENDERSTATETYPE renderStates[] =
-        {
-            D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_STENCILENABLE,
-            D3DRS_CULLMODE, D3DRS_COLORWRITEENABLE, D3DRS_SCISSORTESTENABLE, D3DRS_SRGBWRITEENABLE,
-        };
-        constexpr DWORD renderValues[] =
-        {
-            FALSE, FALSE, FALSE, FALSE, FALSE,
-            D3DCULL_NONE, 0x0F, FALSE, FALSE,
-        };
-        DWORD oldRenderStates[std::size(renderStates)]{};
-        for (size_t i = 0; i < std::size(renderStates); ++i)
-        {
-            device->GetRenderState(renderStates[i], &oldRenderStates[i]);
-            device->SetRenderState(renderStates[i], renderValues[i]);
-        }
-
-        constexpr D3DSAMPLERSTATETYPE samplerStates[] =
-        {
-            D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_SRGBTEXTURE,
-        };
-        constexpr DWORD samplerValues[] =
-        {
-            D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, D3DTEXF_POINT, D3DTEXF_POINT, D3DTEXF_NONE, FALSE,
-        };
-        DWORD oldSamplerStates[std::size(samplerStates)]{};
-        for (size_t i = 0; i < std::size(samplerStates); ++i)
-        {
-            device->GetSamplerState(0, samplerStates[i], &oldSamplerStates[i]);
-            device->SetSamplerState(0, samplerStates[i], samplerValues[i]);
-        }
+        if (!input || !shaders.saved || !savedConstants.saved || !sampler.saved || !states ||
+            FAILED(device->GetViewport(&oldViewport))) return false;
+        for (const auto& [state, value] : kSSRSamplerStates)
+            if (!RageDirect3DDevice9::SetSamplerStateBoth(device, 0, state, value)) return false;
 
         auto paperWhite = GetPaperWhite();
         auto peak = std::max(GetPeak(), paperWhite);
@@ -390,36 +355,12 @@ public:
         };
 
         D3DVIEWPORT9 viewport = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
-        device->SetViewport(&viewport);
-        RageDirect3DDevice9::SetTextureBoth(device, 0, CompositeRT->mD3DTexture);
-        device->SetPixelShader(OutputPS);
-        device->SetPixelShaderConstantF(0, constants, 1);
-        device->SetVertexShader(nullptr);
-        device->SetFVF(kScreenVertexFVF);
-
-        ScreenQuad::Full(static_cast<float>(desc.Width), static_cast<float>(desc.Height)).Draw(device);
-
-        // Restore
-        for (size_t i = 0; i < std::size(renderStates); ++i)
-            device->SetRenderState(renderStates[i], oldRenderStates[i]);
-        for (size_t i = 0; i < std::size(samplerStates); ++i)
-            device->SetSamplerState(0, samplerStates[i], oldSamplerStates[i]);
-        device->SetPixelShaderConstantF(0, oldConstant, 1);
-        RageDirect3DDevice9::SetTextureBoth(device, 0, oldTexture);
-        device->SetViewport(&oldViewport);
-        device->SetPixelShader(oldPS);
-        device->SetVertexShader(oldVS);
-        if (oldDecl)
-            device->SetVertexDeclaration(oldDecl);
-        else
-            device->SetFVF(oldFVF);
-
-        SAFE_RELEASE(oldPS);
-        SAFE_RELEASE(oldVS);
-        SAFE_RELEASE(oldDecl);
-        SAFE_RELEASE(oldTexture);
-        compositeSurface->Release();
-        backBuffer->Release();
+        const bool drawn = SUCCEEDED(device->SetViewport(&viewport)) &&
+            RageDirect3DDevice9::SetTextureBoth(device, 0, CompositeRT->mD3DTexture) &&
+            SUCCEEDED(device->SetPixelShader(OutputPS)) && SUCCEEDED(device->SetPixelShaderConstantF(0, constants, 1)) &&
+            SUCCEEDED(device->SetVertexShader(nullptr)) && SUCCEEDED(device->SetFVF(kScreenVertexFVF)) &&
+            SUCCEEDED(ScreenQuad::Full(float(desc.Width), float(desc.Height)).Draw(device));
+        return SUCCEEDED(device->SetViewport(&oldViewport)) && drawn;
     }
 
 public:
@@ -494,13 +435,14 @@ public:
             FusionFix::onBeforeReset() += []()
             {
                 ReleaseResources();
+                frameSucceeded = false;
                 ApplyBackBufferFormat(pPresentParams);
                 nAppliedState = -1;
             };
 
             FusionFix::onAfterEndScene() += []()
             {
-                RenderOutput();
+                frameSucceeded = RenderOutput(false);
             };
         };
     }
@@ -543,9 +485,8 @@ export namespace HDROutput
 
     // The HDR output's pass on render target 0 instead of the back buffer, while it is active: for copies of the frame
     // that have to match the finished one
-    void ApplyToRenderTarget()
+    bool ApplyToRenderTarget()
     {
-        if (IsActive())
-            HDR::RenderOutput();
+        return !IsActive() || (HDR::frameSucceeded && HDR::RenderOutput(true));
     }
 }

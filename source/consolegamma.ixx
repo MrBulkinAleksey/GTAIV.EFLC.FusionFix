@@ -45,7 +45,8 @@ private:
     static inline ID3DXEffect* pEffect = nullptr;
 
     static inline D3DXHANDLE hInputTex2D = nullptr;
-    static inline D3DXHANDLE hGammaTechnique = nullptr;
+    static inline D3DXHANDLE hScreenSize = nullptr;
+    static inline int frameMode = 0;
     static inline D3DXHANDLE hTechniqueBlitXenonGamma = nullptr;
     static inline D3DXHANDLE hTechniqueBlitCellGamma = nullptr;
 
@@ -110,15 +111,18 @@ private:
                 errors->Release();
             }
 
+            SafeRelease(pEffect);
             OutputDebugStringA("ConsoleGamma: Failed to load effect\n");
 
             return false;
         }
 
+        SafeRelease(errors);
         hInputTex2D = pEffect->GetParameterByName(nullptr, "InputTex2D");
+        hScreenSize = pEffect->GetParameterByName(nullptr, "globalScreenSize");
         hTechniqueBlitXenonGamma = pEffect->GetTechniqueByName("BlitXenonGamma");
         hTechniqueBlitCellGamma = pEffect->GetTechniqueByName("BlitCellGamma");
-        if (!hInputTex2D || !hTechniqueBlitXenonGamma || !hTechniqueBlitCellGamma)
+        if (!hInputTex2D || !hScreenSize || !hTechniqueBlitXenonGamma || !hTechniqueBlitCellGamma)
         {
             SafeRelease(pEffect);
 
@@ -203,90 +207,46 @@ private:
         }
     }
 
-    static void DrawScreenQuad(IDirect3DDevice9* device)
+    static bool Render(IDirect3DDevice9* device, int mode)
     {
-        ScreenQuad::Full(float(backBufferInfo.width), float(backBufferInfo.height)).Draw(device);
-    }
+        if (!device || !LoadEffectFile(device) || !CreateSceneTexture(device)) return false;
 
-    static void Render(IDirect3DDevice9* device)
-    {
-        if (nConsoleGammaMode == 0 || !device)
-            return;
+        IDirect3DSurface9* target = nullptr;
+        if (FAILED(device->GetRenderTarget(0, &target)) || !target) return false;
+        const HRESULT copied = device->StretchRect(target, nullptr, pSceneSurf, nullptr, D3DTEXF_POINT);
+        target->Release();
+        if (FAILED(copied)) return false;
 
-        if (!LoadEffectFile(device) || !CreateSceneTexture(device))
-            return;
-
-        hGammaTechnique = (nConsoleGammaMode == 1) ? hTechniqueBlitXenonGamma : hTechniqueBlitCellGamma;
-        if (!hGammaTechnique)
-            return;
-
-        IDirect3DSurface9* currentRenderTarget = nullptr;
-        if (FAILED(device->GetRenderTarget(0, &currentRenderTarget)) || !currentRenderTarget)
-            return;
-
-        if (FAILED(device->StretchRect(currentRenderTarget, nullptr, pSceneSurf, nullptr, D3DTEXF_POINT)))
-        {
-            currentRenderTarget->Release();
-
-            return;
-        }
-
-        IDirect3DVertexBuffer9* oldVertexBuffer = nullptr;
-        IDirect3DVertexDeclaration9* oldVertexDecl = nullptr;
-
-        UINT oldOffset = 0, oldStride = 0;
-        DWORD oldFVF = 0;
-
-        device->GetStreamSource(0, &oldVertexBuffer, &oldOffset, &oldStride);
-        device->GetVertexDeclaration(&oldVertexDecl);
-        device->GetFVF(&oldFVF);
-
-        device->SetStreamSource(0, nullptr, 0, 0);
-        device->SetVertexDeclaration(nullptr);
-        device->SetFVF(kScreenVertexFVF);
-
-        pEffect->SetTexture(hInputTex2D, pSceneTex);
-        pEffect->SetTechnique(hGammaTechnique);
-        pEffect->CommitChanges();
-
-        D3DXVECTOR4 screenSize((float)backBufferInfo.width, (float)backBufferInfo.height, 1.0f / backBufferInfo.width, 1.0f / backBufferInfo.height);
-        pEffect->SetVector(pEffect->GetParameterByName(nullptr, "globalScreenSize"), &screenSize);
-
+        SavedVertexInput input(device);
+        if (!input || FAILED(device->SetFVF(kScreenVertexFVF))) return false;
+        const auto technique = mode == 1 ? hTechniqueBlitXenonGamma : hTechniqueBlitCellGamma;
+        const float width = float(backBufferInfo.width), height = float(backBufferInfo.height);
+        const D3DXVECTOR4 size(width, height, 1.0f / width, 1.0f / height);
         UINT passes = 0;
-        if (SUCCEEDED(pEffect->Begin(&passes, 0)))
+        if (FAILED(pEffect->SetTechnique(technique)) || FAILED(pEffect->SetTexture(hInputTex2D, pSceneTex)) ||
+            FAILED(pEffect->SetVector(hScreenSize, &size)) || FAILED(pEffect->Begin(&passes, 0)))
+            return false;
+
+        bool drawn = false;
+        if (passes && SUCCEEDED(pEffect->BeginPass(0)))
         {
-            if (SUCCEEDED(pEffect->BeginPass(0)))
-            {
-                // Its only sampler, s0, bound past the game's device wrapper too (RageDirect3DDevice9::SetTextureBoth)
-                RageDirect3DDevice9::SetTextureBoth(device, 0, pSceneTex);
-                DrawScreenQuad(device);
-
-                pEffect->EndPass();
-            }
-
-            pEffect->End();
+            drawn = RageDirect3DDevice9::SetTextureBoth(device, 0, pSceneTex) &&
+                SUCCEEDED(ScreenQuad::Full(width, height).Draw(device));
+            if (FAILED(pEffect->EndPass())) drawn = false;
         }
-
-        device->SetStreamSource(0, oldVertexBuffer, oldOffset, oldStride);
-        device->SetVertexDeclaration(oldVertexDecl);
-        device->SetFVF(oldFVF);
-
-        SafeRelease(oldVertexBuffer);
-        SafeRelease(oldVertexDecl);
-
-        currentRenderTarget->Release();
+        return SUCCEEDED(pEffect->End()) && drawn;
     }
 
 public:
-    // The gamma of the consoles on render target 0, when it's on: also for copies of the frame that have to match it
-    static void Apply(IDirect3DDevice9* device)
+    // Only replay a pass that succeeded on the frame including the HUD.
+    static bool Apply(IDirect3DDevice9* device)
     {
-        Render(device);
+        return frameMode > 0 && Render(device, frameMode);
     }
 
-    static bool IsActive()
+    static bool FrameNeedsGamma()
     {
-        return nConsoleGammaMode != 0;
+        return frameMode != 0;
     }
 
 private:
@@ -296,7 +256,8 @@ private:
         ReleaseSceneTexture();
 
         hInputTex2D = nullptr;
-        hGammaTechnique = nullptr;
+        hScreenSize = nullptr;
+        frameMode = 0;
         hTechniqueBlitXenonGamma = nullptr;
         hTechniqueBlitCellGamma = nullptr;
     }
@@ -316,7 +277,9 @@ public:
 
             FusionFix::onEndScene() += []()
             {
-                ConsoleGamma::Render(rage::grcDevice::GetD3DDevice());
+                frameMode = nConsoleGammaMode;
+                if (frameMode && !Render(rage::grcDevice::GetD3DDevice(), frameMode))
+                    frameMode = -1;
             };
 
             FusionFix::onBeforeReset() += []()
