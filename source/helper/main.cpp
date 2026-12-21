@@ -35,6 +35,7 @@
 #include <mutex>
 #include <system_error>
 #include <thread>
+#include <utility>
 
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers.h>
@@ -502,9 +503,13 @@ namespace
             {
                 Log("GPU milliseconds of the helper's work over %u frames: DXR and inputs %.3f, upscaler %.3f (%.3f at most), Evaluate stages %.3f",
                     g.evaluates, g.inputsMs / g.evaluates, g.upscale / g.evaluates, g.upscaleMax, g.evaluateStages / g.evaluates);
+                // AMD records generation inside Present, outside our timestamp rings.
+                // Prepare and manual Generate also retire in independent windows.
                 if (g.prepares)
-                    Log("  frame generation: prepare %.3f over %u frames, generate %.3f (%.3f at most) over %u frames (%u on the compute queue)",
-                        g.prepare / g.prepares, g.prepares, g.generates ? g.generate / g.generates : 0.0, g.generateMax, g.generates, g.asyncGenerates);
+                    Log("  frame generation: prepare %.3f ms over %u frames", g.prepare / g.prepares, g.prepares);
+                if (g.generates)
+                    Log("  manual generation: %.3f ms (%.3f at most) over %u frames (%u on the compute queue)",
+                        g.generate / g.generates, g.generateMax, g.generates, g.asyncGenerates);
                 ReportVideoMemory();
                 g = {};
             }
@@ -1047,7 +1052,8 @@ namespace
         bool generationHdr = false;
         float swapChainPeakNits = 0.0f;
         bool swapChainEnabled = false;              // generating, as configured last
-        std::atomic<uint32_t> callbackOk{0}, callbackReset{0}, callbackFailed{0};
+        std::atomic<uint32_t> callbackOk{0}, callbackFailed{0};
+        std::atomic<uint32_t> callbackSdkReset{0}, callbackFrameReset{0}, callbackExpired{0};
         std::atomic<bool> callbackRejected{false};
 
     public:
@@ -1265,12 +1271,14 @@ namespace
 
         struct CallbackCounts
         {
-            uint32_t ok, reset, failed;
+            uint32_t ok, failed, sdkReset, frameReset, expired;
+            uint32_t Resets() const { return sdkReset + frameReset + expired; }
         };
 
         CallbackCounts TakeCallbackCounts()
         {
-            return { callbackOk.exchange(0), callbackReset.exchange(0), callbackFailed.exchange(0) };
+            return { callbackOk.exchange(0), callbackFailed.exchange(0), callbackSdkReset.exchange(0),
+                callbackFrameReset.exchange(0), callbackExpired.exchange(0) };
         }
 
         // AMD's swap chain, inside its Present on the game queue: the frame between the last one and this
@@ -1281,8 +1289,10 @@ namespace
             RenderScene::DX12::SetFrameGenColor(*params, f.generationHdr, f.swapChainPeakNits);
             // The swap chain can block on latency or an allocator after the
             // game submits. Make the final decision when recording the SDK work.
-            params->reset = params->reset || f.swapChainReset || PairExpired(f.swapChainPairStart);
-            f.swapChainReset = false;
+            // Attribute each reset to the first condition that required it.
+            const bool sdkReset = params->reset;
+            const bool frameReset = std::exchange(f.swapChainReset, false);
+            params->reset = sdkReset || frameReset || PairExpired(f.swapChainPairStart);
             auto cmd = static_cast<ID3D12GraphicsCommandList*>(params->commandList);
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1299,7 +1309,9 @@ namespace
                 ++f.callbackFailed;
                 f.callbackRejected = true;
             }
-            else if (reset) ++f.callbackReset;
+            else if (sdkReset) ++f.callbackSdkReset;
+            else if (frameReset) ++f.callbackFrameReset;
+            else if (reset) ++f.callbackExpired;
             else ++f.callbackOk;
             std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
             if (f.swapChainHudLess)
@@ -1851,9 +1863,11 @@ namespace
                 const auto calls = amd->TakeCallbackCounts();
                 Log("Present over %u frames through AMD's swap chain (rendered interval %.2f ms mean, %.2f ms peak, "
                     "%u samples, %u gaps, sync interval %u): %u generation requests accepted, SDK dispatches %u successful, "
-                    "%u reset, %u failed, Present %.3f ms of the CPU on average (%.3f at most)",
+                    "%u reset, %u failed, Present %.3f ms of the CPU on average (%.3f at most), "
+                    "resets by reason (SDK %u, submitted frame %u, expired in callback %u), SDK generation GPU time unavailable",
                     s.frames, s.intervals.MeanMs(), s.intervals.peakMs, s.intervals.samples, s.intervals.gaps,
-                    job.syncInterval, s.amdRequested, calls.ok, calls.reset, calls.failed, s.AveragePresentMs(), s.presentMax);
+                    job.syncInterval, s.amdRequested, calls.ok, calls.Resets(), calls.failed, s.AveragePresentMs(), s.presentMax,
+                    calls.sdkReset, calls.frameReset, calls.expired);
                 s.NextReport();
             }
         }
