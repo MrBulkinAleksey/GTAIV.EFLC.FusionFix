@@ -1000,6 +1000,37 @@ TEST(gi_contact_boost_keeps_fresh_and_resampled_bounces_under_the_same_limit)
             }
 }
 
+TEST(diffuse_octant_offsets_match_scalar_queues)
+{
+    auto check = [](const std::array<unsigned,8>& sizes) {
+        unsigned words[2]{}, total = 0;
+        for (unsigned i = 0; i < 8; ++i)
+        {
+            words[i/4] |= sizes[i] << ((i%4)*8);
+            total += sizes[i];
+        }
+        unsigned before = 0;
+        for (unsigned i = 0; i < 8; ++i)
+        {
+            const auto range = DxrReflections::DiffuseOctantRange(words[0],words[1],i);
+            CHECK(range.count == total);
+            CHECK(range.offset == before);
+            before += sizes[i];
+        }
+    };
+    check({});
+    check({1,3,7,9,13,16,32,47});
+    for (unsigned n : {64u,128u})
+        for (unsigned i = 0; i < 8; ++i)
+            for (unsigned j = 0; j < 8; ++j)
+            {
+                std::array<unsigned,8> sizes{};
+                sizes[i] = n-1;
+                ++sizes[j];
+                check(sizes);
+            }
+}
+
 TEST(temporary_diffuse_hits_never_publish_gi_history)
 {
     using namespace DxrReflections;

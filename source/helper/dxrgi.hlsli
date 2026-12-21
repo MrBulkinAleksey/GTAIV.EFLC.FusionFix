@@ -445,23 +445,17 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         }
         else if (live)
             InterlockedAdd(diffuseBins[baseBin + (bin >> 2u)],1u << shift,before);
-        uint rank = firstLane + ((before >> shift) & 255u);
         GroupMemoryBarrierWithGroupSync();
-        uint count = 0u;
-        [unroll] for (uint i = 0u; i < 8u; ++i)
-        {
-            uint size = (diffuseBins[baseBin + (i >> 2u)] >> ((i & 3u)*8u)) & 255u;
-            if (i < bin) rank += size;
-            count += size;
-        }
+        const DiffuseQueueRange queue = DiffuseOctantRange(diffuseBins[baseBin],diffuseBins[baseBin+1u],bin);
         if (live)
         {
+            const uint rank = firstLane + queue.offset + ((before >> shift) & 255u);
             diffuseOrigins[rank] = ray.Origin;
             diffuseDirections[rank] = ray.Direction;
             diffuseOwners[rank] = lane;
         }
         GroupMemoryBarrierWithGroupSync();
-        if (lane >= firstLane + count) return;
+        if (lane >= firstLane + queue.count) return;
         uint owner = diffuseOwners[lane];
         cell = first + uint2((owner & 7u) + ((owner >> 6u) * 8u), (owner >> 3u) & 7u);
         ray = DiffuseSegment(diffuseOrigins[lane], diffuseDirections[lane]);

@@ -128,6 +128,25 @@ DXR_SHARED float EmissionReplayWeight(DXR_UINT tag, DXR_UINT replayMask, bool pr
 static DXR_SHARED const DXR_UINT RasterGiSeed = 1u;
 static DXR_SHARED const DXR_UINT RasterGiReuse = 2u;
 
+// Each queue holds at most 128 rays, so no sum can carry into the
+// next byte. Multiplication gives four inclusive prefix sums per word.
+struct DiffuseQueueRange
+{
+    DXR_UINT offset;
+    DXR_UINT count;
+};
+
+DXR_SHARED DiffuseQueueRange DiffuseOctantRange(DXR_UINT low, DXR_UINT high, DXR_UINT bin)
+{
+    const DXR_UINT first = low * 0x01010101u;
+    const DXR_UINT second = high * 0x01010101u;
+    const DXR_UINT exclusive = (bin < 4u ? first : second) << 8u;
+    DiffuseQueueRange result;
+    result.offset = ((exclusive >> ((bin & 3u) * 8u)) & 255u) + (bin < 4u ? 0u : first >> 24u);
+    result.count = (first >> 24u) + (second >> 24u);
+    return result;
+}
+
 // A hit and a reservoir share a slot. Only a completed reservoir sets
 // the high byte, so a temporary hit is already empty for both readers.
 static DXR_SHARED const DXR_UINT ReusedDiffuseTag = 1u << 17;
