@@ -615,7 +615,8 @@ namespace
             std::list<TextureKey> age;
             size_t probe = 0;
             uint32_t lastFull = 0;
-            std::unordered_map<TextureKey, TextureSlot, TextureKeyHash> slots;
+            using SlotMap = std::unordered_map<TextureKey, TextureSlot, TextureKeyHash>;
+            SlotMap slots;
         };
 
         HANDLE mapping = nullptr;
@@ -645,7 +646,7 @@ namespace
         struct TextureLookup
         {
             TextureKey key;
-            uint32_t dimensions, level, slot;
+            uint32_t dimensions, maxDetail, slot;
         };
         static constexpr size_t LookupCount = 4096;
         std::array<TextureLookup, LookupCount> textureLookups{};
@@ -1092,8 +1093,10 @@ namespace
         bool largeDecoded = false;
     };
 
-    uint32_t PublishTextureTier(const TextureKey& key, const TextureHeader& header, Protocol::TextureTier level,
-        uint32_t serial, uint64_t now, TextureDecodeBudget& budget, size_t& bytes, bool refreshOnly = false)
+    using TextureSlotIterator = Connection::TextureTier::SlotMap::iterator;
+
+    uint32_t PublishTextureSlot(const TextureKey& key, const TextureHeader& header, Protocol::TextureTier level,
+        TextureSlotIterator found, uint32_t serial, uint64_t now, TextureDecodeBudget& budget, size_t& bytes, bool refreshOnly = false)
     {
         const uint32_t width = header.width, height = header.height, format = header.format;
         auto& tier = link.textures[uint32_t(level)];
@@ -1101,7 +1104,7 @@ namespace
         const uint32_t maxSide = Protocol::TextureSide(level);
 
         auto recycle = tier.slots.end();
-        if (const auto found = tier.slots.find(key); found != tier.slots.end())
+        if (found != tier.slots.end())
         {
             auto& slot = found->second;
             if (!refreshOnly)
@@ -1290,6 +1293,13 @@ namespace
         return slot;
     }
 
+    uint32_t PublishTextureTier(const TextureKey& key, const TextureHeader& header, Protocol::TextureTier level,
+        uint32_t serial, uint64_t now, TextureDecodeBudget& budget, size_t& bytes)
+    {
+        return PublishTextureSlot(key, header, level, link.textures[uint32_t(level)].slots.find(key),
+            serial, now, budget, bytes);
+    }
+
     uint32_t PublishTexture(uintptr_t texture, bool preferredDetail, uint32_t serial, uint64_t now, TextureDecodeBudget& budget, size_t& bytes, bool lens = false, bool close = false)
     {
         if (texture < 0x10000) return 0;
@@ -1303,9 +1313,6 @@ namespace
 
         using Tier = Protocol::TextureTier;
         const auto target = close ? Tier::Close : preferredDetail ? Tier::Detailed : Tier::Standard;
-        uint32_t highest = Protocol::TextureTierCount - 1;
-        while (highest && (std::max)(width, height) <= Protocol::TextureSide(Tier(highest - 1))) --highest;
-        const uint32_t required = (std::min)(highest, uint32_t(target));
         const uint32_t dimensions = header.Dimensions();
         size_t bucket = 0;
         if (budget.reuse)
@@ -1314,7 +1321,7 @@ namespace
             const auto hash = TextureKeyHash{}(key);
             bucket = (hash ^ (hash >> 16)) & (Connection::LookupCount - 1);
             const auto& cached = link.textureLookups[bucket];
-            if (budget.valid[bucket] && cached.key == key && cached.dimensions == dimensions && cached.level >= required)
+            if (budget.valid[bucket] && cached.key == key && cached.dimensions == dimensions && cached.maxDetail >= uint32_t(target))
             {
                 ++link.lookupHits;
                 return cached.slot;
@@ -1324,10 +1331,14 @@ namespace
         }
         // Native bindless BC textures are already full-resolution with full mip chains in any tier:
         // reuse an existing full-res slot immediately instead of re-uploading into Close/Detailed when cars approach.
+        // The second pass visits each map once. A successful insertion or
+        // eviction only invalidates iterators in that tier and ends the search.
+        std::array<TextureSlotIterator, Protocol::TextureTierCount> entries;
         for (uint32_t t = Protocol::TextureTierCount; t-- > 0;)
         {
             auto& tier = link.textures[t];
-            const auto found = tier.slots.find(key);
+            auto& found = entries[t];
+            found = tier.slots.find(key);
             if (found != tier.slots.end() && found->second.fullRes)
             {
                 auto& slot = found->second;
@@ -1340,29 +1351,31 @@ namespace
                     }
                     if (budget.reuse)
                     {
-                        link.textureLookups[bucket] = { key, dimensions, highest, slot.index };
+                        link.textureLookups[bucket] = { key, dimensions, uint32_t(Tier::Close), slot.index };
                         budget.valid.set(bucket);
                     }
                     return slot.index;
                 }
             }
         }
+        const auto highest = RenderScene::HighestUsefulTier(width, height);
+        const auto required = (std::min)(highest, uint32_t(target));
         for (uint32_t i = highest + 1; i-- > 0;)
         {
             uint32_t slot = 0;
+            const auto& found = entries[i];
             if (i > required)
             {
-                const auto& slots = link.textures[i].slots;
-                if (const auto found = slots.find(key); found != slots.end() && found->second.lastUsedSerial == serial)
+                if (found != link.textures[i].slots.end() && found->second.lastUsedSerial == serial)
                     slot = found->second.index;
             }
             else
-                slot = PublishTextureTier(key, header, Tier(i), serial, now, budget, bytes);
+                slot = PublishTextureSlot(key, header, Tier(i), found, serial, now, budget, bytes);
             if (!slot) continue;
             // Do not cache a fallback after a failed higher-detail request.
             if (budget.reuse && i >= required)
             {
-                link.textureLookups[bucket] = {key, dimensions, i, slot};
+                link.textureLookups[bucket] = {key, dimensions, RenderScene::CachedTextureDetail(i, highest), slot};
                 budget.valid.set(bucket);
             }
             return slot;
@@ -4830,7 +4843,7 @@ namespace
                 link.moreToSend = true;
                 return true;
             }
-            PublishTextureTier(key,header,work.level,tier.lastFull,now,budget,bytes,true);
+            PublishTextureSlot(key,header,work.level,it,tier.lastFull,now,budget,bytes,true);
             return !slot.dirty || link.failedTextures.contains(key);
         });
         if (link.refreshEffects)
@@ -4848,7 +4861,7 @@ namespace
                 const TextureKey key{0,binding.d3d,0,false};
                 const auto it = tier.slots.find(key);
                 if (it == tier.slots.end() || it->second.index != index || !it->second.dirty) continue;
-                PublishTextureTier(key,binding,level,tier.lastFull,now,budget,bytes,true);
+                PublishTextureSlot(key,binding,level,it,tier.lastFull,now,budget,bytes,true);
             }
         }
         if (bytes)

@@ -23,6 +23,7 @@
 #include "renderer/display_transfer.hpp"
 #include "renderer/residency.hpp"
 #include "renderer/texture_decode.hpp"
+#include "renderer/writer.hpp"
 #include "renderer/reflector.hpp"
 #include "renderer/screen_targets.hpp"
 #include "renderer/effect_cache.hpp"
@@ -3327,6 +3328,22 @@ TEST(scene_blas_budget_uses_the_render_adapter_and_preserves_overrides)
     CHECK(RS::SelectBlasBudgetMiB(1, 0) == RS::MinBlasBudgetMiB);
     CHECK(RS::SelectBlasBudgetMiB(384, 18378 * mib) == 384);
     CHECK(RS::SelectBlasBudgetMiB(4096, 4096 * mib) == RS::MaxBlasBudgetMiB);
+}
+
+TEST(texture_cache_reuses_native_detail_without_blocking_promotions)
+{
+    CHECK(RS::HighestUsefulTier(64, 32) == 0);
+    CHECK(RS::HighestUsefulTier(32, 65) == 1);
+    CHECK(RS::HighestUsefulTier(128, 128) == 1);
+    CHECK(RS::HighestUsefulTier(129, 32) == 2);
+    CHECK(RS::HighestUsefulTier(16, 256) == 2);
+    CHECK(RS::HighestUsefulTier(257, 256) == 3);
+    CHECK(RS::HighestUsefulTier(4096, 4096) == 3);
+    for (uint32_t highest = 0; highest < RS::TextureTierCount; ++highest)
+        for (uint32_t level = 0; level <= highest; ++level)
+            for (uint32_t requested = 0; requested < RS::TextureTierCount; ++requested)
+                CHECK((RS::CachedTextureDetail(level, highest) >= requested) ==
+                    (level >= (std::min)(highest, requested)));
 }
 
 TEST(compressed_texture_streaming_checks_native_levels_and_cost_before_copy)

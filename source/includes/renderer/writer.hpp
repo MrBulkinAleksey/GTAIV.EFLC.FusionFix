@@ -144,6 +144,21 @@ namespace RenderScene
             slot > TextureBase(TextureTier::Standard) ? TextureTier::Standard : TextureTier::Fallback;
     }
 
+    // The smallest decoded tier that preserves the source dimensions, capped
+    // at Close. A slot at this tier satisfies every subsequent detail request.
+    constexpr uint32_t HighestUsefulTier(uint32_t width, uint32_t height)
+    {
+        uint32_t level = TextureTierCount - 1;
+        const auto side = (std::max)(width, height);
+        while (level && side <= TextureSide(TextureTier(level - 1))) --level;
+        return level;
+    }
+
+    constexpr uint32_t CachedTextureDetail(uint32_t level, uint32_t highest)
+    {
+        return level >= highest ? TextureTierCount - 1 : level;
+    }
+
     constexpr uint32_t CompressedTextureSide(TextureTier tier)
     {
         return tier == TextureTier::Close || tier == TextureTier::Detailed ? 2048u : 1024u;
