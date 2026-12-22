@@ -738,6 +738,13 @@ float3 SampleSign(uint2 pixel, float3 origin, float3 n, float3 diffuseDir, inout
     return SampleEmitter(origin,n,diffuseDir,state,diffuseWeight,needWeight,tile);
 }
 
+// Keep the endpoint gap proportional for close lights. A fixed gap can
+// discard the entire shadow segment between nearby surfaces.
+float ShadowReach(float distanceToSource, float gap)
+{
+    return distanceToSource-min(gap,0.12*distanceToSource);
+}
+
 // Uniform point on a rectangle, ellipse or lateral cylinder. Colour is
 // the authored total strength, so the uniform area PDF cancels with the
 // reciprocal area in the normalized source. These lights have no hit mesh.
@@ -945,13 +952,6 @@ void ShadeLocalMaterial(HitInfo hit, float3 pos, float3 view, float3 l, float3 r
         spec += MicroGlint(pos,n,view,l,hit.family,hit.flakes);
     if (coated) spec = spec*transmission + ClearcoatLobe(hit,view,l);
     highlight += rad*spec;
-}
-
-// Keep the endpoint gap proportional for close lights. A fixed gap can
-// discard the entire shadow segment between nearby surfaces.
-float ShadowReach(float distanceToSource, float gap)
-{
-    return distanceToSource-min(gap,0.12*distanceToSource);
 }
 
 float3 LightTransmission(float3 origin, float3 direction, float minT, float limit, float weight)
