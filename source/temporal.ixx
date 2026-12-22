@@ -1059,7 +1059,7 @@ public:
             // Nested entities can rehash the current map. References to its
             // records stay valid until capture ends, unlike map iterators.
             current = &EntitiesCurrent[entity];
-            if (TemporalAA::CurrentCamera.Cut) return;
+            if (!bReprojectObjects) return;
             const auto prior = EntitiesPrevious.find(entity);
             if (prior != EntitiesPrevious.end()) previous = &prior->second;
         }
@@ -1067,6 +1067,7 @@ public:
     static inline std::vector<EntityScope> EntityStack;
     static inline IDirect3DSurface9* SceneDepthSurface = nullptr;
     static inline bool bCapturing = false;
+    static inline bool bReprojectObjects = false;
     static inline uint32_t ObjectCaptureFrame = 0;
     static inline DWORD RenderThreadId = 0;
     static inline thread_local bool bInternalDraw = false;
@@ -1105,6 +1106,10 @@ public:
         }
 
         bCapturing = TemporalAA::NeedsSceneResolve() && TemporalAA::CurrentCamera.Valid && MotionReady() && bObjectMotionVectors && ObjectShadersLoaded();
+        // A missing scene-end marker can leave an older pose pool in place.
+        // Reject it before matching wheels and bones, even on a continuous
+        // camera path. Still collect this frame as the next reference.
+        bReprojectObjects = bCapturing && TemporalAA::CanReproject(ObjectCaptureFrame);
         bCapturingPlayerShadow = TemporalAA::bWantPlayerShadowCaptures.load(std::memory_order_relaxed);
         PlayerShadowEntity = (bCapturingPlayerShadow && CPlayer::getLocalPlayerPed)
             ? reinterpret_cast<void*>(CPlayer::getLocalPlayerPed()) : nullptr;
@@ -1697,7 +1702,7 @@ public:
                     const bool replayed = !objects || RenderObjectMotion(device, backup.poses);
                     // The camera pass always writes a velocity texture. Only
                     // consecutive captures can identify moving receivers.
-                    PartialMotion = PartialMotion || !capturing || !CanReproject(ObjectCaptureFrame) || !replayed;
+                    PartialMotion = PartialMotion || !capturing || !bReprojectObjects || !replayed;
                     MotionFrame = SceneFrame;
                 }
                 if (ProfileMotion)

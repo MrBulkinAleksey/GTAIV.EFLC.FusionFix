@@ -704,6 +704,8 @@ The layout override count covers tyres and rims with unused blend channels. Chec
 
 Reset the device by changing resolution during a drive. Check the first new capture for the correct tyre shader IDs and glass replay marker even if the device reused shader addresses. A failed shader read must flag incomplete motion for that draw and allow the next capture to retry.
 
+Interrupt object capture for a scene while keeping a continuous camera. The first resumed frame must collect fresh poses without replaying older wheels or bones. The following frame can use those new poses. Repeat across a camera cut and a dynamic render-size change. A continuous resize alone should preserve the previous poses.
+
 Check a wheel that disappears and returns after a damage or LOD transition. A collapsed transform must not become the previous endpoint of a visible tyre. A fully collapsed wheel covers no pixels and should leave sun shadow tracking available. A singular transform that can still cover pixels must flag partial motion. Mirrored wheels remain eligible.
 
 With DLAA and generation active, follow a vehicle in sunlight using complete object motion and no reflected motion. Expect a single dedicated shadow dispatch after upscaling, even with enhanced inputs enabled. The upscaler reads the host vectors directly. The dedicated pass writes its lighting field through `u4` and reconstructs its neighbour from the input textures. Check for a seed after an interpolation reset, then enable reflected motion during the chase and check for continuous lighting history.
