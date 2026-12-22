@@ -616,12 +616,13 @@ namespace PostFxPass
     // vec2InvViewportSize and vec4ProjInfo: pixel size and reconstruction basis for a width x
     // height target.
     export template <typename Handles>
-    void SetTargetSize(ID3DXEffect* effect, const Handles& h, const D3DMATRIX& proj, float width, float height)
+    bool SetTargetSize(ID3DXEffect* effect, const Handles& h, const D3DMATRIX& proj, float width, float height)
     {
         const float invViewportSize[] = { 1.0f / width, 1.0f / height };
-        effect->SetFloatArray(h.vec2InvViewportSize, invViewportSize, 2);
+        const HRESULT size = effect->SetFloatArray(h.vec2InvViewportSize, invViewportSize, 2);
         const auto projInfo = ProjInfo(TextureProjection(proj), width, height);
-        effect->SetVector(h.vec4ProjInfo, &projInfo);
+        const HRESULT projection = effect->SetVector(h.vec4ProjInfo, &projInfo);
+        return SUCCEEDED(size) && SUCCEEDED(projection);
     }
 
     // The full-size smoothing radius is measured in scene pixels.
@@ -631,9 +632,9 @@ namespace PostFxPass
         const auto& R = PostFxResources;
         const auto& h = R.SSREffectHandles;
         const float radius = halfSize ? R.fSSRDenoiseRadius * 0.5f : R.fSSRDenoiseRadius;
-        effect->SetFloat(h.fDenoiseSSROnly, reflectionMode);
+        if (FAILED(effect->SetFloat(h.fDenoiseSSROnly, reflectionMode))) return nullptr;
         if (radius == 1.0f && h.techSSRDenoiseUnit) return h.techSSRDenoiseUnit;
-        effect->SetFloat(h.fDenoiseRadius, radius);
+        if (FAILED(effect->SetFloat(h.fDenoiseRadius, radius))) return nullptr;
         return h.techSSRDenoise;
     }
 
@@ -654,10 +655,10 @@ namespace PostFxPass
         const auto& camera = current ? FrameHistory::Current() : FrameHistory::Previous();
         const bool valid = camera.Valid && R.nPreAlphaDepthFrame && R.nPreAlphaDepthFrame == camera.Frame;
         auto* depth = valid && R.PreAlphaDepthCopyRT ? R.PreAlphaDepthCopyRT->mD3DTexture : nullptr;
-        effect->SetTexture(h.PrevDepthTex2D, depth);
-        effect->SetFloat(h.fUsePrevDepth, depth ? 1.0f : 0.0f);
         const float range[] = { camera.Near, camera.LogDepthRange };
-        effect->SetFloatArray(h.vec2PrevDepthRange, range, 2);
+        const bool ready = SUCCEEDED(effect->SetTexture(h.PrevDepthTex2D, depth)) && depth &&
+                           SUCCEEDED(effect->SetFloatArray(h.vec2PrevDepthRange, range, 2));
+        effect->SetFloat(h.fUsePrevDepth, ready ? 1.0f : 0.0f);
     }
 
     // World to reconstruction space rotation rows: the view's axes with x (and z, when _34 is

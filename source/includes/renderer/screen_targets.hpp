@@ -74,6 +74,21 @@ namespace RenderScene
     struct LightingTargets
     {
         enum Slot { Raw, Full, Filter, History0, History1, Count };
+        // Local to one lighting phase. Advance only after both MRT outputs
+        // have been written. Each effect owns its own history index.
+        struct Pending
+        {
+            enum Stage { Separate, Marched, Filtered, Accumulated };
+            Stage stage = Separate;
+            bool contactHistory = false;
+
+            constexpr explicit operator bool() const { return stage != Separate; }
+            constexpr int Source(int historyIndex) const
+            {
+                if (stage == Accumulated) return History0 + historyIndex;
+                return stage == Filtered ? Filter : Raw;
+            }
+        };
         struct Options
         {
             bool half, smoothing, temporal, scalar;

@@ -257,8 +257,7 @@ private:
 
         R.contactWork.Release();
         R.giWork.Release();
-        R.ContactResult = R.ContactPending = nullptr;
-        R.bContactPendingHistory = false;
+        R.ContactResult = nullptr;
         R.bContactValid = false;
         R.GIResult = nullptr;
         R.nGIResultFrame = 0;
@@ -2046,19 +2045,20 @@ private:
         ProfilerMark(pDevice, kProfSSR, false);
         const auto indirect = PrepareIndirectLight(pDevice);
         ProfilerMark(pDevice, kProfContact, true);
-        RenderContactShadows(indirect == IndirectPass::Fused);
+        PostFxResource::LightingLayout::Pending pending;
+        RenderContactShadows(indirect == IndirectPass::Fused, pending);
         ProfilerMark(pDevice, kProfContact, false);
         if (indirect != IndirectPass::Skip)
         {
             ProfilerMark(pDevice, kProfGI, true);
-            RenderIndirectLight(pDevice);
+            RenderIndirectLight(pDevice, pending);
             ProfilerMark(pDevice, kProfGI, false);
         }
-        if (PostFxResources.ContactPending)
+        if (pending)
         {
             // Complete contacts separately after a failed fused draw.
             ProfilerMark(pDevice, kProfContact, true);
-            FinishContactShadows();
+            FinishContactShadows(pending);
             ProfilerMark(pDevice, kProfContact, false);
         }
         // deferred_lighting draws after this; BindSSRTexture bound last frame's results.

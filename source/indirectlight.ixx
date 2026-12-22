@@ -54,51 +54,47 @@ using namespace PostFxPass;
 
 using Layout = PostFxResource::LightingLayout;
 
-// FusedLightingPasses: indirect light from its march and the contact shadows left waiting
-// (ContactPending), both at half size (width, height), smoothed, accumulated and brought up to full size by three
-// passes for both (GIContact*_PS in SSR.fx), into GIResult and ContactResult. The effect holds the march's depth,
-// target size, last frame's depth and the reprojection to last frame, which both take.
+// Both effects use the same depth and camera. Keep completed stages if a
+// later MRT bind or draw fails, so the separate passes can resume there.
 static bool RenderFused(IDirect3DDevice9* pDevice, ID3DXEffect* effect, const D3DMATRIX& proj, float width, float height,
-                        float fullWidth, float fullHeight)
+                        float fullWidth, float fullHeight, Layout::Pending& pending)
 {
     auto& R = PostFxResources;
     auto& h = R.SSREffectHandles;
     auto& gi = R.giWork;
     auto& shadows = R.contactWork;
-    IDirect3DTexture9* contact = R.ContactPending;
-    const bool contactHistory = R.bContactPendingHistory;
-
-    effect->SetTexture(h.SSRResultTex2D, gi.targets[Layout::Raw].texture);
-    effect->SetTexture(h.ContactInTex2D, contact);
-    effect->SetFloat(h.fDenoiseRadius, R.fSSRDenoiseRadius * 0.5f);
-    if (!DrawEffectPass(pDevice, effect, h.techGIContactDenoise, gi.targets[Layout::Filter].surface,
+    auto bindInputs = [&] {
+        return SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, gi.targets[pending.Source(gi.historyIndex)].texture)) &&
+               SUCCEEDED(effect->SetTexture(h.ContactInTex2D, shadows.targets[pending.Source(shadows.historyIndex)].texture));
+    };
+    if (!bindInputs() || FAILED(effect->SetFloat(h.fDenoiseRadius, R.fSSRDenoiseRadius * 0.5f)) ||
+        !DrawEffectPass(pDevice, effect, h.techGIContactDenoise, gi.targets[Layout::Filter].surface,
                         width, height, kProfGIDenoise, shadows.targets[Layout::Filter].surface))
         return false;
+    pending.stage = Layout::Pending::Filtered;
 
     const int prev = gi.historyIndex, next = prev ^ 1;
     const int contactPrev = shadows.historyIndex, contactNext = contactPrev ^ 1;
     const bool history = FrameHistory::CanReproject(gi.historyFrame);
-    effect->SetTexture(h.SSRResultTex2D, gi.targets[Layout::Filter].texture);
-    effect->SetTexture(h.ContactInTex2D, shadows.targets[Layout::Filter].texture);
-    effect->SetTexture(h.SSRAccumTex2D, gi.History(prev).texture);
-    effect->SetTexture(h.ContactHistTex2D, shadows.History(contactPrev).texture);
-    effect->SetFloat(h.fTemporalBlend, history ? R.fGITemporalBlend : 0.0f);
-    effect->SetFloat(h.fContactBlend, contactHistory ? R.fContactTemporalBlend : 0.0f);
-    if (!DrawEffectPass(pDevice, effect, h.techGIContactTemporal, gi.History(next).surface,
+    if (!bindInputs() ||
+        FAILED(effect->SetTexture(h.SSRAccumTex2D, gi.History(prev).texture)) ||
+        FAILED(effect->SetTexture(h.ContactHistTex2D, shadows.History(contactPrev).texture)) ||
+        FAILED(effect->SetFloat(h.fTemporalBlend, history ? R.fGITemporalBlend : 0.0f)) ||
+        FAILED(effect->SetFloat(h.fContactBlend, pending.contactHistory ? R.fContactTemporalBlend : 0.0f)) ||
+        !DrawEffectPass(pDevice, effect, h.techGIContactTemporal, gi.History(next).surface,
                         width, height, kProfGITemporal, shadows.History(contactNext).surface))
         return false;
-    SetTargetSize(effect, h, proj, fullWidth, fullHeight);
-    effect->SetTexture(h.SSRResultTex2D, gi.History(next).texture);
-    effect->SetTexture(h.ContactInTex2D, shadows.History(contactNext).texture);
-    if (!DrawEffectPass(pDevice, effect, h.techGIContactUpsample, gi.targets[Layout::Full].surface,
-                        fullWidth, fullHeight, kProfGIUpsample, shadows.targets[Layout::Full].surface))
-        return false;
-    R.ContactPending = nullptr;
     gi.historyIndex = next;
     gi.historyFrame = FrameHistory::Frame();
     shadows.historyIndex = contactNext;
     shadows.historyFrame = FrameHistory::Frame();
+    pending.stage = Layout::Pending::Accumulated;
 
+    if (!SetTargetSize(effect, h, proj, fullWidth, fullHeight) || !bindInputs() ||
+        !DrawEffectPass(pDevice, effect, h.techGIContactUpsample, gi.targets[Layout::Full].surface,
+                        fullWidth, fullHeight, kProfGIUpsample, shadows.targets[Layout::Full].surface))
+        return false;
+    pending = {};
     R.GIResult = gi.targets[Layout::Full].texture;
     R.nGIResultFrame = FrameHistory::Frame();
     R.ContactResult = shadows.targets[Layout::Full].texture;
@@ -150,7 +146,7 @@ export IndirectPass PrepareIndirectLight(IDirect3DDevice9* device)
     return fuse ? IndirectPass::Fused : IndirectPass::Separate;
 }
 
-export void RenderIndirectLight(IDirect3DDevice9* pDevice)
+export void RenderIndirectLight(IDirect3DDevice9* pDevice, Layout::Pending& pending)
 {
     auto& R = PostFxResources;
     auto& gi = R.giWork;
@@ -211,11 +207,15 @@ export void RenderIndirectLight(IDirect3DDevice9* pDevice)
     const D3DMATRIX proj = *(D3DMATRIX*)vp->mProjectionMatrix;
     D3DXVECTOR4 toView[3];
     WorldToViewRows(vp, toView);
-    SetTargetSize(effect, h, proj, width, height);
-
+    if (!SetTargetSize(effect, h, proj, width, height) ||
+        FAILED(effect->SetTexture(h.DepthTex2D, depth)) ||
+        FAILED(effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture)) ||
+        FAILED(effect->SetVectorArray(h.vec4ViewToPrevClip, reprojRows, 4)))
+    {
+        gi.historyFrame = 0;
+        return;
+    }
     const bool hasNormals = R.mNormalRT && R.mNormalRT->mD3DTexture;
-    effect->SetTexture(h.DepthTex2D, depth);
-    effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture);
     BindHistoryDepth(effect, h);
     // The march and both temporal paths share the scene's motion.
     // Each blend factor gates its own history independently.
@@ -224,7 +224,6 @@ export void RenderIndirectLight(IDirect3DDevice9* pDevice)
         effect->SetTexture(h.NormalTex2D, R.mNormalRT->mD3DTexture);
     effect->SetFloat(h.fUseGBufferNormals, (hasNormals && R.bSSRGBufferNormals) ? 1.0f : 0.0f);
     effect->SetVectorArray(h.vec4WaterToView, toView, 3);
-    effect->SetVectorArray(h.vec4ViewToPrevClip, reprojRows, 4);
     SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip);
     SetNoiseOffset(effect, gi.HasHistoryPair() && R.fGITemporalBlend > 0.0f);
     effect->SetFloat(h.fGIRayLength, R.fGIRayLength);
@@ -260,10 +259,10 @@ export void RenderIndirectLight(IDirect3DDevice9* pDevice)
 
     // FusedLightingPasses: the contact shadows left waiting (RenderContactShadows) go through the same three
     // passes, each for both into two targets
-    if (R.ContactPending && filter.surface && full.surface && gi.HasHistoryPair() &&
+    if (pending && filter.surface && full.surface && gi.HasHistoryPair() &&
         R.contactWork.targets[Layout::Filter].surface && R.contactWork.targets[Layout::Full].surface && R.contactWork.HasHistoryPair())
     {
-        if (RenderFused(pDevice, effect, proj, width, height, fullWidth, fullHeight))
+        if (RenderFused(pDevice, effect, proj, width, height, fullWidth, fullHeight, pending))
         {
             if (R.SSRDebugMode() == R.kGIDebugMode && R.SSRDebugSurf && h.techSSRDebug)
             {
@@ -273,17 +272,16 @@ export void RenderIndirectLight(IDirect3DDevice9* pDevice)
             }
             return;
         }
-        // Keep both previous histories and let FinishContactShadows retry separately.
-        SetTargetSize(effect, h, proj, width, height);
     }
 
     // Filter all four channels, including the ambient share in alpha.
-    IDirect3DTexture9* gathered = raw.texture;
-    if (filter.surface && R.fSSRDenoiseRadius > 0.0f && h.techSSRDenoise)
+    const int source = pending.Source(gi.historyIndex);
+    IDirect3DTexture9* gathered = gi.targets[source].texture;
+    if (source == Layout::Raw && filter.surface && R.fSSRDenoiseRadius > 0.0f && h.techSSRDenoise)
     {
-        effect->SetTexture(h.SSRResultTex2D, gathered);
         const auto denoise = BindSurfaceDenoise(effect, true, 0.0f);
-        if (DrawEffectPass(pDevice, effect, denoise, filter.surface, width, height, kProfGIDenoise))
+        if (SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, gathered)) &&
+            DrawEffectPass(pDevice, effect, denoise, filter.surface, width, height, kProfGIDenoise))
             gathered = filter.texture;
     }
 
@@ -291,19 +289,22 @@ export void RenderIndirectLight(IDirect3DDevice9* pDevice)
     R.nGIResultFrame = FrameHistory::Frame();
     IDirect3DTexture9* historyDebug = nullptr;
     // Without temporal blending the upsample already clears the sky.
-    if (gi.HasHistoryPair())
+    if (!gi.HasHistoryPair())
+        gi.historyFrame = 0;
+    else if (pending.stage != Layout::Pending::Accumulated)
     {
         const int prev = gi.historyIndex, next = prev ^ 1;
-        effect->SetTexture(h.SSRResultTex2D, gathered);
-        effect->SetTexture(h.SSRAccumTex2D, gi.History(prev).texture);
         const bool history = FrameHistory::CanReproject(gi.historyFrame);
-        effect->SetFloat(h.fTemporalBlend, history ? R.fGITemporalBlend : 0.0f);
-        effect->SetFloat(h.fTemporalAnySurface, 1.0f);
-        // The SSR pass left the menu's debug view in fDebugMode; view 10 would turn this pass into its own.
-        effect->SetFloat(h.fDebugMode, 0.0f);
-        const bool accumulated = DrawEffectPass(pDevice, effect, h.techSSRTemporal, gi.History(next).surface, width, height, kProfGITemporal);
+        // The SSR pass can leave the menu's debug view in fDebugMode.
+        const bool bound = SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, gathered)) &&
+                           SUCCEEDED(effect->SetTexture(h.SSRAccumTex2D, gi.History(prev).texture)) &&
+                           SUCCEEDED(effect->SetFloat(h.fTemporalBlend, history ? R.fGITemporalBlend : 0.0f)) &&
+                           SUCCEEDED(effect->SetFloat(h.fTemporalAnySurface, 1.0f)) &&
+                           SUCCEEDED(effect->SetFloat(h.fDebugMode, 0.0f));
+        const bool accumulated = bound && DrawEffectPass(pDevice, effect, h.techSSRTemporal, gi.History(next).surface,
+                                                         width, height, kProfGITemporal);
         // View 10 runs the accumulation again into whichever half size target it does not read.
-        if (debugHistory && filter.surface)
+        if (bound && debugHistory && filter.surface)
         {
             const bool rawFree = gathered != raw.texture;
             // While the trace runs, the numbers behind the colours (see GIHistoryDebug in SSR.fx), read back here.
@@ -319,14 +320,12 @@ export void RenderIndirectLight(IDirect3DDevice9* pDevice)
         gi.historyFrame = accumulated ? FrameHistory::Frame() : 0;
         if (accumulated) R.GIResult = gi.History(next).texture;
     }
-    else
-        gi.historyFrame = 0;
 
-    SetTargetSize(effect, h, proj, fullWidth, fullHeight);
-    if (h.techGIUpsample && full.surface)
+    const bool fullGrid = SetTargetSize(effect, h, proj, fullWidth, fullHeight);
+    if (fullGrid && h.techGIUpsample && full.surface)
     {
-        effect->SetTexture(h.SSRResultTex2D, R.GIResult);
-        if (DrawEffectPass(pDevice, effect, h.techGIUpsample, full.surface, fullWidth, fullHeight, kProfGIUpsample))
+        if (SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, R.GIResult)) &&
+            DrawEffectPass(pDevice, effect, h.techGIUpsample, full.surface, fullWidth, fullHeight, kProfGIUpsample))
             R.GIResult = full.texture;
     }
 

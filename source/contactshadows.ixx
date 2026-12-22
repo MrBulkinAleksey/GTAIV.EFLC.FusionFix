@@ -55,10 +55,8 @@ using namespace PostFxPass;
 
 using Layout = PostFxResource::LightingLayout;
 
-// The march's result (raw) smoothed, accumulated over frames and brought up to full size (width, height) when it
-// was marched at half size, into ContactResult. The effect holds the march's depth, depth range and target size.
-static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, IDirect3DTexture9* raw, bool accumWasValid,
-                             bool half)
+// Resume at the last successful paired output, or start with the march.
+static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, Layout::Pending pending, bool half)
 {
     auto& R = PostFxResources;
     auto& work = R.contactWork;
@@ -72,36 +70,37 @@ static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, I
 
     // The same depth aware smoothing SSR uses; the raw result has alpha 1 everywhere, so
     // it is a plain weighted blur. The radius is in full size pixels.
-    IDirect3DTexture9* result = raw;
-    if (filter.surface)
+    const int source = pending.Source(work.historyIndex);
+    IDirect3DTexture9* result = work.targets[source].texture;
+    if (source == Layout::Raw && filter.surface)
     {
-        effect->SetTexture(h.SSRResultTex2D, result);
         const auto denoise = BindSurfaceDenoise(effect, half, 0.0f);
-        if (DrawEffectPass(pDevice, effect, denoise, filter.surface, passWidth, passHeight, kProfContactDenoise))
+        if (SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, result)) &&
+            DrawEffectPass(pDevice, effect, denoise, filter.surface, passWidth, passHeight, kProfContactDenoise))
             result = filter.texture;
     }
 
-    if (work.HasHistoryPair())
+    if (pending.stage != Layout::Pending::Accumulated && work.HasHistoryPair())
     {
         const int prev = work.historyIndex, next = prev ^ 1;
-        if (!accumWasValid)
+        if (!pending.contactHistory)
         {
             // ContactTemporal_PS would only copy red. The raw, filtered
             // and history targets all have the same size and format.
-            auto& current = work.targets[result == raw ? Layout::Raw : Layout::Filter];
+            auto& current = work.targets[result == filter.texture ? Layout::Filter : Layout::Raw];
             std::swap(current, work.targets[Layout::History0 + next]);
         }
         else
         {
             D3DXVECTOR4 reprojRows[4];
             ViewToClipRows(vp, reprojRows);
-            effect->SetTexture(h.SSRResultTex2D, result);
-            effect->SetTexture(h.SSRAccumTex2D, work.History(prev).texture);
             BindHistoryDepth(effect, h);
-            effect->SetVectorArray(h.vec4ViewToPrevClip, reprojRows, 4);
             BindMotionVectors(effect, true);
-            effect->SetFloat(h.fTemporalBlend, R.fContactTemporalBlend);
-            if (DrawEffectPass(pDevice, effect, h.techContactTemporal, work.History(next).surface, passWidth, passHeight, kProfContactTemporal))
+            if (SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, result)) &&
+                SUCCEEDED(effect->SetTexture(h.SSRAccumTex2D, work.History(prev).texture)) &&
+                SUCCEEDED(effect->SetVectorArray(h.vec4ViewToPrevClip, reprojRows, 4)) &&
+                SUCCEEDED(effect->SetFloat(h.fTemporalBlend, R.fContactTemporalBlend)) &&
+                DrawEffectPass(pDevice, effect, h.techContactTemporal, work.History(next).surface, passWidth, passHeight, kProfContactTemporal))
                 result = work.History(next).texture;
         }
         if (result == work.History(next).texture)
@@ -113,9 +112,9 @@ static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, I
 
     if (half && full.surface)
     {
-        SetTargetSize(effect, h, *(const D3DMATRIX*)vp->mProjectionMatrix, width, height);
-        effect->SetTexture(h.SSRResultTex2D, result);
-        if (DrawEffectPass(pDevice, effect, h.techContactUpsample, full.surface, width, height, kProfContactUpsample))
+        if (SetTargetSize(effect, h, *(const D3DMATRIX*)vp->mProjectionMatrix, width, height) &&
+            SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, result)) &&
+            DrawEffectPass(pDevice, effect, h.techContactUpsample, full.surface, width, height, kProfContactUpsample))
             result = full.texture;
     }
     R.ContactResult = result;
@@ -131,12 +130,11 @@ static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, I
 }
 
 // Local light constants are needed even when DXR owns the sun shadows.
-export void RenderContactShadows(bool fuse)
+export void RenderContactShadows(bool fuse, Layout::Pending& pending)
 {
     auto& R = PostFxResources;
     R.bContactValid = false;
     R.ContactResult = nullptr;
-    R.ContactPending = nullptr;
     // The history stays usable only if this frame accumulates too; any return below drops it.
     auto& work = R.contactWork;
     bool accumWasValid = FrameHistory::CanReproject(work.historyFrame);
@@ -221,12 +219,12 @@ export void RenderContactShadows(bool fuse)
         (&sun.x)[row] = -(toView[row].x * light[0] + toView[row].y * light[1] + toView[row].z * light[2]) / lightLen;
 
     const bool hasNormals = R.mNormalRT && R.mNormalRT->mD3DTexture;
-    effect->SetTexture(h.DepthTex2D, depth);
+    if (FAILED(effect->SetTexture(h.DepthTex2D, depth))) return;
     if (hasNormals)
         effect->SetTexture(h.NormalTex2D, R.mNormalRT->mD3DTexture);
     effect->SetFloat(h.fUseGBufferNormals, (hasNormals && R.bSSRGBufferNormals) ? 1.0f : 0.0f);
     effect->SetVectorArray(h.vec4WaterToView, toView, 3);
-    SetTargetSize(effect, h, proj, passWidth, passHeight);
+    if (!SetTargetSize(effect, h, proj, passWidth, passHeight)) return;
     SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip);
     effect->SetVector(h.vec4SunView, &sun);
     effect->SetFloat(h.fStepJitter, R.bContactShadowStepJitter ? 1.0f : 0.0f);
@@ -252,34 +250,31 @@ export void RenderContactShadows(bool fuse)
     // or for FinishContactShadows when those do not run
     if (fuse && half && temporal && work.targets[Layout::Filter].surface && work.targets[Layout::Full].surface)
     {
-        R.ContactPending = target.texture;
-        R.bContactPendingHistory = accumWasValid;
+        pending = {Layout::Pending::Marched, accumWasValid};
         return;
     }
-    ContactPostChain(pDevice, vp, target.texture, accumWasValid, half);
+    ContactPostChain(pDevice, vp, {Layout::Pending::Separate, accumWasValid}, half);
 }
 
-// FusedLightingPasses: contact shadows marched and left waiting that the indirect light's passes did not take (it is
-// off, or had no last frame's scene to gather): smoothed, accumulated and brought up to full size on their own.
-export void FinishContactShadows()
+// Complete the remaining contact stages after a failed GI or paired draw.
+export void FinishContactShadows(Layout::Pending pending)
 {
     auto& R = PostFxResources;
-    IDirect3DTexture9* raw = R.ContactPending;
-    R.ContactPending = nullptr;
     IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
     rage::grcViewport* vp = rage::GetCurrentViewport();
     ID3DXEffect* effect = R.SSREffect;
-    if (!raw || !pDevice || !effect || !MatchesSceneGrid(vp)) return;
+    if (!pending || !pDevice || !effect || !MatchesSceneGrid(vp)) return;
     auto* depth = LightingDepth();
     if (!depth) return;
     auto& h = R.SSREffectHandles;
     const auto grid = R.contactWork.layout.size[Layout::Raw];
     const D3DMATRIX proj = *(D3DMATRIX*)vp->mProjectionMatrix;
-    effect->SetTexture(h.DepthTex2D, depth);
+    if (FAILED(effect->SetTexture(h.DepthTex2D, depth))) return;
     SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip);
-    SetTargetSize(effect, h, proj, float(grid.width), float(grid.height));
+    if (pending.stage != Layout::Pending::Accumulated &&
+        !SetTargetSize(effect, h, proj, float(grid.width), float(grid.height))) return;
 
     ScreenSpacePass pass(pDevice, kSSRRenderStates);
     if (!pass) return;
-    ContactPostChain(pDevice, vp, raw, R.bContactPendingHistory, true);
+    ContactPostChain(pDevice, vp, pending, true);
 }

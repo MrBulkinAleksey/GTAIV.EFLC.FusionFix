@@ -1184,6 +1184,23 @@ TEST(screen_lighting_preserves_the_march_grid_and_uses_only_requested_targets)
     CHECK(T::Plan(1, 0, use) == T{});
 }
 
+TEST(fused_lighting_resumes_from_the_last_paired_output)
+{
+    using T = RS::LightingTargets;
+    T::Pending pending;
+    CHECK(!pending && pending.Source(0) == T::Raw);
+    pending = {T::Pending::Marched, true};
+    CHECK(pending && pending.Source(1) == T::Raw);
+    pending.stage = T::Pending::Filtered;
+    CHECK(pending.Source(0) == T::Filter && pending.Source(1) == T::Filter);
+    CHECK(pending.contactHistory);
+    // A previous contact-only frame can put the two histories out of phase.
+    pending.stage = T::Pending::Accumulated;
+    CHECK(pending.Source(0) == T::History0 && pending.Source(1) == T::History1);
+    pending = {};
+    CHECK(!pending && !pending.contactHistory && pending.Source(1) == T::Raw);
+}
+
 TEST(screen_reflection_targets_follow_the_pass_grid_and_share_the_half_trace)
 {
     using T = RS::ReflectionTargets;

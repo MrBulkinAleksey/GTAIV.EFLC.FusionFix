@@ -1207,11 +1207,6 @@ public:
     float fContactTemporalBlend = 0.8f;
     // The occlusion that deferred lighting reads on s9.
     IDirect3DTexture9* ContactResult = nullptr;
-    // FusedLightingPasses: contact shadows marched at half size and left for the indirect light's passes to smooth,
-    // accumulate and bring up to full size along with its own (RenderIndirectLight), or FinishContactShadows when
-    // those did not run; null when none waits. bContactPendingHistory: whether their accumulation had a history.
-    IDirect3DTexture9* ContactPending = nullptr;
-    bool bContactPendingHistory = false;
     bool bContactValid = false;
     bool bContactBound = false;
     static constexpr int kContactDebugMode = 7;
