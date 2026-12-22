@@ -259,6 +259,15 @@ static DXR_SHARED const float MaxGiBouncePeak = GiBounceLimit / GiPeakWeight;
 
 static DXR_SHARED const float GiTailConfidence = 0.8f;
 
+// Both projections use the unnormalised segment between stored endpoints.
+// The two cosine denominators supply an extra squared distance. Reject
+// backfaces separately so two negative projections cannot make a path.
+DXR_SHARED float GiProjectedGeometry(float receiver, float emitter, float distanceSq)
+{
+    return receiver > 0.0f && emitter > 0.0f && distanceSq >= 0.0225f ?
+        (receiver * emitter) / (distanceSq * distanceSq) : 0.0f;
+}
+
 // Subtracting a nonnegative probe estimate cannot raise the peak.
 // Keep the exact threshold for both the upper bound and the final detail.
 DXR_SHARED bool GiTailContributes(float peak, float gain)

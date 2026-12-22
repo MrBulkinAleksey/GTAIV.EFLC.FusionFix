@@ -2788,6 +2788,29 @@ TEST(diffuse_octant_offsets_match_scalar_queues)
             }
 }
 
+TEST(gi_reconnections_use_the_stored_segment_and_normal_at_grazing_angles)
+{
+    using DxrReflections::GiProjectedGeometry;
+    // +Z is stored as (512,512) in the two 10-bit octahedral fields.
+    const float x = 512.f * (2.f / 1023.f) - 1.f;
+    const float z = 1.f - 2.f*x;
+    const float scale = 1.f / std::sqrt(2.f*x*x + z*z);
+    const float dx = -1.f, dz = -0.001f;
+    const float d2 = dx*dx + dz*dz;
+    const float emitter = -(x*dx + z*dz)*scale;
+    const float exact = GiProjectedGeometry(-dx,-dz,d2);
+    const float stored = GiProjectedGeometry(-dx,emitter,d2);
+    CHECK(stored / exact > 1.9f);
+    // Reconstruct from the stored endpoint using the cosine formula.
+    const float distance = std::sqrt(d2);
+    const float reference = (-dx/distance)*(emitter/distance)/d2;
+    CHECK(std::abs(reference/stored-1.f) < 1e-6f);
+    CHECK(GiProjectedGeometry(2.f,2.f,4.f) == 0.25f);
+    CHECK(GiProjectedGeometry(1.f,0.f,1.f) == 0.f);
+    CHECK(GiProjectedGeometry(-1.f,-1.f,1.f) == 0.f);
+    CHECK(GiProjectedGeometry(0.1f,0.1f,0.01f) == 0.f);
+}
+
 TEST(gi_reconnections_keep_the_exact_normal_bits_separate_from_age_and_count)
 {
     using namespace DxrReflections;

@@ -41,11 +41,6 @@ void RejectGiOutlier(uint2 cell, float limit)
     if (RadiancePeak(bounce.rgb) * bounce.w > limit) giReservoirs[tagAt] = 0u;
 }
 
-float GiGeometry(float3 n, float3 direction, float3 hitNormal, float d2)
-{
-    return saturate(dot(n,direction)) * saturate(dot(hitNormal,-direction)) / max(d2,0.01);
-}
-
 uint PackGiNormal(float3 normal)
 {
     uint2 oct = uint2(round(saturate(PackOctNormal(normal)*0.5+0.5)*1023.0));
@@ -78,12 +73,12 @@ uint GiTailStamp(RayDesc ray, uint tail)
     return Hash(LightingStamp(ray.Origin + ray.Direction*(float(tail >> 8u)/32.0)));
 }
 
-void ExtendGi(inout GiPath path, HitInfo hit, uint seed, inout uint tailStamp)
+void ExtendGi(inout GiPath path, HitInfo hit, float3 axis, uint seed, inout uint tailStamp)
 {
     if (!hit.staticBuilding || hit.foliage || hit.t > 6.0 || hit.metallic > 0.1 ||
         hit.roughness < 0.45 || budgetPressure >= 0.75 || (seed & 7u)) return;
     uint index = (seed >> 3u) & 255u;
-    RayDesc ray = GiTailRay(path.position,GiNormal(path.normalOct),index);
+    RayDesc ray = GiTailRay(path.position,axis,index);
     CountEvent(57);
     float d;
     HitInfo terminal = (HitInfo)0;
@@ -131,17 +126,23 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
     CountEvent(24);
     if (hit.dynamic || hit.t < 0.15 || hit.roughness < 0.24) return fresh;
     if (prior.reactive > 0.2) return fresh;
+    if (!(dot(hit.worldNormal,-ray.Direction) > 0.0) || !all(isfinite(fresh))) return fresh;
     GiPath chosen;
+    // At grazing incidence even a single octahedral rounding step can
+    // double the cosine. Form both sides of the Jacobian from the same
+    // stored normal and world-space endpoint, including position rounding.
     chosen.position = origin + ray.Direction * hit.t;
-    chosen.radiance = fresh;
-    chosen.geometry = GiGeometry(n, ray.Direction, hit.worldNormal, hit.t * hit.t);
-    chosen.age = 0;
-    if (chosen.geometry < 1e-5 || !all(isfinite(fresh))) return fresh;
-    bool extended = !(qualityFlags & DisableExtendedGI);
+    precise float3 segment = chosen.position - origin;
     chosen.normalOct = PackGiNormal(hit.worldNormal);
+    const float3 freshAxis = GiNormal(chosen.normalOct);
+    chosen.radiance = fresh;
+    chosen.geometry = GiProjectedGeometry(dot(n,segment),dot(freshAxis,-segment),dot(segment,segment));
+    chosen.age = 0;
+    if (!(chosen.geometry >= 1e-5)) return fresh;
+    bool extended = !(qualityFlags & DisableExtendedGI);
     chosen.tail = 0u;
     uint chosenStamp = 0u;
-    if (extended && RadiancePeak(fresh) > 0.001) ExtendGi(chosen,hit,Hash(state ^ 0x772ab931u),chosenStamp);
+    if (extended && RadiancePeak(fresh) > 0.001) ExtendGi(chosen,hit,freshAxis,Hash(state ^ 0x772ab931u),chosenStamp);
     float sum = RadiancePeak(chosen.radiance);
     uint samples = 1;
     if (giMode == RasterGiReuse && prior.depth > 0.0)
@@ -202,7 +203,7 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
             if (!(d2 >= 0.0225 && d2 <= ray.TMax * ray.TMax)) continue;
             candidate.normalOct = tag & GiNormalMask;
             const float3 axis = GiNormal(candidate.normalOct);
-            candidate.geometry = GiGeometry(n, d * rsqrt(d2), axis, d2);
+            candidate.geometry = GiProjectedGeometry(dot(n,d),dot(axis,-d),d2);
             uint data = oldGiReservoirs[a + int2(2,1)];
             candidate.tail = extended ? data >> 16u : 0u;
             float oldGeometry = extended ? f16tof32(data & 65535u) : asfloat(data);
