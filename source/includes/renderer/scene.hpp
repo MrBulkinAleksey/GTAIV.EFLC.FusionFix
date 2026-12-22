@@ -639,10 +639,12 @@ namespace RenderScene
             return x*x + y*y + z*z <= 1.f;
         }
 
-        static constexpr ScreenGuides Required(uint32_t flags, uint32_t water)
+        // Configuration reserves for all enabled modes. Per-frame copies
+        // can also omit water reflection inputs at zero intensity.
+        static constexpr ScreenGuides Required(uint32_t flags, uint32_t water, float waterIntensity = 1.f)
         {
             namespace F = ReflectionFlags;
-            const bool reflection = (flags & F::Reflections) || (water & WaterFlags::Reflection);
+            const bool reflection = (flags & F::Reflections) || WaterFlags::Reflects(water,waterIntensity);
             const bool surface = (flags & F::SurfaceLighting) != 0;
             return { reflection || surface, surface, reflection || (flags & F::DiffuseGI) };
         }

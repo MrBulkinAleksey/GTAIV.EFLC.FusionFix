@@ -515,11 +515,10 @@ private:
                 out.Enabled = true;
                 out.Normal = R.mNormalRT->mD3DTexture;
                 out.Specular = R.mSpecularRT->mD3DTexture;
-                // Lighting shares planar hits only within a material and
-                // rejects car paint when reusing indirect light.
-                const auto guides = RenderScene::ScreenGuides::Required(out.FeatureFlags, out.Water ? out.WaterFlags : 0u);
-                out.MaterialId = guides.material && R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr;
-                out.Diffuse = guides.diffuse && R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
+                // The temporal pass selects inputs after validating the
+                // water guide against the actual submission dimensions.
+                out.MaterialId = R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr;
+                out.Diffuse = R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
                 const uint32_t agePlusOne = TemporalAA::CameraHistory.AgePlusOne(
                     R.environmentFrame, RenderScene::ScreenGuides::MaxEnvironmentAge);
                 if (agePlusOne && R.bRTEnvironment && !R.bInteriorScene && R.RTEnvironmentTex &&
@@ -530,9 +529,7 @@ private:
                     std::memcpy(out.EnvironmentView, R.environmentView, sizeof(out.EnvironmentView));
                     out.EnvironmentView[3] = float(agePlusOne);
                 }
-                // Only secondary hits sample the pre-fog scene. Shadows,
-                // AO and fog alone do not need an FP16 scene transfer.
-                if (guides.preFog && R.SSRHistoryTex && R.nSSRHistoryFrame == FrameHistory::Frame())
+                if (R.SSRHistoryTex && R.nSSRHistoryFrame == FrameHistory::Frame())
                     out.GlassSceneColor = R.SSRHistoryTex->mD3DTexture;
                 out.Ssr = reflections && R.SSREnabled() ? R.reflectionWork.Guide(FrameHistory::Frame()) : nullptr;
                 // High preserves the configured scene and sampling density. Scale the live

@@ -3859,6 +3859,12 @@ TEST(scene_raster_guides_follow_active_ray_consumers)
     CHECK(gi.material && gi.diffuse && gi.preFog);
     const auto water = RS::ScreenGuides::Required(F::Fog, W::Reflection);
     CHECK(water.material && !water.diffuse && water.preFog);
+    const auto darkWater = RS::ScreenGuides::Required(F::Fog,W::Reflection | W::Refraction,0.f);
+    CHECK(!darkWater.material && !darkWater.diffuse && !darkWater.preFog);
+    const auto activeGi = RS::ScreenGuides::Required(F::DiffuseGI,W::Reflection,0.f);
+    CHECK(activeGi.material && activeGi.diffuse && activeGi.preFog);
+    const auto activeWorld = RS::ScreenGuides::Required(F::Reflections,W::Reflection,0.f);
+    CHECK(activeWorld.material && !activeWorld.diffuse && activeWorld.preFog);
     const auto world = RS::ScreenGuides::Required(F::Reflections, 0);
     CHECK(world.material && !world.diffuse && world.preFog);
     constexpr auto probes = F::Reflections | F::Probes;

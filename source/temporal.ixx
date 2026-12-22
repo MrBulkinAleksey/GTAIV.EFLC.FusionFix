@@ -2531,21 +2531,25 @@ public:
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HasSsrMask;
             if (rtTargets.GlassReflection)
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::Storefronts;
+            // Only secondary hits sample the pre-fog scene. A rejected
+            // water guide must not trigger extra full-resolution copies.
+            const auto guides = RenderScene::ScreenGuides::Required(rtTargets.FeatureFlags,
+                frame.RtWater ? rtTargets.WaterFlags : 0u,rtTargets.WaterIntensity);
             D3DSURFACE_DESC material{};
             // Paint-specific lighting reuse and environment validation also need the receiver category.
-            if (rtTargets.MaterialId &&
+            if (guides.material && rtTargets.MaterialId &&
                 SUCCEEDED(rtTargets.MaterialId->GetLevelDesc(0, &material)) && material.Format == D3DFMT_R16F &&
                 material.Width == frame.Width && material.Height == frame.Height)
                 frame.RtMaterial = rtTargets.MaterialId;
             D3DSURFACE_DESC diffuse{};
-            if (rtTargets.Diffuse && SUCCEEDED(rtTargets.Diffuse->GetLevelDesc(0, &diffuse)) &&
+            if (guides.diffuse && rtTargets.Diffuse && SUCCEEDED(rtTargets.Diffuse->GetLevelDesc(0, &diffuse)) &&
                 diffuse.Width == frame.Width && diffuse.Height == frame.Height && diffuse.Format == D3DFMT_A8R8G8B8)
             {
                 rtInput.Flags |= RayTracingSceneProtocol::ReflectionFlags::HasDiffuse;
                 frame.RtDiffuse = rtTargets.Diffuse;
             }
             D3DSURFACE_DESC glassScene{};
-            if (rtTargets.GlassSceneColor && SUCCEEDED(rtTargets.GlassSceneColor->GetLevelDesc(0, &glassScene)) &&
+            if (guides.preFog && rtTargets.GlassSceneColor && SUCCEEDED(rtTargets.GlassSceneColor->GetLevelDesc(0, &glassScene)) &&
                 glassScene.Width == frame.Width && glassScene.Height == frame.Height &&
                 glassScene.Format == D3DFMT_A16B16G16R16F)
             {
