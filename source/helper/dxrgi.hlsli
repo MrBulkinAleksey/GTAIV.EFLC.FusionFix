@@ -296,7 +296,7 @@ bool TryReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
 {
     const uint required = FlagDiffuseGI | 0x80000000u;
     if (changedCoverage || (flags & required) != required || !(passOptions.w & HasSurfaceHistory) ||
-        !passOptions.y || (qualityFlags & DisableLightingReuse) ||
+        !HasShortLightingHistory() || (qualityFlags & DisableLightingReuse) ||
         !CanReuseReceiverLighting(passOptions.w) || debugView || areaCount ||
         dist < 12.0 || dist > reuseDistance) return false;
     const uint phase = (frame + (cell.x >> 3u) + 2u * (cell.y >> 3u)) % 5u;

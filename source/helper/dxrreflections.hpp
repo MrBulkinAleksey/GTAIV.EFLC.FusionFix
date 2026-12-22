@@ -668,11 +668,6 @@ namespace DxrReflections
                     previousReservoirs = make();
                     reservoirs.Swap(first);
                 });
-                // Resolve optional pipelines first. Shadows and AO use the
-                // nearest visibility history alone. A sampling change below
-                // invalidates both histories before re-enabling indirect light.
-                const bool useShortHistory = surfaceLighting && UsesIndirectLighting(cb.flags) &&
-                    previousLighting && PrepareShortLightingHistory(log);
                 cb.eyePosition[3] = frame->FogDensity;
                 cb.gridOrigin[2] = frame->CloudCover;
                 cb.gridOrigin[3] = frame->ScreenGIIntensity;
@@ -761,6 +756,9 @@ namespace DxrReflections
                     cb.flags |= Protocol::ReflectionFlags::HasEmissive;
                     std::memcpy(cb.emission, scene.Emission(), sizeof(cb.emission));
                 }
+                // A configured emissive pass may have no sources in this scene.
+                const bool useShortHistory = surfaceLighting && UsesIndirectLighting(cb.flags,frame->Fx.Areas) &&
+                    previousLighting && PrepareShortLightingHistory(log);
                 const auto sampling = cb.flags & (Protocol::ReflectionFlags::Adaptive | Protocol::ReflectionFlags::RoughRays |
                     Protocol::ReflectionFlags::FastChecker | Protocol::ReflectionFlags::Tiles | Protocol::ReflectionFlags::Budget |
                     Protocol::ReflectionFlags::Reflections | Protocol::ReflectionFlags::Lighting |
@@ -1146,7 +1144,8 @@ namespace DxrReflections
                 const bool reuseEnvironment = Protocol::ScreenGuides::CanReuseEnvironmentHits(
                     cb.flags, inputs.material != nullptr, frame->Fx.Debug, cb.eyePosition, cb.environment);
                 const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u,
-                    useShortHistory ? 1u : 0u, useTree ? 1u : 0u,
+                    ShortLightingMode(useShortHistory,lastShortHistory && (surfaceOptions & HasSurfaceHistory)),
+                    useTree ? 1u : 0u,
                     (spray ? HasSpray : 0u) | (layers && layerHistory ? HasLayerHistory : 0u) |
                     (hasMedia ? HasMedia : 0u) | (hasMirrors ? HasMirrors : 0u) |
                     (scene.HasLodTransitions() ? HasLodTransitions : 0u) | (useMaterials ? HasReceiverMaterials : 0u) |
@@ -1471,7 +1470,7 @@ namespace DxrReflections
                         // GI resolve writes the cleaned centre directly to u13
                         // after the surface UAV barrier. Other modes keep
                         // the original ping-pong without a resolve write.
-                        if (!(cb.flags & (F::DiffuseGI | F::Emissive)))
+                        if (!FiltersLightingOutliers(cb.flags,frame->Fx.Areas))
                             lightingDelta.Swap(previousLighting);
                         lightingSurface.Swap(previousSurface);
                         if (useReservoirs) reservoirs.Swap(previousReservoirs);
@@ -1536,6 +1535,7 @@ namespace DxrReflections
                 hasHistory = true;
                 lastGi = StoresGiReservoirs(cb.giMode);
                 lastSurface = shadeSurface && previousLighting;
+                lastShortHistory = shadeSurface && useShortHistory;
                 lastLocalReservoirs = useReservoirs;
                 lastWater = cb.waterFlags;
                 lastWaterIntensity = cb.waterIntensity;
@@ -1778,7 +1778,7 @@ namespace DxrReflections
         bool materialsFailed = false, lastReceiverMaterials = false;
         bool giFailed = false, lastGi = false;
         ScreenGiCoverage lastScreenGi{};
-        bool lastSurface = false, lastLocalReservoirs = false;
+        bool lastSurface = false, lastShortHistory = false, lastLocalReservoirs = false;
         ComPtr<ID3D12Resource> probes, nextProbes, froxels, reservoirs, previousReservoirs;
         bool probeReady = false;
         ComPtr<ID3D12Resource> fogCells, oldFogCells;
@@ -2536,7 +2536,7 @@ namespace DxrReflections
             storefrontEmissionFailed = false;
             receiverFailed = false;
             giFailed = lastGi = false;
-            lastSurface = lastLocalReservoirs = false;
+            lastSurface = lastShortHistory = lastLocalReservoirs = false;
             unavailable = 0;
             texWidth = texHeight = 0;
             hasHistory = false;

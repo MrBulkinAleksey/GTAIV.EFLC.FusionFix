@@ -668,6 +668,8 @@ During warmup the game collects the helper response before it queues the depende
 
 With only sun shadows enabled at zero sun intensity, the helper skips half-resolution shading and its history swaps. Classification still runs for reflections. Check that the first sunlit frame after an idle interval starts fresh, without resetting reflection history. Repeat with local shadows alone, first with no lights and then a passing emergency vehicle. Flash shadows should still reach the full-resolution image. Fog, water and mirrors keep their own resolve even when there are no surface lights.
 
+Keep sun shadows and emissive lighting enabled with diffuse GI and probes off. Leave the last emissive mesh behind with no edited area lights. Check that the shadow history continues, the short colour buffers stop swapping and resolve stops writing the filtered centre. Bring a sign or edited area light back into view. The first active frame seeds short history before any reuse.
+
 Surface lighting starts after `ResolveLighting` and the requested surface pipelines are ready. Reflection timings may appear earlier. Check `DXR driver begin` and `DXR driver end` for creation times. `DXR surface GPU avg ms` measures execution in the following order.
 
 1. `TraceDiffuseHits` records diffuse GI intersections and marks skipped receivers.

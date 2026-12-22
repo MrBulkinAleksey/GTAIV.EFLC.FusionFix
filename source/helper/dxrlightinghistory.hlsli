@@ -87,7 +87,7 @@ static const float InvalidAlignment = -2.0;
 // Restart both accumulation and adaptive sampling from the current frame.
 bool HasShortLightingHistory()
 {
-    return passOptions.y && !(changedCoverage & FlagScreenGI);
+    return passOptions.y == ReuseShortLighting && !(changedCoverage & FlagScreenGI);
 }
 
 float LightingStability(float previous, float current)
@@ -161,7 +161,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
             if (separate) occlusion = FilterReceiverOcclusion(fresh,lastOcclusion,keep);
         }
     }
-    if (!UsesIndirectLighting(flags)) return result;
+    if (!UsesIndirectLighting(flags,areaCount)) return result;
 
     // Use the same grid coordinate for the nearest and bilinear history.
     const float2 coord = reprojection.grid;

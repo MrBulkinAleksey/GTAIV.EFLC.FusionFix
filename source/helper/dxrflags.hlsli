@@ -193,11 +193,6 @@ DXR_SHARED DXR_UINT ProbeSampleIndex(DXR_UINT column, DXR_UINT row)
     return column + (row + 128u) * ProbeAtlasWidth;
 }
 
-DXR_SHARED bool UsesIndirectLighting(DXR_UINT flags)
-{
-    return (flags & (FlagDiffuseGI | FlagEmissive | FlagProbes)) != 0u;
-}
-
 // A peak-only clamp penalises saturated diffuse sources at the same
 // luminance. Retain half the peak weight to bound even deep blue hits.
 // Use the same scalar for RGB and for the stored reservoir gain.
@@ -926,12 +921,33 @@ DXR_SHARED bool EmissiveReceiver(bool enabled, bool hasMeshes, DXR_UINT areas)
     return enabled && (hasMeshes || areas != 0u);
 }
 
+// Resolve writes the cleaned centre to the previous lighting UAV only
+// for sampled sources. CPU ping-pong must use exactly the same predicate.
+DXR_SHARED bool FiltersLightingOutliers(DXR_UINT mask, DXR_UINT areas)
+{
+    return (mask & FlagDiffuseGI) ||
+        EmissiveReceiver((mask & FlagEmissive) != 0u,(mask & FlagHasEmissive) != 0u,areas);
+}
+
+DXR_SHARED bool UsesIndirectLighting(DXR_UINT mask, DXR_UINT areas)
+{
+    return (mask & FlagProbes) || FiltersLightingOutliers(mask,areas);
+}
+
+// A direct-only frame can publish valid shadow history while leaving
+// the short colour buffers untouched. Seed them on the first frame back.
+static DXR_SHARED const DXR_UINT SeedShortLighting = 1u;
+static DXR_SHARED const DXR_UINT ReuseShortLighting = 2u;
+DXR_SHARED DXR_UINT ShortLightingMode(bool active, bool previous)
+{
+    return active ? (previous ? ReuseShortLighting : SeedShortLighting) : 0u;
+}
+
 // Resolve can skip its whole shared footprint when classification
 // cannot produce a LightSurface. Flashes still have their own receivers.
 DXR_SHARED bool HasIndirectReceivers(DXR_UINT mask, DXR_UINT areas)
 {
-    return (mask & (FlagAmbientOcclusion | FlagDiffuseGI | FlagProbes)) ||
-        EmissiveReceiver((mask & FlagEmissive) != 0u,(mask & FlagHasEmissive) != 0u,areas);
+    return (mask & FlagAmbientOcclusion) || UsesIndirectLighting(mask,areas);
 }
 
 DXR_SHARED bool HasLightingReceivers(DXR_UINT mask, DXR_UINT areas, float intensity, DXR_UINT passes)

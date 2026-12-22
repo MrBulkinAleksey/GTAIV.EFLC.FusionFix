@@ -3638,14 +3638,42 @@ TEST(short_lighting_history_only_follows_active_indirect_passes)
     namespace F = RS::ReflectionFlags;
     static_assert(FlagDiffuseGI == F::DiffuseGI && FlagEmissive == F::Emissive && FlagProbes == F::Probes);
     const auto direct = F::SunShadows | F::LocalShadows | F::Reservoirs | F::AmbientOcclusion;
-    CHECK(!UsesIndirectLighting(direct));
-    CHECK(!UsesIndirectLighting(F::Fog | F::Reflections | F::ScreenGI | F::HasEmissive));
-    CHECK(UsesIndirectLighting(direct | F::DiffuseGI));
-    CHECK(UsesIndirectLighting(F::Emissive));
-    CHECK(UsesIndirectLighting(F::Probes));
-    CHECK(!UsesIndirectLighting(SurfaceLightingFlags(direct | F::DiffuseGI,false,false)));
-    CHECK(UsesIndirectLighting(SurfaceLightingFlags(direct | F::DiffuseGI | F::Emissive,true,true)));
+    CHECK(!UsesIndirectLighting(direct,0u));
+    CHECK(!UsesIndirectLighting(F::Fog | F::Reflections | F::ScreenGI | F::HasEmissive,1u));
+    CHECK(UsesIndirectLighting(direct | F::DiffuseGI,0u));
+    CHECK(!UsesIndirectLighting(F::Emissive,0u));
+    CHECK(UsesIndirectLighting(F::Emissive | F::HasEmissive,0u));
+    CHECK(UsesIndirectLighting(F::Emissive,1u));
+    CHECK(UsesIndirectLighting(F::Probes,0u));
+    CHECK(!UsesIndirectLighting(SurfaceLightingFlags(direct | F::DiffuseGI,false,false),0u));
+    const auto fallback = SurfaceLightingFlags(direct | F::DiffuseGI | F::Emissive,true,true);
+    CHECK(!UsesIndirectLighting(fallback,0u));
+    CHECK(UsesIndirectLighting(fallback,1u));
     CHECK(ReceiverCells(1280,800) * 16u == 4096000u);
+}
+
+TEST(short_lighting_restarts_after_a_gap_in_emissive_sources)
+{
+    using namespace DxrReflections;
+    namespace F = RS::ReflectionFlags;
+    const auto direct = F::SunShadows | F::Emissive;
+    bool previous = false;
+    auto visit = [&](unsigned mask, unsigned areas, bool resolveWrites)
+    {
+        CHECK(FiltersLightingOutliers(mask,areas) == resolveWrites);
+        const bool active = UsesIndirectLighting(mask,areas);
+        const auto mode = ShortLightingMode(active,previous);
+        previous = active;
+        return mode;
+    };
+    CHECK(visit(direct,0u,false) == 0u);
+    CHECK(visit(direct | F::HasEmissive,0u,true) == SeedShortLighting);
+    CHECK(visit(direct | F::HasEmissive,0u,true) == ReuseShortLighting);
+    CHECK(visit(direct,0u,false) == 0u);
+    CHECK(visit(direct,1u,true) == SeedShortLighting);
+    CHECK(visit(direct,1u,true) == ReuseShortLighting);
+    CHECK(!FiltersLightingOutliers(direct | F::Probes,0u));
+    CHECK(FiltersLightingOutliers(direct | F::DiffuseGI,0u));
 }
 
 TEST(scene_resolve_skips_empty_lighting_footprints)
