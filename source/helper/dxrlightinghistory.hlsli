@@ -13,6 +13,17 @@ float3 SurfaceWaveNormal(float2 xy, float3 pos, out float2 nearWake, out float2 
 
 #include "dxrlightinggrid.hlsli"
 
+uint LightingMaterialClass(uint2 pixel)
+{
+    if (!(passOptions.w & HasMaterialGuide)) return 0u;
+    return uint(materialId[pixel] * 255.0 + 0.5) & 7u;
+}
+
+float LightingGuideLuma(float tagged)
+{
+    return asfloat(LightingLumaBits(asuint(tagged)));
+}
+
 float2 LightingGrid(float2 projected, uint phase)
 {
     return float2(LightingCoordinate(projected.x,renderSize.x,phase & 1u),
@@ -54,8 +65,9 @@ bool ReuseBuildingShadow(uint2 pixel, float3 relativePos, float3 n)
     const int2 tap = PreviousCell(projected);
     if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) return false;
     const float4 guide = previousSurface[tap];
-    return guide.w < 0.0 && abs(guide.z - prev.w) < prev.w * 0.002 &&
-        dot(UnpackOctNormal(guide.xy), n) > 0.99;
+    if (!(guide.w < 0.0 && isfinite(guide.w) && abs(guide.z - prev.w) < prev.w * 0.002 &&
+        dot(UnpackOctNormal(guide.xy), n) > 0.99)) return false;
+    return LightingHistoryClass(asuint(guide.w)) == LightingMaterialClass(pixel);
 }
 
 float4 FilterReceiverOcclusion(float4 fresh, float4 prior, float keep)
@@ -79,6 +91,7 @@ struct LightingProjection
     int2 cell;
     float depth, speed, reactive;
     float2 nearest; // normal agreement and unsigned luminance
+    uint category;
 };
 
 static const float InvalidAlignment = -2.0;
@@ -96,17 +109,20 @@ float LightingStability(float previous, float current)
     return 1.0 - smoothstep(0.12,0.55,difference);
 }
 
-float2 MatchLightingSurface(int2 cell, float depth, float3 n)
+float2 MatchLightingSurface(int2 cell, float depth, float3 n, uint category)
 {
     float4 guide = previousSurface[cell];
-    if (!all(isfinite(guide)) || !(guide.z > 0.0 && abs(guide.z-depth) <= max(0.06,0.012*depth)))
+    if (!all(isfinite(guide)) || LightingHistoryClass(asuint(guide.w)) != category ||
+        !(guide.z > 0.0 && abs(guide.z-depth) <= max(0.06,0.012*depth)))
         return float2(InvalidAlignment,0.0);
-    return float2(dot(UnpackOctNormal(guide.xy),n),abs(guide.w));
+    return float2(dot(UnpackOctNormal(guide.xy),n),LightingGuideLuma(guide.w));
 }
 
 LightingProjection ProjectLighting(uint2 pixel, float3 relative, float3 n, bool resample)
 {
     LightingProjection prior = (LightingProjection)0;
+    // A cut still seeds the next frame. One read feeds every history tap.
+    if (flags & FlagLightingHistory) prior.category = LightingMaterialClass(pixel);
     const bool accumulate = (passOptions.w & HasSurfaceHistory) != 0u;
     // Seeding a GI reservoir still needs the mask on a cut. Screen hits,
     // misses and direct-only samples have no other consumer for it.
@@ -116,7 +132,7 @@ LightingProjection ProjectLighting(uint2 pixel, float3 relative, float3 n, bool 
     if (!accumulate) return prior;
     if (!ProjectLightingReceiver(pixel,relative,prior.grid,prior.depth,prior.speed)) return prior;
     prior.cell = int2(prior.grid + 0.5);
-    prior.nearest = MatchLightingSurface(prior.cell,prior.depth,n);
+    prior.nearest = MatchLightingSurface(prior.cell,prior.depth,n,prior.category);
     return prior;
 }
 
@@ -125,7 +141,8 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
 {
     const float depth = dot(worldToClip[3].xyz, relativePos);
     const float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
-    lightingSurface[cell] = float4(PackOctNormal(n), depth, building ? -max(luma, 0.0001) : luma);
+    const float tagged = asfloat(LightingHistoryWord(asuint(luma),reprojection.category));
+    lightingSurface[cell] = float4(PackOctNormal(n), depth, building ? -tagged : tagged);
     fastSample = float4(clamp(sampleValue.rgb, -64.0, 64.0), InitialLightingSample);
     if (!reprojection.depth) return sampleValue;
     const int2 tap = reprojection.cell;
@@ -191,7 +208,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         float stability = stable;
         [branch] if (!sameTap)
         {
-            float2 other = MatchLightingSurface(at,reprojection.depth,n);
+            float2 other = MatchLightingSurface(at,reprojection.depth,n,reprojection.category);
             alignment = other.x;
             stability = LightingStability(other.y,luma);
         }

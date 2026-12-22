@@ -47,6 +47,7 @@
 #include "helper/dxrlightbudget.hpp"
 #include "helper/dxrlighthistory.hpp"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -2152,6 +2153,34 @@ TEST(gi_reconnections_keep_the_exact_normal_bits_separate_from_age_and_count)
                 CHECK(GiReservoirCount(tag) == count);
             }
         }
+}
+
+TEST(lighting_history_preserves_material_and_blocker_through_half_storage)
+{
+    using namespace DxrReflections;
+    for (unsigned code = 0; code < 0x7c00u; ++code)
+    {
+        const float luma = RS::DecodeHalf(code);
+        const unsigned bits = std::bit_cast<unsigned>(luma);
+        const unsigned reference = LightingLumaBits(LightingHistoryWord(bits,0u));
+        const float reconstructed = std::bit_cast<float>(reference);
+        CHECK(std::abs(reconstructed-luma) <= (std::max)(0x1p-14f,0.004f*luma));
+        for (unsigned category = 0; category < 8; ++category)
+        {
+            const float tagged = std::bit_cast<float>(LightingHistoryWord(bits,category));
+            CHECK(std::isfinite(tagged) && tagged > 0.f);
+            for (float sample : {tagged,-tagged})
+            {
+                const float stored = RS::DecodeHalf(RS::PackHalfUV(sample));
+                CHECK(stored == sample);
+                const unsigned word = std::bit_cast<unsigned>(stored);
+                CHECK(LightingHistoryClass(word) == category);
+                CHECK(LightingLumaBits(word) == reference);
+            }
+        }
+    }
+    CHECK(LightingHistoryWord(0x7f800000u,3u) == 0x7f800000u);
+    CHECK(LightingHistoryWord(0x7fc00000u,5u) == 0x7f800000u);
 }
 
 TEST(temporary_diffuse_hits_never_publish_gi_history)

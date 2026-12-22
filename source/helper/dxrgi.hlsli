@@ -174,7 +174,7 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
             int2 tap = center + (j == 0 ? int2(0,0) : j == 1 ? offset : int2(-offset.y,offset.x));
             if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
             float agreement = prior.nearest.x;
-            [branch] if (j != 0u) agreement = MatchLightingSurface(tap,prior.depth,n).x;
+            [branch] if (j != 0u) agreement = MatchLightingSurface(tap,prior.depth,n,prior.category).x;
             if (!CompatibleGiSurface(agreement)) continue;
             int2 a = tap * int2(4,2);
             uint tag = oldGiReservoirs[a + int2(3,0)];
@@ -307,8 +307,8 @@ bool TryReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
     int2 tile = int2(floor((EyePosition().xy + relative.xy - gridOrigin.xy) / 24.0));
     if (any(tile < 0) || any(tile >= 16)) return false;
     uint i = tile.y * 16 + tile.x;
-    if (!(cellKeys[i >> 2u][i & 3u] & 0x80000000u) || ReceiverReactivity(pixel) > 0.02 ||
-        (uint(materialId[pixel] * 255.0 + 0.5) & 7u) == 2u) return false;
+    const uint category = LightingMaterialClass(pixel);
+    if (!(cellKeys[i >> 2u][i & 3u] & 0x80000000u) || ReceiverReactivity(pixel) > 0.02 || category == 2u) return false;
     float2 velocity;
     if (!ReadReceiverVelocity(pixel,velocity)) return false;
     float2 motion = velocity * float2(renderSize);
@@ -322,9 +322,10 @@ bool TryReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
     const float2 camera = PreviousRaster(prev);
     if (!InsidePreviousRaster(camera) || !ScreenContactMatches(camera.x,camera.y,projected.x,projected.y)) return false;
     float4 guide = previousSurface[cell];
+    if (LightingHistoryClass(asuint(guide.w)) != category) return false;
     float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126,0.7152,0.0722));
     if (!(abs(guide.z - depth) <= depth * 0.002 && dot(UnpackOctNormal(guide.xy), n) >= 0.99 &&
-        abs(abs(guide.w) - luma) <= 0.04 * max(luma, 0.1))) return false;
+        abs(LightingGuideLuma(guide.w) - luma) <= 0.04 * max(luma, 0.1))) return false;
     float4 recent = oldFastLighting[cell], slow = previousLighting[cell];
     const bool convergedOnly = adaptive && (distant || (phase == 2u && budgetPressure < 0.5));
     if (!all(isfinite(slow)) || !all(isfinite(recent)) ||
@@ -346,7 +347,8 @@ bool TryReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
     // the eager clear. Only a fresh sun query can certify a building.
     lightingDelta[cell] = slow;
     fastLighting[cell] = recent;
-    lightingSurface[cell] = float4(PackOctNormal(n),dot(worldToClip[3].xyz,relative),luma);
+    lightingSurface[cell] = float4(PackOctNormal(n),dot(worldToClip[3].xyz,relative),
+        asfloat(LightingHistoryWord(asuint(luma),category)));
     if (separate) receiverMaterials[VisibilityIndex(cell,parity)] = visibility;
     CountEvent(60);
     return true;

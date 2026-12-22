@@ -865,6 +865,30 @@ DXR_SHARED float AmbientBounceLoss(float loss, float albedo)
 
 static DXR_SHARED const DXR_UINT EmissiveReceiverBit = 1u << 15u;
 
+// Lighting history shares a signed half between luminance and the host
+// material class. In a normal half promoted to float, mantissa bits 13..15
+// survive the round trip. Round the remaining seven bits before tagging.
+// Keep black in the normal range and reserve the sign for a sun blocker.
+DXR_SHARED DXR_UINT LightingHistoryWord(DXR_UINT lumaBits, DXR_UINT category)
+{
+    DXR_UINT magnitude = lumaBits & 0x7fffffffu;
+    if (magnitude >= 0x7f800000u) return 0x7f800000u;
+    DXR_UINT rounded = (magnitude + 0x8000u) & 0xffff0000u;
+    if (rounded < 0x38800000u) rounded = 0x38800000u; // 2^-14
+    if (rounded > 0x477f0000u) rounded = 0x477f0000u; // 65280
+    return rounded | ((category & 7u) << 13u);
+}
+
+DXR_SHARED DXR_UINT LightingHistoryClass(DXR_UINT word)
+{
+    return (word >> 13u) & 7u;
+}
+
+DXR_SHARED DXR_UINT LightingLumaBits(DXR_UINT word)
+{
+    return word & 0x7fff0000u;
+}
+
 DXR_SHARED DXR_UINT ReceiverIdentity(DXR_UINT instanceId, DXR_UINT diffuseSlot, bool emissive)
 {
     return (instanceId & 32767u) | (emissive ? EmissiveReceiverBit : 0u) | (diffuseSlot << 16u);
