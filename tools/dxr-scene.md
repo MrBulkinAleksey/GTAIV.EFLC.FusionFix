@@ -306,6 +306,8 @@ Check a camera cut and a move of more than one metre from the capture origin. Bo
 
 Vehicle paint uses foreground queries for environment fallback. Stable paint can reuse distant facades after depth, normal, motion and colour checks. At roughness below 0.10 only a confirmed sky miss can shorten the ray. Emissive lenses still use the original ray up to the nearest surface. The vehicle counters report bounded rays, including those that strike foreground objects. These rays still count as primary rays.
 
+Check adaptive tracing on polished architecture below 0.10 roughness next to rough paving and parked cars. Both checker phases should trace the polished surface without fetching scheduling history. Compare primary ray counts on the neighbouring paving. These urgent pixels were already excluded from the wave budget. Vehicle paint still checks previous emitters and environment depth.
+
 Opaque edges, steep depth changes, interiors, invalid capture matrices, missing INTZ and maps older than two frames keep ordinary tracing. The colour and depth copy is 256 × 256.
 
 For geometry history, place a receiver just inside a 24 m cell boundary and stream a static blocker 13 to 16 m beyond that boundary. The receiver cell must lose its stable bit even if the light list stays unchanged. Repeat with a long moving model whose pivot stays outside ray range while one end crosses it. Both static and moving bounds use the full diffuse ray length with the same origin allowance as the sign grid. Moving bounds follow the resident mesh and pose and expire on the next scene packet.

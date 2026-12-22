@@ -4537,6 +4537,20 @@ TEST(smooth_reflection_fill_keeps_the_receiver_across_checker_phases)
     CHECK(!CompatibleFillNormal(-1.0f));
 }
 
+TEST(only_always_traced_world_receivers_bypass_the_adaptive_schedule)
+{
+    using namespace DxrReflections;
+    for (unsigned code = 0; code < 256; ++code)
+    {
+        const float rough = float(code)/255.f;
+        CHECK(CanSkipReflectionSchedule(true,false,rough) == (code <= 25u));
+        CHECK(!CanSkipReflectionSchedule(true,true,rough));
+        CHECK(!CanSkipReflectionSchedule(false,false,rough));
+        CHECK(!CanSkipReflectionSchedule(false,true,rough));
+    }
+    CHECK(!CanSkipReflectionSchedule(true,false,0.10f));
+}
+
 TEST(fixed_coat_sampling_follows_lights_on_both_checker_phases)
 {
     using namespace DxrReflections;

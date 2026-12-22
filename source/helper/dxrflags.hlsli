@@ -1069,6 +1069,17 @@ DXR_SHARED bool CoatCentrePhase(DXR_UINT x, DXR_UINT y, DXR_UINT frameId, bool c
     return ((x + 2u*y + phase) & 3u) == 0u;
 }
 
+static DXR_SHARED const float ReflectionVarianceMin = 0.10f;
+static DXR_SHARED const float WorldEnvironmentRoughnessMin = 0.22f;
+
+// Below the variance threshold an adaptive ray is always urgent and
+// never competes for the wave budget. Vehicle coats and the environment
+// shortcut can still consume the previous geometry independently.
+DXR_SHARED bool CanSkipReflectionSchedule(bool adaptive, bool vehicle, float rough)
+{
+    return adaptive && !vehicle && rough < ReflectionVarianceMin && rough < WorldEnvironmentRoughnessMin;
+}
+
 DXR_SHARED bool NeedsFixedEmitterHistory(bool hole, bool forcedMirror, float coat, bool centre)
 {
     // An emitter can change either the sampling decision or the direction

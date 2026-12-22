@@ -36,7 +36,7 @@ bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough,
     if (!(passOptions.w & HasEnvironmentHistory) ||
         ray.Direction.z < 0.28 || dot(relativePos, relativePos) > 40.0 * 40.0 ||
         (Hash(pixel.x + pixel.y * renderSize.x) + frame) % 5u == 0u) return false;
-    if (!vehicle && rough < 0.22) return false;
+    if (!vehicle && rough < WorldEnvironmentRoughnessMin) return false;
     if (vehicle) CountEvent(33);
     bool adaptive = (flags & FlagAdaptive) || budgetPressure > 0.0;
     if ((flags & FlagTiles) && adaptive && (tileRate & 127u) < 3u) return false;
@@ -397,11 +397,13 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     const bool paint = dist < 35.0 && vehicle;
     const bool mirror = rough <= 0.055 || (paint && SupportsSharpLayer(rough));
     const bool scatter = !mirror && (flags & FlagRoughRays) && rough > 0.06;
-    const bool schedule = (flags & FlagHistoryValid) && ((flags & FlagAdaptive) || budgetPressure > 0.0);
+    const bool adaptive = (flags & FlagAdaptive) != 0u;
+    const bool schedule = (flags & FlagHistoryValid) && (adaptive || budgetPressure > 0.0);
     // Classify already packed the effective roughness. Only the adaptive
     // budget and the vehicle coat still need the host's raw material.
     float4 material = 0.0;
-    [branch] if (schedule || (vehicle && scatter)) material = gbufferSpecular[pixel];
+    [branch] if ((schedule && rough >= ReflectionVarianceMin) || (vehicle && scatter))
+        material = gbufferSpecular[pixel];
 
     const bool forcedMirror = mirror && ((dist < 18.0 && budgetPressure < 0.5) ||
         (!(qualityFlags & DisablePaintGlassSky) && paint && dist < 4.0));
@@ -409,11 +411,11 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     const bool centrePhase = CoatCentrePhase(id.x,id.y,frame,(flags & FlagFastChecker) != 0u);
     bool followEmitter = false;
     int skip = IsCheckerSkipped(id.xy, rough) ? 1 : (IsRoughSkipped(id.xy, rough) ? 2 : 0);
-    if (!(flags & FlagHistoryValid))
+    if (!(flags & FlagHistoryValid) || CanSkipReflectionSchedule(adaptive,vehicle,rough))
     {
-        // Every adaptive ray is urgent on a cut. Pressure alone keeps
-        // the fixed sampling lattice. Neither case needs a wave budget.
-        if (flags & FlagAdaptive) skip = 0;
+        // All adaptive rays on a cut and very smooth world surfaces
+        // trace both checker phases. Pressure alone keeps the fixed lattice.
+        if (adaptive) skip = 0;
     }
     else if (schedule)
     {
@@ -426,7 +428,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         const float speedSquared = dot(motion,motion);
         // Keep geometry for moving emitters, but skip colour history when
         // motion, gloss or a newly active tile already requires a fresh ray.
-        bool needsVariance = rough >= 0.10 && speedSquared <= 8.0 * 8.0;
+        bool needsVariance = rough >= ReflectionVarianceMin && speedSquared <= 8.0 * 8.0;
         if (flags & FlagTiles)
         {
             tileRate = workList[AgeAddress(id.xy >> 3u)] & 255u;
@@ -451,12 +453,12 @@ void GatherReflection(uint3 id, out ReflectionJob job)
                 if (a.a > 0.08 && a.a < 0.9) stable = false;
             }
         }
-        const float strength = max(budgetPressure, (flags & FlagAdaptive) ? 0.5 : 0.0);
+        const float strength = max(budgetPressure, adaptive ? 0.5 : 0.0);
         const float contribution = min(material.r, material.b) * (1.0 - rough);
         const bool urgent = !stable || variance > 0.45;
         if (urgent)
         {
-            if (followEmitter || (flags & FlagAdaptive)) skip = 0;
+            if (followEmitter || adaptive) skip = 0;
         }
         else if (rough >= max(0.46 - 0.16 * strength, fullRoughness) && viewDepth > 70.0 - 45.0 * strength &&
                  contribution < 0.55 && speedSquared < 3.0 * 3.0 && variance < 0.2)
@@ -464,7 +466,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         else if (viewDepth > 25.0 && contribution < strength * 0.45 && rough > 0.18 && !IsAnchor(id.xy))
             skip = 2;
 
-        if (flags & FlagAdaptive)
+        if (adaptive)
         {
             // Reserve anchors and disocclusions. Redistribute the remaining fine rays
             // within this wave without increasing the number chosen by the coarse policy.
