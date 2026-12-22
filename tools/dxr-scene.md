@@ -229,6 +229,8 @@ At night, cross the overlap of two ceiling lamps in that reflection. The second 
 
 Repeat with SSR enabled and turn towards the railing until the lower pane is seen obliquely. Across the full height of a promoted facade finish, even a confident SSR hit permits a DXR ray. The resolve favours valid DXR coverage, fading back to ordinary screen priority over 8–12 m from the camera. Check that SSR still fills missing ray coverage and that switching DXR off leaves the ordinary SSR result intact.
 
+With DXR on, pan across a newly exposed strip of a polished facade within 8 m. Where ray history is missing, a fading screen hit should blend into the same fill as a complete miss. Both fill passes accept raw trace alpha strictly between −0.0125 and 0.1. The negative part encodes facade confidence below 0.1. A vehicle pane replay (−0.25) and a rejected receiver (−1) should receive no fill.
+
 Isolate the host fill with DXR off, `SSRFallback=0.8` and `SSRNeighbourFill=0`. Pan past a character against a bright sky, then against a dark wall. The fill should stop at a sky gap behind the silhouette. At 800 pixels high, each arm of the history filter reaches eight pixels from the centre. Arms on the foreground character or outside the image must drop out without dimming the remaining samples. Compare with `SSRFallback=0` to distinguish the fill from direct screen hits.
 
 Check short screen contacts near a car and along a shaded curb during a slow pan far from the world origin. Reflection, sun and diffuse contact searches keep the biased origin relative to the camera. The diffuse queue adds the eye only after a screen miss. Compare sorted and unsorted diffuse rays and the fallback without prepared receivers.

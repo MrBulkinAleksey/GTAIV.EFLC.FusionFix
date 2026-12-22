@@ -1461,13 +1461,21 @@ TraceOutput SSRTrace_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
 // keeps its own colour over the game's map.
 static const float kFallbackBelow = 0.1;
 
+// SSR_PS decodes a facade hit before applying the fill ramp. Test the
+// same interval in the raw trace so a faint hit fades into a miss.
+// The pane replay and non-receiver tags lie below the lower bound.
+bool NeedsScreenFill(float alpha)
+{
+    return alpha > kFacadeFallback * kFallbackBelow && alpha < kFallbackBelow;
+}
+
 // What fills in where SSRTrace_PS's ray in SSRResultTex found next to nothing, ScreenFallback or
 // NeighbourFill, and its weight; 0 where neither applies. It follows the ray's path on the screen, which
 // SetupReflectionRay works out again.
 float4 SSRFallback_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
     float4 trace = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
-    if (trace.a < 0.0 || trace.a >= kFallbackBelow)
+    if (!NeedsScreenFill(trace.a))
         return 0.0;
     float z = LinearDepth(uv);
     float weight = 0.0;
@@ -1493,7 +1501,7 @@ float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
     float4 own = tex2Dlod(SSRFallbackTex, float4(uv, 0, 0));
     float4 trace = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
-    if (own.a >= max(fFallback, fNeighbourFill) * 0.99 || trace.a < 0.0 || trace.a >= kFallbackBelow)
+    if (own.a >= max(fFallback, fNeighbourFill) * 0.99 || !NeedsScreenFill(trace.a))
         return own;
     float2x2 turn = FillTurn(vPos);
     static const float2 taps[8] =
