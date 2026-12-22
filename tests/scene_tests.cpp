@@ -1712,6 +1712,31 @@ TEST(water_motion_only_follows_an_isolated_reflection)
     CHECK(WaterFollowsReflection(2u,0.46f,0.009f));
 }
 
+TEST(water_history_separates_tracked_reflections_from_the_exposed_background)
+{
+    using DxrReflections::WaterHistoryFlags;
+    using DxrReflections::WaterHistoryMatches;
+    const unsigned tracked = WaterHistoryFlags(2u,false,true);
+    CHECK(WaterHistoryMatches(tracked,tracked,true));
+    for (unsigned kind = 0; kind < 8; ++kind)
+    {
+        const unsigned stationary = WaterHistoryFlags(kind,false,false);
+        CHECK(stationary == (kind << 28u));
+        CHECK(!WaterHistoryMatches(tracked,stationary,false));
+        CHECK(!WaterHistoryMatches(stationary,tracked,false));
+        for (bool dynamic : {false,true})
+        {
+            const unsigned rejected = WaterHistoryFlags(kind,true,dynamic);
+            CHECK(((rejected >> 28u) & 1u) == (kind & 1u));
+            CHECK(!WaterHistoryMatches(rejected,tracked,false));
+            CHECK(!WaterHistoryMatches(rejected,stationary,false));
+        }
+    }
+    const unsigned occluded = WaterHistoryFlags(3u,false,true);
+    CHECK(WaterHistoryMatches(occluded,tracked,false));
+    CHECK(!WaterHistoryMatches(occluded,tracked,true));
+}
+
 TEST(water_history_ignores_only_visibility_when_water_shadows_are_off)
 {
     using DxrReflections::WaterHistoryMatches;

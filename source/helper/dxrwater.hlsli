@@ -307,8 +307,8 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
     const float transmitted = (1.0 - fresnel) * (1.0 - g.w);
     float3 delta = 0.0;
     float3 virtualWaterHit = relativePos;
-    bool moving = dot(ripple,ripple) > 0.000025;
-    bool movingReflection = false;
+    bool rejectHistory = dot(ripple,ripple) > 0.000025;
+    bool dynamicReflection = false;
     uint kind = 0u;
     uint state = Hash(pixel.x + pixel.y * renderSize.x + frame * 0x9e3779b9u + 1u);
     const float3 above = pos + float3(0,0,0.045);
@@ -356,7 +356,7 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
             // An invisible sprite must not claim a virtual hit or invalidate history.
             if (HasReflectionEndpoint(solid,t,emission.a,RadiancePeak(emission.rgb)))
             {
-                moving = moving || dynamicEmission != 0u;
+                rejectHistory = rejectHistory || dynamicEmission != 0u;
                 kind |= 2u;
                 float3 radiance = 0.0;
                 float confidence = 0.0;
@@ -365,8 +365,8 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
                     radiance = ShadeHit(hit,ray.Origin + hit.t * ray.Direction + hit.paneOffset,
                         EyePosition(),-ray.Direction,rough,false,confidence,1.0,true);
                     virtualWaterHit += reflect(hit.t*ray.Direction + hit.paneOffset + hit.motion.xyz,n);
-                    movingReflection = hit.dynamic;
-                    moving = moving || (hit.dynamic && hit.motion.w <= 0.0) || hit.ticker || hit.emissionChanged;
+                    dynamicReflection = hit.dynamic;
+                    rejectHistory = rejectHistory || (hit.dynamic && !(hit.motion.w > 0.0)) || hit.ticker || hit.emissionChanged;
                 }
                 else
                 {
@@ -404,7 +404,7 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
         {
             CountEvent(15);
             kind |= 4u;
-            moving = moving || bottom.dynamic;
+            rejectHistory = rejectHistory || bottom.dynamic;
             // Reuse the refraction hit for shallow, gently sloping beaches.
             const float drop = -ray.Direction.z * bottom.t;
             if (dist < 42.0 && drop < 1.2 && !bottom.dynamic)
@@ -441,7 +441,7 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
     const bool remote = WaterFollowsReflection(kind,fresnel,foam);
     // Refraction and foam are only known now. Never blend a moving hit
     // using the receiver's projection when the two paths diverge.
-    moving = moving || (movingReflection && !remote) || foam > 0.01 || dot(breaker,breaker) > 0.000025;
+    rejectHistory = rejectHistory || (dynamicReflection && !remote) || foam > 0.01 || dot(breaker,breaker) > 0.000025;
     if (foam > 0.0)
     {
         const float3 direct = !blocked && sunDirection.z > 0.0 ? sunColor * sunIntensity * nl : 0.0;
@@ -455,8 +455,8 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
     // Keep the original shadow history comparison when shadows are off.
     const uint visibility = waterBounce.w > 0.0 && (!sunlit || blocked) ? 1u : 0u;
     stamp = xy.x | (xy.y << 10u) | (uint(round(saturate(g.w)*255.0)) << 20u) |
-        ((kind | visibility) << 28u) | (moving ? 0x80000000u : 0u);
-    if ((waterHistory & 1u) && (flags & FlagHistoryValid) && !moving)
+        WaterHistoryFlags(kind | visibility,rejectHistory,dynamicReflection);
+    if ((waterHistory & 1u) && (flags & FlagHistoryValid) && !rejectHistory)
     {
         // Project the virtual object for reflection-dominated pixels. Keep
         // receiver depth for validation, as the target stores water depth.

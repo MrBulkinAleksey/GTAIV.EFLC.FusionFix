@@ -431,6 +431,8 @@ Both paths limit pane intersections to five metres from the reflecting paint on 
 
 ## Reflection and water regression route
 
+Watch a vehicle reflection move across a bright stationary wall at a grazing angle. The old vehicle colour should disappear from newly visible wall pixels. Continuous hits on the vehicle can still accumulate using the reflected motion. Repeat with water shadows disabled and caustics enabled to check that the visibility bit still controls reflected sunlight.
+
 Reflect a glow and a smoke plume against open sky on water and in a storefront. Compare fog on and off at a fixed exposure. The glow should add light without cutting a dark hole in the sky. Clouds should remain visible through thin smoke and fade with increasing opacity. Move an opaque hull or wall behind the plume and verify that it replaces the sky and receives fog.
 
 If only the current half-resolution water colour and normal targets fit, the helper logs `DXR water using spatial filtering only` once per allocation. Verify that reflections, waves and sun visibility for caustics continue without reading or swapping history. On a normal allocation, change RT water intensity with a visible wake. The old reflection should disappear on the first frame at the new setting and the wake should keep moving.

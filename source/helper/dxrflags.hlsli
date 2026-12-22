@@ -143,6 +143,15 @@ DXR_SHARED bool WaterFollowsReflection(DXR_UINT kind, float fresnel, float foam)
     return kind == 2u && fresnel > 0.45f && foam < 0.01f;
 }
 
+// The upper nibble has four static path combinations (bits 29 and 30).
+// Reserve bit 31 alone for unusable history, and bits 31 + 29 for a
+// tracked moving reflection. Either way bit 28 still carries visibility.
+DXR_SHARED DXR_UINT WaterHistoryFlags(DXR_UINT kind, bool rejectHistory, bool dynamicReflection)
+{
+    if (rejectHistory) return 0x80000000u | ((kind & 1u) << 28u);
+    return (kind << 28u) | (dynamicReflection ? 0x80000000u : 0u);
+}
+
 // Bit 28 doubles as a sun visibility marker for reflected caustics.
 // Only water shadowing needs this bit to invalidate its own history.
 DXR_SHARED bool WaterHistoryMatches(DXR_UINT previous, DXR_UINT current, bool shadows)
