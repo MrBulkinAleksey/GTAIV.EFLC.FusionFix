@@ -3149,6 +3149,27 @@ TEST(reflected_world_recognizes_static_masonry_and_pavement_without_vertex_visib
     CHECK(!WorldReflectionSurface(0u,true,false,false));
 }
 
+TEST(reflected_screen_layer_matches_radial_distance_before_perspective_division)
+{
+    using DxrReflections::ScreenLayerMatches;
+    for (float centre : {0.02f,0.5f,6.f,20.f,100.f})
+    {
+        const float radius = (std::max)(0.03f,0.005f * centre);
+        const float lo = (std::max)(0.f,centre - radius), hi = centre + radius;
+        for (float factor : {-1.01f,-0.99f,0.f,0.99f,1.01f})
+            for (float w : {-0.25f,0.001f,0.1f,1.f,16.f})
+            {
+                const float distance = (std::max)(0.f,centre + factor * radius);
+                const float x = 0.6f * distance * w, z = 0.8f * distance * w;
+                CHECK(ScreenLayerMatches(x*x + z*z,w,lo*lo,hi*hi) ==
+                    (std::abs(std::sqrt(x*x + z*z) / std::abs(w) - centre) <= radius));
+            }
+    }
+    CHECK(ScreenLayerMatches(4.f,2.f,1.f,4.f));
+    CHECK(ScreenLayerMatches(16.f,2.f,1.f,4.f));
+    CHECK(!ScreenLayerMatches(std::numeric_limits<float>::quiet_NaN(),1.f,1.f,4.f));
+}
+
 TEST(reflected_world_rejects_borrowed_shadows_on_hidden_and_nearby_faces)
 {
     using DxrReflections::ReflectedBuilding;

@@ -496,20 +496,33 @@ bool ValidSceneDepth(float z)
     return z > 0.0 && z < 0.99999;
 }
 
+bool ValidRelativePoint(float4 relative)
+{
+    return abs(relative.w) > 1e-8 && all(isfinite(relative));
+}
+
 float3 RelativePosition(float4 relative, out bool valid)
 {
-    valid = abs(relative.w) > 1e-8 && all(isfinite(relative));
+    valid = ValidRelativePoint(relative);
     return valid ? relative.xyz / relative.w : 0.0;
 }
 
 // Callers supply an active pixel. Reject off-screen neighbours before
 // sampling or use LightingPixel for the clamped last half-resolution cell.
-float3 RelativeWorldAt(int2 pixel, out bool valid)
+float4 ScenePointAt(int2 pixel, out bool valid)
 {
     const float z = depthTex[pixel];
     valid = ValidSceneDepth(z);
     if (!valid) return 0.0;
-    return RelativePosition(UnprojectHomogeneous(float2(pixel) + 0.5, z), valid);
+    const float4 pointH = UnprojectHomogeneous(float2(pixel) + 0.5, z);
+    valid = ValidRelativePoint(pointH);
+    return pointH;
+}
+
+float3 RelativeWorldAt(int2 pixel, out bool valid)
+{
+    const float4 pointH = ScenePointAt(pixel,valid);
+    return valid ? pointH.xyz / pointH.w : 0.0;
 }
 
 float ReceiverRoughness(float gloss, float3 worldNormal, out bool reflective)

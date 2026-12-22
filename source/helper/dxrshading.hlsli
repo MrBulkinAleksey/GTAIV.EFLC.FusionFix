@@ -19,6 +19,12 @@ float3 ScreenTap(float3 colour, uint filterMode, bool subpixel = false)
     return ScreenRadiance(colour);
 }
 
+float ScreenDistanceAt(int2 pixel, out bool valid)
+{
+    const float4 pointH = ScenePointAt(pixel,valid);
+    return valid ? length(pointH.xyz) / abs(pointH.w) : 0.0;
+}
+
 bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker,
     out float3 light, out float confidence, uint filterMode = ScreenFilterDefault, float minimumConfidence = 0.0)
 {
@@ -37,10 +43,9 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
     if (any(pixel < 0) || any(pixel >= int2(renderSize))) return false;
 
     bool valid;
-    const float3 seen = RelativeWorldAt(pixel, valid);
+    const float seenDistance = ScreenDistanceAt(pixel, valid);
     if (!valid) return false;
     const float expected = length(relativeHit);
-    const float seenDistance = length(seen);
     const float mismatch = abs(seenDistance - expected);
     // A pane or the far side of the door can sit inside the usual
     // tolerance. Reject a different material before borrowing its shadows.
@@ -76,6 +81,9 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
         const int2 stepDir = int2(sign(offset));
         const float2 f = abs(offset);
         const float layerTolerance = max(0.03, expected * 0.005);
+        const float layerNear = max(0.0,seenDistance - layerTolerance);
+        const float layerFar = seenDistance + layerTolerance;
+        const float2 bounds = float2(layerNear * layerNear,layerFar * layerFar);
         float weight = (1.0 - f.x) * (1.0 - f.y);
         float3 sum = light * weight;
         [unroll] for (int i = 1; i <= 3; ++i)
@@ -88,8 +96,8 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
             if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
             if (paintHit && (uint(materialId[tap] * 255.0 + 0.5) & 7u) != 2u) continue;
             bool tapValid;
-            const float3 other = RelativeWorldAt(tap, tapValid);
-            if (!tapValid || abs(length(other) - seenDistance) > layerTolerance) continue;
+            const float4 other = ScenePointAt(tap,tapValid);
+            if (!tapValid || !ScreenLayerMatches(dot(other.xyz,other.xyz),other.w,bounds.x,bounds.y)) continue;
             sum += ScreenTap(secondaryColor[tap].rgb,filterMode,true) * tapWeight;
             weight += tapWeight;
         }
@@ -118,9 +126,9 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
             const int2 tap = int2(floor(pixelF + axis * ((i & 1) ? -radius : radius)));
             if (any(tap < 0) || any(tap >= int2(renderSize))) continue;
             bool tapValid;
-            const float3 tapSeen = RelativeWorldAt(tap, tapValid);
+            const float tapDistance = ScreenDistanceAt(tap, tapValid);
             if (!tapValid) continue;
-            float w = neighbourWeight * saturate(1.0 - abs(length(tapSeen) - expected) / depthTolerance);
+            float w = neighbourWeight * saturate(1.0 - abs(tapDistance - expected) / depthTolerance);
             if (w <= 0.0) continue;
             // A thin coloured source and its backing can share the same
             // depth. Use the existing HDR taps to keep their bounces distinct.

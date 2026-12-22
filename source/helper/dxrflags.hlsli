@@ -869,6 +869,14 @@ static_assert(sizeof(StorefrontEmission) == 24);
 #undef LightingRgb
 #endif
 
+// Compare the radial distance of a homogeneous point with the centre
+// layer. The squared bounds are common to all three bilinear neighbours.
+DXR_SHARED bool ScreenLayerMatches(float lengthSquared, float w, float nearSquared, float farSquared)
+{
+    const float wSquared = w * w;
+    return lengthSquared >= nearSquared * wSquared && lengthSquared <= farSquared * wSquared;
+}
+
 // Separate road cell sizes and the two screen HDR limiting rules.
 DXR_SHARED DXR_UINT ScreenLightSalt(bool road, bool world)
 {
