@@ -182,12 +182,12 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     }
     if (!UsesIndirectLighting(flags,areaCount)) return result;
 
-    // Use the same grid coordinate for the nearest and bilinear history.
-    const float2 coord = reprojection.grid;
+    // Measure both axes from the nearest tap already used for shadows.
+    // Flipping an axis selects its other neighbour and its distance weight.
+    const float2 deltaCell = reprojection.grid - float2(tap);
+    const float2 otherWeight = abs(deltaCell);
+    const float2 nearWeight = 1.0 - otherWeight;
     float secondMoment = 0.0;
-    const int2 base = int2(floor(coord));
-    const int2 nearestCorner = tap - base;
-    const float2 f = frac(coord);
     float4 sum = 0.0;
     float4 priorOcclusion = 0.0;
     float4 shortSum = 0.0;
@@ -198,15 +198,13 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
-        // Keep the weights in their original grid coordinates. Only
-        // permute the visits, including in the comparison path.
-        const int index = LightingHistoryCorner(i,nearestCorner.x,nearestCorner.y);
-        const int2 corner = int2(index & 1, index >> 1);
-        const int2 at = base + corner;
-        if (any(at < 0) || any(at * 2 >= int2(renderSize))) continue;
-        const float2 w = lerp(1.0 - f, f, float2(corner));
-        const float footprint = w.x * w.y;
-        if (reuseTaps && footprint == 0.0) continue;
+        const int2 at = tap + int2(LightingHistoryOffset(i & 1,deltaCell.x),
+                                   LightingHistoryOffset(i & 2,deltaCell.y));
+        const float footprint = ((i & 1) ? otherWeight.x : nearWeight.x) *
+                                ((i & 2) ? otherWeight.y : nearWeight.y);
+        // LightingCoordinate clamps to [0,last]. Only the zero-weight
+        // neighbour above the last cell can be out of bounds.
+        if (i != 0 && (reuseTaps ? footprint == 0.0 : any(at * 2 >= int2(renderSize)))) continue;
         const bool sameTap = reuseTaps && i == 0;
         float alignment = nearest.x;
         float stability = stable;

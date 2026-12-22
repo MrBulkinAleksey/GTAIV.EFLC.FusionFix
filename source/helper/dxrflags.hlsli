@@ -1069,11 +1069,11 @@ DXR_SHARED DXR_UINT LightingLumaBits(DXR_UINT word)
     return word & 0x7fff0000u;
 }
 
-// Start with the projected nearest tap, then flip X, Y and both axes.
-// The first iteration can reuse the nearest sample across the whole wave.
-DXR_SHARED int LightingHistoryCorner(int i, int nearestX, int nearestY)
+// Signed distance from the already rounded cell to the projected tap.
+// At an exact centre the comparison path still visits the upper neighbour.
+DXR_SHARED int LightingHistoryOffset(int flip, float delta)
 {
-    return i ^ (nearestX | (nearestY << 1));
+    return flip ? (delta < 0.f ? -1 : 1) : 0;
 }
 
 DXR_SHARED DXR_UINT ReceiverIdentity(DXR_UINT instanceId, DXR_UINT diffuseSlot, bool emissive)
