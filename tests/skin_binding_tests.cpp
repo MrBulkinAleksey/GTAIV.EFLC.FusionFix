@@ -36,6 +36,26 @@ TEST(rigid_attachments_use_only_accepted_bones_from_the_current_sample)
     CHECK(!pose.Anchor(2));
 }
 
+TEST(skin_required_palette_extent_ignores_unused_lanes_and_preserves_sparse_bones)
+{
+    SceneSkin::BoneMask used;
+    uint8_t required = 0;
+    uint8_t weights[]{255,0,0,0}, bones[]{0,255,255,255};
+    CHECK(SceneSkin::IncludeBones(used,required,weights,bones));
+    CHECK(required == 1 && used.count() == 1 && used[0]);
+    weights[1] = 10;
+    bones[1] = SceneSkin::MaxBones - 1;
+    CHECK(SceneSkin::IncludeBones(used,required,weights,bones));
+    CHECK(required == SceneSkin::MaxBones && used[required-1]);
+    bones[1] = 3;
+    CHECK(SceneSkin::IncludeBones(used,required,weights,bones));
+    CHECK(required == SceneSkin::MaxBones && used.count() == 3 && used[3]);
+    bones[1] = SceneSkin::MaxBones;
+    CHECK(!SceneSkin::IncludeBones(used,required,weights,bones));
+    weights[0] = weights[1] = 0;
+    CHECK(!SceneSkin::IncludeBones(used,required,weights,bones));
+}
+
 TEST(draw_indices_preserve_faces_and_visit_only_used_vertices_once)
 {
     uint16_t ids[]{4,1,3,3,1,0};

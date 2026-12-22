@@ -98,7 +98,7 @@ namespace
     struct SkinMatrix { float m[4][3]{}; };
     static_assert(sizeof(SkinVertex) == 8 && sizeof(SkinMatrix) == 48);
 
-    using BoneMask = std::bitset<SceneSkin::MaxBones>;
+    using SceneSkin::BoneMask;
 
     struct SignMaterial
     {
@@ -122,10 +122,11 @@ namespace
         std::vector<uint32_t> colors; // RGBA8, or secondary half2 for vehicle overlays
         std::vector<SkinVertex> skin; // empty if unskinned
         uint8_t buildingBone = 0;
+        uint8_t requiredBones = 0;
         BoneMask influences; // live skeleton indices after the geometry palette lookup
         bool FitsSkeleton(size_t count) const
         {
-            return skin.size() == positions.size() && influences.any() && (influences >> count).none();
+            return requiredBones && requiredBones <= count && skin.size() == positions.size();
         }
         std::array<uint32_t, 3> storefrontTriangle{}; // largest triangle, for visibility priority
         uint32_t albedoRgb8 = 0x00787878u;
@@ -2624,14 +2625,13 @@ namespace
             for (auto index : drawVertices)
             {
                 const auto& sv = mesh->skin[index];
-                if (!(sv.weights[0] | sv.weights[1] | sv.weights[2] | sv.weights[3]))
+                if (!SceneSkin::IncludeBones(mesh->influences,mesh->requiredBones,sv.weights,sv.bones))
                 {
                     mesh->skin.clear();
                     mesh->influences.reset();
+                    mesh->requiredBones = 0;
                     break;
                 }
-                for (int j = 0; j < 4; ++j)
-                    if (sv.weights[j]) mesh->influences[sv.bones[j]] = true;
             }
         if (source.rigidObjectRoot)
         {
@@ -2640,6 +2640,7 @@ namespace
             if (!mesh->FitsSkeleton(1)) return {};
             std::vector<SkinVertex>().swap(mesh->skin);
             mesh->influences.reset();
+            mesh->requiredBones = 0;
         }
         if (normalsFailed.load(std::memory_order_relaxed))
             mesh->normals.clear();
@@ -6728,7 +6729,7 @@ namespace
                 instance.waterZ = waterZ;
                 if (isCar && !(mesh->materialFlags & Protocol::InstanceFlags::VehicleLamp))
                     instance.flags |= body.dirt << 24;
-                const bool articulated = carBones && (mesh->influences & movingParts).any() && mesh->FitsSkeleton(carBones->size());
+                const bool articulated = carBones && mesh->FitsSkeleton(carBones->size()) && (mesh->influences & movingParts).any();
                 const bool dented = !articulated && body.damage && (mesh->materialFlags & Protocol::InstanceFlags::CarPaint);
                 if (articulated || dented)
                 {

@@ -39,13 +39,30 @@ namespace SceneSkin
 
     using Float3 = std::array<float,3>;
     using WorldMatrix = float[4][4];
+    using BoneMask = std::bitset<MaxBones>;
+
+    // Called once for each referenced vertex after the palette remap.
+    // The highest weighted index bounds every future pose of this mesh.
+    inline bool IncludeBones(BoneMask& used, uint8_t& required, const uint8_t (&weights)[4], const uint8_t (&bones)[4])
+    {
+        static_assert(MaxBones <= UINT8_MAX);
+        if (!(weights[0] | weights[1] | weights[2] | weights[3])) return false;
+        for (int j = 0; j < 4; ++j)
+        {
+            if (!weights[j]) continue;
+            if (bones[j] >= MaxBones) return false;
+            used[bones[j]] = true;
+            if (bones[j] >= required) required = uint8_t(bones[j] + 1);
+        }
+        return true;
+    }
 
     // Borrowed from the current skeleton sample. A rigid prop has no
     // skin weights to absorb a missing anchor, so omit it on that pose.
     struct AttachmentPose
     {
         std::span<const WorldMatrix> world;
-        std::bitset<MaxBones> rejected;
+        BoneMask rejected;
         float origin[3]{};
 
         const WorldMatrix* Anchor(uint32_t bone) const
