@@ -7717,6 +7717,35 @@ TEST(scene_moving_light_history_tracks_materials_and_reused_texture_slots)
     CHECK(key() != controlled);
 }
 
+TEST(probe_geometry_survives_opaque_uploads_but_tracks_coverage_and_placement)
+{
+    using namespace DxrReflections;
+    RS::Instance object{};
+    object.Flags = RS::InstanceFlags::StaticArchitecture;
+    object.DiffuseTextureSlot = 1;
+    auto keys = [&](bool nonOpaque, uint32_t version) {
+        return StaticCasterRevisions(object,nonOpaque,[&](uint32_t slot) {
+            CHECK(slot == 0u);
+            return version;
+        });
+    };
+    const auto old = keys(false,0);
+    const auto uploaded = keys(false,1);
+    CHECK(old.geometry == uploaded.geometry);
+    CHECK(old.lighting != uploaded.lighting);
+    CHECK(keys(true,0).geometry != keys(true,1).geometry);
+    object.Transform[0][3] = 0.125f;
+    CHECK(keys(false,1).geometry != uploaded.geometry);
+    object.Surface = RS::SurfaceFlags::LodTransition;
+    CHECK(keys(false,0).geometry != keys(false,1).geometry);
+    object.Surface = 0;
+    for (auto pane : {RS::InstanceFlags::ThinGlass,RS::InstanceFlags::ThinTransmissive})
+    {
+        object.Flags = pane;
+        CHECK(keys(false,0).geometry != keys(false,1).geometry);
+    }
+}
+
 TEST(scene_lighting_keys_distinguish_half_turns_and_preserve_motion_quantization)
 {
     using namespace DxrReflections;

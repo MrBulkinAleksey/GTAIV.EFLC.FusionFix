@@ -1020,17 +1020,19 @@ namespace DxrReflections
                     (inputs.partialMotion ? PartialReceiverMotion : 0u) | (inputs.material ? HasMaterialGuide : 0u);
                 const bool trackCells = useShortHistory && reuse && (cb.flags & F::DiffuseGI)
                     && CanReuseReceiverLighting(receiverGuides) && !(cb.qualityFlags & DisableLightingReuse);
-                uint32_t geometryKeys[256]{};
+                auto* frameBytes = static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride;
                 if (hashLighting)
                 {
                     uint32_t movingKeys[256]{};
-                    scene.StaticKeys(cb.gridOrigin,geometryKeys);
+                    const auto& fixed = scene.StaticKeys(cb.gridOrigin);
+                    if (cb.flags & F::Probes)
+                        std::memcpy(frameBytes + GeometryOffset,fixed.geometry,sizeof(fixed.geometry));
                     scene.HashCasters(cb.gridOrigin,movingKeys,nullptr,false);
                     const bool compareCells = trackCells && haveCellKeys && !resetCache && (cb.flags & F::HistoryValid)
                         && stableLighting && !std::memcmp(lastGridXY, cb.gridOrigin, sizeof(lastGridXY));
                     for (unsigned i = 0; i < 256; ++i)
                     {
-                        const uint32_t key = cb.cellKeys[i] ^ (geometryKeys[i] * 0x85ebca6bu) ^ (movingKeys[i] * 0x9e3779b9u);
+                        const uint32_t key = cb.cellKeys[i] ^ (fixed.lighting[i] * 0x85ebca6bu) ^ (movingKeys[i] * 0x9e3779b9u);
                         const bool stable = compareCells && key == lastCellKeys[i];
                         if (trackCells) lastCellKeys[i] = key;
                         cb.cellKeys[i] = (key & 0x7fffffffu) | (stable ? 0x80000000u : 0u);
@@ -1066,7 +1068,6 @@ namespace DxrReflections
                 // A texture refresh can flush radiance while leaving history valid.
                 // ProbeTag rejects affected cells in both the readers and the update.
                 cb.probeHistory = lighting && probeReady && (cb.flags & F::Probes) && reuseHistory.fixedGrids;
-                auto* frameBytes=static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride;
                 std::memcpy(frameBytes,&cb,sizeof(cb));
                 const bool fullNeeUpload = (disabled & Protocol::PerfDisable::NeeUploads) != 0;
                 if (fullNeeUpload || uploadedNeeVersion[slot] != nee.DataVersion())
@@ -1107,9 +1108,6 @@ namespace DxrReflections
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + SpriteGroupsOffset,
                         &groups,sizeof(groups));
                 }
-                if (cb.flags & F::Probes)
-                    std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + GeometryOffset,
-                        geometryKeys,sizeof(geometryKeys));
                 if (cb.rippleCount)
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + RippleOffset, &ripples.data, sizeof(ripples.data));
                 ShadowLightMasks shadowMasks{};

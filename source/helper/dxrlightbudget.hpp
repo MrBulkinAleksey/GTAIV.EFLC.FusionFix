@@ -219,6 +219,29 @@ namespace DxrReflections
         return key;
     }
 
+    struct StaticCasterKeys
+    {
+        uint32_t geometry, lighting;
+    };
+
+    // Opaque texture uploads change reflected light without moving blockers.
+    // For candidate hits a replacement can also change the accepted surface.
+    inline StaticCasterKeys StaticCasterRevisions(const RenderScene::Instance& instance,
+        bool nonOpaqueMesh, auto version)
+    {
+        namespace I = RenderScene::InstanceFlags;
+        const bool textureCoverage = nonOpaqueMesh || (instance.Flags & (I::ThinTransmissive | I::ThinGlass)) ||
+            (instance.Surface & RenderScene::SurfaceFlags::LodTransition);
+        const auto placement = StaticCasterKey(instance);
+        const auto lighting = CasterTextureKey(placement,instance,version);
+        return {textureCoverage ? lighting : placement, lighting};
+    }
+
+    struct StaticCasterCells
+    {
+        uint32_t geometry[256], lighting[256];
+    };
+
     // ShadeHit reads the screen cache for water even without world
     // reflections. Glass only queries the adaptive distant cache.
     constexpr bool NeedsLightingKeys(uint32_t flags, bool adaptiveGlass, uint32_t water, float waterIntensity)
@@ -425,7 +448,7 @@ namespace DxrReflections
 
     // Include the complete diffuse segment in the geometry revision.
     // Clip before conversion so entirely off-grid bounds produce no cells.
-    inline void AddCasterCells(uint32_t (&keys)[256], float left, float bottom, float right, float top, uint32_t key)
+    inline void VisitCasterCells(float left, float bottom, float right, float top, auto visit)
     {
         const auto cell = [](float edge) {
             return int(std::clamp(std::floor(edge/24.f),-1.f,16.f));
@@ -436,7 +459,12 @@ namespace DxrReflections
         const int y1 = (std::min)(15,cell(top+DiffuseHistoryReach));
         for (int y = y0; y <= y1; ++y)
             for (int x = x0; x <= x1; ++x)
-                keys[y*16+x] += key;
+                visit(y*16+x);
+    }
+
+    inline void AddCasterCells(uint32_t (&keys)[256], float left, float bottom, float right, float top, uint32_t key)
+    {
+        VisitCasterCells(left,bottom,right,top,[&](int i) { keys[i] += key; });
     }
 
     // SampleEmitter's 32x32 grid and SampleSignBounds' 16x16 grid

@@ -552,18 +552,21 @@ namespace DxrScene
             }
         }
 
-        void StaticKeys(const float* origin, uint32_t (&keys)[256]) const
+        const DxrReflections::StaticCasterCells& StaticKeys(const float* origin) const
         {
             if (!gridCached || std::memcmp(gridXY,origin,sizeof(gridXY)))
             {
                 std::memcpy(gridXY,origin,sizeof(gridXY));
-                std::fill_n(geometryCells,256,0u);
+                staticCells = {};
                 for (const auto& box : footprints)
-                    DxrReflections::AddCasterCells(geometryCells,box.lo[0]-origin[0],box.lo[1]-origin[1],
-                        box.hi[0]-origin[0],box.hi[1]-origin[1],box.key);
+                    DxrReflections::VisitCasterCells(box.lo[0]-origin[0],box.lo[1]-origin[1],
+                        box.hi[0]-origin[0],box.hi[1]-origin[1],[&](int i) {
+                            staticCells.geometry[i] += box.keys.geometry;
+                            staticCells.lighting[i] += box.keys.lighting;
+                        });
                 gridCached = true;
             }
-            std::memcpy(keys,geometryCells,sizeof(keys));
+            return staticCells;
         }
 
         // Quantize world transforms independently of the camera grid. Addition
@@ -709,7 +712,7 @@ namespace DxrScene
 
         std::vector<QueryBox> queryBoxes[2]; // static tail and moving prefix
         mutable VisibilityGrid staticGrid{};
-        struct Footprint { float lo[3], hi[3]; uint32_t key; };
+        struct Footprint { float lo[3], hi[3]; DxrReflections::StaticCasterKeys keys; };
         mutable DxrReflections::ReceiverVolume fixedReceivers{};
         std::vector<Footprint> footprints;
         bool canonicalDetail = false;
@@ -722,7 +725,7 @@ namespace DxrScene
         bool staticTexturesChanged = false;
         mutable bool gridCached = false;
         mutable float gridXY[2]{};
-        mutable uint32_t geometryCells[256]{};
+        mutable DxrReflections::StaticCasterCells staticCells{};
         mutable bool staticGridValid = false;
         mutable unsigned visibilityHits = 0, visibilityBuilds = 0;
         std::vector<GlassBounds> glassBounds[2]; // fixed tail, refreshed prefix
@@ -3471,7 +3474,7 @@ namespace DxrScene
                     auto physical = instance;
                     if (canonical && role==3) physical.SetCameraVisible(true);
                     auto& box = footprints.emplace_back();
-                    box.key = DxrReflections::CasterTextureKey(DxrReflections::StaticCasterKey(physical),physical,
+                    box.keys = DxrReflections::StaticCasterRevisions(physical,bottom.cutout || bottom.emissive,
                         [&](uint32_t index) {
                             staticTextures.set(index);
                             return coverage[index].version;
