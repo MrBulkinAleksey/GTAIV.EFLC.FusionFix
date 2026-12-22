@@ -2578,7 +2578,7 @@ public:
             RenderReactive(device, scene) : nullptr;
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Reactive, false);
-        if (frame.HudLess) FrameGeneration::BeforeEvaluate();
+        if (frame.HudLess) frame.HudLess = FrameGeneration::BeforeEvaluate();
         if (Upscaler::Profile)
             Upscaler::Profile(device, Upscaler::ProfilePart::Upscale, true);
         bool evaluated = Upscaler::Evaluate(backend, frame);

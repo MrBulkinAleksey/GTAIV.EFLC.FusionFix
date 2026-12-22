@@ -205,7 +205,28 @@ namespace RenderScene
         }
     };
 
-    enum class PresentOutcome { Shown, Expired, RetryAtEnd, Failed };
+    enum class PresentOutcome { Shown, Expired, RetryAtEnd, Failed, DeviceLost };
+
+    // A failed copy can still leave usable targets for sharpening. A lost
+    // device cannot. Both retry on the same clock unless reset happens first.
+    struct PresentationRetry
+    {
+        uint64_t after = 0;
+        bool deviceLost = false;
+
+        constexpr void Defer(uint64_t now, PresentOutcome outcome = PresentOutcome::Failed)
+        {
+            after = now + 2000;
+            deviceLost = outcome == PresentOutcome::DeviceLost;
+        }
+
+        constexpr bool Waiting(uint64_t now)
+        {
+            if (now < after) return true;
+            *this = {};
+            return false;
+        }
+    };
 
     // A deferred pair has one slot per draw. At the final boundary only
     // the real image still has a useful display interval. Select it before

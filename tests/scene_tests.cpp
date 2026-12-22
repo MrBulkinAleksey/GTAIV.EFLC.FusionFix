@@ -303,7 +303,7 @@ TEST(deferred_presentation_has_one_slot_at_frame_end)
     CHECK(pending && !pending.Generated() && !pending.SkipGenerated());
     pending.Finish(Outcome::Shown);
     CHECK(!pending);
-    for (const auto failure : {Outcome::Expired,Outcome::Failed})
+    for (const auto failure : {Outcome::Expired,Outcome::Failed,Outcome::DeviceLost})
     {
         pending.Begin(true);
         pending.Finish(failure);
@@ -312,6 +312,21 @@ TEST(deferred_presentation_has_one_slot_at_frame_end)
         pending.Finish(failure);
         CHECK(!pending);
     }
+}
+
+TEST(presentation_loss_suspends_device_work_until_reset_or_retry)
+{
+    RS::PresentationRetry retry;
+    CHECK(!retry.Waiting(0) && !retry.deviceLost);
+    retry.Defer(100,RS::PresentOutcome::DeviceLost);
+    CHECK(retry.Waiting(2099) && retry.deviceLost);
+    CHECK(!retry.Waiting(2100) && !retry.deviceLost);
+    retry.Defer(2200);
+    CHECK(retry.Waiting(2201) && !retry.deviceLost);
+    retry.Defer(2300,RS::PresentOutcome::DeviceLost);
+    CHECK(retry.Waiting(2301) && retry.deviceLost);
+    retry = {};
+    CHECK(!retry.Waiting(2301) && !retry.deviceLost);
 }
 
 TEST(presentation_draw_keeps_fractional_targets_and_clock_fallback)

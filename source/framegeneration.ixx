@@ -124,7 +124,7 @@ namespace
     IDirect3DSurface9* SavedRT = nullptr; // exact back buffer format, never sampled
     D3DFORMAT savedFormat = D3DFMT_UNKNOWN;
     bool bHudLessCaptured = false;  // this frame
-    uint64_t retryTargetsAfter = 0;
+    RenderScene::PresentationRetry targetRetry;
 
     // Sharpening: the post processing leaves it to the frames as they are shown (SharpenShownFrame in sharpening.ixx), from
     // a frame into a target, with the finished frame and the one before the HUD to tell the HUD
@@ -647,9 +647,16 @@ namespace
 
     std::atomic<bool> resetAfterDeviceLoss{ false };
 
+    bool WaitingForTargets()
+    {
+        return targetRetry.after && targetRetry.Waiting(GetTickCount64());
+    }
+
     bool DeviceUnavailable()
     {
-        return rage::grcDevice::IsDeviceLost() || Upscaler::IsDxvkDeviceLost();
+        // A manual flip can report loss before the game sees its own Present.
+        return rage::grcDevice::IsDeviceLost() || Upscaler::IsDxvkDeviceLost() ||
+            (targetRetry.deviceLost && WaitingForTargets());
     }
 
     // A bridge transfer can detect a lost Vulkan device before the game
@@ -721,17 +728,12 @@ namespace
         HudLessRT.Release();
         SAFE_RELEASE(SavedRT);
         TargetWidth = TargetHeight = 0;
-        retryTargetsAfter = 0;
+        targetRetry = {};
         bHudLessCaptured = false;
         HudLessFrame = 0;
     }
 
     enum class Targets { Present, Capture, ManualGeneration };
-
-    bool WaitingForTargets()
-    {
-        return retryTargetsAfter && GetTickCount64() < retryTargetsAfter;
-    }
 
     // Add targets as needed without discarding a pre-HUD capture of this frame.
     bool CreateTargets(IDirect3DDevice9* device, const D3DSURFACE_DESC& desc, Targets use)
@@ -779,10 +781,10 @@ namespace
         if (!made)
         {
             // Keep the valid pre-HUD and rendered images for the fallback.
-            retryTargetsAfter = GetTickCount64() + 2000;
+            targetRetry.Defer(GetTickCount64());
             return false;
         }
-        retryTargetsAfter = 0;
+        targetRetry = {};
         LogTargets();
         return true;
     }
@@ -836,19 +838,28 @@ namespace
 
     using RenderScene::PresentOutcome;
 
-    void ReportWaitingFailure(bool generated, bool late, HRESULT endScene, HRESULT present, HRESULT beginScene,
-                              HRESULT acquire = S_FALSE)
+    bool LostDuringPresentation(HRESULT result)
     {
+        return result == D3DERR_DEVICELOST || result == D3DERR_DEVICENOTRESET;
+    }
+
+    PresentOutcome WaitingFailure(bool generated, bool late, HRESULT endScene, HRESULT present, HRESULT beginScene,
+                                  HRESULT acquire = S_FALSE)
+    {
+        const auto outcome = LostDuringPresentation(endScene) || LostDuringPresentation(present) ||
+            LostDuringPresentation(beginScene) || LostDuringPresentation(acquire)
+            ? PresentOutcome::DeviceLost : PresentOutcome::Failed;
         static uint64_t reportAfter = 0;
         const auto now = GetTickCount64();
-        if (now < reportAfter) return;
+        if (now < reportAfter) return outcome;
         reportAfter = now + 10000;
         const char* stage = FAILED(endScene) ? "EndScene" : FAILED(beginScene) ? "BeginScene" :
-            present != D3D_OK ? "Present" : "GetBackBuffer";
+            FAILED(acquire) || present == D3D_OK ? "GetBackBuffer" : "Present";
         Log("Waiting %s frame %u failed at %s (%s), EndScene 0x%08lX, Present 0x%08lX, BeginScene 0x%08lX, GetBackBuffer 0x%08lX",
             generated ? "generated" : "rendered", PendingFrame, stage, late ? "frame end" : "draw",
             static_cast<unsigned long>(endScene), static_cast<unsigned long>(present), static_cast<unsigned long>(beginScene),
             static_cast<unsigned long>(acquire));
+        return outcome;
     }
 
     PresentOutcome PresentImage(IDirect3DDevice9* device, IDirect3DSurface9*& backBuffer, bool late, bool generated, bool keep)
@@ -915,15 +926,11 @@ namespace
             if (FAILED(acquire) || !backBuffer)
             {
                 SAFE_RELEASE(backBuffer);
-                ReportWaitingFailure(generated, late, endScene, hr, beginScene, acquire);
-                return PresentOutcome::Failed;
+                return WaitingFailure(generated, late, endScene, hr, beginScene, acquire);
             }
         }
         if (FAILED(beginScene))
-        {
-            ReportWaitingFailure(generated, late, endScene, hr, beginScene);
-            return PresentOutcome::Failed;
-        }
+            return WaitingFailure(generated, late, endScene, hr, beginScene);
         if (expired) return PresentOutcome::Expired;
         if (!late && hr == D3DERR_INVALIDCALL)
         {
@@ -932,10 +939,7 @@ namespace
             return PresentOutcome::RetryAtEnd;
         }
         if (hr != D3D_OK)
-        {
-            ReportWaitingFailure(generated, late, endScene, hr, beginScene);
-            return PresentOutcome::Failed;
-        }
+            return WaitingFailure(generated, late, endScene, hr, beginScene);
 
         if (generated)
         {
@@ -961,6 +965,14 @@ namespace
         }
 
         const auto outcome = PresentImage(device, backBuffer, late, Pending.Generated(), keep);
+
+        if (outcome == PresentOutcome::DeviceLost)
+        {
+            // Drop borrowed references without submitting another copy or
+            // rebinding the lost swap chain. The game handles the reset.
+            targets.Discard();
+            return outcome;
+        }
 
         // A refused Present or a timeout still needs the original scene.
         const bool restored = !keep || (backBuffer && CopySurface(device, SavedRT, backBuffer));
@@ -1010,8 +1022,11 @@ namespace
 
         IDirect3DSurface9* backBuffer = nullptr;
         auto outcome = PresentOutcome::RetryAtEnd;
-        if (SUCCEEDED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) && backBuffer)
+        const auto acquire = device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer);
+        if (SUCCEEDED(acquire) && backBuffer)
             outcome = ShowWaiting(device, backBuffer, late);
+        else if (LostDuringPresentation(acquire))
+            outcome = WaitingFailure(Pending.Generated(), late, S_FALSE, S_FALSE, S_FALSE, acquire);
         else LogOnce(0, "The back buffer is not available");
         SAFE_RELEASE(backBuffer);
 
@@ -1028,8 +1043,10 @@ namespace
             // while the manual presentation path is failing.
             ResetPacing();
             FusionFix::bFrameGenerationPresenting = false;
+            if (outcome == PresentOutcome::DeviceLost)
+                ReleaseGpuTiming(true); // Do not issue an end query on a lost device.
             if (outcome != PresentOutcome::Expired)
-                retryTargetsAfter = GetTickCount64() + 2000;
+                targetRetry.Defer(GetTickCount64(),outcome);
         }
     }
 
@@ -1619,7 +1636,7 @@ namespace
                 shown = false;
                 if (!FillFrameBuffer(device, backBuffer, false, sharpen, HudLessRT, paperWhite))
                 {
-                    retryTargetsAfter = GetTickCount64() + 2000;
+                    targetRetry.Defer(GetTickCount64());
                     LogOnce(18, "Could not restore the rendered frame after a stalled interpolation");
                 }
             }
@@ -1663,20 +1680,17 @@ namespace
             Upscaler::ResetGenerationHistory();
             // Sharpening needs the same failed copy. Leave the rendered
             // image intact and stop preparing pairs during the retry delay.
-            retryTargetsAfter = GetTickCount64() + 2000;
+            targetRetry.Defer(GetTickCount64());
             LogOnce(3, "Frame generation back buffer copy unavailable, retrying in two seconds");
         }
         Profile(device, Upscaler::ProfilePart::FrameGeneration, false);
 
         backBuffer->Release();
     }
-}
 
-export namespace FrameGeneration
-{
     // Place checkpoints outside the entire exchange. No D3D9 commands
     // may intervene between input submission and the DXVK output copy.
-    void BeforeEvaluate()
+    void StartEvaluateTiming()
     {
         if (!bGpuRecording || bInPresent || GetCurrentThreadId() != RenderThread) return;
         auto& f = GpuFrames[GpuSlot];
@@ -1694,6 +1708,17 @@ export namespace FrameGeneration
         if (!Checkpoint(device, DrawsThisFrame)) return SuspendGpuTiming();
         f.presentAfterEvaluate = split && EvaluateInterval.ReachesRenderedWindow(fShowGeneratedAt, fDelay) &&
             Pending && !Pending.Generated() && GeneratedAt.QuadPart && !bRetryAtEnd;
+    }
+}
+
+export namespace FrameGeneration
+{
+    bool BeforeEvaluate()
+    {
+        StartEvaluateTiming();
+        // A draw or the split flip can fail after the host selected the
+        // inputs. Keep the SDK context but skip preparing an unusable pair.
+        return !WaitingForTargets() && !DeviceUnavailable();
     }
 
     void AfterEvaluate(bool success)
