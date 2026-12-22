@@ -526,8 +526,8 @@ public:
         ResolvePresent = 0;
         UpscalerFrame = 0;
         UpscaleTried = 0;
-        // Device reset can run on the main thread. Retire camera history and
-        // cached declarations together on the next render-thread scene.
+        // Device reset can run on the main thread. Retire camera history
+        // on the next render-thread scene.
         bSceneReset = true;
     }
 
@@ -923,7 +923,9 @@ public:
         }
     };
 
-    static inline std::unordered_map<IDirect3DVertexDeclaration9*, DeclInfo> DeclCache;
+    // Keep each declaration alive while its address identifies a layout.
+    // Reuse storage across captures, never a pointer from an unloaded mesh.
+    static inline std::vector<std::pair<IDirect3DVertexDeclaration9*, DeclInfo>> DeclCache;
     static inline std::unordered_map<void*, EntityRecord> EntitiesCurrent;
     static inline std::unordered_map<void*, EntityRecord> EntitiesPrevious;
     static inline std::vector<float> BonesCurrent;
@@ -1002,7 +1004,6 @@ public:
         const bool reset = bSceneReset.exchange(false);
         if (reset)
         {
-            DeclCache.clear();
             TemporalAA::CurrentCamera.Cut = TemporalAA::CurrentCamera.Valid;
             sceneIntervalMs = 16.6f;
         }
@@ -1035,6 +1036,8 @@ public:
     static void EndCaptureCleanup()
     {
         Captures.Clear();
+        for (auto& entry : DeclCache) entry.first->Release();
+        DeclCache.clear();
         PoseComparison = {};
         EntityStack.clear();
         SAFE_RELEASE(SceneDepthSurface);
@@ -1052,16 +1055,20 @@ public:
             EntityStack.pop_back();
     }
 
-    static const DeclInfo& GetDeclInfo(IDirect3DVertexDeclaration9* decl)
+    static DeclInfo GetDeclInfo(IDirect3DVertexDeclaration9* decl)
     {
-        auto it = DeclCache.find(decl);
-        if (it != DeclCache.end())
-            return it->second;
+        // Most neighbouring submeshes share a layout. Check the last hit first.
+        for (auto& entry : DeclCache)
+        {
+            if (entry.first != decl) continue;
+            if (&entry != &DeclCache.front()) std::swap(entry, DeclCache.front());
+            return DeclCache.front().second;
+        }
 
         DeclInfo info;
         D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH + 1]{};
-        UINT count = 0;
-        if (decl && decl->GetDeclaration(elements, &count) == S_OK)
+        UINT count = MAXD3DDECLLENGTH + 1;
+        if (decl && decl->GetDeclaration(elements, &count) == S_OK && count <= MAXD3DDECLLENGTH + 1)
         {
             for (UINT i = 0; i < count && elements[i].Stream != 0xFF; ++i)
             {
@@ -1075,11 +1082,12 @@ public:
                 if (elements[i].Usage == D3DDECLUSAGE_BLENDINDICES)
                     info.Skinned = true;
             }
-            return DeclCache.emplace(decl, info).first->second;
+            DeclCache.emplace_back(decl, info);
+            decl->AddRef();
+            return info;
         }
         // A transient query failure invalidates this capture only.
-        static const DeclInfo missing{};
-        return missing;
+        return {};
     }
 
     // Where a draw stands, to tell draws of one mesh apart: skinned, its first bone's offset from the entity (a car's
@@ -1218,7 +1226,7 @@ public:
         }
         IDirect3DVertexBuffer9* positionBuffer = nullptr;
         UINT positionOffset = 0, positionStride = 0;
-        const auto& declInfo = GetDeclInfo(decl);
+        const auto declInfo = GetDeclInfo(decl);
         const UINT slot = declInfo.PositionStream;
         DrawRecord draw;
         const bool readable = declInfo.Streams && declInfo.Streams <= MaxStreams && declInfo.PositionType != D3DDECLTYPE_UNUSED &&
