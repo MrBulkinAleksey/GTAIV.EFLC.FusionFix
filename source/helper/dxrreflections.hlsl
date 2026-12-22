@@ -600,12 +600,20 @@ float3 SkyRadiance(float3 dir, float sunVisibility = 1.0)
     return max(sky, 0.0);
 }
 
-float3 PaneSky(float3 dir)
+// Glass and mirrors share the captured exterior sky. Keep the optical
+// path's sun visibility when the capture ends near the horizon.
+float3 OpticalSky(float3 dir, float sunVisibility = 1.0)
 {
     float3 sky;
-    if (dir.z <= 0.12 || !EnvironmentSky(dir,sky)) return SkyRadiance(dir);
-    if (dir.z >= 0.28) return sky;
-    return lerp(SkyRadiance(dir),sky,smoothstep(0.12,0.28,dir.z));
+    [branch] if (dir.z > 0.12)
+    {
+        if (EnvironmentSky(dir,sky))
+        {
+            [branch] if (dir.z >= 0.28) return sky;
+            return lerp(SkyRadiance(dir,sunVisibility),sky,smoothstep(0.12,0.28,dir.z));
+        }
+    }
+    return SkyRadiance(dir,sunVisibility);
 }
 
 struct HitInfo
@@ -864,7 +872,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, uint2 size, out 
     // completely. The sky already includes air along the open segment.
     [branch] if (!solid && !debugView && emission.a > 0.0)
     {
-        const float3 sky = PaneSky(reflected.Direction);
+        const float3 sky = OpticalSky(reflected.Direction);
         const float outdoor = smoothstep(-0.2,0.0,reflected.Direction.z) * (1.0 - interiorFactor);
         light = lerp(min(sky,max(0.0,ambientColor * ambientScale)),sky,outdoor);
     }

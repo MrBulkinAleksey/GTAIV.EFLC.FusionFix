@@ -235,6 +235,8 @@ The colours refer to the main reflection buffer. Separately traced window reflec
 
 Use matching ASI and helper builds. Set `RayTracedEnvironment = 1` under `[REFLECTIONS]` to reuse the exterior paraboloid. The default is on. Set it to 0 for a comparison with the previous SSR and DXR path. The native map still supplies the sky on ray misses in both modes.
 
+Compare open sky in a planar mirror inset, a storefront and a refracted view. All three use the same captured sky when the helper receives a recent exterior map. Check the transition to the analytic horizon as the vertical direction cosine falls from 0.28 to 0.12. The inset uses one sky colour for distant geometry, emitters and the background. Move past a roofline and check that opaque silhouettes never enter the sky colour. The helper gathers the four signed depths at mip zero before sampling the filtered colour. A sky visibility check without shading only needs the depth gather.
+
 Capture a roofline against bright sky and inspect the alpha of the 256×256 environment transfer. With a 512×512 or 1024×1024 native map each bilinear colour footprint must have four sky depths to produce −1. A mix of sky and geometry, or a spread over 4% in radial distance, produces zero. The helper then skips map reuse for surface hits and uses the analytic sky behind particles. A 256×256 or 768×768 map aligns source and destination centres and needs only one depth read. Compare the reflected silhouette as the car moves past the building.
 
 Run `python3 tools/dxr_editor.py view sources` or set `RayTracingDebugView = 6`. Use `view off` to return to normal rendering. The colours blend at boundaries as the SSR and DXR confidence changes.

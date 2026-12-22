@@ -143,7 +143,7 @@ float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
     float3 transmission = 1.0;
     if (!(qualityFlags & DisableLayeredGlass) && budgetPressure < 0.35)
         transmission = PaneTransmission(bounce,solid ? hit.t : bounce.TMax);
-    if (!solid) return transmission*PaneSky(bounce.Direction);
+    if (!solid) return transmission*OpticalSky(bounce.Direction);
     float confidence;
     return transmission * ShadeHit(hit, bounce.Origin + hit.t * bounce.Direction, eye, -bounce.Direction,
                     0.002, false, confidence, 1.0, true);
@@ -243,7 +243,7 @@ bool ProbeInset(bool mirrorTile, float3 direction, float reach, out RayDesc ray,
 float4 InsetHaze(RayDesc ray)
 {
     float skyWeight = smoothstep(0.0,0.16,ray.Direction.z);
-    float3 sky = SkyRadiance(ray.Direction,skyWeight);
+    float3 sky = OpticalSky(ray.Direction,skyWeight);
     float3 enclosed = min(sky,max(0.0,ambientColor*ambientScale));
     float opacity = 0.0;
     if (HasSegmentFog(ray.TMax))
@@ -319,7 +319,9 @@ bool OpticalPrimary(uint2 pixel, bool mirrorTile, float3 direction, inout float 
             if (haze.a >= 0.0)
                 background = lerp(haze.rgb,background,InsetVisibility(distanceHit,ray.TMax,haze.a,false));
         }
-        else background = haze.a >= 0.0 ? haze.rgb : SkyRadiance(ray.Direction);
+        // InsetHaze already sampled this direction for the distance fade.
+        else if (haze.a >= 0.0) background = haze.rgb;
+        else background = OpticalSky(ray.Direction);
     }
     float3 backgroundTint;
     const float3 foreground = PaneForeground(ray,distanceHit,mask,background,emission,source,tag,0.0,backgroundTint);
@@ -777,7 +779,7 @@ void FinishReflection(ReflectionJob job)
             sharp = sharp*through + max(0.0,foregroundEmission);
             if (pane.t > 0.0 && pane.t < PaneBounceLimit && pane.weight > PaneBounceMin)
             {
-                if (hitDist < 0.0) radiance = PaneSky(ray.Direction);
+                if (hitDist < 0.0) radiance = OpticalSky(ray.Direction);
                 float visibility = emissionDistance > 0.0 && emissionDistance < pane.t ? emission.a : 1.0;
                 const float weight = visibility * pane.weight * (1.0 - smoothstep(3.0, PaneBounceLimit, pane.t));
                 // Keep the transmitted sky and its depth guide even where
