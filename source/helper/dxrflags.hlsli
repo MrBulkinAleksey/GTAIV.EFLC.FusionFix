@@ -382,6 +382,27 @@ DXR_SHARED bool RankedLampVisible(float score)
     return score > 0.002f;
 }
 
+// Keep the current, unoccluded lamp power separate from its sampling
+// weight. History proposals include a normalization and a sample count.
+struct FogReservoir
+{
+    DXR_UINT id;
+    float power;
+    float sum;
+    DXR_UINT samples;
+};
+
+DXR_SHARED FogReservoir OfferFogLight(FogReservoir r, DXR_UINT candidate, float power, float weight, float draw)
+{
+    r.sum += weight;
+    if (draw * r.sum < weight)
+    {
+        r.id = candidate;
+        r.power = power;
+    }
+    return r;
+}
+
 // Selection probability is peak * attenuation / total. The attenuation
 // cancels, leaving the selected colour scaled to the eligible total.
 DXR_SHARED float SampledLampScale(float total, float peak)

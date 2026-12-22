@@ -6546,6 +6546,23 @@ TEST(scene_fog_preserves_an_explicit_zero_boost_and_fully_attenuated_background)
     }
 }
 
+TEST(scene_fog_keeps_selected_power_separate_from_reservoir_weight)
+{
+    using namespace DxrReflections;
+    FogReservoir r{};
+    r = OfferFogLight(r,0u,2.f,2.f,0.99f);
+    CHECK(r.id == 0u && r.power == 2.f && r.sum == 2.f);
+    r.samples = 1u;
+    // A temporal candidate wins with a normalized weight unlike its power.
+    r = OfferFogLight(r,255u,0.5f,6.f,0.5f);
+    CHECK(r.id == 255u && r.power == 0.5f && r.sum == 8.f && r.samples == 1u);
+    // The spatial tap can offer the same lamp with another normalization.
+    r = OfferFogLight(r,255u,r.power,4.f,0.f);
+    CHECK(r.id == 255u && r.power == 0.5f && r.sum == 12.f);
+    r = OfferFogLight(r,1u,3.f,3.f,0.75f);
+    CHECK(r.id == 255u && r.power == 0.5f && r.sum == 15.f);
+}
+
 TEST(scene_fog_expires_replaced_lamps_but_keeps_reordered_and_sign_only_cells)
 {
     using namespace DxrReflections;

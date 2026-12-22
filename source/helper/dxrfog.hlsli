@@ -273,34 +273,27 @@ float3 FogLampPower(LocalLight lamp, float3 p, out FogApertures pair)
     return 0.5*(pair.firstPower + pair.secondPower);
 }
 
-struct FogReservoir
-{
-    uint id;
-    float sum;
-    uint samples;
-};
-
-void OfferFogLight(inout FogReservoir r, uint candidate, float weight, inout uint seed)
-{
-    r.sum += weight;
-    if (Random(seed) * r.sum < weight) r.id = candidate;
-}
-
 void MergeFogLight(inout FogReservoir r, uint2 old, uint id, float3 p, float fresh, inout uint seed)
 {
     if (id >= lightCount) return;
     uint count = min(FogSampleCount(old.x),4u);
     LocalLight lamp = lights[id];
     if (uint(lamp.pad.y) != (old.x >> 16u) || (lamp.flags & (LightFlagEmergency | LightFlagFill))) return;
-    FogApertures pair;
-    float power = RadiancePeak(FogLampPower(lamp,p,pair));
+    // Both history taps are evaluated at p. The selected lamp already
+    // passed the same cone, range and split-aperture tests here.
+    float power = r.power;
+    [branch] if (id != r.id)
+    {
+        FogApertures pair;
+        power = RadiancePeak(FogLampPower(lamp,p,pair));
+    }
     // Apply the fresh cutoff at the destination before a previous cell's
     // normalization can amplify a lamp outside the current proposal set.
     if (!RankedLampVisible(power)) return;
     float weight = power * f16tof32(old.y);
     if (weight <= 0.0 || !isfinite(weight)) return;
     CountEvent(49);
-    OfferFogLight(r,id,min(weight,2.0*fresh)*float(count),seed);
+    r = OfferFogLight(r,id,power,min(weight,2.0*fresh)*float(count),Random(seed));
     r.samples += count;
 }
 
@@ -351,7 +344,7 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
         {
             if (power > RadiancePeak(flash)) { flash = c; flashDelta = pair.delta; }
         }
-        else OfferFogLight(r,i,power,seed);
+        else r = OfferFogLight(r,i,power,power,Random(seed));
     }
     float3 result = 0.0;
     if (r.sum > 0.0)
@@ -390,7 +383,7 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
         LocalLight lamp = lights[r.id];
         FogApertures pair;
         float3 c = FogLampPower(lamp,p,pair);
-        float w = min(65504.0,r.sum / (float(r.samples) * max(1e-6,RadiancePeak(c))));
+        float w = min(65504.0,r.sum / (float(r.samples) * max(1e-6,r.power)));
         float3 direction = pair.delta;
         if (pair.split)
         {
