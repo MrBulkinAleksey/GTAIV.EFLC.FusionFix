@@ -2402,6 +2402,7 @@ namespace
             flags = shared.Flags;
             preparation = {};
             generationStats = {};
+            hitches = {};
             untilGenerate = {};
             untilPresent = {};
             pairStart = preparedAt = 0;
@@ -2718,14 +2719,16 @@ namespace
 
             // A wait for scene uploads or the Evaluate allocator is already
             // ageing this pair. Keep the later Prepare time for diagnostics.
-            pairStart = shared.HudLess ? FrameQpc() : 0;
+            const auto evaluateStart = FrameQpc();
+            pairStart = shared.HudLess ? evaluateStart : 0;
             shared.Progress = Protocol::EvaluateStage::Scene;
-            const auto evaluateStart = GetTickCount64();
+            uint32_t sceneFrame = 0;
             if (!rayTracingFailed && (flags & Protocol::ConfigureFlags::RayTracingScene))
             {
                 if (auto* packet = gameScene.Acquire(shared.GameProcessId))
                 {
                     const bool newEpoch = capturedEpoch != packet->Frame.SceneEpoch;
+                    sceneFrame = packet->Frame.FrameIndex;
                     if (newEpoch) shared.Progress = Protocol::EvaluateStage::SceneReset;
                     // Keep Scene::Build on the direct queue so it never contends with async fog
                     // on device.compute.queue or races with single-buffered scene upload heaps.
@@ -2783,7 +2786,7 @@ namespace
             const bool logDxrEvaluate = logFirstDxrEvaluate && dxrFrame;
             if (logDxrEvaluate) Log("DXR first scene ready for frame %llu, recording inputs", frame.frameId);
             shared.Progress = Protocol::EvaluateStage::BeginFrame;
-            const auto beginFrameStart = GetTickCount64();
+            const auto beginFrameStart = FrameQpc();
             const bool native = backend == Protocol::Backend::Native;
             const bool sideOutputs = native && shared.NativeSideOutputs;
             RenderScene::DX12::Result rendered;
@@ -2799,7 +2802,7 @@ namespace
             const UINT evaluateSlot = device.direct.frame;
             device.Stamp(cmd);
             shared.Progress = Protocol::EvaluateStage::Lighting;
-            const auto reflectionsStart = GetTickCount64();
+            const auto reflectionsStart = FrameQpc();
             // Specular stays readable through reflection motion refinement.
             // PrepareInputs keeps any allocated transparency SRV bound between frames.
             // Async fog can replace cmd between these two transitions.
@@ -2869,7 +2872,7 @@ namespace
             // handoff alive through the SDK while the original list exists.
             const bool pendingScreen = screenSubmission.packet && screenSubmission.serial;
             shared.Progress = pendingScreen ? Protocol::EvaluateStage::BackendWithScreen : Protocol::EvaluateStage::Backend;
-            const auto upscalerStart = GetTickCount64();
+            const auto upscalerStart = FrameQpc();
             bool evaluated = true;
             if (!native)
                 evaluated = backend == Protocol::Backend::DLSS ?
@@ -2961,7 +2964,7 @@ namespace
                 Log("DXR first Evaluate: backend result %d, %s", int(evaluated), cmd ? "submitting frame" : "discarded frame");
             shared.Progress = pendingScreen && evaluated ?
                 Protocol::EvaluateStage::SubmitWithScreen : Protocol::EvaluateStage::Submit;
-            const auto submitStart = GetTickCount64();
+            const auto submitStart = FrameQpc();
             // A CPU client copies only successful results. GPU clients
             // always need their fence advanced, including on SDK failure.
             if (!device.cpuSync)
@@ -3007,16 +3010,30 @@ namespace
             }
             shared.Progress = dxrStartup != DxrStartup::Ready && shared.DXRAvailable
                 ? Protocol::EvaluateStage::FinishWithoutScene : Protocol::EvaluateStage::Finish;
-            const auto end = GetTickCount64();
-            static ULONGLONG nextSlowLog = 0;
-            if (logDxrEvaluate || (end - evaluateStart >= 50 && end >= nextSlowLog))
+            const auto end = FrameQpc();
+            const auto frequency = Win32FrameClock::Frequency();
+            const bool slow = hitches.Record(frame.frameId,sceneFrame,frequency,
+                {evaluateStart,beginFrameStart,reflectionsStart,upscalerStart,submitStart,end});
+            static int64_t nextSlowLog = 0;
+            if (logDxrEvaluate || (slow && end >= nextSlowLog))
             {
                 if (logDxrEvaluate) logFirstDxrEvaluate = false;
-                else nextSlowLog = end + 1000;
-                Log("%s Evaluate frame %llu: %llu ms total (scene %llu, begin frame %llu, reflections %llu, upscaler %llu, submit%s %llu)",
-                    logDxrEvaluate ? "DXR first" : "Slow", frame.frameId, end - evaluateStart, beginFrameStart - evaluateStart, reflectionsStart - beginFrameStart,
-                    upscalerStart - reflectionsStart, submitStart - upscalerStart, device.cpuSync ? " and wait" : "", end - submitStart);
+                else nextSlowLog = end + frequency;
+                const double ms = 1000.0/frequency;
+                Log("%s Evaluate frame %llu: %.2f ms total (scene %.2f, begin frame %.2f, reflections %.2f, upscaler %.2f, submit%s %.2f), scene frame %u",
+                    logDxrEvaluate ? "DXR first" : "Slow", frame.frameId, (end-evaluateStart)*ms, (beginFrameStart-evaluateStart)*ms,
+                    (reflectionsStart-beginFrameStart)*ms, (upscalerStart-reflectionsStart)*ms, (submitStart-upscalerStart)*ms,
+                    device.cpuSync ? " and wait" : "", (end-submitStart)*ms,sceneFrame);
                 if (dxrFrame && dxrStartup != DxrStartup::Ready) device.ReportVideoMemory();
+            }
+            if (hitches.samples >= 300)
+            {
+                const auto& n = hitches.longest;
+                Log("Evaluate CPU over %u frames: >=50 ms %u, >=100 ms %u, longest stage in slow frames "
+                    "(scene %u, begin frame %u, reflections %u, upscaler %u, submit %u), slow peak %.2f ms frame %llu scene frame %u",
+                    hitches.samples,hitches.slow,hitches.severe,n[0],n[1],n[2],n[3],n[4],
+                    Win32FrameClock::Milliseconds(hitches.peakTicks),hitches.peakFrame,hitches.peakScene);
+                hitches = {};
             }
             // Release() clears Failed(). Retire a failed DXR pass even if the upscaler also failed.
             if (runDxr && rendered.failed)
@@ -3033,6 +3050,7 @@ namespace
         }
 
         CpuInterval untilGenerate, untilPresent;
+        RenderScene::EvaluateHitches hitches;
         int64_t pairStart = 0, preparedAt = 0;
         RenderScene::FramePreparation preparation;
 

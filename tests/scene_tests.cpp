@@ -1217,6 +1217,19 @@ TEST(frame_generation_restarts_after_a_skipped_or_failed_pair)
     CHECK(frame.reset);
 }
 
+TEST(evaluate_hitches_include_consecutive_slow_frames_and_preserve_the_peak_scene)
+{
+    RS::EvaluateHitches h;
+    CHECK(!h.Record(1,11,1000,{0,20,25,30,40,49}));
+    CHECK(h.Record(2,12,1000,{50,80,81,82,84,100}));
+    CHECK(h.Record(3,13,1000,{100,105,110,115,130,200}));
+    CHECK(h.Record(4,14,1000,{200,205,206,270,271,275}));
+    CHECK(!h.Record(5,15,1000,{275,320,301,325,330,375}));
+    CHECK(h.samples == 4 && h.slow == 3 && h.severe == 1);
+    CHECK(h.longest[0] == 1 && h.longest[2] == 1 && h.longest[4] == 1);
+    CHECK(h.peakFrame == 3 && h.peakScene == 13 && h.peakTicks == 100);
+}
+
 TEST(evaluate_timestamps_keep_input_refinement_separate_from_sdk_prepare)
 {
     using RS::EvaluateStages;

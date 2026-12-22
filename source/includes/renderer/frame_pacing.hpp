@@ -574,6 +574,39 @@ namespace RenderScene
         constexpr double MeanPressure() const { return samples ? pressureSum / samples : 0.; }
     };
 
+    // Attribute each long CPU interval once, even when individual frame
+    // logs are rate limited. These spans include waits and can overlap GPU
+    // work. They must not be added to GPU pass timings.
+    struct EvaluateHitches
+    {
+        uint32_t samples = 0, slow = 0, severe = 0;
+        std::array<uint32_t,5> longest{};
+        int64_t peakTicks = 0;
+        uint64_t peakFrame = 0;
+        uint32_t peakScene = 0;
+
+        bool Record(uint64_t frame, uint32_t scene, int64_t frequency, const std::array<int64_t,6>& times)
+        {
+            if (frequency <= 0 || !std::is_sorted(times.begin(),times.end())) return false;
+            ++samples;
+            const auto elapsed = times.back()-times.front();
+            if (elapsed < (frequency+19)/20) return false;
+            ++slow;
+            severe += elapsed >= (frequency+9)/10;
+            size_t stage = 0;
+            for (size_t i = 1; i < longest.size(); ++i)
+                if (times[i+1]-times[i] > times[stage+1]-times[stage]) stage = i;
+            ++longest[stage];
+            if (elapsed > peakTicks)
+            {
+                peakTicks = elapsed;
+                peakFrame = frame;
+                peakScene = scene;
+            }
+            return true;
+        }
+    };
+
     // Evaluate timestamps end after upscale or optional generation Prepare.
     // The diagnostic end marker is outside this count. The two optional
     // markers split input refinement and shadow motion independently.
