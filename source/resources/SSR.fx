@@ -870,10 +870,11 @@ float DryReflectionWeight(float gloss)
 // fGlossCutoff: the game keeps the gloss it has dry and only strengthens its own sky reflection
 // in the rain. wetOnly is how much of the weight comes from that alone, for SSR_PS to brighten.
 float SSRSurfaceWeight(float2 uv, out float wetOnly, out float rawDepth, out float gloss,
-    bool testOnly, bool allowFinish)
+    bool testOnly, bool allowFinish, out float finishGloss)
 {
     wetOnly = 0.0;
     gloss = 0.0;
+    finishGloss = 0.0;
     rawDepth = tex2Dlod(DepthTex, float4(uv, 0, 0)).r;
     if (rawDepth >= 0.9999)
         return 0.0; // sky
@@ -907,11 +908,10 @@ float SSRSurfaceWeight(float2 uv, out float wetOnly, out float rawDepth, out flo
         // A vertical coating and upward film cannot occupy the same pixel.
         [branch] if (finish && abs(z) < 0.15)
         {
-            if (tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r < 0.5 / 255.0)
-            {
-                gloss = bound;
-                return testOnly ? 1.0 : DryReflectionWeight(gloss);
-            }
+            // Defer the ID test. The resolve also needs this material
+            // for vehicle radiance and cloud ownership.
+            finishGloss = bound;
+            return weight;
         }
         if (testOnly) return maxWet > 0.0 && z > 0.75 ? 1.0 : 0.0;
         float wet = maxWet * smoothstep(0.75, 0.9, z);
@@ -921,10 +921,19 @@ float SSRSurfaceWeight(float2 uv, out float wetOnly, out float rawDepth, out flo
     return weight;
 }
 
-float SSRSurfaceWeight(float2 uv)
+bool SSRReceiver(float2 uv, out float rawDepth, bool allowFinish)
 {
-    float wetOnly, rawDepth, gloss;
-    return SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss, true, true);
+    float wetOnly, gloss, finishGloss;
+    if (SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss, true, allowFinish, finishGloss) > 0.0) return true;
+    [branch] if (finishGloss > 0.0)
+        return tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r < 0.5 / 255.0;
+    return false;
+}
+
+bool SSRReceiver(float2 uv)
+{
+    float rawDepth;
+    return SSRReceiver(uv, rawDepth, true);
 }
 
 // A reflection for rays hidden behind something well nearer the camera than the reflecting
@@ -1170,8 +1179,8 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
     float material = floor(tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r * 255.0 + 0.5);
     if (fmod(material, 8.0) != 2.0) return 0.0;
-    float wetOnly, rawDepth, gloss;
-    if (SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss, true, false) <= 0.0) return 0.0;
+    float rawDepth;
+    if (!SSRReceiver(uv, rawDepth, false)) return 0.0;
     float3 C = ReconstructViewPos(vPos, DecodeDepth(rawDepth));
     float dist = length(C);
     if (dist >= 35.0) return 0.0;
@@ -1310,9 +1319,9 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     return float4(clamp(colour.rgb / max(colour.a,0.001),0.0,HISTORY_CLAMP), bestT);
 }
 
-// What SSRTrace_PS writes into both its targets where SSRSurfaceWeight is 0: the passes after it
-// tell those pixels by one read of its target instead of the depth, specular and, in the rain,
-// normal reads of SSRSurfaceWeight each. Both targets are half float, so it stays negative.
+// SSRTrace_PS marks pixels rejected by SSRReceiver in both targets.
+// Later passes can skip the depth, specular and normal tests with one
+// read. Both targets are half float, so the marker stays negative.
 static const float4 kNoSurface = -1.0;
 // A replay sees the pane from the camera. Keep its RGB as a fallback,
 // but leave the paint pixel available for a ray from the actual receiver.
@@ -1327,8 +1336,8 @@ bool NoSurface(float4 trace)
 TraceOutput SSRTrace_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
 {
     TraceOutput o = (TraceOutput)0;
-    float wetOnly, rawDepth, gloss;
-    if (SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss, true, true) <= 0.0)
+    float rawDepth;
+    if (!SSRReceiver(uv, rawDepth, true))
     {
         o.colour = kNoSurface;
         o.distance = kNoSurface;
@@ -1564,7 +1573,7 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss, float surfaceWeigh
 }
 
 // The reflection from SSRTrace_PS's hit in SSRResultTex, DXR reflections in RayReflectionsTex
-// (SSR first, DXR fills misses), or SSRFallback_PS's guess in SSRFallbackTex (premultiplied).
+// (SSR first, DXR fills misses), or SSRFallback_PS's straight colour and weight in SSRFallbackTex.
 float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
     float4 hit = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
@@ -1574,8 +1583,22 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         return 0.0;
     if (fDebugMode > 2.5 && fDebugMode < 3.5)
         return hit;
-    float wetOnly, rawDepth, gloss;
-    float surfaceWeight = SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss, false, true);
+    float wetOnly, rawDepth, gloss, finishGloss;
+    float surfaceWeight = SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss, false, true, finishGloss);
+    // Test the facade and vehicle against one material sample. Even a
+    // matte pixel may gain a reflection through the vertical finish.
+    bool vehicle = false;
+    bool needVehicle = fVehicleScale != 1.0 || vec2RayCloudBrightness.x != vec2RayCloudBrightness.y;
+    [branch] if (finishGloss > 0.0 || (surfaceWeight > 0.0 && needVehicle))
+    {
+        float id = floor(tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r * 255.0 + 0.5);
+        vehicle = frac(id * 0.125) == 0.25;
+        if (finishGloss > 0.0 && id == 0.0)
+        {
+            gloss = finishGloss;
+            surfaceWeight = DryReflectionWeight(gloss);
+        }
+    }
     [branch]
     if (surfaceWeight <= 0.0)
         return 0.0;
@@ -1585,16 +1608,6 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     [branch]
     if (wetReflectionScale.z > 0.0)
         mask = tex2Dlod(WetMaskTex, float4(uv, 0, 0)).rg;
-
-    // Share the material read with the vehicle radiance conversion. When
-    // paint already reflects the cloudy exterior map, keep the DXR sky
-    // transparent, including the clear fraction of translucent clouds.
-    bool vehicle = false;
-    [branch] if (fVehicleScale != 1.0 || vec2RayCloudBrightness.x != vec2RayCloudBrightness.y)
-    {
-        float id = floor(tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r * 255.0 + 0.5);
-        vehicle = frac(id * 0.125) == 0.25;
-    }
 
     // Match ReceiverMask in dxrflags.hlsli. Keep screen fill available
     // wherever the helper could not confirm a receiver.
@@ -1816,7 +1829,7 @@ float4 SSRDebug_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     {
         if (sky)
             return float4(0.0, 0.0, 0.0, 1.0);
-        if (SSRSurfaceWeight(uv) <= 0.0)
+        if (!SSRReceiver(uv))
             return float4(0.0, 0.0, 0.25, 1.0);
         if (ssr.a <= 0.0)
             return float4(0.6, 0.0, 0.0, 1.0);
@@ -1840,7 +1853,7 @@ float4 SSRDebug_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     {
         if (sky)
             return float4(0.0, 0.0, 0.0, 1.0);
-        if (SSRSurfaceWeight(uv) <= 0.0)
+        if (!SSRReceiver(uv))
             return float4(0.12, 0.12, 0.12, 1.0);
         if (ssr.a <= 0.0)
             return float4(0.0, 0.0, 0.0, 1.0);
