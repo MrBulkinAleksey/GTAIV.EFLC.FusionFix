@@ -845,14 +845,16 @@ namespace DxrReflections
                         travel < 1.f && alignment > 0.995f ? 2u : 1u;
                 // The depth guide is local, but only the host knows whether
                 // the colour target still contains the matching frame.
-                if (storeGlass && previousGlass && stableLighting && (cb.flags & F::HistoryValid) && !resetCache)
+                // A roughness change only invalidates the pane prefilter.
+                cb.glassRoughness = frame->GlassRoughness;
+                if (storeGlass && previousGlass && cb.glassRoughness == lastGlassRoughness &&
+                    stableLighting && (cb.flags & F::HistoryValid) && !resetCache)
                     cb.flags |= ReuseGlass;
                 if (!inputs.ssr)
                     cb.flags &= ~Protocol::ReflectionFlags::HasSsrMask;
                 cb.storefrontRange = Protocol::StorefrontRange;
                 cb.nightEmission = frame->NightEmission;
                 cb.emissionBandCount = (std::min)(frame->EmissionBandCount,Protocol::MaxEmissionBands);
-                cb.glassRoughness = frame->GlassRoughness;
                 // Conservative XY bounds. The shader still tests the exact sphere and spot cone.
                 for (int axis = 0; axis < 2; ++axis)
                     cb.gridOrigin[axis] = std::floor(cb.eyePosition[axis] / 24.0f) * 24.0f - 192.0f;
@@ -1590,6 +1592,7 @@ namespace DxrReflections
                 if (probeReady) probes.Swap(nextProbes);
                 finishFog();
                 previousGlass = storeGlass;
+                lastGlassRoughness = cb.glassRoughness;
                 wroteReflection = reflections;
                 wroteMotion = reflections && (cb.flags & F::EnhancedInputs);
                 parity ^= 1u;
@@ -1861,6 +1864,7 @@ namespace DxrReflections
         uint32_t unavailable = 0;
         ComPtr<ID3D12Resource> glassHitDistance;
         bool wroteMotion = false, previousGlass = false;
+        float lastGlassRoughness = 0.f;
         uint32_t parity = 0;
         uint32_t sceneEpoch = 0;
         bool initialized = false;

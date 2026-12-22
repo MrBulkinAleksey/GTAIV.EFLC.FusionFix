@@ -146,22 +146,44 @@ namespace DxrReflections
     {
         namespace F = RenderScene::ReflectionFlags;
         uint32_t key = quality * 0x9e3779b9u;
-        auto mix = [&](uint32_t value) { key = RenderScene::MixSceneWord(key,value); };
-        mix(flags & (F::Probes | F::Emissive | F::HasGlassSceneColor));
-        mix(QuantizeLighting(frame.SunIntensity));
-        mix(QuantizeLighting(frame.AmbientScale));
+        key = RenderScene::MixSceneWord(key,flags & (F::Probes | F::Emissive | F::HasGlassSceneColor));
+        const auto mix = [&](float value) { key = RenderScene::MixSceneWord(key,QuantizeLighting(value)); };
+        mix(frame.SunIntensity);
+        mix(frame.AmbientScale);
         for (int i = 0; i < 3; ++i)
         {
-            mix(QuantizeLighting(frame.SunDirection[i]));
-            mix(QuantizeLighting(frame.SunColor[i]));
-            mix(QuantizeLighting(frame.AmbientColor[i]));
-            mix(QuantizeLighting(frame.Fx.AmbientWeights()[i]));
-            mix(QuantizeLighting(frame.SkyHorizonColor[i]));
-            mix(QuantizeLighting(frame.SkyZenithColor[i]));
+            mix(frame.SunDirection[i]);
+            mix(frame.SunColor[i]);
+            mix(frame.AmbientColor[i]);
+            mix(frame.Fx.AmbientWeights()[i]);
+            mix(frame.SkyHorizonColor[i]);
+            mix(frame.SkyZenithColor[i]);
         }
-        mix(QuantizeLighting(frame.Wetness));
-        mix(QuantizeLighting(frame.NightEmission));
-        mix(QuantizeLighting(std::clamp(frame.InteriorFactor,0.f,1.f)));
+        mix(frame.Wetness);
+        mix(frame.NightEmission);
+        mix(std::clamp(frame.InteriorFactor,0.f,1.f));
+        // The ambient average cannot distinguish opposite changes to the
+        // two hemisphere terms used by RebuiltLight on world and paint hits.
+        const auto& paint = frame.Fx.Paint;
+        if (!(paint.Valid > 0.f)) return key;
+        key = RenderScene::MixSceneWord(key,1u);
+        for (int i = 0; i < 3; ++i)
+        {
+            mix(paint.Ambient[i]);
+            mix(paint.Hemisphere[i]);
+        }
+        if (!(frame.SunIntensity > 0.f)) return key;
+        mix(paint.DiffuseScale);
+        mix(paint.DiffuseBias);
+        mix(paint.SpecularScale);
+        if (paint.SpecularScale > 0.f && paint.SunGGX > 0.f)
+        {
+            mix(paint.SunGGX);
+            mix(paint.Gain);
+            mix(paint.Fresnel);
+            mix(paint.StretchSquared);
+            mix(paint.Peak);
+        }
         return key;
     }
 

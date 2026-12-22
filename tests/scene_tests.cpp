@@ -5797,6 +5797,38 @@ TEST(scene_lighting_epoch_tracks_sky_interior_and_effective_inputs)
     CHECK(LightingEpoch(*frame,F::DiffuseGI,1u) != initial);
 }
 
+TEST(scene_lighting_epoch_tracks_active_reflection_hemisphere_and_sun_terms)
+{
+    auto frame = std::make_unique<RS::FrameData>();
+    auto& paint = frame->Fx.Paint;
+    const auto epoch = [&] { return DxrReflections::LightingEpoch(*frame,RS::ReflectionFlags::Reflections,0u); };
+    const auto fallback = epoch();
+    paint.Ambient[0] = 0.25f;
+    CHECK(epoch() == fallback);
+    paint.Valid = 1.f;
+    const auto native = epoch();
+    CHECK(native != fallback);
+    // Same blended ambient at 15% hemisphere weight, different light on a wall.
+    paint.Ambient[0] -= 0.075f;
+    paint.Hemisphere[0] += 0.5f;
+    CHECK(epoch() != native);
+    const auto night = epoch();
+    paint.DiffuseScale = paint.SpecularScale = 1.f;
+    CHECK(epoch() == night);
+    frame->SunIntensity = 1.f;
+    const auto daylight = epoch();
+    paint.DiffuseBias = -1.f / 3.f;
+    CHECK(epoch() != daylight);
+    const auto legacy = epoch();
+    paint.Gain = 0.5f;
+    CHECK(epoch() == legacy);
+    paint.SunGGX = 1.f;
+    const auto ggx = epoch();
+    CHECK(ggx != legacy);
+    paint.Gain = 0.75f;
+    CHECK(epoch() != ggx);
+}
+
 TEST(scene_lighting_keys_distinguish_half_turns_and_preserve_motion_quantization)
 {
     using namespace DxrReflections;
