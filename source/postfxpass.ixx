@@ -589,10 +589,10 @@ namespace PostFxPass
 
     // Where the passes of SSR.fx read their noise this frame: moved on every frame while they accumulate, so the
     // accumulation averages it out, else the same every frame.
-    export void SetNoiseOffset(ID3DXEffect* effect, bool accumulating)
+    export bool SetNoiseOffset(ID3DXEffect* effect, bool accumulating)
     {
         auto offset = accumulating ? FrameHistory::NoiseOffset() : std::array<float, 2>{};
-        effect->SetFloatArray(PostFxResources.SSREffectHandles.vec2NoiseOffset, offset.data(), 2);
+        return SUCCEEDED(effect->SetFloatArray(PostFxResources.SSREffectHandles.vec2NoiseOffset, offset.data(), 2));
     }
 
     // The accumulation passes of SSR.fx follow temporal AA's motion vectors, when it drew them this frame and there is
@@ -664,10 +664,11 @@ namespace PostFxPass
 
     // fNearPlane and fLogDepthRange, for linear depth from the depth buffer.
     export template <typename Handles>
-    void SetDepthRange(ID3DXEffect* effect, const Handles& h, float nearClip, float farClip)
+    bool SetDepthRange(ID3DXEffect* effect, const Handles& h, float nearClip, float farClip)
     {
-        effect->SetFloat(h.fNearPlane, nearClip);
-        effect->SetFloat(h.fLogDepthRange, FrameHistory::LogDepthRange(nearClip, farClip));
+        const HRESULT nearResult = effect->SetFloat(h.fNearPlane, nearClip);
+        const HRESULT range = effect->SetFloat(h.fLogDepthRange, FrameHistory::LogDepthRange(nearClip, farClip));
+        return SUCCEEDED(nearResult) && SUCCEEDED(range);
     }
 
     // The fog pass replaces this depth partway through the frame. Only
@@ -694,6 +695,28 @@ namespace PostFxPass
         for (int row = 0; row < 3; ++row)
             rows[row] = D3DXVECTOR4(viewInv.m[row][0] * axisSign[row], viewInv.m[row][1] * axisSign[row],
                                     viewInv.m[row][2] * axisSign[row], 0.0f);
+    }
+
+    // Both marches use these effect parameters. The paired path always
+    // uses the same half-size grid and temporal noise for both effects.
+    export bool BindLightingMarch(const rage::grcViewport* vp, IDirect3DTexture9* depth, float width, float height,
+                                  bool temporal, D3DXVECTOR4 (&toView)[3])
+    {
+        const auto& R = PostFxResources;
+        const auto& h = R.SSREffectHandles;
+        auto* effect = R.SSREffect;
+        const auto& proj = *(const D3DMATRIX*)vp->mProjectionMatrix;
+        WorldToViewRows(vp, toView);
+        auto* normal = R.mNormalRT ? R.mNormalRT->mD3DTexture : nullptr;
+        auto* specular = R.mSpecularRT ? R.mSpecularRT->mD3DTexture : nullptr;
+        return SetTargetSize(effect, h, proj, width, height) &&
+               SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip) &&
+               SetNoiseOffset(effect, temporal) &&
+               SUCCEEDED(effect->SetTexture(h.DepthTex2D, depth)) &&
+               SUCCEEDED(effect->SetTexture(h.NormalTex2D, normal)) &&
+               SUCCEEDED(effect->SetTexture(h.SpecularTex2D, specular)) &&
+               SUCCEEDED(effect->SetFloat(h.fUseGBufferNormals, normal && R.bSSRGBufferNormals ? 1.f : 0.f)) &&
+               SUCCEEDED(effect->SetVectorArray(h.vec4WaterToView, toView, 3));
     }
 
     // SSR.fx reconstructs with reversed X (and Z for a right-handed view).

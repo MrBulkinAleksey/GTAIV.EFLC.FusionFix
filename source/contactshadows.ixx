@@ -211,32 +211,21 @@ export void RenderContactShadows(ScreenLightingPass& lighting, bool fuse)
     }
     const auto grid = plan.size[Layout::Raw];
     const float passWidth = float(grid.width), passHeight = float(grid.height);
-    const D3DMATRIX proj = *(D3DMATRIX*)vp->mProjectionMatrix;
+    const bool temporal = work.HasHistoryPair();
     D3DXVECTOR4 toView[3];
-    WorldToViewRows(vp, toView);
+    if (!BindLightingMarch(vp, depth, passWidth, passHeight, temporal, toView)) return;
     D3DXVECTOR4 sun(0.0f, 0.0f, 0.0f, 1.0f);
     for (int row = 0; row < 3; ++row)
         (&sun.x)[row] = -(toView[row].x * light[0] + toView[row].y * light[1] + toView[row].z * light[2]) / lightLen;
 
-    const bool hasNormals = R.mNormalRT && R.mNormalRT->mD3DTexture;
-    if (FAILED(effect->SetTexture(h.DepthTex2D, depth))) return;
-    if (hasNormals)
-        effect->SetTexture(h.NormalTex2D, R.mNormalRT->mD3DTexture);
-    effect->SetFloat(h.fUseGBufferNormals, (hasNormals && R.bSSRGBufferNormals) ? 1.0f : 0.0f);
-    effect->SetVectorArray(h.vec4WaterToView, toView, 3);
-    if (!SetTargetSize(effect, h, proj, passWidth, passHeight)) return;
-    SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip);
-    effect->SetVector(h.vec4SunView, &sun);
+    if (FAILED(effect->SetVector(h.vec4SunView, &sun))) return;
     effect->SetFloat(h.fStepJitter, R.bContactShadowStepJitter ? 1.0f : 0.0f);
-    const bool temporal = work.HasHistoryPair();
-    SetNoiseOffset(effect, temporal);
     effect->SetFloat(h.fCSLength, R.fContactShadowLength);
     effect->SetFloat(h.fCSThickness, R.fContactShadowThickness);
     effect->SetFloat(h.fCSMaxViewDistance, R.fContactShadowMaxDistance);
     effect->SetFloat(h.fCSIntensity, R.fContactShadowIntensity);
     // GPU grass is marked by its gloss in the G-buffer's specular target (221 / 1023, GpuGrass.fx)
     const bool grassMark = R.mSpecularRT && R.mSpecularRT->mD3DTexture;
-    effect->SetTexture(h.SpecularTex2D, grassMark ? R.mSpecularRT->mD3DTexture : nullptr);
     effect->SetFloat(h.fCSGrassGloss, grassMark ? 221.0f : 0.0f);
 
     if (!lighting.Begin()) return;
@@ -270,7 +259,7 @@ export void FinishContactShadows(ScreenLightingPass& lighting)
     const auto grid = R.contactWork.layout.size[Layout::Raw];
     const D3DMATRIX proj = *(D3DMATRIX*)vp->mProjectionMatrix;
     if (FAILED(effect->SetTexture(h.DepthTex2D, depth))) return;
-    SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip);
+    if (!SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip)) return;
     if (pending.stage != Layout::Pending::Accumulated &&
         !SetTargetSize(effect, h, proj, float(grid.width), float(grid.height))) return;
 

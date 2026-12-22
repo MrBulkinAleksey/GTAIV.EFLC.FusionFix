@@ -208,26 +208,20 @@ export void RenderIndirectLight(ScreenLightingPass& lighting)
     const float width = float(grid.width), height = float(grid.height);
     const D3DMATRIX proj = *(D3DMATRIX*)vp->mProjectionMatrix;
     D3DXVECTOR4 toView[3];
-    WorldToViewRows(vp, toView);
-    if (!SetTargetSize(effect, h, proj, width, height) ||
-        FAILED(effect->SetTexture(h.DepthTex2D, depth)) ||
+    // A pending contact march left this same effect on the shared grid.
+    // DrawEffectPass still binds the actual shader registers on each draw.
+    const bool temporal = gi.HasHistoryPair() && R.fGITemporalBlend > 0.0f;
+    if ((!pending && !BindLightingMarch(vp, depth, width, height, temporal, toView)) ||
         FAILED(effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture)) ||
         FAILED(effect->SetVectorArray(h.vec4ViewToPrevClip, reprojRows, 4)))
     {
         gi.historyFrame = 0;
         return;
     }
-    const bool hasNormals = R.mNormalRT && R.mNormalRT->mD3DTexture;
     BindHistoryDepth(effect, h);
     // The march and both temporal paths share the scene's motion.
     // Each blend factor gates its own history independently.
     BindMotionVectors(effect, true);
-    if (hasNormals)
-        effect->SetTexture(h.NormalTex2D, R.mNormalRT->mD3DTexture);
-    effect->SetFloat(h.fUseGBufferNormals, (hasNormals && R.bSSRGBufferNormals) ? 1.0f : 0.0f);
-    effect->SetVectorArray(h.vec4WaterToView, toView, 3);
-    SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip);
-    SetNoiseOffset(effect, gi.HasHistoryPair() && R.fGITemporalBlend > 0.0f);
     effect->SetFloat(h.fGIRayLength, R.fGIRayLength);
     effect->SetFloat(h.fGIThickness, R.fGIThickness);
     effect->SetFloat(h.fGIMaxViewDistance, R.fGIMaxDistance);
@@ -238,15 +232,15 @@ export void RenderIndirectLight(ScreenLightingPass& lighting)
     // the rays take all but an intensity 1 share of it back out, see SSGI_PS.
     const bool feedback = R.fGIIntensity > 1.0f && R.mDiffuseRT && R.mDiffuseRT->mD3DTexture &&
                           prevGI && prevGI != raw.texture;
-    effect->SetTexture(h.AlbedoLinearTex2D, feedback ? R.mDiffuseRT->mD3DTexture : nullptr);
-    effect->SetTexture(h.GIPrevTex2D, feedback ? prevGI : nullptr);
+    const bool feedbackBound = SUCCEEDED(effect->SetTexture(h.AlbedoLinearTex2D, feedback ? R.mDiffuseRT->mD3DTexture : nullptr)) &&
+                               SUCCEEDED(effect->SetTexture(h.GIPrevTex2D, feedback ? prevGI : nullptr));
     // The occlusion deferred_lighting already takes off the ambient, so SSGI_PS does not take it off again.
     const bool specular = R.mSpecularRT && R.mSpecularRT->mD3DTexture;
-    effect->SetTexture(h.SpecularTex2D, specular ? R.mSpecularRT->mD3DTexture : nullptr);
-    effect->SetFloat(h.fGIRespectAO, specular ? 1.0f : 0.0f);
-    effect->SetFloat(h.fGIFeedback, feedback ? 1.0f - 1.0f / R.fGIIntensity : 0.0f);
+    const float priorGain = feedback && feedbackBound ? 1.0f - 1.0f / R.fGIIntensity : 0.0f;
 
-    if (!lighting.Begin() || !DrawEffectPass(pDevice, effect, h.techSSGI, raw.surface, width, height, kProfGIMarch))
+    if (FAILED(effect->SetFloat(h.fGIRespectAO, specular ? 1.0f : 0.0f)) ||
+        FAILED(effect->SetFloat(h.fGIFeedback, priorGain)) ||
+        !lighting.Begin() || !DrawEffectPass(pDevice, effect, h.techSSGI, raw.surface, width, height, kProfGIMarch))
     {
         gi.historyFrame = 0;
         return;
