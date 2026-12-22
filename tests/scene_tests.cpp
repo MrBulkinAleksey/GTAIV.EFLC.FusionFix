@@ -1827,6 +1827,7 @@ static_assert(DxrReflections::DisableEmptySegments == RS::PerfDisable::EmptySegm
 static_assert(DxrReflections::DisableSort == RS::PerfDisable::Sort);
 static_assert(DxrReflections::DisableSecondShadow == RS::PerfDisable::SecondShadow);
 static_assert(DxrReflections::DisableSparseLights == RS::PerfDisable::SparseLights);
+static_assert(DxrReflections::DisableFogLights == RS::PerfDisable::FogLights);
 static_assert(DxrReflections::DisableFogBlockers == RS::PerfDisable::FogBlockers);
 static_assert(DxrReflections::DisableFogFilter == RS::PerfDisable::FogFilter);
 static_assert(DxrReflections::DisableResolveTile == RS::PerfDisable::ResolveTile);
@@ -7613,6 +7614,21 @@ TEST(lighting_reuse_retains_the_noise_limits_of_both_adaptive_phases)
                     CHECK(StableLightingVariance(variance,peak,adaptive,convergedOnly) == allowed);
                 }
     CHECK(!StableLightingVariance(std::numeric_limits<float>::quiet_NaN(),0.f,false,false));
+}
+
+TEST(scene_fog_slice_count_matches_the_shader_at_budget_transitions)
+{
+    using DxrReflections::FogSliceCount;
+    constexpr unsigned counts[] = {32,32,28,24,24,24,20,16,16};
+    for (unsigned i=0; i<9; ++i)
+        CHECK(FogSliceCount(float(i)/8.f) == counts[i]);
+    for (unsigned i=0; i<4; ++i)
+    {
+        const float tie = float(2*i+1)/8.f;
+        CHECK(FogSliceCount(std::nextafter(tie,0.f)) == 32u-4u*i);
+        CHECK(FogSliceCount(std::nextafter(tie,1.f)) == 28u-4u*i);
+    }
+    CHECK(FogSliceCount(-1.f) == 32u && FogSliceCount(2.f) == 16u);
 }
 
 TEST(scene_stable_lighting_extension_respects_both_frames_and_camera_travel)

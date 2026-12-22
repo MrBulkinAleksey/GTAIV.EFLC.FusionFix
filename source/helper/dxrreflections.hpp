@@ -911,7 +911,9 @@ namespace DxrReflections
                 };
                 FogGuides fog{};
                 fog.instances = scene.PlacedInstances();
-                fog.enabled = (cb.flags & F::Fog) && !(disabled & Protocol::PerfDisable::FogLights);
+                const bool maskFogLights = (cb.flags & F::Fog) && !(disabled & Protocol::PerfDisable::FogLights);
+                fog.slices = FogSliceCount(cb.budgetPressure);
+                fog.anyLamp = !maskFogLights && cb.lightCount != 0;
                 fog.cache = (cb.flags & F::Fog) && !frame->LegacyFog && fogCells;
                 if (fog.cache)
                 {
@@ -933,7 +935,7 @@ namespace DxrReflections
                 const auto finishFog = [&]
                 {
                     if (fog.cache) fogCells.Swap(oldFogCells);
-                    lastFogSlices = fog.cache ? 32.f - 4.f * std::nearbyint(4.f * std::clamp(cb.budgetPressure, 0.f, 1.f)) : 0.f;
+                    lastFogSlices = fog.cache ? float(fog.slices) : 0.f;
                 };
                 LightCellWords cellWords{};
                 uint32_t lampCount = 0;
@@ -942,7 +944,7 @@ namespace DxrReflections
                     const auto& l = frame->Lights[i];
                     const LightBounds bounds(l, !(cb.qualityFlags & DisableClusterCulling), inputs.quarticLights);
                     uint32_t fogSlabs = 0;
-                    const bool fogLamp = fog.enabled && !(l.Flags & Protocol::LightFlags::Fill);
+                    const bool fogLamp = maskFogLights && !(l.Flags & Protocol::LightFlags::Fill);
                     if (fogLamp)
                     {
                         fog.anyLamp = 1;
@@ -1668,7 +1670,7 @@ namespace DxrReflections
         {
             uint32_t height[9][8];
             LightCellWords words;
-            uint32_t instances, enabled, anyLamp, cache;
+            uint32_t instances, slices, anyLamp, cache;
             float previousEye[3], previousSlices;
             Protocol::FogCloudTile cloud;
         };

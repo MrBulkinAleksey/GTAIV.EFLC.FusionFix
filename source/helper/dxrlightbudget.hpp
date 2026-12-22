@@ -473,6 +473,16 @@ namespace DxrReflections
     };
     static_assert(sizeof(LightTree) == 5152 && RenderScene::MaxLights == 256);
 
+    // Match HLSL round-to-even at the exact eighths produced by RayPressure.
+    // The integrator, full-resolution resolve and next frame all use this count.
+    constexpr uint32_t FogSliceCount(float pressure)
+    {
+        if (pressure >= 0.875f) return 16u;
+        if (pressure > 0.625f) return 20u;
+        if (pressure >= 0.375f) return 24u;
+        return pressure > 0.125f ? 28u : 32u;
+    }
+
     // Copy only unfaded samples. Leave a metre for receiver rotation
     // and depth tolerance, even when the previous camera was farther away.
     inline float LightingReuseDistance(float pressure, float previousPressure, float travelSquared)

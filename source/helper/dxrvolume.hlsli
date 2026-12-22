@@ -15,7 +15,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
     const float3 sunlight = sunColor * sunIntensity * FogSunPhase(dot(dir,sunDirection));
     uint seed = Hash(1u + id.x + id.y * 160u + frame * 0x9e3779b9u);
     float start = 0.0;
-    const uint slices = 32u - 4u * uint(round(4.0 * saturate(budgetPressure)));
+    const uint slices = fogSlices;
     [loop]
     for (uint k = 1u; k <= slices; ++k)
     {
@@ -87,7 +87,7 @@ float4 FogAt(uint2 pixel, float distanceToEye)
     // that supplied the receiver depth, including the raster origin.
     const float2 uv = UnjitteredUV(float2(pixel) + 0.5);
     const float2 xy = clamp(uv * float2(160,90) - 0.5, 0.0, float2(159,89));
-    const uint slices = 32u - 4u * uint(round(4.0 * saturate(budgetPressure)));
+    const uint slices = fogSlices;
     const float z = sqrt(saturate(distanceToEye / 96.0)) * float(slices);
     [branch]
     if (!(disabledOptimizations & DisableFogFilter))

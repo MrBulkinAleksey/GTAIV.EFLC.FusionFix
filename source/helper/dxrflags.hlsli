@@ -768,6 +768,7 @@ static DXR_SHARED const DXR_UINT DisableEmptySegments = 1u << 0;
 static DXR_SHARED const DXR_UINT DisableSort = 1u << 5;
 static DXR_SHARED const DXR_UINT DisableSecondShadow = 1u << 8;
 static DXR_SHARED const DXR_UINT DisableSparseLights = 1u << 12;
+static DXR_SHARED const DXR_UINT DisableFogLights = 1u << 13;
 static DXR_SHARED const DXR_UINT DisableFogBlockers = 1u << 14;
 static DXR_SHARED const DXR_UINT DisableFogFilter = 1u << 15;
 static DXR_SHARED const DXR_UINT DisableResolveTile = 1u << 16;

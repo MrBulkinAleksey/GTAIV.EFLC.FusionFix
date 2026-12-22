@@ -22,7 +22,7 @@ LightIterator BeginFogLights(float3 p, out uint fogSlice)
     // constants here. Dense tree nodes retain their original visit order.
     fogSlice = 9u;
 #ifndef DXR_DIRECT_TRACE
-    if (fogMaskEnabled && it.inGrid && !it.tree)
+    if (!(disabledOptimizations & DisableFogLights) && it.inGrid && !it.tree)
     {
         uint cell = it.cellBase >> 1u;
         uint packed = fogWordMasks[cell >> 4u][(cell >> 2u) & 3u];
@@ -62,7 +62,7 @@ float3 FogAperturePower(LocalLight lamp, float3 delta)
 
 float3 FogLamp(float3 p, inout uint hint, bool volume)
 {
-    if (!lightCount || (fogMaskEnabled && !fogHasLamp)) return 0.0;
+    if (!fogHasLamp) return 0.0;
     uint fogSlice;
     LightIterator it = BeginFogLights(p,fogSlice);
     float strongest = 0.0;
@@ -328,7 +328,7 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
     meta = 0u;
     history = 0u;
     hasHistory = false;
-    if (!lightCount || (fogMaskEnabled && !fogHasLamp)) return 0.0;
+    if (!fogHasLamp) return 0.0;
     uint slice;
     LightIterator it = BeginFogLights(p,slice);
     FogReservoir r = (FogReservoir)0;
