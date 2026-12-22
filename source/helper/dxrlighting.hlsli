@@ -76,10 +76,7 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
     const float3 relativePos = r.relative, n = r.n, origin = r.origin;
     const float3 eye = EyePosition();
     const float distanceToEye = r.distanceToEye;
-    float3 windowAbsorption = 0.0;
-    float sunShadow = 0.0;
-    bool building = false;
-    uint shadowState = ShadowSeed(pixel);
+    SunLighting result = TransmittedSunLighting(0u,0u,0u,ShadowSeed(pixel));
     const float sunCosine = saturate(dot(n, sunDirection));
     if (sunCosine > 0.0)
     {
@@ -90,8 +87,9 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
         const float direct = RadiancePeak(sunColor) * sunIntensity * sunCosine;
         float3 direction = sunDirection;
         if (flags & FlagLightingHistory)
-            direction = normalize(direction + LightDisk(direction, shadowState) * SunTangent());
+            direction = normalize(direction + LightDisk(direction, result.shadowState) * SunTangent());
         const float sampleCosine = saturate(dot(n, direction));
+        bool building = false;
         bool blocked = ReuseBuildingShadow(pixel, relativePos, n);
         if (!blocked && distanceToEye < 18.0 && sampleCosine > 0.0)
         {
@@ -102,7 +100,10 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
         if (!blocked && sampleCosine > 0.0)
             blocked = SunShadowSegment(sunHint, origin, direction, min(120.0, maxRayDistance), building);
         if (blocked)
-            sunShadow = 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
+        {
+            const float shadow = 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
+            result = BlockedSunLighting(asuint(shadow),building,result.shadowState);
+        }
         else if (sampleCosine > 0.0 && budgetPressure < 0.75)
         {
             RayDesc paneRay;
@@ -110,17 +111,15 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
             paneRay.Direction = direction;
             paneRay.TMin = 0.04;
             paneRay.TMax = min(maxRayDistance, 45.0);
-            windowAbsorption = (1.0 - SunThroughGlass(paneRay)) * sunColor *
+            const float3 absorption = (1.0 - SunThroughGlass(paneRay)) * sunColor *
                 (0.32 * sunIntensity * sampleCosine);
+            const uint3 bits = asuint(absorption);
+            result = TransmittedSunLighting(bits.x,bits.y,bits.z,result.shadowState);
         }
         if (blockerCount && sunHint != (high & ShadowKeyMask))
             shadowBlockers[sunSlot] = UpdateSunKey(high,sunHint);
     }
-    uint index = ReceiverIndex(id.xy);
-    sunLighting[index].windowAbsorption = windowAbsorption;
-    sunLighting[index].sunShadow = sunShadow;
-    sunLighting[index].building = building ? 1u : 0u;
-    if (passOptions.w & LocalShadowPass) sunLighting[index].shadowState = shadowState;
+    sunLighting[ReceiverIndex(id.xy)] = result;
 }
 
 [numthreads(8, 8, 1)]
@@ -177,9 +176,11 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
     bool building = false;
     if (passOptions.w & SunShadowPass)
     {
-        windowAbsorption = sunLighting[index].windowAbsorption;
-        sunShadow = sunLighting[index].sunShadow;
-        building = sunLighting[index].building != 0u;
+        const SunLighting sun = sunLighting[index];
+        const bool blocked = sun.blueOrTag == SunBlockerTag;
+        windowAbsorption = blocked ? 0.0 : asfloat(uint3(sun.redOrShadow,sun.greenOrBuilding,sun.blueOrTag));
+        sunShadow = blocked ? asfloat(sun.redOrShadow) : 0.0;
+        building = blocked && sun.greenOrBuilding != 0u;
     }
     StorefrontLighting shop = (StorefrontLighting)0;
     float4 occlusion = 0.0;

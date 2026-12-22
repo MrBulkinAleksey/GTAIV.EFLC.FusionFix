@@ -720,15 +720,41 @@ struct StorefrontEmission
     LightingRgb area;
 };
 
-// Full precision through composition, including the native storefront fill
-// that is subtracted from the lit frame. One record per half-resolution cell.
+// A blocked sun ray has no glass contribution. Store either the scalar
+// shadow and blocker class or three signed FP32 absorption channels.
+// The local pass always finds its unchanged random state in word four.
 struct SunLighting
 {
-    LightingRgb windowAbsorption;
-    float sunShadow;
-    DXR_UINT building;
+    DXR_UINT redOrShadow;
+    DXR_UINT greenOrBuilding;
+    DXR_UINT blueOrTag;
     DXR_UINT shadowState;
 };
+
+// This integer cannot encode a finite blue channel. Glass focusing can
+// produce negative absorption, so a sign bit alone cannot identify a hit.
+static DXR_SHARED const DXR_UINT SunBlockerTag = 0xffffffffu;
+
+DXR_SHARED SunLighting BlockedSunLighting(DXR_UINT shadowBits, bool building, DXR_UINT state)
+{
+    SunLighting result;
+    result.redOrShadow = shadowBits;
+    result.greenOrBuilding = building ? 1u : 0u;
+    result.blueOrTag = SunBlockerTag;
+    result.shadowState = state;
+    return result;
+}
+
+DXR_SHARED SunLighting TransmittedSunLighting(DXR_UINT red, DXR_UINT green, DXR_UINT blue, DXR_UINT state)
+{
+    SunLighting result;
+    result.redOrShadow = red;
+    result.greenOrBuilding = green;
+    // Keep an invalid input non-finite for the composition guard.
+    result.blueOrTag = blue == SunBlockerTag ? 0x7fc00000u : blue;
+    result.shadowState = state;
+    return result;
+}
 
 struct LocalLighting
 {
@@ -738,7 +764,7 @@ struct LocalLighting
 
 #ifdef __cplusplus
 static_assert(sizeof(PreparedReceiver) == 36);
-static_assert(sizeof(SunLighting) == 24);
+static_assert(sizeof(SunLighting) == 16);
 static_assert(sizeof(LocalLighting) == 32);
 static_assert(sizeof(StorefrontEmission) == 24);
 #else

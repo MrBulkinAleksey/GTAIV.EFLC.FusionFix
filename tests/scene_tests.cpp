@@ -3900,11 +3900,35 @@ TEST(scene_direct_lighting_only_reads_dispatched_shadow_passes)
     CHECK(SurfaceShadowPasses(SurfaceLightingFlags(both | F::DiffuseGI,false,false),1.f) ==
         (SunShadowPass | LocalShadowPass));
     CHECK(ReceiverCells(1280,800) * sizeof(PreparedReceiver) == 9216000u);
-    CHECK(ReceiverCells(1280,800) * sizeof(SunLighting) == 6144000u);
+    CHECK(ReceiverCells(1280,800) * sizeof(SunLighting) == 4096000u);
     CHECK(ReceiverCells(1280,800) * sizeof(LocalLighting) == 8192000u);
     CHECK(ReceiverCells(1280,800) * sizeof(StorefrontEmission) == 6144000u);
     CHECK(ReceiverCells(1279,801) == 640u * 401u);
     CHECK(ReceiverCells(1279,799) == ReceiverCells(1280,800));
+}
+
+TEST(sun_lighting_preserves_signed_glass_and_exact_blocker_state)
+{
+    using namespace DxrReflections;
+    for (unsigned state : {0u,0x80000000u,0xffffffffu})
+    {
+        for (float value : {0.f,-0.f,-0.000123f,0.3f,-1.f,65504.f})
+        {
+            const unsigned bits = std::bit_cast<unsigned>(value);
+            const auto glass = TransmittedSunLighting(bits,bits ^ 0x80000000u,bits,state);
+            CHECK(glass.redOrShadow == bits && glass.greenOrBuilding == (bits ^ 0x80000000u));
+            CHECK(glass.blueOrTag != SunBlockerTag && glass.blueOrTag == bits);
+            CHECK(glass.shadowState == state);
+            for (bool building : {false,true})
+            {
+                const auto shadow = BlockedSunLighting(bits,building,state);
+                CHECK(shadow.blueOrTag == SunBlockerTag && shadow.redOrShadow == bits);
+                CHECK(shadow.greenOrBuilding == unsigned(building) && shadow.shadowState == state);
+            }
+        }
+        const auto invalid = TransmittedSunLighting(0u,0u,SunBlockerTag,state);
+        CHECK(invalid.blueOrTag != SunBlockerTag && !std::isfinite(std::bit_cast<float>(invalid.blueOrTag)));
+    }
 }
 
 TEST(local_shadow_work_keeps_flashes_separate_and_only_samples_the_tail)
