@@ -462,6 +462,28 @@ TEST(rendered_intervals_ignore_visible_generated_flips_but_break_on_occlusion)
     CHECK(intervals.samples == 2 && intervals.MeanMs() == 16.0);
 }
 
+TEST(presentation_balance_exposes_alternating_gaps_and_rejects_broken_triples)
+{
+    RS::PresentationBalance balance;
+    constexpr int64_t start = int64_t(1) << 55;
+    balance.Record(start,start+3,start+16,1000);
+    balance.Record(start+16,start+29,start+32,1000);
+    CHECK(balance.samples == 2 && balance.firstMs == balance.secondMs);
+    CHECK(balance.differenceMs == 20.0 && balance.peakDifferenceMs == 10.0);
+    CHECK(balance.firstPeakMs == 13.0);
+    balance.Record(start,start,start+16,1000);
+    balance.Record(start,start+16,start+16,1000);
+    CHECK(balance.samples == 4 && balance.differenceMs == 52.0 && balance.peakDifferenceMs == 16.0);
+    balance.Record(0,8,16,1000);
+    balance.Record(100,0,116,1000);
+    balance.Record(100,108,0,1000);
+    balance.Record(100,108,107,1000);
+    balance.Record(100,100,100,1000);
+    balance.Record(100,225,350,1000);
+    balance.Record(100,108,116,0);
+    CHECK(balance.samples == 4);
+}
+
 TEST(helper_pacing_skips_an_occluded_or_expired_first_flip)
 {
     using RS::CanPaceAfterFlip;

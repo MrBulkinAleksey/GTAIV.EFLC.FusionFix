@@ -1600,6 +1600,7 @@ namespace
             double presentMs = 0.0, presentMax = 0.0, latencyMs = 0.0;
             double gapMs = 0.0, beforePacingMs = 0.0;
             RenderScene::PresentationError error;
+            RenderScene::PresentationBalance balance;
             double AveragePresentMs() const { return calls ? presentMs / calls : 0.0; }
 
             void NextReport() { *this = Stats{intervals.NextReport()}; }
@@ -1852,6 +1853,7 @@ namespace
             }
             if (interpolate && !expired)
             {
+                const auto previous = stats.intervals.visibility == job.visibility ? stats.intervals.last : 0;
                 const auto generated = Show(job, generatedTexture, readyFence, readyValue, nullptr, 0);
                 if (RetireIfStale(job)) return;
                 const auto aim = std::clamp(frameMs * job.delay, 0.0, 50.0);
@@ -1892,6 +1894,7 @@ namespace
                     stats.gapMs += gap;
                     stats.beforePacingMs += Win32FrameClock::Milliseconds(shownAt - generated.presentStart);
                     stats.error.Record(gap,aim);
+                    stats.balance.Record(previous,generated.presentStart,rendered.presentStart,frequency);
                 }
             }
             else
@@ -1909,6 +1912,12 @@ namespace
                     s.generated ? s.beforePacingMs / s.generated : 0.0, s.generated ? s.error.targetMs / s.generated : 0.0,
                     s.generated ? s.error.absoluteMs / s.generated : 0.0, s.error.peakMs, s.cut, s.AveragePresentMs(), s.presentMax,
                     s.calls ? s.latencyMs / s.calls : 0.0);
+                const auto& b = s.balance;
+                if (b.samples)
+                    Log("Manual rendered to generated Present: %.2f ms (peak %.2f, %u measured), back to rendered %.2f ms, "
+                        "absolute gap difference %.2f ms (peak %.2f)",
+                        b.firstMs / b.samples, b.firstPeakMs, b.samples,
+                        b.secondMs / b.samples, b.differenceMs / b.samples, b.peakDifferenceMs);
                 s.NextReport();
             }
         }

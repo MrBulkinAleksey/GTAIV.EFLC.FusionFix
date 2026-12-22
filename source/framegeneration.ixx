@@ -212,8 +212,8 @@ namespace
         RenderScene::PresentationError error;
 
         int64_t lastRendered = 0;
-        uint32_t lastFrame = 0, reverseSamples = 0;
-        double reverseMs = 0.0, reversePeak = 0.0;
+        uint32_t lastFrame = 0;
+        RenderScene::PresentationBalance balance;
 
         void Add(LARGE_INTEGER rendered, bool wasLate)
         {
@@ -235,15 +235,7 @@ namespace
             // Both timestamps come from successful Present calls only in
             // deferred mode. Do not join across skipped pairs or cuts.
             if (bDeferredFlow && RenderScene::ConsecutiveFrames(lastFrame, PendingFrame))
-            {
-                const double reverse = RenderScene::FrameIntervalMs(lastRendered, GeneratedAt.QuadPart, Win32FrameClock::Frequency());
-                if (reverse > 0.0)
-                {
-                    ++reverseSamples;
-                    reverseMs += reverse;
-                    reversePeak = std::max(reversePeak, reverse);
-                }
-            }
+                balance.Record(lastRendered, GeneratedAt.QuadPart, rendered.QuadPart, Win32FrameClock::Frequency());
             ++pairs;
             late += wasLate;
             frameMs += Cadence.milliseconds;
@@ -261,9 +253,11 @@ namespace
                     error.absoluteMs / pairs, error.peakMs);
             if (singles)
                 Log("Rendered alone in %u waiting frames (%u at frame end)", singles, lateSingles);
-            if (reverseSamples)
-                Log("Deferred rendered to generated Present: %.2f ms (peak %.2f, %u measured)",
-                    reverseMs / reverseSamples, reversePeak, reverseSamples);
+            if (balance.samples)
+                Log("Deferred rendered to generated Present: %.2f ms (peak %.2f, %u measured), back to rendered %.2f ms, "
+                    "absolute gap difference %.2f ms (peak %.2f)",
+                    balance.firstMs / balance.samples, balance.firstPeakMs, balance.samples,
+                    balance.secondMs / balance.samples, balance.differenceMs / balance.samples, balance.peakDifferenceMs);
             *this = {};
         }
     } Stats;

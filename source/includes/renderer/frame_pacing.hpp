@@ -189,6 +189,32 @@ namespace RenderScene
         }
     };
 
+    // Measure both sides of the same visible generated flip. Alternating
+    // short and long gaps can have equal means even with severe judder.
+    struct PresentationBalance
+    {
+        uint32_t samples = 0;
+        double firstMs = 0.0, secondMs = 0.0, firstPeakMs = 0.0;
+        double differenceMs = 0.0, peakDifferenceMs = 0.0;
+
+        void Record(int64_t previous, int64_t generated, int64_t rendered, int64_t frequency)
+        {
+            if (generated < previous || rendered < generated || rendered == previous ||
+                FrameExpired(previous,rendered,frequency)) return;
+            // Same-tick flips on one side are meaningful. Subtract the
+            // integer clock values before converting to milliseconds.
+            const double first = FrameIntervalMs(previous,generated,frequency);
+            const double second = FrameIntervalMs(generated,rendered,frequency);
+            const double difference = first > second ? first - second : second - first;
+            ++samples;
+            firstMs += first;
+            secondMs += second;
+            if (first > firstPeakMs) firstPeakMs = first;
+            differenceMs += difference;
+            if (difference > peakDifferenceMs) peakDifferenceMs = difference;
+        }
+    };
+
     // Both markers must belong to one non-disjoint GPU recording. Keep
     // delayed pairs in the overall mean and expose their contribution.
     struct GpuPresentationGaps
