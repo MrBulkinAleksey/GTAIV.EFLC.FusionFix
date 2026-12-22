@@ -6321,6 +6321,35 @@ TEST(log_depth_matches_the_original_decode_across_camera_ranges)
     CHECK(RS::ComputeLogDepthRange(std::numeric_limits<float>::quiet_NaN(), 10.f) == 0.f);
 }
 
+TEST(camera_reprojection_removes_translation_only_on_clear_depth)
+{
+    const double projection[4][4] = {
+        {1.25,0,0,0}, {0,2,0,0}, {0.15,-0.23,-1,-1}, {0,0,-0.1,0}
+    };
+    for (double nearClip : {0.01,0.15,1.0})
+    {
+        // A rotated camera, a different lens and a translated eye.
+        double previous[4][4] = {
+            {1.2,0,0,-0.6}, {0,1.8,0,0}, {-0.9,0,-1,-0.8}, {2.1,-0.7,-0.1,0.2}
+        };
+        RS::PrepareCameraReprojection(previous,projection,nearClip);
+        for (double x : {-0.9,0.0,0.75})
+            for (double y : {-0.8,0.0,0.95})
+                for (double inverseZ : {0.0,0.00025,0.1,1.0 / nearClip})
+                {
+                    const auto component = [&](int i) {
+                        return x * previous[0][i] + y * previous[1][i] + previous[2][i] +
+                            nearClip * inverseZ * previous[3][i];
+                    };
+                    const double u = (x + 0.15) / 1.25;
+                    const double v = (y - 0.23) / 2.0;
+                    CHECK(std::abs(component(0) - (1.2*u + 0.9 + 2.1*inverseZ)) < 1e-10);
+                    CHECK(std::abs(component(1) - (1.8*v - 0.7*inverseZ)) < 1e-10);
+                    CHECK(std::abs(component(3) - (0.8 - 0.6*u + 0.2*inverseZ)) < 1e-10);
+                }
+    }
+}
+
 TEST(steady_history_keeps_view_distance_when_clip_planes_change)
 {
     constexpr float oldNear = 0.15f;

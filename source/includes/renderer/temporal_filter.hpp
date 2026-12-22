@@ -139,6 +139,21 @@ namespace RenderScene
         return std::isfinite(ratio) ? std::log2(ratio) : 0.f;
     }
 
+    // Fold the unjittered perspective ray into the current-view to
+    // previous-clip transform. Row-vector input is (ndc.x, ndc.y, 1,
+    // near / viewDepth). A clear pixel has zero translation weight.
+    inline void PrepareCameraReprojection(double (&toPrevious)[4][4], const double (&projection)[4][4], double nearClip)
+    {
+        for (int i = 0; i < 4; ++i)
+        {
+            toPrevious[0][i] /= projection[0][0];
+            toPrevious[1][i] /= projection[1][1];
+            toPrevious[2][i] = projection[2][0] * toPrevious[0][i] +
+                               projection[2][1] * toPrevious[1][i] - toPrevious[2][i];
+            toPrevious[3][i] /= nearClip;
+        }
+    }
+
     // Both cameras are valid when history is available. Re-encode the
     // same view distance before clamping it to the current neighbourhood.
     struct LogDepthTransform

@@ -160,10 +160,10 @@ float4 gDepthParams : register(c0); // x: 1 / near, y: 1 / log2(far / near), z: 
 // A point on or behind the previous eye plane has no history. Move it
 // off screen even if dividing by negative w would mirror it into the frame.
 // One viewport is enough to reject history and fits in the half-float target.
-float2 MotionUV(float2 current, float3 previous)
+float2 MotionUV(float2 current, float3 previous, float minimumW = 1e-5)
 {
-    float2 delta = previous.xy / max(previous.z, 1e-5) - current;
-    return previous.z > 1e-5 ? clamp(delta * float2(0.5, -0.5), -1.0, 1.0) : float2(1.0, 1.0);
+    float2 delta = previous.xy / max(previous.z, minimumW) - current;
+    return previous.z > minimumW ? clamp(delta * float2(0.5, -0.5), -1.0, 1.0) : float2(1.0, 1.0);
 }
 
 float4 PS_Velocity(VelocityOut i, out float depth : DEPTH) : COLOR0
@@ -180,11 +180,9 @@ float4 PS_Velocity(VelocityOut i, out float depth : DEPTH) : COLOR0
 
 sampler2D SceneDepth : register(s0);
 
-// Both offsets include the texel-centre to D3D9 raster correction in NDC.
-float4 gProjection : register(c0); // 1/P00, 1/P11, corrected P20 and P21 of the jittered projection
-float4 gJitter     : register(c1); // xy: jitter in NDC, z: near, w: log2(far / near)
-row_major float4x4 gReproject : register(c2); // current view space -> previous clip space, jitter excluded
-float4 gDepthRange : register(c6); // x: far / (far - near), y: stationary camera
+float4 gMotionNdc : register(c0); // UV to unjittered NDC, including the D3D9 raster offset
+float4 gDepthRange : register(c1); // far / (far - near), stationary camera, log2(far / near), minimum W / near
+row_major float4x4 gReproject : register(c2); // (NDC, 1, near / viewDepth) to previous clip divided by viewDepth
 
 struct CameraMotionOut
 {
@@ -198,8 +196,9 @@ struct CameraMotionOut
 CameraMotionOut PS_CameraMotion(float2 uv : TEXCOORD0)
 {
     float z = tex2Dlod(SceneDepth, float4(uv, 0.0, 0.0)).r;
-    float near = gJitter.z;
-    float distance = near * exp2(z * gJitter.w);
+    // Clear depth represents a direction. The sky follows rotation and
+    // lens changes without parallax from the camera's translation.
+    float ratio = z >= 1.0 ? 0.0 : exp2(-z * gDepthRange.z);
 
     // Avoid round-off in a stationary reprojection. Objects and grass
     // still overwrite their own pixels in the subsequent motion passes.
@@ -207,15 +206,14 @@ CameraMotionOut PS_CameraMotion(float2 uv : TEXCOORD0)
     o.Motion = float4(0.0, 0.0, 0.0, 1.0);
     [branch] if (gDepthRange.y == 0.0)
     {
-        float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-        float3 view = float3((ndc + gProjection.zw) * gProjection.xy, -1.0) * distance;
-        float4 previous = mul(float4(view, 1.0), gReproject);
-        o.Motion.xy = MotionUV(ndc + gJitter.xy, previous.xyw);
+        float2 ndc = uv * gMotionNdc.xy + gMotionNdc.zw;
+        float4 previous = mul(float4(ndc, 1.0, ratio), gReproject);
+        o.Motion.xy = MotionUV(ndc, previous.xyw, max(1e-8, ratio * gDepthRange.w));
     }
 #ifdef WRITE_SCENE_DEPTH
     o.SceneLogDepth = z;
 #endif
-    o.Depth = z >= 1.0 ? 1.0 : saturate(gDepthRange.x * ((distance - near) / distance));
+    o.Depth = saturate(gDepthRange.x * (1.0 - ratio));
     return o;
 }
 

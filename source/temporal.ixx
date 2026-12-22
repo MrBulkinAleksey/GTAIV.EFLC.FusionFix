@@ -1380,6 +1380,7 @@ public:
     // Camera motion writes only a quad. Replaying captured geometry also
     // changes higher streams and the vertex constants used by the poses.
     enum class DrawKind { Camera, Objects, PlayerShadow };
+    static constexpr UINT MotionPixelRegisters = 6;
 
     using PoseSampler = PostFxPass::SavedSamplerRange<D3DVERTEXTEXTURESAMPLER0, 1>;
 
@@ -1390,7 +1391,7 @@ public:
         const bool saveBones;
         PostFxPass::SavedSamplerRange<0, 1> scene;
         PoseSampler poses;
-        PostFxPass::SavedPixelConstants<0, 7> pixels;
+        PostFxPass::SavedPixelConstants<0, MotionPixelRegisters> pixels;
         PostFxPass::SavedSceneDraw draw;
         IDirect3DVertexBuffer9* streams[MaxStreams]{};
         UINT offsets[MaxStreams]{}, strides[MaxStreams]{};
@@ -1404,7 +1405,7 @@ public:
             streamCount(batch.streams), saveBones(batch.skinned),
             scene(dev, kind == DrawKind::PlayerShadow ? 0u : 1u),
             poses(dev, kind == DrawKind::Objects && batch.previousPose ? 1u : 0u),
-            pixels(dev, kind == DrawKind::PlayerShadow ? 0 : 7), draw(dev, kind != DrawKind::Camera),
+            pixels(dev, kind == DrawKind::PlayerShadow ? 0u : MotionPixelRegisters), draw(dev, kind != DrawKind::Camera),
             saved(draw && scene.saved && poses.saved && pixels.saved)
         {
             if (!saved || !vsRegisters) return;
@@ -1608,29 +1609,26 @@ public:
             return false;
 
         auto& camera = CurrentCamera;
-        float constants[7 * 4]{};
+        float constants[MotionPixelRegisters * 4]{};
         if (StationaryCamera())
-            constants[25] = 1.0f;
+            constants[5] = 1.0f;
         else
         {
-            // Current view space to previous clip space, without jitter.
-            const auto reproject = camera.InverseView * MotionCamera().ViewProjectionNoJitter;
+            auto reproject = camera.InverseView * MotionCamera().ViewProjectionNoJitter;
+            RenderScene::PrepareCameraReprojection(reproject.m, camera.ProjectionNoJitter.m, camera.Near);
             if (!reproject.FitsShader()) return false;
             reproject.To(&constants[8]);
-            constants[0] = static_cast<float>(1.0 / camera.Projection.m[0][0]);
-            constants[1] = static_cast<float>(1.0 / camera.Projection.m[1][1]);
-            // ScreenQuad interpolates texel centres, but the geometry that wrote
-            // depth was sampled at integer D3D9 coordinates. Apply the same
-            // correction to the reconstructed ray and the current endpoint.
+            // Both the ray and its current endpoint use unjittered NDC.
+            // ScreenQuad samples texel centres, geometry covers integer pixels.
             const GtaIV::D3D9Raster raster(camera.Width, camera.Height);
-            constants[2] = static_cast<float>(camera.Projection.m[2][0]) - raster.x;
-            constants[3] = static_cast<float>(camera.Projection.m[2][1]) - raster.y;
-            constants[4] = camera.JitterNdc[0] - raster.x;
-            constants[5] = camera.JitterNdc[1] - raster.y;
+            constants[0] = 2.0f;
+            constants[1] = -2.0f;
+            constants[2] = -1.0f + (camera.JitterNdc[0] - raster.x);
+            constants[3] =  1.0f + (camera.JitterNdc[1] - raster.y);
         }
-        constants[6] = camera.Near;
-        constants[7] = camera.LogDepthRange;
-        constants[24] = camera.Far / (camera.Far - camera.Near);
+        constants[4] = camera.Far / (camera.Far - camera.Near);
+        constants[6] = camera.LogDepthRange;
+        constants[7] = 1e-5f / camera.Near;
 
         // The same depth, as standard [0, 1] depth, for the resolve, DLAA and FSR, into the second target: both are
         // the render size and 32 bits a pixel
@@ -1639,7 +1637,7 @@ public:
         const bool ready = SetFullscreenStates(device, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN) &&
             SUCCEEDED(device->SetRenderState(D3DRS_COLORWRITEENABLE1, 0x0F)) &&
             sampler.BindForDraw(0, depthRT->mD3DTexture, D3DTEXF_POINT) &&
-            SUCCEEDED(device->SetPixelShaderConstantF(0, constants, 7));
+            SUCCEEDED(device->SetPixelShaderConstantF(0, constants, MotionPixelRegisters));
         const auto draw = [&](IDirect3DPixelShader9* shader)
         {
             return SUCCEEDED(device->SetPixelShader(shader)) &&
