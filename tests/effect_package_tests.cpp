@@ -109,6 +109,7 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
     std::memcpy(words.data(), effect.data(), effect.size());
     unsigned checked = 0;
     unsigned skinFilters = 0, gtaoPasses = 0, blurPasses = 0, waterPasses = 0;
+    bool neighbourFill = false, spreadFill = false;
     bool generalFilter = false, unitFilter = false, fullUnitFilter = false, fullTwoFilter = false;
     for (size_t start = 0; start + 2 < words.size(); ++start)
     {
@@ -123,6 +124,8 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
         unsigned surfaceTaps = 0;
         unsigned nesting = 0, centreDepth = 0, blurTaps = 0;
         unsigned branches = 0, rotations = 0;
+        bool neighbours = false, spread = false;
+        unsigned cmpRun = 0, longestRun = 0;
         size_t i = start + 1;
         for (;;)
         {
@@ -138,6 +141,8 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
                 denoise |= table.find("fDenoiseSSROnly") != std::string_view::npos;
                 skin |= table.find("vec4SkinStep") != std::string_view::npos;
                 gtao |= table.find("fGTAOStrength") != std::string_view::npos;
+                neighbours |= table.find("fNeighbourFill") != std::string_view::npos;
+                spread |= table.find("fSpreadRadius") != std::string_view::npos;
                 if (table.find("fReflectionBlur") != std::string_view::npos ||
                     table.find("fWaterBlur") != std::string_view::npos)
                 {
@@ -153,6 +158,11 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
                 }
             }
             if (op == D3DSIO_SINCOS) ++rotations;
+            if (neighbours || spread)
+            {
+                cmpRun = op == D3DSIO_CMP ? cmpRun + 1 : 0;
+                if (cmpRun > longestRun) longestRun = cmpRun;
+            }
             if (skin && (op == D3DSIO_IF || op == D3DSIO_IFC)) ++branches;
             if (op == D3DSIO_IF || op == D3DSIO_IFC) ++nesting;
             if (op == D3DSIO_ENDIF && nesting) --nesting;
@@ -170,6 +180,15 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
                 return false;
             }
             i += count;
+        }
+        if (neighbours || spread)
+        {
+            // Indexing the old offset tables emitted 12 or 8 consecutive
+            // comparisons inside each iteration of the corresponding ring.
+            std::printf("%s %s longest CMP chain %u\n", name, spread ? "spread" : "neighbours", longestRun);
+            if (longestRun >= (spread ? 8u : 12u)) return false;
+            neighbourFill |= neighbours;
+            spreadFill |= spread;
         }
         if (water)
         {
@@ -229,7 +248,7 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
     std::printf("%s checked %u compiled march limits\n", name, checked);
     return checked != 0 && (std::strcmp(name, "SSR") != 0 ||
         (generalFilter && unitFilter && fullUnitFilter && fullTwoFilter &&
-         skinFilters == 2 && blurPasses >= 2 && waterPasses >= 3));
+         neighbourFill && spreadFill && skinFilters == 2 && blurPasses >= 2 && waterPasses >= 3));
 }
 
 TEST(fxc_loop_guard_follows_the_signed_scalar_consumed_by_break_ge)

@@ -1074,13 +1074,27 @@ float3 ScreenFallback(float3 C, float3 n, out float weight)
 // edge, into the misses around it once for each ring, 9, 18 and 36 pixels off: two or three
 // shifted copies beside it. Turned, they fall apart into grain that the smoothing and the
 // accumulation take out.
-float2x2 FillTurn(float2 vPos)
+float2 FillAxis(float2 vPos)
 {
     float angle = PixelJitter(vPos + vec2NoiseOffset) * 6.2831853;
     float scale = lerp(0.4, 1.0, PixelJitter(vPos.yx + float2(37.0, 11.0) + vec2NoiseOffset));
     float sn, cs;
     sincos(angle, sn, cs);
-    return float2x2(cs, -sn, sn, cs) * scale;
+    return float2(cs, sn) * scale;
+}
+
+// Each group of four visits a full ring. FXC lowers an indexed table
+// of N offsets to N comparisons per tap on ps_3_0. Rotate with a signed
+// swizzle instead, advancing even when the caller rejects this tap.
+float2 NextFillOffset(inout float2 axis, float index, bool spread)
+{
+    float2 nextAxis = float2(-axis.y, axis.x);
+    float2 diagonal = axis + nextAxis;
+    float2 offset = index < 4.0 ? axis : diagonal * 0.7;
+    if (!spread)
+        offset = index < 4.0 ? axis * 2.0 : (index < 8.0 ? diagonal * 4.0 : axis * 9.0);
+    axis = nextAxis;
+    return offset;
 }
 
 // Misses among hits, SSRTrace_PS's in SSRResultTex: the reflection of the hits around them, those
@@ -1092,19 +1106,13 @@ float2x2 FillTurn(float2 vPos)
 // and the game's map stays, as it should where SSR finds nothing at all.
 float3 NeighbourFill(float2 uv, float2 vPos, float z, out float weight)
 {
-    float2x2 turn = FillTurn(vPos);
-    static const float2 taps[12] =
-    {
-        float2( 2.0,  0.0), float2(-2.0,  0.0), float2( 0.0,  2.0), float2( 0.0, -2.0),
-        float2( 4.0,  4.0), float2(-4.0,  4.0), float2( 4.0, -4.0), float2(-4.0, -4.0),
-        float2( 9.0,  0.0), float2(-9.0,  0.0), float2( 0.0,  9.0), float2( 0.0, -9.0)
-    }; // pixels of this pass's target
+    float2 axis = FillAxis(vPos);
     float3 sum = 0.0;
     float sumW = 0.0;
-    [loop] [fastopt]
-    for (int i = 0; i < 12; ++i)
+    [loop]
+    for (float i = 0.0; i < 12.0; i += 1.0)
     {
-        float2 tapUV = uv + mul(turn, taps[i]) * vec2InvViewportSize;
+        float2 tapUV = uv + NextFillOffset(axis, i, false) * vec2InvViewportSize;
         // A clamped edge hit must not count as several neighbours.
         if (OutsideViewport(tapUV)) continue;
         float4 hit = tex2Dlod(SSRResultTex, float4(tapUV, 0, 0));
@@ -1503,19 +1511,14 @@ float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float4 trace = tex2Dlod(SSRResultTex, float4(uv, 0, 0));
     if (own.a >= max(fFallback, fNeighbourFill) * 0.99 || !NeedsScreenFill(trace.a))
         return own;
-    float2x2 turn = FillTurn(vPos);
-    static const float2 taps[8] =
-    {
-        float2( 1.0,  0.0), float2(-1.0,  0.0), float2( 0.0,  1.0), float2( 0.0, -1.0),
-        float2( 0.7,  0.7), float2(-0.7,  0.7), float2( 0.7, -0.7), float2(-0.7, -0.7)
-    };
+    float2 axis = FillAxis(vPos);
     float z = LinearDepth(uv);
     float3 sum = 0.0;
     float sumW = 0.0, top = 0.0;
-    [loop] [fastopt]
-    for (int i = 0; i < 8; ++i)
+    [loop]
+    for (float i = 0.0; i < 8.0; i += 1.0)
     {
-        float2 tapUV = uv + mul(turn, taps[i]) * fSpreadRadius * vec2InvViewportSize;
+        float2 tapUV = uv + NextFillOffset(axis, i, true) * fSpreadRadius * vec2InvViewportSize;
         if (OutsideViewport(tapUV)) continue;
         float4 tap = tex2Dlod(SSRFallbackTex, float4(tapUV, 0, 0));
         if (tap.a <= 0.0) continue;
