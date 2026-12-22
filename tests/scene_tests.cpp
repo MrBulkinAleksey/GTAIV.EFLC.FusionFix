@@ -6490,6 +6490,39 @@ TEST(ssr_shared_halo_matches_the_active_guide_at_odd_edges)
     }
 }
 
+TEST(half_ssr_resolve_keeps_every_contributing_dxr_texel_across_odd_cell_corners)
+{
+    using namespace DxrReflections;
+    for (unsigned extent : {1u,2u,3u,4u,5u,7u,8u,9u,11u,13u,17u,533u,853u,1280u,1919u,3840u})
+    {
+        const unsigned cells = (std::max)(1u,extent / 2u);
+        std::vector<bool> crosses(extent);
+        for (unsigned cell = 0; cell < cells; ++cell)
+        {
+            // Exact floor and ceil of uv * extent - 0.5. Exclude taps
+            // with zero weight when the centre lands on a full texel.
+            const unsigned q = (2u * cell + 1u) * extent - cells;
+            const unsigned denom = 2u * cells;
+            for (unsigned x : {q / denom, (q + denom - 1u) / denom})
+            {
+                CHECK(x < extent);
+                if (x >= extent) continue;
+                const unsigned owner = SsrGuideAxis(x,extent);
+                CHECK(owner == cell || owner == cell + 1u);
+                if (owner != cell) crosses[x] = true;
+            }
+        }
+        for (unsigned x = 0; x < extent; ++x)
+            CHECK(SsrPreviousCellTap(x,extent) == crosses[x]);
+    }
+    // The top-left guide cell (399,249) can need (800,500) even
+    // when all five samples around (400,250) are confident SSR hits.
+    CHECK(SsrNeedsDiagonal(800,500,853,533));
+    CHECK(!SsrNeedsDiagonal(800,500,853,534));
+    CHECK(!SsrNeedsDiagonal(800,501,853,533));
+    CHECK(!SsrNeedsDiagonal(852,532,853,533));
+}
+
 TEST(scene_classification_visits_each_pixel_and_groups_lighting_owners)
 {
     for (unsigned phase = 0; phase < 4; ++phase)

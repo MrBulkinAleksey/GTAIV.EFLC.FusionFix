@@ -1134,6 +1134,20 @@ DXR_SHARED DXR_UINT SsrTileAxis(DXR_UINT pixel, DXR_UINT extent)
     return SsrGuideAxis(pixel,extent) - SsrGuideAxis(pixel & ~7u,extent);
 }
 
+// A half-resolution resolve samples the full DXR image bilinearly. On
+// an odd axis cell c projects to 2c + 1 + (c + 0.5) / floor(extent/2).
+// Its right tap can reach pixel 2c + 2 in the next cell. The unpaired
+// last pixel already belongs to the final cell.
+DXR_SHARED bool SsrPreviousCellTap(DXR_UINT pixel, DXR_UINT extent)
+{
+    return (extent & 1u) && !(pixel & 1u) && pixel > (extent >> 1u) + 1u && pixel + 1u < extent;
+}
+
+DXR_SHARED bool SsrNeedsDiagonal(DXR_UINT x, DXR_UINT y, DXR_UINT width, DXR_UINT height)
+{
+    return SsrPreviousCellTap(x,width) && SsrPreviousCellTap(y,height);
+}
+
 // On an odd axis the bilinear footprint shifts left by up to half
 // a texel. At the final pixel both taps clamp to the same edge.
 DXR_SHARED int SsrGuideStep(DXR_UINT pixel, DXR_UINT extent)

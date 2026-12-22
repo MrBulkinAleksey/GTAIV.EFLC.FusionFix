@@ -10,15 +10,17 @@ bool IsSsrSkipped(uint2 coord)
     const int2 p = min(int2(coord >> 1), maxP);
     // Raw SSRTrace_PS alpha is -1 for no surface, -0.25 for a pane replay
     // awaiting DXR, zero for a miss and positive for SSR hit confidence.
-    // Skip DXR only where SSR has a solid hit (>= 0.85) both here and across the 4 half-res
-    // cardinal neighbours (~2 full-res px margin) so SSR/DXR boundaries and small camera motion
-    // stay seamless without 1-frame holes.
+    // Keep a cardinal margin for motion. On odd grids a diagonal
+    // resolve can also use this DXR pixel even with a static camera.
     if (ssrTrace[p].a < 0.85)
         return false;
     const float minNeighbor = min(
         min(ssrTrace[max(p - int2(1, 0), int2(0, 0))].a, ssrTrace[min(p + int2(1, 0), maxP)].a),
         min(ssrTrace[max(p - int2(0, 1), int2(0, 0))].a, ssrTrace[min(p + int2(0, 1), maxP)].a));
-    return minNeighbor >= 0.85;
+    if (!(minNeighbor >= 0.85)) return false;
+    [branch] if (SsrNeedsDiagonal(coord.x,coord.y,renderSize.x,renderSize.y))
+        return ssrTrace[max(p - 1, 0)].a >= 0.85;
+    return true;
 }
 
 [numthreads(64, 1, 1)]
@@ -79,7 +81,11 @@ bool SharedSsrSkip(uint2 p)
     float center = ssrTile[k];
     if (center < 0.85) return false;
     float rim = min(min(ssrTile[k-1],ssrTile[k+1]),min(ssrTile[k-6],ssrTile[k+6]));
-    if (rim >= 0.85) return true;
+    if (rim >= 0.85)
+    {
+        // The extra tap already lives in the one-texel guard band.
+        return !SsrNeedsDiagonal(p.x,p.y,renderSize.x,renderSize.y) || ssrTile[k-7] >= 0.85;
+    }
     // Keep the conservative footprint for car paint and silhouette edges.
     // The four samples contributing to this pixel must all be above the
     // zero-DXR threshold in SSR.fx, including the diagonal.
