@@ -7137,6 +7137,25 @@ TEST(scene_transmission_keeps_geometry_and_animates_control_channels)
     }
 }
 
+TEST(scene_gi_shortcut_respects_staggered_sun_refresh_and_contact_distance)
+{
+    using namespace DxrReflections;
+    for (unsigned frame = 0; frame < 4; ++frame)
+    {
+        unsigned refresh = 0, skippable = 0;
+        for (unsigned tile = 0; tile < 4; ++tile)
+        {
+            const unsigned phase = SunShadowPhase(frame,8*tile,8);
+            CHECK(phase == SunShadowPhase(frame,8*tile+7,15));
+            CHECK(!CanSkipSunPass(17.99f,phase));
+            if (phase == 0) ++refresh;
+            if (phase == 0 || phase == 2) CHECK(!CanSkipSunPass(50.f,phase));
+            if (CanSkipSunPass(50.f,phase)) ++skippable;
+        }
+        CHECK(refresh == 1 && skippable == 2);
+    }
+}
+
 TEST(scene_far_shadow_reuse_keeps_near_motion_and_vehicle_edges_fresh)
 {
     using namespace DxrReflections;

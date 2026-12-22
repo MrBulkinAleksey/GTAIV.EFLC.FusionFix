@@ -1400,6 +1400,19 @@ DXR_SHARED bool InsideShadowSegment(float t, float minT, float limit)
     return t > start + 0.015f && t < limit - 0.015f;
 }
 
+// Stagger refreshes across 8x8 receiver tiles. Both the full lighting
+// shortcut and the sun pass must respect the same refresh phase.
+DXR_SHARED DXR_UINT SunShadowPhase(DXR_UINT frameId, DXR_UINT cellX, DXR_UINT cellY)
+{
+    return (frameId + (cellX >> 3u) + 2u*(cellY >> 3u)) & 3u;
+}
+
+DXR_SHARED bool CanSkipSunPass(float distanceToEye, DXR_UINT phase)
+{
+    // Phase two requires a separate four-tap building check in the sun pass.
+    return distanceToEye >= 18.f && (phase & 1u) != 0u;
+}
+
 // Phase zero always traces. Only a stable, distant interior of a
 // building shadow may extend a verified result across two extra phases.
 DXR_SHARED bool FarShadowReuse(float depth, float motionSq, DXR_UINT category)

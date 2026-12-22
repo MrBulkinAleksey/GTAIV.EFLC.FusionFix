@@ -339,7 +339,8 @@ bool TryReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
     if (changedCoverage || (flags & required) != required || !(passOptions.w & HasSurfaceHistory) ||
         !HasShortLightingHistory() || (qualityFlags & DisableLightingReuse) ||
         !CanReuseReceiverLighting(passOptions.w) || debugView || areaCount ||
-        dist < ((passOptions.w & SunShadowPass) ? 18.0 : 12.0) || dist > reuseDistance) return false;
+        dist < 12.0 || dist > reuseDistance) return false;
+    if ((passOptions.w & SunShadowPass) && !CanSkipSunPass(dist,SunShadowPhase(frame,cell.x,cell.y))) return false;
     const uint phase = (frame + (cell.x >> 3u) + 2u * (cell.y >> 3u)) % 5u;
     const bool adaptive = !(qualityFlags & DisableAdaptiveGI) && (flags & FlagAdaptive);
     const bool distant = dist > 35.0;

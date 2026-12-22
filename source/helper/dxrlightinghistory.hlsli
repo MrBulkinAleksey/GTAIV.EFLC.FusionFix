@@ -74,7 +74,7 @@ bool SameBuildingShadow(int2 tap, float depth, float3 n, uint category)
 bool ReuseBuildingShadow(uint2 pixel, float3 relativePos, float3 n, out bool extend)
 {
     extend = false;
-    const uint phase = frame & 3u;
+    const uint phase = SunShadowPhase(frame,pixel.x >> 1u,pixel.y >> 1u);
     if (!phase || !(flags & 0x80000000u) || !(passOptions.w & HasSurfaceHistory) ||
         (passOptions.w & HasLodTransitions) || (qualityFlags & DisableLightingReuse)) return false;
     const float4 prev = mul(relativeWorldToPreviousClip,float4(relativePos,1.0));
