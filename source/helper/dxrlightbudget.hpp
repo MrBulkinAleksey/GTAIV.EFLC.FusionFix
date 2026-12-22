@@ -274,6 +274,34 @@ namespace DxrReflections
         return work == GridWork::Reuse || work == GridWork::ReuseBand;
     }
 
+    // Pair each indirect water dispatch with its own tile count. A dry
+    // dispatch can still include queue dependencies and transition costs.
+    struct WaterTileStats
+    {
+        uint32_t dry{}, wet{};
+        uint64_t tiles{};
+        double dryMs{}, wetMs{};
+
+        constexpr void Record(uint32_t count, double ms)
+        {
+            if (count)
+            {
+                ++wet;
+                tiles += count;
+                wetMs += ms;
+            }
+            else
+            {
+                ++dry;
+                dryMs += ms;
+            }
+        }
+
+        constexpr double MeanTiles() const { return wet ? double(tiles) / wet : 0.0; }
+        constexpr double MeanWetMs() const { return wet ? wetMs / wet : 0.0; }
+        constexpr double MeanDryMs() const { return dry ? dryMs / dry : 0.0; }
+    };
+
     struct LightGridStats
     {
         uint32_t resets{}, changed{}, height{}, reused{}, band{};

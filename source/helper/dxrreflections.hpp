@@ -1525,7 +1525,11 @@ namespace DxrReflections
                     gridAtSubmit[slot] = gridWork;
                 }
 
-                if (profile || detectWater)
+                // Sample the existing indirect count after the last timestamp.
+                // Full profiling already copies this word on every submission.
+                const bool sampleWater = tiledWater && queryHeap && counters && (profile || cb.frame % 13u == 0u);
+                waterSampleAtSubmit[slot] = sampleWater;
+                if (profile || detectWater || sampleWater)
                 {
                     BufferUse(cmd, workList.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, false);
                     lensReady[slot] = captureLenses;
@@ -1534,7 +1538,7 @@ namespace DxrReflections
                         lensFrames[slot] = cb.frame;
                         lensRows[slot] = previousLenses;
                     }
-                    // Discovery alone only needs the water count. Keep the same slot layout.
+                    // Discovery and timing only need the water count.
                     const UINT offset = profile ? 0u : WaterTileCountIndex * sizeof(uint32_t);
                     const UINT bytes = profile ? (captureLenses ? ReadbackBytes : EventBytes) : sizeof(uint32_t);
                     cmd->CopyBufferRegion(counters.Get(), slot * ReadbackBytes + offset, workList.Get(), offset, bytes);
@@ -1782,6 +1786,8 @@ namespace DxrReflections
         uint32_t asyncProbes = 0, asyncVolumes = 0;
         double timingSumsMs[TimestampsPerFrame - 1]{};
         GridWork gridAtSubmit[FrameSlots]{};
+        bool waterSampleAtSubmit[FrameSlots]{};
+        WaterTileStats waterStats{};
         LightGridStats gridStats{};
         uint32_t timingSamples = 0;
 
@@ -2267,6 +2273,7 @@ namespace DxrReflections
             const auto* ticks = mappedTicks + slot * TimestampsPerFrame;
             const double toMs = 1000.0 / double(timestampFreq);
             const UINT last = queries.count;
+            const double beforeWater = timingSumsMs[13];
             const bool valid = queries.Accumulate(ticks, toMs, timingSumsMs);
             queries.count = 0;
             if (!valid) return 0;
@@ -2282,7 +2289,10 @@ namespace DxrReflections
                 minHeight = maxHeight = heightAtSubmit[slot];
                 asyncProbes = asyncVolumes = 0;
                 volumeTimes = {};
+                waterStats = {};
             }
+            if (waterSampleAtSubmit[slot] && mappedCounters)
+                waterStats.Record(mappedCounters[slot * HeaderWords + WaterTileCountIndex],timingSumsMs[13] - beforeWater);
             if (volumeQueries[slot].count && asyncAtSubmit[slot])
                 volumeTimes.Record(volumeQueries[slot], mappedTicks + VolumeQueryBase(slot), volumeTicksPerMs[slot]);
             minWidth = (std::min)(minWidth, widthAtSubmit[slot]);
@@ -2320,6 +2330,9 @@ namespace DxrReflections
                     log("DXR lighting GPU avg ms: probes %.2f, fog %.2f, surface %.2f, water %.2f, resolve %.2f (surface includes diffuse traversal %.2f)",
                         timingSumsMs[7] * inv, timingSumsMs[8] * inv, tSurface,
                         timingSumsMs[13] * inv, tResolve, timingSumsMs[9] * inv);
+                if (waterStats.dry || waterStats.wet)
+                    log("DXR water dispatch: dry %.3f ms (%u samples), wet %.3f ms (%u samples, %.1f tiles per wet frame)",
+                        waterStats.MeanDryMs(), waterStats.dry, waterStats.MeanWetMs(), waterStats.wet, waterStats.MeanTiles());
                 if (tSurface > 0)
                     log("DXR surface GPU avg ms: diffuse hits %.3f, sun %.3f, local %.3f, shading and history %.3f",
                         timingSumsMs[9]*inv, timingSumsMs[10]*inv, timingSumsMs[11]*inv, timingSumsMs[12]*inv);

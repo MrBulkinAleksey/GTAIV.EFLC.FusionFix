@@ -6706,6 +6706,20 @@ TEST(scene_light_cluster_height_keeps_both_grids_stable_within_a_metre)
     }
 }
 
+TEST(scene_water_tile_timings_separate_empty_dispatches)
+{
+    DxrReflections::WaterTileStats stats{};
+    stats.Record(0,0.125);
+    CHECK(stats.MeanWetMs() == 0.0 && stats.MeanTiles() == 0.0);
+    stats.Record(1,0.25);
+    stats.Record(0,0.375);
+    stats.Record(32,1.25);
+    CHECK(stats.wet == 2 && stats.dry == 2);
+    CHECK(stats.MeanTiles() == 16.5 && stats.MeanWetMs() == 0.75 && stats.MeanDryMs() == 0.25);
+    stats = {};
+    CHECK(stats.MeanDryMs() == 0.0 && stats.MeanWetMs() == 0.0);
+}
+
 TEST(scene_light_grid_reports_height_only_when_the_light_key_is_stable)
 {
     using namespace DxrReflections;
