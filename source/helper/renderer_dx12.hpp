@@ -60,7 +60,7 @@ namespace RenderScene::DX12
         Upscaler& GetUpscaler() { return upscaler; }
         const Upscaler& GetUpscaler() const { return upscaler; }
         ID3D12Fence* SceneFence() const { return scene ? scene->Fence() : nullptr; }
-        bool NeedsReleaseBudget() const { return scene && scene->NeedsReleaseBudget(); }
+        bool NeedsReleaseBudget(bool motionOnly = false) const { return scene && scene->NeedsReleaseBudget(motionOnly); }
         uint64_t SceneSubmittedFence() const { return scene ? scene->SubmittedFence() : 0; }
 
         // Call after draining in-flight work, before unmapping the packet.

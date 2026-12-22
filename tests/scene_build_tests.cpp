@@ -225,6 +225,25 @@ TEST(scene_attribute_growth_copies_only_the_old_prefix_and_preserves_offsets)
     CHECK(compact.capacity == initial.capacity && !compact.copyBytes && compact.repack);
 }
 
+TEST(scene_fragmented_attributes_allow_one_bounded_gpu_migration)
+{
+    using Plan = DxrScene::AttributePlan;
+    constexpr uint32_t mib = 1u << 20;
+    constexpr Plan compact(96*mib,23*mib,26*mib,2*mib);
+    CHECK(Plan::NearLimit(compact.capacity,23*mib));
+    CHECK(!Plan::NearLimit(compact.capacity,22*mib));
+    CHECK(!compact.PreferMigration(26*mib,0));
+    CHECK(!compact.PreferMigration(26*mib,400*mib-1));
+    CHECK(compact.PreferMigration(26*mib,400*mib));
+    CHECK(!compact.PreferMigration(37*mib,900*mib));
+    constexpr Plan migration(compact.capacity,23*mib,26*mib,0);
+    CHECK(!migration.repack && migration.copyBytes == 92*mib);
+    CHECK(migration.capacity == Plan::FirstGrowth);
+    constexpr Plan later(migration.capacity,35*mib,38*mib,2*mib);
+    CHECK(later.repack && !later.PreferMigration(38*mib,900*mib));
+    CHECK(!Plan::NearLimit(later.capacity,35*mib));
+}
+
 TEST(scene_compact_world_hysteresis_avoids_streaming_layout_flips)
 {
     using Plan = DxrScene::TopPlan;

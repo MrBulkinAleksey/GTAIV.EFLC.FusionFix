@@ -318,9 +318,10 @@ namespace DxrScene
         }
         ID3D12Fence* Fence() const { return fence.Get(); }
         uint64_t SubmittedFence() const { return fenceValue; }
-        bool NeedsReleaseBudget() const
+        bool NeedsReleaseBudget(bool motionOnly = false) const
         {
-            return releaseJob && retired.size() >= RetiredBatch::MinAsyncCount && !ReleaseBusy();
+            return (!motionOnly && AttributePlan::NearLimit(normalCapacityBytes,normalWords)) ||
+                (releaseJob && retired.size() >= RetiredBatch::MinAsyncCount && !ReleaseBusy());
         }
         bool Unavailable() const
         {
@@ -2890,7 +2891,7 @@ namespace DxrScene
 
         // Each mesh owns a contiguous range in a single raw buffer. When
         // growing, keep offsets and patch changed rows after the GPU copy.
-        void UploadAttributes(std::vector<Bottom*>& added, const std::vector<Bottom*>& updated)
+        void UploadAttributes(std::vector<Bottom*>& added, const std::vector<Bottom*>& updated, uint64_t headroom)
         {
             if (added.empty() && updated.empty())
                 return;
@@ -2917,7 +2918,24 @@ namespace DxrScene
             uint64_t freeWords = 0;
             if (uint64_t(normalWords) * 4 > normalCapacityBytes)
                 for (const auto& hole : holes) freeWords += hole.second;
-            const AttributePlan plan(normalCapacityBytes,previousWords,normalWords,freeWords);
+            AttributePlan plan(normalCapacityBytes,previousWords,normalWords,freeWords);
+            constexpr auto readState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            ComPtr<ID3D12Resource> nextBuffer;
+            if (plan.PreferMigration(normalWords,headroom))
+            {
+                // Allocation is the only speculative step. Preserve the old
+                // offsets and the original compact plan until it succeeds.
+                const AttributePlan migration(normalCapacityBytes,previousWords,normalWords,0);
+                try
+                {
+                    nextBuffer = Buffer(migration.capacity,false,readState,false,L"DxrNormalBuffer");
+                    plan = migration;
+                }
+                catch (const std::runtime_error&)
+                {
+                    if (FAILED(device->GetDeviceRemovedReason())) throw;
+                }
+            }
             const bool repack = plan.repack;
             const bool grow = plan.capacity > normalCapacityBytes;
             if (repack)
@@ -2938,21 +2956,21 @@ namespace DxrScene
             }
             else if (grow)
             {
-                constexpr auto readable = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                auto next = Buffer(plan.capacity,false,readable,false,L"DxrNormalBuffer");
+                if (!nextBuffer)
+                    nextBuffer = Buffer(plan.capacity,false,readState,false,L"DxrNormalBuffer");
                 if (plan.copyBytes)
                 {
-                    Transition(normalBuffer.Get(),readable,D3D12_RESOURCE_STATE_COPY_SOURCE);
-                    Transition(next.Get(),readable,D3D12_RESOURCE_STATE_COPY_DEST);
-                    list->CopyBufferRegion(next.Get(),0,normalBuffer.Get(),0,plan.copyBytes);
+                    Transition(normalBuffer.Get(),readState,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    Transition(nextBuffer.Get(),readState,D3D12_RESOURCE_STATE_COPY_DEST);
+                    list->CopyBufferRegion(nextBuffer.Get(),0,normalBuffer.Get(),0,plan.copyBytes);
                     // Finish the prefix copy before overlapping patches to
                     // reused holes and this packet's animated normals.
-                    Transition(next.Get(),D3D12_RESOURCE_STATE_COPY_DEST,readable);
+                    Transition(nextBuffer.Get(),D3D12_RESOURCE_STATE_COPY_DEST,readState);
                     migratedBytes += plan.copyBytes;
                     ++attributeGrows;
                 }
                 RetireResource(std::move(normalBuffer),normalCapacityBytes);
-                normalBuffer = std::move(next);
+                normalBuffer = std::move(nextBuffer);
                 normalCapacityBytes = plan.capacity;
             }
 
@@ -3669,7 +3687,7 @@ namespace DxrScene
             const size_t baseAdded = added.size();
             PrepareDetail(added);
             const bool pageUpload = added.size()!=baseAdded;
-            UploadAttributes(added, updatedBottoms);
+            UploadAttributes(added, updatedBottoms, releaseHeadroom);
             QueryPerformanceCounter(&stages.geometry);
 
             void* mapped = nullptr;

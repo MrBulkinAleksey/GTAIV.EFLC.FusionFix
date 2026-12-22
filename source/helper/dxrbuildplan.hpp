@@ -503,11 +503,26 @@ namespace DxrScene
     };
 
     // Attribute offsets are in words, GPU allocations and copies in bytes.
-    // Repack only when reclaiming holes avoids allocating a larger buffer.
+    // A full repack uploads every resident mesh again. Permit one optional
+    // growth step at the initial capacity when both buffers fit comfortably.
     struct AttributePlan
     {
+        static constexpr uint64_t Initial = 96ull << 20;
+        static constexpr uint64_t FirstGrowth = Initial + Initial / 2;
+
+        static constexpr bool NearLimit(uint64_t bytes, uint32_t words)
+        {
+            return bytes == Initial && uint64_t(words)*4 + (4ull << 20) >= bytes;
+        }
+
         uint64_t capacity, copyBytes = 0;
         bool repack = false;
+
+        constexpr bool PreferMigration(uint32_t words, uint64_t headroom) const
+        {
+            return repack && capacity == Initial && uint64_t(words)*4 <= FirstGrowth &&
+                CanDeferSceneRelease(headroom,FirstGrowth,false);
+        }
 
         constexpr AttributePlan(uint64_t bytes, uint32_t previousWords, uint32_t words, uint64_t freeWords)
             : capacity(bytes)
@@ -519,7 +534,7 @@ namespace DxrScene
                 repack = true;
                 return;
             }
-            const uint64_t grown = (std::max)(bytes + bytes / 2, uint64_t(96) << 20);
+            const uint64_t grown = (std::max)(bytes + bytes / 2, Initial);
             capacity = ((std::max)(grown,end) + 65535) & ~uint64_t(65535);
             copyBytes = uint64_t(previousWords) * 4;
         }

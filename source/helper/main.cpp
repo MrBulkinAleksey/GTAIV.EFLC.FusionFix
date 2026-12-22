@@ -2737,7 +2737,7 @@ namespace
                     const uint64_t waitVal = device.cpuSync ? 0ull : device.direct.lastSignal;
                     const bool reportMemory = newEpoch && renderer.SceneFence();
                     const bool queryMemory = reportMemory ||
-                        (packet->Serial != packet->SeenSerial && renderer.NeedsReleaseBudget());
+                        (packet->Serial != packet->SeenSerial && renderer.NeedsReleaseBudget(packet->MotionOnly != 0));
                     const bool available = renderer.Update(*packet,device.device.Get(),sceneQueue,Log,
                         dxrStartup == DxrStartup::Compiling,waitFence,waitVal,
                         queryMemory ? device.ReportVideoMemory(reportMemory) : 0);
