@@ -520,14 +520,16 @@ private:
                 const auto guides = RenderScene::ScreenGuides::Required(out.FeatureFlags, out.Water ? out.WaterFlags : 0u);
                 out.MaterialId = guides.material && R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr;
                 out.Diffuse = guides.diffuse && R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
-                const uint32_t age = FrameHistory::Frame() - R.environmentFrame;
-                if (R.bRTEnvironment && !R.bInteriorScene && R.environmentFrame && age <= RenderScene::ScreenGuides::MaxEnvironmentAge &&
-                    R.RTEnvironmentTex && (reflections && R.fGameReflectionScale > 0.f))
+                const uint32_t agePlusOne = RenderScene::ScreenGuides::EnvironmentAgePlusOne(
+                    FrameHistory::Frame(), R.environmentFrame, FrameHistory::IsCameraCut(),
+                    !TemporalAA::PreviousCamera.Valid || TemporalAA::PreviousCamera.Cut);
+                if (agePlusOne && R.bRTEnvironment && !R.bInteriorScene && R.RTEnvironmentTex &&
+                    reflections && R.fGameReflectionScale > 0.f)
                 {
                     out.Environment = R.RTEnvironmentTex->mD3DTexture;
                     out.EnvironmentFrame = R.environmentFrame;
                     std::memcpy(out.EnvironmentView, R.environmentView, sizeof(out.EnvironmentView));
-                    out.EnvironmentView[3] = float(age + 1);
+                    out.EnvironmentView[3] = float(agePlusOne);
                 }
                 // Only secondary hits sample the pre-fog scene. Shadows,
                 // AO and fog alone do not need an FP16 scene transfer.

@@ -3385,6 +3385,21 @@ TEST(scene_raster_guides_follow_active_ray_consumers)
     CHECK(!RS::ScreenGuides::UseEnvironment(probes, true, std::numeric_limits<float>::quiet_NaN()));
 }
 
+TEST(environment_sky_never_crosses_a_cut_on_either_half_rate_frame)
+{
+    using Guides = RS::ScreenGuides;
+    CHECK(Guides::EnvironmentAgePlusOne(54,54,true,true) == 1u);
+    CHECK(Guides::EnvironmentAgePlusOne(55,54,false,true) == 2u);
+    CHECK(Guides::EnvironmentAgePlusOne(56,54,false,false) == 3u);
+    CHECK(!Guides::EnvironmentAgePlusOne(55,54,true,false));
+    CHECK(!Guides::EnvironmentAgePlusOne(56,54,true,false));
+    CHECK(!Guides::EnvironmentAgePlusOne(56,54,false,true));
+    CHECK(!Guides::EnvironmentAgePlusOne(57,54,false,false));
+    CHECK(!Guides::EnvironmentAgePlusOne(54,55,false,false));
+    CHECK(!Guides::EnvironmentAgePlusOne(1,0,false,false));
+    CHECK(Guides::EnvironmentAgePlusOne(1,0xffffffffu,false,false) == 3u);
+}
+
 TEST(environment_hit_reuse_requires_history_and_nearby_capture)
 {
     using Guides = RS::ScreenGuides;

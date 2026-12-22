@@ -610,6 +610,17 @@ namespace RenderScene
         // Probes can also sample this map on the compute queue. Keep host
         // copies, barrier placement and shader availability in agreement.
         static constexpr uint32_t MaxEnvironmentAge = 2;
+        // The sky can use a fresh capture even on a cut. With half-rate
+        // updates the oldest allowed capture crosses two frame boundaries.
+        static constexpr uint32_t EnvironmentAgePlusOne(uint32_t frame, uint32_t capture,
+            bool cut, bool previousCut)
+        {
+            const uint32_t age = frame - capture;
+            if (!capture || age > MaxEnvironmentAge || (age && cut) || (age == 2 && previousCut))
+                return 0;
+            return age + 1;
+        }
+
         static constexpr bool UseEnvironment(uint32_t flags, bool hasMaterial, float agePlusOne)
         {
             return (flags & ReflectionFlags::Reflections) && hasMaterial &&
