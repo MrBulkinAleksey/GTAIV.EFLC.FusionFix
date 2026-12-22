@@ -2503,6 +2503,21 @@ TEST(taa_border_clamping_cannot_confirm_a_single_foreground_tap)
             layers = AddForegroundDepth(layers,0.94f);
     CHECK(layers.closest == 0.94f && !ForegroundSupported(layers,z));
     CHECK(ForegroundSupported(AddForegroundDepth(layers,0.94f),z));
+    CHECK(!SteadyForegroundSupported(layers,z,0.002f));
+    CHECK(SteadyForegroundSupported(AddForegroundDepth(layers,0.94f),z,0.002f));
+}
+
+TEST(steady_depth_keeps_the_clamp_but_requires_two_matching_log_depth_donors)
+{
+    using namespace RasterHistory;
+    constexpr float z = 0.75f, edge = 1.f / 512.f;
+    const auto single = AddForegroundDepth({z,z},z - 4*edge);
+    CHECK(single.closest == z - 4*edge);
+    CHECK(!SteadyForegroundSupported(AddForegroundDepth(single,z + edge),z,edge));
+    CHECK(!SteadyForegroundSupported(AddForegroundDepth(single,z - 2*edge),z,edge));
+    CHECK(SteadyForegroundSupported(AddForegroundDepth(single,z - 3*edge),z,edge));
+    // The pair is close enough, but only one tap cleared the receiver.
+    CHECK(!SteadyForegroundSupported({z - 2*edge,z - edge},z,edge));
 }
 
 TEST(upscale_thin_foreground_counts_only_visible_neighbours)

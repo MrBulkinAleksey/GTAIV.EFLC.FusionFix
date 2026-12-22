@@ -518,35 +518,37 @@ float4 PS_SteadyDepth(float2 uv : TEXCOORD0) : COLOR0
     [branch] if (gSteadyBlend.w <= 0.0)
         return float4(now, 0.0, 0.0, 1.0);
 
-    float nearest = now;
+    ForegroundDepths layers = {now, now};
     float farthest = now;
     float2 nearestOffset = 0.0;
 
     [unroll]
     for (int i = 0; i < 8; ++i)
     {
-        float d = tex2Dlod(SteadyNowTex, float4(uv + offsets[i] * gSteadyTexel.xy, 0.0, 0.0)).r;
-        if (d < nearest)
-        {
-            nearest = d;
-            nearestOffset = offsets[i];
-        }
+        float2 tap = uv + offsets[i] * gSteadyTexel.xy;
+        float d = tex2Dlod(SteadyNowTex, float4(tap, 0.0, 0.0)).r;
+        // A clamped border tap can't supply a second foreground vote.
+        if (!InsideRaster(tap.x, tap.y, 1.0, 1.0)) d = now;
+        if (d < layers.closest) nearestOffset = offsets[i];
+        layers = AddForegroundDepth(layers, d);
         farthest = max(farthest, d);
     }
 
     // Flat surfaces barely move with the jitter
     [branch]
-    if (farthest - nearest <= gSteadyEdge.x)
+    if (farthest - layers.closest <= gSteadyEdge.x)
         return float4(now, 0.0, 0.0, 1.0);
 
     float2 receiver;
     [branch] if (!HistoryReceiver(SteadyMotionTex, uv, receiver))
         return float4(now, 0.0, 0.0, 1.0);
 
-    if (now - nearest <= gSteadyEdge.x) nearestOffset = 0.0;
+    // Keep an isolated foreground sample in the depth clamp, but don't
+    // let that sample move the receiver's history across the silhouette.
+    if (!SteadyForegroundSupported(layers, now, gSteadyEdge.x)) nearestOffset = 0.0;
     float2 motion = HistoryMotion(SteadyMotionTex, uv, gSteadyTexel.xy, nearestOffset, receiver);
     float2 historyUV = uv + motion;
-    float history = clamp(tex2Dlod(SteadyHistTex, float4(historyUV, 0.0, 0.0)).r, nearest, farthest);
+    float history = clamp(tex2Dlod(SteadyHistTex, float4(historyUV, 0.0, 0.0)).r, layers.closest, farthest);
     float speed = length(motion * gSteadyTexel.zw);
     float weight = lerp(gSteadyBlend.x, gSteadyBlend.y, saturate(speed * gSteadyBlend.z));
     return float4(lerp(history, now, weight), 0.0, 0.0, 1.0);

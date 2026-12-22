@@ -167,6 +167,16 @@ bool ForegroundSupported(ForegroundDepths depths, float receiver)
     return depths.second < receiver && depths.second - depths.closest <= InputDepthTolerance(depths.closest);
 }
 
+// On a logarithmic depth buffer a fixed difference represents a distance
+// ratio. Both neighbours must clear the edge and belong to the same layer.
+#ifdef __cplusplus
+inline constexpr
+#endif
+bool SteadyForegroundSupported(ForegroundDepths depths, float receiver, float edge)
+{
+    return receiver - depths.second > edge && depths.second - depths.closest <= edge;
+}
+
 #ifdef __cplusplus
 }
 #endif
