@@ -547,6 +547,51 @@ namespace DxrReflections
         }
     };
 
+    // A conservative radial interval for every lamp along all view rays.
+    // Intersect the range sphere with a sphere enclosing the finite cone.
+    // Horizontal aperture offsets expand both bounds by the same amount.
+    struct FogDepthMasks
+    {
+        uint32_t words[32][8]{};
+
+        void Add(uint32_t index, const RenderScene::Light& lamp, const LightBounds& bounds,
+            const float* eye, uint32_t slices)
+        {
+            if (index >= RenderScene::MaxLights || !slices || slices > 32u) return;
+            const float x = lamp.Position[0]-eye[0], y = lamp.Position[1]-eye[1], z = lamp.Position[2]-eye[2];
+            const float distance = std::sqrt(x*x+y*y+z*z);
+            const float margin = bounds.offset + 0.1f;
+            float lo = distance-bounds.reach-margin, hi = distance+bounds.reach+margin;
+            if (lo > 96.f) return;
+            if (ClusterUsesCone(lamp.Flags,lamp.Pad[0],lamp.OuterCos,true) && bounds.reach < 4096.f)
+            {
+                const auto* d = lamp.Direction;
+                const float length = std::sqrt(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
+                if (length > 1e-4f)
+                {
+                    const float cosine = (std::min)(lamp.OuterCos/length,1.f);
+                    // At narrow angles the sphere must also contain the apex.
+                    const float shift = bounds.reach * (cosine > 0.70710678f ? 0.5f/cosine : cosine);
+                    const float reach = (std::max)(shift,bounds.reach*std::sqrt(1.f-cosine*cosine)) + margin;
+                    const float offset = shift/length;
+                    const float a = x+offset*d[0], b = y+offset*d[1], c = z+offset*d[2];
+                    const float centre = std::sqrt(a*a+b*b+c*c);
+                    lo = (std::max)(lo,centre-reach);
+                    hi = (std::min)(hi,centre+reach);
+                }
+            }
+            // IntegrateFog samples the midpoint of quadratic slice endpoints.
+            const float scale = 48.f / float(slices*slices);
+            for (uint32_t k = 0; k < slices; ++k)
+            {
+                const float depth = scale * float(k*k + (k+1u)*(k+1u));
+                if (depth > hi) break;
+                if (depth >= lo) words[k][index/32u] |= 1u << (index%32u);
+            }
+        }
+    };
+    static_assert(sizeof(FogDepthMasks) == 1024);
+
     // One byte per XY cell, packed four per shader scalar. Build these
     // alongside the individual masks while each light's bounds are known.
     struct LightCellWords

@@ -45,7 +45,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
             uint4 history;
             bool hasHistory;
             float3 scattered;
-            lamp = SampleFogLights(p,seed,lampHint,meta,history,hasHistory,scattered);
+            lamp = SampleFogLights(p,k,seed,lampHint,meta,history,hasHistory,scattered);
             if (!(meta.x & FogFlashBit)) lamp += scattered;
             lamp += FogSign(p,seed);
             if (probeHistory && endDistance < 32.0)
@@ -68,7 +68,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
             fogCells[FogAddress(id.xy,k-1u)] = uint4(PackFogIncident(lamp,visibility),meta);
             lamp *= FogLocalPhase(dir,meta.y >> 16u);
         }
-        else lamp = FogLamp(p,lampHint,true);
+        else lamp = FogLamp(p,lampHint,true,k);
         float3 sun = 0.0;
         if (visibility > 0.0) sun = sunlight * (visibility * FogSunTransmission(p));
         float3 scatter = ambientColor * ambientScale + lamp + sun;

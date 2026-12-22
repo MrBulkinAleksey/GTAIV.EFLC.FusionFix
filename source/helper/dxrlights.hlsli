@@ -459,7 +459,7 @@ LightIterator BeginSurfaceLights(float3 pos, bool primary = false)
 // Stackless depth-first walk. Skip a subtree only when even the nearest
 // point, brightest lamp and longest reach cannot meet the requested power.
 // Normal lighting asks for every nonzero light. Fog can tighten the cutoff.
-bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0, uint fogSlice = 9u, bool primary = false)
+bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0, uint fogSlice = 9u, bool primary = false, uint fogStep = 0u)
 {
     index = 0u;
     if (iter.tree && !iter.cluster)
@@ -510,6 +510,8 @@ bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0, 
         }
         else
             iter.remaining = 0xffffffffu;
+        if (fogStep)
+            iter.remaining &= fogDepthMasks[2u*(fogStep-1u)+(iter.word >> 2u)][iter.word & 3u];
         if (primary) iter.remaining &= ShadowMask(iter.word,iter.tree);
     }
     index = iter.word * 32u + firstbitlow(iter.remaining);

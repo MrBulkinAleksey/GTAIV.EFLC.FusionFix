@@ -910,6 +910,7 @@ namespace DxrReflections
                     return int(std::clamp(std::floor(v), -1.0f, 16.0f));
                 };
                 FogGuides fog{};
+                FogDepthMasks depthMasks{};
                 fog.instances = scene.PlacedInstances();
                 const bool maskFogLights = (cb.flags & F::Fog) && !(disabled & Protocol::PerfDisable::FogLights);
                 fog.slices = FogSliceCount(cb.budgetPressure);
@@ -948,6 +949,7 @@ namespace DxrReflections
                     if (fogLamp)
                     {
                         fog.anyLamp = 1;
+                        depthMasks.Add(i,l,bounds,cb.eyePosition,fog.slices);
                         const auto bit = 1u << (i % 32);
                         fog.height[8][i / 32] |= bit;
                         // Widen each 12 m slab at its boundaries. Preserve the
@@ -1183,6 +1185,7 @@ namespace DxrReflections
                 else scene.FillVisibility(visibility, cb.eyePosition);
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + VisibilityOffset, &visibility, DxrScene::Scene::VisibilityBytes);
                 std::memcpy(frameBytes + CellWordsOffset, &cellWords, sizeof(cellWords));
+                if (maskFogLights) std::memcpy(frameBytes + FogDepthOffset,&depthMasks,sizeof(depthMasks));
                 std::memcpy(frameBytes + FogOffset, &fog, sizeof(fog));
                 EmissionHistory changes{};
                 MapEmitters(cb, lampCount, changes);
@@ -1646,7 +1649,9 @@ namespace DxrReflections
         static_assert(SpriteTextureOffset - NeeOffset == 34032);
         static constexpr UINT64 CellWordsOffset = SpriteTextureOffset + Protocol::ReflectionSprites::MaxLocal * sizeof(SpriteTexture);
         static_assert(CellWordsOffset - NeeOffset == 35056);
-        static constexpr UINT64 GuideEnd = CellWordsOffset + sizeof(LightCellWords);
+        static constexpr UINT64 FogDepthOffset = CellWordsOffset + sizeof(LightCellWords);
+        static_assert(FogDepthOffset - NeeOffset == 35312);
+        static constexpr UINT64 GuideEnd = FogDepthOffset + sizeof(FogDepthMasks);
         static constexpr UINT64 EffectsOffset = (GuideEnd + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 30336);
         static_assert(ReflectorOffset - NeeOffset == 30528);

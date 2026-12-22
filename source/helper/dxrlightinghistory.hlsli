@@ -61,22 +61,45 @@ bool ProjectLightingReceiver(uint2 pixel, float3 relative, out float2 grid, out 
     return true;
 }
 
-// Only reuse a confirmed opaque building blocker once. A clear sample always
-// traces the whole scene so newly arrived dynamic casters remain visible.
-bool ReuseBuildingShadow(uint2 pixel, float3 relativePos, float3 n)
+bool SameBuildingShadow(int2 tap, float depth, float3 n, uint category)
 {
-    if (!(flags & 0x80000000u) || !(passOptions.w & HasSurfaceHistory) || !(frame & 1u)) return false;
-    const float4 prev = mul(relativeWorldToPreviousClip, float4(relativePos, 1.0));
-    if (!(prev.w >= 15.0)) return false;
+    const float4 guide = previousSurface[tap];
+    return guide.w < 0.0 && isfinite(guide.w) && abs(guide.z-depth) < depth*0.002 &&
+        dot(UnpackOctNormal(guide.xy),n) > 0.99 && LightingHistoryClass(asuint(guide.w)) == category;
+}
+
+// Clear receivers and dynamic casters never seed the building bit. Near
+// receivers keep the full contact test. At distance require the whole
+// reprojection footprint to agree before extending a stationary shadow.
+bool ReuseBuildingShadow(uint2 pixel, float3 relativePos, float3 n, out bool extend)
+{
+    extend = false;
+    const uint phase = frame & 3u;
+    if (!phase || !(flags & 0x80000000u) || !(passOptions.w & HasSurfaceHistory) ||
+        (passOptions.w & HasLodTransitions) || (qualityFlags & DisableLightingReuse)) return false;
+    const float4 prev = mul(relativeWorldToPreviousClip,float4(relativePos,1.0));
+    if (!(prev.w >= 18.0 && dot(relativePos,relativePos) >= 18.0*18.0)) return false;
     const float2 projected = PreviousRaster(prev);
     const float2 motion = HistoryMotion(projected,pixel);
-    if (!(dot(motion,motion) <= 4.0) || !FollowsCamera(pixel,motion)) return false;
-    int2 tap;
-    if (!PreviousCell(projected,tap)) return false;
-    const float4 guide = previousSurface[tap];
-    if (!(guide.w < 0.0 && isfinite(guide.w) && abs(guide.z - prev.w) < prev.w * 0.002 &&
-        dot(UnpackOctNormal(guide.xy), n) > 0.99)) return false;
-    return LightingHistoryClass(asuint(guide.w)) == LightingMaterialClass(pixel);
+    const float motionSq = dot(motion,motion);
+    if (!(motionSq <= 4.0) || !InsidePreviousRaster(projected) || !FollowsCamera(pixel,motion)) return false;
+    const uint category = LightingMaterialClass(pixel);
+    if (category == 2u) return false;
+    const float2 grid = LightingGrid(projected,frame-1u);
+    const int2 nearest = int2(grid+0.5);
+    if (!SameBuildingShadow(nearest,prev.w,n,category)) return false;
+    const bool farReuse = (passOptions.w & HasMaterialGuide) && FarShadowReuse(prev.w,motionSq,category);
+    if (!farReuse) return (phase & 1u) != 0u;
+    const int2 corner = int2(floor(grid));
+    if (!InsideLightingGrid(corner) || !InsideLightingGrid(corner+1)) return false;
+    [unroll] for (int j=0; j<4; ++j)
+    {
+        const int2 tap = corner + int2(j&1,j>>1);
+        [branch] if (any(tap != nearest))
+            if (!SameBuildingShadow(tap,prev.w,n,category)) return false;
+    }
+    extend = phase != 3u;
+    return true;
 }
 
 float4 FilterReceiverOcclusion(float4 fresh, float4 prior, float keep)
@@ -185,7 +208,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         const float edge = smoothstep(0.12, 0.45, abs(sampleValue.w - history.w));
         if (isfinite(keep))
         {
-            result.w = lerp(sampleValue.w,history.w,min(keep,shadowLimit)*(1.0-0.55*edge));
+            result.w = lerp(sampleValue.w,history.w,min(keep,shadowLimit)*ShadowHistoryWeight(velocity,edge));
             if (separate) occlusion = FilterReceiverOcclusion(fresh,lastOcclusion,keep);
         }
     }
@@ -264,7 +287,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         const float priorShadow = sum.w / weight;
         const float edge = smoothstep(0.12, 0.45, abs(sampleValue.w - priorShadow));
         const float keep = min(trust * shadowPersistence,shadowLimit);
-        result.w = lerp(result.w, lerp(sampleValue.w, priorShadow, keep * (1.0 - 0.55 * edge)), confidence);
+        result.w = lerp(result.w, lerp(sampleValue.w, priorShadow, keep * ShadowHistoryWeight(velocity,edge)), confidence);
         if (separate)
             occlusion = lerp(occlusion,FilterReceiverOcclusion(fresh,priorOcclusion/weight,keep),confidence);
         const float3 prior = sum.rgb / weight;

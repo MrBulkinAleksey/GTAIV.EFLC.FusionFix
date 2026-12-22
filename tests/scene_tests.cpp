@@ -7137,6 +7137,54 @@ TEST(scene_transmission_keeps_geometry_and_animates_control_channels)
     }
 }
 
+TEST(scene_far_shadow_reuse_keeps_near_motion_and_vehicle_edges_fresh)
+{
+    using namespace DxrReflections;
+    CHECK(!FarShadowReuse(35.f,0.f,0u));
+    CHECK(!FarShadowReuse(40.f,0.26f,0u));
+    CHECK(!FarShadowReuse(40.f,0.f,2u));
+    CHECK(FarShadowReuse(40.f,0.25f,1u));
+    CHECK(ShadowHistoryWeight(16.f,0.f) == 1.f);
+    CHECK(ShadowHistoryWeight(0.f,1.f) > 0.44f);
+    CHECK(ShadowHistoryWeight(16.f,1.f) < 0.11f);
+}
+
+TEST(scene_fog_depth_masks_cover_paired_cones_and_partial_light_words)
+{
+    using namespace DxrReflections;
+    const float eye[3]{};
+    RS::Light light{};
+    light.Flags = RS::LightFlags::Spot;
+    light.HalfSpacing = 0.9f;
+    light.Position[0] = 45.f;
+    light.InverseRadius = 1.f/30.f;
+    for (unsigned slices : {16u,20u,24u,28u,32u})
+        for (float direction : {-1.f,1.f})
+            for (float aperture : {0.1f,0.7f,0.99f})
+            {
+                light.Direction[0] = direction;
+                light.OuterCos = aperture;
+                const LightBounds bounds(light);
+                FogDepthMasks masks;
+                masks.Add(255,light,bounds,eye,slices);
+                CHECK(masks.words[0][7] == 0u);
+                CHECK(masks.words[slices-1][7] == 0u);
+                bool hit = false;
+                for (unsigned k=0; k<slices; ++k)
+                {
+                    const float depth = 48.f*float(k*k+(k+1)*(k+1))/float(slices*slices);
+                    const float along = (depth-45.f)*direction;
+                    if (along >= 0.f && along <= bounds.reach)
+                    {
+                        CHECK(masks.words[k][7] == (1u << 31));
+                        hit = true;
+                    }
+                    if (aperture > 0.98f && along < -8.f) CHECK(!masks.words[k][7]);
+                }
+                CHECK(hit);
+            }
+}
+
 TEST(scene_upload_budget_spreads_new_poses_without_starving_reserved_lanes)
 {
     RS::UploadBudget b{};

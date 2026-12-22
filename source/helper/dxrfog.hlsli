@@ -61,7 +61,21 @@ float FogApertureAttenuation(LocalLight lamp, float3 delta)
     return power;
 }
 
-float3 FogLamp(float3 p, inout uint hint, bool volume)
+// Primary volume only. Reflected segments have arbitrary origins and
+// cannot use the radial bounds. Tree leaves enumerate original light IDs
+// individually, while sparse cells intersect whole words in NextLight.
+bool NextFogLight(inout LightIterator it, out uint index, float threshold, uint slab, uint stepIndex)
+{
+    const uint depth = (disabledOptimizations & DisableFogLights) ? 0u : stepIndex;
+    [loop] while (NextLight(it,index,threshold,slab,false,depth))
+    {
+        if (!depth || !it.tree) return true;
+        if (fogDepthMasks[2u*(depth-1u)+(index >> 7u)][(index >> 5u)&3u] & (1u << (index&31u))) return true;
+    }
+    return false;
+}
+
+float3 FogLamp(float3 p, inout uint hint, bool volume, uint stepIndex = 0u)
 {
     if (!fogHasLamp) return 0.0;
     uint fogSlice;
@@ -70,7 +84,7 @@ float3 FogLamp(float3 p, inout uint hint, bool volume)
     float3 direct = 0.0, target = p;
     uint i;
     [loop]
-    while (NextLight(it,i,strongest,fogSlice))
+    while (NextFogLight(it,i,strongest,fogSlice,stepIndex))
     {
         const LocalLight light = lights[i];
         if (light.flags & LightFlagFill) continue;
@@ -325,7 +339,7 @@ bool ReadFogHistory(float3 p, out uint3 cell, out uint4 history)
 // One fresh importance sample of the complete light list plus temporal
 // and spatial reservoirs. Visibility is always evaluated at the new point.
 // Metadata stores index, sample count, flash bit, identity, W and direction.
-float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
+float3 SampleFogLights(float3 p, uint stepIndex, inout uint seed, inout uint hint,
     out uint2 meta, out uint4 history, out bool hasHistory, out float3 scattered)
 {
     scattered = 0.0;
@@ -339,7 +353,7 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
     float3 flash = 0.0, flashDelta = 0.0;
     uint i;
     [loop]
-    while (NextLight(it,i,0.0,slice))
+    while (NextFogLight(it,i,0.0,slice,stepIndex))
     {
         LocalLight lamp = lights[i];
         if (lamp.flags & LightFlagFill) continue;

@@ -1400,6 +1400,20 @@ DXR_SHARED bool InsideShadowSegment(float t, float minT, float limit)
     return t > start + 0.015f && t < limit - 0.015f;
 }
 
+// Phase zero always traces. Only a stable, distant interior of a
+// building shadow may extend a verified result across two extra phases.
+DXR_SHARED bool FarShadowReuse(float depth, float motionSq, DXR_UINT category)
+{
+    return depth >= 36.f && motionSq <= 0.25f && category != 2u;
+}
+
+DXR_SHARED float ShadowHistoryWeight(float speed, float edge)
+{
+    const float t = (speed-1.f)/7.f;
+    const float moving = t <= 0.f ? 0.f : (t < 1.f ? t : 1.f);
+    return 1.f - (0.55f + 0.35f*moving)*edge;
+}
+
 // Each hint is one plus a two-bit face index and a 15-bit instance
 // index. The final face of instance 32767 therefore needs bit 17 too.
 // Keep the low halves of both local keys in word zero, the sun and the

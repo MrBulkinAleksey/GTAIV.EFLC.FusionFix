@@ -95,7 +95,7 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
             direction = normalize(direction + LightDisk(direction, result.shadowState) * SunTangent());
         const float sampleCosine = saturate(dot(n, direction));
         bool building = false;
-        bool blocked = ReuseBuildingShadow(pixel, relativePos, n);
+        bool blocked = ReuseBuildingShadow(pixel, relativePos, n, building);
         if (!blocked && distanceToEye < 18.0 && sampleCosine > 0.0)
         {
             ScreenHit occluder;
