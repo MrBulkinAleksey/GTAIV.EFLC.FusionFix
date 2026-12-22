@@ -6436,6 +6436,10 @@ TEST(scene_light_cell_keys_follow_radiance_consumers_including_water_only_views)
     namespace F = RS::ReflectionFlags;
     namespace W = RS::WaterFlags;
     CHECK(NeedsLightingKeys(0u,false,W::Reflection,1.f));
+    CHECK(W::Reflects(W::Reflection | W::Refraction,0.5f));
+    CHECK(!W::Reflects(W::Shadow | W::Caustics | W::Refraction,1.f));
+    CHECK(!W::Reflects(W::Reflection,0.f));
+    CHECK(!W::Reflects(W::GuideOnly,1.f));
     CHECK(!NeedsLightingKeys(0u,false,W::Reflection,0.f));
     CHECK(!NeedsLightingKeys(F::Adaptive | F::SunShadows,false,W::Shadow | W::Refraction | W::Caustics,1.f));
     CHECK(!NeedsLightingKeys(F::LocalShadows | F::AmbientOcclusion | F::Fog,false,0u,0.f));

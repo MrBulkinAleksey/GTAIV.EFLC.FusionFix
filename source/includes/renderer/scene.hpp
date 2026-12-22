@@ -603,6 +603,11 @@ namespace RenderScene
         constexpr uint32_t Refraction = 4u;
         constexpr uint32_t Caustics = 8u;
         constexpr uint32_t GuideOnly = 16u; // scene inspection with ordinary water effects off
+
+        constexpr bool Reflects(uint32_t flags, float intensity)
+        {
+            return (flags & Reflection) && intensity > 0.f;
+        }
     }
 
     // Optional raster inputs for the current dispatch. Pass zero for

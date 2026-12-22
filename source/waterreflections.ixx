@@ -19,6 +19,7 @@ module;
 #include <vector>
 #include <unordered_map>
 #include "FusionLog.hpp"
+#include "raytracing_scene_protocol.hpp"
 
 export module waterreflections;
 
@@ -239,7 +240,8 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
     auto& R = PostFxResources;
 
     R.waterGuideFrame = 0;
-    const bool capture = R.RTWaterFlags() && TemporalAA::UsesRayTracingBridge();
+    const auto waterFlags = R.RTWaterFlags();
+    const bool capture = waterFlags && TemporalAA::UsesRayTracingBridge();
     const bool history = R.bSSRHistoryThisFrame || FrameHistory::CanReproject(R.nSSRHistoryFrame);
     auto* depth = LightingDepth();
     const bool ssr = history && R.SSREnabled() && R.bSSRReprojValid && R.fSSRWaterIntensity > 0.0f;
@@ -363,7 +365,16 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
                 if (blend && SUCCEEDED(pDevice->ColorFill(guide, nullptr, 0)))
                 {
                     SecondTarget second(pDevice, guide);
-                    captured = second && DrawBoundEffectPass(pDevice, effect, 1, screenQuad);
+                    if (second)
+                    {
+                        // Only the paired water trace can recover the hidden side.
+                        // Restore the ordinary march before any SSR-only fallback.
+                        const bool preferRay = R.bSSRPassThinObjects && FrameHistory::Current().Valid &&
+                            RayTracingSceneProtocol::WaterFlags::Reflects(waterFlags,R.fRTWaterIntensity);
+                        if (preferRay) effect->SetFloat(h.fPassThinObjects, 0.f);
+                        captured = DrawBoundEffectPass(pDevice, effect, 1, screenQuad);
+                        if (preferRay) effect->SetFloat(h.fPassThinObjects, 1.f);
+                    }
                 }
             }
             else

@@ -145,7 +145,7 @@ namespace DxrReflections
     {
         namespace F = RenderScene::ReflectionFlags;
         return (flags & (F::Reflections | F::DiffuseGI | F::Probes)) || adaptiveGlass ||
-            ((water & RenderScene::WaterFlags::Reflection) && waterIntensity > 0.f);
+            RenderScene::WaterFlags::Reflects(water,waterIntensity);
     }
 
     // Include the environment sampled by probe misses and off-screen

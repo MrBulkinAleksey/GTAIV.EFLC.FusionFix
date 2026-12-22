@@ -461,6 +461,8 @@ Both paths limit pane intersections to five metres from the reflecting paint on 
 
 ## Reflection and water regression route
 
+With `SSRPastThinObjects=1`, pan past a pole reflected in water. Toggle world reflections independently of water reflections. The SSR water march should stop at a thick occluder only when the hybrid pass can fill the miss with a water reflection. Zero water intensity, shadow-only water and the SSR-only fallback must keep the original march. Compare with `SSRPastThinObjects=0` to check the explicit stop in both modes.
+
 Watch a vehicle reflection move across a bright stationary wall at a grazing angle. The old vehicle colour should disappear from newly visible wall pixels. Continuous hits on the vehicle can still accumulate using the reflected motion. Repeat with water shadows disabled and caustics enabled to check that the visibility bit still controls reflected sunlight.
 
 On still water, enable rough rays and hold the camera fixed. For an isolated reflection of a stationary wall without intervening glass, the previous unjittered UV should stay at the receiver UV as the sampled direction changes. Check a distant light as well. A lateral camera move should restore parallax at the virtual depth.

@@ -679,7 +679,7 @@ float MarchDepth(float2 uv)
 // turns it into a colour.
 // jitter in (0, 1] shifts every step of this pixel's ray by up to one step.
 // distanceFade: reflections fade out towards this distance from the surface, 0 disables.
-float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade, bool preferRay)
+float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade)
 {
     ReflectionRay ray;
     if (!SetupReflectionRay(C, n, ray))
@@ -717,7 +717,7 @@ float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade, bool prefe
     // view space point at t is P0 + (P1 - P0) * t * invZ1 * rayZ, so its distance from P0 takes
     // two multiplications instead of building the point and its length every step.
     float hidden = 0.0;
-    const bool passThin = fPassThinObjects > 0.0 && !preferRay;
+    const bool passThin = fPassThinObjects > 0.0;
     float firstHidden = -1.0;
     float prevU = 0.0;
 
@@ -1376,7 +1376,7 @@ TraceOutput SSRTrace_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
     // While accumulating, vec2NoiseOffset moves every pixel's steps on each frame, so the
     // accumulation averages the steps out and fewer of them do.
     float jitter = fStepJitter > 0.0 ? PixelJitter(vPos + vec2NoiseOffset) : 1.0;
-    float4 hit = TraceHit(C, n, jitter, fDistanceFade, false);
+    float4 hit = TraceHit(C, n, jitter, fDistanceFade);
     o.distance = hit.z > 0.0 ? hit.w : 0.0;
     [branch]
     if (fUseVehicleGlass > 0.0)
@@ -1799,7 +1799,7 @@ float4 WaterSample(float2 uv, float2 vPos, bool traceSSR, out float4 guide)
     if (!traceSSR) return 0.0;
     n = (dot(n, C) > 0.0) ? -n : n;
 
-    float4 r = HitColour(TraceHit(C, n, 1.0, 0.0, HasCurrentRayFrame(true)), fWaterBlur);
+    float4 r = HitColour(TraceHit(C, n, 1.0, 0.0), fWaterBlur);
 
     // DXR fills by SSR confidence, independent of how reflective the water is.
     // Match TraceWater's Fresnel response when replacing the original reflection.
