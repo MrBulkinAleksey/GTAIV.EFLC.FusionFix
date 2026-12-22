@@ -294,6 +294,8 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // Slots 68..71 count plane reuse, rejected guides, diffuse screen hits and fog guides.
 // Slots 80..83 count paired local sources, second aperture tests, partial
 // shadows and pairs collapsed to a single significant aperture.
+// Slots 86..95 cover GI shading queues, screen-cache ageing,
+// directional probe seams, glossy transfers and extended sun reuse.
 // View 7 only. Four channel masks and one peak/pixel per channel for each car.
 #define LENS_START EventCount
 // GPU-only banks, separate from the CPU counter and lens readback.

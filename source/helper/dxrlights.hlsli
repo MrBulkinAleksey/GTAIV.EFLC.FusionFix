@@ -923,6 +923,7 @@ float DirectionalVisibility(uint2 base, float3 dir, float distanceToProbe)
             total += w;
         }
     }
+    if ((flags & FlagProfile) && total > 1.0) CountEvent(93);
     float visibility = root / max(1.0,total);
     return visibility*visibility;
 }

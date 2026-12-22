@@ -2246,6 +2246,12 @@ namespace DxrReflections
                 events[64]/profiles, events[65]/profiles, events[66]/profiles, events[67]/profiles);
             log("DXR selection per frame: %llu plane reuses, %llu skipped weak guides, %llu screen diffuse hits, %llu fog guides",
                 events[68]/profiles, events[69]/profiles, events[70]/profiles, events[71]/profiles);
+            if (events[86])
+                log("DXR GI shading per frame: %llu/%llu mixed tiles, %llu screen hits, %llu world hits, %llu local-space hits",
+                    events[87]/profiles,events[86]/profiles,events[88]/profiles,events[89]/profiles,events[90]/profiles);
+            log("DXR lighting per frame: %llu glossy contributions, %llu extended sun blockers, %llu probe seams, "
+                "%llu aged cache taps, %llu partial screen blends",
+                events[91]/profiles,events[92]/profiles,events[93]/profiles,events[94]/profiles,events[95]/profiles);
             if (events[84])
                 log("DXR decals per frame: %llu candidate segments, %llu culled", events[84]/profiles, events[85]/profiles);
             if (events[80])

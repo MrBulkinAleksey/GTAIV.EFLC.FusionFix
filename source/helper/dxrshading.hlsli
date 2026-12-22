@@ -322,7 +322,9 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
             const uint lifetime = road ? 12u : 45u;
             if (ReadRadiance(Hash(keys[i]), cached, lifetime, age))
             {
-                const float weight = weights[i] * ScreenCacheTrust(age,lifetime,hit.roughness);
+                const float trust = ScreenCacheTrust(age,lifetime,hit.roughness);
+                if ((flags & FlagProfile) && trust < 1.0) CountEvent(94);
+                const float weight = weights[i] * trust;
                 cachedSum += cached * weight;
                 cachedWeight += weight;
             }
@@ -333,6 +335,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
             const float share = (1.0-cacheBlend) * screenCacheWeight * smoothstep(0.05,0.50,cachedWeight);
             if (share > 0.0)
             {
+                if (onScreen) CountEvent(95);
                 cachedLight = lerp(cachedLight,restored,share/(cacheBlend+share));
                 cacheBlend += share;
             }

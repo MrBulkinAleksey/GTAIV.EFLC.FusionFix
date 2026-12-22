@@ -96,6 +96,7 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
         const float sampleCosine = saturate(dot(n, direction));
         bool building = false;
         bool blocked = ReuseBuildingShadow(pixel, relativePos, n, building);
+        if (building) CountEvent(92);
         if (!blocked && distanceToEye < 18.0 && sampleCosine > 0.0)
         {
             ScreenHit occluder;
@@ -331,6 +332,7 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
     if (separateGloss)
     {
         if (!all(isfinite(glossy))) return false;
+        if ((flags & FlagProfile) && any(glossy > 0.0)) CountEvent(91);
         StoreGlossyGi(id.xy,glossy*fade,prior);
     }
     float4 filtered = result;
@@ -359,6 +361,17 @@ void ShadeLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         GroupMemoryBarrierWithGroupSync();
         uint count;
         const uint rank = MaterialRank(DiffuseShadeBin(tag),valid,count);
+        if ((flags & FlagProfile) && !lane)
+        {
+            InterlockedAdd(workList[86],1u);
+            const uint4 counts = (uint4(materialCounts,materialCounts,materialCounts,materialCounts) >>
+                uint4(0,8,16,24)) & 255u;
+            if (max(max(counts.x,counts.y),max(counts.z,counts.w)) < count)
+                InterlockedAdd(workList[87],1u);
+            InterlockedAdd(workList[88],counts.y);
+            InterlockedAdd(workList[89],counts.z);
+            InterlockedAdd(workList[90],counts.w);
+        }
         if (valid) materialOrder[rank] = (lane << GiCountShift) | tag;
         GroupMemoryBarrierWithGroupSync();
         if (lane >= count) return;
