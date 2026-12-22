@@ -235,21 +235,23 @@ namespace DxrReflections
         mix(disabled & DisableSparseLights);
         mix(quartic ? QuarticLights : 0u);
         const bool dense = useTree && !(disabled & DisableSparseLights);
+        const bool refine = !(quality & DisableClusterCulling);
         for (uint32_t i = 0; i < count; ++i)
         {
             const auto& l = lights[i];
-            uint32_t flags = l.Flags & ~F::VolumeMask;
+            // Only range, cone and primary-shadow selection affect these
+            // masks. LightCellKey still tracks the full shading response.
+            uint32_t flags = l.Flags & (F::Spot | F::Fill | F::Window | F::OutdoorFill | F::WrappedFill | F::Emergency);
             // Volume gain only multiplies leaf power by a positive factor.
             if (dense && (l.Color[0] > 0.f || l.Color[1] > 0.f || l.Color[2] > 0.f))
                 flags |= 0x80000000u;
-            // The slope changes irradiance. Only enabling the fill cone
-            // changes membership in a cluster.
-            if ((flags & F::Fill) && UsesSpotCone(flags,l.Pad[0])) flags |= 0x40000000u;
+            const bool cone = ClusterUsesCone(flags,l.Pad[0],l.OuterCos,refine);
+            if (cone) flags |= 0x40000000u;
             mix(flags);
             for (float v : l.Position) mix(std::bit_cast<uint32_t>(v));
             mix(std::bit_cast<uint32_t>(l.InverseRadius));
             mix(std::bit_cast<uint32_t>(l.HalfSpacing));
-            if (flags & F::Spot)
+            if (cone)
             {
                 for (float v : l.Direction) mix(std::bit_cast<uint32_t>(v));
                 mix(std::bit_cast<uint32_t>(l.OuterCos));

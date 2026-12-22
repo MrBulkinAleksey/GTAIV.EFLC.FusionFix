@@ -134,8 +134,7 @@ bool ReachesCluster(uint i, float3 center, float3 extent)
     if (nearestSq*inv*inv > limit) return false;
     // The largest axial projection and shortest distance bound the
     // cosine everywhere inside the expanded box. Use the same cone as shading.
-    if (refine && UsesSpotCone(kind,lights[i].pad.x) &&
-        lights[i].outerCos >= 0.0)
+    if (ClusterUsesCone(kind,lights[i].pad.x,lights[i].outerCos,refine))
     {
         float3 axis = lights[i].direction;
         float axial = dot(center-lights[i].position,axis) + dot(abs(axis),extent) + 0.002;

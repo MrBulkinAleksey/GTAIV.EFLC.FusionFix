@@ -1194,6 +1194,13 @@ DXR_SHARED bool UsesSpotCone(DXR_UINT kind, float fillSlope)
     return !(kind & LightFlagFill) || (fillSlope > 0.f && !(kind & LightFlagWrappedFill));
 }
 
+// Cluster culling bounds only the forward hemisphere. A wider cone
+// still shades by direction but its cluster membership is spherical.
+DXR_SHARED bool ClusterUsesCone(DXR_UINT kind, float fillSlope, float outer, bool refine)
+{
+    return refine && outer >= 0.f && UsesSpotCone(kind,fillSlope);
+}
+
 DXR_SHARED float SpotConeWeight(float alignment, float outer, float inner)
 {
     const float span = inner - outer;

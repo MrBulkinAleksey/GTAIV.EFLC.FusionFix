@@ -6791,6 +6791,39 @@ TEST(scene_light_grid_tracks_membership_separately_from_radiance)
     CHECK(LightCellKey(lamp) != fillKey);
 }
 
+TEST(scene_light_grid_ignores_direction_only_when_cluster_tests_do_not_use_it)
+{
+    using namespace DxrReflections;
+    namespace F = RS::LightFlags;
+    RS::Light lamp{};
+    lamp.InverseRadius = 0.1f;
+    auto key = [&](unsigned quality = 0u) { return LightGridKey(&lamp,1,quality,0,false); };
+    lamp.Flags = F::Spot;
+    lamp.Direction[0] = 1.f;
+    const auto spot = key(), unculled = key(DisableClusterCulling);
+    lamp.Flags |= F::Lamp | F::Cinematic | F::AsymmetricBeam;
+    CHECK(key() == spot);
+    lamp.Direction[0] = -1.f;
+    CHECK(key() != spot);
+    CHECK(key(DisableClusterCulling) == unculled);
+    lamp.OuterCos = -0.5f;
+    const auto wide = key();
+    const auto lighting = LightCellKey(lamp);
+    lamp.Direction[0] = 1.f;
+    CHECK(key() == wide && LightCellKey(lamp) != lighting);
+    CHECK(wide != spot);
+    lamp.OuterCos = 0.5f;
+    lamp.Flags = F::Fill | F::Spot;
+    const auto broad = key();
+    lamp.Direction[0] = -1.f;
+    CHECK(key() == broad);
+    lamp.Pad[0] = 1.25f;
+    const auto directional = key();
+    CHECK(directional != broad);
+    lamp.Direction[0] = 1.f;
+    CHECK(key() != directional);
+}
+
 TEST(scene_light_cluster_height_keeps_both_grids_stable_within_a_metre)
 {
     using DxrReflections::ClusterHeight;
