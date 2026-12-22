@@ -135,7 +135,10 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
             const DWORD count = OperandCount(token);
             if (count > words.size() - i) return false;
             const DWORD op = token & D3DSI_OPCODE_MASK;
-            if (op == D3DSIO_COMMENT)
+            // A PRES comment also contains names such as vec4WaterRings
+            // and fNeighbourFill, sometimes for a different pass. Only the
+            // pixel shader's own CTAB describes its bound samplers.
+            if (op == D3DSIO_COMMENT && count && words[i] == MAKEFOURCC('C','T','A','B'))
             {
                 const std::string_view table(effect.data() + i * sizeof(DWORD), count * sizeof(DWORD));
                 denoise |= table.find("fDenoiseSSROnly") != std::string_view::npos;
@@ -148,13 +151,21 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
                 {
                     blur = true;
                     historySlot = SamplerSlot(words.data() + i, count, "HistoryTex");
-                    if (historySlot >= 16) return false;
+                    if (historySlot >= 16)
+                    {
+                        std::printf("%s missing HistoryTex at byte %zu\n", name, start * sizeof(DWORD));
+                        return false;
+                    }
                 }
                 if (table.find("vec4WaterRings") != std::string_view::npos)
                 {
                     water = true;
                     surfaceSlot = SamplerSlot(words.data() + i, count, "SurfaceTex");
-                    if (surfaceSlot >= 16) return false;
+                    if (surfaceSlot >= 16)
+                    {
+                        std::printf("%s missing SurfaceTex at byte %zu\n", name, start * sizeof(DWORD));
+                        return false;
+                    }
                 }
             }
             if (op == D3DSIO_SINCOS) ++rotations;
@@ -248,7 +259,7 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
     std::printf("%s checked %u compiled march limits\n", name, checked);
     return checked != 0 && (std::strcmp(name, "SSR") != 0 ||
         (generalFilter && unitFilter && fullUnitFilter && fullTwoFilter &&
-         neighbourFill && spreadFill && skinFilters == 2 && blurPasses >= 2 && waterPasses >= 3));
+         neighbourFill && spreadFill && skinFilters == 2 && blurPasses >= 3 && waterPasses >= 3));
 }
 
 TEST(fxc_loop_guard_follows_the_signed_scalar_consumed_by_break_ge)
