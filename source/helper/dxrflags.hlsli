@@ -878,6 +878,19 @@ struct StorefrontEmission
     LightingRgb area;
 };
 
+// Two drawn fills can reference the same emitter. Their tinted terms
+// replace separate lights, but the pane itself emits only once. Average
+// its two half-samples and fade it by the stronger replacement.
+DXR_SHARED DXR_RGB StorefrontBase(DXR_RGB first, float firstBlend, DXR_RGB second, float secondBlend, DXR_UINT covered)
+{
+    if (firstBlend > 0.f && secondBlend > 0.f && (covered & (covered - 1u)) == 0u)
+    {
+        float blend = firstBlend > secondBlend ? firstBlend : secondBlend;
+        return (first + second) * (0.5f * (1.f - blend));
+    }
+    return first * (1.f - firstBlend) + second * (1.f - secondBlend);
+}
+
 // A blocked sun ray has no glass contribution. Store either the scalar
 // shadow and blocker class or three signed FP32 absorption channels.
 // The local pass always finds its unchanged random state in word four.

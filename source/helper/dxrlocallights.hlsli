@@ -152,7 +152,8 @@ float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed, bool 
 
 // Replace only the diffuse term of a drawn exterior filler with a resident
 // textured rectangle. Other fills retain the visibility-only correction.
-void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 origin, float3 n,
+// Return the pane's own emission and blend for the pair to combine.
+float4 EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 origin, float3 n,
     uint seed, bool split, inout StorefrontLighting result, inout StorefrontEmission radiance)
 {
     if (lamp.flags & LightFlagOutdoorFill)
@@ -169,7 +170,7 @@ void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 or
             if (TraceShadowAny(origin,dir,dist-0.15))
                 result.shadow += power * ((lamp.flags & LightFlagDxrContact) ? 1.0 : 0.72);
         }
-        return;
+        return 0.0;
     }
     const uint required = FlagHasDiffuse | FlagEmissive | FlagHasEmissive;
     const uint paneIndex = uint(lamp.pad.y) - 1u;
@@ -193,13 +194,14 @@ void EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 or
             const float3 emission = irradiance.rgb * min(pane.strength, 8.0);
             const float3 area = LimitRadiance(emission * lamp.color, RadiancePeak(lamp.color));
             radiance.nativeFill += nativeFill * blend;
-            radiance.area += lerp(LimitRadiance(emission, 1.5), area, blend);
+            radiance.area += area * blend;
             result.shadow += power * irradiance.w * (1.0 - blend);
             result.covered |= 1u << paneIndex;
-            return;
+            return float4(LimitRadiance(emission,1.5),blend);
         }
     }
     result.shadow += power * WindowOcclusion(lamp, origin, n, seed, split);
+    return 0.0;
 }
 
 // Only non-dominant lamps enter the reservoir. Its selected source still
@@ -451,9 +453,11 @@ float3 LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, flo
     {
         // Keep four rays per receiver even where two shops overlap.
         const bool split = reserved.y || windowPower.y >= max(0.002, 0.05 * windowPower.x);
-        EvaluateStorefront(lights[windowIndex.x], windowPower.x, position, origin, n, state, split, shop, radiance);
+        const float4 first = EvaluateStorefront(lights[windowIndex.x], windowPower.x, position, origin, n, state, split, shop, radiance);
+        float4 second = 0.0;
         if (split)
-            EvaluateStorefront(lights[windowIndex.y], windowPower.y, position, origin, n, Hash(state), true, shop, radiance);
+            second = EvaluateStorefront(lights[windowIndex.y], windowPower.y, position, origin, n, Hash(state), true, shop, radiance);
+        radiance.area += StorefrontBase(first.rgb,first.w,second.rgb,second.w,shop.covered);
         shop.shadow *= 0.9 / incident;
     }
     const float tailPower = ResampleLocalShadow(cell,pixel,relativePos,position,n,best,total,chosenPower,chosen,state);

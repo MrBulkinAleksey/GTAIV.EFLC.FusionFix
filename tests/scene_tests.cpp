@@ -4786,6 +4786,20 @@ TEST(windshield_focus_fades_to_ordinary_transmission_at_probe_limits)
     }
 }
 
+TEST(storefront_fills_share_one_untinted_pane_without_combining_distinct_emitters)
+{
+    using DxrReflections::StorefrontBase;
+    constexpr unsigned pane = 1u << 15u;
+    CHECK(StorefrontBase(0.f,0.f,0.f,0.f,0u) == 0.f);
+    CHECK(StorefrontBase(1.f,0.25f,0.f,0.f,pane) == 0.75f);
+    CHECK(StorefrontBase(0.f,0.f,1.f,0.25f,pane) == 0.75f);
+    CHECK(StorefrontBase(1.f,0.25f,1.f,0.25f,pane) == 0.75f);
+    CHECK(StorefrontBase(1.f,0.25f,0.5f,0.5f,pane) == 0.375f);
+    CHECK(StorefrontBase(0.5f,0.5f,1.f,0.25f,pane) == 0.375f);
+    CHECK(StorefrontBase(1.f,1.f,0.5f,0.5f,pane) == 0.f);
+    CHECK(StorefrontBase(1.f,0.25f,0.5f,0.5f,pane | 1u) == 1.f);
+}
+
 TEST(storefront_scratch_requires_a_matching_resident_pane_and_drawn_fill)
 {
     using DxrReflections::NeedsStorefrontEmission;
