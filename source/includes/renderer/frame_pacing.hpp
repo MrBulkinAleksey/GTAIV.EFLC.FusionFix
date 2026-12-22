@@ -87,6 +87,13 @@ namespace RenderScene
         }
     };
 
+    // A status-only Present has no visible partner to space. A blocking
+    // flip can also exhaust the pair's lifetime before the copy fence wait.
+    constexpr bool CanPaceAfterFlip(int64_t pairStart, int64_t presented, int64_t returned, int64_t frequency)
+    {
+        return presented >= pairStart && returned >= presented && !FrameExpired(pairStart,returned,frequency);
+    }
+
     // The latency slot for the rendered frame can take most of the gap
     // after the generated copy. Only wait out the balance, and never extend
     // the pair past its continuity window on purpose.

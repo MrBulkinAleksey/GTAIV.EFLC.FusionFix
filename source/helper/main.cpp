@@ -1711,7 +1711,7 @@ namespace
         struct Flip
         {
             uint64_t copied;
-            int64_t presentStart;
+            int64_t presentStart, presentEnd;
         };
 
         // source into the next back buffer once waitFence reaches waitValue, then presented; signalFence reaches
@@ -1758,10 +1758,10 @@ namespace
             const auto start = FrameQpc();
             latencyReady = false;
             auto hr = swapChain->Present(job.syncInterval, job.syncInterval == 0 && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
-            const auto elapsed = FrameQpc() - start;
+            const auto returned = FrameQpc();
             if (signalFence && amd)
                 RequireGpu(SUCCEEDED(q->Signal(signalFence, signalValue)), "queue submission");
-            const double ms = Win32FrameClock::Milliseconds(elapsed);
+            const double ms = Win32FrameClock::Milliseconds(returned - start);
             ++stats.calls;
             // A status such as DXGI_STATUS_OCCLUDED must break the
             // interval, including across two successful rendered calls.
@@ -1787,7 +1787,7 @@ namespace
             }
             // The first Present can block on a queue or a vblank. Keep its
             // entry time separate from the later point used to pace the pair.
-            return {copied, presented};
+            return {copied, presented, returned};
         }
 
         // A cancelled job still owns its inputs. Once the generated copy
@@ -1801,6 +1801,31 @@ namespace
                 RequireGpu(SUCCEEDED(queue->Wait(readyFence, readyValue)), "wait for cancelled frame");
             RequireGpu(SUCCEEDED(queue->Signal(presentFence, job.presentValue)), "release cancelled frame");
             cadence = {};
+            return true;
+        }
+
+        // Return false if the next frame interrupts the remaining delay.
+        bool WaitForPresentationDelay(double aim, int64_t pairStart, int64_t shownAt, int64_t frequency)
+        {
+            const auto acquired = FrameQpc();
+            const double delay = RenderScene::RemainingPresentationDelay(aim,pairStart,shownAt,acquired,frequency);
+            if (delay <= 0.0) return true;
+            const auto elapsed = [&] { return Win32FrameClock::Milliseconds(FrameQpc() - acquired); };
+            const auto interrupted = [&] { return interruptPacing.load(std::memory_order_relaxed); };
+            if (delay > 1.5)
+            {
+                std::unique_lock lock(mutex);
+                const auto remaining = delay - elapsed();
+                if (remaining > 1.5 && changed.wait_for(lock,
+                    std::chrono::microseconds(static_cast<int64_t>((remaining - 1.0) * 1000.0)), interrupted))
+                    return false;
+            }
+            // Do not contend with Post for the mutex in the last millisecond.
+            while (elapsed() < delay)
+            {
+                if (interrupted()) return false;
+                YieldProcessor();
+            }
             return true;
         }
 
@@ -1830,8 +1855,13 @@ namespace
                 const auto generated = Show(job, generatedTexture, readyFence, readyValue, nullptr, 0);
                 if (RetireIfStale(job)) return;
                 const auto aim = std::clamp(frameMs * job.delay, 0.0, 50.0);
-                bool cut = aim > 0.0 && interruptPacing.load(std::memory_order_relaxed);
-                if (!cut && aim > 0.0)
+                // Queue order protects both copies. Only pacing needs a CPU
+                // wait for the first one, and only while its flip is useful.
+                const auto frequency = Win32FrameClock::Frequency();
+                const bool pace = aim > 0.0 && RenderScene::CanPaceAfterFlip(
+                    job.pairStart,generated.presentStart,generated.presentEnd,frequency);
+                bool cut = pace && interruptPacing.load(std::memory_order_relaxed);
+                if (pace && !cut)
                 {
                     WaitLocal(generated.copied, 2000);
                     cut = interruptPacing.load(std::memory_order_relaxed);
@@ -1841,24 +1871,10 @@ namespace
                 // A latency wait or allocator stall already separates the two
                 // presents. Acquire first so the delay includes that time.
                 AcquireSlot();
-                if (RetireIfStale(job)) return;
-                const auto acquired = FrameQpc();
-                const auto frequency = Win32FrameClock::Frequency();
-                const double delay = RenderScene::RemainingPresentationDelay(aim,job.pairStart,shownAt,acquired,frequency);
-                const auto elapsed = [&] { return Win32FrameClock::Milliseconds(FrameQpc() - acquired); };
-                if (!cut && delay > 1.5)
+                if (pace && !cut)
                 {
-                    std::unique_lock lock(mutex);
-                    const auto remaining = delay - elapsed();
-                    if (remaining > 1.5)
-                        cut = changed.wait_for(lock, std::chrono::microseconds(static_cast<int64_t>((remaining - 1.0) * 1000.0)),
-                            [&] { return interruptPacing.load(std::memory_order_relaxed); });
-                }
-                // Do not contend with Post for the mutex in the last millisecond.
-                while (!cut && elapsed() < delay)
-                {
-                    YieldProcessor();
-                    cut = interruptPacing.load(std::memory_order_relaxed);
+                    if (RetireIfStale(job)) return;
+                    cut = !WaitForPresentationDelay(aim,job.pairStart,shownAt,frequency);
                 }
                 if (RetireIfStale(job)) return;
                 const auto rendered = Show(job, presentTexture, nullptr, 0, presentFence, job.presentValue);

@@ -444,6 +444,19 @@ TEST(rendered_present_intervals_survive_interpolation_resets_and_report_boundari
     CHECK(intervals.samples == 4 && intervals.MeanMs() == 16.0);
 }
 
+TEST(helper_pacing_skips_an_occluded_or_expired_first_flip)
+{
+    using RS::CanPaceAfterFlip;
+    constexpr int64_t start = int64_t(1) << 55;
+    CHECK(CanPaceAfterFlip(start,start,start,1000));
+    CHECK(CanPaceAfterFlip(start,start+20,start+249,1000));
+    CHECK(!CanPaceAfterFlip(start,0,start+30,1000));
+    CHECK(!CanPaceAfterFlip(start,start+20,start+250,1000));
+    CHECK(!CanPaceAfterFlip(start,start-1,start+30,1000));
+    CHECK(!CanPaceAfterFlip(start,start+20,start+19,1000));
+    CHECK(!CanPaceAfterFlip(0,0,0,1000));
+}
+
 TEST(helper_pacing_includes_the_second_latency_wait_and_limits_old_pairs)
 {
     const int64_t start = int64_t(1) << 55;
