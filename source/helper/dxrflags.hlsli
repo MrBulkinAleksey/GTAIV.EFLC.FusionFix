@@ -497,6 +497,23 @@ static DXR_SHARED const DXR_UINT LensWords = 19u;
 static DXR_SHARED const DXR_UINT HeaderWords = EventCount + 64u * LensWords;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
 
+// For an in-bounds pixel, floor(pixel * tiles / extent) is unchanged
+// by adding half a unit to the integer numerator. Both boundaries are
+// then at least 0.5 / 16384 away, safely above FP32 error for <= 64
+// tiles. Use a uniform reciprocal instead of a per-pixel integer divide.
+DXR_SHARED DXR_UINT ScreenTileAxis(DXR_UINT pixel, DXR_UINT tiles, DXR_UINT extent)
+{
+    const float scaled = float(pixel) * float(tiles) + 0.5f;
+    return DXR_UINT(scaled * (1.0f / float(extent)));
+}
+
+#ifndef __cplusplus
+uint2 ScreenTile(uint2 pixel, uint2 tiles, uint2 size)
+{
+    return uint2(ScreenTileAxis(pixel.x,tiles.x,size.x), ScreenTileAxis(pixel.y,tiles.y,size.y));
+}
+#endif
+
 // Each grid has a compact dispatch list and an equally sized bank of
 // per-tile state. The shader uses the active grid, the host its capacity.
 static DXR_SHARED const DXR_UINT ReflectionTileBase = HeaderWords + 2u * GuideTiles;

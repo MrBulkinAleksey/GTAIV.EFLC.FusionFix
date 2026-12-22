@@ -156,7 +156,7 @@ float3 VehiclePaneRadiance(RayDesc incident, VehiclePane pane, float3 eye)
 bool MirrorTile(uint2 pixel)
 {
     if (!(passOptions.w & HasMirrors)) return false;
-    uint2 tile = min(uint2(63,35),pixel*uint2(64,36)/renderSize);
+    uint2 tile = ScreenTile(pixel,uint2(64,36),renderSize);
     return (reflectorTiles[tile.y>>1u][(tile.y&1u)*2u+(tile.x>>5u)] & (1u<<(tile.x&31u))) != 0u;
 }
 

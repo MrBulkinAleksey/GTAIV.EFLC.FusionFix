@@ -2170,6 +2170,23 @@ TEST(adaptive_reflection_contrast_uses_a_distinct_neighbour_at_the_border)
         }
 }
 
+TEST(screen_tiles_preserve_integer_mask_boundaries_at_every_render_extent)
+{
+    using DxrReflections::ScreenTileAxis;
+    // The mapping is monotone. Check the first and last covered pixels
+    // of each tile, including grids with more tiles than pixels.
+    for (unsigned extent = 1; extent <= 16384; ++extent)
+        for (unsigned tiles : {16u,36u,64u})
+            for (unsigned t = 0; t < tiles; ++t)
+            {
+                const unsigned first = (t * extent + tiles - 1) / tiles;
+                const unsigned end = ((t + 1) * extent + tiles - 1) / tiles;
+                if (first == end) continue;
+                CHECK(ScreenTileAxis(first,tiles,extent) == t);
+                CHECK(ScreenTileAxis(end - 1,tiles,extent) == t);
+            }
+}
+
 TEST(water_tile_state_is_disjoint_from_both_indirect_lists_at_dynamic_resolutions)
 {
     using namespace DxrReflections;

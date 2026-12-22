@@ -754,7 +754,7 @@ float3 SampleSign(uint2 pixel, float3 origin, float3 n, float3 diffuseDir, inout
 {
     float unused;
     float4 guide;
-    uint2 at = pixel * 16u / renderSize;
+    uint2 at = ScreenTile(pixel,uint2(16,16),renderSize);
     uint tile = guideFeedback ? at.y * 16u + at.x : GuideTiles;
     float3 result = SampleEmitter(origin,n,diffuseDir,state,diffuseWeight,needWeight,0.0,unused,guide,
         EmitterReach,0.035,EmitterReach,tile);

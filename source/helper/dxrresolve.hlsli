@@ -71,7 +71,7 @@ float3 FlashShadow(float3 relativePos, float distanceToEye, float3 n, float3 tin
 uint WaterSprayMask(uint2 pixel)
 {
     if (!(passOptions.w & HasSpray)) return 0u;
-    uint2 tile = pixel*16u/renderSize;
+    uint2 tile = ScreenTile(pixel,uint2(16,16),renderSize);
     return sprayTiles[tile.y*4u+(tile.x>>2u)][tile.x & 3u];
 }
 
