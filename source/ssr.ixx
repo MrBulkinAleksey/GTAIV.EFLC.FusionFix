@@ -52,27 +52,36 @@ using RageDirect3DDevice9::SetSamplerStateBoth;
 using namespace PostFxProfiler;
 using namespace PostFxPass;
 
+export bool WantsRayEnvironment()
+{
+    auto& R = PostFxResources;
+    const auto& h = R.SSREffectHandles;
+    const auto frame = FrameHistory::Frame();
+    return frame && R.environmentFrame != frame && R.bRTEnvironment && !R.bInteriorScene && R.RTReflectionsEnabled() &&
+        Upscaler::IsAvailable(Upscaler::Backend::Native) && R.RTEnvironmentSurf && R.SSREffect &&
+        h.techEnvironment && h.EnvironmentDepthTex2D && h.EnvironmentColorTex2D && h.fEnvironmentDepthSide;
+}
+
 // Copy the native exterior map before the engine releases its INTZ attachment.
 // The matrix in c12..15 is gViewInverse of the paraboloid draw (gta_default VS9).
-export void CaptureRayEnvironment(IDirect3DTexture9* color, const float (*geometryView)[4])
+export void CaptureRayEnvironment(IDirect3DTexture9* color, const GtaIV::ExteriorHemisphere* geometryView)
 {
+    if (!color || !WantsRayEnvironment()) return;
     auto& R = PostFxResources;
     auto* effect = R.SSREffect;
     const auto& h = R.SSREffectHandles;
-    if (!R.bRTEnvironment || !R.RTReflectionsEnabled() || R.bInteriorScene || !color ||
-        !R.RTEnvironmentSurf || !effect || !h.techEnvironment || !h.EnvironmentDepthTex2D || !h.EnvironmentColorTex2D ||
-        !h.fEnvironmentDepthSide) return;
-    if (R.environmentFrame && R.environmentFrame == FrameHistory::Frame()) return;
     R.environmentFrame = 0;
     auto* device = rage::grcDevice::GetD3DDevice();
     if (!device) return;
     auto* real = RealDevice(device);
-    float view[4][4];
     if (!real) return;
-    if (geometryView) std::memcpy(view, geometryView, sizeof(view));
-    else if (FAILED(real->GetVertexShaderConstantF(12, view[0], 4))) return;
     GtaIV::ExteriorHemisphere hemisphere;
-    if (!hemisphere.Read(view)) return;
+    if (geometryView) hemisphere = *geometryView;
+    else
+    {
+        float view[4][4];
+        if (FAILED(real->GetVertexShaderConstantF(12, view[0], 4)) || !hemisphere.Read(view)) return;
+    }
 
     IDirect3DSurface9 *target = nullptr, *level = nullptr, *depth = nullptr;
     IDirect3DTexture9* radial = nullptr;

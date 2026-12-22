@@ -443,6 +443,7 @@ private:
                 ProfilerMark(Upscaler::IsDxvkDeviceLost() ? nullptr : device, kSections[i], begin);
         };
         DrawCapture::AddObserver(&CaptureDirectionalLight);
+        RenderSkip::pWantsEnvironment = &WantsRayEnvironment;
         RenderSkip::pBeforeEnvironmentUnlock = &CaptureRayEnvironment;
         RenderSkip::pVehicleGlassHistory = [](IDirect3DDevice9* real) -> IDirect3DSurface9*
         {

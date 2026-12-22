@@ -2,6 +2,7 @@ module;
 
 #include <common.hxx>
 #include "FusionLog.hpp"
+#include "exterior_hemisphere.hpp"
 #include "renderer/shadow_cascade.hpp"
 #include <algorithm>
 #include <atomic>
@@ -106,7 +107,8 @@ export namespace RenderSkip
     // Render thread: called as the water's reflection target is unlocked, before the game resolves it, with whether its
     // draws were left out (Water Far Layer's composite); set once at init
     void (*pBeforeWaterUnlock)(bool leftOut) = nullptr;
-    void (*pBeforeEnvironmentUnlock)(IDirect3DTexture9*, const float (*)[4]) = nullptr;
+    bool (*pWantsEnvironment)() = nullptr;
+    void (*pBeforeEnvironmentUnlock)(IDirect3DTexture9*, const GtaIV::ExteriorHemisphere*) = nullptr;
     // Render thread: returns true when an independent DX12 camera owns the frame
     // and can skip the shadow and reflection passes except for an optional sky capture.
     // Armed only inside the main view's local light loop.
@@ -343,7 +345,10 @@ namespace RenderSkip
         uint8_t divisor = 1;
         bool statesTraced = false;
         bool environment = false;
+        bool haveView = false;
+        uint8_t viewAttempts = 0;
         uint32_t firstDraw = 0;
+        GtaIV::ExteriorHemisphere view{};
     };
     Lock stack[16]{};
     int depth = 0;
@@ -351,8 +356,6 @@ namespace RenderSkip
     uint32_t nLocks = 0;
     uint32_t nViewports = 0;
     uint32_t nDraws = 0;
-    float environmentInverse[4][4]{};
-    uint32_t environmentLock = 0;
     uint32_t dropped[Kinds]{};
 
     struct FarCascade
@@ -814,8 +817,10 @@ namespace RenderSkip
                 atlasTarget = target;
             }
             stack[depth++] = { kind, DropFor(kind), target };
-            stack[depth - 1].environment = kind == ReflectionMap && color;
-            stack[depth - 1].firstDraw = nDraws;
+            auto& pass = stack[depth - 1];
+            pass.environment = kind == ReflectionMap && color && pass.drop == Drop::Nothing &&
+                pBeforeEnvironmentUnlock && pWantsEnvironment && pWantsEnvironment();
+            pass.firstDraw = nDraws;
             ++nLocks;
             Refresh();
             if (Tracing())
@@ -887,7 +892,7 @@ namespace RenderSkip
         {
             const auto& pass = stack[depth - 1];
             if (pass.environment && pass.drop == Drop::Nothing && nDraws - pass.firstDraw > 2)
-                pBeforeEnvironmentUnlock(pass.target->mD3DTexture, environmentLock == nLocks ? environmentInverse : nullptr);
+                pBeforeEnvironmentUnlock(pass.target->mD3DTexture, pass.haveView ? &pass.view : nullptr);
         }
         IDirect3DTexture9* written = nullptr;
         if (pTextureWritten && index == 0 && depth > 0)
@@ -1096,13 +1101,19 @@ namespace RenderSkip
         }
         if (pDrawObserver)
             pDrawObserver(device, type, count);
-        // Later sprites can overwrite c12..15 before the target unlocks.
-        // Read the inverse view once on the exterior geometry pass.
-        if (depth > 0 && stack[depth - 1].environment && environmentLock != nLocks && pBeforeEnvironmentUnlock &&
-            nDraws - stack[depth - 1].firstDraw <= 8 &&
-            SUCCEEDED(device->GetVertexShaderConstantF(12, environmentInverse[0], 4)) &&
-            std::abs(environmentInverse[2][2] + 1.f) < 0.001f)
-            environmentLock = nLocks;
+        // Later sprites can overwrite c12..15. Keep the first complete
+        // exterior basis on this lock, even across nested render targets.
+        if (depth > 0 && stack[depth - 1].environment && !stack[depth - 1].haveView)
+        {
+            auto& pass = stack[depth - 1];
+            float inverse[4][4];
+            if (pass.viewAttempts < 8)
+            {
+                ++pass.viewAttempts;
+                if (SUCCEEDED(device->GetVertexShaderConstantF(12, inverse[0], 4)))
+                    pass.haveView = pass.view.Read(inverse);
+            }
+        }
         if (pBufferedSpriteObserver && type==D3DPT_TRIANGLELIST)
             pBufferedSpriteObserver(device,base,minIndex,vertices,count);
         if (glassHistory || tickerHistory || lensHistory || CoronaRender::sirenRun) ReplayReflectionDraw(device, type, [&] { return RealDrawIndexedPrimitive(device, type, base, minIndex, vertices, start, count); });
