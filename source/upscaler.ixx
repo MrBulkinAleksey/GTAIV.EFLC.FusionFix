@@ -4,6 +4,7 @@ module;
 #include <atomic>
 #include <algorithm>
 #include <iterator>
+#include <utility>
 #include <vector>
 #include <cstdarg>
 #include <cstdio>
@@ -1877,6 +1878,9 @@ namespace
     uint64_t configureStart = 0;
     bool configuring = false;
     bool draining = false;
+    // Both posting and completing a configuration can happen between the
+    // scene timestamps. Keep that fact until the render thread closes them.
+    bool sceneTimingInterrupted = false;
     uint32_t restarts = 0;
     uint32_t successfulEvaluations = 0;
     // Wine without the game's semaphores: the helper answers once its GPU work is done, which it waits up to 2 s for
@@ -1910,6 +1914,7 @@ namespace
 
     void Fail()
     {
+        sceneTimingInterrupted = true;
         state = State::Failed;
         dlssAvailable = false;
         fsrAvailable = false;
@@ -1924,6 +1929,7 @@ namespace
     // Without this the choice vanished from the menu until the game was restarted.
     void Lost()
     {
+        sceneTimingInterrupted = true;
         // The process has exited. Any handles already duplicated by a
         // partial Configure still belong to the game, even without a reply.
         if (configuring && helper.shared) CloseSharedHandles(*helper.shared, !bridge->wine);
@@ -2025,6 +2031,7 @@ namespace
     // a temporary stall cannot leave both the upscaler and DXR off for the rest of the session.
     void ScheduleRetry()
     {
+        sceneTimingInterrupted = true;
         configureFailed = true;
         dxrRetry.Interrupted();
         generatedValue = 0;
@@ -2220,6 +2227,7 @@ namespace
     // on the render thread for the remaining GPU copies.
     bool PrepareConfiguration()
     {
+        sceneTimingInterrupted = true;
         if (!bridge->ReleaseImports()) return false;
         fenceValue = presentedValue = 0;
         uploadedEnvironmentFrame = 0;
@@ -2261,6 +2269,7 @@ namespace
     // A timed-out request retains exclusive use of the shared packet until acknowledged or retired.
     void PollConfiguration()
     {
+        sceneTimingInterrupted = true;
         const auto answer = helper.Collect(0);
         if (answer == HelperProcess::Answer::None)
         {
@@ -2469,6 +2478,13 @@ export namespace Upscaler
     }
 
     bool IsDxvkDeviceLost() { return dxvkBridge.deviceLost.load(); }
+
+    // Called once at the scene boundary. Update can poll the helper on
+    // either side of that boundary, depending on event registration order.
+    bool ConsumeSceneTimingInterruption()
+    {
+        return std::exchange(sceneTimingInterrupted, false) || (state == State::Ready && (configuring || draining));
+    }
 
     // Render thread, every frame: starts the helper once the device is known
     void Update()

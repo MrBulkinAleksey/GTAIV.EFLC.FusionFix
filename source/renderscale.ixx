@@ -564,6 +564,7 @@ namespace
     void DiscardTimings()
     {
         sceneWindow = {};
+        rayBudget.ClearWindow();
         for (auto& t : timers)
             t.discard = true;
     }
@@ -584,8 +585,6 @@ namespace
         resolution.Configure(minimum, limit, targetFps > 0 && previousFps == targetFps);
         if (previousFps != targetFps || previousMs != configuredRayMs)
             rayBudget.Reset(targetFps);
-        else
-            rayBudget.ClearWindow();
         rayTimingRequested = false;
         DiscardTimings();
     }
@@ -632,7 +631,6 @@ namespace
                 const double ms = double(end - begin) * 1000.0 / double(hz);
                 if (ms > 0.1 && ms < 150.0)
                 {
-                    if (!sceneWindow.samples) rayBudget.gpu = {};
                     sceneWindow.Add(ms);
                     rayBudget.gpu.Add(t.dxrUs * 0.001);
                 }
@@ -905,13 +903,11 @@ export namespace RenderScale
         // The first diagnostic frame may already have a timestamp open.
         // Close it normally but freeze automatic quality at the last game
         // settings until an ordinary scene can be measured again.
-        if (debugView && !rayDebugView)
-        {
+        const bool automatic = enabled && !configuredRayMs && targetFps && !timerUnsupported;
+        if ((debugView && !rayDebugView) || automatic != rayTimingRequested)
             DiscardTimings();
-            rayBudget.ClearWindow();
-        }
         rayDebugView = debugView;
-        rayTimingRequested = enabled && !configuredRayMs && targetFps && !timerUnsupported;
+        rayTimingRequested = automatic;
         return rayTimingRequested ? rayBudget.targetMs : configuredRayMs > 0.f ? configuredRayMs : 3.f;
     }
     uint32_t GetMaxRenderWidth() { return bActive ? MaxRenderWidth : 0; }
@@ -924,6 +920,10 @@ export namespace RenderScale
         if (bInPost || rage::grcDevice::IsDeviceLost() || Upscaler::IsDxvkDeviceLost())
             return;
         const auto dxrUs = Upscaler::RayGpuUs.exchange(0);
+        // A temporary local resolve and an imported upscaler have different
+        // costs. Keep the learned settings but measure the new path afresh.
+        if (Upscaler::ConsumeSceneTimingInterruption())
+            DiscardTimings();
         if (timing)
         {
             auto& t = timers[timerSlot];
