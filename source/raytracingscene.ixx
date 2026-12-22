@@ -3744,8 +3744,7 @@ namespace
             const float r = radius * (flat ? 0.78f : 1.f) /
                 (native ? (part->bone.front ? wheelInfo.radiusFront : wheelInfo.radiusRear) : 1.f);
             float b34[3][4];
-            bool ok = true;
-            for (int row = 0; row < 3 && ok; ++row)
+            for (int row = 0; row < 3; ++row)
             {
                 for (int col = 0; col < 4; ++col)
                 {
@@ -3753,16 +3752,23 @@ namespace
                     for (int k = 0; k < 3; ++k)
                         local += (bm[col][k] - (col == 3 ? root[3][k] : 0.f)) * root[row][k];
                     b34[row][col] = local * (col == 0 ? w : col == 3 ? 1.f : r);
-                    if (!std::isfinite(b34[row][col]))
-                        ok = false;
                 }
             }
-            if (!ok)
-                continue;
             // Reject collapsed/uninitialized wheel bones at origin
             const float distance2 = b34[0][3]*b34[0][3] + b34[1][3]*b34[1][3] + b34[2][3]*b34[2][3];
             if (distance2 < 0.04f || distance2 > 40.f * 40.f)
                 continue;
+            // Rim, tyre and trim share one bone. Reject a collapsed basis
+            // even when a detached wheel still has a plausible translation.
+            Placement wheel;
+            for (int row = 0; row < 3; ++row)
+            {
+                const auto& axis = vehPlacement.rows[row];
+                for (int col = 0; col < 4; ++col)
+                    wheel.rows[row][col] = axis[0]*b34[0][col] + axis[1]*b34[1][col] + axis[2]*b34[2][col];
+                wheel.rows[row][3] += axis[3];
+            }
+            if (!ValidPlacement(wheel)) continue;
             const auto append = [&](const std::shared_ptr<const Mesh>& wheelMesh)
             {
                 if (snapshot.instances.size() >= Protocol::MaxInstances) return;
@@ -3775,18 +3781,7 @@ namespace
                 inst.detailedTexture = distanceSquared <= DetailedTextureRadiusSquared;
                 inst.closeTexture = distanceSquared <= CloseTextureRadiusSquared;
                 inst.flags = Protocol::InstanceFlags::Vehicle;
-                for (int row = 0; row < 3; ++row)
-                {
-                    for (int col = 0; col < 4; ++col)
-                    {
-                        float sum = vehPlacement.rows[row][0] * b34[0][col] +
-                                    vehPlacement.rows[row][1] * b34[1][col] +
-                                    vehPlacement.rows[row][2] * b34[2][col];
-                        if (col == 3)
-                            sum += vehPlacement.rows[row][3];
-                        inst.objectToWorld[row][col] = sum;
-                    }
-                }
+                std::memcpy(inst.objectToWorld, wheel.rows, sizeof(inst.objectToWorld));
                 stats.triangles += wheelMesh->indices.size() / 3;
             };
             if (native)
@@ -4242,33 +4237,32 @@ namespace
         if (c.distanceSquared > 26.f*26.f) return current;
         // A 3x3x3 grid of displacement samples in model coordinates. Preserve the bind
         // geometry and interpolate the field on the GPU only for dented panels.
-        auto field = std::make_shared<std::vector<SkinMatrix>>(8);
+        std::array<SkinMatrix,8> field{};
+        float samples[3][3];
         for (int k = 0; k < 3; ++k)
         {
-            const float size = model.box[1][k] - model.box[0][k];
-            if (size < 0.1f || size > 20.f) return current;
-            (*field)[0].m[0][k] = model.box[0][k];
-            (*field)[0].m[1][k] = 1.f/size;
+            const float start = model.box[0][k];
+            const float size = model.box[1][k] - start;
+            if (!(size >= 0.1f && size <= 20.f)) return current;
+            field[0].m[0][k] = start;
+            field[0].m[1][k] = 1.f/size;
+            for (int i = 0; i < 3; ++i) samples[k][i] = start + size * (0.5f * i);
         }
         bool bent = false;
-        const auto coordinate = [&](int axis, int index)
-        {
-            return model.box[0][axis] + (model.box[1][axis] - model.box[0][axis]) * (0.5f * index);
-        };
         for (int corner = 0; corner < 27; ++corner)
         {
             Vector3 delta{};
-            Natives::GetCarDeformationAtPos(car, coordinate(0,corner%3), coordinate(1,(corner/3)%3),
-                coordinate(2,corner/9), &delta);
+            Natives::GetCarDeformationAtPos(car, samples[0][corner%3], samples[1][(corner/3)%3],
+                samples[2][corner/9], &delta);
             const float d2 = delta.fX*delta.fX + delta.fY*delta.fY + delta.fZ*delta.fZ;
             if (!(d2 <= 2.25f)) continue;
             bent |= d2 > 0.0004f;
-            auto& offset = (*field)[1 + corner/4].m[corner%4];
+            auto& offset = field[1 + corner/4].m[corner%4];
             offset[0] = delta.fX;
             offset[1] = delta.fY;
             offset[2] = delta.fZ;
         }
-        if (bent) current.damage = field;
+        if (bent) current.damage = std::make_shared<std::vector<SkinMatrix>>(field.begin(),field.end());
         return current;
     }
 
