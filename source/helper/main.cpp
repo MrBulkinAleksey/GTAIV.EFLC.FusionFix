@@ -2842,6 +2842,7 @@ namespace
                 generationStats.prepareGaps += preparation.frameId != 0 &&
                     !RenderScene::ConsecutiveFrames(preparation.frameId, frame.frameId);
                 preparation.Begin(frame.frameId, frame.reset || shared.GenerateReset != 0 || PairExpired(pairStart));
+                const bool sharedMotion = frame.motion != nullptr;
                 const bool refined = inputs.RefineShadowMotion(device, cmd, frame, dxrFrame ? rtFrame : nullptr, preparation.reset);
                 auto& trace = device.current->trace[device.current->frame];
                 if (trace.id)
@@ -2851,7 +2852,7 @@ namespace
                     trace.partialMotion = frame.partialMotion;
                     if (refined)
                     {
-                        trace.shadowPass = enhance ? "shared" : frame.motion ? "dedicated" : "seed";
+                        trace.shadowPass = sharedMotion ? "shared" : frame.motion ? "dedicated" : "seed";
                         device.Stamp(cmd);
                     }
                 }

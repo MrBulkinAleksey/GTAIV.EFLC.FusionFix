@@ -44,6 +44,16 @@ inline constexpr bool CanSkipInputDispatch(unsigned features, bool partialMotion
 {
     return !partialMotion && (features & ~InputTransparency) == InputInterpolation;
 }
+
+enum class ShadowPass { None, Shared, Dedicated };
+
+// Only direct inputs can defer the entire operation until after upscale.
+// A prepared reflection or mask still needs the in-place shadow variant.
+inline constexpr ShadowPass SelectShadowPass(bool direct, bool shared, bool dedicated)
+{
+    if (direct && dedicated) return ShadowPass::Dedicated;
+    return shared ? ShadowPass::Shared : ShadowPass::None;
+}
 #endif
 
 // Highlights follow the SDK colour even when the optional history pair

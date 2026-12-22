@@ -702,7 +702,9 @@ The layout override count covers tyres and rims with unused blend channels. Chec
 
 Check a wheel that disappears and returns after a damage or LOD transition. A collapsed transform must not become the previous endpoint of a visible tyre. A fully collapsed wheel covers no pixels and should leave sun shadow tracking available. A singular transform that can still cover pixels must flag partial motion. Mirrored wheels remain eligible.
 
-In a GPU capture of the shared shadow pass, check that the lighting field written through `u4` stays in the compute read state from input preparation through shadow refinement. Both the centre and the neighbouring pixel use `t8`. Only motion switches back to unordered access for the correction. The dedicated path still writes its field through `u4` and reconstructs its neighbour from the input textures.
+With DLAA and generation active, follow a vehicle in sunlight using complete object motion and no reflected motion. Expect a single dedicated shadow dispatch after upscaling, even with enhanced inputs enabled. The upscaler reads the host vectors directly. The dedicated pass writes its lighting field through `u4` and reconstructs its neighbour from the input textures. Check for a seed after an interpolation reset, then enable reflected motion during the chase and check for continuous lighting history.
+
+With reflected motion or FSR masks enabled, check that the lighting field written through `u4` stays in the compute read state from input preparation through shared shadow refinement. Both the centre and the neighbouring pixel use `t8`. Only motion switches back to unordered access for the correction.
 
 Drive through an active FSR resolution change without resizing the output. With continuous motion and sunlight, the shared and dedicated shadow paths should still sample the previous field using its own dimensions and raster offset. DXR pixel histories restart at the new size. A camera cut, missed frame, allocation change or incomplete motion must still suppress the shadow correction.
 

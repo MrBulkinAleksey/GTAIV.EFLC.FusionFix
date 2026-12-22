@@ -18,7 +18,7 @@ class UpscaleInputs
     static constexpr UINT SrvCount = 9, Count = SrvCount + 5;
     UINT inputPages = 0; // the immutable fallback page follows the temporal ring
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> prepare, fallback, shadowMotion;
+    ComPtr<ID3D12PipelineState> prepare, fallback, shadowMotion, storeShadowMotion;
     Constants shadowInputs{};
     bool reportedShadowMotion = false;
     ComPtr<ID3D12DescriptorHeap> heap;
@@ -248,24 +248,11 @@ public:
         scratchDesc.DepthOrArraySize = scratchDesc.MipLevels = 1;
         scratchDesc.SampleDesc.Count = 1;
         scratchDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        if (!enhance)
-        {
-            // Keep the original SDK inputs. Allocate the interpolation
-            // scratch on demand only while following a moving shadow.
-            if (shadows)
-            {
-                ps.CS = { StoreShadowMotionShader, sizeof(StoreShadowMotionShader) };
-                if (FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&shadowMotion))))
-                    Log("Shadow motion unavailable, keeping surface motion for interpolation");
-            }
-            InitViews(d);
-            return true;
-        }
         ps.CS = { PrepareInputsShader, sizeof(PrepareInputsShader) };
-        if (!d.CanWrite(DXGI_FORMAT_R16G16_FLOAT) ||
-            FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&prepare))))
+        if (enhance && (!d.CanWrite(DXGI_FORMAT_R16G16_FLOAT) ||
+            FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&prepare)))))
             Log("Enhanced motion unavailable, keeping game inputs");
-        else
+        if (prepare)
         {
             // Interpolation reads the existing scratch in place. A missing
             // optional typed load must not disable input preparation.
@@ -275,7 +262,7 @@ public:
             {
                 ps.CS = { ShadowMotionShader, sizeof(ShadowMotionShader) };
                 if (FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&shadowMotion))))
-                    Log("Shadow motion unavailable, keeping surface motion for interpolation");
+                    Log("Shared shadow motion unavailable");
             }
             // Motion-only FSR still uses the host's transparency mask.
             maskRetry.disabled = !masks || !d.CanWrite(DXGI_FORMAT_R16_FLOAT);
@@ -284,12 +271,21 @@ public:
             // session. Wait for the first pass that actually needs a UAV.
             if (!maskRetry.disabled && EnsureMotion(d)) EnsureMasks(d);
         }
+        // A direct host input can also use this pipeline with enhancement
+        // enabled. It writes motion without needing a typed UAV load.
+        if (shadows && (!prepare || maskRetry.disabled))
+        {
+            ps.CS = { StoreShadowMotionShader, sizeof(StoreShadowMotionShader) };
+            if (FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&storeShadowMotion))))
+                Log("Dedicated shadow motion unavailable");
+        }
         InitViews(d);
         return true;
     }
 
     bool PrepareInputs(Device& d)
     {
+        shadowInputs = {};
         if (!prepare) return false;
         if (motion) return true;
         // DXR can export reflected motion before we know which outputs
@@ -317,7 +313,7 @@ public:
         Run(cmd, inputPages, fallback.Get(), sizes, frame.outputWidth, frame.outputHeight);
     }
 
-    bool Dispatch(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame, ID3D12Resource* reflected,
+    void Dispatch(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame, ID3D12Resource* reflected,
         const RenderScene::FrameData* view, bool generating = false)
     {
         using T = Protocol::Texture;
@@ -334,21 +330,21 @@ public:
             if (reactive) lightingRetry.backoff.Failed(GetTickCount64());
         }
         const bool shadowOnly = !prepare;
-        // Interpolation can run with either upscaler. Give pending FSR
-        // mask allocations priority over the optional lighting history.
-        const bool track = generating && shadowMotion && frame.sunShadow.moving && (reactive || maskRetry.disabled);
-        const bool lit = (reactive || shadowOnly || track) && frame.litColor;
         using namespace UpscaleInput;
         const UINT baseFeatures = (frame.reactive ? InputTransparency : 0u) |
             (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u) |
             (generating ? InputInterpolation : 0u);
         const bool directMotion = CanSkipInputDispatch(baseFeatures,frame.partialMotion);
+        const auto pass = SelectShadowPass(shadowOnly || directMotion, shadowMotion != nullptr, storeShadowMotion != nullptr);
+        // Give pending FSR mask allocations priority over optional lighting.
+        const bool track = generating && pass != ShadowPass::None && frame.sunShadow.moving && (reactive || maskRetry.disabled);
+        const bool lit = (reactive || shadowOnly || track) && frame.litColor;
         // The dedicated shadow path acquires its motion and history as a
         // unit. Otherwise reserve motion before any optional lighting pair.
         if (!shadowOnly && !directMotion && !motion && !EnsureMotion(d))
         {
             DiscardHistory();
-            return false;
+            return;
         }
         using Projection = RenderScene::LightingDepthProjection;
         const auto depth = lit && view ?
@@ -360,7 +356,7 @@ public:
             if (shadowOnly)
             {
                 DiscardHistory();
-                return false;
+                return;
             }
         }
         // The motion window also applies to DLSS and motion-only FSR.
@@ -377,14 +373,12 @@ public:
         // and breaks the lighting chain. No stale shadow pass may follow.
         history = {frame.frameId,frame.width,frame.height,frame.rasterOffsetX,frame.rasterOffsetY,
                    store,store && frame.sunShadow.present};
-        shadowInputs = {};
         if (directMotion && !lightingFeatures)
         {
             if (maskRetry.disabled && motion && ++directMotionFrames >= IdleLimit) RetireMotion();
-            return false;
+            return;
         }
         directMotionFrames = 0;
-        if (!shadowOnly) d.MarkInputRefinement(cmd);
         const UINT slot = UINT(frame.frameId & 1);
         auto* current = store ? lighting[slot].Get() : nullptr;
         auto* previous = sampleHistory ? lighting[slot ^ 1].Get() : nullptr;
@@ -431,24 +425,31 @@ public:
             {0.5f - frame.rasterOffsetX,0.5f - frame.rasterOffsetY},
             {prior.offsetX,prior.offsetY},{scaleX,scaleY},prior.width,prior.height,depth,
             PreviousMotionWindow(frame.width,frame.height,scaleX,scaleY,prior.offsetX,prior.offsetY)};
+        if (pass == ShadowPass::Dedicated)
+        {
+            // Leave motion and the lighting field untouched until the SDK
+            // has consumed the host vectors. No 3x3 preparation is needed.
+            shadowInputs = constants;
+            return;
+        }
         if (shadowReuse && track)
             shadowInputs = constants;
+        d.MarkInputRefinement(cmd);
         RenderScene::DX12::TransitionCompute(cmd, {{reflected,true}, {current,false}});
-        Run(cmd, page, shadowOnly ? shadowMotion.Get() : prepare.Get(), constants, frame.width, frame.height);
-        frame.motion = WritesPreparedMotion(shadowOnly,features) ? motion.Get() : nullptr;
+        Run(cmd, page, prepare.Get(), constants, frame.width, frame.height);
+        frame.motion = motion.Get();
         frame.mask = reactive.Get();
         frame.composition = composition.Get();
         RenderScene::DX12::TransitionCompute(cmd, {
             {current,true}, {frame.motion,true}, {frame.mask,true}, {frame.composition,true}, {reflected,false}
         });
-        return true;
     }
 
     void SkipShadowMotion()
     {
         // Enhanced inputs still use the history for upscaling during a
         // generation gap. Only the dedicated path is idle in that case.
-        if (prepare || !shadowMotion) return;
+        if (prepare || !storeShadowMotion) return;
         DiscardHistory();
         RetireLighting();
     }
@@ -457,18 +458,31 @@ public:
     bool RefineShadowMotion(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame,
         const RenderScene::FrameData* view, bool reset)
     {
-        if (!shadowMotion) return false;
         if (!prepare)
         {
+            if (!storeShadowMotion) return false;
             if (!frame.litColor || !view || !frame.sunShadow.moving)
             {
                 SkipShadowMotion();
                 return false;
             }
             if (reset) DiscardHistory();
-            return Dispatch(d, cmd, frame, nullptr, view);
+            Dispatch(d, cmd, frame, nullptr, view);
         }
-        if (reset || !frame.motion || !shadowInputs.width) return false;
+        if (!shadowInputs.width) return false;
+        if (!frame.motion)
+        {
+            // An interpolation reset can arrive after the upscaler ran.
+            // Still seed the field for the next pair, without correction.
+            if (reset) shadowInputs.features &= ~UpscaleInput::InputLightingHistory;
+            auto* current = lighting[frame.frameId & 1].Get();
+            RenderScene::DX12::TransitionCompute(cmd, false, current);
+            Run(cmd, d.direct.frame, storeShadowMotion.Get(), shadowInputs, frame.width, frame.height);
+            if (UpscaleInput::WritesPreparedMotion(true,shadowInputs.features)) frame.motion = motion.Get();
+            RenderScene::DX12::TransitionCompute(cmd, true, current, frame.motion);
+            return true;
+        }
+        if (reset) return false;
         RenderScene::DX12::TransitionCompute(cmd, false, frame.motion);
         Run(cmd, d.direct.frame, shadowMotion.Get(), shadowInputs, frame.width, frame.height);
         RenderScene::DX12::TransitionCompute(cmd, true, frame.motion);
@@ -487,12 +501,12 @@ private:
         cmd->SetComputeRootSignature(root.Get());
         cmd->SetComputeRoot32BitConstants(0, SizeConstants, &constants, 0);
         cmd->SetComputeRootDescriptorTable(1, gpu);
-        if (!reportedShadowMotion && pipeline == shadowMotion.Get() &&
+        if (!reportedShadowMotion && (pipeline == shadowMotion.Get() || pipeline == storeShadowMotion.Get()) &&
             (constants.features & UpscaleInput::InputLightingHistory))
         {
             reportedShadowMotion = true;
             Log("Frame generation shadow motion recorded at %ux%u (%s lighting history)",
-                width, height, prepare ? "shared" : "dedicated");
+                width, height, pipeline == shadowMotion.Get() ? "shared" : "dedicated");
         }
         cmd->SetPipelineState(pipeline);
         cmd->Dispatch((width + 7) / 8, (height + 7) / 8, 1);

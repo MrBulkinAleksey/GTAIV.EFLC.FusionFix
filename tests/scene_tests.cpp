@@ -3336,6 +3336,21 @@ TEST(interpolation_bypasses_only_an_empty_motion_refinement)
     CHECK(!CanSkipInputDispatch(InputTransparency,false));
 }
 
+TEST(shadow_motion_defers_direct_inputs_and_preserves_prepared_vectors)
+{
+    using namespace UpscaleInput;
+    const unsigned host = InputInterpolation | InputTransparency;
+    for (bool shared : {false,true})
+    {
+        const auto fallback = shared ? ShadowPass::Shared : ShadowPass::None;
+        CHECK(SelectShadowPass(CanSkipInputDispatch(host,false),shared,true) == ShadowPass::Dedicated);
+        CHECK(SelectShadowPass(CanSkipInputDispatch(host,false),shared,false) == fallback);
+        CHECK(SelectShadowPass(CanSkipInputDispatch(host,true),shared,true) == fallback);
+        for (unsigned extra : {InputReflection, OutputMasks, InputReflection | OutputMasks})
+            CHECK(SelectShadowPass(CanSkipInputDispatch(host | extra,false),shared,true) == fallback);
+    }
+}
+
 TEST(shadow_history_seeding_preserves_the_original_motion_resource)
 {
     using namespace UpscaleInput;
