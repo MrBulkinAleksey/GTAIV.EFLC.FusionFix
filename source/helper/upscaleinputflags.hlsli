@@ -201,13 +201,15 @@ INPUT_SHARED bool ShadowMatchPossible(float current, float prior, float tracked)
 }
 
 // A fast edge can move past the three-pixel neighbourhood in one frame.
-// Only search farther on a flat patch with a close tracked match. A local
-// edge of opposite polarity or a bright highlight rules out this search.
+// The near tap may be inside the penumbra. Follow a partial transition
+// towards the expected level but reject a reversed edge or an overshoot.
 // The caller has already checked the contrast and ShadowMatchPossible.
 INPUT_SHARED bool SearchShadowEndpoint(float pixelsSquared, float current, float neighbour, float prior, float tracked)
 {
+    float remaining = prior - neighbour;
     return pixelsSquared > 9.f && current < ShadowMinEvidence && prior < ShadowMinEvidence &&
-        ShadowMismatch(current,neighbour) < ShadowMinEvidence && ShadowMismatch(current,tracked) < ShadowMinEvidence;
+        ShadowMismatch(current,tracked) < ShadowMinEvidence &&
+        ((neighbour-current)*remaining > 0.f || ShadowMismatch(current,neighbour) < ShadowMinEvidence);
 }
 
 // The measured shift is in the previous view. Find the point in the current
@@ -248,7 +250,7 @@ ShadowEndpoint ProjectShadowEndpoint(float3x4 m,
 // A moving shadow changes the signed lighting contribution on the same
 // receiver. Require a nearby edge with the same polarity and a better
 // match along the tracked motion than along the receiver motion.
-INPUT_SHARED float ShadowEdgeWeight(float current, float neighbour, float prior, float tracked)
+INPUT_SHARED float ShadowEdgeWeight(float current, float neighbour, float prior, float tracked, float pixelsSquared = 0.f)
 {
     float change = prior - current;
     float edge = neighbour - current;
@@ -258,19 +260,32 @@ INPUT_SHARED float ShadowEdgeWeight(float current, float neighbour, float prior,
     float mismatch = ShadowMismatch(current,tracked);
     float evidence = (contrast < local ? contrast : local) - mismatch;
     if (!(evidence > ShadowMinEvidence)) return 0.f;
-    if (evidence < 0.135f) return (evidence - ShadowMinEvidence) * 8.f;
+    float weight = evidence < 0.135f ? (evidence - ShadowMinEvidence) * 8.f : 0.8f;
+    if (evidence < 0.135f && pixelsSquared <= 9.f) return weight;
 
     // At a hard edge the neighbour should also match the other side
-    // of the previous shadow. Keeping 20% of the road vector even on
-    // a perfect match leaves a tenth of the shift at the midpoint.
-    // Fade back to the mixed vector for highlights or unequal endpoints.
+    // of the previous shadow. Keep the road contribution for highlights
+    // or unequal endpoints.
     float opposite = ShadowMismatch(neighbour,prior);
     float error = mismatch > opposite ? mismatch : opposite;
     float light = current > prior ? current : prior;
     if (light > error) error = light;
-    if (error >= ShadowMinEvidence) return 0.8f;
-    float strength = evidence >= 0.185f ? 1.f : (evidence - 0.135f) * 20.f;
-    return 0.8f + 0.2f * strength * (1.f - error / ShadowMinEvidence);
+    if (!(error < ShadowMinEvidence)) return weight;
+    float agreement = 1.f - error / ShadowMinEvidence;
+    if (evidence >= 0.135f)
+    {
+        float strength = evidence >= 0.185f ? 1.f : (evidence - 0.135f) * 20.f;
+        weight += 0.2f * strength * agreement;
+    }
+
+    // At 12 pixels even a perfectly matched 10% shadow used to retain
+    // 48% road motion, almost three pixels of midpoint error. Ramp in
+    // two-sided support over 3..6 pixels and 3.5..9% effective contrast.
+    if (!(pixelsSquared > 9.f && weight < 1.f)) return weight;
+    float support = (contrast - error - ShadowMinEvidence) / 0.055f;
+    if (!(support > weight)) return weight;
+    float speed = pixelsSquared >= 36.f ? 1.f : (pixelsSquared-9.f)/27.f;
+    return weight + ((support < 1.f ? support : 1.f)-weight) * speed * agreement;
 }
 
 #undef INPUT_SHARED

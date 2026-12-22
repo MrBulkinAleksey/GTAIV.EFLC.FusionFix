@@ -3408,10 +3408,46 @@ TEST(fast_shadow_edges_can_cross_the_near_tap_in_either_direction)
         CHECK(!SearchShadowEndpoint(9.f,current,current,prior,current));
         CHECK(!SearchShadowEndpoint(64.f,current,prior,prior,current));
         CHECK(!SearchShadowEndpoint(64.f,current,current,prior,current+0.03f));
-        CHECK(!SearchShadowEndpoint(64.f,current,current-0.1f,prior,current));
+        // A darker neighbour approaches the target only on the trailing side.
+        CHECK(SearchShadowEndpoint(64.f,current,current-0.1f,prior,current) == !entering);
     }
     CHECK(!SearchShadowEndpoint(64.f,-0.25f,-0.25f,0.2f,-0.25f));
     CHECK(!SearchShadowEndpoint(64.f,0.2f,0.2f,-0.25f,0.2f));
+}
+
+TEST(fast_shadow_tracking_follows_a_penumbra_but_rejects_reversed_edges)
+{
+    using namespace UpscaleInput;
+    for (bool entering : {false,true})
+    {
+        const float current = entering ? -0.1f : 0.f;
+        const float prior = entering ? 0.f : -0.1f;
+        const float step = entering ? 0.025f : -0.025f;
+        // The near sample differs too much to be flat but too little
+        // to confirm the edge. The far endpoint matches the other side.
+        CHECK(ShadowEdgeWeight(current,current+step,prior,current) == 0.f);
+        CHECK(SearchShadowEndpoint(144.f,current,current+step,prior,current));
+        CHECK(SearchShadowEndpoint(144.f,current,prior-step*0.5f,prior,current));
+        CHECK(!SearchShadowEndpoint(144.f,current,current-step,prior,current));
+        CHECK(!SearchShadowEndpoint(144.f,current,prior+step,prior,current));
+        CHECK(!SearchShadowEndpoint(144.f,current,current+step,prior,current+step));
+        CHECK(ShadowEdgeWeight(current,prior,prior,current,144.f) == 1.f);
+        CHECK(ShadowEdgeWeight(current,current-step,prior,current,144.f) == 0.f);
+        const float shortWeight = ShadowEdgeWeight(current,prior,prior,current);
+        CHECK(shortWeight > 0.f && shortWeight < 0.6f);
+        float last = shortWeight;
+        for (int i = 0; i <= 24; ++i)
+        {
+            const float distance = 3.f + float(i)*0.125f;
+            const float w = ShadowEdgeWeight(current,prior,prior,current,distance*distance);
+            CHECK(w >= last && w <= 1.f);
+            if (!i) CHECK(w == shortWeight);
+            last = w;
+        }
+        CHECK(last == 1.f);
+        CHECK(ShadowEdgeWeight(current,prior+step,prior,current,144.f) ==
+            ShadowEdgeWeight(current,prior+step,prior,current));
+    }
 }
 
 TEST(shadow_endpoint_returns_to_the_current_road_under_zoom_roll_and_perspective)

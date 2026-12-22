@@ -247,6 +247,21 @@ bool ShadowNeighbour(int2 tap, float inverseZ, float limit, out float2 field)
     return true;
 }
 
+// At the contact patch a moving tyre may pass the road's depth test.
+// Validate the vector at the donor's own depth and projected position.
+bool ShadowRoadTap(int2 tap, float inverseZ)
+{
+    const float2 donor = velocity[tap];
+    const float2 centre = float2(tap) + sampleOffset;
+    const float2 old = centre + donor * float2(renderSize);
+    const float3 clip = mul(previousXYW,float4(centre,inverseZ,1.0));
+    if (!MotionWithinViewport(donor.x,donor.y) || !MotionVisible(old.x,old.y,motionWindow) ||
+        !StaticShadowReceiver(old.x,old.y,clip.x,clip.y,clip.z)) return false;
+    [branch] if (features & InputTransparency)
+        if (InputAlpha(tap) >= 0.1) return false;
+    return true;
+}
+
 float2 ShadowVelocity(int2 p, float2 now, float2 mv)
 {
     const float2 centre = float2(p) + sampleOffset;
@@ -283,45 +298,36 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     // shading changes need no host motion or transparency lookup.
     const float2 match = previousLighting[int2(trackRaster)];
     [branch] if (!(abs(match.y * ray.z - now.y) <= limit) || !ShadowMatchPossible(now.x,prior.x,match.x)) return mv;
-#ifdef STORE_SHADOW_INPUTS
-    [branch] if (features & InputTransparency)
-        if (InputAlpha(p) >= 0.1) return mv;
-#endif
-    int2 tap = p + int2(round(shift * min(1.0,3.0 * rsqrt(pixelsSq))));
-    float2 neighbour;
-    if (!ShadowNeighbour(tap,now.y,limit,neighbour)) return mv;
-    [branch] if (SearchShadowEndpoint(pixelsSq,now.x,neighbour.x,prior.x,match.x))
-    {
-        // The near tap still lies inside the swept strip. Confirm the
-        // opposite side at the predicted endpoint on the same receiver.
-        const ShadowEndpoint projected = ProjectShadowEndpoint(previousXYW,old.x,old.y,shift.x,shift.y,ray.z,camera.z);
-        if (!(projected.depthRatio > 0.0)) return mv;
-        const float2 offset = round(float2(projected.dx,projected.dy));
-        const int2 endpoint = p + int2(offset);
-        if (dot(offset,offset) > 4096.0 || all(endpoint == tap) || all(endpoint == p)) return mv;
-        tap = endpoint;
-        const float expected = now.y * projected.depthRatio;
-        if (!ShadowNeighbour(tap,expected,limit * projected.depthRatio,neighbour)) return mv;
-        [branch] if (!(ShadowMismatch(neighbour.x,prior.x) < ShadowMinEvidence)) return mv;
-    }
-    const float weight = ShadowEdgeWeight(now.x,neighbour.x,prior.x,match.x);
-    [branch] if (!(weight > 0.0)) return mv;
 #ifndef STORE_SHADOW_INPUTS
     // Keep reflected motion and repaired inputs intact.
     [branch] if (any(velocity[p] != mv)) return mv;
+#endif
     [branch] if (features & InputTransparency)
         if (InputAlpha(p) >= 0.1) return mv;
-#endif
-    // A tyre at the contact patch can pass the road's depth test. Check
-    // both short and long edge candidates against their own camera motion.
-    const float2 donor = velocity[tap];
-    const float2 tapCentre = float2(tap) + sampleOffset;
-    const float2 tapOld = tapCentre + donor * float2(renderSize);
-    const float3 tapClip = mul(previousXYW,float4(tapCentre,neighbour.y,1.0));
-    if (!MotionWithinViewport(donor.x,donor.y) || !MotionVisible(tapOld.x,tapOld.y,motionWindow) ||
-        !StaticShadowReceiver(tapOld.x,tapOld.y,tapClip.x,tapClip.y,tapClip.z)) return mv;
-    [branch] if (features & InputTransparency)
-        if (InputAlpha(tap) >= 0.1) return mv;
+    const int2 tap = p + int2(round(shift * min(1.0,3.0 * rsqrt(pixelsSq))));
+    float2 neighbour;
+    if (!ShadowNeighbour(tap,now.y,limit,neighbour)) return mv;
+    float weight = ShadowEdgeWeight(now.x,neighbour.x,prior.x,match.x,pixelsSq);
+    const bool search = weight < 1.0 && SearchShadowEndpoint(pixelsSq,now.x,neighbour.x,prior.x,match.x);
+    if (!(weight > 0.0 || search)) return mv;
+    [branch] if (!ShadowRoadTap(tap,neighbour.y)) return mv;
+    [branch] if (search)
+    {
+        // A missing or occluded endpoint must not discard a valid short match.
+        const ShadowEndpoint projected = ProjectShadowEndpoint(previousXYW,old.x,old.y,shift.x,shift.y,ray.z,camera.z);
+        const float2 offset = round(float2(projected.dx,projected.dy));
+        const int2 endpoint = p + int2(offset);
+        [branch] if (projected.depthRatio > 0.0 && dot(offset,offset) <= 4096.0 && any(endpoint != tap) && any(endpoint != p))
+        {
+            float2 farSide;
+            const bool valid = ShadowNeighbour(endpoint,now.y * projected.depthRatio,limit * projected.depthRatio,farSide);
+            [branch] if (valid && ShadowMismatch(farSide.x,prior.x) < ShadowMinEvidence)
+            {
+                [branch] if (ShadowRoadTap(endpoint,farSide.y))
+                    weight = max(weight,ShadowEdgeWeight(now.x,farSide.x,prior.x,match.x,pixelsSq));
+            }
+        }
+    }
     return mv - shift * weight / float2(renderSize);
 }
 
