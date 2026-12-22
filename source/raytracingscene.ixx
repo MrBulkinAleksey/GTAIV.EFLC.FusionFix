@@ -4300,6 +4300,10 @@ namespace
         if (light->mFlags & rage::LF_FILLER)
         {
             entry.Flags |= Protocol::LightFlags::Fill;
+            // PS10-12 ramp from N.L = 0.2, shadowed PS15 from 1/3.
+            // The cone points away from the fixture, including upward fills.
+            if (light->mType == rage::LT_SPOT && !(light->mFlags & rage::LF_VEHICLE))
+                entry.Pad[0] = (light->mFlags & (rage::LF_STATIC_SHADOW | rage::LF_DYNAMIC_SHADOW)) ? 1.5f : 1.25f;
             // Room fixtures often supply all the direct light on nearby walls.
             // Keep their diffuse lobe while allowing geometry to cast shadows.
             constexpr auto roomMask = rage::LF_INTERIOR | rage::LF_EXTERIOR | rage::LF_VEHICLE | rage::LF_TRAFFIC;

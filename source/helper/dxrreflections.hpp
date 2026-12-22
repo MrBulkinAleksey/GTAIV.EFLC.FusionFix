@@ -1211,7 +1211,8 @@ namespace DxrReflections
                             if (scene.PlacedInstances())
                             {
                                 changes.gridState = retain ? 2u : 1u;
-                                curLightGridHash = LightGridKey(cb.lights,cb.lightCount,cb.qualityFlags,disabled,useTree);
+                                curLightGridHash = LightGridKey(cb.lights,cb.lightCount,cb.qualityFlags,disabled,useTree,
+                                    inputs.quarticLights);
                                 // Hints tolerate vertical shifts across bands. Masks require
                                 // the exact height used by both cluster resolutions.
                                 gridWork = PlanLightGrid(retain,lastLightGridHash,curLightGridHash,

@@ -133,8 +133,8 @@ bool ReachesCluster(uint i, float3 center, float3 extent)
     const float nearestSq = dot(d,d);
     if (nearestSq*inv*inv > limit) return false;
     // The largest axial projection and shortest distance bound the
-    // cosine everywhere inside the expanded box. Fill lobes have no cone.
-    if (refine && (kind & (LightFlagSpot | LightFlagFill | LightFlagWindow | LightFlagOutdoorFill)) == LightFlagSpot &&
+    // cosine everywhere inside the expanded box. Use the same cone as shading.
+    if (refine && UsesSpotCone(kind,lights[i].pad.x) &&
         lights[i].outerCos >= 0.0)
     {
         float3 axis = lights[i].direction;
@@ -493,20 +493,20 @@ float RangeAttenuation(LocalLight light, float range)
 // Share the same lobe between rebuilt surfaces and native HDR shadow removal.
 float PointFillAttenuation(float range, float cosine)
 {
-    range = saturate(range);
-    return max(0.0, 1.5 * range * range - 0.5) * saturate((cosine - 0.2) * 1.25);
+    return ClippedFillWeight(saturate(range),cosine,1.25);
 }
 
-
-float FillPower(LocalLight light, float range, float cosine)
+float FillPower(LocalLight light, float range, float cosine, float3 dir)
 {
-    float fill = PointFillAttenuation(range,cosine);
+    if (UsesSpotCone(light.flags,light.pad.x))
+        return ClippedFillWeight(range,cosine,light.pad.x) *
+            SpotConeWeight(dot(-dir,light.direction),light.outerCos,light.innerCos);
     if (light.flags & (LightFlagWrappedFill | LightFlagSpot))
     {
         float wrap = saturate(cosine * 0.5 + 0.5);
-        fill = RangeAttenuation(light,range) * wrap * wrap * 0.5;
+        return RangeAttenuation(light,range) * wrap * wrap * 0.5;
     }
-    return fill;
+    return PointFillAttenuation(range,cosine);
 }
 
 float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float attenDist)
@@ -519,7 +519,7 @@ float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float atten
     {
         const float cosAngle = dot(-dir, light.direction);
         if (cosAngle <= light.outerCos) return 0.0;
-        spot = saturate((cosAngle - light.outerCos) / max(light.innerCos - light.outerCos, 1e-4));
+        spot = SpotConeWeight(cosAngle,light.outerCos,light.innerCos);
         // A projected cutoff needs a well-defined horizontal axis.
         if ((light.flags & LightFlagAsymmetricBeam) && abs(light.direction.z) < 0.7)
         {

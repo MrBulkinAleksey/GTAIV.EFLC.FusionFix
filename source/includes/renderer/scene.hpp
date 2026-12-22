@@ -524,6 +524,8 @@ namespace RenderScene
         // and beam channel. Zero means no verified owner (including older senders).
         // A negative Pad[0] on a direct light opts into vertex visibility
         // with weight saturate(visibility^2 + abs(Pad[0])).
+        // A positive Pad[0] on an unwrapped spot fill enables the cone and
+        // gives the slope of its diffuse response at normal incidence.
         float Pad[2];
     };
 

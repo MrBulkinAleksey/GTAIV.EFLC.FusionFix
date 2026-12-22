@@ -150,7 +150,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         const float falloff = 1.0 - x;
         if (light.flags & LightFlagFill)
         {
-            float litFill = FillPower(light,falloff,dot(normal,dir));
+            const float litFill = FillPower(light,falloff,dot(normal,dir),dir);
             diffuse += albedo * light.color * litFill;
             continue;
         }

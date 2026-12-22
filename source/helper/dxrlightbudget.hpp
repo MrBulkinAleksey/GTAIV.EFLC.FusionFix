@@ -213,8 +213,8 @@ namespace DxrReflections
             mix(light.Pad[0]); // vertical half-height
             mix(light.Pad[1]); // associated pane, zero for shadow only
         }
-        else if (light.Pad[0] < 0.f)
-            mix(light.Pad[0]); // direct visibility response
+        else if (light.Pad[0] < 0.f || ((light.Flags & F::Fill) && UsesSpotCone(light.Flags,light.Pad[0])))
+            mix(light.Pad[0]); // direct visibility response or spot fill slope
         for (int j = 0; j < 3; ++j)
             key = key * 16777619u + QuantizeLighting(light.Position[j]) + QuantizeLighting(light.Color[j]) * 257u +
                 QuantizeLighting(light.Direction[j]) * 65537u;
@@ -225,7 +225,7 @@ namespace DxrReflections
     // Sparse masks use only geometry. ClusterLeafMask also rejects a dense
     // tree leaf when none of its lamps has positive power.
     inline uint64_t LightGridKey(const RenderScene::Light* lights, uint32_t count,
-        uint32_t quality, uint32_t disabled, bool useTree)
+        uint32_t quality, uint32_t disabled, bool useTree, bool quartic = false)
     {
         namespace F = RenderScene::LightFlags;
         static_assert(DisableSparseLights == RenderScene::PerfDisable::SparseLights);
@@ -233,6 +233,7 @@ namespace DxrReflections
         auto mix = [&](uint32_t word) { key = (key ^ word) * 1099511628211ull; };
         mix(quality & (DisableClusterCulling | DisableWorldBlockers));
         mix(disabled & DisableSparseLights);
+        mix(quartic ? QuarticLights : 0u);
         const bool dense = useTree && !(disabled & DisableSparseLights);
         for (uint32_t i = 0; i < count; ++i)
         {
@@ -241,6 +242,9 @@ namespace DxrReflections
             // Volume gain only multiplies leaf power by a positive factor.
             if (dense && (l.Color[0] > 0.f || l.Color[1] > 0.f || l.Color[2] > 0.f))
                 flags |= 0x80000000u;
+            // The slope changes irradiance. Only enabling the fill cone
+            // changes membership in a cluster.
+            if ((flags & F::Fill) && UsesSpotCone(flags,l.Pad[0])) flags |= 0x40000000u;
             mix(flags);
             for (float v : l.Position) mix(std::bit_cast<uint32_t>(v));
             mix(std::bit_cast<uint32_t>(l.InverseRadius));

@@ -6655,6 +6655,16 @@ TEST(scene_light_grid_tracks_membership_separately_from_radiance)
     lamp.Position[1] = 0.f;
     CHECK(LightGridKey(lamps,64,DisableClusterCulling,0,true) != spot);
     CHECK(LightGridKey(lamps,64,DisableWorldBlockers,0,true) != spot);
+    CHECK(LightGridKey(lamps,64,0,0,true,true) != spot);
+    lamp.Flags |= F::Fill;
+    const auto broad = dense();
+    lamp.Pad[0] = 1.25f;
+    const auto cone = dense();
+    const auto fillKey = LightCellKey(lamp);
+    CHECK(cone != broad);
+    lamp.Pad[0] = 1.5f;
+    CHECK(dense() == cone);
+    CHECK(LightCellKey(lamp) != fillKey);
 }
 
 TEST(scene_light_cluster_height_keeps_both_grids_stable_within_a_metre)
@@ -6684,6 +6694,30 @@ TEST(scene_light_grid_reports_height_only_when_the_light_key_is_stable)
                       GridWork::Reuse,GridWork::ReuseBand})
         stats.Record(work);
     CHECK(stats.Builds() == 3 && stats.reused == 2 && stats.band == 1);
+}
+
+TEST(scene_directional_fills_clip_the_back_of_the_cone_and_grazing_surfaces)
+{
+    using namespace DxrReflections;
+    namespace L = RS::LightFlags;
+    constexpr auto spotFill = L::Spot | L::Fill;
+    CHECK(UsesSpotCone(L::Spot,0.f));
+    CHECK(UsesSpotCone(spotFill,1.5f));
+    CHECK(!UsesSpotCone(spotFill,0.f));
+    CHECK(!UsesSpotCone(spotFill | L::WrappedFill,1.25f));
+    CHECK(!UsesSpotCone(L::Window | L::Fill,1.5f));
+    // Two upward PS15 fills in the night capture have an 89 degree half-angle.
+    constexpr float outer = 0.0174524f;
+    CHECK(SpotConeWeight(-1.f,outer,1.f) == 0.f);
+    CHECK(SpotConeWeight(outer,outer,1.f) == 0.f);
+    CHECK(SpotConeWeight(1.f,outer,1.f) == 1.f);
+    CHECK(std::abs(SpotConeWeight(0.5f,outer,1.f) - 0.49112f) < 0.0001f);
+    CHECK(SpotConeWeight(0.8f,0.8f,0.8f) == 0.f);
+    CHECK(ClippedFillWeight(1.f,1.f,1.5f) == 1.f);
+    CHECK(ClippedFillWeight(1.f,0.25f,1.5f) == 0.f);
+    CHECK(ClippedFillWeight(1.f,0.25f,1.25f) == 0.0625f);
+    CHECK(ClippedFillWeight(0.75f,0.5f,1.5f) == 0.0859375f);
+    CHECK(ClippedFillWeight(0.5f,1.f,1.5f) == 0.f);
 }
 
 TEST(scene_quartic_direct_lights_keep_the_native_range_and_exclude_fills)

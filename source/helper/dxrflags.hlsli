@@ -1133,6 +1133,26 @@ static DXR_SHARED const DXR_UINT LightFlagWindow = 32u;
 static DXR_SHARED const DXR_UINT LightFlagOutdoorFill = 128u;
 static DXR_SHARED const DXR_UINT LightFlagWrappedFill = 2048u;
 
+DXR_SHARED bool UsesSpotCone(DXR_UINT kind, float fillSlope)
+{
+    if (!(kind & LightFlagSpot) || (kind & (LightFlagWindow | LightFlagOutdoorFill))) return false;
+    return !(kind & LightFlagFill) || (fillSlope > 0.f && !(kind & LightFlagWrappedFill));
+}
+
+DXR_SHARED float SpotConeWeight(float alignment, float outer, float inner)
+{
+    const float span = inner - outer;
+    const float weight = (alignment - outer) / (span > 1e-4f ? span : 1e-4f);
+    return weight <= 0.f ? 0.f : (weight >= 1.f ? 1.f : weight);
+}
+
+DXR_SHARED float ClippedFillWeight(float range, float cosine, float slope)
+{
+    const float radial = 1.5f * range * range - 0.5f;
+    const float angular = 1.f + (cosine - 1.f) * slope;
+    return radial > 0.f && angular > 0.f ? radial * (angular < 1.f ? angular : 1.f) : 0.f;
+}
+
 // The clipped quadratic lobe vanishes at d^2/r^2 = 1 - sqrt(1/3).
 // Window and outdoor fills also feed separate visibility paths.
 DXR_SHARED bool ShortLightBounds(DXR_UINT kind, bool refine)
