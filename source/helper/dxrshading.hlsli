@@ -1,5 +1,5 @@
-// Limit each HDR tap before filtering. Scaling all channels together
-// keeps the same hue as a direct diffuse connection to this source.
+// Scaling all channels together keeps the same hue as a direct diffuse
+// connection to this source.
 float3 ScreenRadiance(float3 sampleColor)
 {
     return LimitRadiance(clamp(sampleColor,0.0,65504.0),ScreenRadianceLimit);
@@ -10,11 +10,13 @@ static const uint ScreenFilterPaint = 1u;
 static const uint ScreenFilterDiffuse = 2u;
 static const uint ScreenFilterWorld = 3u;
 
-float3 ScreenTap(float3 colour, uint filterMode)
+float3 ScreenTap(float3 colour, uint filterMode, bool subpixel = false)
 {
-    // Match SSR.fx SampleHistory and the world reflection output. GI
-    // retains its peak limiter to preserve the hue of saturated bounces.
-    return filterMode == ScreenFilterWorld ? clamp(colour,0.0,ScreenRadianceLimit) : ScreenRadiance(colour);
+    // SampleHistory clamps after linear filtering. Keep the FP16 range
+    // until the depth-tested weights resolve.
+    if (filterMode == ScreenFilterWorld)
+        return clamp(colour,0.0,subpixel ? 65504.0 : ScreenRadianceLimit);
+    return ScreenRadiance(colour);
 }
 
 bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, bool ticker,
@@ -67,10 +69,11 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
         light = max(secondaryColor[pixel].rgb, 0.0);
         return true;
     }
-    light = ScreenTap(secondaryColor[pixel].rgb,filterMode);
+    const bool subpixel = !storefront && spread <= 0.002;
+    light = ScreenTap(secondaryColor[pixel].rgb,filterMode,subpixel);
     // Resolve subpixel hits on polished paint and the windscreen bounce
     // around texel centres. Reject neighbours on a different depth layer.
-    [branch] if (!storefront && spread <= 0.002)
+    [branch] if (subpixel)
     {
         const float2 offset = frac(pixelF) - 0.5;
         const int2 stepDir = int2(sign(offset));
@@ -90,10 +93,11 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
             bool tapValid;
             const float3 other = RelativeWorldAt(tap, tapValid);
             if (!tapValid || abs(length(other) - seenDistance) > layerTolerance) continue;
-            sum += ScreenTap(secondaryColor[tap].rgb,filterMode) * tapWeight;
+            sum += ScreenTap(secondaryColor[tap].rgb,filterMode,true) * tapWeight;
             weight += tapWeight;
         }
         light = sum / weight;
+        if (filterMode == ScreenFilterWorld) light = min(light,ScreenRadianceLimit);
         return true;
     }
     const float radius = clamp(spread * length(worldToClip[1].xyz) * float(renderSize.y) / clip.w, storefront ? 0.0 : 1.0, 8.0);

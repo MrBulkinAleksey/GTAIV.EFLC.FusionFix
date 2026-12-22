@@ -72,7 +72,9 @@ For comparison, keep `RayTracedScreenEffects = 15` and toggle **Surface Material
 
 Pan past a bright coloured surface close to a pale wall. Check a narrow red strip against the wall at nearly identical depth. The diffuse screen filter reduces the weight of neighbours with different chromaticity, retaining full weight for a dimmer patch of the same colour. Near black it falls back to depth filtering. Check the reflected image separately. Its prefilter keeps the original depth weights.
 
-Check diffuse brightness at close range. A short screen hit, a moving source and a static traced hit share the same upper bound for diffuse transfer. Dim contacts retain the proximity boost. A single bright HDR source with RGB (16, 8, 2) should enter reflection filtering as (8, 4, 1). The direct and traced diffuse paths should keep the same hue across this limit. Repeat with host SSGI enabled to check that its share is removed after limiting the full bounce.
+Check diffuse brightness at close range. A short screen hit, a moving source and a static traced hit share the same upper bound for diffuse transfer. Dim contacts retain the proximity boost. A single bright HDR source with RGB (16, 8, 2) should enter diffuse filtering as (8, 4, 1). The direct and traced diffuse paths should keep the same hue across this limit. Repeat with host SSGI enabled to check that its share is removed after limiting the full bounce.
+
+For a sharp reflection of a static wall with packed vertex visibility, compare the SSR and DXR samples before fog and material weighting. Halfway between (16, 8, 2) and black at equal depth, both should yield (8, 4, 1). At the bright texel centre both should yield (8, 8, 2). DXR excludes neighbours across a depth break and normalizes the remaining weights before applying the per-channel limit.
 
 ## Local lighting and shadows
 
