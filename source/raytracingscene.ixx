@@ -232,6 +232,14 @@ namespace
         float strength, verticalSign;
         uint32_t cornerUV, acrossUV, verticalUV;
         bool shadowOnly;
+
+        bool SameOpening(const WindowPanel& other) const
+        {
+            const auto delta = center - other.center;
+            return Dot(delta,delta) < 0.0001f && night == other.night && shadowOnly == other.shadowOnly &&
+                std::abs(halfWidth-other.halfWidth) < 0.01f && std::abs(halfHeight-other.halfHeight) < 0.01f &&
+                std::abs(Dot(tangent,other.tangent)) > 0.999f;
+        }
     };
 
     using WindowList = std::vector<WindowPanel>;
@@ -4581,23 +4589,31 @@ namespace
                 // and thin neon strips in the existing sign sampler.
                 if (mesh.facade && (h < 1.3f || w < 0.9f || w*h < 2.4f || w > 4.f*h)) continue;
                 const auto center = (a + b + across) * 0.5f;
-                if (!panels.empty())
-                {
-                    const auto d = panels.back().center - center;
-                    if (Dot(d,d) < 0.0001f && panels.back().night == mesh.emissiveNight && panels.back().shadowOnly == mesh.facade) break;
-                }
                 // Base UV at the right-angle corner, then two adjacent corners.
                 const bool baseA = std::abs(c.z-a.z) < std::abs(c.z-b.z);
                 const auto uv = [&](int k) { return mesh.uvs.empty() ? 0u : mesh.uvs[mesh.indices[i + k%3]]; };
-                panels.push_back({center, across * (1.f/w), w*0.5f, h*0.5f, mesh.emissiveNight,
+                const WindowPanel pane{center, across * (1.f/w), w*0.5f, h*0.5f, mesh.emissiveNight,
                     sourceRow, mesh.emissiveMultiplier, (baseA ? edge.z : -edge.z) > 0.f ? 1.f : -1.f,
-                    uv(baseA ? j : j+1), uv(j+2), uv(baseA ? j+1 : j), mesh.facade});
+                    uv(baseA ? j : j+1), uv(j+2), uv(baseA ? j+1 : j), mesh.facade};
+                // Collapse a quad's two triangles here. A coincident LOD
+                // in another row can have different residency and gain.
+                if (panels.empty() || panels.back().sourceRow != sourceRow || !panels.back().SameOpening(pane))
+                    panels.push_back(pane);
                 break;
             }
         }
     }
 
     using PublishedPanes = std::array<const WindowPanel*, Protocol::MaxWindows>;
+
+    // Slots are dense and one-based in the light packet. Zero keeps
+    // the visibility-only fallback for openings without a live image.
+    unsigned PublishedOpening(const PublishedPanes& panes, const WindowPanel& pane)
+    {
+        for (unsigned i = 0; i < panes.size() && panes[i]; ++i)
+            if (panes[i] == &pane || panes[i]->SameOpening(pane)) return i + 1u;
+        return 0;
+    }
 
     void BindWindowLights(Protocol::FrameData& frame, const WindowList* panels, const PublishedPanes& publishedPanes)
     {
@@ -4646,8 +4662,7 @@ namespace
                 const float score = distance2 + 0.01f*(u*u + d.z*d.z) + (pane.shadowOnly ? 1.f : 0.f);
                 if (!(score < best)) continue;
                 // A dark material can start emitting through its animated draw.
-                if (pane.strength <= 0.f &&
-                    std::find(publishedPanes.begin(),publishedPanes.end(),&pane) == publishedPanes.end()) continue;
+                if (pane.strength <= 0.f && !PublishedOpening(publishedPanes,pane)) continue;
                 best = score;
                 selected = &pane;
                 selectedU = u;
@@ -4667,11 +4682,7 @@ namespace
             light.Flags |= Protocol::LightFlags::Window;
             light.Flags &= ~Protocol::LightFlags::OutdoorFill;
             ++matched;
-            if (drawn)
-            {
-                const auto it = std::find(publishedPanes.begin(), publishedPanes.end(), selected);
-                if (it != publishedPanes.end()) light.Pad[1] = float(1 + (it - publishedPanes.begin()));
-            }
+            if (drawn) light.Pad[1] = float(PublishedOpening(publishedPanes,pane));
         }
         static uint64_t nextLog = 0;
         if (debugSceneLog && GetTickCount64() >= nextLog)
@@ -7074,6 +7085,9 @@ namespace
             const auto* draw = RenderScene::EmissionControl::WindowDraw(*item,shared.Emission);
             const float gain = (draw ? draw->Strength : pane.strength) * (pane.night ? frame.NightEmission : 1.f);
             if (!(gain > 0.01f)) continue;
+            // Only a live emitter can suppress an overlapping LOD. Two
+            // meshes can list the same row of openings in different orders.
+            if (PublishedOpening(publishedPanes,pane)) continue;
             unsigned index = count;
             if (count < Protocol::MaxWindows) ++count;
             else
