@@ -504,6 +504,7 @@ struct ScreenHit
     uint2 pixel;
     float travel;
     float facing;
+    float normalZ;
 };
 
 // Project the depth texel itself. The march point can be half a pixel
@@ -571,6 +572,7 @@ bool ScreenContact(float3 start, float3 dir, float reach, out ScreenHit hit, uin
             hit.pixel = uint2(q);
             hit.travel = t;
             hit.facing = saturate(facing);
+            hit.normalZ = n.z;
             return true;
         }
         lo = t;

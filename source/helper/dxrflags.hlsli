@@ -293,13 +293,29 @@ DXR_SHARED DXR_RGB ReplacedWaterColor(DXR_RGB base, DXR_RGB backgroundTint, bool
 }
 
 // Polished receivers can resolve both sides of a shadow within a single
-// irradiance cell. Keep a direct hit, but fade out borrowed light nearby.
+// irradiance cell. Fade out borrowed light nearby.
+DXR_SHARED float NearWorldWeight(float travel)
+{
+    return FadeAtLimit(travel,4.f,8.f);
+}
+
 DXR_SHARED float ReflectedWorldCacheWeight(float travel, float facing)
 {
-    if (facing <= 0.f || travel <= 4.f) return 0.f;
-    if (travel >= 8.f) return 1.f;
-    const float t = (travel - 4.f) * 0.25f;
-    return t*t*(3.f - 2.f*t);
+    return facing <= 0.f ? 0.f : 1.f - NearWorldWeight(travel);
+}
+
+// A railing between the camera and the floor cuts its silhouette into
+// reprojected light. Use one lighting model across the nearby reflected
+// floor, including the parts the camera could see directly.
+DXR_SHARED float FloorLightingStrength(float receiverZ, float roughness)
+{
+    const float vertical = FadeAtLimit(receiverZ < 0.f ? -receiverZ : receiverZ,0.15f,0.25f);
+    return vertical * FadeAtLimit(roughness,0.15f,0.22f);
+}
+
+DXR_SHARED float FloorScreenWeight(float strength, float travel, float floorZ)
+{
+    return 1.f - strength * FadeAtLimit(-floorZ,-0.9f,-0.7f) * NearWorldWeight(travel);
 }
 
 // A zeroed frame has no vertex visibility adjustment, including when

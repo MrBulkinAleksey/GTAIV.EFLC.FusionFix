@@ -2988,6 +2988,26 @@ TEST(reflected_world_rejects_borrowed_shadows_on_hidden_and_nearby_faces)
     CHECK(ReflectedWorldCacheWeight(8.f,1.f) == 1.f);
 }
 
+TEST(polished_vertical_reflections_light_nearby_floor_independently_of_camera_occlusion)
+{
+    using DxrReflections::FloorLightingStrength;
+    using DxrReflections::FloorScreenWeight;
+    const float pane = FloorLightingStrength(-0.01f,31.f / 255.f);
+    CHECK(pane == 1.f);
+    CHECK(FloorScreenWeight(pane,1.5f,1.f) == 0.f);
+    CHECK(FloorScreenWeight(pane,4.f,0.9f) == 0.f);
+    CHECK(FloorScreenWeight(pane,6.f,1.f) == 0.5f);
+    CHECK(FloorScreenWeight(pane,8.f,1.f) == 1.f);
+    CHECK(FloorScreenWeight(pane,2.f,0.f) == 1.f);
+    CHECK(FloorScreenWeight(pane,2.f,-1.f) == 1.f);
+    CHECK(FloorScreenWeight(0.f,2.f,1.f) == 1.f);
+    CHECK(FloorLightingStrength(0.25f,0.1f) == 0.f);
+    CHECK(FloorLightingStrength(0.f,0.22f) == 0.f);
+    CHECK(FloorLightingStrength(0.2f,0.12f) == FloorLightingStrength(-0.2f,0.12f));
+    const float slope = FloorScreenWeight(pane,2.f,0.8f);
+    CHECK(slope > 0.f && slope < 1.f);
+}
+
 TEST(ambient_visibility_retains_corner_weights_and_does_not_shift_ordinary_streams)
 {
     namespace G = RS::GeometryFlags;

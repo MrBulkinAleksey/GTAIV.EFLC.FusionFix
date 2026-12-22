@@ -232,7 +232,8 @@ float3 RestoreCachedLight(float3 irradiance, float3 albedo, bool world)
     return world ? min(light,ScreenRadianceLimit) : light;
 }
 
-float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront, out float confidence, float screenCacheWeight = 1.0, bool reflection = false)
+float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront,
+    out float confidence, float screenCacheWeight = 1.0, bool reflection = false, float floorStrength = 0.0)
 {
 #ifndef DXR_COMPACT_TRACE
     float3 tickerColour;
@@ -255,17 +256,26 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     // Opposite faces of a pillar can pass the same depth tolerance near
     // a corner. Only the side facing the camera can use its screen light.
     float facing = 1.0;
-    if (world)
+    float screenWeight = 1.0;
+    const bool floorCandidate = floorStrength > 0.0 && !hit.dynamic && !hit.foliage && (world || hit.staticBuilding);
+    if (world || floorCandidate)
     {
-        facing = dot(RayFace(hit),eye-hitPos);
-        screenCacheWeight = min(screenCacheWeight,ReflectedWorldCacheWeight(hit.t,facing));
+        const float3 face = RayFace(hit);
+        if (world)
+        {
+            facing = dot(face,eye-hitPos);
+            screenCacheWeight = min(screenCacheWeight,ReflectedWorldCacheWeight(hit.t,facing));
+        }
+        if (floorCandidate) screenWeight = FloorScreenWeight(floorStrength,hit.t,face.z);
     }
-    if (!hit.customPbr && facing > 0.0)
+    screenCacheWeight = min(screenCacheWeight,screenWeight);
+    if (!hit.customPbr && facing > 0.0 && screenWeight > 0.0)
     {
         const bool paintHit = !(qualityFlags & DisablePaintGlassSky) && reflection && (hit.family & 2048u) && !storefront;
         onScreen = ScreenLightAt(hitPos, eye, paintHit ? min(spread,0.002) : spread,
             storefront, hit.ticker, screenLight, confidence,
             paintHit ? ScreenFilterPaint : world ? ScreenFilterWorld : (reflection ? ScreenFilterDefault : ScreenFilterDiffuse));
+        confidence *= screenWeight;
     }
     if (onScreen && confidence >= 1.0)
     {

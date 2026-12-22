@@ -217,6 +217,10 @@ Keep a storefront in view and track a pedestrian walking behind the camera. Chec
 
 ## Reflected building shadows
 
+At the entrance near (-34.4, 962.9, 17.6), frame the railing and the player's feet in the polished facade. Pan slowly across the tiled floor. Look for pale stripes and a bright copy of the player that follow camera occlusion. Check the raw reflection and the composite. Sun shadows should stay attached to the world as the camera moves. Compare GPU time with the pane filling the frame.
+
+On smooth vertical world receivers the helper shades nearby static floor hits locally, even where the camera sees the floor. A short screen contact on that floor must also go through material traversal. Screen lighting returns gradually over 4–8 m of reflected travel. Vehicle receivers keep their own contact and cache rules.
+
 Check short screen contacts near a car and along a shaded curb during a slow pan far from the world origin. Reflection, sun and diffuse contact searches keep the biased origin relative to the camera. The diffuse queue adds the eye only after a screen miss. Compare sorted and unsorted diffuse rays and the fallback without prepared receivers.
 
 At the LOMBANK entrance near (-400, 1194, 15), look at the square pillar and pavement through the reflection in the right pane. Compare the shaded return of the pillar with the sunlit outer face. Check a slow pan until reflected paving crosses the bottom edge of the source image. Inspect the world reflection capture first. This pane may be drawn as opaque polished geometry even when the separate storefront buffer is empty.

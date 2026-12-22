@@ -384,7 +384,7 @@ void StoreScreenDiffuse(uint2 at, ScreenHit screen)
 
 ScreenHit LoadScreenDiffuse(uint2 at)
 {
-    ScreenHit screen;
+    ScreenHit screen = (ScreenHit)0;
     screen.travel = asfloat(giReservoirs[at]);
     uint coords = giReservoirs[at+uint2(1,0)];
     screen.pixel = uint2(coords & 65535u,coords >> 16u);
