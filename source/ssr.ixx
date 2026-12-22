@@ -175,8 +175,9 @@ export void RenderScreenSpaceReflections()
             R.SSRResult = R.SSRTex->mD3DTexture;
     };
 
-    const bool rtOn = R.RTReflectionsEnabled() && R.bRTReflectionValid && R.RayWorldTexture() && FrameHistory::CanReproject(R.nRTReflectionFrame);
-    const bool helperTrace = enabled && rtOn && R.HelperScreenEffect(R.ScreenReflection);
+    const bool rayAvailable = R.RTReflectionsEnabled() && R.bRTReflectionValid && R.RayWorldTexture() &&
+        R.rayWorld.width == R.sceneWidth && R.rayWorld.height == R.sceneHeight && FrameHistory::CanReproject(R.nRTReflectionFrame);
+    const bool helperTrace = enabled && rayAvailable && R.HelperScreenEffect(R.ScreenReflection);
     if (helperTrace && work.layout.size[Layout::Trace].width && work.handoff.Observe(FrameHistory::Frame()))
     {
         // Keep the full-size resolve and pre-fog scene for DXR and water.
@@ -185,7 +186,7 @@ export void RenderScreenSpaceReflections()
         R.ReleaseVehicleGlass();
     }
     bool ssrOn = enabled && !helperTrace && FrameHistory::CanReproject(R.nSSRHistoryFrame);
-    if (!ssrOn && !rtOn)
+    if (!ssrOn && !rayAvailable)
     {
         discard();
         return;
@@ -220,7 +221,7 @@ export void RenderScreenSpaceReflections()
             .temporal = wantHistory, .scalarDistance = *R.scalarDistance
         });
         ssrOn = R.SSRHistoryTex && R.SSRHistoryTex->mD3DTexture && PrepareScreenTargets<Layout>(pDevice, work, plan);
-        if (!ssrOn && !rtOn)
+        if (!ssrOn && !rayAvailable)
         {
             discard();
             return;
@@ -263,6 +264,24 @@ export void RenderScreenSpaceReflections()
         discard();
         return;
     }
+    // The effect retains its last successful bindings. Enable the ray
+    // path only with a matching texture, grid and frame stamp. A local
+    // trace can still run by itself if any of these updates fail.
+    const float invSize[] = { 1.f / width, 1.f / height };
+    const bool hasRayGrid = (rayAvailable || R.bGlassReflections) && h.vec2RayReflectionInvSize &&
+        SUCCEEDED(effect->SetFloatArray(h.vec2RayReflectionInvSize, invSize, 2));
+    const auto frame = R.nRTReflectionFrame;
+    const float stamp[] = { float(frame & 2047u), float((frame >> 11) & 2047u), float(frame >> 22) };
+    const bool rtOn = rayAvailable && hasRayGrid && h.RayReflectionsTex2D && h.rayFrameStamp &&
+        h.fUseRayReflections && SUCCEEDED(effect->SetFloatArray(h.rayFrameStamp, stamp, 3)) &&
+        SUCCEEDED(effect->SetTexture(h.RayReflectionsTex2D, R.RayWorldTexture()));
+    if (!rtOn && h.RayReflectionsTex2D) effect->SetTexture(h.RayReflectionsTex2D, nullptr);
+    if ((!rtOn && !ssrOn) || (h.fUseRayReflections && FAILED(effect->SetFloat(h.fUseRayReflections, rtOn ? 1.f : 0.f))))
+    {
+        discard();
+        return;
+    }
+
     // _DEFERRED_GBUFFER_2_ is (specular intensity, gloss, AO). Gloss decides what reflects:
     // car paint sits around 0.8, roads and walls around 0.2-0.35. Car paint stores almost no
     // specular intensity here, so that channel is not used.
@@ -359,22 +378,6 @@ export void RenderScreenSpaceReflections()
     if (rayClouds && SSRTrace::Active())
         SSRTrace::Line("ssr clouds: scene %u, exterior %u, hemisphere %u, vehicle uses exterior %d",
             FrameHistory::Frame(), R.carCloudFrame, R.nRayCloudFrame, int(carClouds));
-    if (h.RayReflectionsTex2D)
-        effect->SetTexture(h.RayReflectionsTex2D, rtOn ? R.RayWorldTexture() : nullptr);
-    if (h.fUseRayReflections)
-        effect->SetFloat(h.fUseRayReflections, rtOn ? 1.0f : 0.0f);
-    if (rtOn)
-    {
-        const auto frame = R.nRTReflectionFrame;
-        const float stamp[] = { float(frame & 2047u), float((frame >> 11) & 2047u), float(frame >> 22) };
-        effect->SetFloatArray(h.rayFrameStamp, stamp, 3);
-    }
-    bool hasRayGrid = false;
-    if (h.vec2RayReflectionInvSize)
-    {
-        const float invSize[2] = { 1.0f / (std::max)(width, 1.0f), 1.0f / (std::max)(height, 1.0f) };
-        hasRayGrid = SUCCEEDED(effect->SetFloatArray(h.vec2RayReflectionInvSize, invSize, 2));
-    }
 
     UINT passes = 0;
     bool resolved = false;
@@ -407,23 +410,24 @@ export void RenderScreenSpaceReflections()
             }
             if (FAILED(effect->SetTexture(h.MarchDepthTex2D, fullDepth ? nullptr : targets[Layout::MarchDepth].texture)))
                 fullDepth = true;
-            const bool marchReady = gridReady && SUCCEEDED(effect->SetFloat(h.fMarchFullDepth, fullDepth ? 1.0f : 0.0f));
+            bool marchReady = gridReady && SUCCEEDED(effect->SetFloat(h.fMarchFullDepth, fullDepth ? 1.0f : 0.0f));
 
             // Before denoising, its target is free for short paint-to-window rays.
             // A missing replay, camera cut or resize must not reuse stale hits.
             bool glass = false;
-            const bool canTraceGlass = marchReady && passes > 5 && vehicleUnits && R.bGlassReflections &&
+            const bool canTraceGlass = marchReady && hasRayGrid && passes > 5 && vehicleUnits && R.bGlassReflections &&
                 h.vehicleGlassTex && h.useVehicleGlass && filterSurface && filterTexture;
             auto* previousGlass = R.vehicleGlass.targets[0].texture;
             if (canTraceGlass && RenderSkip::glassReplays && previousGlass && R.vehicleGlassFrame == R.nSSRHistoryFrame &&
                 FrameHistory::CanReproject(R.vehicleGlassFrame))
             {
                 const bool accumulateGlass = temporal && FrameHistory::CanReproject(work.historyFrame);
-                effect->SetFloat(h.fTemporalBlend, accumulateGlass ? R.fSSRTemporalBlend : 0.0f);
-                glass = SUCCEEDED(effect->SetTexture(h.vehicleGlassTex, previousGlass)) && draw(5, filterSurface);
+                glass = SUCCEEDED(effect->SetFloat(h.fTemporalBlend, accumulateGlass ? R.fSSRTemporalBlend : 0.0f)) &&
+                    SUCCEEDED(effect->SetTexture(h.vehicleGlassTex, previousGlass)) && draw(5, filterSurface);
             }
             if (FAILED(effect->SetTexture(h.vehicleGlassTex, glass ? filterTexture : nullptr))) glass = false;
-            effect->SetFloat(h.useVehicleGlass, glass ? 1.f : 0.f);
+            if (h.useVehicleGlass && FAILED(effect->SetFloat(h.useVehicleGlass, glass ? 1.f : 0.f)))
+                marchReady = false;
 
             // The march also writes how far its rays went, for the accumulation and the fill's distance gate.
             bool distances = false;
@@ -462,7 +466,7 @@ export void RenderScreenSpaceReflections()
             // Half-size SSR already has one confidence per guide cell.
             // Full-size SSR needs the minimum across all covered pixels.
             bool ready = half;
-            if (!half && hasRayGrid && targets[Layout::HalfGuide].surface)
+            if (!half && targets[Layout::HalfGuide].surface)
             {
                 const auto guide = work.layout.size[Layout::HalfGuide];
                 screenQuad = ScreenQuad::Full(float(guide.width), float(guide.height));
@@ -528,12 +532,12 @@ export void RenderScreenSpaceReflections()
         const int next = work.historyIndex ^ 1;
         const auto& previous = work.History(work.historyIndex);
         const auto& current = work.History(next);
-        const bool bound = SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, ssrResult)) &&
+        const bool history = FrameHistory::CanReproject(work.historyFrame);
+        const bool bound = SUCCEEDED(effect->SetFloat(h.fTemporalBlend, history ? R.fSSRTemporalBlend : 0.0f)) &&
+                           SUCCEEDED(effect->SetFloat(h.fTemporalAnySurface, 0.0f)) &&
+                           SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, ssrResult)) &&
                            SUCCEEDED(effect->SetTexture(h.SSRAccumTex2D, previous.texture)) &&
                            SUCCEEDED(effect->SetTexture(h.SSRHitDistTex2D, distanceTex));
-        const bool history = FrameHistory::CanReproject(work.historyFrame);
-        effect->SetFloat(h.fTemporalBlend, history ? R.fSSRTemporalBlend : 0.0f);
-        effect->SetFloat(h.fTemporalAnySurface, 0.0f);
         if (SSRTrace::Active())
         {
             SSRTrace::Line("ssr temporal: input %s, history %s of scene %u, reprojects %d, motion %p, into %s",
