@@ -259,6 +259,73 @@ TEST(rigid_tire_motion_tracks_spin_suspension_and_deformation_independently_of_j
     CHECK(!next.Valid());
 }
 
+TEST(interpolated_tire_preserves_the_hub_steering_and_contact_patch_during_fast_spin)
+{
+    for (float side : {-1.f,1.f})
+    {
+        GtaIV::WheelPose old;
+        old.data[0] = side;
+        old.data[5] = 2.f;
+        old.data[10] = 3.f;
+        old.data[12] = side*0.75f;
+        old.data[13] = -1.5f;
+        old.data[14] = -0.3f;
+        old.data[21] = -0.6f;
+        old.data[38] = 10.f;
+        old.FinishCapture(0.001f,0.f,true);
+        auto current = old;
+        // Steer the axle, then roll a quarter turn around local X.
+        current.data[0] = side*0.8f;
+        current.data[1] = side*0.6f;
+        current.data[5] = 0.f;
+        current.data[6] = 2.f;
+        current.data[8] = 1.8f;
+        current.data[9] = -2.4f;
+        current.data[10] = 0.f;
+        current.data[14] += 0.1f;
+        current.data[21] = -0.5f;
+        current.data[38] = 11.f;
+        current.FinishCapture(0.f,0.001f,true);
+        auto replay = old;
+        CHECK(replay.StabilizeSpin(current));
+        CHECK(replay.data[0] == side && replay.data[1] == 0.f);
+        CHECK(std::abs(replay.data[6]-2.f) < 1e-5f && std::abs(replay.data[9]+3.f) < 1e-5f);
+        CHECK(replay.data[5] == 0.f && replay.data[10] == 0.f);
+        for (unsigned i = 12; i < GtaIV::WheelPose::Registers*4; ++i)
+            CHECK(replay.data[i] == old.data[i]);
+    }
+}
+
+TEST(interpolated_tire_limits_radial_shrinkage_and_rejects_unrelated_bases)
+{
+    GtaIV::WheelPose old;
+    old.data[0] = old.data[5] = old.data[10] = 1.f;
+    for (int degrees = -180; degrees <= 180; ++degrees)
+    {
+        const float angle = degrees * 0.01745329252f;
+        auto current = old;
+        current.data[5] = current.data[10] = std::cos(angle);
+        current.data[6] = std::sin(angle);
+        current.data[9] = -current.data[6];
+        auto replay = old;
+        const bool changed = replay.StabilizeSpin(current);
+        if (std::abs(degrees) <= 10) CHECK(!changed && replay.SameUpload(old));
+        if (std::abs(degrees) >= 46) CHECK(changed);
+        const float y = (current.data[5]+replay.data[5])*0.5f;
+        const float z = (current.data[6]+replay.data[6])*0.5f;
+        CHECK(y*y+z*z > 0.95f);
+        CHECK(std::abs(RS::BasisDeterminant(replay.data,replay.data+4,replay.data+8)-1.f) < 1e-5f);
+    }
+    for (float bad : {0.f,-1.f,std::numeric_limits<float>::quiet_NaN()})
+    {
+        auto current = old;
+        current.data[0] = bad;
+        current.data[5] = current.data[10] = -1.f;
+        auto replay = old;
+        CHECK(!replay.StabilizeSpin(current) && replay.SameUpload(old));
+    }
+}
+
 TEST(wheel_history_rejects_collapsed_axes_at_a_stationary_hub_but_keeps_mirrored_wheels)
 {
     GtaIV::WheelPose pose;

@@ -1778,14 +1778,23 @@ public:
         const bool previousReady = Captures.previousPose && bSkinnedMotionVectors && UploadPreviousBones(device, sampler);
         size_t drawn = 0;
         int32_t boundPose = -1, boundWheel = -1, boundPrevWheel = -1;
+        const bool stabilizeTires = Captures.wheels && FrameGeneration::UsesHudLess();
         // Only wheel draws write c21..c42. Tyre and rim submeshes can
         // share either endpoint, even across a rigid or skinned draw.
-        const auto bindWheel = [&](UINT reg, const auto& pool, int32_t index, int32_t& bound)
+        const auto bindWheel = [&](UINT reg, const auto& pool, int32_t index, int32_t& bound,
+            const GtaIV::WheelPose* current = nullptr)
         {
             if (index < 0 || size_t(index) >= pool.size()) return false;
             if (index == bound) return true;
             bound = -1;
-            if (FAILED(device->SetVertexShaderConstantF(reg, pool[index].data, GtaIV::WheelPose::Registers)))
+            const auto* pose = &pool[index];
+            std::optional<GtaIV::WheelPose> adjusted;
+            if (current)
+            {
+                pose = &adjusted.emplace(*pose);
+                adjusted->StabilizeSpin(*current);
+            }
+            if (FAILED(device->SetVertexShaderConstantF(reg, pose->data, GtaIV::WheelPose::Registers)))
                 return false;
             bound = index;
             return true;
@@ -1799,8 +1808,12 @@ public:
                 // Both transforms and both WVPs come from the original
                 // draw. Keep the currently bound skinned palette intact.
                 constexpr UINT rows = GtaIV::WheelPose::Registers;
+                // A spin correction depends on both endpoints, even when
+                // two parts have the same previous upload.
+                if (stabilizeTires && capture.Wheel != boundWheel) boundPrevWheel = -1;
                 if (bindWheel(21, WheelsCurrent, capture.Wheel, boundWheel) &&
-                    bindWheel(21 + rows, WheelsPrevious, capture.PrevWheel, boundPrevWheel) &&
+                    bindWheel(21 + rows, WheelsPrevious, capture.PrevWheel, boundPrevWheel,
+                        stabilizeTires ? &WheelsCurrent[capture.Wheel] : nullptr) &&
                     SUCCEEDED(device->SetVertexShader(VelocityWheelVS)) && capture.Draw(device)) ++drawn;
                 continue;
             }

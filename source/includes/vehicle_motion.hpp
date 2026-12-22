@@ -1,6 +1,7 @@
 #pragma once
 
 #include "renderer/acceleration.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -113,6 +114,57 @@ namespace GtaIV
             // Replaying the same wheel also requires its exact clip matrix
             // and raster offset, even though neither implies object motion.
             return std::memcmp(data, other.data, sizeof(data)) == 0;
+        }
+
+        // The tire shader computes radius in local YZ, so X is the axle.
+        // A straight midpoint between two tread positions shrinks the radius
+        // by cos(spin/2). At half a turn it lands on the hub. For fast spin
+        // give interpolation the motion of the rolling silhouette instead.
+        // Apply only to a temporary previous pose, never the pose history.
+        bool StabilizeSpin(const WheelPose& current)
+        {
+            const auto dot = [](const float* a, const float* b) {
+                return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+            };
+            float basis[2][3][3], scale[3]{};
+            for (int i = 0; i < 2; ++i)
+            {
+                auto& axes = basis[i];
+                for (int row = 0; row < 3; ++row)
+                {
+                    const auto* v = (i ? current.data : data) + 4*row;
+                    const float length = std::sqrt(dot(v,v));
+                    if (!(length > 1e-6f) || !std::isfinite(length)) return false;
+                    if (!i) scale[row] = length;
+                    for (int k = 0; k < 3; ++k) axes[row][k] = v[k]/length;
+                }
+                for (int row = 0; row < 3; ++row)
+                    if (std::abs(dot(axes[row],axes[(row+1)%3])) > 0.001f) return false;
+            }
+            const auto& old = basis[0];
+            const auto& now = basis[1];
+            if (RenderScene::BasisDeterminant(old[0],old[1],old[2]) *
+                RenderScene::BasisDeterminant(now[0],now[1],now[2]) < 0.f) return false;
+            const float steering = dot(old[0],now[0]);
+            if (!(steering > 0.5f)) return false;
+
+            // Best in-plane rotation of the old radial axes onto the current
+            // pair. Summing both projections cancels the steering component.
+            const float c = dot(old[1],now[1]) + dot(old[2],now[2]);
+            const float s = dot(old[2],now[1]) - dot(old[1],now[2]);
+            const float norm = std::sqrt(c*c+s*s);
+            if (!(norm > 1e-6f) || c >= 0.98f*norm) return false;
+            // Leave slow tread motion intact. Fade out the twist by 45 degrees.
+            const float t = (std::min)(1.f,(0.98f-c/norm)/(0.98f-0.70710678f));
+            const float blend = t*t*(3.f-2.f*t);
+            const float x = norm + blend*(c-norm), y = blend*s;
+            const float inv = 1.f / std::sqrt(x*x+y*y);
+            for (int k = 0; k < 3; ++k)
+            {
+                data[4+k] = scale[1]*inv*(x*old[1][k] + y*old[2][k]);
+                data[8+k] = scale[2]*inv*(x*old[2][k] - y*old[1][k]);
+            }
+            return true;
         }
 
         bool Valid() const
