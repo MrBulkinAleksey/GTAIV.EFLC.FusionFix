@@ -421,14 +421,14 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
             ForegroundDepths layers = {centreDepth, centreDepth};
             float2 closestOffset = 0.0;
             [unroll]
-            for (int j = 0; j < 9; ++j)
+            for (int j = 0; j < 8; ++j)
             {
-                if (j == 4) continue;
-                float2 tap = uv + offsets[j] * gTexel.xy;
+                float2 offset = ForegroundOffsets[j];
+                float2 tap = uv + offset * gTexel.xy;
                 float depth = tex2Dlod(DepthTex, float4(tap, 0.0, 0.0)).r;
                 if (InputForeground(depth, centreDepth, tolerance) && InsideRaster(tap.x, tap.y, 1.0, 1.0))
                 {
-                    if (depth < layers.closest) closestOffset = offsets[j];
+                    if (depth < layers.closest) closestOffset = offset;
                     layers = AddForegroundDepth(layers, depth);
                 }
             }
@@ -508,12 +508,6 @@ float4 gSteadyEdge   : register(c2); // x: depth range of the neighbourhood that
 
 float4 PS_SteadyDepth(float2 uv : TEXCOORD0) : COLOR0
 {
-    const float2 offsets[8] =
-    {
-        float2(-1.0, -1.0), float2(0.0, -1.0), float2(1.0, -1.0), float2(-1.0, 0.0),
-        float2(1.0, 0.0), float2(-1.0, 1.0), float2(0.0, 1.0), float2(1.0, 1.0)
-    };
-
     float now = tex2Dlod(SteadyNowTex, float4(uv, 0.0, 0.0)).r;
     [branch] if (gSteadyBlend.w <= 0.0)
         return float4(now, 0.0, 0.0, 1.0);
@@ -525,11 +519,12 @@ float4 PS_SteadyDepth(float2 uv : TEXCOORD0) : COLOR0
     [unroll]
     for (int i = 0; i < 8; ++i)
     {
-        float2 tap = uv + offsets[i] * gSteadyTexel.xy;
+        float2 offset = ForegroundOffsets[i];
+        float2 tap = uv + offset * gSteadyTexel.xy;
         float d = tex2Dlod(SteadyNowTex, float4(tap, 0.0, 0.0)).r;
         // A clamped border tap can't supply a second foreground vote.
         if (!InsideRaster(tap.x, tap.y, 1.0, 1.0)) d = now;
-        if (d < layers.closest) nearestOffset = offsets[i];
+        if (d < layers.closest) nearestOffset = offset;
         layers = AddForegroundDepth(layers, d);
         farthest = max(farthest, d);
     }

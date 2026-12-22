@@ -141,6 +141,16 @@ bool InputForeground(float candidate, float depth, float tolerance)
     return candidate > 0.0f && candidate < depth-tolerance;
 }
 
+#ifndef __cplusplus
+// Strict depth comparisons keep the first equal-depth donor. Prefer an
+// edge neighbour to a corner without changing the nearest-depth test.
+static const int2 ForegroundOffsets[8] =
+{
+    int2( 0,-1), int2(-1, 0), int2( 1, 0), int2( 0, 1),
+    int2(-1,-1), int2( 1,-1), int2(-1, 1), int2( 1, 1)
+};
+#endif
+
 // Start both depths at the receiver. Two foreground votes must support
 // the nearest layer, even when a thinner object crosses a wider one.
 struct ForegroundDepths

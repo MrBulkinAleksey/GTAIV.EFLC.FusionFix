@@ -90,10 +90,9 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const float tolerance = InputDepthTolerance(z);
     uint farCount = 0u;
     [unroll]
-    for (int i = 0; i < 9; ++i)
+    for (int i = 0; i < 8; ++i)
     {
-        if (i == 4) continue;
-        const int2 offset = int2(i % 3, i / 3) - 1;
+        const int2 offset = ForegroundOffsets[i];
         const int index = centre + offset.x + 10 * offset.y;
         const float candidate = tileDepth[index];
         if (InputForeground(candidate,z,tolerance))
