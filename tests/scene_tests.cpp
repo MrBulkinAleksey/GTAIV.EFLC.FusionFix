@@ -5872,6 +5872,22 @@ TEST(scene_cluster_keeps_fills_for_secondary_hits_and_windows_for_primary_shadow
     CHECK(masks.sparse[1] == 1u && !masks.sparse[2] && !masks.dense[0]);
 }
 
+TEST(first_lighting_sample_can_seed_the_filter_but_cannot_skip_a_trace)
+{
+    using namespace DxrReflections;
+    CHECK(!HasLightingSample(MissingLightingSample));
+    CHECK(!HasLightingSample(std::numeric_limits<float>::quiet_NaN()));
+    CHECK(HasLightingSample(InitialLightingSample));
+    CHECK(HasLightingSample(0.f));
+    CHECK(HasLightingSample(0.01f));
+    for (bool adaptive : {false,true})
+        for (bool convergedOnly : {false,true})
+        {
+            CHECK(!StableLightingVariance(InitialLightingSample,1.f,adaptive,convergedOnly));
+            CHECK(StableLightingVariance(0.f,1.f,adaptive,convergedOnly));
+        }
+}
+
 TEST(lighting_reuse_retains_the_noise_limits_of_both_adaptive_phases)
 {
     using DxrReflections::StableLightingVariance;

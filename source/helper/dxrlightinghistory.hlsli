@@ -1,6 +1,6 @@
 // Half-resolution incident diffuse radiance and fractional occlusion of the already shaded HDR input.
 // RGB is signed incident light before receiver albedo. Alpha is the
-// temporal mean squared innovation, negative for a missing sample.
+// temporal mean squared innovation, or a marker for missing or initial colour.
 RWTexture2D<float4> fastLighting : register(u28);
 RWTexture2D<float4> oldFastLighting : register(u29);
 RWTexture2D<float4> lightingDelta : register(u9);
@@ -126,7 +126,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     const float depth = dot(worldToClip[3].xyz, relativePos);
     const float luma = dot(max(sceneColor[pixel].rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
     lightingSurface[cell] = float4(PackOctNormal(n), depth, building ? -max(luma, 0.0001) : luma);
-    fastSample = float4(clamp(sampleValue.rgb, -64.0, 64.0), 0.0);
+    fastSample = float4(clamp(sampleValue.rgb, -64.0, 64.0), InitialLightingSample);
     if (!reprojection.depth) return sampleValue;
     const int2 tap = reprojection.cell;
     const float velocity = reprojection.speed;
@@ -209,8 +209,10 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         if (useShort)
         {
             float4 recent = oldFastLighting[at];
-            if (recent.a >= 0.0 && all(isfinite(recent)))
+            if (HasLightingSample(recent.a) && all(isfinite(recent)))
             {
+                // The first innovation is measured against the seed colour.
+                recent.a = max(recent.a,0.0);
                 shortSum += recent * k;
                 shortWeight += k;
             }

@@ -650,6 +650,16 @@ DXR_SHARED bool CanReuseReceiverLighting(DXR_UINT options)
     return (options & HasMaterialGuide) != 0u && CanVerifyReceiverMotion(options);
 }
 
+// A single colour can seed the next filter update, but gives no evidence
+// of convergence. Both sentinels are exact in the RGBA16F history.
+static DXR_SHARED const float MissingLightingSample = -1.f;
+static DXR_SHARED const float InitialLightingSample = -0.5f;
+
+DXR_SHARED bool HasLightingSample(float variance)
+{
+    return variance == InitialLightingSample || variance >= 0.f;
+}
+
 // The optional low-pressure phase and distant cells require a tighter
 // noise bound. The absolute limit still applies without adaptive sampling.
 DXR_SHARED bool StableLightingVariance(float variance, float peak, bool adaptive, bool convergedOnly)

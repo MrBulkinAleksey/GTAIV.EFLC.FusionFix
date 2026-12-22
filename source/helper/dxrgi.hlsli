@@ -543,7 +543,7 @@ void ClearLightingSample(uint2 cell)
 {
     lightingDelta[cell] = 0.0;
     StoreReceiverOcclusion(cell,0.0);
-    if (passOptions.y) fastLighting[cell] = float4(0,0,0,-1);
+    if (passOptions.y) fastLighting[cell] = float4(0,0,0,MissingLightingSample);
     if (flags & FlagLightingHistory) lightingSurface[cell] = 0.0;
 }
 

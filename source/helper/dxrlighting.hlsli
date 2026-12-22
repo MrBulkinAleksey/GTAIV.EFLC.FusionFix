@@ -321,7 +321,7 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
     const float4 result = float4(indirect - windowAbsorption - shop.absorption, shadow) * fade;
     if (!all(isfinite(result)) || !all(isfinite(occlusion))) return false;
     float4 filtered = result;
-    float4 fastSample = float4(0,0,0,-1);
+    float4 fastSample = float4(0,0,0,MissingLightingSample);
     if (flags & FlagLightingHistory)
         filtered = AccumulateLighting(id.xy, pixel, relativePos, n, result, building, prior, occlusion, fastSample);
     StoreReceiverOcclusion(id.xy,occlusion);

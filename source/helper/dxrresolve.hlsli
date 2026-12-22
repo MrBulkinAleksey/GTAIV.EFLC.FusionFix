@@ -437,7 +437,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             [branch] if (passOptions.y)
             {
                 float4 recent = fastLighting[home];
-                if (recent.w >= 0.0 && RadiancePeak(recent.rgb) > limit)
+                if (HasLightingSample(recent.w) && RadiancePeak(recent.rgb) > limit)
                 {
                     recent.rgb = min(recent.rgb, 0.0) + LimitRadiance(max(recent.rgb, 0.0), limit);
                     fastLighting[home] = recent;
