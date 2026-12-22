@@ -6694,6 +6694,25 @@ TEST(scene_emitter_outliers_need_independent_neighbours_on_thin_receivers)
     CHECK(ResolveHasSupport(1.6f, 1.5f, true, false));
 }
 
+TEST(scene_resolve_preserves_bilateral_weights_across_the_depth_floor)
+{
+    using namespace DxrReflections;
+    CHECK(ResolveNormalWeight(0.f) == 0.f);
+    CHECK(ResolveNormalWeight(1.f) == 1.f);
+    for (int i = 0; i <= 4096; ++i)
+    {
+        const float alignment = i / 4096.f;
+        CHECK(std::abs(ResolveNormalWeight(alignment) - std::pow(double(alignment),16)) < 1e-6);
+    }
+    for (float depth : {0.01f, 9.99f, 10.f, 10.01f, 35.f, 100.f})
+        for (float gap : {0.f, 0.01f, 0.2f, 1.f, 50.f})
+            for (float d2 : {0.f, 1.f, 2.f, 5.f, 8.f, 13.f, 18.f})
+            {
+                const double expected = std::exp2(-0.2*d2 - 2.0*gap/(std::max)(0.05,0.005*depth));
+                CHECK(std::abs(std::exp2(-0.2f*d2 - gap*ResolvePlaneScale(depth)) - expected) < 1e-6);
+            }
+}
+
 TEST(scene_resolve_activity_matches_all_owner_footprints_including_halo)
 {
     for (unsigned y = 0; y < 6; ++y)

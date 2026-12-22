@@ -234,24 +234,32 @@ LightingCorrection GatherLighting(uint2 id, float3 relativePos, float3 n, float 
     float4 centre = 0.0;
     float secondWeight = 0.0;
     float brightWeight = 0.0, positiveWeight = 0.0, energy = 0.0, energy2 = 0.0;
+    // LightingPixel clamps each axis independently, including an unpaired
+    // last pixel. Three diagonal coordinates cover all nine tap offsets.
+    const float planeScale = ResolvePlaneScale(depth);
+    float2 axisSquared[3];
+    [unroll]
+    for (int j = 0; j < 3; ++j)
+    {
+        const uint2 diagonal = uint2(max(int2(home) + (j - 1), 0));
+        const float2 offset = float2(int2(LightingPixel(diagonal)) - pixel);
+        axisSquared[j] = offset * offset;
+    }
     [unroll]
     for (int i = 0; i < 9; ++i)
     {
-        const int2 cell = pixel / 2 + int2(i % 3 - 1, i / 3 - 1);
         ResolveTap sampleData;
         if (i == 4) sampleData = owner;
         else
         {
             [branch] if (tiled) sampleData = resolveTile[firstTap + (i / 3) * 6 + i % 3];
-            else sampleData = LoadResolveTap(cell);
+            else sampleData = LoadResolveTap(int2(home) + int2(i % 3 - 1, i / 3 - 1));
         }
         if (sampleData.state != ResolveReady) continue;
-        const int2 tap = int2(LightingPixel(uint2(cell)));
         const float separation = i == 4 ? centrePlane : abs(dot(sampleData.relativePos - relativePos,n));
-        const float planeError = separation / max(0.05,depth * 0.005);
         const float similarity = saturate(i == 4 ? centreAlignment : dot(n,sampleData.normal));
-        const float2 offset = float2(tap - pixel);
-        float w = exp2(-0.2 * dot(offset, offset) - 2.0 * planeError) * pow(similarity, 16.0);
+        const float distanceSquared = axisSquared[i % 3].x + axisSquared[i / 3].y;
+        float w = exp2(-0.2 * distanceSquared - separation * planeScale) * ResolveNormalWeight(similarity);
         if (materials)
         {
             if (useIdentity && !SameReceiverMaterial(owner.identity,sampleData.identity)) w *= 0.35;

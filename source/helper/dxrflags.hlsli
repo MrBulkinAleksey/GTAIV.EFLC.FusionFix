@@ -1187,6 +1187,21 @@ DXR_SHARED float ResolveNoiseFloor(bool emitters)
     return emitters ? 0.01f : 0.03f;
 }
 
+// The bilateral resolve uses a fixed sixteenth power on a clamped cosine.
+DXR_SHARED float ResolveNormalWeight(float alignment)
+{
+    const float squared = alignment * alignment;
+    const float fourth = squared * squared;
+    const float eighth = fourth * fourth;
+    return eighth * eighth;
+}
+
+DXR_SHARED float ResolvePlaneScale(float depth)
+{
+    const float span = depth * 0.005f;
+    return 2.0f / (span > 0.05f ? span : 0.05f);
+}
+
 // The interior 4x4 cells start one row and one column into the tile.
 DXR_SHARED DXR_UINT ResolveCentreIndex(DXR_UINT cellX, DXR_UINT cellY)
 {
