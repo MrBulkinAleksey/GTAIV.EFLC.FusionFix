@@ -225,28 +225,43 @@ namespace PostFxProfiler
         return ok;
     }
 
-    // A section, its passes below it, then what they leave of it.
-    // A section's draws with those of the sections inside it
-    static double InclusiveSum(const double (&sums)[kProfAll], int section)
-    {
-        double sum = sums[section];
+    // Every parent precedes its children. Fold the two counters together
+    // once per report, including draws in sections shorter than one tick.
+    static_assert([] {
         for (int i = 0; i < kProfSections; ++i)
-            if (kProfilerSectionInfo[i].parent == section)
-                sum += InclusiveSum(sums, i);
-        return sum;
-    }
+            if (kProfilerSectionInfo[i].parent >= i) return false;
+        return true;
+    }());
 
-    static void AddProfilerSection(std::vector<ProfilerRow>& rows, int section, int depth, double n)
+    struct InclusiveCounts
+    {
+        double draws[kProfSections]{}, primitives[kProfSections]{};
+
+        explicit InclusiveCounts(const RenderScene::GpuProfileBlock<kProfAll>& totals)
+        {
+            for (int i = kProfSections - 1; i >= 0; --i)
+            {
+                draws[i] += totals.draws[i];
+                primitives[i] += totals.primitives[i];
+                const int parent = kProfilerSectionInfo[i].parent;
+                if (parent < 0) continue;
+                draws[parent] += draws[i];
+                primitives[parent] += primitives[i];
+            }
+        }
+    };
+
+    static void AddProfilerSection(std::vector<ProfilerRow>& rows, int section, int depth, double n, const InclusiveCounts& counts)
     {
         rows.push_back({ kProfilerSectionInfo[section].name, depth, block.ms[section] / n,
-                         InclusiveSum(block.draws, section) / n, InclusiveSum(block.primitives, section) / n });
+                         counts.draws[section] / n, counts.primitives[section] / n });
         double children = 0.0;
         bool any = false;
-        for (int i = 0; i < kProfSections; ++i)
+        for (int i = section + 1; i < kProfSections; ++i)
         {
-            if (kProfilerSectionInfo[i].parent != section || block.ms[i] <= 0.0)
+            if (kProfilerSectionInfo[i].parent != section || (block.ms[i] <= 0.0 && !counts.draws[i]))
                 continue;
-            AddProfilerSection(rows, i, depth + 1, n);
+            AddProfilerSection(rows, i, depth + 1, n, counts);
             children += block.ms[i];
             any = true;
         }
@@ -259,6 +274,8 @@ namespace PostFxProfiler
     {
         {
             std::vector<ProfilerRow> rows;
+            rows.reserve(kProfSections + nProfilerTargets);
+            const InclusiveCounts counts(block);
             const double n = double(block.samples);
             double allDraws = 0.0, allPrimitives = 0.0, gameDraws = 0.0, gamePrimitives = 0.0;
             for (int i = 0; i < kProfAll; ++i)
@@ -275,9 +292,9 @@ namespace PostFxProfiler
             double sections = 0.0;
             for (int i = 0; i < kProfSections; ++i)
             {
-                if (kProfilerSectionInfo[i].parent >= 0 || block.ms[i] <= 0.0)
+                if (kProfilerSectionInfo[i].parent >= 0 || (block.ms[i] <= 0.0 && !counts.draws[i]))
                     continue;
-                AddProfilerSection(rows, i, 0, n);
+                AddProfilerSection(rows, i, 0, n, counts);
                 sections += block.ms[i];
             }
             const double game = (std::max)(block.duration - sections, 0.0);
