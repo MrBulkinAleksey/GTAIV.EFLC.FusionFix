@@ -290,7 +290,7 @@ namespace
     double Aim(int which)
     {
         if (which == 0)
-            return fShowGeneratedAt;
+            return bDeferredFlow ? fShowGeneratedAt : 0.0;
         return bDeferredFlow ? std::min(fShowGeneratedAt + fDelay, 0.98f) : fDelay;
     }
 
@@ -327,6 +327,11 @@ namespace
         uint32_t presentedDraw = 0;
         double gapTargetMs = 0.0;
         bool issued = false;                        // the frame is over, its results are awaited
+
+        void StampGenerated()
+        {
+            hadGenerated = generated && SUCCEEDED(generated->Issue(D3DISSUE_END));
+        }
     };
     std::array<GpuFrame, 4> GpuFrames;
     uint32_t GpuSlot = 0;
@@ -498,9 +503,11 @@ namespace
                 const auto& gaps = g.gaps;
                 if (gaps.samples)
                 {
-                    Log("GPU generated Present at %.2f of frame (aimed at %.2f, %u measured), absolute error %.2f ms (peak %.2f)",
-                        gaps.generatedFractionSum / gaps.samples, Aim(0), gaps.samples,
-                        gaps.generatedError.absoluteMs / gaps.samples, gaps.generatedError.peakMs);
+                    // The game controls the first flip in immediate mode.
+                    if (bDeferredFlow)
+                        Log("GPU generated Present at %.2f of frame (aimed at %.2f, %u measured), absolute error %.2f ms (peak %.2f)",
+                            gaps.generatedFractionSum / gaps.samples, Aim(0), gaps.samples,
+                            gaps.generatedError.absoluteMs / gaps.samples, gaps.generatedError.peakMs);
                     Log("GPU generated to rendered Present: %.2f ms (%.2f..%.2f, %u measured, %u late), aimed at %.2f ms, absolute error %.2f ms (peak %.2f)",
                         gaps.totalMs / gaps.samples, gaps.minimumMs, gaps.maximumMs, gaps.samples, gaps.late,
                         gaps.error.targetMs / gaps.samples, gaps.error.absoluteMs / gaps.samples, gaps.error.peakMs);
@@ -555,7 +562,7 @@ namespace
         };
         f.diagnostics = (nDebug & Debug::PacingLog) &&
             ensure(f.frequency, D3DQUERYTYPE_TIMESTAMPFREQ) && ensure(f.presented, D3DQUERYTYPE_TIMESTAMP);
-        if (f.diagnostics && bDeferredFlow) ensure(f.generated, D3DQUERYTYPE_TIMESTAMP);
+        if (f.diagnostics) ensure(f.generated, D3DQUERYTYPE_TIMESTAMP);
         if (!ensure(f.disjoint, D3DQUERYTYPE_TIMESTAMPDISJOINT) || FAILED(f.disjoint->Issue(D3DISSUE_BEGIN)))
             return SuspendGpuTiming();
 
@@ -896,7 +903,7 @@ namespace
             {
                 auto& f = GpuFrames[GpuSlot];
                 if (generated)
-                    f.hadGenerated = f.generated && SUCCEEDED(f.generated->Issue(D3DISSUE_END));
+                    f.StampGenerated();
                 else if (GeneratedAt.QuadPart)
                 {
                     f.hadPresent = SUCCEEDED(f.presented->Issue(D3DISSUE_END));
@@ -1117,13 +1124,26 @@ namespace
     {
         uint64_t id{};
         int64_t start{};
+        GpuFrame* measured = nullptr;
         CameraPresent()
         {
             if (bInPresent) return;
             if (GetCurrentThreadId() == RenderThread && Pending.ObserveGamePresent())
+            {
                 ScheduleRenderedFrame(Now());
+                if (bGpuRecording && GpuFrames[GpuSlot].diagnostics && !GpuFrames[GpuSlot].discard && !DeviceUnavailable())
+                {
+                    measured = &GpuFrames[GpuSlot];
+                    measured->StampGenerated();
+                }
+            }
             id=Upscaler::TakeCameraPresent();
             if (id) start=Upscaler::TimingStart();
+        }
+        HRESULT Complete(HRESULT result)
+        {
+            if (measured && result != D3D_OK) measured->hadGenerated = false;
+            return result;
         }
         ~CameraPresent()
         {
@@ -1139,7 +1159,7 @@ namespace
             return D3D_OK;
         }
         CameraPresent cameraPresent;
-        return shPresent.unsafe_stdcall<HRESULT>(device, source, destination, window, dirty);
+        return cameraPresent.Complete(shPresent.unsafe_stdcall<HRESULT>(device, source, destination, window, dirty));
     }
 
     // The same through the swap chain, which the game could present with as well
@@ -1153,7 +1173,7 @@ namespace
             return D3D_OK;
         }
         CameraPresent cameraPresent;
-        return shSwapChainPresent.unsafe_stdcall<HRESULT>(swapChain, source, destination, window, dirty, flags);
+        return cameraPresent.Complete(shSwapChainPresent.unsafe_stdcall<HRESULT>(swapChain, source, destination, window, dirty, flags));
     }
 
     // The module some code is in, for the log

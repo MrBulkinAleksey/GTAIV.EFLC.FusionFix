@@ -1092,6 +1092,19 @@ TEST(frame_pacing_keeps_the_requested_gap_when_the_rendered_draw_is_clipped)
     CHECK(gap.CanSplitPair(0.8,0.18));
 }
 
+TEST(immediate_gpu_gap_allows_a_game_flip_at_the_start_of_the_recording)
+{
+    RS::PendingPresentation pending;
+    RS::GpuPresentationGaps gaps;
+    pending.Begin(false);
+    uint64_t marker = 0;
+    if (pending.ObserveGamePresent()) marker = 100;
+    if (pending.ObserveGamePresent()) marker = 104; // nested swap chain
+    gaps.Record(100,marker,110,120,1000,false,10.0,0.0);
+    CHECK(gaps.samples == 1 && gaps.totalMs == 10.0);
+    CHECK(gaps.error.absoluteMs == 0.0 && gaps.generatedFractionSum == 0.0);
+}
+
 TEST(frame_pacing_includes_late_pairs_without_spreading_flip_cost_over_draws)
 {
     const uint64_t base = uint64_t(1) << 55;
