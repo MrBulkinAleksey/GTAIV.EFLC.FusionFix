@@ -223,6 +223,24 @@ TEST(object_motion_matches_the_addressed_positions_and_topology)
     CHECK(Stream::From(0, 32, 1 << 27, 0, 4, 2).origin == (int64_t(1) << 32));
 }
 
+TEST(vehicle_motion_follows_the_wheel_shader_even_with_unused_blend_channels)
+{
+    using Path = GtaIV::MotionPath;
+    for (unsigned id : {2760u,2762u})
+        CHECK(GtaIV::VehicleMotionPath(id,true,true) == Path::Tire);
+    for (unsigned id : {2728u,2730u,2737u,2739u})
+        CHECK(GtaIV::VehicleMotionPath(id,true,true) == Path::Rigid);
+    for (unsigned id : {2729u,2731u,2738u,2740u,2761u,2763u})
+    {
+        CHECK(GtaIV::VehicleMotionPath(id,true,true) == Path::SingleBone);
+        CHECK(GtaIV::VehicleMotionPath(id,true,false) == Path::SingleBone);
+        CHECK(GtaIV::VehicleMotionPath(id,false,true) == Path::MissingIndices);
+    }
+    CHECK(GtaIV::VehicleMotionPath(0,false,false) == Path::Rigid);
+    CHECK(GtaIV::VehicleMotionPath(0,true,false) == Path::SingleBone);
+    CHECK(GtaIV::VehicleMotionPath(0x80000010u,true,true) == Path::Weighted);
+}
+
 TEST(rigid_tire_motion_tracks_spin_suspension_and_deformation_independently_of_jitter)
 {
     CHECK(GtaIV::RigidTireShader(2760) && GtaIV::RigidTireShader(2762));

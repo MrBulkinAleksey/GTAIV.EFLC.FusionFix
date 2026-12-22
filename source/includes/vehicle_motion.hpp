@@ -21,6 +21,21 @@ namespace GtaIV
         return shader == 2761 || shader == 2763;
     }
 
+    // A vertex declaration can expose channels the active shader ignores.
+    // Both rims families and the tyre VS2/VS4 read only BLENDINDICES0.x.
+    enum class MotionPath { Rigid, Tire, SingleBone, Weighted, MissingIndices };
+
+    constexpr MotionPath VehicleMotionPath(uint32_t shader, bool indices, bool weights)
+    {
+        if (RigidTireShader(shader)) return MotionPath::Tire;
+        if (shader == 2728 || shader == 2730 || shader == 2737 || shader == 2739)
+            return MotionPath::Rigid;
+        if (SkinnedTireShader(shader) || shader == 2729 || shader == 2731 || shader == 2738 || shader == 2740)
+            return indices ? MotionPath::SingleBone : MotionPath::MissingIndices;
+        if (!indices) return MotionPath::Rigid;
+        return weights ? MotionPath::Weighted : MotionPath::SingleBone;
+    }
+
     // A shared index buffer can address several parts of one vertex buffer.
     // The stream binding and signed base vertex can split the same byte
     // displacement differently between draws.

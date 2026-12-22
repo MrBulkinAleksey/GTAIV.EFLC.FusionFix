@@ -938,10 +938,9 @@ public:
     static inline std::vector<GtaIV::WheelPose> WheelsCurrent, WheelsPrevious;
 
     // Count successful draws, including submeshes that reuse an upload.
-    // Extra shader identification for skinned tyres is diagnostic only.
     struct TireMotionStats
     {
-        unsigned frames, rigid, skinned, unmatched, replayed, stabilized;
+        unsigned frames, rigid, skinned, unmatched, replayed, stabilized, layoutOverrides;
         bool tracing;
 
         void Begin()
@@ -954,8 +953,8 @@ public:
             if (frames == 300)
             {
                 FusionLog::Write("FrameGeneration", "Motion",
-                    "Tyre draws over %u scenes, rigid %u, skinned %u, rigid unmatched %u, replayed %u, spin stabilized %u",
-                    frames, rigid, skinned, unmatched, replayed, stabilized);
+                    "Tyre draws over %u scenes, rigid %u, skinned %u, rigid unmatched %u, replayed %u, spin stabilized %u, tyre/rim layout overrides %u",
+                    frames, rigid, skinned, unmatched, replayed, stabilized, layoutOverrides);
                 *this = {};
             }
             tracing = true;
@@ -1111,7 +1110,7 @@ public:
                     info.PositionOffset = elements[i].Offset;
                     info.PositionType = elements[i].Type;
                 }
-                if (elements[i].Usage == D3DDECLUSAGE_BLENDINDICES)
+                if (elements[i].Usage == D3DDECLUSAGE_BLENDINDICES && elements[i].UsageIndex == 0)
                     info.Skinned = true;
                 if (elements[i].Usage == D3DDECLUSAGE_BLENDWEIGHT && elements[i].UsageIndex == 0)
                     info.HasWeights = true;
@@ -1223,22 +1222,26 @@ public:
         return true;
     }
 
-    // Rigid tyres use their own transform before WVP. Only inspect the
-    // skinned shader ID when counting draws for generation diagnostics.
+    // Rigid tyres use their own transform before WVP. Resolve the path
+    // before reading c64, which doubles as the start of the bone palette.
     enum class WheelRead { Ready, Hidden, Failed };
-    static WheelRead ReadWheel(IDirect3DDevice9* device, DrawRecord& draw, bool skinned)
+    static WheelRead ReadWheel(IDirect3DDevice9* device, DrawRecord& draw, const DeclInfo& layout,
+        GtaIV::MotionPath& path)
     {
         IDirect3DVertexShader9* shader = nullptr;
         if (FAILED(device->GetVertexShader(&shader)) || !shader)
-            return skinned ? WheelRead::Ready : WheelRead::Failed;
+            return WheelRead::Failed;
         const auto id = DrawCapture::ShaderNumber(shader, false);
         shader->Release();
-        if (skinned)
+        path = GtaIV::VehicleMotionPath(id, layout.Skinned, layout.HasWeights);
+        if (path == GtaIV::MotionPath::MissingIndices) return WheelRead::Failed;
+        if (TireStats.tracing)
         {
             TireStats.skinned += GtaIV::SkinnedTireShader(id);
-            return WheelRead::Ready;
+            TireStats.layoutOverrides += layout.Skinned &&
+                path != GtaIV::VehicleMotionPath(0, layout.Skinned, layout.HasWeights);
         }
-        if (!GtaIV::RigidTireShader(id)) return WheelRead::Ready;
+        if (path != GtaIV::MotionPath::Tire) return WheelRead::Ready;
 
         BOOL deform = FALSE;
         GtaIV::WheelPose pose;
@@ -1282,11 +1285,12 @@ public:
         DrawRecord draw;
         const bool readable = declInfo.Streams && declInfo.Streams <= MaxStreams && declInfo.PositionType != D3DDECLTYPE_UNUSED &&
             SUCCEEDED(device->GetStreamSource(slot, &positionBuffer, &positionOffset, &positionStride)) && positionBuffer &&
-            SUCCEEDED(device->GetVertexShaderConstantF(0, draw.World, 4)) &&
-            (!declInfo.Skinned || ReadBonePalette(device, draw.Bones));
-        const auto wheel = readable && bCapturing && scope.vehicle && (!declInfo.Skinned || TireStats.tracing) ?
-            ReadWheel(device,draw,declInfo.Skinned) : WheelRead::Ready;
-        if (!readable || wheel != WheelRead::Ready)
+            SUCCEEDED(device->GetVertexShaderConstantF(0, draw.World, 4));
+        auto path = declInfo.Skinned ? GtaIV::MotionPath::Weighted : GtaIV::MotionPath::Rigid;
+        const auto wheel = readable && bCapturing && scope.vehicle ?
+            ReadWheel(device, draw, declInfo, path) : WheelRead::Ready;
+        const bool skinned = path == GtaIV::MotionPath::Weighted || path == GtaIV::MotionPath::SingleBone;
+        if (!readable || wheel != WheelRead::Ready || (skinned && !ReadBonePalette(device, draw.Bones)))
         {
             // A fully collapsed wheel contributes no pixels. Dropping it
             // must not disable moving-shadow tracking for the entire frame.
@@ -1306,7 +1310,7 @@ public:
             draw.VertexBuffer = positionBuffer;
             draw.Stream = GtaIV::MotionStream::From(positionOffset, positionStride, baseVertex,
                 declInfo.PositionOffset, static_cast<uint8_t>(type), declInfo.PositionType,
-                scope.vehicle && declInfo.Skinned && !declInfo.HasWeights);
+                path == GtaIV::MotionPath::SingleBone);
             draw.StartIndex = startIndex;
             draw.PrimitiveCount = primitiveCount;
             draw.NumVertices = numVertices;
@@ -1322,7 +1326,7 @@ public:
         }
 
         const bool worldMoved = previous && std::memcmp(previous->World, draw.World, sizeof(draw.World)) != 0;
-        const float* prior = previous && declInfo.Skinned ? PreviousBones(*previous) : nullptr;
+        const float* prior = previous && skinned ? PreviousBones(*previous) : nullptr;
         const bool poseMoved = prior && PoseComparison.NeedsReplay(draw.Bones, previous->Bones,
             bSkinnedMotionVectors && bVertexTextureSupported, PartialMotion, [&]
             {
@@ -1348,7 +1352,7 @@ public:
         capture.StartIndex = startIndex;
         capture.PrimitiveCount = primitiveCount;
         capture.StreamCount = declInfo.Streams;
-        capture.Skinned = declInfo.Skinned;
+        capture.Skinned = skinned;
         capture.SingleBone = draw.Stream.singleBone;
         capture.Bones = draw.Bones;
         std::memcpy(capture.World, draw.World, sizeof(capture.World));
