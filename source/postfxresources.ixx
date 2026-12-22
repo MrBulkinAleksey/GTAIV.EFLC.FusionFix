@@ -847,6 +847,11 @@ public:
     // reads it on s10 (sky_pbr.patch).
     ID3DXEffect* SkyEffect = nullptr;
     HRESULT hrSkyEffect = S_OK;
+    struct
+    {
+        D3DXHANDLE vec4Air, vec3Sun, vec3SkyColour, vec4Azimuth, vec4Match, fHorizonPalette;
+        D3DXHANDLE transmittance, multiScatter, side, viewCached, view;
+    } SkyHandles = {};
     rage::grcRenderTargetPC* SkyTransmittanceTex = nullptr;
     IDirect3DSurface9* SkyTransmittanceSurf = nullptr;
     rage::grcRenderTargetPC* SkyMultiScatterTex = nullptr;
@@ -1958,6 +1963,22 @@ public:
         {
             skyEffectTried = true;
             hrSkyEffect = loadEffect(SkyEffect, IDR_SKYATMOSPHERE_FX, "SkyAtmosphere");
+            if (SkyEffect)
+            {
+                auto& h = SkyHandles;
+                const auto parameter = [&](const char* name) { return SkyEffect->GetParameterByName(nullptr, name); };
+                h.vec4Air = parameter("vec4Air");
+                h.vec3Sun = parameter("vec3Sun");
+                h.vec3SkyColour = parameter("vec3SkyColour");
+                h.vec4Azimuth = parameter("vec4Azimuth");
+                h.vec4Match = parameter("vec4Match");
+                h.fHorizonPalette = parameter("fHorizonPalette");
+                h.transmittance = SkyEffect->GetTechniqueByName("SkyTransmittance");
+                h.multiScatter = SkyEffect->GetTechniqueByName("SkyMultiScatter");
+                h.side = SkyEffect->GetTechniqueByName("SkySide");
+                h.viewCached = SkyEffect->GetTechniqueByName("SkyViewCached");
+                h.view = SkyEffect->GetTechniqueByName("SkyView");
+            }
         }
 
         TemporalAA::LoadShaders(pDevice);

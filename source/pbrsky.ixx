@@ -110,6 +110,7 @@ static bool DrawTables(IDirect3DDevice9* pDevice, const GtaIV::SkyViewInputs& in
 {
     auto& R = PostFxResources;
     ID3DXEffect* effect = R.SkyEffect;
+    const auto& h = R.SkyHandles;
     R.bSkySideUsed = false;
     auto* real = RealDevice(pDevice);
     SavedFullscreenConstants constants(pDevice);
@@ -129,19 +130,18 @@ static bool DrawTables(IDirect3DDevice9* pDevice, const GtaIV::SkyViewInputs& in
     const float sunCos = std::sqrt(std::max(0.0f, 1.0f - inputs.sunHeight * inputs.sunHeight));
     const D3DXVECTOR4 sun(sunCos, 0.0f, inputs.sunHeight, 0.0f);
     const D3DXVECTOR4 match(kPalette, kSunCeiling, kKnee, kCeiling);
-    if (FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4Air"), &air)) ||
-        FAILED(effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3Sun"), &sun.x, 3)) ||
-        FAILED(effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3SkyColour"), inputs.colour, 3)) ||
-        FAILED(effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec4Azimuth"), inputs.azimuth, 4)) ||
-        FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4Match"), &match)) ||
-        FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fHorizonPalette"), inputs.horizonPalette ? 1.0f : 0.0f)))
+    if (FAILED(effect->SetVector(h.vec4Air, &air)) ||
+        FAILED(effect->SetFloatArray(h.vec3Sun, &sun.x, 3)) ||
+        FAILED(effect->SetFloatArray(h.vec3SkyColour, inputs.colour, 3)) ||
+        FAILED(effect->SetFloatArray(h.vec4Azimuth, inputs.azimuth, 4)) ||
+        FAILED(effect->SetVector(h.vec4Match, &match)) ||
+        FAILED(effect->SetFloat(h.fHorizonPalette, inputs.horizonPalette ? 1.0f : 0.0f)))
         return false;
 
-    auto draw = [&](const char* technique, IDirect3DSurface9* target, UINT width, UINT height, bool cached = false)
+    auto draw = [&](D3DXHANDLE handle, IDirect3DSurface9* target, UINT width, UINT height, bool cached = false)
     {
         const D3DVIEWPORT9 viewport = { 0, 0, width, height, 0.0f, 1.0f };
         UINT passes = 0;
-        auto handle = effect->GetTechniqueByName(technique);
         if (!handle || FAILED(real->SetRenderTarget(0, target)) || FAILED(real->SetViewport(&viewport)) ||
             FAILED(effect->SetTechnique(handle)) || FAILED(effect->Begin(&passes, D3DXFX_DONOTSAVESTATE)))
             return false;
@@ -165,15 +165,15 @@ static bool DrawTables(IDirect3DDevice9* pDevice, const GtaIV::SkyViewInputs& in
     if (update == GtaIV::SkyUpdate::All)
     {
         R.fSkyTablesHaze = -1.0f;
-        if (!draw("SkyTransmittance", R.SkyTransmittanceSurf, 256, 64) ||
-            !draw("SkyMultiScatter", R.SkyMultiScatterSurf, 32, 32)) return false;
+        if (!draw(h.transmittance, R.SkyTransmittanceSurf, 256, 64) ||
+            !draw(h.multiScatter, R.SkyMultiScatterSurf, 32, 32)) return false;
         R.fSkyTablesHaze = inputs.haze;
     }
 
     R.bSkySideUsed = R.SkySideSurf && SetDataSamplerStates(pDevice, 2, D3DTEXF_POINT) &&
-        (update == GtaIV::SkyUpdate::View || draw("SkySide", R.SkySideSurf, 1, R.SkyViewHeight)) &&
-        draw("SkyViewCached", R.SkyViewSurf, R.SkyViewWidth, R.SkyViewHeight, true);
-    return R.bSkySideUsed || draw("SkyView", R.SkyViewSurf, R.SkyViewWidth, R.SkyViewHeight);
+        (update == GtaIV::SkyUpdate::View || draw(h.side, R.SkySideSurf, 1, R.SkyViewHeight)) &&
+        draw(h.viewCached, R.SkyViewSurf, R.SkyViewWidth, R.SkyViewHeight, true);
+    return R.bSkySideUsed || draw(h.view, R.SkyViewSurf, R.SkyViewWidth, R.SkyViewHeight);
 }
 
 // The sky and fog keep their bindings across separate game draw hooks.
