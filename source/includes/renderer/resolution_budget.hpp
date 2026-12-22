@@ -12,17 +12,22 @@ namespace RenderScene
         float minimum = 0.7f, limit = 1.f;
         float scale = 1.f, effectPressure = 0.f;
 
+        // The learned fraction is relative to one maximum input grid.
+        // Keep the configured bounds across a device or quality reset.
+        void Reset()
+        {
+            scale = limit;
+            effectPressure = 0.f;
+        }
+
         void Configure(float lower, float upper, bool keepQuality)
         {
             const float ceiling = std::clamp(upper, 0.5f, 1.f);
             const float floorScale = std::clamp(lower, 0.5f, ceiling);
-            if (!keepQuality || minimum != floorScale || limit != ceiling)
-            {
-                scale = ceiling;
-                effectPressure = 0.f;
-            }
+            const bool changed = minimum != floorScale || limit != ceiling;
             minimum = floorScale;
             limit = ceiling;
+            if (!keepQuality || changed) Reset();
         }
 
         void Update(double load, bool effects, bool dynamic, bool canResize)

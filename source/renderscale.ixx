@@ -808,7 +808,9 @@ namespace
         timerUnsupported = timing = bDynamic = false;
         rayBudget.Reset(targetFps);
         rayTimingRequested = false;
-        resolution.effectPressure = 0;
+        // Applying the old fraction to a new quality would immediately
+        // resize the new scene again before collecting any GPU timings.
+        resolution.Reset();
         sceneWindow = {};
         resumeTimingsAt = retryResizeAt = nextResizeWarning = 0;
         {

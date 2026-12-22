@@ -5879,6 +5879,13 @@ TEST(resolution_budget_preserves_quality_on_reload_and_waits_for_retirement)
     CHECK(budget.effectPressure == 0.f && budget.scale == 0.85f);
     for (int i = 0; i < 10; ++i) budget.Update(1.2, false, true, true);
     CHECK(budget.scale == 0.7f);
+    budget.Update(1.2, true, true, true);
+    budget.Configure(0.7f, 0.85f, true);
+    CHECK(budget.scale == 0.7f && budget.effectPressure == 0.25f);
+    budget.Reset();
+    CHECK(budget.minimum == 0.7f && budget.limit == 0.85f);
+    CHECK(budget.scale == 0.85f && budget.effectPressure == 0.f);
+    budget.Update(1.2, false, true, true);
     budget.Configure(0.7f, 0.85f, false);
     CHECK(budget.scale == 0.85f);
     budget.Configure(0.9f, 0.2f, true);
