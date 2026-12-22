@@ -40,6 +40,10 @@ The visibility check adds work even on pixels that later reuse history. Scene co
 
 ## Windows on opaque facades
 
+On `baywindows_mh8` (16150), look east from (-38.89, 970.30, 15.42). The solid central panel and the pane to its right both have material ID zero and a horizontal normal. The panel has gloss 87/255 and no DXR reflection. The pane has gloss 113/255 and a positive reflected depth. Check both in sunlight and at night.
+
+Before mixing in scene reflections, deferred lighting scales the native sky by 1 + mask × (F − 1), where F is the environment Fresnel. This leaves a quarter of the sky at normal incidence on the panel and preserves grazing reflections. The mask fades from full to zero over gloss 0.35 to 0.43 and absolute normal Z 0.07 to 0.15. Tagged materials and disabled facade profiles bypass the correction. The four variants use c155.zw for the gloss limit and inverse fade width.
+
 Some apartment blocks share a single deferred material between wall and glass. On `aprts_03_mh4_lmap` the gloss byte is 113 on both, below the default 0.5 cutoff. Specular intensity distinguishes the window samples (100 and 128) from stone (0).
 
 The GTA IV adapter supplies `WindowFinish` to SSR and DXR. On untagged surfaces with |normal Z| below 0.15 and gloss at least 0.35, specular red from 0.25 to 0.425 raises the reflection gloss smoothly up to 0.88. The original lighting G-buffer stays intact. The helper accepts this optional profile through `ScreenInputs`. Zero leaves gloss unchanged. Other polished vertical surfaces with the same inputs can also qualify.

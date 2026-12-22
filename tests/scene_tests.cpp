@@ -7069,6 +7069,29 @@ TEST(scene_vertical_finish_preserves_the_facade_mask_and_existing_materials)
     CHECK(FinishGlossBound(base, 0.5f, 0.f, 0.f, 0.f, 0.f) == base);
 }
 
+TEST(scene_rough_facade_attenuates_only_the_sky_fallback)
+{
+    namespace P = RayTracingSceneProtocol;
+    // Mirror the c155/c196 mask in the four deferred lighting variants.
+    const auto skyScale = [](float gloss, float z, unsigned id, float fresnel, bool enabled = true)
+    {
+        const float gap = (std::min)(P::WallGlossEnd - gloss, 0.15f - std::abs(z));
+        const float mask = id ? 0.f : std::clamp((std::min)(gap, enabled ? P::WindowFinish[3] : 0.f)
+            / P::WallFadeWidth, 0.f, 1.f);
+        return 1.f + (fresnel - 1.f) * mask;
+    };
+    // baywindows_mh8, panel and adjacent pane share the same material ID and normal.
+    constexpr float panel = 87.f / 255.f;
+    CHECK(skyScale(panel, 0.f, 0, 0.25f) == 0.25f);
+    CHECK(skyScale(113.f / 255.f, 0.f, 0, 0.25f) == 1.f);
+    CHECK(skyScale(panel, 0.f, 0, 1.f) == 1.f);
+    CHECK(skyScale(panel, 0.f, 0, 0.25f, false) == 1.f);
+    CHECK(skyScale(panel, 0.f, 130, 0.25f) == 1.f);
+    CHECK(skyScale(panel, -0.15f, 0, 0.25f) == 1.f);
+    CHECK(std::abs(skyScale(0.39f, 0.f, 0, 0.25f) - 0.625f) < 1.e-5f);
+    CHECK(std::abs(skyScale(panel, 0.11f, 0, 0.25f) - 0.625f) < 1.e-5f);
+}
+
 TEST(scene_selective_lighting_limits_plane_reuse_and_sampling_weights)
 {
     using namespace DxrReflections;

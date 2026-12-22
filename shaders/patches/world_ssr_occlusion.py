@@ -7,7 +7,7 @@
 # from; but where SSR found the scene in the reflection, the occluder is already in it, and the occlusion darkened it
 # twice: puddles along walls, car paint and shop windows in shaded streets reflected the street darker than it is.
 # Here the occlusion fades out by SSR's weight (r10.w): ao + (1 - ao) x weight x c155.x.
-# c155 (set as the lighting begins) = strength (0 = as the game), scene reflection floor, -, -. c196 supplies WindowFinish.
+# c155 = occlusion strength, scene reflection floor, wall gloss end, inverse fade width. c196 supplies WindowFinish.
 #
 # Usage: world_ssr_occlusion.py <FusionShaders checkout with the other patches applied>
 # Commit that state first; the patch is the diff this script leaves (git diff).
@@ -65,6 +65,10 @@ def patch(path):
     lines[j] = f"""\
       // --- {TAG}: only the sky map goes dark in tunnels
       mul {sky}.xyz, {sky}, c39.w
+      // Fade only the unoccluded sky on rough walls. Keep grazing reflections and scene hits.
+      add r11.w, {fresnel}, -c192.x
+      mad r11.w, r11.w, r26.z, c192.x
+      mul {sky}.xyz, {sky}, r11.w
       mov r11.w, c39.w
       max r11.w, r11.w, c155.y
       mad r11.xyz, r10, r11.w, -{sky}
@@ -101,6 +105,12 @@ def patch(path):
       max r26.z, r26.z, r26.w
       cmp r26.y, r26.z, c192.y, r26.y
       cmp r26.y, -r26.x, r26.y, c192.y // untagged facade only
+      // Feather the wall mask by gloss and slope. A disabled finish has c196.w = 0.
+      add r26.z, c155.z, -{spec}.y
+      min r26.z, r26.z, -r26.w
+      min r26.z, r26.z, c196.w
+      mul_sat r26.z, r26.z, c155.w
+      cmp r26.z, -r26.x, r26.z, c192.y
 '''
     last_def = max(j for j, l in enumerate(lines) if l.strip().startswith('def c'))
     lines.insert(last_def + 1, DEF)

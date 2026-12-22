@@ -1,6 +1,7 @@
 module;
 
 #include <common.hxx>
+#include <raytracing_scene_protocol.hpp>
 #include <algorithm>
 
 export module ssrocclusion;
@@ -29,7 +30,8 @@ class SSROcclusion
         auto pDevice = rage::grcDevice::GetD3DDevice();
         if (!pDevice)
             return;
-        const float params[4] = { fStrength, PostFxResource::kSceneReflectionFloor, 0.0f, 0.0f };
+        const float params[4] = { fStrength, PostFxResource::kSceneReflectionFloor,
+            RayTracingSceneProtocol::WallGlossEnd, 1.f / RayTracingSceneProtocol::WallFadeWidth };
         pDevice->SetPixelShaderConstantF(155, params, 1);
     }
 
