@@ -656,13 +656,11 @@ float3 CappedAtmosphere(float3 dir, float skyLuma)
 // behind that shows through in alpha. full is a constant: the one pass variant leaves the matching
 // to the sky (and its debug view), which the reflections do not use, the sun power, the tops'
 // light and the undersides' darkening out, for the slots.
-float4 Light(CloudSums sums, float3 dir, bool full, bool screen, float2 uv)
-{
-    float cover = 1.0 - sums.transmittance;
-    [branch]
-    if (cover < 1e-3)
-        return float4(0.0, 0.0, 0.0, 1.0);
+static const float kMinCloudCover = 1e-3;
+static const float4 kClearCloud = float4(0.0, 0.0, 0.0, 1.0);
 
+float4 LightCovered(CloudSums sums, float cover, float3 dir, bool full, bool screen, float2 uv)
+{
     float cosTheta = dot(dir, vec3SunDir);
     // The sunset colour where the sun reaches, as the game adds it, and more towards the sun in a
     // lobe some 30 degrees wide: the clouds before a low sun take its glow.
@@ -819,12 +817,19 @@ float4 Light(CloudSums sums, float3 dir, bool full, bool screen, float2 uv)
     return float4(colour * haze, 1.0 - cover * haze);
 }
 
+float4 LightDirect(CloudSums sums, float3 dir, float2 uv)
+{
+    float cover = 1.0 - sums.transmittance;
+    [branch] if (cover < kMinCloudCover) return kClearCloud;
+    return LightCovered(sums, cover, dir, false, false, uv);
+}
+
 // In one pass: the reflections, and the full size fallback while the half size targets are missing.
 float4 Clouds_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
 {
     float rayScale;
     float3 dir = RayDirection(vpos, rayScale);
-    return Light(March(vpos, dir, SceneDistance(uv, rayScale), false, false, CLOUD_STEPS / 4, 4.0 + 1.5 * fEffectPressure, 2.0, 0.25), dir, false, false, uv);
+    return LightDirect(March(vpos, dir, SceneDistance(uv, rayScale), false, false, CLOUD_STEPS / 4, 4.0 + 1.5 * fEffectPressure, 2.0, 0.25), dir, uv);
 }
 
 // Inverse stereographic projection. No screen depth here, the traced ray already tested visibility.
@@ -844,7 +849,7 @@ float4 ValidCloud(float4 cloud)
 float4 RayClouds_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
 {
     float3 dir = HemisphereRay(uv);
-    float4 cloud = Light(March(vpos, dir, 1e9, false, false, CLOUD_STEPS / 4, 4.0 + 1.5 * fEffectPressure, 2.0, 0.25), dir, false, false, uv);
+    float4 cloud = LightDirect(March(vpos, dir, 1e9, false, false, CLOUD_STEPS / 4, 4.0 + 1.5 * fEffectPressure, 2.0, 0.25), dir, uv);
     return ValidCloud(cloud);
 }
 
@@ -875,35 +880,38 @@ void RayCloudMarch_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS, out float4 sums
     sums1 = float4(sums.glow, sums.depth, sums.top, sums.height);
 }
 
-CloudSums ReadCloudSums(float2 uv)
+// Coverage lives entirely in the first target. Clear sky and occluded
+// pixels need neither the second target nor a reconstructed light ray.
+float4 LightStored(float2 uv, float2 vpos, float2 coord, bool screen)
 {
-    float4 sums0 = tex2Dlod(MarchTex0, float4(uv, 0, 0));
-    float4 sums1 = tex2Dlod(MarchTex1, float4(uv, 0, 0));
+    float4 sums0 = tex2Dlod(MarchTex0, float4(coord, 0, 0));
+    float cover = 1.0 - sums0.x;
+    [branch] if (cover < kMinCloudCover) return kClearCloud;
+    float4 sums1 = tex2Dlod(MarchTex1, float4(coord, 0, 0));
     CloudSums sums;
     sums.transmittance = sums0.x;
     sums.sun = sums0.y;
     sums.shade = sums0.z;
     sums.silver = sums0.w;
     sums.glow = sums1.x;
-    sums.depth = sums1.y;
+    // The scene stores mean depth. The hemisphere filters the raw depth
+    // moment with opacity so clear texels cannot pull clouds towards us.
+    sums.depth = screen ? sums1.y : sums1.y / cover;
     sums.top = sums1.z;
     sums.height = sums1.w;
-    return sums;
+    float3 dir = screen ? WorldRay(vpos) : HemisphereRay(vec4RayRect.xy + uv * vec4RayRect.zw);
+    return LightCovered(sums, cover, dir, true, screen, uv);
 }
 
 float4 CloudsLight_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
 {
-    return Light(ReadCloudSums(uv), WorldRay(vpos), true, true, uv);
+    return LightStored(uv, vpos, uv, true);
 }
 
 float4 RayCloudLight_PS(float2 uv : TEXCOORD0) : COLOR0
 {
-    float3 dir = HemisphereRay(vec4RayRect.xy + uv * vec4RayRect.zw);
     float2 coord = clamp(uv * vec4RaySums.xy, vec4RaySums.zw, vec4RaySums.xy - vec4RaySums.zw);
-    CloudSums sums = ReadCloudSums(coord);
-    // Empty texels must not pull the cloud towards the eye during upscaling.
-    sums.depth /= max(1.0 - sums.transmittance, 1e-3);
-    return ValidCloud(Light(sums, dir, true, false, uv));
+    return ValidCloud(LightStored(uv, float2(0, 0), coord, false));
 }
 
 // The history read with a Catmull-Rom filter in five bilinear reads: read bilinearly each frame as the
