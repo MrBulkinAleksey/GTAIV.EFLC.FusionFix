@@ -5602,6 +5602,34 @@ TEST(d3d9_texture_projection_and_dxr_agree_at_full_and_half_resolution)
     }
 }
 
+TEST(cloud_history_projects_jittered_directions_at_the_previous_depth_resolution)
+{
+    using Raster = GtaIV::D3D9Raster;
+    for (int width : {1280, 1919})
+    {
+        const int height = width == 1280 ? 800 : 1079;
+        const Raster raster(width, height);
+        for (float jitter : {-0.375f, 0.f, 0.25f})
+        {
+            // An oblique camera gives all three rows a nonzero clip W.
+            float m[4][4] = {{1,0,0,0.5f},{0,1,0,0.25f},{0,0,1,1},{5,6,7,8}};
+            for (int i = 0; i < 3; ++i)
+            {
+                m[i][0] += 2.f * jitter / width * m[i][3];
+                m[i][1] -= 2.f * jitter / height * m[i][3];
+            }
+            raster.ProjectDirections(m);
+            const auto clip = [&](int column) {
+                return 0.25f*m[0][column] + 0.5f*m[1][column] + m[2][column];
+            };
+            CHECK(clip(3) == 1.25f);
+            CHECK(std::abs(0.5f + 0.5f*clip(0)/clip(3) - (0.6f + Raster::OffsetUV(jitter,width))) < 2e-7f);
+            CHECK(std::abs(0.5f - 0.5f*clip(1)/clip(3) - (0.3f + Raster::OffsetUV(jitter,height))) < 2e-7f);
+            CHECK(m[3][0] == 5.f && m[3][1] == 6.f);
+        }
+    }
+}
+
 TEST(d3d9_lighting_history_accounts_for_the_raster_origin_on_resize)
 {
     using Raster = GtaIV::D3D9Raster;

@@ -19,6 +19,7 @@ module;
 #include <vector>
 #include <unordered_map>
 #include "FusionLog.hpp"
+#include "d3d9_raster.hpp"
 #include "exterior_hemisphere.hpp"
 
 export module volumetricclouds;
@@ -349,7 +350,10 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     const auto& sunsetColour = rage::grmShaderInfo::getShaderParamData(R.SunsetColorIdx);
     const float inscattering = rage::grmShaderInfo::getShaderParamData(R.CloudInscatteringIdx)[0];
     const auto& sunDirection = rage::grmShaderInfo::getShaderParamData(R.CloudSunDirectionIdx);
-    const D3DMATRIX& proj = *(const D3DMATRIX*)vp->mProjectionMatrix;
+    // Both scene march and composite read the full-size D3D9 depth grid.
+    // The reflection viewport has its own projection and no scene history.
+    const auto& viewportProjection = *(const D3DMATRIX*)vp->mProjectionMatrix;
+    const auto proj = reflection ? viewportProjection : TextureProjection(viewportProjection);
     effect->SetFloat(handles.fNearPlane, vp->mNearClip);
     effect->SetFloat(handles.fLogDepthRange, FrameHistory::LogDepthRange(vp->mNearClip, vp->mFarClip));
 
@@ -669,7 +673,11 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     const bool history = multiPass && FrameHistory::CanReproject(R.nCloudAccumFrame);
     if (history)
     {
-        const D3DXMATRIX& m = FrameHistory::Previous().ViewProjectionNoJitter;
+        // The accumulated image came from the previous jittered rays.
+        // Convert those directions to texture centres on that frame's grid.
+        const auto& previous = FrameHistory::Previous();
+        auto m = previous.ViewProjection;
+        GtaIV::D3D9Raster(previous.Width, previous.Height).ProjectDirections(m.m);
         auto drift = [&](float offset) { return (offset - std::round(offset)) * R.fCloudShadowsScale; };
         const D3DXVECTOR4 prevX(m._11, m._21, m._31, worldX.w - R.cloudHistoryEye[0] + drift(wind.x - R.cloudHistoryWind[0]));
         const D3DXVECTOR4 prevY(m._12, m._22, m._32, worldY.w - R.cloudHistoryEye[1] + drift(wind.y - R.cloudHistoryWind[1]));

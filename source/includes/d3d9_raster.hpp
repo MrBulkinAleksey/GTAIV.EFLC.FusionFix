@@ -24,5 +24,13 @@ namespace GtaIV
             clipX += x * w;
             clipY += y * w;
         }
+
+        // Row-vector projection of a direction. The caller handles camera
+        // translation separately at the reconstructed distance.
+        constexpr void ProjectDirections(float (&matrix)[4][4]) const
+        {
+            for (int i = 0; i < 3; ++i)
+                Project(matrix[i][0], matrix[i][1], matrix[i][3]);
+        }
     };
 }
