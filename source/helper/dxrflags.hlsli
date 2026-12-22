@@ -1144,6 +1144,12 @@ DXR_SHARED float ResolveNoiseFloor(bool emitters)
     return emitters ? 0.01f : 0.03f;
 }
 
+// The interior 4x4 cells start one row and one column into the tile.
+DXR_SHARED DXR_UINT ResolveCentreIndex(DXR_UINT cellX, DXR_UINT cellY)
+{
+    return 7u + (cellX & 3u) + 6u * (cellY & 3u);
+}
+
 // A 6x6 tile includes a one-cell halo. Each tap contributes only to
 // owners whose 3x3 neighbourhood contains it. Owners use row-major bits.
 DXR_SHARED DXR_UINT ResolveOwners(DXR_UINT x, DXR_UINT y)

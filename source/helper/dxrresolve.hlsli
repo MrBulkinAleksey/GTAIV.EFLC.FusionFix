@@ -117,6 +117,10 @@ float4 WaterSpray(uint2 pixel, float limit, uint mask, float3 ray)
     return float4(tint,0.64*saturate(opacity));
 }
 
+static const uint ResolveEmpty = 0u;
+static const uint ResolveRejected = 1u;
+static const uint ResolveReady = 2u;
+
 // An 8x8 output group covers 4x4 half-resolution cells plus a one-cell
 // border. Keep full precision across lanes, including the history owner.
 struct ResolveTap
@@ -127,7 +131,7 @@ struct ResolveTap
     float4 material; // fallback base or protected emission, diffuse response
     float4 occlusion; // coloured local visibility loss, ambient visibility loss
     uint identity;
-    uint valid;
+    uint state;
 };
 
 groupshared ResolveTap resolveTile[36];
@@ -141,6 +145,9 @@ ResolveTap LoadResolveTap(int2 cell)
     if (any(cell < 0) || any(cell * 2 >= int2(renderSize))) return sampleData;
     int2 tap = int2(LightingPixel(uint2(cell)));
     if (!(rasterSurfaces[SurfaceIndex(uint2(tap))] & LightSurface)) return sampleData;
+    // A real receiver may have a valid guide even if its FP16 delta
+    // overflowed. Overwrite its history with zero on rejection.
+    sampleData.state = ResolveRejected;
     bool ok;
     sampleData.relativePos = RelativeWorldAt(tap,ok);
     if (!ok) return sampleData;
@@ -162,8 +169,23 @@ ResolveTap LoadResolveTap(int2 cell)
         }
         sampleData.occlusion = UnpackRgba8(receiverMaterials[VisibilityIndex(uint2(cell),parity)]);
     }
-    sampleData.valid = 1u;
+    sampleData.state = ResolveReady;
     return sampleData;
+}
+
+void StoreResolvedHistory(uint2 home, uint state, float4 centre)
+{
+    // ShadeLighting invalidates the guide on empty cells. Keep zero
+    // stores on dark receivers so older light cannot reappear.
+    if (state != ResolveEmpty || (disabledOptimizations & DisableLightingStores))
+        previousLighting[home] = centre;
+}
+
+// Only tiled resolve can skip the gather on an inactive footprint.
+void StoreDarkHistory(uint2 home)
+{
+    const uint index = ResolveCentreIndex(home.x,home.y);
+    StoreResolvedHistory(home,resolveTile[index].state,0.0);
 }
 
 float3 ResolveTint(int2 pixel, float3 source)
@@ -189,8 +211,8 @@ LightingCorrection GatherLighting(uint2 id, float3 relativePos, float3 n, float 
     const uint2 home = id >> 1u;
     const bool materials = (passOptions.w & HasReceiverMaterials) != 0u;
     const float noiseFloor = ResolveNoiseFloor(emitters);
-    const int2 localCell = int2((id & 7u) >> 1u);
-    const int firstTap = localCell.y * 6 + localCell.x;
+    const int centreIndex = int(ResolveCentreIndex(home.x,home.y));
+    const int firstTap = centreIndex - 7;
     float4 materialSum = 0.0;
     float3 emissionSum = 0.0;
     float4 occlusionSum = 0.0;
@@ -200,11 +222,11 @@ LightingCorrection GatherLighting(uint2 id, float3 relativePos, float3 n, float 
     // Fetch the centre once and reuse its plane test at tap four. Keep
     // the original summation order and tie breaking for bright samples.
     ResolveTap owner;
-    [branch] if (tiled) owner = resolveTile[firstTap + 7];
+    [branch] if (tiled) owner = resolveTile[centreIndex];
     else owner = LoadResolveTap(int2(home));
     const float centrePlane = abs(dot(owner.relativePos-relativePos,n));
     const float centreAlignment = dot(owner.normal,n);
-    const bool useIdentity = materials && owner.valid && centreAlignment > 0.97 &&
+    const bool useIdentity = materials && owner.state == ResolveReady && centreAlignment > 0.97 &&
         centrePlane < max(0.01,depth*0.001);
     float4 sum = 0.0;
     float total = 0.0;
@@ -223,7 +245,7 @@ LightingCorrection GatherLighting(uint2 id, float3 relativePos, float3 n, float 
             [branch] if (tiled) sampleData = resolveTile[firstTap + (i / 3) * 6 + i % 3];
             else sampleData = LoadResolveTap(cell);
         }
-        if (!sampleData.valid) continue;
+        if (sampleData.state != ResolveReady) continue;
         const int2 tap = int2(LightingPixel(uint2(cell)));
         const float separation = i == 4 ? centrePlane : abs(dot(sampleData.relativePos - relativePos,n));
         const float planeError = separation / max(0.05,depth * 0.005);
@@ -320,10 +342,9 @@ LightingCorrection GatherLighting(uint2 id, float3 relativePos, float3 n, float 
             RejectGiOutlier(home, limit);
         }
     }
-    // Surface shading has finished all reads of the old history. Exactly
-    // one lane per cell writes here, including on odd-sized targets.
-    // Early exits for missing receivers have an invalid lightingSurface.
-    if (historyOwner) previousLighting[home] = centre;
+    // Surface shading has finished all reads of the old history.
+    // Only the owner writes here, including on odd-sized targets.
+    if (historyOwner) StoreResolvedHistory(home,owner.state,centre);
     // Thin trim can alternate between one marginal tap and no support
     // as the 2x2 lattice rotates. Fade weak support continuously.
     const float normalization = smoothstep(0.01,0.12,total) / max(total,0.05);
@@ -358,7 +379,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             int2 origin = int2(id.xy >> 3u) * 4 - 1;
             ResolveTap tap = LoadResolveTap(origin + int2(lane % 6u,lane / 6u));
             resolveTile[lane] = tap;
-            if (tap.valid && (any(tap.delta != 0.0) || any(tap.occlusion != 0.0)))
+            if (tap.state == ResolveReady && (any(tap.delta != 0.0) || any(tap.occlusion != 0.0)))
             {
                 const uint owners = ResolveOwners(lane % 6u,lane / 6u);
                 activity = owners;
@@ -404,7 +425,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     [branch] if (!activity && !optics && !(flags & FlagFog) && !sprayMask &&
         !(waterBounce.w > 0.0) && !HasFlashShadows())
     {
-        if (historyOwner) previousLighting[home] = 0.0;
+        if (historyOwner && tiled) StoreDarkHistory(home);
         litComposite[id.xy] = source;
         return;
     }
@@ -464,7 +485,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const uint flashes = FlashWordMask(relativePos,reach,flashCell);
     // A thin receiver can miss every half-resolution tap and still receive a flash shadow.
     const bool shade = activity || flashes;
-    if (!shade && historyOwner) previousLighting[home] = 0.0;
+    if (!shade && historyOwner && tiled) StoreDarkHistory(home);
 
     // Use this frame's waves outside the opaque history, including when
     // caustics are the only effect. Share the receiver normal and tint.
