@@ -6,6 +6,7 @@ module;
 #include <optional>
 #include <raytracing_scene_protocol.hpp>
 #include <vehicle_motion.hpp>
+#include "renderer/draw_binding.hpp"
 #include "renderer/temporal_filter.hpp"
 #include "renderer/frame_pacing.hpp"
 #include "frame_clock.hpp"
@@ -872,6 +873,27 @@ public:
 
     static constexpr uint32_t MaxStreams = 4;
 
+    // Captures retain every buffer for the replay. Bindings borrow those
+    // references only until the batch ends or a user-memory draw intervenes.
+    struct ReplayBindings
+    {
+        struct Stream
+        {
+            IDirect3DVertexBuffer9* buffer;
+            UINT offset, stride;
+            bool operator==(const Stream&) const = default;
+        };
+        RenderScene::DrawBinding<Stream> streams[MaxStreams];
+        RenderScene::DrawBinding<IDirect3DVertexDeclaration9*> declaration;
+        RenderScene::DrawBinding<IDirect3DIndexBuffer9*> indices;
+        RenderScene::DrawBinding<IDirect3DVertexShader9*> shader;
+
+        bool BindShader(IDirect3DDevice9* device, IDirect3DVertexShader9* next)
+        {
+            return next && shader.Set(next, [device](auto* vs) { return SUCCEEDED(device->SetVertexShader(vs)); });
+        }
+    };
+
     struct Capture
     {
         IDirect3DVertexDeclaration9* Decl = nullptr;
@@ -897,12 +919,16 @@ public:
         int32_t BoneRow = -1;
         int32_t Wheel = -1, PrevWheel = -1;
 
-        bool BindGeometry(IDirect3DDevice9* device) const
+        bool BindGeometry(IDirect3DDevice9* device, ReplayBindings& bound) const
         {
-            if (FAILED(device->SetVertexDeclaration(Decl))) return false;
+            if (!bound.declaration.Set(Decl, [device](auto* decl) {
+                return SUCCEEDED(device->SetVertexDeclaration(decl));
+            })) return false;
             for (uint32_t i = 0; i < StreamCount; ++i)
-                if (FAILED(device->SetStreamSource(i, Streams[i], Offsets[i], Strides[i]))) return false;
-            return SUCCEEDED(device->SetIndices(Indices));
+                if (!bound.streams[i].Set({Streams[i], Offsets[i], Strides[i]}, [device,i](const auto& stream) {
+                    return SUCCEEDED(device->SetStreamSource(i,stream.buffer,stream.offset,stream.stride));
+                })) return false;
+            return bound.indices.Set(Indices, [device](auto* buffer) { return SUCCEEDED(device->SetIndices(buffer)); });
         }
 
         bool Draw(IDirect3DDevice9* device) const
@@ -1799,14 +1825,13 @@ public:
     }
 
     // Rigid draws and the head proxy leave c64 and above untouched.
-    static bool BindBonePalette(IDirect3DDevice9* device, const std::vector<float>& pool, int32_t offset, int32_t& bound)
+    static bool BindBonePalette(IDirect3DDevice9* device, const std::vector<float>& pool, int32_t offset,
+        RenderScene::DrawBinding<int32_t>& bound)
     {
         if (offset < 0 || size_t(offset) + BoneFloats > pool.size()) return false;
-        if (bound == offset) return true;
-        bound = -1;
-        if (FAILED(device->SetVertexShaderConstantF(64, &pool[offset], BoneTexels))) return false;
-        bound = offset;
-        return true;
+        return bound.Set(offset, [device,&pool](int32_t index) {
+            return SUCCEEDED(device->SetVertexShaderConstantF(64, &pool[index], BoneTexels));
+        });
     }
 
     static bool RenderObjectMotion(IDirect3DDevice9* device, PoseSampler& sampler)
@@ -1841,7 +1866,10 @@ public:
 
         const bool previousReady = Captures.previousPose && bSkinnedMotionVectors && UploadPreviousBones(device, sampler);
         size_t drawn = 0;
-        int32_t boundPose = -1, boundWheel = -1, boundPrevWheel = -1;
+        ReplayBindings boundGeometry;
+        RenderScene::DrawBinding<DWORD> boundCull;
+        RenderScene::DrawBinding<int32_t> boundRow, boundPose;
+        int32_t boundWheel = -1, boundPrevWheel = -1;
         const bool stabilizeTires = Captures.wheels && FrameGeneration::UsesHudLess();
         bool stabilized = false;
         // Only wheel draws write c21..c42. Tyre and rim submeshes can
@@ -1866,7 +1894,10 @@ public:
         };
         for (auto& capture : Captures.draws)
         {
-            if (!capture.BindGeometry(device) || FAILED(device->SetRenderState(D3DRS_CULLMODE, capture.CullMode))) continue;
+            if (!capture.BindGeometry(device, boundGeometry) ||
+                !boundCull.Set(capture.CullMode, [device](DWORD mode) {
+                    return SUCCEEDED(device->SetRenderState(D3DRS_CULLMODE, mode));
+                })) continue;
 
             if (capture.Wheel >= 0)
             {
@@ -1879,7 +1910,7 @@ public:
                 if (bindWheel(21, WheelsCurrent, capture.Wheel, boundWheel) &&
                     bindWheel(21 + rows, WheelsPrevious, capture.PrevWheel, boundPrevWheel,
                         stabilizeTires ? &WheelsCurrent[capture.Wheel] : nullptr) &&
-                    SUCCEEDED(device->SetVertexShader(VelocityWheelVS)) && capture.Draw(device))
+                    boundGeometry.BindShader(device, VelocityWheelVS) && capture.Draw(device))
                 {
                     ++drawn;
                     if (TireStats.tracing)
@@ -1910,19 +1941,20 @@ public:
 
             if (capture.Skinned)
             {
-                float boneParams[4] =
-                {
-                    (static_cast<float>(std::max(capture.BoneRow, 0)) + 0.5f) / static_cast<float>(BoneRows),
-                    1.0f / static_cast<float>(BoneTexels),
-                    previousReady && capture.BoneRow >= 0 ? 1.0f : 0.0f,
-                    0.0f,
-                };
+                // Rigid and wheel uploads leave c20 untouched. A missing
+                // atlas uses the same current-pose fallback for every row.
+                if (!boundRow.Set(previousReady ? capture.BoneRow : -1, [device](int32_t row) {
+                    const float boneParams[4] = {
+                        (static_cast<float>(std::max(row, 0)) + 0.5f) / static_cast<float>(BoneRows),
+                        1.0f / static_cast<float>(BoneTexels), row >= 0 ? 1.0f : 0.0f, 0.0f
+                    };
+                    return SUCCEEDED(device->SetVertexShaderConstantF(20, boneParams, 1));
+                })) continue;
                 auto* shader = capture.SingleBone ? VelocitySingleBoneVS : VelocitySkinnedVS;
-                if (!shader || FAILED(device->SetVertexShaderConstantF(20, boneParams, 1)) ||
-                    !BindBonePalette(device, BonesCurrent, capture.Bones, boundPose) ||
-                    FAILED(device->SetVertexShader(shader))) continue;
+                if (!BindBonePalette(device, BonesCurrent, capture.Bones, boundPose) ||
+                    !boundGeometry.BindShader(device, shader)) continue;
             }
-            else if (FAILED(device->SetVertexShader(VelocityRigidVS))) continue;
+            else if (!boundGeometry.BindShader(device, VelocityRigidVS)) continue;
 
             if (capture.Draw(device) && (capture.PrevBones < 0 || (previousReady && capture.BoneRow >= 0)))
                 ++drawn;
@@ -1973,7 +2005,7 @@ public:
 
         bInternalDraw = true;
         bool anyRendered = false;
-        int32_t boundPose = -1;
+        RenderScene::DrawBinding<int32_t> boundPose;
         const uint32_t tileCount = std::min<uint32_t>(count, 8);
         for (uint32_t k = 0; k < tileCount; ++k)
         {
@@ -2046,11 +2078,14 @@ public:
 
             // Incomplete tiles must leave the capsule fallback active for this light.
             bool complete = true;
+            // The head proxy can replace the declaration and clear stream
+            // zero and the index buffer at the end of the preceding tile.
+            ReplayBindings boundGeometry;
             for (const auto& capture : PlayerShadowCaptures.draws)
             {
-                if (!capture.BindGeometry(device) || FAILED(device->SetVertexShaderConstantF(0, capture.World, 4)) ||
+                if (!capture.BindGeometry(device, boundGeometry) || FAILED(device->SetVertexShaderConstantF(0, capture.World, 4)) ||
                     (capture.Skinned && !BindBonePalette(device, BonesPrevious, capture.Bones, boundPose)) ||
-                    FAILED(device->SetVertexShader(capture.Skinned ? PlayerShadowSkinnedVS : PlayerShadowRigidVS)) ||
+                    !boundGeometry.BindShader(device, capture.Skinned ? PlayerShadowSkinnedVS : PlayerShadowRigidVS) ||
                     !capture.Draw(device))
                 {
                     complete = false;

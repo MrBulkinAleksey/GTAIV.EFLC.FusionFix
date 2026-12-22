@@ -22,6 +22,7 @@
 #include "renderer/frame_pacing.hpp"
 #include "renderer/gpu_profile.hpp"
 #include "renderer/display_transfer.hpp"
+#include "renderer/draw_binding.hpp"
 #include "renderer/residency.hpp"
 #include "renderer/texture_decode.hpp"
 #include "renderer/writer.hpp"
@@ -182,6 +183,31 @@ TEST(object_motion_marks_unreplayed_animation_partial_only_when_the_palette_chan
     // A previous failure must not suppress a supported replay.
     CHECK(poses.NeedsReplay(1152, 0, true, partial, compare));
     CHECK(partial && calls == 3);
+}
+
+TEST(draw_bindings_skip_only_identical_successful_uploads_within_one_replay)
+{
+    struct Stream
+    {
+        unsigned buffer, offset, stride;
+        bool operator==(const Stream&) const = default;
+    };
+    RS::DrawBinding<Stream> slot;
+    unsigned calls = 0;
+    auto apply = [&](const Stream& key) {
+        ++calls;
+        return key.buffer != 3;
+    };
+    CHECK(slot.Set({0,0,0},apply) && calls == 1);
+    CHECK(slot.Set({0,0,0},apply) && calls == 1);
+    CHECK(slot.Set({1,0,0},apply) && calls == 2);
+    CHECK(slot.Set({1,0,32},apply) && calls == 3);
+    CHECK(slot.Set({1,4,32},apply) && calls == 4);
+    CHECK(!slot.Set({3,4,32},apply) && calls == 5);
+    CHECK(!slot.Set({3,4,32},apply) && calls == 6);
+    CHECK(slot.Set({1,4,32},apply) && calls == 7);
+    RS::DrawBinding<Stream> nextTile;
+    CHECK(nextTile.Set({1,4,32},apply) && calls == 8);
 }
 
 TEST(object_motion_count_filter_preserves_wheel_and_collision_candidates)
