@@ -7419,8 +7419,9 @@ namespace
         IDirect3DPixelShader9* ps = nullptr;
         if (!real || FAILED(real->GetPixelShader(&ps)) || !ps)
             return;
-        const auto number = DrawCapture::ShaderNumber(ps, true);
-        if (history && !signal && RenderSkip::pVehicleGlassHistory && DrawCapture::VehicleGlassShader(ps))
+        bool vehicleGlass = false;
+        const auto number = DrawCapture::ShaderNumber(ps, true, &vehicleGlass);
+        if (history && !signal && RenderSkip::pVehicleGlassHistory && vehicleGlass)
         {
             ps->Release();
             RenderSkip::glassHistory = RenderSkip::pVehicleGlassHistory(real);

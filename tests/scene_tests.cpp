@@ -3,6 +3,7 @@
 #include "raytracing_scene_protocol.hpp"
 #include "vehicle_plates.hpp"
 #include "vehicle_motion.hpp"
+#include "shader_identity.hpp"
 #include "script_display.hpp"
 #include "building_swaps.hpp"
 #include "static_pool_scan.hpp"
@@ -247,6 +248,42 @@ TEST(object_motion_matches_the_addressed_positions_and_topology)
     CHECK(Stream::From(64, 32, 0, 4, 4, 2, true) == Stream::From(0, 32, 2, 4, 4, 2, true));
     CHECK(Stream::From(0, 32, -1, 0, 4, 2).origin == -32);
     CHECK(Stream::From(0, 32, 1 << 27, 0, 4, 2).origin == (int64_t(1) << 32));
+}
+
+TEST(shader_identity_rechecks_recycled_addresses_and_retries_failed_reads)
+{
+    GtaIV::ShaderIdentityCache cache;
+    uint32_t words[]{0x69737546,0x68536E6F,0x72656461,2762,0x3f59999a,0x3f200000,0xbe800000,0x46800000};
+    unsigned reads = 0;
+    bool ready = false;
+    uint32_t bytes = sizeof(words);
+    auto read = [&](void* data, uint32_t* size) {
+        ++reads;
+        if (!data) *size = bytes;
+        else if (!ready || *size != sizeof(words)) return false;
+        else std::memcpy(data,words,sizeof(words));
+        return true;
+    };
+    CHECK(!cache.Lookup(nullptr,false,0,read).number && reads == 0);
+    CHECK(!cache.Lookup(words,false,0,read).number && reads == 2);
+    ready = true;
+    auto id = cache.Lookup(words,false,0,read);
+    CHECK(id.number == 2762 && !id.vehicleGlass && reads == 4);
+    CHECK(cache.Lookup(words,false,0,read).number == 2762 && reads == 4);
+    words[3] = 2763;
+    CHECK(cache.Lookup(words,false,1,read).number == 2763 && reads == 6);
+    words[3] = 670;
+    id = cache.Lookup(words,true,1,read);
+    CHECK(id.number == 670 && id.vehicleGlass && reads == 8);
+    for (int i = 0; i < 4; ++i) std::swap(words[i],words[i+4]);
+    id = cache.Lookup(words,true,2,read);
+    CHECK(id.number == 670 && id.vehicleGlass && reads == 10);
+    words[0] = words[4] = 0;
+    --bytes;
+    CHECK(!cache.Lookup(words,true,3,read).number && reads == 11);
+    ++bytes;
+    id = cache.Lookup(words,true,3,read);
+    CHECK(id.number == (0x80000000u | bytes) && !id.vehicleGlass && reads == 13);
 }
 
 TEST(vehicle_motion_follows_the_wheel_shader_even_with_unused_blend_channels)

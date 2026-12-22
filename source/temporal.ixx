@@ -1309,6 +1309,7 @@ public:
             return WheelRead::Failed;
         const auto id = DrawCapture::ShaderNumber(shader, false);
         shader->Release();
+        if (!id) return WheelRead::Failed;
         path = GtaIV::VehicleMotionPath(id, layout.Skinned, layout.HasWeights);
         if (path == GtaIV::MotionPath::MissingIndices) return WheelRead::Failed;
         if (TireStats.tracing)
@@ -3127,6 +3128,7 @@ public:
 
             FusionFix::onBeforeReset() += []()
             {
+                DrawCapture::InvalidateShaderIdentities();
                 ReleaseSceneTargets();
             };
 
