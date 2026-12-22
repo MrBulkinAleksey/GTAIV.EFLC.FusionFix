@@ -32,5 +32,12 @@ namespace GtaIV
             for (int i = 0; i < 3; ++i)
                 Project(matrix[i][0], matrix[i][1], matrix[i][3]);
         }
+
+        // Absolute world positions also use the camera translation.
+        constexpr void ProjectPoints(float (&matrix)[4][4]) const
+        {
+            ProjectDirections(matrix);
+            Project(matrix[3][0], matrix[3][1], matrix[3][3]);
+        }
     };
 }

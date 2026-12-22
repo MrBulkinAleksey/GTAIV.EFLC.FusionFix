@@ -783,8 +783,11 @@ private:
         const auto& camera = FrameHistory::Current();
         if (!camera.Valid || camera.Near <= 0.0f || camera.Far <= camera.Near)
             return;
-        D3DSURFACE_DESC source = {};
-        if (FAILED(R.SceneDepthSurf->GetDesc(&source)))
+        D3DSURFACE_DESC source{}, materialDesc{};
+        if (FAILED(R.SceneDepthSurf->GetDesc(&source)) ||
+            source.Width != UINT(camera.Width) || source.Height != UINT(camera.Height) ||
+            FAILED(R.mMaterialIdRT->mD3DTexture->GetLevelDesc(0, &materialDesc)) ||
+            materialDesc.Width != source.Width || materialDesc.Height != source.Height)
             return;
 
         // The levels and the copies, at this size
@@ -890,7 +893,12 @@ private:
             const float pixels = float(1 << (2 * R.nHiZLevels));
             slot->scaleU = float(source.Width) / pixels;
             slot->scaleV = float(source.Height) / pixels;
-            memcpy(slot->viewProjection, &camera.ViewProjectionNoJitter._11, sizeof(slot->viewProjection));
+            // The readback contains the jittered G-buffer. Map integer
+            // D3D9 window coordinates to depth texel centres before
+            // reducing to grid units, including on a partial edge tile.
+            auto projection = camera.ViewProjection;
+            GtaIV::D3D9Raster(int(source.Width), int(source.Height)).ProjectPoints(projection.m);
+            memcpy(slot->viewProjection, &projection._11, sizeof(slot->viewProjection));
             memcpy(slot->position, &camera.InverseView._41, sizeof(slot->position));
             slot->nearPlane = camera.Near;
             slot->farPlane = camera.Far;

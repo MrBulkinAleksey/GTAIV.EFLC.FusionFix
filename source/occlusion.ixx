@@ -72,7 +72,7 @@ export namespace Occlusion
     bool CoronaPoints(const Probe& probe, CoronaRender::HiZPoints& points);
 
     // Render thread, a frame's grid read back: the farthest view depth (metres) of each texel, rows pitchBytes apart;
-    // viewProjection the camera it was drawn with (rows, clip = [x y z 1] * M, no jitter), position the camera's, and
+    // viewProjection as drawn, including jitter and the source texel offset (rows, clip = [x y z 1] * M), position the camera's, and
     // scaleU / scaleV how many texels of the grid one width / height of the screen takes (a texel covers 4^n pixels
     // where the screen took no whole number of them: the last one is cut short)
     void Publish(const uint8_t* texels, uint32_t pitchBytes, int width, int height, float scaleU, float scaleV,

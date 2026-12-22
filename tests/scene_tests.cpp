@@ -5944,6 +5944,32 @@ TEST(d3d9_texture_projection_and_dxr_agree_at_full_and_half_resolution)
     }
 }
 
+TEST(occlusion_grid_projects_world_points_into_the_captured_depth_tile)
+{
+    for (const int width : {853,1280,1919})
+    {
+        const int height = width == 853 ? 533 : 800;
+        const int block = width > 1280 ? 16 : 4;
+        // The point (1,0,0) projects just before two block boundaries.
+        // Clip W includes both a directional and a translation term.
+        constexpr float w = 8.f;
+        float matrix[4][4]{};
+        matrix[0][3] = 2.f;
+        matrix[3][3] = 6.f;
+        matrix[3][0] = w * (2.f * 319.75f / width - 1.f);
+        matrix[3][1] = w * (1.f - 2.f * 159.75f / height);
+        GtaIV::D3D9Raster(width,height).ProjectPoints(matrix);
+        const float u = 0.5f + 0.5f * (matrix[0][0] + matrix[3][0]) / w;
+        const float v = 0.5f - 0.5f * (matrix[0][1] + matrix[3][1]) / w;
+        CHECK(std::abs(u * width - 320.25f) < 0.001f);
+        CHECK(std::abs(v * height - 160.25f) < 0.001f);
+        CHECK(matrix[0][3] + matrix[3][3] == w);
+        const auto texel = RS::OcclusionRect::Select(u,u,v,v,float(width)/block,float(height)/block,
+            (width+block-1)/block,(height+block-1)/block,12);
+        CHECK(texel.level == 0 && texel.x0 == 320 / block && texel.y0 == 160 / block);
+    }
+}
+
 TEST(cloud_history_projects_jittered_directions_at_the_previous_depth_resolution)
 {
     using Raster = GtaIV::D3D9Raster;
