@@ -288,6 +288,8 @@ RemoveBake estimates a local illumination factor from four neighbouring diffuse 
 
 ### Close textures and PBR
 
+Vehicle wheels and lamp apertures share the vehicle's skeleton lookup. When skinning has copied all world matrices, both use that same capture until the next candidate. Otherwise the collector reads only the root and required bones. Compare two cars of one model with different steering and suspension positions, then move one beyond 35 m. Their wheel and lamp positions must remain independent across the change in pose source.
+
 Vehicle wheels use the fragment child matching each wheel bone. A model may share one drawable between corners or provide separate front and rear meshes. If no wheel geometry is available, a cylinder keeps contact and shadow coverage. Use the mesh and albedo views to check the wheel parts.
 
 The adapter keeps native BC1–3 mip chains up to 2048×2048 in the close and detailed tiers and 1024×1024 elsewhere. The 8 MiB packet can carry a full 2048×2048 BC3 chain. Linear RGBA fallbacks are capped at 512, 256, 128 and 64 pixels per side. One oversized close decode may exceed the normal per-packet work allowance. A smaller source stays at its original size.

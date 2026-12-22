@@ -82,6 +82,25 @@ TEST(skin_remap_rejects_partial_bindings_and_ignores_padding)
     CHECK(!SceneSkin::Resolve(bones, weights, indices, {}));
 }
 
+TEST(vehicle_chassis_accepts_both_pose_layouts_and_ignores_padding)
+{
+    const float padding = std::numeric_limits<float>::quiet_NaN();
+    float raw[4][4]{{0,1,0,padding},{-1,0,0,padding},{0,0,1,padding},{12,17,-4,padding}};
+    float compact[4][3]{{0,1,0},{-1,0,0},{0,0,1},{12,17,-4}};
+    CHECK(SceneSkin::RigidChassis(raw));
+    CHECK(SceneSkin::RigidChassis(compact));
+    raw[3][0] = padding;
+    CHECK(!SceneSkin::RigidChassis(raw));
+    raw[3][0] = 12.f;
+    raw[0][2] = padding;
+    CHECK(!SceneSkin::RigidChassis(raw));
+    compact[1][0] = -0.75f;
+    CHECK(!SceneSkin::RigidChassis(compact));
+    compact[1][0] = 0.f;
+    compact[1][1] = 1.f;
+    CHECK(!SceneSkin::RigidChassis(compact));
+}
+
 TEST(skin_stale_world_matrices_cannot_stretch_vertices_to_origin)
 {
     const float root[]{ -211.f, 228.f, 15.f };

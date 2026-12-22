@@ -160,6 +160,25 @@ namespace SceneSkin
         return true;
     }
 
+    // The chassis inverse used for wheels, occupants and skinned panels
+    // is a transpose. The live 4x4 and the compact 4x3 share the same XYZ.
+    template<std::size_t Columns>
+    inline bool RigidChassis(const float (&root)[4][Columns])
+    {
+        static_assert(Columns >= 3);
+        for (int i = 0; i < 3; ++i)
+        {
+            if (!std::isfinite(root[3][i])) return false;
+            for (int j = i; j < 3; ++j)
+            {
+                float dot = 0.f;
+                for (int k = 0; k < 3; ++k) dot += root[i][k] * root[j][k];
+                if (!(std::abs(dot - (i == j ? 1.f : 0.f)) <= 0.001f)) return false;
+            }
+        }
+        return true;
+    }
+
     // RAGE hides an optional vehicle component by collapsing all three
     // axes onto the chassis. The fourth column is padding in the live pose.
     inline bool HiddenVehicleExtra(std::string_view name, const float (&world)[4][4], const float (&root)[3])

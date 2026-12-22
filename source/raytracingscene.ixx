@@ -3591,7 +3591,11 @@ namespace
     {
         uintptr_t skeleton, worldMatrices;
         uint32_t boneCount;
-        float root[4][4];
+        using Matrix = float[4][4];
+        Matrix root;
+        // The palette scratch belongs to this candidate only. Do not retain
+        // the view across the next ReadSkinMatrices or publish it to DXR.
+        const Matrix* sampled = nullptr;
     };
 
     bool ReadVehiclePose(uintptr_t vehicle, VehiclePose& pose)
@@ -3603,20 +3607,8 @@ namespace
         if (!pose.skeleton) return false;
         pose.worldMatrices = Read<uintptr_t>(pose.skeleton + 0x14);
         pose.boneCount = Read<uint32_t>(pose.skeleton + 0x10);
-        auto& root = pose.root;
-        if (!pose.worldMatrices || !pose.boneCount || pose.boneCount > 192 ||
-            !Copy(root, pose.worldMatrices, sizeof(root))) return false;
-        for (int i = 0; i < 3; ++i)
-        {
-            if (!std::isfinite(root[3][i])) return false;
-            for (int j = i; j < 3; ++j)
-            {
-                float dot = 0.f;
-                for (int k = 0; k < 3; ++k) dot += root[i][k] * root[j][k];
-                if (!std::isfinite(dot) || std::abs(dot - (i == j ? 1.f : 0.f)) > 0.001f) return false;
-            }
-        }
-        return true;
+        return pose.worldMatrices && pose.boneCount && pose.boneCount <= SceneSkin::MaxBones &&
+            Copy(pose.root, pose.worldMatrices, sizeof(pose.root));
     }
 
     uintptr_t SeatedVehicle(uintptr_t entity)
@@ -3679,11 +3671,9 @@ namespace
     }
 
     void AddVehicleWheels(uint32_t flats, const VehiclePaint& paint, uintptr_t vehicle, uint16_t modelIndex, uintptr_t modelInfo, const Placement& vehPlacement,
-        Snapshot& snapshot, Stats& stats, uint64_t now, float distanceSquared, WheelModels& models)
+        Snapshot& snapshot, Stats& stats, uint64_t now, float distanceSquared, WheelModels& models, const VehiclePose& pose)
     {
-        VehiclePose pose{};
-        if (!ReadVehiclePose(vehicle, pose)) return;
-        const auto& [skeleton, worldMatrices, boneCount, root] = pose;
+        const auto& [skeleton, worldMatrices, boneCount, root, sampled] = pose;
         const auto& wheelInfo = ResolveVehicleWheels(modelIndex, modelInfo, skeleton);
         if (wheelInfo.bones.empty()) return;
         // World matrices include intermediate bones such as motorcycle forks.
@@ -3710,9 +3700,10 @@ namespace
         {
             if (wb.boneIndex >= boneCount || snapshot.instances.size() == Protocol::MaxInstances)
                 continue;
-            float bm[4][4]{};
-            if (!Copy(bm, worldMatrices + size_t(wb.boneIndex) * sizeof(bm), sizeof(bm)))
+            VehiclePose::Matrix live;
+            if (!sampled && !Copy(live, worldMatrices + size_t(wb.boneIndex) * sizeof(live), sizeof(live)))
                 continue;
+            const auto& bm = sampled ? sampled[wb.boneIndex] : live;
             // A car often shares wheel_lf across all four corners. Bikes can have two
             // different rims. The world matrix already turns the right wheels around.
             auto part = std::ranges::find_if(parts, [&](const auto& p) { return p.bone.boneIndex == wb.boneIndex; });
@@ -4048,7 +4039,7 @@ namespace
     // crSkeleton +0x14 -> m_pWorldMatrices (stride 0x40, world-space bone matrices), +0x10 -> boneCount.
     // p_world = ((p_bind - defaultPos[b]) * invBindRot[b]) * worldMat[b]
     bool ReadSkinMatrices(uintptr_t entity, const float position[3], std::vector<SkinMatrix>& out, BoneMask* movingParts = nullptr, PedPose* pedPose = nullptr,
-        uintptr_t vehicleModel = 0)
+        uintptr_t vehicleModel = 0, VehiclePose* vehiclePose = nullptr)
     {
         static const CpuScopes::Id skeletonId("DXR.Pose.Skeleton");
         const CpuScopes::Scope skeletonScope(skeletonId);
@@ -4167,13 +4158,7 @@ namespace
             // static panels and articulated lenses must use the same TLAS basis.
             const auto chassis = out.front();
             const auto& basis = chassis.m;
-            for (int i = 0; i < 3; ++i)
-                for (int j = i; j < 3; ++j)
-                {
-                    float dot = 0.f;
-                    for (int k = 0; k < 3; ++k) dot += basis[i][k] * basis[j][k];
-                    if (std::abs(dot - (i == j ? 1.f : 0.f)) > 0.001f) return false;
-                }
+            if (!SceneSkin::RigidChassis(basis)) return false;
             movingParts->reset();
             for (uint32_t b = 0; b < boneCount; ++b)
             {
@@ -4196,6 +4181,14 @@ namespace
             for (uint32_t b = 1; b < boneCount; ++b)
                 if (collapsed[b]) out[b] = {};
             *movingParts |= collapsed;
+            if (vehiclePose)
+            {
+                vehiclePose->skeleton = skeleton;
+                vehiclePose->worldMatrices = worldMats;
+                vehiclePose->boneCount = boneCount;
+                vehiclePose->sampled = inputs.world;
+                std::memcpy(vehiclePose->root, inputs.world[0], sizeof(vehiclePose->root));
+            }
         }
         return true;
     }
@@ -5275,21 +5268,14 @@ namespace
 
     // CE component slots 50..57. Place each live lamp in the same chassis
     // transform as the geometry, even when skeleton updates lag the entity.
-    void CollectVehicleLamps(const Candidate& car, uintptr_t model,
+    void CollectVehicleLamps(const Candidate& car, uintptr_t model, const VehiclePose& pose,
         const MeshList& meshes, Snapshot& scene)
     {
         if (!model || !SceneCEBase()) return;
-        auto components = Read<uintptr_t>(model+0xCC);
-        auto frag = Read<uintptr_t>(car.entity+0xDC4);
-        auto cache = frag ? Read<uintptr_t>(frag+0x64) : 0;
-        auto skel = cache ? Read<uintptr_t>(cache+0x160) : 0;
-        if (!skel || !components) return;
-        auto world = Read<uintptr_t>(skel+0x14);
-        auto count = Read<uint32_t>(skel+0x10);
+        const auto components = Read<uintptr_t>(model+0xCC);
+        const auto& root = pose.root;
         int32_t bones[8]{};
-        float root[4][4]{};
-        if (!world || !count || count > 192 || !Copy(root,world,sizeof(root)) ||
-            !Copy(bones,components+50*sizeof(int32_t),sizeof(bones))) return;
+        if (!components || !Copy(bones,components+50*sizeof(int32_t),sizeof(bones))) return;
         VehicleLamps lamps{};
         lamps.ownerKey = VehicleBeamHistoryKey(uint32_t(car.entity));
         // Cache the local projection plane per drawable. Multiple cars of
@@ -5304,8 +5290,14 @@ namespace
         for (unsigned i=0; i<8; ++i)
         {
             Vector pos;
-            if (bones[i] <= 0 || uint32_t(bones[i]) >= count ||
-                !Copy(&pos,world+size_t(bones[i])*0x40+0x30,sizeof(pos)) || !(Dot(pos,pos)>0.f)) continue;
+            if (bones[i] <= 0 || uint32_t(bones[i]) >= pose.boneCount) continue;
+            if (pose.sampled)
+            {
+                const auto& t = pose.sampled[bones[i]][3];
+                pos = Vector{t[0],t[1],t[2]};
+            }
+            else if (!Copy(&pos,pose.worldMatrices+size_t(bones[i])*0x40+0x30,sizeof(pos))) continue;
+            if (!(Dot(pos,pos)>0.f)) continue;
             const Vector delta = pos-Vector{root[3][0],root[3][1],root[3][2]};
             if (!(Dot(delta,delta)<144.f)) continue;
             float local[3]{}, placed[3]{};
@@ -6709,7 +6701,7 @@ namespace
                 {
                     const auto host = std::ranges::find(vehicleBounds, car, &VehicleBounds::entity);
                     VehiclePose pose{};
-                    if (host != vehicleBounds.end() && ReadVehiclePose(car, pose))
+                    if (host != vehicleBounds.end() && ReadVehiclePose(car, pose) && SceneSkin::RigidChassis(pose.root))
                         AttachOccupant(posed, host->placement, pose);
                 }
                 bool admittedSkin = false;
@@ -6766,10 +6758,11 @@ namespace
             }
             const auto& modelMeshes = *resolved[candidateIndex].model;
             BoneMask movingParts;
+            VehiclePose vehiclePose;
             std::shared_ptr<const std::vector<SkinMatrix>> carBones;
             if (isCar && candidate.distanceSquared < 35*35 && movingCars < 8 &&
                 std::ranges::any_of(modelMeshes, [](const auto& m) { return !m->skin.empty(); }) &&
-                ReadSkinMatrices(candidate.entity, xyz, skinMats, &movingParts, nullptr, models[candidate.model].info))
+                ReadSkinMatrices(candidate.entity, xyz, skinMats, &movingParts, nullptr, models[candidate.model].info, &vehiclePose))
             {
                 ++movingCars;
                 if (movingParts.any())
@@ -6824,13 +6817,16 @@ namespace
                 std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
                 stats.triangles += mesh->indices.size() / 3;
             }
-            if ((candidate.flags & Protocol::InstanceFlags::Vehicle) != 0)
+            if (isCar)
             {
-                if (extendedRange) CollectVehicleLamps(candidate,models[candidate.model].info,modelMeshes,*snapshot);
-                AddMirrors(candidate,models[candidate.model].info,modelMeshes,carBones.get(),
-                    driverCar == candidate.entity,*snapshot,stats);
-                AddVehicleWheels(body.flats, vehiclePaint, candidate.entity, candidate.model, models[candidate.model].info,
-                    candidate.placement, *snapshot, stats, now, candidate.distanceSquared, wheelModels);
+                const auto modelInfo = models[candidate.model].info;
+                const bool posed = vehiclePose.sampled || ReadVehiclePose(candidate.entity, vehiclePose);
+                if (posed && extendedRange) CollectVehicleLamps(candidate, modelInfo, vehiclePose, modelMeshes, *snapshot);
+                AddMirrors(candidate, modelInfo, modelMeshes, carBones.get(),
+                    driverCar == candidate.entity, *snapshot, stats);
+                if (posed && SceneSkin::RigidChassis(vehiclePose.root))
+                    AddVehicleWheels(body.flats, vehiclePaint, candidate.entity, candidate.model, modelInfo,
+                        candidate.placement, *snapshot, stats, now, candidate.distanceSquared, wheelModels, vehiclePose);
                 markGroup(!hasWorldGeometry(modelMeshes));
             }
         }
