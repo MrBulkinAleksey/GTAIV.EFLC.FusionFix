@@ -3398,17 +3398,48 @@ TEST(scene_raster_guides_follow_active_ray_consumers)
 
 TEST(environment_sky_never_crosses_a_cut_on_either_half_rate_frame)
 {
-    using Guides = RS::ScreenGuides;
-    CHECK(Guides::EnvironmentAgePlusOne(54,54,true,true) == 1u);
-    CHECK(Guides::EnvironmentAgePlusOne(55,54,false,true) == 2u);
-    CHECK(Guides::EnvironmentAgePlusOne(56,54,false,false) == 3u);
-    CHECK(!Guides::EnvironmentAgePlusOne(55,54,true,false));
-    CHECK(!Guides::EnvironmentAgePlusOne(56,54,true,false));
-    CHECK(!Guides::EnvironmentAgePlusOne(56,54,false,true));
-    CHECK(!Guides::EnvironmentAgePlusOne(57,54,false,false));
-    CHECK(!Guides::EnvironmentAgePlusOne(54,55,false,false));
-    CHECK(!Guides::EnvironmentAgePlusOne(1,0,false,false));
-    CHECK(Guides::EnvironmentAgePlusOne(1,0xffffffffu,false,false) == 3u);
+    constexpr auto limit = RS::ScreenGuides::MaxEnvironmentAge;
+    RS::CameraHistory camera;
+    camera.Advance(54,true,true);
+    CHECK(camera.AgePlusOne(54,limit) == 1u);
+    CHECK(!camera.AgePlusOne(55,limit));
+    camera.Advance(55,true,false);
+    CHECK(camera.AgePlusOne(54,limit) == 2u);
+    camera.Advance(56,true,false);
+    CHECK(camera.AgePlusOne(54,limit) == 3u);
+    camera.Advance(57,true,false);
+    CHECK(!camera.AgePlusOne(54,limit));
+    camera.Advance(58,true,true);
+    CHECK(!camera.AgePlusOne(57,limit));
+    CHECK(!camera.AgePlusOne(56,limit));
+    camera.Advance(59,true,false);
+    CHECK(!camera.AgePlusOne(57,limit));
+    camera.Advance(0xffffffffu,true,true);
+    camera.Advance(0,true,false);
+    camera.Advance(1,true,false);
+    CHECK(!camera.AgePlusOne(0,limit));
+    CHECK(camera.AgePlusOne(0xffffffffu,limit) == 3u);
+}
+
+TEST(delayed_water_visibility_must_come_from_the_same_camera_shot)
+{
+    RS::CameraHistory camera;
+    constexpr unsigned limit = 4;
+    for (unsigned frame = 10; frame <= 14; ++frame)
+        camera.Advance(frame,true,false);
+    CHECK(camera.AgePlusOne(10,limit) == 5u);
+    camera.Advance(15,true,false);
+    CHECK(!camera.AgePlusOne(10,limit));
+    camera.Advance(16,true,true);
+    camera.Advance(17,true,false);
+    CHECK(!camera.AgePlusOne(15,limit));
+    CHECK(camera.AgePlusOne(16,limit) == 2u);
+    camera.Advance(18,false,false);
+    CHECK(!camera.AgePlusOne(18,limit));
+    camera.Advance(19,true,false);
+    CHECK(!camera.AgePlusOne(17,limit));
+    camera.Advance(21,true,false);
+    CHECK(!camera.AgePlusOne(19,limit));
 }
 
 TEST(environment_hit_reuse_requires_history_and_nearby_capture)

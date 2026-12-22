@@ -194,6 +194,7 @@ export namespace TemporalAA
     // Filled on the render thread when the G-buffer pass starts
     FrameCamera CurrentCamera;
     FrameCamera PreviousCamera;
+    RenderScene::CameraHistory CameraHistory;
 
     // A cut starts a new shot. All motion consumers use the current
     // camera on that first frame, even when the previous matrix is valid.
@@ -990,6 +991,8 @@ public:
             TemporalAA::CurrentCamera.Cut = TemporalAA::CurrentCamera.Valid;
             sceneIntervalMs = 16.6f;
         }
+        const auto& camera = TemporalAA::CurrentCamera;
+        TemporalAA::CameraHistory.Advance(camera.Frame, camera.Valid, camera.Cut);
         // An interrupted G-buffer pass never swapped its draws and pose
         // pools. Start both sides afresh in that case or after device loss.
         if (reset || bCapturing || bCapturingPlayerShadow)

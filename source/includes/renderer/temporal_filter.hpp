@@ -26,6 +26,28 @@ namespace RenderScene
         }
     };
 
+    // Delayed GPU queries and half-rate maps can outlive both camera
+    // matrices. A result from the first view after a cut is still valid.
+    struct CameraHistory
+    {
+        uint32_t frame = 0, length = 0;
+
+        constexpr void Advance(uint32_t current, bool valid, bool cut)
+        {
+            if (!valid || cut || current != frame + 1u) length = 0;
+            if (valid && length != UINT32_MAX) ++length;
+            frame = current;
+        }
+
+        // The host reserves stamp zero for missing inputs. Subtraction
+        // also covers a valid capture from before the counter wrapped.
+        constexpr uint32_t AgePlusOne(uint32_t capture, uint32_t maxAge) const
+        {
+            const uint32_t age = frame - capture;
+            return capture && age < length && age <= maxAge ? age + 1u : 0u;
+        }
+    };
+
     // Normalized world-space camera axes for cut detection and interpolation.
     // The host chooses the forward sign when sending the basis to its SDK.
     struct CameraBasis

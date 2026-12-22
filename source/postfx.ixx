@@ -521,9 +521,8 @@ private:
                 const auto guides = RenderScene::ScreenGuides::Required(out.FeatureFlags, out.Water ? out.WaterFlags : 0u);
                 out.MaterialId = guides.material && R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr;
                 out.Diffuse = guides.diffuse && R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
-                const uint32_t agePlusOne = RenderScene::ScreenGuides::EnvironmentAgePlusOne(
-                    FrameHistory::Frame(), R.environmentFrame, FrameHistory::IsCameraCut(),
-                    !TemporalAA::PreviousCamera.Valid || TemporalAA::PreviousCamera.Cut);
+                const uint32_t agePlusOne = TemporalAA::CameraHistory.AgePlusOne(
+                    R.environmentFrame, RenderScene::ScreenGuides::MaxEnvironmentAge);
                 if (agePlusOne && R.bRTEnvironment && !R.bInteriorScene && R.RTEnvironmentTex &&
                     reflections && R.fGameReflectionScale > 0.f)
                 {

@@ -215,8 +215,15 @@ namespace RenderSkip
     {
         for (auto& w : waterQueries)
         {
-            if (!w.pending)
+            // More water draws can still contribute to the current frame.
+            if (!w.pending || w.frame == TemporalAA::SceneFrame)
                 continue;
+            if (!TemporalAA::CameraHistory.AgePlusOne(w.frame, WaterAnswerMaxAge))
+            {
+                w.pending = false;
+                nWaterLost++;
+                continue;
+            }
             uint64_t sum = 0;
             bool ready = true, failed = false;
             for (int i = 0; i < w.issued && ready; ++i)
@@ -230,7 +237,7 @@ namespace RenderSkip
                 else
                     failed = true, ready = false;
             }
-            if (failed || (!ready && TemporalAA::SceneFrame - w.frame > WaterAnswerMaxAge))
+            if (failed)
             {
                 w.pending = false;
                 nWaterLost++;
@@ -256,8 +263,9 @@ namespace RenderSkip
         waterDecided = frame;
         DropStaleWaterQueries();
         PollWaterQueries();
-        const bool known = waterAnswerFrame != ~0u && frame - waterAnswerFrame <= WaterAnswerMaxAge;
-        bWaterUnseen = known && waterAnswerPixels == 0;
+        const auto seen = WaterPixelsSeen();
+        const bool known = seen >= 0;
+        bWaterUnseen = seen == 0;
         (bWaterUnseen ? nWaterUnseenFrames : known ? nWaterSeenFrames : nWaterUnknownFrames)++;
         if (known)
             waterPixelsSum += waterAnswerPixels;
@@ -274,7 +282,7 @@ namespace RenderSkip
         if (h.decided != frame)
         {
             h.decided = frame;
-            h.skip = h.drawn + 1 == frame && !CameraMovedSince(h.position, h.forward, MoveSquared, TurnCos);
+            h.skip = TemporalAA::CanReproject(h.drawn) && !CameraMovedSince(h.position, h.forward, MoveSquared, TurnCos);
             if (h.skip)
                 h.skipped++;
             else
@@ -1408,8 +1416,8 @@ namespace RenderSkip
 
     int64_t WaterPixelsSeen()
     {
-        const uint32_t frame = TemporalAA::SceneFrame;
-        if (waterAnswerFrame == ~0u || frame - waterAnswerFrame > WaterAnswerMaxAge)
+        if (waterAnswerFrame == ~0u || bWaterQueriesFailed ||
+            !TemporalAA::CameraHistory.AgePlusOne(waterAnswerFrame, WaterAnswerMaxAge))
             return -1;
         return int64_t(waterAnswerPixels);
     }
