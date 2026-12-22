@@ -1933,7 +1933,8 @@ float4 DenoiseSurface(float2 uv, bool unitRadius)
     [unroll]
     for (int i = 0; i < count; ++i)
     {
-        float2 delta = unitRadius ? DenoiseAxis[i & 3] * vec2InvViewportSize : DenoiseOffsets[i] * radius;
+        // Keep even the unused arm in bounds when FXC unrolls twelve taps.
+        float2 delta = unitRadius ? DenoiseAxis[min(i, 3)] * vec2InvViewportSize : DenoiseOffsets[i] * radius;
         s[i] = tex2Dlod(SSRResultTex, float4(uv + delta, 0, 0));
         same = same && all(s[i] == centre);
     }
@@ -1952,7 +1953,7 @@ float4 DenoiseSurface(float2 uv, bool unitRadius)
     [unroll]
     for (int j = 0; j < count; ++j)
     {
-        float w = weights[j & 3];
+        float w = weights[min(j, 3)];
         if (!unitRadius)
             w = DenoiseWeight(uv + DenoiseOffsets[j] * radius, DenoiseOffsets[j], centreZ);
         colourWeight = w * (fDenoiseSSROnly > 0.0 ? s[j].a : 1.0);
