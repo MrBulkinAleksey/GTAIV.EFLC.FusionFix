@@ -26,7 +26,9 @@ class UpscaleInputs
     ComPtr<ID3D12Resource> lighting[2];
     using InputHistory = RenderScene::DX12::InputHistory;
     InputHistory history;
-    UINT unlitFrames = 0;
+    static constexpr UINT IdleLimit = 60;
+    static_assert(IdleLimit >= Device::Frames);
+    UINT unlitFrames = 0, directMotionFrames = 0;
     struct ScratchRetry
     {
         RenderScene::RetryBackoff backoff;
@@ -170,20 +172,28 @@ class UpscaleInputs
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS, motion);
     }
 
+    void RetireMotion()
+    {
+        for (auto& page : pages) page.motion = false;
+        motion.Reset();
+        directMotionFrames = 0;
+    }
+
     void EnsureMasks(Device& d)
     {
         EnsureScratch(d, maskRetry, "Enhanced FSR masks", DXGI_FORMAT_R16_FLOAT,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS, reactive, std::addressof(composition));
     }
 
-    // FSR masks and moving sun shadows can share the same history.
-    // Reflection motion alone needs neither texture.
+    // FSR masks and moving sun shadows can share the same history. If a
+    // shadow is the sole reason to allocate motion, reserve all three
+    // textures together and keep host motion on any allocation failure.
     bool EnsureLighting(Device& d)
     {
         unlitFrames = 0;
         return EnsureScratch(d, lightingRetry, "Lighting history", DXGI_FORMAT_R16G16_FLOAT,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, lighting[0], std::addressof(lighting[1]),
-            prepare ? nullptr : std::addressof(motion));
+            motion ? nullptr : std::addressof(motion));
     }
 
     void RetireLighting()
@@ -192,15 +202,10 @@ class UpscaleInputs
         // on every older allocator.
         // Generate never samples these textures. Mark unused pages stale
         // even if the next allocation reuses the same address and parity.
-        constexpr UINT idleLimit = 60;
-        static_assert(idleLimit >= Device::Frames);
-        if (!lighting[0] || ++unlitFrames < idleLimit) return;
+        if (!lighting[0] || ++unlitFrames < IdleLimit) return;
         for (auto& page : pages)
-        {
             if (page.output != PageViews::Empty) page.output = PageViews::Retired;
-            if (!prepare) page.motion = false;
-        }
-        if (!prepare) motion.Reset();
+        if (!prepare) RetireMotion();
         lighting[0].Reset();
         lighting[1].Reset();
     }
@@ -275,20 +280,26 @@ public:
             // Motion-only FSR still uses the host's transparency mask.
             maskRetry.disabled = !masks || !d.CanWrite(DXGI_FORMAT_R16_FLOAT);
             if (masks && maskRetry.disabled) Log("Enhanced FSR masks unavailable, unsupported R16F UAV");
-            if (EnsureMotion(d) && !maskRetry.disabled) EnsureMasks(d);
+            // Without masks we may use the host vectors for the entire
+            // session. Wait for the first pass that actually needs a UAV.
+            if (!maskRetry.disabled && EnsureMotion(d)) EnsureMasks(d);
         }
         InitViews(d);
         return true;
     }
 
-    bool PrepareMotion(Device& d)
+    bool PrepareInputs(Device& d)
     {
         if (!prepare) return false;
         if (motion) return true;
+        // DXR can export reflected motion before we know which outputs
+        // Dispatch will need. Respect an existing allocation backoff here.
+        if (maskRetry.disabled)
+            return !motionRetry.disabled && (!motionRetry.backoff.Pending() || motionRetry.backoff.Due(GetTickCount64()));
         if (!EnsureMotion(d)) return false;
         // A recovered motion texture can be used immediately. Delay the
         // next allocation so the budget reflects that new texture.
-        if (!maskRetry.disabled) maskRetry.backoff.Failed(GetTickCount64());
+        maskRetry.backoff.Failed(GetTickCount64());
         return true;
     }
 
@@ -327,6 +338,18 @@ public:
         // mask allocations priority over the optional lighting history.
         const bool track = generating && shadowMotion && frame.sunShadow.moving && (reactive || maskRetry.disabled);
         const bool lit = (reactive || shadowOnly || track) && frame.litColor;
+        using namespace UpscaleInput;
+        const UINT baseFeatures = (frame.reactive ? InputTransparency : 0u) |
+            (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u) |
+            (generating ? InputInterpolation : 0u);
+        const bool directMotion = CanSkipInputDispatch(baseFeatures,frame.partialMotion);
+        // The dedicated shadow path acquires its motion and history as a
+        // unit. Otherwise reserve motion before any optional lighting pair.
+        if (!shadowOnly && !directMotion && !motion && !EnsureMotion(d))
+        {
+            DiscardHistory();
+            return false;
+        }
         using Projection = RenderScene::LightingDepthProjection;
         const auto depth = lit && view ?
             Projection::From(*view,frame.width,frame.height,Projection::DepthAxis::InverseViewDepth) : Projection{};
@@ -349,16 +372,18 @@ public:
         const bool sampleHistory = reactive ? reuse : shadowReuse;
         const UINT lightingFeatures = UpscaleInput::LightingFeatures(lit, reactive && frame.reactive, store, sampleHistory);
         const bool bindLit = (lightingFeatures & UpscaleInput::InputLighting) != 0;
-        using namespace UpscaleInput;
-        const UINT features = lightingFeatures | (frame.reactive ? InputTransparency : 0u) |
-            (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u) |
-            (generating ? InputInterpolation : 0u);
+        const UINT features = lightingFeatures | baseFeatures;
         // Even a direct read of the host texture advances the raster grid
         // and breaks the lighting chain. No stale shadow pass may follow.
         history = {frame.frameId,frame.width,frame.height,frame.rasterOffsetX,frame.rasterOffsetY,
                    store,store && frame.sunShadow.present};
         shadowInputs = {};
-        if (CanSkipInputDispatch(features, frame.partialMotion)) return false;
+        if (directMotion && !lightingFeatures)
+        {
+            if (maskRetry.disabled && motion && ++directMotionFrames >= IdleLimit) RetireMotion();
+            return false;
+        }
+        directMotionFrames = 0;
         if (!shadowOnly) d.MarkInputRefinement(cmd);
         const UINT slot = UINT(frame.frameId & 1);
         auto* current = store ? lighting[slot].Get() : nullptr;
