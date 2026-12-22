@@ -412,6 +412,37 @@ namespace DxrScene
         constexpr bool Main(bool compact) const { return !compact || (build & World); }
     };
 
+    struct QueryBox
+    {
+        float lo[3], hi[3];
+        unsigned kind;
+        bool valid;
+
+        bool operator==(const QueryBox&) const = default;
+    };
+    inline QueryBox WorldBounds(const auto& bottom, const float (&transform)[3][4])
+    {
+        QueryBox box{};
+        float local[2][3];
+        if (!bottom.LocalBounds(local)) return box;
+        for (int a = 0; a < 3; ++a)
+        {
+            const auto& row = transform[a];
+            float lo = row[3]-0.05f, hi = row[3]+0.05f;
+            for (int k = 0; k < 3; ++k)
+            {
+                float u = row[k]*local[0][k], v = row[k]*local[1][k];
+                lo += (std::min)(u,v);
+                hi += (std::max)(u,v);
+            }
+            box.lo[a] = lo;
+            box.hi[a] = hi;
+            if (!std::isfinite(lo) || !std::isfinite(hi)) return box;
+        }
+        box.valid = true;
+        return box;
+    }
+
     // Keep the exact BLAS selected for each moving input through Evaluate.
     // The density probe can stop at the first gap. Descriptor packing then
     // visits all inputs once, including gaps, in physical slot order.
@@ -419,12 +450,14 @@ namespace DxrScene
     class DescriptorMeshes
     {
         std::vector<Mesh*> prefix;
+        mutable std::vector<std::optional<QueryBox>> bounds;
         uint32_t checked = 0;
 
     public:
         void BeginPacket(uint32_t moving)
         {
             prefix.assign(moving,nullptr);
+            bounds.clear();
             checked = 0;
         }
 
@@ -451,6 +484,18 @@ namespace DxrScene
         }
 
         const Mesh* Moving(size_t input) const { return prefix[input]; }
+
+        // Visibility, lighting revisions and ray reuse share the same pose
+        // and transform. Cache by input, including invalid pose bounds.
+        const QueryBox* MovingBounds(size_t input, const float (&transform)[3][4]) const
+        {
+            const auto* mesh = Moving(input);
+            if (!mesh) return nullptr;
+            if (bounds.empty()) bounds.resize(prefix.size());
+            auto& box = bounds[input];
+            if (!box) box = WorldBounds(*mesh,transform);
+            return &*box;
+        }
     };
 
     // Repeated static placements share a BLAS. Cache only the base pool,

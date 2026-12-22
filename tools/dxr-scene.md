@@ -308,7 +308,7 @@ Vehicle paint uses foreground queries for environment fallback. Stable paint can
 
 Opaque edges, steep depth changes, interiors, invalid capture matrices, missing INTZ and maps older than two frames keep ordinary tracing. The colour and depth copy is 256 × 256.
 
-For geometry history, place a receiver just inside a 24 m cell boundary and stream a static blocker 13 to 16 m beyond that boundary. The receiver cell must lose its stable bit even if the light list stays unchanged. Static footprints and moving origins use the full diffuse ray length with the same origin allowance as the sign grid.
+For geometry history, place a receiver just inside a 24 m cell boundary and stream a static blocker 13 to 16 m beyond that boundary. The receiver cell must lose its stable bit even if the light list stays unchanged. Repeat with a long moving model whose pivot stays outside ray range while one end crosses it. Both static and moving bounds use the full diffuse ray length with the same origin allowance as the sign grid. Moving bounds follow the resident mesh and pose and expire on the next scene packet.
 
 Place a bright sign beside a weaker one near an 8 m sampling cell boundary. Both triangle and rectangle proposals use the shortest horizontal distance to the cell, with 12.5 cm of headroom for ray origins and rounding. The 24 m sign masks and lighting keys use the same test. Check cell corners on both grids and the four one-based proposal indices per fine cell. A proposal that never enters any cell consumes CPU budget but no index in the partial upload. Compare against full uploads with the same camera and sign animation.
 

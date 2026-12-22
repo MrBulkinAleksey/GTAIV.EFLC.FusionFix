@@ -513,10 +513,9 @@ namespace DxrScene
             {
                 // A displaced cover replaces its parent. Looking up its page
                 // ID in the base pool would miss traffic on the reflected ray.
-                const auto* mesh = descriptorMeshes.Moving(i);
-                if (!mesh) continue;
-                QueryBox box{};
-                WorldBounds(*mesh,lastTransforms[i].Transform,box);
+                const auto* bounds = descriptorMeshes.MovingBounds(i,lastTransforms[i].Transform);
+                if (!bounds) continue;
+                const auto& box = *bounds;
                 if (!box.valid)
                 {
                     for (auto& row : heights) std::fill_n(row,32,65504.f);
@@ -547,11 +546,9 @@ namespace DxrScene
             for (size_t i = 0; i < lastTransforms.size(); ++i)
             {
                 if (lastTransforms[i].ResidencyOnly()) continue;
-                QueryBox box{};
-                if (const auto* mesh = descriptorMeshes.Moving(i))
-                    WorldBounds(*mesh,lastTransforms[i].Transform,box);
-                if (!box.valid) { volume.valid=false; return; }
-                volume.Add(box.lo,box.hi);
+                const auto* box = descriptorMeshes.MovingBounds(i,lastTransforms[i].Transform);
+                if (!box || !box->valid) { volume.valid=false; return; }
+                volume.Add(box->lo,box->hi);
             }
         }
 
@@ -576,30 +573,23 @@ namespace DxrScene
             for (size_t index = 0; index < lastTransforms.size(); ++index)
             {
                 const auto& inst = lastTransforms[index];
-                if (inst.ResidencyOnly()) continue;
-                const float x = inst.Transform[0][3], y = inst.Transform[1][3];
-                const float u = x - origin[0], v = y - origin[1];
+                // Missing and upload-only rows have no TLAS descriptor. Their
+                // first resident packet must change the lighting revision.
+                const auto* box = descriptorMeshes.MovingBounds(index,inst.Transform);
+                if (!box) continue;
+                const float u = inst.Transform[0][3] - origin[0], v = inst.Transform[1][3] - origin[1];
+                const float left = box->valid ? box->lo[0]-origin[0] : u;
+                const float bottom = box->valid ? box->lo[1]-origin[1] : v;
+                const float right = box->valid ? box->hi[0]-origin[0] : u;
+                const float top = box->valid ? box->hi[1]-origin[1] : v;
                 constexpr float reach = DxrReflections::DiffuseHistoryReach;
-                const bool nearby = u >= -reach && v >= -reach && u < 384.f+reach && v < 384.f+reach;
+                const bool nearby = right >= -reach && top >= -reach && left < 384.f+reach && bottom < 384.f+reach;
                 if (!nearby && !(local && trackBounds)) continue;
                 const uint32_t hash = DxrReflections::MovingCasterKey(inst);
                 if (local && trackBounds)
-                {
-                    QueryBox box{};
-                    uint32_t refit = 0;
-                    if (const auto* mesh = descriptorMeshes.Moving(index))
-                    {
-                        WorldBounds(*mesh,inst.Transform,box);
-                        refit = mesh->refitFrame;
-                    }
-                    if (box.valid)
-                        local->AddCaster(box.lo[0]-origin[0],box.lo[1]-origin[1],
-                            box.hi[0]-origin[0],box.hi[1]-origin[1],hash,refit);
-                    else local->AddCaster(u,v,u,v,hash,refit);
-                }
+                    local->AddCaster(left,bottom,right,top,hash,descriptorMeshes.Moving(index)->refitFrame);
                 else if (local) local->Add(u,v,hash);
-                if (!nearby) continue;
-                DxrReflections::AddCasterCells(keys,u,v,u,v,hash);
+                if (nearby) DxrReflections::AddCasterCells(keys,left,bottom,right,top,hash);
             }
         }
 
@@ -716,33 +706,6 @@ namespace DxrScene
         const bool stableTopSupported;
         std::future<void>* const releaseJob; // optional slot owned by the renderer
 
-        struct QueryBox
-        {
-            float lo[3], hi[3];
-            unsigned kind;
-            bool valid;
-
-            bool operator==(const QueryBox&) const = default;
-        };
-        static void WorldBounds(const auto& bottom, const float (&transform)[3][4], QueryBox& box)
-        {
-            float local[2][3];
-            box.valid = bottom.LocalBounds(local);
-            for (int a = 0; a < 3; ++a)
-            {
-                const auto& row = transform[a];
-                float lo = row[3]-0.05f, hi = row[3]+0.05f;
-                for (int k = 0; k < 3; ++k)
-                {
-                    float u = row[k]*local[0][k], v = row[k]*local[1][k];
-                    lo += (std::min)(u,v);
-                    hi += (std::max)(u,v);
-                }
-                box.lo[a] = lo;
-                box.hi[a] = hi;
-                box.valid &= std::isfinite(lo) && std::isfinite(hi);
-            }
-        }
         std::vector<QueryBox> queryBoxes[2]; // static tail and moving prefix
         mutable VisibilityGrid staticGrid{};
         struct Footprint { float lo[3], hi[3]; uint32_t key; };
@@ -3663,9 +3626,9 @@ namespace DxrScene
                 // Both pane masks share one conservative visibility grid.
                 if (desc.InstanceMask & (PaneMask | 4u | 16u))
                 {
-                    QueryBox box{};
+                    auto box = i < dynamic ? *descriptorMeshes.MovingBounds(i,desc.Transform) :
+                        WorldBounds(bottom,desc.Transform);
                     box.kind = (desc.InstanceMask & 16u) ? 2u : (desc.InstanceMask & PaneMask) ? 0u : 1u;
-                    WorldBounds(bottom,desc.Transform,box);
                     if (i < dynamic)
                         queryBoxes[1].push_back(box);
                     else

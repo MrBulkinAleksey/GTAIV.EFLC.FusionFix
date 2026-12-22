@@ -7320,6 +7320,53 @@ TEST(scene_geometry_history_covers_the_last_metres_of_diffuse_rays)
     for (auto key : keys) CHECK(key >= 64u && key < 80u);
 }
 
+TEST(scene_moving_bounds_follow_the_resident_pose_and_expire_with_the_packet)
+{
+    struct Mesh
+    {
+        mutable unsigned calls = 0;
+        float length = 7.f;
+        bool LocalBounds(float (&out)[2][3]) const
+        {
+            ++calls;
+            if (length < 0.f) return false;
+            out[0][0] = out[0][1] = out[0][2] = -1.f;
+            out[1][0] = out[1][2] = 1.f;
+            out[1][1] = length;
+            return true;
+        }
+    } mesh;
+    DxrScene::DescriptorMeshes<Mesh> meshes;
+    const float transform[3][4] = {{0,-1,0,45},{1,0,0,12},{0,0,1,0}};
+    auto packet = [&](Mesh* resident) {
+        meshes.BeginPacket(1);
+        meshes.Get(0,[&](uint32_t) { return resident; });
+        return meshes.MovingBounds(0,transform);
+    };
+    CHECK(!packet(nullptr) && mesh.calls == 0);
+    const auto* box = packet(&mesh);
+    CHECK(box && box->valid && box->lo[0] < 38.f && box->hi[0] > 46.f);
+    CHECK(meshes.MovingBounds(0,transform) == box && mesh.calls == 1);
+    // The pivot at x=45 is beyond reach of the first cell. The rotated
+    // model extends into reach until its next pose retracts the long end.
+    uint32_t keys[256]{};
+    auto stamp = [&] {
+        if (box && box->valid)
+            DxrReflections::AddCasterCells(keys,box->lo[0],box->lo[1],box->hi[0],box->hi[1],1u);
+    };
+    stamp();
+    CHECK(keys[0] == 1u);
+    mesh.length = 1.f;
+    box = packet(&mesh);
+    CHECK(box && box->valid && mesh.calls == 2);
+    stamp();
+    CHECK(keys[0] == 1u && keys[1] == 2u);
+    mesh.length = -1.f;
+    box = packet(&mesh);
+    CHECK(box && !box->valid);
+    CHECK(meshes.MovingBounds(0,transform) == box && mesh.calls == 3);
+}
+
 TEST(scene_lighting_keys_distinguish_half_turns_and_preserve_motion_quantization)
 {
     using namespace DxrReflections;
