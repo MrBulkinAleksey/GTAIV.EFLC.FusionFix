@@ -29,7 +29,7 @@ namespace DxrScene
     }
 
     // A large eviction can spend several milliseconds per dozen driver
-    // releases. Small batches stay inline and need no DXGI budget query.
+    // releases. Small batches stay inline unless retained by the mesh pool.
     struct RetiredBatch
     {
         static constexpr uint32_t MinAsyncCount = 16;
@@ -141,6 +141,16 @@ namespace DxrScene
         static constexpr uint64_t Limit = 32ull << 20;
         std::array<std::vector<Item>,Classes * size_t(MeshBuffer::None)> bins;
         uint64_t bytes = 0;
+
+        // Recycling is independent of the worker's minimum release count.
+        // Query headroom for a single retired skin too, but skip unrelated
+        // small retirements and a full pool.
+        template<class Resources>
+        bool NeedsBudget(const Resources& retired) const
+        {
+            return bytes < Limit && std::any_of(retired.begin(),retired.end(),
+                [](const auto& entry) { return entry.kind != MeshBuffer::None; });
+        }
 
         static constexpr bool Eligible(MeshBuffer kind, uint64_t size)
         {

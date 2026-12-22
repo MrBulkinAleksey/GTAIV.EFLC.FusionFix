@@ -321,7 +321,8 @@ namespace DxrScene
         bool NeedsReleaseBudget(bool motionOnly = false) const
         {
             return (!motionOnly && AttributePlan::NearLimit(normalCapacityBytes,normalWords)) ||
-                (releaseJob && retired.size() >= RetiredBatch::MinAsyncCount && !ReleaseBusy());
+                (releaseJob && retired.size() >= RetiredBatch::MinAsyncCount && !ReleaseBusy()) ||
+                (!pressure && meshPool.NeedsBudget(retired));
         }
         bool Unavailable() const
         {

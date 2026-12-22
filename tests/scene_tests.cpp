@@ -4573,6 +4573,24 @@ TEST(scene_blas_scratch_reuses_only_after_wrap_and_resets_on_growth)
     CHECK(!d.offset && !d.barrier);
 }
 
+TEST(scene_mesh_pool_requests_headroom_even_below_async_release_threshold)
+{
+    using Kind = DxrScene::MeshBuffer;
+    struct Entry { Kind kind; };
+    DxrScene::MeshBufferPool<Entry> pool;
+    std::vector<Entry> retired;
+    CHECK(!pool.NeedsBudget(retired));
+    retired.push_back({Kind::None});
+    CHECK(!pool.NeedsBudget(retired));
+    retired.push_back({Kind::Result});
+    retired.push_back({Kind::Vertices});
+    retired.push_back({Kind::Bind});
+    CHECK(retired.size() < DxrScene::RetiredBatch::MinAsyncCount);
+    CHECK(pool.NeedsBudget(retired));
+    pool.bytes = pool.Limit;
+    CHECK(!pool.NeedsBudget(retired));
+}
+
 TEST(scene_mesh_pool_matches_private_buffer_kind_and_size_and_bounds_idle_memory)
 {
     using Kind = DxrScene::MeshBuffer;
