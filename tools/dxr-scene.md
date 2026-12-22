@@ -202,6 +202,8 @@ Keep a storefront in view and track a pedestrian walking behind the camera. Chec
 
 ## Reflected building shadows
 
+Check short screen contacts near a car and along a shaded curb during a slow pan far from the world origin. Reflection, sun and diffuse contact searches keep the biased origin relative to the camera. The diffuse queue adds the eye only after a screen miss. Compare sorted and unsorted diffuse rays and the fallback without prepared receivers.
+
 At the LOMBANK entrance near (-400, 1194, 15), look at the square pillar and pavement through the reflection in the right pane. Compare the shaded return of the pillar with the sunlit outer face. Check a slow pan until reflected paving crosses the bottom edge of the source image. Inspect the world reflection capture first. This pane may be drawn as opaque polished geometry even when the separate storefront buffer is empty.
 
 The GTA adapter reads the two exposure channels of opaque gta_default, gta_spec, gta_normal and gta_normal_spec surfaces. It combines VS constants c39.z, c40.z and c45.xy into frame weights. The optional visibility stream uses the standard RGBA upload and one packed GPU word per triangle. Only the ambient hemisphere receives this attenuation. Check that the direct sun and lamp shadows remain independent and that a zero-weight frame keeps full ambient visibility.

@@ -560,7 +560,8 @@ void GatherReflection(uint3 id, out ReflectionJob job)
     {
         RayDesc ray;
         const float bias = (qualityFlags & DisableCloseReflection) || !paint ? 0.06 : lerp(0.022,0.06,smoothstep(2.0,12.0,dist));
-        ray.Origin = eye + (relativePos + (paint && mirror ? shading : normal) * max(bias, 0.003 * dist));
+        const float3 relativeOrigin = relativePos + (paint && mirror ? shading : normal) * max(bias, 0.003 * dist);
+        ray.Origin = eye + relativeOrigin;
         ray.Direction = reflDir;
         ray.TMin = bias;
         const float savings = max(budgetPressure, (flags & FlagAdaptive) ? 0.45 : 0.0) *
@@ -578,7 +579,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
             (mainSearch || budgetPressure < 0.75))
         {
             float reach = mainSearch ? lerp(6.0,3.0,budgetPressure) : 2.0;
-            if (StaticScreenContact(ray.Origin-eye,reflDir,min(ray.TMax,reach),8u,0.1,screen))
+            if (StaticScreenContact(relativeOrigin,reflDir,min(ray.TMax,reach),8u,0.1,screen))
             {
                 mapped = secondaryColor[screen.pixel].rgb;
                 mappedHit = all(isfinite(mapped));

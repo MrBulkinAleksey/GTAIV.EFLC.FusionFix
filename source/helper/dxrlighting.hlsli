@@ -5,7 +5,7 @@ struct LightingReceiver
     uint2 pixel;
     float3 relative;
     float3 n;
-    float3 origin;
+    float3 relativeOrigin;
     float distanceToEye;
     float fade;
     uint tag;
@@ -42,7 +42,7 @@ bool LoadLightingReceiver(uint2 cell, out LightingReceiver r)
     }
     r.distanceToEye = length(r.relative);
     r.fade = LightingFade(r.distanceToEye);
-    r.origin = LightingOrigin(r.relative,r.n,r.distanceToEye);
+    r.relativeOrigin = RelativeLightingOrigin(r.relative,r.n,r.distanceToEye);
     return r.fade > 0.0;
 }
 
@@ -73,8 +73,7 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
     LightingReceiver r;
     if (!LoadLightingReceiver(id.xy,r)) return;
     const uint2 pixel = r.pixel;
-    const float3 relativePos = r.relative, n = r.n, origin = r.origin;
-    const float3 eye = EyePosition();
+    const float3 relativePos = r.relative, n = r.n, origin = EyePosition() + r.relativeOrigin;
     const float distanceToEye = r.distanceToEye;
     SunLighting result = TransmittedSunLighting(0u,0u,0u,ShadowSeed(pixel));
     const float sunCosine = saturate(dot(n, sunDirection));
@@ -94,7 +93,7 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
         if (!blocked && distanceToEye < 18.0 && sampleCosine > 0.0)
         {
             ScreenHit occluder;
-            blocked = ScreenContact(origin-eye,direction,min(maxRayDistance,1.25),occluder);
+            blocked = ScreenContact(r.relativeOrigin,direction,min(maxRayDistance,1.25),occluder);
             if (blocked) CountEvent(67);
         }
         if (!blocked && sampleCosine > 0.0)
@@ -145,7 +144,8 @@ void TraceLocalShadows(uint3 id : SV_DispatchThreadID)
     uint2 hints = uint2(LocalShadowKey(oldKeys.x,oldKeys.y,0u),LocalShadowKey(oldKeys.x,oldKeys.y,1u));
     StorefrontLighting shop;
     StorefrontEmission radiance;
-    float3 occlusion = LocalOcclusion(id.xy, r.pixel, r.relative, r.n, r.origin, shadowState, hints, shop, radiance);
+    float3 occlusion = LocalOcclusion(id.xy, r.pixel, r.relative, r.n, EyePosition() + r.relativeOrigin,
+        shadowState, hints, shop, radiance);
     if (blockerCount)
     {
         uint low = LocalShadowKeys(hints.x,hints.y);
@@ -166,8 +166,8 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
     const uint tag = r.tag;
 #endif
     const uint2 pixel = r.pixel;
-    const float3 relativePos = r.relative, n = r.n, origin = r.origin;
     const float3 eye = EyePosition();
+    const float3 relativePos = r.relative, n = r.n, origin = eye + r.relativeOrigin;
     const float distanceToEye = r.distanceToEye;
     const float fade = r.fade;
     const uint index = ReceiverIndex(id.xy);
@@ -217,7 +217,7 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
         if (screenHit) screen = LoadScreenDiffuse(id.xy * uint2(4,2));
         else solid = ShadeDiffuseHit(id.xy, tag, ray, budgetPressure > 0.0 || (flags & FlagAdaptive), hit);
 #else
-        bool screenHit = ScreenDiffuse(ray,screen);
+        bool screenHit = ScreenDiffuse(r.relativeOrigin,ray.Direction,ray.TMax,screen);
         if (!screenHit) solid = TraceDistance(ray, hit.t);
 #endif
         if (screenHit) hit.t = screen.travel;

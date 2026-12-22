@@ -3017,6 +3017,19 @@ TEST(lighting_depth_tracks_receiver_drift_in_raster_and_clip_space)
     CHECK(!FollowsCameraProjection(0.f,0.f,-1.f));
 }
 
+TEST(screen_contact_keeps_the_receiver_offset_before_world_translation)
+{
+    using DxrReflections::RelativeLightingOrigin;
+    constexpr float delta = 0x1p-14f;
+    // The two points map to one FP32 coordinate in a distant world cell.
+    constexpr float left = RelativeLightingOrigin(0.125f,1.f,1.f);
+    constexpr float right = RelativeLightingOrigin(0.125f+delta,1.f,1.f);
+    CHECK(right-left == delta);
+    CHECK(4096.f+left == 4096.f+right);
+    CHECK(RelativeLightingOrigin(0.f,-1.f,30.f) == -0.035f);
+    CHECK(RelativeLightingOrigin(0.f,1.f,80.f) == 80.f*0.001f);
+}
+
 TEST(screen_contact_rejects_object_drift_independently_of_camera_motion)
 {
     using RasterHistory::ScreenContactMatches;

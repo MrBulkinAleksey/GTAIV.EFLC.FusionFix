@@ -1321,6 +1321,14 @@ DXR_SHARED float ReceiverTolerance(float distanceToEye)
     return radius < 0.025f ? 0.025f : radius > 0.15f ? 0.15f : radius;
 }
 
+// Keep subpixel offsets near the camera until a world-space query needs
+// the eye translation. Screen contact tests consume this point directly.
+DXR_SHARED DXR_RGB RelativeLightingOrigin(DXR_RGB relative, DXR_RGB n, float distanceToEye)
+{
+    const float bias = distanceToEye * 0.001f;
+    return relative + n * (bias > 0.035f ? bias : 0.035f);
+}
+
 // Both the classifier and the history budget must follow the same
 // distance ramp as fresh lighting, including full-resolution flashes.
 DXR_SHARED float LightingFadeStart(float pressure) { return 65.0f - 30.0f * pressure; }

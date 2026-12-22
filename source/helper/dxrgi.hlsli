@@ -359,16 +359,15 @@ RWStructuredBuffer<PreparedReceiver> preparedReceivers : register(u35);
 // Share one short connection between ambient visibility and diffuse light.
 // Keep the full query for missing depth, moving sources and emissive-only
 // paths, which need an independent occluder for the light stack.
-bool ScreenDiffuse(RayDesc ray, out ScreenHit hit)
+bool ScreenDiffuse(float3 start, float3 direction, float maxDistance, out ScreenHit hit)
 {
     hit = (ScreenHit)0;
     bool gi = (flags & FlagDiffuseGI) != 0u;
     if (debugView || (gi ? (flags & FlagScreenGI) != 0u :
         !(flags & FlagAmbientOcclusion) || (flags & FlagScreenAO))) return false;
-    float3 start = ray.Origin - EyePosition();
     if (dot(start,start) > 18.0*18.0) return false;
     float reach = gi ? clamp(screenGIRayLength,1.8,3.0) : 1.8;
-    if (!StaticScreenContact(start,ray.Direction,min(ray.TMax,reach),6u,0.05,hit)) return false;
+    if (!StaticScreenContact(start,direction,min(maxDistance,reach),6u,0.05,hit)) return false;
     CountEvent(70);
     return true;
 }
@@ -417,8 +416,8 @@ bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
         inactiveTag = ReusedDiffuseTag;
         return false;
     }
-    float3 origin = LightingOrigin(relative,n,dist);
-    ray = DiffuseRay(cell,origin,n);
+    // Keep the queue camera-relative through sorting and the screen test.
+    ray = DiffuseRay(cell,RelativeLightingOrigin(relative,n,dist),n);
     if (!(qualityFlags & DisablePreparedReceivers))
     {
         PreparedReceiver receiver;
@@ -496,11 +495,12 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     else if (!live) return;
     uint2 at = cell * uint2(4,2);
     ScreenHit screen;
-    if (ScreenDiffuse(ray,screen))
+    if (ScreenDiffuse(ray.Origin,ray.Direction,ray.TMax,screen))
     {
         StoreScreenDiffuse(at,screen);
         return;
     }
+    ray.Origin += EyePosition();
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(scene,RAY_FLAG_NONE,WorldMask,ray);
     while (q.Proceed())

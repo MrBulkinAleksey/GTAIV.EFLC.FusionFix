@@ -155,11 +155,6 @@ float LightingFade(float distanceToEye)
     return 1.0 - smoothstep(LightingFadeStart(budgetPressure),LightingRange(budgetPressure),distanceToEye);
 }
 
-float3 LightingOrigin(float3 relative, float3 n, float distanceToEye)
-{
-    return EyePosition() + (relative + n * max(0.035,distanceToEye * 0.001));
-}
-
 uint SurfaceIndex(uint2 p)
 {
     return SurfaceWord(p.x,p.y,renderSize.x,(flags & FlagReflections) != 0u);

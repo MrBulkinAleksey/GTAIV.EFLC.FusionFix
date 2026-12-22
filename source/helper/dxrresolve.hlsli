@@ -24,7 +24,7 @@ float3 FlashShadow(float3 relativePos, float distanceToEye, float3 n, float3 tin
     const float3 position = EyePosition() + relativePos;
     const float fade = LightingFade(distanceToEye);
     if (fade <= 0.0) return 0.0;
-    const float3 origin = LightingOrigin(relativePos,n,distanceToEye);
+    const float3 origin = EyePosition() + RelativeLightingOrigin(relativePos,n,distanceToEye);
     float3 incident = 0.0, blocked = 0.0;
     [loop]
     while (words != 0u)
