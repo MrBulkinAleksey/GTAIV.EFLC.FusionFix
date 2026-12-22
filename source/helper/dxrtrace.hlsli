@@ -64,16 +64,16 @@ bool TryEnvironment(uint2 pixel, float3 relativePos, float3 normal, float rough,
     const float3 offset = ray.Origin - environmentOrigin.xyz;
     const float3 dir = sky ? ray.Direction : normalize(offset + ray.Direction * old.w);
     if (dir.z < 0.18 || dot(dir, ray.Direction) < 0.985) return false;
-    EnvironmentFootprint taps;
-    if (!ReadEnvironment(dir,taps)) return false;
-    const float4 depths = EnvironmentDepths(taps);
-    if (sky)
+    float2 uv;
+    float4 depths;
+    if (!EnvironmentDepths(dir,uv,depths)) return false;
+    [branch] if (sky)
     {
         if (!all(depths == -1.0)) return false;
     }
     else
     {
-        const float4 sampleValue = FilterEnvironment(taps);
+        const float4 sampleValue = environmentMap.SampleLevel(linearClamp,uv,0.0);
         if (!all(isfinite(sampleValue)) || sampleValue.w < 30.0 ||
             any(abs(depths - sampleValue.w) > 0.04 * sampleValue.w)) return false;
         const float3 hit = dir * sampleValue.w - offset;

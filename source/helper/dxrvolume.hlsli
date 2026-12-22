@@ -86,7 +86,7 @@ float4 FogAt(uint2 pixel, float distanceToEye)
     const float z = sqrt(saturate(distanceToEye / 96.0)) * float(slices);
     [branch]
     if (!(disabledOptimizations & DisableFogFilter))
-        return fogVolume.SampleLevel(fogSampler,(float3(xy,z)+0.5)/float3(160,90,33),0.0);
+        return fogVolume.SampleLevel(linearClamp,(float3(xy,z)+0.5)/float3(160,90,33),0.0);
     const uint slice = min(slices - 1u, uint(z));
     const uint2 a = uint2(xy), b = min(a + 1u, uint2(159,89));
     const float2 f = frac(xy);

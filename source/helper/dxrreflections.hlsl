@@ -249,6 +249,7 @@ ByteAddressBuffer instanceMeta : register(t6);
 ByteAddressBuffer surfaceUvs : register(t7);
 ByteAddressBuffer texturePool : register(t8);
 Texture2DArray<float4> surfaceAtlas : register(t21);
+SamplerState linearClamp : register(s0);
 SamplerState anisoSampler : register(s1);
 SamplerState linearSampler : register(s2);
 Texture2D<float4> bindlessTextures[TextureSlotCount] : register(t0, space1);
@@ -552,40 +553,20 @@ float3 ReflectionNormal(int2 pixel, float3 centre)
 }
 
 
-// All consumers use the same four samples. Keep each signed depth so
-// geometry cannot bleed into a sky lookup across a building silhouette.
-struct EnvironmentFootprint
+// Gather all four signed depths before filtering colour. Both instructions
+// use the same mip and UV, including along a roofline. A sky visibility
+// test alone never needs the colour or the filtered radial distance.
+bool EnvironmentDepths(float3 dir, out float2 uv, out float4 depths)
 {
-    float4 a, b, c, d;
-    float2 f;
-};
-
-bool ReadEnvironment(float3 dir, out EnvironmentFootprint taps)
-{
-    taps = (EnvironmentFootprint)0;
+    depths = 0.0;
     uint width, height;
     environmentMap.GetDimensions(width,height);
-    float2 uv = 0.5 + float2(dot(dir.xy,environmentBasis.xy),dot(dir.xy,environmentBasis.zw)) *
+    uv = 0.5 + float2(dot(dir.xy,environmentBasis.xy),dot(dir.xy,environmentBasis.zw)) *
         (0.5/(1.0+dir.z));
     float2 p = uv * float2(width,height) - 0.5;
     if (!all(p >= 0.0) || !all(p+1.0 < float2(width,height))) return false;
-    int2 at = int2(p);
-    taps.a = environmentMap[at];
-    taps.b = environmentMap[at+int2(1,0)];
-    taps.c = environmentMap[at+int2(0,1)];
-    taps.d = environmentMap[at+1];
-    taps.f = frac(p);
+    depths = environmentMap.GatherAlpha(linearClamp,uv);
     return true;
-}
-
-float4 EnvironmentDepths(EnvironmentFootprint taps)
-{
-    return float4(taps.a.w,taps.b.w,taps.c.w,taps.d.w);
-}
-
-float4 FilterEnvironment(EnvironmentFootprint taps)
-{
-    return lerp(lerp(taps.a,taps.b,taps.f.x),lerp(taps.c,taps.d,taps.f.x),taps.f.y);
 }
 
 // The reflected ray already resolved visibility at its origin.
@@ -593,10 +574,10 @@ bool EnvironmentSky(float3 dir, out float3 sky)
 {
     sky = 0.0;
     if ((qualityFlags & DisablePaintGlassSky) || environmentOrigin.w <= 0.0 || dir.z <= 0.0) return false;
-    EnvironmentFootprint taps;
-    if (!ReadEnvironment(dir,taps)) return false;
-    if (any(EnvironmentDepths(taps) != -1.0)) return false;
-    sky = FilterEnvironment(taps).rgb;
+    float2 uv;
+    float4 depths;
+    if (!EnvironmentDepths(dir,uv,depths) || any(depths != -1.0)) return false;
+    sky = environmentMap.SampleLevel(linearClamp,uv,0.0).rgb;
     if (!all(isfinite(sky)) || RadiancePeak(sky) <= 0.0001) return false;
     sky = max(sky,0.0);
     return true;
@@ -949,7 +930,6 @@ float3 DiffuseDirection(float3 n, float2 sampleUV)
 static const uint FlagReservoirs = 1u << 30;
 RWTexture3D<float4> fogOutput : register(u17);
 Texture3D<float4> fogVolume : register(t20);
-SamplerState fogSampler : register(s0);
 RWTexture2D<uint> reservoirs : register(u18);
 RWTexture2D<uint> oldReservoirs : register(u19);
 
