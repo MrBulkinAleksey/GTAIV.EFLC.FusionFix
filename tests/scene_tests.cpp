@@ -19,6 +19,7 @@
 #include "renderer/shadow_cascade.hpp"
 #include "renderer/frame_comparison.hpp"
 #include "renderer/frame_pacing.hpp"
+#include "renderer/gpu_profile.hpp"
 #include "renderer/display_transfer.hpp"
 #include "renderer/residency.hpp"
 #include "renderer/texture_decode.hpp"
@@ -787,6 +788,32 @@ TEST(gpu_stage_timings_require_an_ordered_written_range)
     CHECK(!OrderedGpuTimestamps(stages, 6));
     constexpr uint64_t wrap[] = {UINT64_MAX, 0};
     CHECK(!OrderedGpuTimestamps(wrap, 2));
+}
+
+TEST(gpu_profile_averages_draws_and_timestamps_from_the_same_frames)
+{
+    RS::GpuProfileBlock<2> block;
+    RS::GpuProfileFrame<2> frame;
+    constexpr RS::GpuProfileMark marks[] = {{0,true},{1,true},{1,false},{0,false}};
+    constexpr uint64_t ticks[] = {100,101,103,103,106,108};
+    frame.draws[0] = 4;
+    frame.primitives[0] = 500;
+    frame.discard = true; // delayed readback from before a remote reset
+    CHECK(!block.Add(frame,1000,ticks,marks,4));
+    frame.discard = false;
+    CHECK(!block.Add(frame,0,ticks,marks,4));
+    constexpr uint64_t backwards[] = {100,101,103,102,106,108};
+    constexpr uint64_t outside[] = {100,101,103,104,106,99};
+    CHECK(!block.Add(frame,1000,backwards,marks,4));
+    CHECK(!block.Add(frame,1000,outside,marks,4));
+    CHECK(!block.samples && !block.duration && !block.ms[0] && !block.draws[0] && !block.primitives[0]);
+    CHECK(block.Add(frame,1000,ticks,marks,4));
+    CHECK(block.samples == 1 && block.duration == 8.0 && block.ms[0] == 5.0 && block.ms[1] == 0.0);
+    CHECK(block.draws[0] == 4 && block.primitives[0] == 500);
+    block = {}; // a normal report boundary retains the next pending frame
+    frame.draws[0] = 2;
+    CHECK(block.Add(frame,2000,ticks,marks,4));
+    CHECK(block.samples == 1 && block.draws[0] == 2 && block.ms[0] == 2.5);
 }
 
 TEST(gpu_budget_window_compares_each_submission_with_its_own_target)

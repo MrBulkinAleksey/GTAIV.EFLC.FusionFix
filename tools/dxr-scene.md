@@ -827,6 +827,8 @@ If the debug server still responds but frames have stopped, request a short CPU 
 
 ## Comparing DXR costs on one build
 
+For the D3D9 profiler, request a fresh block through port 5051 after each settings change. The 120 accepted GPU frames now supply the draw and primitive counts as well. A request or live reload drops outstanding queries from the previous settings. Consecutive reports without a reset retain pending frames. Compare a static view against a busy pan and check that stale markers cannot inflate the reported frame time.
+
 Use normal gameplay rendering. Keep the camera, resolution, graphics settings, traffic and weather as similar as possible. Let pipelines and histories warm up. In `[DEBUG]`, change `RayTracingPerfDisable` and reload with **Ctrl+Shift+F10**. Each active bit disables a path. Add the values to combine them. The default is 0. Use 27 to disable the first four paths, 2016 for the second batch, 6144 for the third batch, 57344 for the fourth batch, 458752 for the fifth batch, 3670016 for the sixth batch, 29360128 for the seventh batch, 234881024 for the eighth batch, 805306368 for the ninth batch, 1073741824 for texture slot reuse or 2147483647 for all selectable paths. These masks retain the common shader refactoring. Both runs share the same metadata layout and SSR fix.
 
 | Value | Path disabled | Check in UpscalerHelper.log |

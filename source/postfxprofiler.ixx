@@ -8,6 +8,7 @@ module;
 #include <unordered_map>
 #include <vector>
 #include "FusionLog.hpp"
+#include "renderer/gpu_profile.hpp"
 
 export module postfxprofiler;
 
@@ -152,23 +153,17 @@ namespace PostFxProfiler
         IDirect3DQuery9* stop = nullptr;
         // Made as they are first needed, and kept for the frames after
         IDirect3DQuery9* stamps[kProfilerStamps] = {};
-        struct { int section; bool begin; } marks[kProfilerStamps] = {};
+        RenderScene::GpuProfileMark marks[kProfilerStamps] = {};
+        RenderScene::GpuProfileFrame<kProfAll> counters;
         int count = 0;
         bool issued = false;
     };
     static ProfilerFrame profilerFrames[kProfilerFrames];
     static int nProfilerFrame = -1;
-    static double profilerSums[kProfAll] = {};
+    static RenderScene::GpuProfileBlock<kProfAll> block;
     static std::string profilerTargetNames[kProfilerTargets] = { "no target locked (the screen)" };
     static int nProfilerTargets = 1;
     static std::unordered_map<const void*, int> profilerTargetIds; // the game's targets by address
-    static double profilerFrameSum = 0.0;
-    static int nProfilerSamples = 0;
-    // The device draws of each section, counted on the render thread as they are made (RenderSkip's draw observer)
-    // into the innermost section open: FusionFix's own as they nest, else the game's target. Counted over their own
-    // frames, nDrawFrames of them, which are not quite the block's (its timestamps come back kProfilerFrames late).
-    static double drawSums[kProfAll] = {}, primitiveSums[kProfAll] = {};
-    static int nDrawFrames = 0;
     static std::vector<int> ownSectionStack;
 
     // Whether the profiler ran last frame: PostFxProfiler is a live setting, Ctrl+Shift+F10 turns it on
@@ -205,6 +200,7 @@ namespace PostFxProfiler
         for (auto& f : profilerFrames)
             ReleaseProfilerFrame(f);
         nProfilerFrame = -1;
+        block = {};
     }
 
     static bool CreateProfilerFrame(IDirect3DDevice9* pDevice, ProfilerFrame& f)
@@ -231,143 +227,120 @@ namespace PostFxProfiler
         return sum;
     }
 
-    static void AddProfilerSection(std::vector<ProfilerRow>& rows, int section, int depth, double n, double drawFrames)
+    static void AddProfilerSection(std::vector<ProfilerRow>& rows, int section, int depth, double n)
     {
-        rows.push_back({ kProfilerSectionInfo[section].name, depth, profilerSums[section] / n,
-                         InclusiveSum(drawSums, section) / drawFrames, InclusiveSum(primitiveSums, section) / drawFrames });
+        rows.push_back({ kProfilerSectionInfo[section].name, depth, block.ms[section] / n,
+                         InclusiveSum(block.draws, section) / n, InclusiveSum(block.primitives, section) / n });
         double children = 0.0;
         bool any = false;
         for (int i = 0; i < kProfSections; ++i)
         {
-            if (kProfilerSectionInfo[i].parent != section || profilerSums[i] <= 0.0)
+            if (kProfilerSectionInfo[i].parent != section || block.ms[i] <= 0.0)
                 continue;
-            AddProfilerSection(rows, i, depth + 1, n, drawFrames);
-            children += profilerSums[i];
+            AddProfilerSection(rows, i, depth + 1, n);
+            children += block.ms[i];
             any = true;
         }
         if (any)
-            rows.push_back({ "other", depth + 1, (std::max)(profilerSums[section] - children, 0.0) / n,
-                             drawSums[section] / drawFrames, primitiveSums[section] / drawFrames });
+            rows.push_back({ "other", depth + 1, (std::max)(block.ms[section] - children, 0.0) / n,
+                             block.draws[section] / n, block.primitives[section] / n });
     }
 
     static void WriteProfilerBlock()
     {
         {
             std::vector<ProfilerRow> rows;
-            const double n = double(nProfilerSamples);
-            const double drawFrames = double((std::max)(nDrawFrames, 1));
+            const double n = double(block.samples);
             double allDraws = 0.0, allPrimitives = 0.0, gameDraws = 0.0, gamePrimitives = 0.0;
             for (int i = 0; i < kProfAll; ++i)
             {
-                allDraws += drawSums[i];
-                allPrimitives += primitiveSums[i];
+                allDraws += block.draws[i];
+                allPrimitives += block.primitives[i];
                 if (i >= kProfSections)
                 {
-                    gameDraws += drawSums[i];
-                    gamePrimitives += primitiveSums[i];
+                    gameDraws += block.draws[i];
+                    gamePrimitives += block.primitives[i];
                 }
             }
-            rows.push_back({ "frame", -1, profilerFrameSum / n, allDraws / drawFrames, allPrimitives / drawFrames });
+            rows.push_back({ "frame", -1, block.duration / n, allDraws / n, allPrimitives / n });
             double sections = 0.0;
             for (int i = 0; i < kProfSections; ++i)
             {
-                if (kProfilerSectionInfo[i].parent >= 0 || profilerSums[i] <= 0.0)
+                if (kProfilerSectionInfo[i].parent >= 0 || block.ms[i] <= 0.0)
                     continue;
-                AddProfilerSection(rows, i, 0, n, drawFrames);
-                sections += profilerSums[i];
+                AddProfilerSection(rows, i, 0, n);
+                sections += block.ms[i];
             }
-            const double game = (std::max)(profilerFrameSum - sections, 0.0);
-            rows.push_back({ "the game's other passes", 0, game / n, gameDraws / drawFrames, gamePrimitives / drawFrames });
+            const double game = (std::max)(block.duration - sections, 0.0);
+            rows.push_back({ "the game's other passes", 0, game / n, gameDraws / n, gamePrimitives / n });
             // By the target the game drew into, the most expensive first; what is left over is time no target
             // accounts for, such as the GPU waiting on the game.
             int order[kProfilerTargets];
             for (int i = 0; i < nProfilerTargets; ++i)
                 order[i] = i;
             std::sort(order, order + nProfilerTargets,
-                      [](int a, int b) { return profilerSums[kProfSections + a] > profilerSums[kProfSections + b]; });
+                      [](int a, int b) { return block.ms[kProfSections + a] > block.ms[kProfSections + b]; });
             double targets = 0.0;
             for (int i = 0; i < nProfilerTargets; ++i)
             {
-                const double t = profilerSums[kProfSections + order[i]];
+                const double t = block.ms[kProfSections + order[i]];
                 if (t / n < 0.005)
                     continue;
-                rows.push_back({ profilerTargetNames[order[i]], 1, t / n, drawSums[kProfSections + order[i]] / drawFrames,
-                                 primitiveSums[kProfSections + order[i]] / drawFrames });
+                rows.push_back({ profilerTargetNames[order[i]], 1, t / n, block.draws[kProfSections + order[i]] / n,
+                                 block.primitives[kProfSections + order[i]] / n });
                 targets += t;
             }
             if (targets > 0.0)
                 rows.push_back({ "other", 1, (std::max)(game - targets, 0.0) / n });
 
             FusionLog::Block log("PostFx", "Profiler");
-            log.Printf("GPU milliseconds per frame, averaged over %d frames; device draws and primitives a frame\n", nProfilerSamples);
+            log.Printf("GPU milliseconds per frame, averaged over %d frames; device draws and primitives a frame\n", block.samples);
             for (const auto& row : rows)
                 log.Printf("%*s%-*s %6.2f %7.0f %9.0f\n", 2 + row.depth * 2, "", 34 - row.depth * 2, row.name.c_str(), row.ms,
                            row.draws, row.primitives);
             std::lock_guard lock(lastBlockMutex);
             lastBlockRows = std::move(rows);
-            nLastBlockFrames = nProfilerSamples;
+            nLastBlockFrames = block.samples;
             ++nBlocksWritten;
         }
-        ResetProfilerSums();
+        // A normal report boundary keeps the next block's pending frames.
+        block = {};
     }
 
-    // Adds a frame whose queries were issued kProfilerFrames frames ago, if the GPU has them.
-    static void ReadProfilerFrame(ProfilerFrame& f)
+    static void ReadProfilerFrame(const ProfilerFrame& f)
     {
+        if (f.counters.discard) return;
         BOOL disjoint = TRUE;
-        UINT64 freq = 0, start = 0, stop = 0;
+        UINT64 freq = 0, ticks[kProfilerStamps+2];
         if (f.disjoint->GetData(&disjoint, sizeof(disjoint), 0) != S_OK || disjoint ||
             f.freq->GetData(&freq, sizeof(freq), 0) != S_OK || !freq ||
-            f.start->GetData(&start, sizeof(start), 0) != S_OK || f.stop->GetData(&stop, sizeof(stop), 0) != S_OK)
+            f.stop->GetData(&ticks[f.count+1], sizeof(UINT64), 0) != S_OK ||
+            f.start->GetData(&ticks[0], sizeof(UINT64), 0) != S_OK)
             return;
-        double ms[kProfAll] = {};
-        UINT64 open[kProfAll] = {};
-        bool opened[kProfAll] = {};
         for (int i = 0; i < f.count; ++i)
-        {
-            UINT64 t = 0;
-            if (f.stamps[i]->GetData(&t, sizeof(t), 0) != S_OK)
+            if (f.stamps[i]->GetData(&ticks[i+1], sizeof(UINT64), 0) != S_OK)
                 return;
-            const int section = f.marks[i].section;
-            if (f.marks[i].begin)
-            {
-                open[section] = t;
-                opened[section] = true;
-            }
-            else if (opened[section] && t >= open[section])
-            {
-                ms[section] += double(t - open[section]) * 1000.0 / double(freq);
-                opened[section] = false;
-            }
-        }
-        for (int i = 0; i < kProfAll; ++i)
-            profilerSums[i] += ms[i];
-        profilerFrameSum += double(stop - start) * 1000.0 / double(freq);
-        if (++nProfilerSamples >= kProfilerAverage)
+        if (block.Add(f.counters,freq,ticks,f.marks,f.count) && block.samples >= kProfilerAverage)
             WriteProfilerBlock();
     }
 
-    // Starts the averages over, as the profiler is turned on and as the ini is read again in game, so a
-    // block holds no frames from before.
+    // A settings reload or remote request starts at the next complete
+    // frame. Still close the active disjoint query at the normal boundary.
     export void ResetProfilerSums()
     {
-        std::fill(std::begin(profilerSums), std::end(profilerSums), 0.0);
-        profilerFrameSum = 0.0;
-        nProfilerSamples = 0;
-        std::fill(std::begin(drawSums), std::end(drawSums), 0.0);
-        std::fill(std::begin(primitiveSums), std::end(primitiveSums), 0.0);
-        nDrawFrames = 0;
+        block = {};
+        for (auto& f : profilerFrames) f.counters.discard = true;
     }
 
     static void CountDraw(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT primitives)
     {
-        if (!bProfilerRunning)
-            return;
+        if (!bProfilerRunning || nProfilerFrame < 0) return;
+        auto& f = profilerFrames[nProfilerFrame];
+        if (!f.issued || f.counters.discard) return;
         const int section = ownSectionStack.empty() ? nProfilerOpenTarget : ownSectionStack.back();
-        if (section < 0)
-            return;
-        drawSums[section] += 1.0;
-        primitiveSums[section] += double(primitives);
+        if (section < 0 || section >= kProfAll) return;
+        ++f.counters.draws[section];
+        f.counters.primitives[section] += primitives;
     }
 
     // Once a frame, as post processing begins: closes this frame's queries and opens the next.
@@ -422,7 +395,6 @@ namespace PostFxProfiler
             DrawCapture::AddObserver(&CountDraw);
             counting = true;
         }
-        ++nDrawFrames;
         ownSectionStack.clear();
         // The target section open at the frame's end is closed in this frame and opened again in the next.
         const int target = nProfilerOpenTarget;
@@ -433,9 +405,9 @@ namespace PostFxProfiler
         if (nProfilerFrame >= 0 && profilerFrames[nProfilerFrame].issued)
         {
             auto& cur = profilerFrames[nProfilerFrame];
-            cur.stop->Issue(D3DISSUE_END);
-            cur.freq->Issue(D3DISSUE_END);
-            cur.disjoint->Issue(D3DISSUE_END);
+            if (!cur.counters.discard && (FAILED(cur.stop->Issue(D3DISSUE_END)) ||
+                FAILED(cur.freq->Issue(D3DISSUE_END)))) cur.counters.discard = true;
+            if (FAILED(cur.disjoint->Issue(D3DISSUE_END))) cur.counters.discard = true;
         }
         nProfilerFrame = (nProfilerFrame + 1) % kProfilerFrames;
         auto& f = profilerFrames[nProfilerFrame];
@@ -451,9 +423,9 @@ namespace PostFxProfiler
             return;
         }
         f.count = 0;
-        f.disjoint->Issue(D3DISSUE_BEGIN);
-        f.start->Issue(D3DISSUE_END);
-        f.issued = true;
+        f.counters = {};
+        f.issued = SUCCEEDED(f.disjoint->Issue(D3DISSUE_BEGIN));
+        if (f.issued && FAILED(f.start->Issue(D3DISSUE_END))) f.counters.discard = true;
         SwitchProfilerTarget(pDevice);
     }
 
@@ -462,12 +434,15 @@ namespace PostFxProfiler
         if (!bEnabled || !pDevice || nProfilerFrame < 0 || section < 0)
             return;
         auto& f = profilerFrames[nProfilerFrame];
-        if (!f.issued || f.count >= kProfilerStamps)
+        if (!f.issued || f.counters.discard || f.count >= kProfilerStamps)
             return;
         auto& q = f.stamps[f.count];
-        if (!q && FAILED(pDevice->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &q)))
+        if ((!q && FAILED(pDevice->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &q))) ||
+            !q || FAILED(q->Issue(D3DISSUE_END)))
+        {
+            f.counters.discard = true;
             return;
-        q->Issue(D3DISSUE_END);
+        }
         f.marks[f.count++] = { section, begin };
     }
 
