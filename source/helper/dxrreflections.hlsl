@@ -226,7 +226,6 @@ static const uint FlagHasDiffuse = 32768u;
 static const uint LightFlagVehicle = 4u;
 static const uint LightFlagFixedSource = 512u;
 static const uint LightFlagOccludeFill = 1024u;
-static const uint LightFlagAsymmetricBeam = 4096u;
 static const uint LightFlagDxrContact = 256u;
 #include "dxrinstance.hlsli"
 #include "dxrflags.hlsli"

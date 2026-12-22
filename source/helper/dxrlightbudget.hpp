@@ -379,7 +379,11 @@ namespace DxrReflections
                 for (unsigned j = first; j < end; ++j)
                 {
                     const auto& l = lights[ids[j]];
-                    const float fogBound = 1.f + RenderScene::LightFlags::VolumeGain(l.Flags);
+                    // The two projected lobes overlap. Each exponential and
+                    // the cutoff are at most one, but their blend can exceed one.
+                    constexpr auto beam = LightFlagSpot | LightFlagAsymmetricBeam;
+                    float fogBound = 1.f + RenderScene::LightFlags::VolumeGain(l.Flags);
+                    if ((l.Flags & beam) == beam) fogBound *= BeamWeight(1.f,2.f);
                     for (float channel : l.Color)
                         box.power = (std::max)(box.power,channel * fogBound);
                     box.inverseRadius = (std::min)(box.inverseRadius,std::abs(l.InverseRadius));

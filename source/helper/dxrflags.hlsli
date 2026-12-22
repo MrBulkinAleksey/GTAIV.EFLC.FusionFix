@@ -1132,6 +1132,12 @@ static DXR_SHARED const DXR_UINT LightFlagEmergency = 16u;
 static DXR_SHARED const DXR_UINT LightFlagWindow = 32u;
 static DXR_SHARED const DXR_UINT LightFlagOutdoorFill = 128u;
 static DXR_SHARED const DXR_UINT LightFlagWrappedFill = 2048u;
+static DXR_SHARED const DXR_UINT LightFlagAsymmetricBeam = 4096u;
+
+DXR_SHARED float BeamWeight(float cutoff, float lobeSum)
+{
+    return 1.f + 0.75f * (cutoff * (0.72f + 0.28f * lobeSum) - 1.f);
+}
 
 DXR_SHARED bool UsesSpotCone(DXR_UINT kind, float fillSlope)
 {

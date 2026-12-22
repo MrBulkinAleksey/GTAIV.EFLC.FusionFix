@@ -528,9 +528,9 @@ float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float atten
             float lx = dot(-dir, right);
             float ly = dot(-dir, up);
             float cutoff = smoothstep(0.14 + max(0.0, lx) * 0.18, -0.02, ly);
-            float lobes = 0.72 + 0.28 * (exp(-18.0 * ((lx - 0.12) * (lx - 0.12) + (ly + 0.05) * (ly + 0.05))) +
-                                         exp(-18.0 * ((lx + 0.12) * (lx + 0.12) + (ly + 0.05) * (ly + 0.05))));
-            spot *= lerp(1.0, cutoff * lobes, 0.75);
+            float lobeSum = exp(-18.0 * ((lx - 0.12) * (lx - 0.12) + (ly + 0.05) * (ly + 0.05))) +
+                            exp(-18.0 * ((lx + 0.12) * (lx + 0.12) + (ly + 0.05) * (ly + 0.05)));
+            spot *= BeamWeight(cutoff,lobeSum);
         }
     }
 

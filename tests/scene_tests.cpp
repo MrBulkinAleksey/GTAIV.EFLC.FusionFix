@@ -6621,6 +6621,21 @@ TEST(scene_light_tree_reduces_the_same_power_and_reach_as_a_full_scan)
         for (auto& channel : lamp.Color) channel = 0.f;
     tree.Build(lamps,64,masks);
     CHECK(tree.dense[7] == 0u && tree.nodes[1].power == 0.f);
+
+    // At lx=0, ly=-0.05 both lobes contribute with an open cutoff.
+    // A competing light just above unit power must not prune this beam.
+    static_assert(DxrReflections::LightFlagAsymmetricBeam == F::AsymmetricBeam);
+    auto& beam = lamps[0];
+    beam.Flags = F::Spot | F::AsymmetricBeam | F::Volume(0.5f,1.f);
+    beam.Direction[0] = 1.f;
+    beam.Color[0] = 1.f;
+    const float peak = DxrReflections::BeamWeight(1.f,2.f * std::exp(-18.f * 0.12f * 0.12f));
+    CHECK(peak > 1.1f);
+    tree.Build(lamps,64,masks);
+    for (unsigned leaf = 0; leaf < 64; ++leaf)
+        if (tree.ids[leaf] == 0u)
+            for (unsigned node = 64 + leaf; node; node /= 2)
+                CHECK(tree.nodes[node].power >= peak * (1.f + F::VolumeGain(beam.Flags)));
 }
 
 TEST(scene_light_grid_tracks_membership_separately_from_radiance)
