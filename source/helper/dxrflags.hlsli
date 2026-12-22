@@ -313,9 +313,17 @@ DXR_SHARED float NearWorldWeight(float travel)
     return FadeAtLimit(travel,4.f,8.f);
 }
 
-DXR_SHARED float ReflectedWorldCacheWeight(float travel, float facing)
+DXR_SHARED float ReflectedWorldCacheWeight(float travel, float facing, bool world = true)
 {
-    return facing <= 0.f ? 0.f : 1.f - NearWorldWeight(travel);
+    if (!(facing > 0.f)) return 0.f;
+    return world ? 1.f - NearWorldWeight(travel) : 1.f;
+}
+
+// An untagged static wall can still hide the opposite face from the
+// camera. Its lighting model stays independent of the world HDR clamp.
+DXR_SHARED bool ReflectedBuilding(bool world, bool building, bool moving, bool foliage, bool customPbr)
+{
+    return (world || building) && !moving && !foliage && !customPbr;
 }
 
 // Only the reflecting pane needs to be vertical. The reflected surface

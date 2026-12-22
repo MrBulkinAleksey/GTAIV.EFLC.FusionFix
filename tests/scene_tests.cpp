@@ -3151,7 +3151,19 @@ TEST(reflected_world_recognizes_static_masonry_and_pavement_without_vertex_visib
 
 TEST(reflected_world_rejects_borrowed_shadows_on_hidden_and_nearby_faces)
 {
+    using DxrReflections::ReflectedBuilding;
+    // A generic wall still needs a face check without a world material tag.
+    CHECK(!DxrScene::WorldReflectionSurface(0u,true,false,false));
+    CHECK(ReflectedBuilding(false,true,false,false,false));
+    CHECK(ReflectedBuilding(true,false,false,false,false));
+    CHECK(!ReflectedBuilding(false,false,false,false,false));
+    CHECK(!ReflectedBuilding(false,true,true,false,false));
+    CHECK(!ReflectedBuilding(false,true,false,true,false));
+    CHECK(!ReflectedBuilding(false,true,false,false,true));
     using DxrReflections::ReflectedWorldCacheWeight;
+    CHECK(ReflectedWorldCacheWeight(2.f,1.f,false) == 1.f);
+    CHECK(ReflectedWorldCacheWeight(2.f,-1.f,false) == 0.f);
+    CHECK(ReflectedWorldCacheWeight(12.f,0.f,false) == 0.f);
     CHECK(ReflectedWorldCacheWeight(40.f,-1.f) == 0.f);
     CHECK(ReflectedWorldCacheWeight(20.f,0.f) == 0.f);
     CHECK(ReflectedWorldCacheWeight(4.f,1.f) == 0.f);
