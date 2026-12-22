@@ -3080,6 +3080,14 @@ TEST(polished_vertical_reflections_light_nearby_floor_independently_of_camera_oc
     using DxrReflections::FloorScreenWeight;
     const float pane = FloorLightingStrength(-0.01f,31.f / 255.f);
     CHECK(pane == 1.f);
+    // Both sides of a vertical storefront with default glass roughness.
+    for (float normalZ : {-0.1f,0.1f})
+    {
+        const float storefront = FloorLightingStrength(normalZ,0.12f);
+        CHECK(storefront == pane);
+        CHECK(FloorScreenWeight(storefront,3.f,1.f) == 0.f);
+        CHECK(FloorScreenWeight(storefront,3.f,0.f) == 1.f);
+    }
     CHECK(FloorScreenWeight(pane,1.5f,1.f) == 0.f);
     CHECK(FloorScreenWeight(pane,4.f,0.9f) == 0.f);
     CHECK(FloorScreenWeight(pane,6.f,1.f) == 0.5f);

@@ -869,7 +869,11 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, uint2 size, out 
         if (!debugView || debugView == 6u)
         {
             const float3 hitPos = reflected.Origin + reflected.Direction * hit.t + hit.paneOffset;
-            light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06, true, confidence, 1.0, true);
+            // A transparent pane sees the same pavement as a polished
+            // facade. Keep camera occluders out of both floor estimates.
+            const float floorStrength = FloorLightingStrength(normal.z,glassRoughness);
+            light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06,
+                true, confidence, 1.0, true, floorStrength);
         }
         else light = InspectHit(hit, light);
     }
