@@ -1527,11 +1527,7 @@ namespace
             for (float value : row)
                 if (!std::isfinite(value))
                     return false;
-        const auto& a = placement.rows[0];
-        const auto& b = placement.rows[1];
-        const auto& c = placement.rows[2];
-        const float determinant = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
-        return std::isfinite(determinant) && std::abs(determinant) > 1e-8f;
+        return RenderScene::UsableBasis(placement.rows[0],placement.rows[1],placement.rows[2]);
     }
 
     // CPlaceable: position +0x10, heading +0x1c, optional matrix pointer +0x20. RAGE stores axes in rows.

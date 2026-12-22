@@ -3583,12 +3583,8 @@ namespace DxrScene
                 else
                 {
                     // DXR evaluates triangle facing in object space, even with a mirrored instance transform.
-                    const auto& a = instance.Transform[0];
-                    const auto& b = instance.Transform[1];
-                    const auto& c = instance.Transform[2];
-                    const float determinant = a[0] * (b[1] * c[2] - b[2] * c[1]) -
-                        a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
-                    if (determinant < 0.0f)
+                    const auto& rows = instance.Transform;
+                    if (RenderScene::BasisDeterminant(rows[0],rows[1],rows[2]) < 0.0f)
                         desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_FRONT_COUNTERCLOCKWISE;
                 }
                 // A producer can reuse an opaque BLAS for a thin sheet. The

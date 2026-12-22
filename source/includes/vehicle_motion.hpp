@@ -1,5 +1,6 @@
 #pragma once
 
+#include "renderer/acceleration.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -117,6 +118,18 @@ namespace GtaIV
         {
             for (float value : data)
                 if (!std::isfinite(value)) return false;
+            // A collapsed wheel can keep c67 at the hub. Matching it by
+            // position would pull the entire tyre to that point on replay.
+            return RenderScene::UsableBasis(data,data + 4,data + 8);
+        }
+
+        // All vertices map to c67 even with tyre deformation enabled.
+        // A flat or corrupt matrix can still cover pixels and is different.
+        bool CollapsedToPoint() const
+        {
+            for (int row = 0; row < 3; ++row)
+                for (int axis = 0; axis < 3; ++axis)
+                    if (data[4*row + axis] != 0.f) return false;
             return true;
         }
 

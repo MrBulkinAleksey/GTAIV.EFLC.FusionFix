@@ -1172,26 +1172,27 @@ public:
 
     // Read only rigid vehicle draws. A wheel uses its own transform
     // before WVP, so the body's world matrix cannot identify its pose.
-    static bool ReadWheel(IDirect3DDevice9* device, DrawRecord& draw)
+    enum class WheelRead { Ready, Hidden, Failed };
+    static WheelRead ReadWheel(IDirect3DDevice9* device, DrawRecord& draw)
     {
         IDirect3DVertexShader9* shader = nullptr;
-        if (FAILED(device->GetVertexShader(&shader)) || !shader) return false;
+        if (FAILED(device->GetVertexShader(&shader)) || !shader) return WheelRead::Failed;
         const auto id = DrawCapture::ShaderNumber(shader, false);
         shader->Release();
-        if (!GtaIV::RigidTireShader(id)) return true;
+        if (!GtaIV::RigidTireShader(id)) return WheelRead::Ready;
 
         BOOL deform = FALSE;
         GtaIV::WheelPose pose;
         if (!VelocityWheelVS || (id == 2762 && FAILED(device->GetVertexShaderConstantB(9, &deform, 1))) ||
             FAILED(device->GetVertexShaderConstantF(64, pose.data, deform ? 6 : 4)) ||
-            FAILED(device->GetVertexShaderConstantF(8, pose.data + 24, 4))) return false;
+            FAILED(device->GetVertexShaderConstantF(8, pose.data + 24, 4))) return WheelRead::Failed;
         const auto& jitter = TemporalAA::CurrentCamera.JitterNdc;
         pose.FinishCapture(jitter[0], jitter[1], deform != FALSE);
-        if (!pose.Valid()) return false;
+        if (!pose.Valid()) return pose.CollapsedToPoint() ? WheelRead::Hidden : WheelRead::Failed;
         if (WheelsCurrent.empty() || !pose.SameUpload(WheelsCurrent.back()))
             WheelsCurrent.push_back(pose);
         draw.Wheel = static_cast<int32_t>(WheelsCurrent.size() - 1);
-        return true;
+        return WheelRead::Ready;
     }
 
     static void CaptureDraw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT baseVertex, UINT minIndex, UINT numVertices, UINT startIndex, UINT primitiveCount)
@@ -1220,13 +1221,17 @@ public:
         const auto& declInfo = GetDeclInfo(decl);
         const UINT slot = declInfo.PositionStream;
         DrawRecord draw;
-        if (!declInfo.Streams || declInfo.Streams > MaxStreams || declInfo.PositionType == D3DDECLTYPE_UNUSED ||
-            FAILED(device->GetStreamSource(slot, &positionBuffer, &positionOffset, &positionStride)) || !positionBuffer ||
-            FAILED(device->GetVertexShaderConstantF(0, draw.World, 4)) ||
-            (declInfo.Skinned && !ReadBonePalette(device, draw.Bones)) ||
-            (bCapturing && scope.vehicle && !declInfo.Skinned && !ReadWheel(device, draw)))
+        const bool readable = declInfo.Streams && declInfo.Streams <= MaxStreams && declInfo.PositionType != D3DDECLTYPE_UNUSED &&
+            SUCCEEDED(device->GetStreamSource(slot, &positionBuffer, &positionOffset, &positionStride)) && positionBuffer &&
+            SUCCEEDED(device->GetVertexShaderConstantF(0, draw.World, 4)) &&
+            (!declInfo.Skinned || ReadBonePalette(device, draw.Bones));
+        const auto wheel = readable && bCapturing && scope.vehicle && !declInfo.Skinned ?
+            ReadWheel(device,draw) : WheelRead::Ready;
+        if (!readable || wheel != WheelRead::Ready)
         {
-            if (bCapturing) PartialMotion = true;
+            // A fully collapsed wheel contributes no pixels. Dropping it
+            // must not disable moving-shadow tracking for the entire frame.
+            if (bCapturing && wheel != WheelRead::Hidden) PartialMotion = true;
             decl->Release();
             indices->Release();
             SAFE_RELEASE(positionBuffer);

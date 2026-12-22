@@ -255,6 +255,25 @@ TEST(rigid_tire_motion_tracks_spin_suspension_and_deformation_independently_of_j
     CHECK(!next.Valid());
 }
 
+TEST(wheel_history_rejects_collapsed_axes_at_a_stationary_hub_but_keeps_mirrored_wheels)
+{
+    GtaIV::WheelPose pose;
+    pose.data[12] = 0.75f;
+    pose.data[13] = -1.5f;
+    CHECK(!pose.Valid() && pose.CollapsedToPoint());
+    pose.data[0] = -1.f;
+    pose.data[5] = pose.data[10] = 1.f;
+    CHECK(pose.Valid() && !pose.CollapsedToPoint());
+    CHECK(RS::BasisDeterminant(pose.data,pose.data+4,pose.data+8) == -1.f);
+    pose.data[10] = 0.f;
+    pose.data[9] = 1.f;
+    CHECK(!pose.Valid() && !pose.CollapsedToPoint());
+    pose.data[10] = 1.e-10f;
+    CHECK(!pose.Valid());
+    pose.data[0] = pose.data[5] = pose.data[10] = 1.e20f;
+    CHECK(!pose.Valid());
+}
+
 TEST(wheel_upload_ignores_transform_padding_and_keeps_each_raster_endpoint)
 {
     GtaIV::WheelPose tire;

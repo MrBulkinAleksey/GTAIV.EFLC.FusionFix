@@ -5,6 +5,20 @@
 
 namespace RenderScene
 {
+    // Both row- and column-vector transforms have the same determinant.
+    // Ignore translation and the fourth component of padded shader rows.
+    constexpr float BasisDeterminant(const float* a, const float* b, const float* c)
+    {
+        return a[0] * (b[1] * c[2] - b[2] * c[1]) -
+            a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+    }
+
+    inline bool UsableBasis(const float* a, const float* b, const float* c)
+    {
+        const float determinant = BasisDeterminant(a,b,c);
+        return std::isfinite(determinant) && std::abs(determinant) > 1e-8f;
+    }
+
     // The existing wire bits share storage with other quality switches.
     // Keep host-facing build choices independent of that packed layout.
     struct AccelerationOptions
