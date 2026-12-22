@@ -1843,70 +1843,55 @@ public:
     // can still reuse a row after the texture fills up.
     static inline IDirect3DSurface9* BoneUpload = nullptr;
 
-    // Reserve all original rows first. A tyre may share its palette with
-    // the body, or split into different current poses after the last frame.
-    // Only the tyre may point at an adjusted copy in spare atlas space.
-    static void UploadTirePalettes(const D3DLOCKED_RECT& locked, int32_t& rows)
-    {
-        int32_t previous = -1, current = -1, adjusted = -1;
-        for (auto& capture : Captures.draws)
-        {
-            if (!capture.SkinnedTire || capture.BoneRow < 0) continue;
-            if (previous != capture.PrevBones || current != capture.Bones)
-            {
-                if (rows >= BoneRows) continue;
-                previous = capture.PrevBones;
-                current = capture.Bones;
-                adjusted = -1;
-                float replay[BoneFloats];
-                std::memcpy(replay, &BonesPrevious[previous], sizeof(replay));
-                if (GtaIV::StabilizeTirePalette(replay, &BonesCurrent[current]))
-                {
-                    adjusted = rows++;
-                    std::memcpy(static_cast<uint8_t*>(locked.pBits) + adjusted * locked.Pitch, replay, sizeof(replay));
-                }
-            }
-            if (adjusted >= 0)
-            {
-                capture.BoneRow = adjusted;
-                capture.AdjustedTirePalette = true;
-            }
-        }
-    }
-
     static bool UploadPreviousBones(IDirect3DDevice9* device, PoseSampler& sampler, bool stabilizeTires)
     {
         if (!bVertexTextureSupported || BonesPrevious.empty())
             return false;
 
-        static std::vector<int32_t> rowByPose;
-        rowByPose.assign(BonesPrevious.size() / BoneFloats, -1);
-        int32_t rows = 0;
+        static std::vector<GtaIV::MotionPaletteRows> rowByPose;
+        rowByPose.assign(BonesPrevious.size() / BoneFloats, GtaIV::MotionPaletteRows{});
+        if (!BoneRT.Ensure(device, BoneTexels, BoneRows, D3DFMT_A32B32G32R32F)) return false;
+        if (!BoneUpload && FAILED(device->CreateOffscreenPlainSurface(BoneTexels, BoneRows,
+            D3DFMT_A32B32G32R32F, D3DPOOL_SYSTEMMEM, &BoneUpload, nullptr))) return false;
         D3DLOCKED_RECT locked{};
+        if (!BoneUpload || FAILED(BoneUpload->LockRect(&locked, nullptr, 0))) return false;
+        const auto writeRow = [&](int32_t row, const float* data) {
+            std::memcpy(static_cast<uint8_t*>(locked.pBits) + row * locked.Pitch, data, BoneFloats * sizeof(float));
+        };
+
+        const bool adjust = stabilizeTires && Captures.tirePalettes;
+        int32_t rows = 0;
         for (auto& capture : Captures.draws)
         {
             if (capture.PrevBones < 0) continue;
-            auto& row = rowByPose[capture.PrevBones / BoneFloats];
-            if (row < 0)
-            {
-                if (rows >= BoneRows) continue;
-                if (!rows)
-                {
-                    if (!BoneRT.Ensure(device, BoneTexels, BoneRows, D3DFMT_A32B32G32R32F)) return false;
-                    if (!BoneUpload && FAILED(device->CreateOffscreenPlainSurface(BoneTexels, BoneRows,
-                        D3DFMT_A32B32G32R32F, D3DPOOL_SYSTEMMEM, &BoneUpload, nullptr)))
-                        return false;
-                    if (!BoneUpload || FAILED(BoneUpload->LockRect(&locked, nullptr, 0))) return false;
-                }
-                row = rows++;
-                std::memcpy(static_cast<uint8_t*>(locked.pBits) + row * locked.Pitch,
-                    &BonesPrevious[capture.PrevBones], BoneFloats * sizeof(float));
-            }
-            capture.BoneRow = row;
+            auto& palette = rowByPose[capture.PrevBones / BoneFloats];
+            const int32_t current = adjust && capture.SkinnedTire ? capture.Bones : -1;
+            if (palette.Reserve(current, rows, BoneRows))
+                writeRow(palette.Base(), &BonesPrevious[capture.PrevBones]);
+            capture.BoneRow = palette.Base();
         }
-        if (rows && stabilizeTires && Captures.tirePalettes) UploadTirePalettes(locked, rows);
-        if (!rows || FAILED(BoneUpload->UnlockRect()))
-            return false;
+        if (adjust)
+        {
+            for (auto& capture : Captures.draws)
+            {
+                if (!capture.SkinnedTire || capture.BoneRow < 0) continue;
+                auto& palette = rowByPose[capture.PrevBones / BoneFloats];
+                const auto row = palette.TireRow(capture.Bones, rows, BoneRows, [&](int32_t dest, bool exclusive) {
+                    // Work on a private copy. Never read a locked upload surface.
+                    float replay[BoneFloats];
+                    std::memcpy(replay, &BonesPrevious[capture.PrevBones], sizeof(replay));
+                    const bool changed = GtaIV::StabilizeTirePalette(replay, &BonesCurrent[capture.Bones]);
+                    if (exclusive || changed) writeRow(dest, replay);
+                    return changed;
+                });
+                if (row >= 0)
+                {
+                    capture.BoneRow = row;
+                    capture.AdjustedTirePalette = true;
+                }
+            }
+        }
+        if (FAILED(BoneUpload->UnlockRect()) || !rows) return false;
 
         const RECT rect = { 0, 0, BoneTexels, rows };
         const POINT origin = { 0, 0 };

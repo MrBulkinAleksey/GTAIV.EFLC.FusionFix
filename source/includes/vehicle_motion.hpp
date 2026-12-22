@@ -102,6 +102,51 @@ namespace GtaIV
         }
     };
 
+    // One entry per previous palette. Reserve the original before spending
+    // spare rows on tyre variants. A row used only by one tyre pose can
+    // receive its final contents directly, even when the atlas is full.
+    class MotionPaletteRows
+    {
+        int32_t base = -1, exclusive = -1, last = -1, adjusted = -1;
+
+    public:
+        int32_t Base() const { return base; }
+
+        // A negative current pose requests the unmodified palette.
+        // Return true exactly when the original needs to be written.
+        bool Reserve(int32_t current, int32_t& rows, int32_t capacity)
+        {
+            if (base < 0)
+            {
+                if (rows >= capacity) return false;
+                base = rows++;
+                exclusive = current;
+                return current < 0;
+            }
+            if (exclusive < 0 || exclusive == current) return false;
+            exclusive = -1;
+            return true;
+        }
+
+        // Current offsets are append-only in draw order. Interleaved
+        // submeshes can still point at the same pair of endpoints.
+        template<class Upload>
+        int32_t TireRow(int32_t current, int32_t& rows, int32_t capacity, Upload upload)
+        {
+            if (base < 0 || current < 0) return -1;
+            if (last == current) return adjusted;
+            last = current;
+            adjusted = -1;
+            if (exclusive == current)
+            {
+                if (upload(base,true)) adjusted = base;
+            }
+            else if (rows < capacity && upload(rows,false))
+                adjusted = rows++;
+            return adjusted;
+        }
+    };
+
     struct WheelPose
     {
         // Four transform rows, two optional tyre deformation parameters,

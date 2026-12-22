@@ -468,6 +468,52 @@ TEST(interpolated_tire_limits_radial_shrinkage_and_rejects_unrelated_bases)
     }
 }
 
+TEST(tyre_motion_preserves_exclusive_and_shared_poses_in_a_full_atlas)
+{
+    GtaIV::MotionPaletteRows tyre, body, overflow;
+    int32_t rows = 0;
+    CHECK(!tyre.Reserve(0,rows,2));
+    CHECK(!tyre.Reserve(0,rows,2));
+    CHECK(body.Reserve(-1,rows,2));
+    CHECK(!body.Reserve(0,rows,2));
+    CHECK(!overflow.Reserve(0,rows,2));
+    CHECK(tyre.Base() == 0 && body.Base() == 1 && overflow.Base() == -1);
+    int uploads = 0;
+    auto write = [&](int32_t row, bool exclusive) {
+        ++uploads;
+        CHECK(row == 0 && exclusive);
+        return true;
+    };
+    CHECK(tyre.TireRow(0,rows,2,write) == 0);
+    CHECK(body.TireRow(0,rows,2,write) == -1);
+    CHECK(overflow.TireRow(0,rows,2,write) == -1);
+    CHECK(tyre.TireRow(0,rows,2,write) == 0);
+    CHECK(rows == 2 && uploads == 1);
+}
+
+TEST(tyre_motion_reuses_interleaved_endpoint_pairs_and_leaves_base_rows_intact)
+{
+    GtaIV::MotionPaletteRows a, b;
+    int32_t rows = 0;
+    CHECK(!a.Reserve(0,rows,4));
+    CHECK(!b.Reserve(0,rows,4));
+    CHECK(a.Reserve(-1,rows,4));
+    CHECK(b.Reserve(1,rows,4));
+    CHECK(!a.Reserve(0,rows,4) && !b.Reserve(1,rows,4));
+    int uploads = 0;
+    auto write = [&](int32_t row, bool exclusive) {
+        ++uploads;
+        CHECK(!exclusive && row >= 2 && row < 4);
+        return uploads != 2;
+    };
+    CHECK(a.TireRow(0,rows,4,write) == 2);
+    CHECK(b.TireRow(0,rows,4,write) == -1);
+    CHECK(a.TireRow(0,rows,4,write) == 2);
+    CHECK(b.TireRow(1,rows,4,write) == 3);
+    CHECK(b.TireRow(1,rows,4,write) == 3);
+    CHECK(a.Base() == 0 && b.Base() == 1 && rows == 4 && uploads == 3);
+}
+
 TEST(interpolated_skinned_tires_correct_only_rolling_bones_in_the_previous_copy)
 {
     // VS4 columns for a mirrored wheel with two different radial scales.
