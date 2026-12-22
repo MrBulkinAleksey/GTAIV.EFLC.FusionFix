@@ -135,12 +135,10 @@ float3 ProbeLight(float3 position, float3 normal)
     if (!probeHistory) return 0.0;
     const float spacing = ProbeSpacing;
     const float3 coord = (position + normal * 0.15) / spacing;
+    const float fade = ProbeHistoryWeight(coord);
+    if (fade <= 0.0) return 0.0;
     const int3 low = int3(floor(coord));
     const float3 fraction = frac(coord);
-    const int3 begin = ProbeBase();
-    const float3 edge = min(coord - float3(begin), float3(begin + int3(15,15,7)) - coord);
-    const float fade = saturate(min(edge.x, min(edge.y, edge.z)));
-    if (fade <= 0.0) return 0.0;
     float3 sum = 0.0;
     float weights = 0.0;
     [loop]

@@ -202,6 +202,19 @@ static DXR_SHARED const float ProbeRayReach = ProbeSpacing * 8.0f;
 static DXR_SHARED const float ProbeGeometryStep = ProbeSpacing * 2.0f;
 static DXR_SHARED const float ProbeGeometryInset = 8.0f * (24.0f - ProbeGeometryStep);
 
+// For an eye in cell k, the 16 samples run from k-7 to k+8. The
+// symmetric seven-cell interior always has both interpolation endpoints.
+static DXR_SHARED const DXR_UINT ProbeRadiusXY = 7u;
+static DXR_SHARED const DXR_UINT ProbeRadiusZ = 3u;
+
+DXR_SHARED float ProbeAxisWeight(float coord, float eye, DXR_UINT radius)
+{
+    const float offset = coord - eye / ProbeSpacing;
+    // Fade over the last half cell, following the continuous camera position.
+    const float weight = 2.0f * (float(radius) - (offset < 0.f ? -offset : offset));
+    return weight <= 0.f ? 0.f : (weight >= 1.f ? 1.f : weight);
+}
+
 // The reservoir normalizes only the traced bounce. Dividing the separate
 // receiver probe by its sample count makes a static wall brighten whenever
 // paths expire or fail reconnection. Keep the same gain as a fresh ray.

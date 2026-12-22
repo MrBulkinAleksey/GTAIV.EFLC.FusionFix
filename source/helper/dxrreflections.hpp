@@ -928,7 +928,7 @@ namespace DxrReflections
                         fog.cloud.InvStep[0] = -1.f;
                     }
                 }
-                // Mirror reprojection needs the previous eye even without fog.
+                // Mirrors and both probe readers need the previous eye even without fog.
                 std::memcpy(fog.previousEye, previousEye, sizeof(fog.previousEye));
                 if (fog.cache && reuseHistory.fixedGrids && lastFogSlices > 0.f)
                     fog.previousSlices = lastFogSlices;

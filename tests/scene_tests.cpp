@@ -4802,6 +4802,37 @@ TEST(compact_probe_atlas_preserves_wrapping_and_ray_sequence)
             }
 }
 
+TEST(probe_fade_follows_the_completed_atlas_continuously_across_grid_scrolls)
+{
+    using namespace DxrReflections;
+    static_assert(2u*ProbeRadiusXY+2u == 16u && 2u*ProbeRadiusZ+2u == 8u);
+    for (unsigned radius : {ProbeRadiusXY,ProbeRadiusZ})
+    {
+        const float reach = float(radius);
+        for (int step = -33; step <= 33; ++step)
+        {
+            const float eye = float(step)/16.f;
+            const int first = int(std::floor(eye)) - int(radius);
+            const int last = first + int(2u*radius+1u);
+            for (float sign : {-1.f,1.f})
+            {
+                for (float margin : {-0.25f,0.f,0.0625f,0.25f,0.5f,1.f})
+                {
+                    const float coord = eye + sign*(reach-margin);
+                    const float weight = ProbeAxisWeight(coord,eye*ProbeSpacing,radius);
+                    CHECK(weight == std::clamp(2.f*margin,0.f,1.f));
+                    if (weight > 0.f)
+                        CHECK(int(std::floor(coord)) >= first && int(std::floor(coord))+1 <= last);
+                }
+            }
+        }
+        const float wall = reach-0.25f;
+        const float a = ProbeAxisWeight(wall,-0.01f,radius);
+        const float b = ProbeAxisWeight(wall,0.01f,radius);
+        CHECK(b > a && b-a < 0.011f);
+    }
+}
+
 TEST(receiver_probe_gain_depends_only_on_the_active_diffuse_paths)
 {
     using DxrReflections::ReceiverProbeGain;

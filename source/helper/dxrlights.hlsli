@@ -851,7 +851,17 @@ float PaintSunHighlight(float3 n, float3 view, float roughness, float specular)
 RWTexture2D<float4> probeAtlas : register(u16);
 RWTexture2D<float4> nextProbeAtlas : register(u34);
 
-int3 ProbeBase() { return int3(floor(EyePosition()/ProbeSpacing)) - int3(8,8,4); }
+int3 ProbeBase() { return int3(floor(EyePosition()/ProbeSpacing)) - int3(ProbeRadiusXY,ProbeRadiusXY,ProbeRadiusZ); }
+
+// Both readers sample the completed atlas. Its centre predates this
+// frame's scroll, including on frames that have no fog pass.
+float ProbeHistoryWeight(float3 coord)
+{
+    return min(ProbeAxisWeight(coord.x,historyEye.x,ProbeRadiusXY),
+           min(ProbeAxisWeight(coord.y,historyEye.y,ProbeRadiusXY),
+               ProbeAxisWeight(coord.z,historyEye.z,ProbeRadiusZ)));
+}
+
 uint2 ProbeAddress(int3 cell)
 {
     const uint3 p = uint3(cell);
@@ -903,7 +913,10 @@ float3 CachedBounce(float3 pos, float3 n)
 {
     if (!probeHistory || (qualityFlags & DisableProbeReturn)) return 0.0;
     const float spacing = ProbeSpacing;
-    int3 cell = int3(round((pos + n * min(0.35,0.35*spacing)) / spacing));
+    const float3 coord = (pos + n * min(0.35,0.35*spacing)) / spacing;
+    const float fade = ProbeHistoryWeight(coord);
+    [branch] if (fade <= 0.0) return 0.0;
+    int3 cell = int3(round(coord));
     uint2 base = ProbeAddress(cell);
     float3 delta = float3(cell) * spacing - pos;
     float d = max(length(delta),0.01);
@@ -912,7 +925,7 @@ float3 CachedBounce(float3 pos, float3 n)
     if (any(probeAtlas[base] != ProbeTag(cell))) return 0.0;
     float visibility = ProbeVisibility(base,ProbeFace(delta),d) * facing;
     if (visibility <= 0.0) return 0.0;
-    return visibility * ProbeRadiance(base,n);
+    return (fade * visibility) * ProbeRadiance(base,n);
 }
 
 float3 ProbeLight(float3 position, float3 normal);
