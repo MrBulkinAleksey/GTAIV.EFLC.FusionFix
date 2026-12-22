@@ -43,8 +43,6 @@ import postfxpass;
 using namespace PostFxProfiler;
 using namespace PostFxPass;
 
-// Headlight glints (HeadlightGlints.fx) at the start of the light shaft loop.
-
 // Headlight glints (HeadlightGlints.fx): at the start of the game's light shaft loop, once every light
 // of the main view is drawn, added to the lit scene they were drawn into. Whatever the pass changes is
 // put back for the shafts.
@@ -78,18 +76,22 @@ export void RenderHeadlightGlints(IDirect3DDevice9* pDevice)
     const D3DXMATRIX& viewInv = *(const D3DXMATRIX*)vp->mViewInverseMatrix;
     auto* candidates = R.GlintCandidates;
     const uint32_t found = R.nGlintCandidates;
-    for (uint32_t i = 0; i < found; ++i)
-    {
-        const float dx = candidates[i].position[0] - viewInv.m[3][0];
-        const float dy = candidates[i].position[1] - viewInv.m[3][1];
-        const float dz = candidates[i].position[2] - viewInv.m[3][2];
-        candidates[i].distance = dx * dx + dy * dy + dz * dz;
-    }
-    const uint32_t count = (std::min)(found, PostFxResource::kGlintLights);
-    std::partial_sort(candidates, candidates + count, candidates + found,
-                      [](const auto& a, const auto& b) { return a.distance < b.distance; });
-
     constexpr uint32_t kLights = PostFxResource::kGlintLights;
+    const uint32_t count = (std::min)(found, kLights);
+    // Glints add independently. Rank the candidates only when some must be dropped.
+    if (found > kLights)
+    {
+        for (uint32_t i = 0; i < found; ++i)
+        {
+            const float dx = candidates[i].position[0] - viewInv.m[3][0];
+            const float dy = candidates[i].position[1] - viewInv.m[3][1];
+            const float dz = candidates[i].position[2] - viewInv.m[3][2];
+            candidates[i].distance = dx * dx + dy * dy + dz * dz;
+        }
+        std::partial_sort(candidates, candidates + count, candidates + found,
+                          [](const auto& a, const auto& b) { return a.distance < b.distance; });
+    }
+
     D3DXVECTOR4 position[kLights] = {}, direction[kLights] = {}, right[kLights] = {}, colour[kLights] = {};
     for (uint32_t i = 0; i < count; ++i)
     {
@@ -112,31 +114,32 @@ export void RenderHeadlightGlints(IDirect3DDevice9* pDevice)
     }
 
     ID3DXEffect* effect = R.HeadlightGlintsEffect;
+    const auto& h = R.GlintHandles;
     const float width = float(desc.Width), height = float(desc.Height);
     const D3DMATRIX& proj = *(const D3DMATRIX*)vp->mProjectionMatrix;
     const D3DXVECTOR4 projInfo = ProjInfo(proj, width, height);
-    effect->SetVector(effect->GetParameterByName(nullptr, "vec4ProjInfo"), &projInfo);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fNearPlane"), vp->mNearClip);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fLogDepthRange"), FrameHistory::LogDepthRange(vp->mNearClip, vp->mFarClip));
-    {
-        D3DXVECTOR4 toView[3];
-        WorldToViewRows(vp, toView);
-        const D3DXVECTOR4 worldX(toView[0].x, toView[1].x, toView[2].x, viewInv.m[3][0]);
-        const D3DXVECTOR4 worldY(toView[0].y, toView[1].y, toView[2].y, viewInv.m[3][1]);
-        const D3DXVECTOR4 worldZ(toView[0].z, toView[1].z, toView[2].z, viewInv.m[3][2]);
-        effect->SetVector(effect->GetParameterByName(nullptr, "vec4WorldX"), &worldX);
-        effect->SetVector(effect->GetParameterByName(nullptr, "vec4WorldY"), &worldY);
-        effect->SetVector(effect->GetParameterByName(nullptr, "vec4WorldZ"), &worldZ);
-    }
+    D3DXVECTOR4 toView[3];
+    WorldToViewRows(vp, toView);
+    const D3DXVECTOR4 worldX(toView[0].x, toView[1].x, toView[2].x, viewInv.m[3][0]);
+    const D3DXVECTOR4 worldY(toView[0].y, toView[1].y, toView[2].y, viewInv.m[3][1]);
+    const D3DXVECTOR4 worldZ(toView[0].z, toView[1].z, toView[2].z, viewInv.m[3][2]);
     const float invSize[2] = { 1.0f / width, 1.0f / height };
-    effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec2InvSize"), invSize, 2);
     const D3DXVECTOR4 glint(R.fLightsGGXGlints, R.fLightsGGXGlintsGloss, R.fLightsGGXGlintsSize, R.fLightsGGXGlintsMax);
-    effect->SetVector(effect->GetParameterByName(nullptr, "vec4Glint"), &glint);
-    effect->SetFloat(effect->GetParameterByName(nullptr, "fLightCount"), float(count));
-    effect->SetVectorArray(effect->GetParameterByName(nullptr, "vec4LightPos"), position, kLights);
-    effect->SetVectorArray(effect->GetParameterByName(nullptr, "vec4LightDir"), direction, kLights);
-    effect->SetVectorArray(effect->GetParameterByName(nullptr, "vec4LightRight"), right, kLights);
-    effect->SetVectorArray(effect->GetParameterByName(nullptr, "vec4LightColour"), colour, kLights);
+    // Glints_PS stops at fLightCount. Leave the unused array tails untouched.
+    if (FAILED(effect->SetVector(h.vec4ProjInfo, &projInfo)) ||
+        FAILED(effect->SetFloat(h.fNearPlane, vp->mNearClip)) ||
+        FAILED(effect->SetFloat(h.fLogDepthRange, FrameHistory::LogDepthRange(vp->mNearClip, vp->mFarClip))) ||
+        FAILED(effect->SetVector(h.vec4WorldX, &worldX)) ||
+        FAILED(effect->SetVector(h.vec4WorldY, &worldY)) ||
+        FAILED(effect->SetVector(h.vec4WorldZ, &worldZ)) ||
+        FAILED(effect->SetFloatArray(h.vec2InvSize, invSize, 2)) ||
+        FAILED(effect->SetVector(h.vec4Glint, &glint)) ||
+        FAILED(effect->SetFloat(h.fLightCount, float(count))) ||
+        FAILED(effect->SetVectorArray(h.vec4LightPos, position, count)) ||
+        FAILED(effect->SetVectorArray(h.vec4LightDir, direction, count)) ||
+        FAILED(effect->SetVectorArray(h.vec4LightRight, right, count)) ||
+        FAILED(effect->SetVectorArray(h.vec4LightColour, colour, count)))
+        return skip("glint parameters failed");
 
     ScreenSpacePass state(pDevice, kAdditiveRGBStates, 0x07u);
     D3DVIEWPORT9 viewport = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f };
@@ -144,7 +147,7 @@ export void RenderHeadlightGlints(IDirect3DDevice9* pDevice)
         return skip("quad setup failed");
 
     const FixedSampler inputs[] = { { depth }, { R.mNormalRT->mD3DTexture }, { R.mSpecularRT->mD3DTexture } };
-    if (!DrawFixedSamplerPass(pDevice, effect, effect->GetTechniqueByName("Glints"), inputs, ScreenQuad::Full(width, height)))
+    if (!DrawFixedSamplerPass(pDevice, effect, h.techGlints, inputs, ScreenQuad::Full(width, height)))
         return skip("draw failed");
     R.szGlintsStatus = "drawn";
     R.nGlintsLastLights = count;

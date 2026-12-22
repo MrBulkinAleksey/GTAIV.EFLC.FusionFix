@@ -732,6 +732,12 @@ public:
     HRESULT hrWetGroundEffect = S_OK;
     ID3DXEffect* HeadlightGlintsEffect = nullptr;
     HRESULT hrHeadlightGlintsEffect = S_OK;
+    struct
+    {
+        D3DXHANDLE vec4ProjInfo, fNearPlane, fLogDepthRange, vec4WorldX, vec4WorldY, vec4WorldZ;
+        D3DXHANDLE vec2InvSize, vec4Glint, fLightCount, vec4LightPos, vec4LightDir, vec4LightRight, vec4LightColour;
+        D3DXHANDLE techGlints;
+    } GlintHandles = {};
     PostFxPass::ColorTarget wetMask, wetCopies[3];
     uint32_t wetMaskFrame = 0;
     uint32_t lastGrassCopy = 0;
@@ -1872,6 +1878,25 @@ public:
         {
             headlightGlintsEffectTried = true;
             hrHeadlightGlintsEffect = loadEffect(HeadlightGlintsEffect, IDR_HEADLIGHTGLINTS_FX, "HeadlightGlints");
+            if (HeadlightGlintsEffect)
+            {
+                auto& h = GlintHandles;
+                const auto parameter = [&](const char* name) { return HeadlightGlintsEffect->GetParameterByName(nullptr, name); };
+                h.vec4ProjInfo = parameter("vec4ProjInfo");
+                h.fNearPlane = parameter("fNearPlane");
+                h.fLogDepthRange = parameter("fLogDepthRange");
+                h.vec4WorldX = parameter("vec4WorldX");
+                h.vec4WorldY = parameter("vec4WorldY");
+                h.vec4WorldZ = parameter("vec4WorldZ");
+                h.vec2InvSize = parameter("vec2InvSize");
+                h.vec4Glint = parameter("vec4Glint");
+                h.fLightCount = parameter("fLightCount");
+                h.vec4LightPos = parameter("vec4LightPos");
+                h.vec4LightDir = parameter("vec4LightDir");
+                h.vec4LightRight = parameter("vec4LightRight");
+                h.vec4LightColour = parameter("vec4LightColour");
+                h.techGlints = HeadlightGlintsEffect->GetTechniqueByName("Glints");
+            }
         }
 
         // On failure the sky keeps the game's clouds.
