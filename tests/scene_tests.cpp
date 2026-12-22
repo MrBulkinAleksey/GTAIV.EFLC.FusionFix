@@ -6451,6 +6451,16 @@ TEST(temporal_jitter_cycles_from_one_and_preserves_long_sequences)
         }
 }
 
+TEST(temporal_mask_must_exceed_the_local_current_weight_floor)
+{
+    CHECK(RS::TemporalMaskCanRaiseWeight(0.08f, 2.f, 0.75f));
+    CHECK(!RS::TemporalMaskCanRaiseWeight(0.08f, 0.f, 1.f));
+    CHECK(!RS::TemporalMaskCanRaiseWeight(0.25f, 64.f, 0.25f));
+    CHECK(!RS::TemporalMaskCanRaiseWeight(0.25f, 0.5f, 0.5f));
+    CHECK(RS::TemporalMaskCanRaiseWeight(0.25f, 0.51f, 0.5f));
+    CHECK(!RS::TemporalMaskCanRaiseWeight(1.f, 64.f, 1.f));
+}
+
 TEST(temporal_kernel_matches_normalized_gaussian_across_pixel_phases)
 {
     for (float j : {-1.25f, -0.5f, -0.125f, 0.f, 0.375f, 0.5f, 0.75f})

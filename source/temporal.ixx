@@ -1988,7 +1988,9 @@ public:
         // Only local TAA needs the luminance without the helper. A cut
         // or a missing history leaves no previous color to blend.
         const auto mode = GetMode();
-        const bool localBlend = mode == Mode::TAA && !RenderScale::IsActive() && CanReproject(ColorHistory.written);
+        const bool localBlend = mode == Mode::TAA && !RenderScale::IsActive() &&
+            RenderScene::TemporalMaskCanRaiseWeight(fCurrentWeightMin, fReactiveScale, fReactiveMax) &&
+            CanReproject(ColorHistory.written);
         // FSR and DXR use the mask independently of local TAA history.
         const bool dlssWithRays = mode == Mode::DLAA && Upscaler::RayTracingAvailableAndRequested();
         if (!localBlend && !(ReactivePS && (NativeRayTracing || mode == Mode::FSR || dlssWithRays)))
@@ -2722,11 +2724,12 @@ public:
             !ColorHistory.Ensure(device, HistoryWidth, HistoryHeight, D3DFMT_A16B16G16R16F))
             return false;
 
-        bool historyValid = CanReproject(ColorHistory.written);
+        const bool historyValid = fCurrentWeightMin < 1.0f && CanReproject(ColorHistory.written);
 
         auto width = static_cast<float>(HistoryWidth);
         auto height = static_cast<float>(HistoryHeight);
-        const bool reactive = historyValid && IsOpaqueReady();
+        const bool reactive = historyValid && IsOpaqueReady() &&
+            RenderScene::TemporalMaskCanRaiseWeight(fCurrentWeightMin, fReactiveScale, fReactiveMax);
         float constants[7 * 4] =
         {
             1.0f / width, 1.0f / height, width, height,

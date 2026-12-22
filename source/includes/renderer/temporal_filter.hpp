@@ -168,6 +168,13 @@ namespace RenderScene
         return {previousRange / currentRange, shift};
     }
 
+    // Local TAA only raises the current weight. The difference between
+    // two tonemapped luminances is at most one before scaling.
+    constexpr bool TemporalMaskCanRaiseWeight(float minimum, float scale, float maximum)
+    {
+        return std::min(scale, 1.0f) * maximum > minimum;
+    }
+
     // One axis of the 3x3 Gaussian reconstruction kernel. Subtract the
     // nearest tap's squared distance before exponentiating. The common
     // jitter squared term cancels, and one weight is always exactly one.
