@@ -1059,9 +1059,7 @@ namespace
         if (nPacing != 2 || !bDeferredFlow)
             return target ? predicted : Now().QuadPart >= PendingWindow.target;
 
-        // Sample periodically during geometry. Check every draw once the
-        // prediction arrives or sparse, expensive post processing begins.
-        if (!predicted && !bBackBufferDrawn && (DrawsThisFrame & 15u) != 0 && PendingWindow.earliest != PendingWindow.target) return false;
+        if (!PendingWindow.CheckDraw(DrawsThisFrame, predicted, bBackBufferDrawn)) return false;
         return PendingWindow.Due(Now().QuadPart, predicted);
     }
 
@@ -1565,6 +1563,10 @@ namespace
         // Deferred presentation takes the generated surface in the next frame.
         const bool compare = (nDebug & Debug::Similarity) && !PostFxPass::PassTargetCoolingDown(comparisonFailedAt);
         const bool deferred = pacing && bDeferredSetting && !bDeferredBroken && !bEndOfFrameOnly && !compare;
+        // The GPU timeline has already started. Charge the back-buffer copy,
+        // DXVK flush and Generate submission to this first interval too.
+        // The previous pair, including any late Present, has drained above.
+        if (deferred) SchedulePresent(Now(), fShowGeneratedAt);
         Profile(device, Upscaler::ProfilePart::FrameGeneration, true);
         Profile(device, Upscaler::ProfilePart::FrameGenerationCopies, true);
         const bool copied = CopySurface(device, backBuffer, PresentRT.surface);
@@ -1665,7 +1667,6 @@ namespace
                 {
                     GeneratedAt = {};
                     bSkipPresent = true;
-                    SchedulePresent(Now(), fShowGeneratedAt);
                 }
                 else
                 {

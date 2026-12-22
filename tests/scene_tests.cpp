@@ -396,6 +396,22 @@ TEST(deferred_presentation_bounds_early_draws_and_missing_predictions)
     CHECK(window.Due(generated, false));
 }
 
+TEST(deferred_pacing_checks_the_first_draw_after_a_slow_generation_submission)
+{
+    RS::PresentationWindow window;
+    constexpr int64_t start = int64_t(1) << 55;
+    window.Schedule(start, 40000);
+    CHECK(window.CheckDraw(1, false, false));
+    CHECK(!window.Due(start + 30000, false));
+    CHECK(window.Due(start + 50000, false));
+    CHECK(!window.CheckDraw(2, false, false));
+    CHECK(window.CheckDraw(16, false, false));
+    CHECK(window.CheckDraw(17, true, false));
+    CHECK(window.CheckDraw(18, false, true));
+    window.Schedule(start, 0);
+    CHECK(window.CheckDraw(2, false, false));
+}
+
 TEST(deferred_pairs_expire_against_their_original_frame_even_on_late_retry)
 {
     const int64_t start = int64_t(1) << 55;

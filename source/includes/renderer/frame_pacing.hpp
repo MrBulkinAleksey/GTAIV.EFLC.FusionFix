@@ -49,6 +49,13 @@ namespace RenderScene
         {
             return now >= (predictedDraw ? earliest : target);
         }
+
+        // The helper submission can already have spent the first interval.
+        // Check the first draw, then sample periodically during geometry.
+        constexpr bool CheckDraw(uint32_t draw, bool predicted, bool postProcessing) const
+        {
+            return predicted || postProcessing || draw == 1 || (draw & 15u) == 0 || earliest == target;
+        }
     };
 
     // A long section without draws has no intermediate presentation
