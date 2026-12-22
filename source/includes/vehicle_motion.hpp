@@ -179,6 +179,18 @@ namespace GtaIV
             const float blend = t*t*(3.f-2.f*t);
             const float x = norm + blend*(c-norm), y = blend*s;
             const float inv = 1.f / std::sqrt(x*x+y*y);
+            if (data[42] != 0.f)
+            {
+                // VS3 adds c68.yz in local space before applying c65/c66.
+                // Express that displacement in the adjusted axes so a flat
+                // spot still pushes toward the road normal, even on a turn.
+                const float dy = data[17]*scale[1], dz = data[18]*scale[2];
+                const float shapeY = (x*dy + y*dz)*inv / scale[1];
+                const float shapeZ = (x*dz - y*dy)*inv / scale[2];
+                if (!std::isfinite(shapeY) || !std::isfinite(shapeZ)) return false;
+                data[17] = shapeY;
+                data[18] = shapeZ;
+            }
             for (int k = 0; k < 3; ++k)
             {
                 data[4+k] = scale[1]*inv*(x*old[1][k] + y*old[2][k]);

@@ -316,6 +316,35 @@ TEST(interpolated_tire_preserves_the_hub_steering_and_contact_patch_during_fast_
     }
 }
 
+TEST(interpolated_tire_keeps_the_contact_displacement_in_the_previous_road_frame)
+{
+    GtaIV::WheelPose old;
+    old.data[0] = 1.f;
+    old.data[5] = 2.f;
+    old.data[10] = 3.f;
+    old.data[17] = -0.15f;
+    old.data[18] = 0.8f;
+    old.FinishCapture(0.f,0.f,true);
+    for (int degrees : {-180,-90,-25,25,90,180})
+    {
+        const float angle = degrees * 0.01745329252f;
+        auto current = old;
+        current.data[5] = 2.f*std::cos(angle);
+        current.data[6] = 2.f*std::sin(angle);
+        current.data[9] = -3.f*std::sin(angle);
+        current.data[10] = 3.f*std::cos(angle);
+        auto replay = old;
+        CHECK(replay.StabilizeSpin(current));
+        for (int k = 0; k < 3; ++k)
+        {
+            const auto displacement = [k](const GtaIV::WheelPose& pose) {
+                return pose.data[17]*pose.data[4+k] + pose.data[18]*pose.data[8+k];
+            };
+            CHECK(std::abs(displacement(replay)-displacement(old)) < 1e-5f);
+        }
+    }
+}
+
 TEST(interpolated_tire_limits_radial_shrinkage_and_rejects_unrelated_bases)
 {
     GtaIV::WheelPose old;
