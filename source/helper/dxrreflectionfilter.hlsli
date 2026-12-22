@@ -178,8 +178,8 @@ float3 CurrentNormal(float2 xy, int index)
 // motion tag may carry an emission identifier in xyz, never a translation.
 float3 PreviousMirrorPoint(float3 relative, float travel, float3 normal, float4 displacement)
 {
-    float3 delta = displacement.w > 0.0 ? reflect(displacement.xyz,normal) : 0.0;
-    return relative + normalize(relative)*travel + delta;
+    return VirtualReflectionPoint(relative,normalize(relative),travel,normal,
+        displacement.w > 0.0 ? displacement.xyz : 0.0);
 }
 
 // Upscaler motion omits jitter. Validate the projected point before

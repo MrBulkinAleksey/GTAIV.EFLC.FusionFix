@@ -460,6 +460,13 @@ float2 UnjitteredUV(float2 samplePosition)
     return (samplePosition - jitter) / float2(renderSize);
 }
 
+// The virtual point extends the incident view ray by the traced distance.
+// Roughness perturbs the radiance sample each frame, never the history ray.
+float3 VirtualReflectionPoint(float3 relative, float3 view, float travel, float3 normal, float3 offset)
+{
+    return relative + view * travel + reflect(offset,normal);
+}
+
 // The inverse omits eye translation. For perspective rays, homogeneous
 // XYZ already points along the ray at unit view depth. The perspective
 // divide only matters for positions, including a glass ray's near limit.

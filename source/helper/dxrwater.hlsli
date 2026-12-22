@@ -364,7 +364,7 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
                 {
                     radiance = ShadeHit(hit,ray.Origin + hit.t * ray.Direction + hit.paneOffset,
                         EyePosition(),-ray.Direction,rough,false,confidence,1.0,true);
-                    virtualWaterHit += reflect(hit.t*ray.Direction + hit.paneOffset + hit.motion.xyz,n);
+                    virtualWaterHit = VirtualReflectionPoint(relativePos,view,hit.t,n,hit.paneOffset + hit.motion.xyz);
                     dynamicReflection = hit.dynamic;
                     rejectHistory = rejectHistory || (hit.dynamic && !(hit.motion.w > 0.0)) || hit.ticker || hit.emissionChanged;
                 }
@@ -372,7 +372,7 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
                 {
                     // An opaque emitter hides the surface behind it. On a
                     // miss it is also the only finite reflection endpoint.
-                    virtualWaterHit += reflect(t*ray.Direction,n);
+                    virtualWaterHit = VirtualReflectionPoint(relativePos,view,t,n,0.0);
                 }
                 const float fill = (1.0 - g.w) * (1.0 - smoothstep(0.6,0.85,g.w));
                 float3 backgroundTint;
