@@ -1602,6 +1602,7 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     // Test the facade and vehicle against one material sample. Even a
     // matte pixel may gain a reflection through the vertical finish.
     bool vehicle = false;
+    float facade = 0.0;
     bool needVehicle = fVehicleScale != 1.0 || vec2RayCloudBrightness.x != vec2RayCloudBrightness.y;
     [branch] if (finishGloss > 0.0 || (surfaceWeight > 0.0 && needVehicle))
     {
@@ -1611,6 +1612,7 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         {
             gloss = finishGloss;
             surfaceWeight = DryReflectionWeight(gloss);
+            facade = smoothstep(0.78, 0.85, gloss);
         }
     }
     [branch]
@@ -1626,13 +1628,19 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     // Match ReceiverMask in dxrflags.hlsli. Keep screen fill available
     // wherever the helper could not confirm a receiver.
     float4 dxr = 0.0;
+    float preferRay = 0.0;
     [branch]
-    if (HasCurrentRayFrame(r.a < 0.85))
+    if (HasCurrentRayFrame(r.a < 0.85 || facade > 0.0))
     {
         float3 C = ReconstructViewPos(vPos, DecodeDepth(rawDepth));
-        float nearWeight = 1.0 - smoothstep(35.0, 45.0, length(C));
+        float distanceToEye = length(C);
+        float nearWeight = 1.0 - smoothstep(35.0, 45.0, distanceToEye);
+        // Match NeedsFacadeRay. Reprojected floor light otherwise reveals
+        // camera occluders wherever the SSR march switches to a miss.
+        preferRay = facade * smoothstep(0.0, 0.5, -ViewToWorld(C).z) *
+            (1.0 - smoothstep(8.0, 12.0, distanceToEye));
         [branch]
-        if (nearWeight > 0.0)
+        if (nearWeight > 0.0 && (r.a < 0.85 || preferRay > 0.0))
         {
             dxr = SampleRayReflections(uv, C, gloss, surfaceWeight,
                 vehicle ? vec2RayCloudBrightness.y : vec2RayCloudBrightness.x);
@@ -1656,12 +1664,15 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         r.a = a;
     }
     [branch]
-    if (dxr.a > 0.0 && r.a < 1.0)
+    if (dxr.a > 0.0 && (r.a < 1.0 || preferRay > 0.0))
     {
-        // Match the helper's 0.85 skip threshold without a step in the DXR weight.
-        float fill = dxr.a * (1.0 - r.a) * (1.0 - smoothstep(0.60, 0.85, r.a));
-        float a = r.a + fill;
-        r.rgb = a > 1e-4 ? (r.rgb * r.a + dxr.rgb * fill) / a : 0.0;
+        // Crossfade the two coverage orders. A missing ray keeps the full
+        // screen sample, including after camera cuts and disocclusions.
+        float residual = (1.0 - r.a) * (1.0 - smoothstep(0.60, 0.85, r.a));
+        float fill = dxr.a * lerp(residual, 1.0, preferRay);
+        float keep = r.a * (1.0 - dxr.a * preferRay);
+        float a = keep + fill;
+        r.rgb = a > 1e-4 ? (r.rgb * keep + dxr.rgb * fill) / a : 0.0;
         r.a = a;
     }
     // On wet ground the game's reflection strength, which deferred_lighting multiplies SSR by,

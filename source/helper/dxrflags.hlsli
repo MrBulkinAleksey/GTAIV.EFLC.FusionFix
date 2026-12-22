@@ -1397,6 +1397,18 @@ DXR_SHARED bool VerticalFinishApplies(float normalZ, float material)
     return normalZ > -0.15f && normalZ < 0.15f && material < (0.5f / 255.f);
 }
 
+// SSR_PS can prefer a ray below eye level on a nearby polished facade.
+// Include the entire transition even if the screen trace reports a hit.
+DXR_SHARED bool MayNeedFacadeRay(float gloss, float finished)
+{
+    return finished > gloss && finished > 0.78f;
+}
+
+DXR_SHARED bool NeedsFacadeRay(float gloss, float finished, float relativeZ, float distanceToEye)
+{
+    return MayNeedFacadeRay(gloss,finished) && relativeZ < 0.f && distanceToEye < 12.f;
+}
+
 // Wet and vertical surfaces still need a normal test after this cheap upper bound.
 DXR_SHARED bool MayReflect(float specular, float visibility, float gloss, float cutoff, float wetness)
 {

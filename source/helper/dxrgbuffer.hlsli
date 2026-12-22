@@ -193,9 +193,9 @@ uint SelectReceiver(uint2 p, bool sharedMask, bool lighting, out float3 relative
         CountEvent(76);
         return 0u;
     }
-    // A solid SSR footprint owns this pixel regardless of depth, angle or
-    // roughness. Keep profiling on the original path for comparable counts.
-    bool earlySsr = !lighting && sharedMask && !(flags & FlagProfile);
+    // Potential polished facades still need depth, orientation and material
+    // before SSR can claim the pixel. Defer only those mask tests.
+    bool earlySsr = !lighting && sharedMask && !(flags & FlagProfile) && !MayNeedFacadeRay(spec.g,bound);
     [branch] if (earlySsr)
     {
         if (SharedSsrSkip(p)) return 0u;
@@ -225,7 +225,7 @@ uint SelectReceiver(uint2 p, bool sharedMask, bool lighting, out float3 relative
         {
             CountEvent(9);
             bool covered = false;
-            if (!earlySsr)
+            if (!earlySsr && !NeedsFacadeRay(spec.g,gloss,relative.z,distanceToEye))
             {
                 if (sharedMask) covered = SharedSsrSkip(p);
                 else covered = IsSsrSkipped(p);

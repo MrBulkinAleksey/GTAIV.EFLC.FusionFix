@@ -7087,6 +7087,14 @@ TEST(scene_vertical_finish_preserves_the_facade_mask_and_existing_materials)
     CHECK(finish(0.5f, base, 0.f, 2) == base);
     CHECK(finish(0.5f, base, 0.f, 138) == base);
     CHECK(FinishGlossBound(base, 0.5f, 0.f, 0.f, 0.f, 0.f) == base);
+    CHECK(MayNeedFacadeRay(base,bright));
+    CHECK(NeedsFacadeRay(base,bright,-1.f,5.f));
+    CHECK(NeedsFacadeRay(base,0.79f,-0.01f,11.9f));
+    CHECK(!NeedsFacadeRay(base,bright,0.f,5.f));
+    CHECK(!NeedsFacadeRay(base,bright,-1.f,12.f));
+    CHECK(!NeedsFacadeRay(base,0.78f,-1.f,5.f));
+    CHECK(!NeedsFacadeRay(base,finish(0.5f,base,0.f,2),-1.f,5.f));
+    CHECK(!MayNeedFacadeRay(0.95f,0.95f));
 }
 
 TEST(scene_rough_facade_attenuates_only_the_sky_fallback)
