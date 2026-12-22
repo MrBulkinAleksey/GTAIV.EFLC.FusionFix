@@ -834,6 +834,8 @@ For the shader changes, compare `classify` and `shading and history` on the same
 
 `source/helper/dxrreflections.hlsl` declares the shared bindings and includes the pass implementations in dependency order. `compile_shaders.ps1` selects the entry points and variants. The following modules share the `dxr` prefix and `.hlsli` extension.
 
+On a warm helper build, changing only `upscaleinputs.hlsl` should rebuild the four input variants. A change to `rasterhistory.hlsli` should rebuild both input and reflection variants through their include chains. A change to `dxrinstance.hlsli` should reach the skinning and reflection variants. Changing the compilation script invalidates every variant. Check the DXC summary for the compiled and reused counts and the individual timings for jobs lasting at least five seconds.
+
 | Area | Modules |
 | --- | --- |
 | Flags, buffer layouts and sampling | `flags`, `instance`, `mis`, `textures` |

@@ -14,7 +14,36 @@ if ($SdkDir) {
 
 $helperDir = (Resolve-Path "..\source\helper").Path
 $buildDir = (Resolve-Path "..\build").Path
-$newestSrc = (Get-ChildItem -Path $helperDir -Include *.hlsl,*.hlsli,compile_shaders.ps1 -Recurse | Measure-Object -Property LastWriteTimeUtc -Maximum).Maximum
+$scriptTime = [IO.File]::GetLastWriteTimeUtc($PSCommandPath)
+
+# Variants share an entry file. Walk its quoted includes once, including
+# conditional includes, and leave unrelated shader families in the build cache.
+function Get-ShaderInputTime([string]$source) {
+    $latest = $scriptTime
+    $seen = @{}
+    $files = New-Object 'System.Collections.Generic.Stack[string]'
+    $files.Push($source)
+    while ($files.Count) {
+        $path = [IO.Path]::GetFullPath($files.Pop())
+        if ($seen.ContainsKey($path)) { continue }
+        $seen[$path] = $true
+        # Let DXC diagnose missing includes and resolve macro includes.
+        if (![IO.File]::Exists($path)) { return [DateTime]::MaxValue }
+        $time = [IO.File]::GetLastWriteTimeUtc($path)
+        if ($time -gt $latest) { $latest = $time }
+        $text = [IO.File]::ReadAllText($path)
+        foreach ($directive in [regex]::Matches($text, '(?m)^\s*#\s*include\b([^\r\n]*)')) {
+            $include = $directive.Groups[1].Value.Trim()
+            if ($include -eq '<cmath>') { continue } # C++ side of the shared headers
+            if ($include -match '^"([^"]+)"') {
+                $files.Push([IO.Path]::Combine([IO.Path]::GetDirectoryName($path),$Matches[1]))
+            } else {
+                return [DateTime]::MaxValue
+            }
+        }
+    }
+    return $latest
+}
 
 $shaders = @(
     @("cs_6_5", "ReduceTexture",       "-O3",                          "DxrReduceTextureShader",      "dxr_ReduceTexture.h",       "dxrmips.hlsl"),
@@ -52,10 +81,14 @@ $shaders = @(
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $pending = New-Object System.Collections.Generic.List[object]
 $skipped = 0
+$sourceTimes = @{}
 
 foreach ($s in $shaders) {
     $outPath = Join-Path $buildDir $s[4]
-    if ((Test-Path $outPath) -and ((Get-Item $outPath).LastWriteTimeUtc -ge $newestSrc)) {
+    if (!$sourceTimes.ContainsKey($s[5])) {
+        $sourceTimes[$s[5]] = Get-ShaderInputTime (Join-Path $helperDir $s[5])
+    }
+    if ([IO.File]::Exists($outPath) -and [IO.File]::GetLastWriteTimeUtc($outPath) -ge $sourceTimes[$s[5]]) {
         $skipped++
         continue
     }
@@ -67,7 +100,7 @@ $running = New-Object System.Collections.Generic.List[object]
 $failed = $false
 $idx = 0
 
-while ($idx -lt $pending.Count -or $running.Count -gt 0) {
+while ((-not $failed -and $idx -lt $pending.Count) -or $running.Count -gt 0) {
     while ($idx -lt $pending.Count -and $running.Count -lt $maxJobs -and -not $failed) {
         $s = $pending[$idx++]
         $outPath = Join-Path $buildDir $s[4]
@@ -81,7 +114,7 @@ while ($idx -lt $pending.Count -or $running.Count -gt 0) {
         $psi.RedirectStandardError = $true
         $psi.CreateNoWindow = $true
         $proc = [System.Diagnostics.Process]::Start($psi)
-        $running.Add([PSCustomObject]@{ Proc = $proc; Name = $s[3]; StdOut = $proc.StandardOutput.ReadToEndAsync(); StdErr = $proc.StandardError.ReadToEndAsync() })
+        $running.Add([PSCustomObject]@{ Proc = $proc; Name = $s[3]; Output = $outPath; Started = $sw.Elapsed.TotalSeconds; StdOut = $proc.StandardOutput.ReadToEndAsync(); StdErr = $proc.StandardError.ReadToEndAsync() })
     }
     Start-Sleep -Milliseconds 30
     for ($r = $running.Count - 1; $r -ge 0; $r--) {
@@ -92,9 +125,13 @@ while ($idx -lt $pending.Count -or $running.Count -gt 0) {
             if ($out) { Write-Host $out.TrimEnd() }
             if ($err) { Write-Host $err.TrimEnd() }
             if ($item.Proc.ExitCode -ne 0) {
-                Write-Error "DXC failed for $($item.Name) (exit $($item.Proc.ExitCode))"
+                # A partially written header must not look current on retry.
+                [IO.File]::Delete($item.Output)
+                Write-Error "DXC failed for $($item.Name) (exit $($item.Proc.ExitCode))" -ErrorAction Continue
                 $failed = $true
             }
+            $duration = $sw.Elapsed.TotalSeconds - $item.Started
+            if ($duration -ge 5) { Write-Host ("DXC {0}: {1:F1}s" -f $item.Name, $duration) }
             $item.Proc.Dispose()
             $running.RemoveAt($r)
         }
