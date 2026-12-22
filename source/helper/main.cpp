@@ -1072,6 +1072,11 @@ namespace
 
         // AMD's frame generation swap chain (ConfigureFlags::AmdPacing), while it exists, and what its callback needs
         ffxContext swapChainContext = nullptr;
+        RenderScene::SwapChainCadence swapCadence;
+        bool variablePacing = false, tuningUnavailable = false;
+        FfxApiSwapchainFramePacingTuning pacingTuning[2]{
+            {0.1f,0.1f,false,2,false}, {0.1f,0.2f,false,2,false}
+        };
         IDXGISwapChain4* amdSwapChain = nullptr;    // the reference is the Display's
         ID3D12Resource* swapChainHudLess = nullptr; // configured for the frame it generates, moved into the read state there
         bool swapChainReset = false;
@@ -1402,7 +1407,14 @@ namespace
             // The context keeps a reference of its own
             swapChain.Attach(created);
             amdSwapChain = created;
+            swapCadence = {};
+            variablePacing = tuningUnavailable = false;
             return swapChain;
+        }
+
+        const char* PacingMode() const
+        {
+            return tuningUnavailable ? "provider controlled" : variablePacing ? "adaptive variance 0.2" : "default variance";
         }
 
         void SetSwapChainFrame(bool reset, float peakNits, int64_t pairStart)
@@ -1410,6 +1422,23 @@ namespace
             swapChainReset = reset;
             swapChainPairStart = pairStart;
             swapChainPeakNits = peakNits;
+            if (!swapChainContext || tuningUnavailable) return;
+            const bool variable = swapCadence.Advance(pairStart,Win32FrameClock::Frequency(),reset);
+            if (variable == variablePacing) return;
+            // No host sleep on this path. Keep the provider's default
+            // safety margin and spin policy, including after a camera cut.
+            ffxConfigureDescFrameGenerationSwapChainKeyValueDX12 tuning{};
+            tuning.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12;
+            tuning.key = FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING;
+            tuning.ptr = &pacingTuning[unsigned(variable)];
+            const auto result = runtime.api.Configure(&swapChainContext,&tuning.header);
+            if (result == FFX_API_RETURN_OK)
+                variablePacing = variable;
+            else
+            {
+                tuningUnavailable = true;
+                Log("AMD swap chain pacing tuning unavailable (%u), keeping provider settings",result);
+            }
         }
 
         // Detach the callback before its generation context goes away.
@@ -1594,7 +1623,18 @@ namespace
             RenderScene::PresentationBalance balance;
             double AveragePresentMs() const { return calls ? presentMs / calls : 0.0; }
 
-            void NextReport() { *this = Stats{intervals.NextReport()}; }
+            void NextReport()
+            {
+                if (intervals.samples)
+                {
+                    const auto tail = intervals.Percentiles();
+                    Log("Rendered Present intervals: p95 %.2f ms, p99 %.2f ms, >=50 ms %u, >=100 ms %u, "
+                        "mean absolute change %.2f ms, jumps >10 ms %u/%u (excludes gaps >=250 ms and hidden frames)",
+                        tail.p95,tail.p99,intervals.over50,intervals.over100,
+                        intervals.pairs ? intervals.differences/intervals.pairs : 0.0,intervals.jumps,intervals.pairs);
+                }
+                *this = Stats{intervals.NextReport()};
+            }
         } stats;
 
         static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
@@ -1960,6 +2000,7 @@ namespace
             {
                 auto& s = stats;
                 const auto calls = amd->TakeCallbackCounts();
+                Log("AMD swap chain pacing: %s",amd->PacingMode());
                 Log("Present over %u frames through AMD's swap chain (rendered interval %.2f ms mean, %.2f ms peak, "
                     "%u samples, %u gaps, sync interval %u): %u generation requests accepted, SDK dispatches %u successful, "
                     "%u reset, %u failed, Present %.3f ms of the CPU on average (%.3f at most), "

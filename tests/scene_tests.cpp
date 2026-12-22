@@ -884,6 +884,67 @@ TEST(helper_pacing_includes_the_second_latency_wait_and_limits_old_pairs)
     CHECK(RS::RemainingPresentationDelay(8.0,start,start+5,start+247,start+248,1000) == 2.0);
 }
 
+TEST(presentation_cadence_rejects_one_upload_spike_then_tracks_a_sustained_rate_change)
+{
+    RS::PresentationCadence timing;
+    int64_t now = 100;
+    timing.Advance(now,1000);
+    auto add = [&](int elapsed) { timing.Advance(now += elapsed,1000); };
+    for (int i = 0; i < 5; ++i) add(16);
+    add(172);
+    CHECK(timing.milliseconds == 16.0);
+    add(16);
+    add(16);
+    CHECK(timing.milliseconds == 16.0);
+    add(40);
+    add(40);
+    CHECK(timing.milliseconds == 28.0);
+    add(40);
+    CHECK(timing.milliseconds == 34.0);
+    add(16);
+    add(16);
+    CHECK(timing.milliseconds < 26.0);
+}
+
+TEST(provider_pacing_uses_repeated_jumps_and_releases_after_two_quiet_windows)
+{
+    RS::SwapChainCadence cadence;
+    int64_t now = 100;
+    cadence.Advance(now,1000,false);
+    auto add = [&](int dt) { return cadence.Advance(now += dt,1000,false); };
+    CHECK(!add(16));
+    for (int i = 0; i < 12; ++i) CHECK(!add(i == 3 ? 140 : 16));
+    for (int i = 0; i < 12; ++i) add(i % 2 ? 16 : 34);
+    CHECK(cadence.variable);
+    for (int i = 0; i < 23; ++i) CHECK(add(16));
+    CHECK(!add(16));
+    for (int i = 0; i < 12; ++i) add(i % 2 ? 16 : 34);
+    CHECK(cadence.variable);
+    CHECK(!add(250) && !cadence.samples && !cadence.previous);
+    CHECK(!cadence.Advance(now+5,1000,true));
+    CHECK(!cadence.Advance(0,1000,false));
+}
+
+TEST(presentation_tail_keeps_report_boundaries_but_excludes_hitches_across_pauses)
+{
+    RS::PresentationIntervals intervals;
+    int64_t now = 100;
+    intervals.Record(now,1000,1);
+    for (int i = 0; i < 100; ++i)
+        intervals.Record(now += i < 95 ? 16 : i < 99 ? 50 : 100,1000,1);
+    const auto tail = intervals.Percentiles();
+    CHECK(tail.p95 == 16.f && tail.p99 == 50.f);
+    CHECK(intervals.over50 == 5 && intervals.over100 == 1);
+    CHECK(intervals.jumps == 2 && intervals.pairs == 99);
+    intervals = intervals.NextReport();
+    CHECK(!intervals.Percentiles().p95 && !intervals.pairs);
+    intervals.Record(now += 16,1000,1);
+    CHECK(intervals.pairs == 1 && intervals.differences == 84.0);
+    intervals.Record(now += 300,1000,1);
+    intervals.Record(now += 60,1000,1);
+    CHECK(intervals.pairs == 1 && intervals.gaps == 1);
+}
+
 TEST(presentation_cadence_restarts_after_a_cut_pause_or_invalid_interval)
 {
     RS::PresentationCadence timing;

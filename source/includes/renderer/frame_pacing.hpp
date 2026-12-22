@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -157,14 +158,35 @@ namespace RenderScene
     {
         int64_t last = 0;
         double milliseconds = 0.0;
+        double older = 0.0, previous = 0.0;
 
         void Advance(int64_t now, int64_t frequency, bool reset = false)
         {
             const double elapsed = reset ? 0.0 : FrameIntervalMs(last, now, frequency);
             last = now;
-            if (!elapsed) milliseconds = 0.0;
-            else if (milliseconds > 0.0) milliseconds += (elapsed - milliseconds) * 0.1;
-            else milliseconds = elapsed;
+            if (!elapsed)
+            {
+                older = previous = milliseconds = 0.0;
+                return;
+            }
+            if (!milliseconds) milliseconds = elapsed;
+            else
+            {
+                // One long upload should not stretch the following ten
+                // pairs. Two consecutive samples can confirm a new rate.
+                double target = elapsed, gain = 0.1;
+                if (older > 0.0)
+                {
+                    const double lo = previous < older ? previous : older;
+                    const double hi = previous > older ? previous : older;
+                    target = elapsed < lo ? lo : elapsed > hi ? hi : elapsed;
+                    if ((elapsed > 1.25*milliseconds && previous > 1.25*milliseconds) ||
+                        (elapsed < 0.8*milliseconds && previous < 0.8*milliseconds)) gain = 0.5;
+                }
+                milliseconds += (target - milliseconds) * gain;
+            }
+            older = previous;
+            previous = elapsed;
         }
 
         // A rendered-only job may have no Evaluate timestamp. Its arrival
@@ -176,6 +198,43 @@ namespace RenderScene
         }
     };
 
+    // The provider owns both flips. Observe one Evaluate per pair and
+    // adjust its variance compensation only for recurring changes in rate.
+    struct SwapChainCadence
+    {
+        int64_t last = 0;
+        double previous = 0.0;
+        uint32_t samples = 0, jumps = 0, quiet = 0;
+        bool variable = false;
+
+        bool Advance(int64_t start, int64_t frequency, bool reset)
+        {
+            const double elapsed = reset ? 0.0 : FrameIntervalMs(last,start,frequency);
+            if (!elapsed)
+            {
+                *this = {};
+                last = start;
+                return false;
+            }
+            last = start;
+            if (previous > 0.0)
+            {
+                const double shorter = previous < elapsed ? previous : elapsed;
+                const double longer = previous > elapsed ? previous : elapsed;
+                if (longer-shorter > 2.0 && longer > 1.25*shorter) ++jumps;
+                if (++samples == 12)
+                {
+                    if (jumps >= 4) variable = true;
+                    quiet = jumps <= 1 ? quiet+1 : 0;
+                    if (quiet >= 2) variable = false;
+                    samples = jumps = 0;
+                }
+            }
+            previous = elapsed;
+            return variable;
+        }
+    };
+
     // Measure rendered Present calls independently of the interpolation
     // clock. A cut resets pacing but does not stop rendered frames arriving.
     struct PresentationIntervals
@@ -184,6 +243,9 @@ namespace RenderScene
         uint32_t visibility = 0;
         uint32_t samples = 0, gaps = 0;
         double totalMs = 0.0, peakMs = 0.0;
+        double previousMs = 0.0, differences = 0.0;
+        uint32_t pairs = 0, jumps = 0, over50 = 0, over100 = 0;
+        std::array<float,300> durations{};
 
         void Record(int64_t now, int64_t frequency, uint32_t window, bool rendered = true)
         {
@@ -195,11 +257,22 @@ namespace RenderScene
                 const double elapsed = window == visibility ? FrameIntervalMs(last,now,frequency) : 0.0;
                 if (elapsed > 0.0)
                 {
+                    if (previousMs > 0.0)
+                    {
+                        const double change = elapsed > previousMs ? elapsed-previousMs : previousMs-elapsed;
+                        differences += change;
+                        ++pairs;
+                        jumps += change > 10.0;
+                    }
+                    over50 += elapsed >= 50.0;
+                    over100 += elapsed >= 100.0;
+                    if (samples < durations.size()) durations[samples] = float(elapsed);
                     ++samples;
                     totalMs += elapsed;
                     if (elapsed > peakMs) peakMs = elapsed;
                 }
                 else ++gaps;
+                previousMs = elapsed;
             }
             last = now;
             visibility = window;
@@ -207,8 +280,23 @@ namespace RenderScene
 
         double MeanMs() const { return samples ? totalMs / samples : 0.0; }
 
-        // Preserve the interval crossing the report boundary.
-        PresentationIntervals NextReport() const { return {last,visibility}; }
+        struct Tail { float p95, p99; };
+        Tail Percentiles() const
+        {
+            if (!samples) return {};
+            auto sorted = durations;
+            const auto count = (std::min)(size_t(samples),sorted.size());
+            std::sort(sorted.begin(),sorted.begin()+count);
+            return {sorted[(95*count-1)/100],sorted[(99*count-1)/100]};
+        }
+
+        // Preserve both the interval and the comparison across reports.
+        PresentationIntervals NextReport() const
+        {
+            PresentationIntervals next{last,visibility};
+            next.previousMs = previousMs;
+            return next;
+        }
     };
 
     // Opposite errors cancel in the mean gap. Compare every pair with
