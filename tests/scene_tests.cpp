@@ -7190,6 +7190,12 @@ TEST(scene_upload_budget_spreads_new_poses_without_starving_reserved_lanes)
     RS::UploadBudget b{};
     b.Begin(48);
     CHECK(b.MeshCost(false,48) == 1);
+    CHECK(b.MeshCost(false,48,6141) == 1);
+    CHECK(b.MeshCost(false,48,6144) == 2);
+    CHECK(b.MeshCost(false,48,30000) == 5);
+    CHECK(b.MeshCost(true,48,30000) == 9);
+    CHECK(b.MeshCost(true,8,30000) == 4);
+    CHECK(!RS::UploadBudget{}.Admit(b.Actor,b.MeshCost(true,0)));
     for (unsigned i=0; i<9; ++i) CHECK(b.Admit(b.Actor,b.MeshCost(true,48)));
     CHECK(!b.Admit(b.Actor,b.MeshCost(true,48)));
     CHECK(b.Admit(b.World,3));

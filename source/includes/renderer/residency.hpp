@@ -184,9 +184,13 @@ namespace RenderScene
         // A new animated mesh needs a BLAS, a posed UAV, immutable bind
         // data and skinning. Leave room for at least one such upload even
         // under pressure when the other two lanes have reserved their share.
-        static constexpr size_t MeshCost(bool posed, size_t capacity)
+        static constexpr size_t MeshCost(bool posed, size_t capacity, size_t indices = 0)
         {
-            return posed ? (std::min)(size_t(5),capacity-2*(capacity/4)) : 1;
+            // One extra unit per 2048 triangles limits dense uploads without
+            // letting one landmark exhaust the whole packet.
+            const size_t geometry = (std::min)(size_t(4),indices / (3u*2048u));
+            const size_t available = (std::max)(size_t(1),capacity-2*(capacity/4));
+            return (std::min)(available,geometry + (posed ? 5u : 1u));
         }
 
         void Begin(size_t capacity)

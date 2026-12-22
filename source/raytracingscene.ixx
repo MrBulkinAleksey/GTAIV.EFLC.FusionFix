@@ -8064,8 +8064,8 @@ namespace
                     link.auditSerial, shared.BuiltInstances, link.auditSubmitted);
                 link.auditSubmitted = 0;
             }
-            // Cap per-frame BLAS uploads at 48 meshes so initial scene streaming and teleports
-            // stay well below the 2-second Windows GPU TDR limit during initial uploads.
+            // Up to 48 upload units per packet. New animated and dense meshes
+            // consume more units during streaming and teleports.
             constexpr uint32_t RuntimeMaxNewMeshes = 48u;
             if (shared.MeshResultCount != 0)
                 link.newMeshLimit = (std::min)(link.newMeshLimit + Connection::StartupMeshBatchStep, RuntimeMaxNewMeshes);
@@ -8303,7 +8303,7 @@ namespace
                 if (!ready && cost.requested != nextGeneration)
                 {
                     cost.requested = nextGeneration;
-                    uploads.remaining[lane(inst)] += Budget::MeshCost(posed,capacity);
+                    uploads.remaining[lane(inst)] += Budget::MeshCost(posed,capacity,inst.mesh->indices.size());
                 }
                 auto& request = admissions.emplace_back(Admission{&cost,nullptr,posed});
                 if (inst.placementSet)
@@ -8394,7 +8394,8 @@ namespace
                     }
                     const auto byteLimit = size_t(Protocol::GeometryCapacity * (1.f - pressure * 0.75f));
                     if ((newMeshes && bytes + payload > byteLimit) ||
-                        payload + remainingPoses > Protocol::GeometryCapacity - bytes || !uploads.Admit(lane(instance),Budget::MeshCost(isDynamic,capacity)))
+                        payload + remainingPoses > Protocol::GeometryCapacity - bytes ||
+                        !uploads.Admit(lane(instance),Budget::MeshCost(isDynamic,capacity,mesh.indices.size())))
                     {
                         reject(Reason::Upload);
                         ++counts.deferred;
