@@ -1597,7 +1597,7 @@ namespace
         {
             RenderScene::PresentationIntervals intervals;
             uint32_t frames = 0, generated = 0, expired = 0, cut = 0, amdRequested = 0;
-            uint32_t calls = 0;
+            uint32_t calls = 0, latencyTimeouts = 0, skippedForLatency = 0, latencyFailures = 0;
             double presentMs = 0.0, presentMax = 0.0, latencyMs = 0.0;
             double gapMs = 0.0, beforePacingMs = 0.0;
             RenderScene::PresentationError error;
@@ -1696,18 +1696,26 @@ namespace
 
         // Acquire once per Present. Select the image after both waits so a
         // stale interpolation can yield its slot to the rendered frame.
-        void AcquireSlot()
+        bool AcquireSlot()
         {
+            bool timedOut = false;
             // Hide can cancel a job during either wait. Keep a successful
             // latency wait for the next Present on this swap chain.
             if (latency && !latencyReady)
             {
                 const auto start = FrameQpc();
-                latencyReady = WaitForSingleObjectEx(latency, 100, TRUE) == WAIT_OBJECT_0;
+                // This worker owns no window message loop. An alertable
+                // wakeup is not a swap-chain signal.
+                const auto result = WaitForSingleObject(latency, 100);
+                latencyReady = result == WAIT_OBJECT_0;
+                timedOut = result == WAIT_TIMEOUT;
+                stats.latencyTimeouts += timedOut;
+                stats.latencyFailures += result == WAIT_FAILED;
                 stats.latencyMs += Win32FrameClock::Milliseconds(FrameQpc() - start);
             }
             allocatorIndex = (allocatorIndex + 1) % Lists;
             WaitLocal(allocatorValues[allocatorIndex], 1000);
+            return !timedOut;
         }
 
         struct Flip
@@ -1843,16 +1851,17 @@ namespace
             cadence.Advance(job.arrived.QuadPart,Win32FrameClock::Frequency(),job.reset);
             const double frameMs = cadence.milliseconds;
             untilShow.Record("Prepare to display processing", job.preparedAt);
-            AcquireSlot();
+            const bool onTime = AcquireSlot();
             if (RetireIfStale(job, readyFence, readyValue)) return;
             const bool interpolate = job.showGenerated && generatedTexture && frameMs > 0.0;
-            const bool expired = interpolate && PairExpired(job.pairStart);
-            if (expired)
+            const auto action = RenderScene::PlanPair(interpolate,!onTime,interpolate && PairExpired(job.pairStart));
+            if (action == RenderScene::PairAction::Expired || !onTime)
             {
-                ++stats.expired;
+                stats.expired += action == RenderScene::PairAction::Expired;
+                stats.skippedForLatency += action == RenderScene::PairAction::LatencyTimeout;
                 cadence = {};
             }
-            if (interpolate && !expired)
+            if (action == RenderScene::PairAction::Interpolate)
             {
                 const auto previous = stats.intervals.visibility == job.visibility ? stats.intervals.last : 0;
                 const auto generated = Show(job, generatedTexture, readyFence, readyValue, nullptr, 0);
@@ -1873,8 +1882,9 @@ namespace
                 if (RetireIfStale(job)) return;
                 // A latency wait or allocator stall already separates the two
                 // presents. Acquire first so the delay includes that time.
-                AcquireSlot();
-                if (pace && !cut)
+                const bool renderedOnTime = AcquireSlot();
+                if (!renderedOnTime) cadence = {};
+                if (pace && !cut && renderedOnTime)
                 {
                     if (RetireIfStale(job)) return;
                     cut = !WaitForPresentationDelay(aim,job.pairStart,shownAt,frequency);
@@ -1913,6 +1923,9 @@ namespace
                     s.generated ? s.beforePacingMs / s.generated : 0.0, s.generated ? s.error.targetMs / s.generated : 0.0,
                     s.generated ? s.error.absoluteMs / s.generated : 0.0, s.error.peakMs, s.cut, s.AveragePresentMs(), s.presentMax,
                     s.calls ? s.latencyMs / s.calls : 0.0);
+                if (s.latencyTimeouts || s.latencyFailures)
+                    Log("Present latency: %u waits timed out, %u failed, %u generated frames skipped",
+                        s.latencyTimeouts, s.latencyFailures, s.skippedForLatency);
                 const auto& b = s.balance;
                 if (b.samples)
                     Log("Manual rendered to generated Present: %.2f ms (peak %.2f, %u measured), back to rendered %.2f ms, "

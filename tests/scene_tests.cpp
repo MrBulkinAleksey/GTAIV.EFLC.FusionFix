@@ -484,6 +484,17 @@ TEST(presentation_balance_exposes_alternating_gaps_and_rejects_broken_triples)
     CHECK(balance.samples == 4);
 }
 
+TEST(helper_latency_timeout_spends_the_slot_on_rendered_output)
+{
+    using RS::PairAction;
+    CHECK(RS::PlanPair(true,false,false) == PairAction::Interpolate);
+    CHECK(RS::PlanPair(true,true,false) == PairAction::LatencyTimeout);
+    CHECK(RS::PlanPair(true,true,true) == PairAction::Expired);
+    CHECK(RS::PlanPair(true,false,true) == PairAction::Expired);
+    CHECK(RS::PlanPair(false,true,false) == PairAction::RenderOnly);
+    CHECK(RS::PlanPair(false,false,false) == PairAction::RenderOnly);
+}
+
 TEST(helper_pacing_skips_an_occluded_or_expired_first_flip)
 {
     using RS::CanPaceAfterFlip;

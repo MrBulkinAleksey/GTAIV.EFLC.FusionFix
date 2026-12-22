@@ -87,6 +87,18 @@ namespace RenderScene
         }
     };
 
+    // When the swap chain has already missed its latency deadline, give
+    // the prepared allocator to the rendered frame. Never wait twice for
+    // the same pair on a stalled swap chain.
+    enum class PairAction { RenderOnly, Interpolate, Expired, LatencyTimeout };
+
+    constexpr PairAction PlanPair(bool interpolate, bool timedOut, bool expired)
+    {
+        if (!interpolate) return PairAction::RenderOnly;
+        if (expired) return PairAction::Expired;
+        return timedOut ? PairAction::LatencyTimeout : PairAction::Interpolate;
+    }
+
     // A status-only Present has no visible partner to space. A blocking
     // flip can also exhaust the pair's lifetime before the copy fence wait.
     constexpr bool CanPaceAfterFlip(int64_t pairStart, int64_t presented, int64_t returned, int64_t frequency)
