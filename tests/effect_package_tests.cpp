@@ -89,6 +89,7 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
     std::vector<DWORD> words(effect.size() / sizeof(DWORD));
     std::memcpy(words.data(), effect.data(), effect.size());
     unsigned checked = 0;
+    unsigned skinFilters = 0;
     bool generalFilter = false, unitFilter = false, fullUnitFilter = false, fullTwoFilter = false;
     for (size_t start = 0; start + 2 < words.size(); ++start)
     {
@@ -97,7 +98,8 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
             continue;
         MarchBounds bounds;
         DWORD samples[16]{};
-        bool denoise = false;
+        bool denoise = false, skin = false;
+        unsigned branches = 0;
         size_t i = start + 1;
         for (;;)
         {
@@ -111,14 +113,27 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
             {
                 const std::string_view table(effect.data() + i * sizeof(DWORD), count * sizeof(DWORD));
                 denoise |= table.find("fDenoiseSSROnly") != std::string_view::npos;
+                skin |= table.find("vec4SkinStep") != std::string_view::npos;
             }
-            if (denoise && !CountTextureRead(op, words.data() + i, count, samples)) return false;
+            if (skin && (op == D3DSIO_IF || op == D3DSIO_IFC)) ++branches;
+            if ((denoise || skin) && !CountTextureRead(op, words.data() + i, count, samples)) return false;
             if (!bounds.Observe(token, words.data() + i, count))
             {
                 std::printf("%s has a nonpositive loop limit at byte %zu\n", name, (i - 1) * sizeof(DWORD));
                 return false;
             }
             i += count;
+        }
+        if (skin)
+        {
+            // Both axes still need the complete near-field profile. The
+            // old shader only branched once to reject non-skin or far pixels.
+            DWORD taps = 0;
+            for (DWORD reads : samples)
+                if (reads > taps) taps = reads;
+            std::printf("%s skin profile reads %lu, branches %u\n", name, taps, branches);
+            if (taps != 17 || branches < 4) return false;
+            ++skinFilters;
         }
         if (denoise)
         {
@@ -145,7 +160,7 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
     }
     std::printf("%s checked %u compiled march limits\n", name, checked);
     return checked != 0 && (std::strcmp(name, "SSR") != 0 ||
-        (generalFilter && unitFilter && fullUnitFilter && fullTwoFilter));
+        (generalFilter && unitFilter && fullUnitFilter && fullTwoFilter && skinFilters == 2));
 }
 
 TEST(fxc_loop_guard_follows_the_signed_scalar_consumed_by_break_ge)

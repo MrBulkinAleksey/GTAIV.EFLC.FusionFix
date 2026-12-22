@@ -2765,21 +2765,40 @@ float4 SkinLight_PS(float2 uv : TEXCOORD0) : COLOR0
     return float4(tex2Dlod(SceneTex, float4(uv, 0, 0)).rgb / SkinAlbedo(uv), LinearDepth(uv));
 }
 
+float3 SkinTap(float2 uv, float4 centre, float2 stepUV, float4 kernel)
+{
+    float4 s = tex2Dlod(SkinLightTex, float4(uv + kernel.w * stepUV, 0, 0));
+    // Keep light across slopes up to about 75 degrees. Replace another
+    // surface (a nose past a cheek) or missing skin with the centre.
+    float lateral = abs(kernel.w) * vec4SkinStep.w;
+    float away = s.a > 0.0 ? saturate(abs(s.a - centre.a) / (4.0 * lateral + 0.005 + 0.002 * centre.a) - 1.0) : 1.0;
+    return kernel.rgb * lerp(s.rgb, centre.rgb, away);
+}
+
 // SkinLightTex blurred along vec4SkinStep.xy around centre, its own texel.
 float3 SkinBlur(float2 uv, float4 centre)
 {
     float2 stepUV = vec4SkinStep.xy / centre.a;
     float3 sum = centre.rgb * kSkinKernel[0].rgb;
+    // The host's cutoff is for the outermost tap at two units.
+    // Group symmetric taps by radius. Once the wider pair fits inside
+    // 0.49 texel, all four point samples have the centre's colour and
+    // depth. The kernel indices and folded weights are compile-time constants.
     [unroll]
-    for (int i = 1; i < 17; ++i)
+    for (int i = 1; i <= 7; i += 2)
     {
-        float4 s = tex2Dlod(SkinLightTex, float4(uv + kSkinKernel[i].w * stepUV, 0, 0));
-        // Skin keeps its light across slopes of up to about 75 degrees to the view, give or take
-        // what the half float depth holds; a bigger step in depth is another surface (a nose
-        // past a cheek), and there, as where it is not skin, the centre's light stands in.
-        float lateral = abs(kSkinKernel[i].w) * vec4SkinStep.w;
-        float away = s.a > 0.0 ? saturate(abs(s.a - centre.a) / (4.0 * lateral + 0.005 + 0.002 * centre.a) - 1.0) : 1.0;
-        sum += kSkinKernel[i].rgb * lerp(s.rgb, centre.rgb, away);
+        float4 a = kSkinKernel[i], b = kSkinKernel[i + 1];
+        float4 c = kSkinKernel[16 - i], d = kSkinKernel[17 - i];
+        [branch]
+        if (i > 1 && centre.a > vec4SkinStep.z * (0.5 * abs(a.w)))
+            sum += centre.rgb * (a.rgb + b.rgb + c.rgb + d.rgb);
+        else
+        {
+            sum += SkinTap(uv, centre, stepUV, a);
+            sum += SkinTap(uv, centre, stepUV, b);
+            sum += SkinTap(uv, centre, stepUV, c);
+            sum += SkinTap(uv, centre, stepUV, d);
+        }
     }
     return sum;
 }

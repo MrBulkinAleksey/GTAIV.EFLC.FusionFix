@@ -500,6 +500,8 @@ Use a **render size** of 1280 × 800. Press **Ctrl+Shift+F10** after a few gamep
 | Screen clouds | Off / half / full | 0 / 7.81 / 31.25 |
 | Skin scattering | Off / on | 0 / 15.625 |
 
+Use skin debug view 9 on a face while slowly approaching it. Each scattering axis uses 17 point samples up close. At more than 1/16, 1/4 and 9/16 of the last blur depth, groups of four taps fit within the centre texel and can reuse it. Check the transition at each distance and compare sharp features near the nose and hairline. The packaged effect check counts the complete profile and conditional branches on both axes.
+
 For the D3D9 SSR rows use `RayTracedScreenEffects = 0`, half-size march depth, temporal accumulation, neighbour fill and smoothing. The helper can otherwise take over tracing. Check the logged distance format. Both formats preserve negative receiver markers, misses and positive ray distances in the red channel. A rejected mixed-format draw retries without distances for that frame and requests RGBA16F on the next local trace. Toggle full, half and off while looking at glass and wet paint. Check a camera cut and repeat at an odd internal size with FSR. Use **Ctrl+Shift+F11** for a separate trace of viewports, the temporal input and lighting. Its texture readbacks affect timings.
 
 For D3D9 lighting and AO, set `RayTracedScreenEffects = 0` and use the default smoothing and temporal settings. Wait for scene history and a lit outdoor frame. After a reload, log again a few frames later to read the new allocation. A temporary handoff to DXR can keep previous textures available for fallback. Explicitly switching the host effect off frees its private textures.

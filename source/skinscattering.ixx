@@ -99,8 +99,8 @@ export IDirect3DBaseTexture9* RenderSkinScattering(IDirect3DDevice9* pDevice, ID
             FAILED(effect->SetTexture(h.DepthTex2D, depth)) ||
             FAILED(effect->SetFloat(h.fSkinStrength, R.fSkinScatteringStrength)))
             return nullptr;
-        SetDepthRange(effect, h, R.SkinCamera[2], R.SkinCamera[3]);
-        if (!DrawEffectPass(pDevice, effect, h.techSkinLight, light.targets[0].surface, width, height, kProfSkinLight))
+        if (!SetDepthRange(effect, h, R.SkinCamera[2], R.SkinCamera[3]) ||
+            !DrawEffectPass(pDevice, effect, h.techSkinLight, light.targets[0].surface, width, height, kProfSkinLight))
             return nullptr;
         // A kernel unit is half SkinScatteringWidth, and a metre at view depth 1 spans _11 / 2
         // of the screen across and _22 / 2 down.
