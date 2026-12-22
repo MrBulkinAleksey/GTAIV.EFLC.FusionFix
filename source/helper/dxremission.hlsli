@@ -210,8 +210,6 @@ EmissionHits GatherEmission(RayDesc ray, float solidDistance, out uint animatedH
 
 float3 PaneTransmission(RayDesc ray, float limit, uint mask);
 
-static const float EmitterReach = 16.0;
-
 // Keep one visibility query for the entire stack. Only layers within
 // the cosine ray's range participate in the balance heuristic.
 float4 TraceMeshLighting(RayDesc ray, float solidDistance, out float firstDistance, bool guided,

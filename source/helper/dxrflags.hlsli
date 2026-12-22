@@ -1145,11 +1145,15 @@ DXR_SHARED float ReceiverDiffuseWeight(float rough, float metal, float spec)
     return (1.0f - metal) * (1.0f - (1.0f - rough) * spec);
 }
 
+// The cosine and emitter proposals must cover the same segment.
+static DXR_SHARED const float DiffuseRayMin = 0.035f;
+static DXR_SHARED const float EmitterReach = 16.0f;
+
 // Edited area lights trace their own connections. Only a diffuse
 // bounce or an actual emissive mesh needs a long hemisphere ray.
 DXR_SHARED float DiffuseReach(bool ao, bool gi, bool emissive, bool hasMeshes)
 {
-    if (gi || (emissive && hasMeshes)) return 16.0f;
+    if (gi || (emissive && hasMeshes)) return EmitterReach;
     return ao ? AmbientRayReach : 0.0f;
 }
 

@@ -232,11 +232,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     float3 emitter = 0.0;
     if ((flags & FlagEmissive) && (flags & FlagHasEmissive))
     {
-        float unused, scale;
-        float4 guide;
-        emitter = albedo * SampleEmitter(worldPos+lift,normal,0.0,state,unused,false,
-            0.0,scale,guide,EmitterReach);
-        reservoirTotal *= scale;
+        float unused;
+        emitter = albedo * SampleEmitter(worldPos+lift,normal,0.0,state,unused,false);
     }
     const bool tail = chosen != 0xffffffffu && chosenScore > 0.002 && reservoirTotal > 0.0;
     float secondShadow = 0.0;

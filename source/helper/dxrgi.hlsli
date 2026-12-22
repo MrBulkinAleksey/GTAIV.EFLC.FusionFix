@@ -291,7 +291,7 @@ RayDesc DiffuseSegment(float3 origin, float3 direction)
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = direction;
-    ray.TMin = 0.035;
+    ray.TMin = DiffuseRayMin;
     ray.TMax = DiffuseRayReach();
     return ray;
 }

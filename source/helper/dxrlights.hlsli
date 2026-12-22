@@ -578,15 +578,14 @@ bool KeepGuide(float importance, inout uint state, out float survival, uint tile
 // Project the most important nearby emitter onto a rectangle perpendicular to the
 // receiver-to-centre direction. This proposal never substitutes for the actual mesh.
 float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight,
-    bool needWeight, out float4 guide, float cosineReach, float rayMin, float guideReach, uint tile)
+    bool needWeight, out float best, out float density)
 {
-    guide = 0.0;
+    best = density = 0.0;
     diffuseWeight = 1.0;
     int2 cell = int2(floor((origin.xy - gridOrigin.xy) / 24.0));
     if (any(cell < 0) || any(cell >= 16)) return 0.0;
     uint index = cell.y * 16 + cell.x;
     uint mask = signMasks[index >> 2u][index & 3u];
-    float best = 0.0;
     uint selected = 0u;
     [loop]
     while (mask != 0u)
@@ -596,7 +595,7 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
         float3 delta = signCenters[j].xyz - origin;
         float r = signCenters[j].w;
         float d2 = dot(delta, delta);
-        if (d2 < 0.04 || d2 > (16.0 + r) * (16.0 + r)) continue;
+        if (d2 < 0.04 || d2 > (EmitterReach + r) * (EmitterReach + r)) continue;
         float projected = saturate((dot(delta,n) + r) * rsqrt(d2));
         float score = projected * signExtents[j].w * r*r / (d2 + r*r);
         if (score > best) { best = score; selected = j; }
@@ -622,24 +621,9 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
     float x = Random(state);
     float y = Random(state);
     float2 uv = (2.0 * float2(x,y) - 1.0) * halfSize;
-    RayDesc ray;
-    ray.Origin = origin;
-    ray.Direction = normalize(axis + u * uv.x + v * uv.y);
-    ray.TMin = rayMin;
-    ray.TMax = guideReach;
-    float nl = dot(n,ray.Direction);
-    if (nl <= 0.0) return 0.0;
-    float survival;
-    if (!KeepGuide(best,state,survival,tile)) return 0.0;
-    CountEvent(22);
-    float t;
-    float3 guideOnly;
-    float3 emitted = TraceMeshLighting(ray,ray.TMax,t,true,cosineReach,guideOnly).rgb;
-    if (t < 0.0 || !any(emitted+guideOnly > 0.0)) return 0.0;
-    CountEvent(23);
-    float c = saturate(dot(ray.Direction,axis));
-    guide = float4(ray.Direction,t);
-    return WeightGuide(emitted,guideOnly,CosineDensity(saturate(nl)),SignDensity(area,c),any(diffuseDir != 0.0)) / survival;
+    float3 direction = normalize(axis + u * uv.x + v * uv.y);
+    density = SignDensity(area,saturate(dot(direction,axis)));
+    return direction;
 }
 
 // Convert the area density to solid angle for every proposal covering this
@@ -666,11 +650,8 @@ float NeePdf(uint4 ids, float4 probabilities, float3 origin, float3 dir)
 }
 
 float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight,
-    bool needWeight, float lampWeight, out float lampScale, out float4 guide, float cosineReach, float rayMin = 0.035,
-    float guideReach = EmitterReach, uint tile = GuideTiles)
+    bool needWeight, uint tile = GuideTiles)
 {
-    guide = 0.0;
-    lampScale = 1.0;
     diffuseWeight = 1.0;
     int2 cell = int2(floor((origin.xy - gridOrigin.xy - 64.0) / 8.0));
     uint4 ids = 0;
@@ -683,87 +664,79 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
         bool rect = tri.radius < 0.0;
         float3 d = tri.p - origin + (tri.u + tri.v) * (rect ? 0.5 : 1.0/3.0);
         float d2 = dot(d,d);
-        float reach = 16.0 + abs(tri.radius);
+        float reach = EmitterReach + abs(tri.radius);
         if (d2 < 0.0001 || d2 > reach * reach) continue;
         float projected = (rect ? 1.0 : 0.5) * abs(dot(cross(tri.u,tri.v), d)) * rsqrt(d2);
         float facing = saturate((dot(n,d) + abs(tri.radius)) * rsqrt(d2));
         weights[i] = tri.gain * projected * facing / (d2 + tri.area);
     }
     float total = dot(weights, float4(1,1,1,1));
-    if (total <= 1e-6) return SampleSignBounds(origin,n,diffuseDir,state,diffuseWeight,needWeight,guide,cosineReach,rayMin,guideReach,tile);
-
-    // Combine the triangle proposals and the resampled local-light tail before
-    // tracing visibility. Keep both reciprocal selection probabilities bounded.
-    float emitterScale = 1.0;
-    if (lampWeight > 0.0)
-    {
-        float probability = clamp(total/(total+lampWeight),0.125,0.875);
-        if (Random(state) >= probability)
-        {
-            lampScale = rcp(1.0-probability);
-            return 0.0;
-        }
-        lampScale = 0.0;
-        emitterScale = rcp(probability);
-    }
-    weights /= total;
-    float pick = Random(state);
-    uint selected = 0;
-    [unroll] for (uint j = 0; j < 4; ++j)
-    {
-        if (weights[j] > 0.0 && pick >= 0.0) selected = j;
-        pick -= weights[j];
-    }
-    NeeTriangle target = neeTriangles[max(1u, ids[selected]) - 1u];
-    float x = Random(state);
-    float y = Random(state);
-    float3 delta = target.p - origin + (target.radius < 0.0 ?
-        x*target.u+y*target.v : sqrt(x)*lerp(target.u,target.v,y));
-    bool companion = any(diffuseDir != 0.0);
-    // The guided estimator still has a companion on misses. Only the
-    // reciprocal weight for the diffuse contribution can be skipped.
-    [branch] if (companion && needWeight)
-    {
-        float cosine = CosineDensity(saturate(dot(n,diffuseDir)));
-        diffuseWeight = EmitterBalance(cosine,NeePdf(ids,weights,origin,diffuseDir),false);
-    }
-
-    if (dot(n,delta) <= 0.0) return 0.0;
-    float survival;
-    if (!KeepGuide(total,state,survival,tile)) return 0.0;
-    emitterScale /= survival;
+    const bool bounds = total <= 1e-6;
+    const bool companion = any(diffuseDir != 0.0);
+    float density = 0.0;
     RayDesc ray;
     ray.Origin = origin;
-    ray.Direction = normalize(delta);
-    ray.TMin = rayMin;
-    ray.TMax = guideReach;
-    CountEvent(20);
+    ray.TMin = DiffuseRayMin;
+    ray.TMax = EmitterReach;
+    [branch] if (bounds)
+    {
+        ray.Direction = SampleSignBounds(origin,n,diffuseDir,state,diffuseWeight,needWeight,total,density);
+        if (dot(n,ray.Direction) <= 0.0) return 0.0;
+    }
+    else
+    {
+        weights /= total;
+        float pick = Random(state);
+        uint selected = 0;
+        [unroll] for (uint j = 0; j < 4; ++j)
+        {
+            if (weights[j] > 0.0 && pick >= 0.0) selected = j;
+            pick -= weights[j];
+        }
+        NeeTriangle target = neeTriangles[max(1u, ids[selected]) - 1u];
+        float x = Random(state);
+        float y = Random(state);
+        float3 delta = target.p - origin + (target.radius < 0.0 ?
+            x*target.u+y*target.v : sqrt(x)*lerp(target.u,target.v,y));
+        // The guided estimator still has a companion on misses. Only the
+        // reciprocal weight for the diffuse contribution can be skipped.
+        [branch] if (companion && needWeight)
+        {
+            float cosine = CosineDensity(saturate(dot(n,diffuseDir)));
+            diffuseWeight = EmitterBalance(cosine,NeePdf(ids,weights,origin,diffuseDir),false);
+        }
+        if (dot(n,delta) <= 0.0) return 0.0;
+        ray.Direction = normalize(delta);
+    }
+
+    // Both proposals use the same emission stack and visibility query.
+    // CountEvent aggregates a wave at one index, so split the counters.
+    float survival;
+    if (!KeepGuide(total,state,survival,tile)) return 0.0;
+    [branch] if (bounds) CountEvent(22);
+    else CountEvent(20);
     float t;
     float3 guideOnly;
-    float3 emitted = TraceMeshLighting(ray,ray.TMax,t,true,cosineReach,guideOnly).rgb;
+    float3 emitted = TraceMeshLighting(ray,ray.TMax,t,true,EmitterReach,guideOnly).rgb;
     if (t < 0.0 || !any(emitted+guideOnly > 0.0)) return 0.0;
-    CountEvent(21);
-    float density = NeePdf(ids, weights, origin, ray.Direction);
-    if (density <= 0.0) return 0.0;
+    [branch] if (bounds) CountEvent(23);
+    else
+    {
+        CountEvent(21);
+        density = NeePdf(ids,weights,origin,ray.Direction);
+        if (density <= 0.0) return 0.0;
+    }
+    if (tile < GuideTiles && t > 0.0) InterlockedOr(workList[GUIDE_OBSERVATIONS + tile],2u);
     float cosine = CosineDensity(saturate(dot(n,ray.Direction)));
-    guide = float4(ray.Direction,t);
-    return emitterScale*WeightGuide(emitted,guideOnly,cosine,density,companion);
+    return WeightGuide(emitted,guideOnly,cosine,density,companion) / survival;
 }
 
 float3 SampleSign(uint2 pixel, float3 origin, float3 n, float3 diffuseDir, inout uint state, out float diffuseWeight, bool needWeight)
 {
-    float unused;
-    float4 guide;
     uint2 at = ScreenTile(pixel,uint2(16,16),renderSize);
     uint tile = guideFeedback ? at.y * 16u + at.x : GuideTiles;
-    float3 result = SampleEmitter(origin,n,diffuseDir,state,diffuseWeight,needWeight,0.0,unused,guide,
-        EmitterReach,0.035,EmitterReach,tile);
-    if (guideFeedback && guide.w > 0.0) InterlockedOr(workList[GUIDE_OBSERVATIONS + tile],2u);
-    return result;
+    return SampleEmitter(origin,n,diffuseDir,state,diffuseWeight,needWeight,tile);
 }
-
-float ShadowReach(float distanceToSource, float gap);
-float3 LightTransmission(float3 origin, float3 direction, float minT, float limit, float weight);
 
 // Uniform point on a rectangle, ellipse or lateral cylinder. Colour is
 // the authored total strength, so the uniform area PDF cancels with the

@@ -6351,7 +6351,8 @@ TEST(scene_emitter_layer_ranges_and_blocker_tolerance)
     const float rear=GuideFactor(p,q,EmitterOverlap(14.f,13.f));
     CHECK(std::abs(front-1.f/3.f)<1e-6f && rear==0.5f);
     CHECK(EmitterTolerance(true)<0.01f && EmitterTolerance(false)>0.01f);
-    for (float distance : {0.035f,0.07f,0.25f,1.f,4.f,16.f})
+    CHECK(DiffuseRayMin == 0.035f && EmitterReach == 16.f);
+    for (float distance : {DiffuseRayMin,0.07f,0.25f,1.f,4.f,EmitterReach})
     {
         for (bool controlled : {false,true})
         {
