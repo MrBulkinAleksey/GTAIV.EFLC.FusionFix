@@ -4180,6 +4180,26 @@ TEST(upscale_donors_and_reflections_must_fit_the_previous_raster_after_jitter)
         }
 }
 
+TEST(interpolation_preserves_the_near_side_of_a_glossy_depth_edge)
+{
+    using namespace UpscaleInput;
+    for (unsigned flags : {InputReflection, InputReflection | OutputMasks | InputTransparency})
+    {
+        for (unsigned farther = 0; farther <= 8; ++farther)
+        {
+            const bool thin = ThinForeground(farther,5,5,10,10);
+            const bool edge = ReflectionSilhouette(flags | InputInterpolation,thin,farther);
+            CHECK(AllowReflectionMotion(false,edge,0.f,true) == (farther == 0));
+            CHECK(!AllowReflectionMotion(true,edge,0.f,true));
+            CHECK(ReflectionSilhouette(flags,thin,farther) == (farther >= 5));
+        }
+    }
+    // At a straight edge only the three taps across it see the road.
+    // Keep the masks for a strong reflection even with no motion blend.
+    CHECK(!ThinForeground(3,5,5,10,10));
+    CHECK(ReflectionCanRaiseMasks(1.f,0.f,0.f,true));
+}
+
 TEST(upscale_reflection_motion_ignores_depth_slope_but_preserves_silhouettes)
 {
     using namespace UpscaleInput;

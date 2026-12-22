@@ -167,16 +167,22 @@ INPUT_SHARED bool InputBorrowInside(float x, float y, int dx, int dy, MotionWind
     return MotionVisible(x,y,bounds) && MotionVisible(x + float(dx),y + float(dy),bounds);
 }
 
-// A slight depth slope across the receiver is not a silhouette. Protect
-// actual foreground edges, thin objects and transparent receivers.
-INPUT_SHARED bool ReflectionMotionCandidate(bool foreground, bool thin, bool receiverInside)
+// A broad foreground edge can have only one to three background taps.
+// Interpolation may pair the edge vector with its depth for any of those
+// neighbours. Keep that vector on the physical surface, even on a glossy rim.
+INPUT_SHARED bool ReflectionSilhouette(INPUT_UINT features, bool thin, INPUT_UINT farther)
 {
-    return !foreground && !thin && receiverInside;
+    return thin || ((features & InputInterpolation) != 0u && farther != 0u);
 }
 
-INPUT_SHARED bool AllowReflectionMotion(bool foreground, bool thin, float alpha, bool receiverInside)
+INPUT_SHARED bool ReflectionMotionCandidate(bool foreground, bool silhouette, bool receiverInside)
 {
-    return ReflectionMotionCandidate(foreground, thin, receiverInside) && alpha < 0.1f;
+    return !foreground && !silhouette && receiverInside;
+}
+
+INPUT_SHARED bool AllowReflectionMotion(bool foreground, bool silhouette, float alpha, bool receiverInside)
+{
+    return ReflectionMotionCandidate(foreground, silhouette, receiverInside) && alpha < 0.1f;
 }
 
 // The local edge can only lower this bound. Reject a bad tracked

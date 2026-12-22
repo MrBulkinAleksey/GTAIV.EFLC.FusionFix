@@ -143,7 +143,8 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // needs transparency for eligible pixels with a usable reflected hit.
     float4 hit = 0.0;
     const bool needMasks = masks && ReflectionCanRaiseMasks(1.0, reactive, coverage, true);
-    bool mixReflection = AllowReflectionMotion(hasForeground, thin, alpha, receiverInside);
+    const bool silhouette = ReflectionSilhouette(features,thin,farCount);
+    bool mixReflection = AllowReflectionMotion(hasForeground, silhouette, alpha, receiverInside);
     [branch] if (reflected && (needMasks || mixReflection))
         hit = reflection[p];
     const bool validHit = hit.w > 0.0 && all(isfinite(hit));
@@ -158,7 +159,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const float2 oldHit = centrePx + hit.xy * float2(renderSize);
         mixReflection = MotionWithinViewport(hit.x, hit.y) && MotionVisible(oldHit.x, oldHit.y, motionWindow);
         [branch] if (mixReflection && !masks && (features & InputTransparency))
-            mixReflection = AllowReflectionMotion(hasForeground, thin, InputAlpha(p), receiverInside);
+            mixReflection = AllowReflectionMotion(hasForeground, silhouette, InputAlpha(p), receiverInside);
     }
     const float hitConfidence = saturate(hit.w);
     const bool maskReflection = masks && ReflectionCanRaiseMasks(hitConfidence, reactive, coverage, differentMotion);
