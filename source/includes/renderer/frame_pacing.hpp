@@ -149,6 +149,14 @@ namespace RenderScene
             else if (milliseconds > 0.0) milliseconds += (elapsed - milliseconds) * 0.1;
             else milliseconds = elapsed;
         }
+
+        // A rendered-only job may have no Evaluate timestamp. Its arrival
+        // still bounds the queue wait and the time inside Present.
+        void FinishFlip(int64_t pairStart, int64_t presented, int64_t returned, int64_t frequency)
+        {
+            if (!CanPaceAfterFlip(pairStart ? pairStart : last,presented,returned,frequency))
+                *this = {};
+        }
     };
 
     // Measure rendered Present calls independently of the interpolation

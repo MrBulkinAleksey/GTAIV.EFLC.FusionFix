@@ -1721,7 +1721,7 @@ namespace
         struct Flip
         {
             uint64_t copied;
-            int64_t presentStart, presentEnd;
+            int64_t presentStart;
         };
 
         // source into the next back buffer once waitFence reaches waitValue, then presented; signalFence reaches
@@ -1776,8 +1776,9 @@ namespace
             // A status such as DXGI_STATUS_OCCLUDED must break the
             // interval, including across two successful rendered calls.
             const auto presented = hr == S_OK ? start : 0;
-            stats.intervals.Record(presented,Win32FrameClock::Frequency(),job.visibility,source == presentTexture);
-            if (!presented && !amd) cadence = {};
+            const auto frequency = Win32FrameClock::Frequency();
+            stats.intervals.Record(presented,frequency,job.visibility,source == presentTexture);
+            if (!amd) cadence.FinishFlip(job.pairStart,presented,returned,frequency);
             stats.presentMs += ms;
             stats.presentMax = std::max(stats.presentMax, ms);
             if (FAILED(hr) && !failed.exchange(true))
@@ -1797,7 +1798,7 @@ namespace
             }
             // The first Present can block on a queue or a vblank. Keep its
             // entry time separate from the later point used to pace the pair.
-            return {copied, presented, returned};
+            return {copied, presented};
         }
 
         // A cancelled job still owns its inputs. Once the generated copy
@@ -1870,8 +1871,8 @@ namespace
                 // Queue order protects both copies. Only pacing needs a CPU
                 // wait for the first one, and only while its flip is useful.
                 const auto frequency = Win32FrameClock::Frequency();
-                const bool pace = aim > 0.0 && RenderScene::CanPaceAfterFlip(
-                    job.pairStart,generated.presentStart,generated.presentEnd,frequency);
+                // Show resets cadence on an occluded or stalled flip.
+                const bool pace = aim > 0.0 && cadence.milliseconds > 0.0;
                 bool cut = pace && interruptPacing.load(std::memory_order_relaxed);
                 if (pace && !cut)
                 {
@@ -1891,10 +1892,6 @@ namespace
                 }
                 if (RetireIfStale(job)) return;
                 const auto rendered = Show(job, presentTexture, nullptr, 0, presentFence, job.presentValue);
-                // A long block inside the second Present can also make
-                // the smoothed interval obsolete before the next job.
-                if (!RenderScene::CanPaceAfterFlip(job.pairStart,rendered.presentStart,rendered.presentEnd,frequency))
-                    cadence = {};
                 if (generated.presentStart && rendered.presentStart >= shownAt && shownAt >= generated.presentStart)
                 {
                     // Measure the whole interval between CPU Present calls,

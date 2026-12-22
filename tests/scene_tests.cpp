@@ -573,6 +573,27 @@ TEST(presentation_cadence_restarts_after_a_cut_pause_or_invalid_interval)
     CHECK(timing.milliseconds == 16.0);
 }
 
+TEST(helper_cadence_discards_a_stalled_rendered_frame_even_without_an_interpolation)
+{
+    constexpr int64_t start = int64_t(1) << 55;
+    RS::PresentationCadence timing{start,16.0};
+    timing.FinishFlip(0,start+15,start+249,1000);
+    CHECK(timing.milliseconds == 16.0);
+    timing.FinishFlip(0,start+15,start+250,1000);
+    CHECK(!timing.last && !timing.milliseconds);
+    // The following job was already queued before Present returned.
+    timing.Advance(start+16,1000);
+    CHECK(!timing.milliseconds);
+    timing.Advance(start+32,1000);
+    CHECK(timing.milliseconds == 16.0);
+    // A prepared pair includes the time before the display request.
+    timing.FinishFlip(start+10,start+40,start+260,1000);
+    CHECK(!timing.last && !timing.milliseconds);
+    timing.Advance(start+270,1000);
+    timing.FinishFlip(0,0,start+271,1000);
+    CHECK(!timing.last);
+}
+
 TEST(temporal_sdk_timing_resets_at_discontinuities_and_keeps_valid_intervals)
 {
     for (float dt : {0.5f, 16.f, 200.f, 249.99f})
