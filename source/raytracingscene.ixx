@@ -4120,33 +4120,21 @@ namespace
             const auto& bt = inputs.bind[b];
             const auto& wm = inputs.world[b];
             const auto& ir = inputs.inverse[b];
-            // Test before removing the chassis origin. Zero in local space
-            // also describes intact rigid parts. Never collapse the root.
-            if (vehicle && b && wm[3][0] == 0.f && wm[3][1] == 0.f && wm[3][2] == 0.f)
+            const bool usable = SceneSkin::UsableBone(wm,root,vehicle);
+            // Never collapse the root. Resolve the name at most once and
+            // only for a possible hidden pane or optional component.
+            if (vehicle && b && SceneSkin::HiddenVehiclePart(wm,root,windows[b],usable,
+                [&](char* outName, size_t size) {
+                    return Copy(outName,Read<uintptr_t>(boneData + size_t(b)*0xE0),size);
+                }))
             {
-                if (windows[b]) unavailable[b] = true;
-                else
-                {
-                    const auto name = Read<uintptr_t>(boneData + size_t(b)*0xE0);
-                    char bone[24]{};
-                    if (name && Copy(bone,name,sizeof(bone)-1))
-                        for (const char* pane : {"windscreen","windscreen_r","window_lf","window_rf","window_lr","window_rr"})
-                            if (std::strcmp(bone,pane)==0) unavailable[b] = true;
-                }
+                unavailable[b] = true;
+                continue;
             }
-            // Preserve a hidden extra before applying the ordinary fallback
-            // for uninitialised slots. Multiple parts can share this mesh.
-            if (!SceneSkin::UsableBone(wm, root, vehicle))
+            if (!usable)
             {
                 if (!b) return false;
                 if (!vehicle) unavailable[b] = true;
-                else if (!unavailable[b])
-                {
-                    const auto name = Read<uintptr_t>(boneData + size_t(b)*0xE0);
-                    char bone[24]{};
-                    if (name && Copy(bone,name,sizeof(bone)-1) && SceneSkin::HiddenVehicleExtra(bone,wm,root))
-                        unavailable[b] = true;
-                }
                 out[b] = out.front();
                 continue;
             }
@@ -4177,6 +4165,13 @@ namespace
             movingParts->reset();
             for (uint32_t b = 0; b < boneCount; ++b)
             {
+                // A zero matrix hides these triangles from every ray.
+                // Keep it out of the chassis translation below.
+                if (unavailable[b])
+                {
+                    out[b] = {};
+                    continue;
+                }
                 const auto skin = out[b];
                 for (int r = 0; r < 4; ++r)
                     for (int c = 0; c < 3; ++c)
@@ -4191,10 +4186,7 @@ namespace
                             (*movingParts)[b] = true;
                     }
             }
-            // Send a pose even if the remaining bones are rigid. A zero
-            // matrix leaves these triangles with no area for any ray.
-            for (uint32_t b = 1; b < boneCount; ++b)
-                if (unavailable[b]) out[b] = {};
+            // Send the hidden parts even if the remaining bones are rigid.
             *movingParts |= unavailable;
             if (vehiclePose)
             {

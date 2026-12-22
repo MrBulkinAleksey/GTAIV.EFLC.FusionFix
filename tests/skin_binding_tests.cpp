@@ -168,21 +168,42 @@ TEST(skin_vehicle_extras_preserve_the_host_visibility_state)
         world[3][i] = root[i];
         world[i][3] = -431602080.f; // unused lane in the captured pose
     }
+    unsigned reads = 0;
+    const auto hidden = [&](const char* name, bool knownWindow = false) {
+        return SceneSkin::HiddenVehiclePart(world,root,knownWindow,SceneSkin::UsableBone(world,root,true),
+            [&](char* out, size_t size) {
+                ++reads;
+                if (!name || std::strlen(name) > size) return false;
+                std::memcpy(out,name,std::strlen(name));
+                return true;
+            });
+    };
     CHECK(!SceneSkin::UsableBone(world,root,true));
-    CHECK(SceneSkin::HiddenVehicleExtra("extra_5",world,root));
-    CHECK(SceneSkin::HiddenVehicleExtra("extra_10",world,root));
-    CHECK(!SceneSkin::HiddenVehicleExtra("chassis",world,root));
-    CHECK(!SceneSkin::HiddenVehicleExtra("extra_",world,root));
-    CHECK(!SceneSkin::HiddenVehicleExtra("extra_5_mount",world,root));
+    CHECK(hidden("extra_5"));
+    CHECK(hidden("extra_10"));
+    CHECK(!hidden("chassis"));
+    CHECK(!hidden("extra_"));
+    CHECK(!hidden("extra_5_mount"));
+    CHECK(!hidden("window_lf"));
+    reads = 0;
     world[3][0] = 0.f;
-    CHECK(!SceneSkin::HiddenVehicleExtra("extra_5",world,root));
+    CHECK(!hidden("extra_5"));
     world[3][0] = root[0];
     world[1][2] = 1.f;
-    CHECK(!SceneSkin::HiddenVehicleExtra("extra_5",world,root));
+    CHECK(!hidden("extra_5"));
     world[1][2] = 0.f;
     world[0][0] = world[1][1] = world[2][2] = 1.f;
     CHECK(SceneSkin::UsableBone(world,root,true));
-    CHECK(!SceneSkin::HiddenVehicleExtra("extra_5",world,root));
+    CHECK(!hidden("extra_5"));
+    CHECK(reads == 0);
+    world[3][0] = world[3][1] = world[3][2] = 0.f;
+    CHECK(hidden(nullptr,true));
+    CHECK(reads == 0);
+    CHECK(hidden("windscreen_r"));
+    CHECK(hidden("window_rf"));
+    CHECK(!hidden("extra_5"));
+    CHECK(!hidden(nullptr));
+    CHECK(reads == 4);
 }
 
 TEST(skin_cache_keeps_room_for_streamed_attachments)

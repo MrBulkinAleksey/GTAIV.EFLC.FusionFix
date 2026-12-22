@@ -198,17 +198,35 @@ namespace SceneSkin
 
     // RAGE hides an optional vehicle component by collapsing all three
     // axes onto the chassis. The fourth column is padding in the live pose.
-    inline bool HiddenVehicleExtra(std::string_view name, const float (&world)[4][4], const float (&root)[3])
+    inline bool CollapsedAtRoot(const WorldMatrix& world, const float (&root)[3])
     {
-        if (!name.starts_with("extra_") || name.size() == 6) return false;
-        for (char c : name.substr(6))
-            if (c < '0' || c > '9') return false;
         for (int i = 0; i < 3; ++i)
         {
             if (!(std::abs(world[3][i]-root[i]) <= 0.002f)) return false;
             for (int j = 0; j < 3; ++j)
                 if (world[i][j] != 0.f) return false;
         }
+        return true;
+    }
+
+    // Test the live translation before removing the chassis origin. Local
+    // zero is valid on rigid parts. Both hide rules can match at world zero.
+    template<class ReadName>
+    inline bool HiddenVehiclePart(const WorldMatrix& world, const float (&root)[3],
+        bool knownWindow, bool usable, ReadName readName)
+    {
+        const bool atOrigin = world[3][0] == 0.f && world[3][1] == 0.f && world[3][2] == 0.f;
+        if (atOrigin && knownWindow) return true;
+        const bool extra = !usable && CollapsedAtRoot(world,root);
+        if (!atOrigin && !extra) return false;
+        char buffer[24]{};
+        if (!readName(buffer,sizeof(buffer)-1)) return false;
+        const std::string_view name(buffer);
+        if (atOrigin && (name == "windscreen" || name == "windscreen_r" || name == "window_lf" ||
+            name == "window_rf" || name == "window_lr" || name == "window_rr")) return true;
+        if (!extra || !name.starts_with("extra_") || name.size() == 6) return false;
+        for (char c : name.substr(6))
+            if (c < '0' || c > '9') return false;
         return true;
     }
 
