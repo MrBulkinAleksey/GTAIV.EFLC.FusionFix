@@ -718,6 +718,8 @@ Enable AMD frame generation and RT sun shadows. Follow a car on a sunny road wit
 
 At a displacement above three render pixels, inspect the strip swept by the moving shadow. If the short tap is still on the same side, the predicted opposite endpoint can confirm the edge. Repeat across a kerb, a transparent overlay and a passing vehicle. Both short and long edge candidates must follow the camera projection at their own position and depth. Check that the road retains tracking during a turn or zoom and that a moving tyre touching the road cannot confirm a shadow edge. Compare both directions of travel and change render scale during the drive.
 
+On a forward chase, compare an endpoint whose distance differs from the centre by more than 4%. The long search applies the depth tolerance around the predicted road depth after undoing camera rotation and zoom. Check a straight road and a bend. Neither view may extend the search beyond 64 render pixels.
+
 On a hard shadow crossing bare asphalt, compare both the leading and trailing edges with the midpoint of the two rendered frames. A strong match on both sides can now use the entire tracked displacement. If the opposite side differs or a highlight contributes, the correction retains at least 20% of the road motion once the mismatch reaches the rejection threshold. Check for road markings dragged along with the car.
 
 Repeat a chase with changes in pitch, field of view and near clip. The mask and generation shaders project reciprocal view depth directly. The shadow pass shares the rotation-only ray with the surface projection and adds the camera translation scaled by reciprocal depth. Check distant sky edges during translation and the 32 m receiver cutoff while following the vehicle.

@@ -3317,6 +3317,41 @@ TEST(fast_shadow_edges_can_cross_the_near_tap_in_either_direction)
     CHECK(!SearchShadowEndpoint(64.f,0.2f,0.2f,-0.25f,0.2f));
 }
 
+TEST(shadow_endpoint_returns_to_the_current_road_under_zoom_roll_and_perspective)
+{
+    using UpscaleInput::ProjectShadowEndpoint;
+    float m[3][4]{{1,0},{0,1},{0,0}};
+    // Camera advance changes the road depth by more than the local 4% test.
+    auto endpoint = ProjectShadowEndpoint(m,300,120,0,-12,1,1.125f);
+    CHECK(endpoint.dx == 0.f && endpoint.dy == -12.f);
+    CHECK(std::abs(endpoint.depthRatio - 1.f/1.125f) < 1e-6f);
+    m[0][0] = m[1][1] = 1.25f;
+    endpoint = ProjectShadowEndpoint(m,300,120,10,-15,1,1);
+    CHECK(endpoint.dx == 8.f && endpoint.dy == -12.f && endpoint.depthRatio == 1.f);
+    m[0][0] = m[1][1] = 0.8f;
+    m[0][1] = -0.6f;
+    m[1][0] = 0.6f;
+    m[2][0] = 0.0005f;
+    m[2][1] = -0.001f;
+    const float rayW = 0.95f, cameraW = 1.05f;
+    for (float dx : {-22.f,16.f})
+        for (float dy : {-12.f,20.f})
+        {
+            const float w = rayW + m[2][0]*dx + m[2][1]*dy;
+            const float oldX = (300.f*rayW + m[0][0]*dx + m[0][1]*dy)/w;
+            const float oldY = (120.f*rayW + m[1][0]*dx + m[1][1]*dy)/w;
+            endpoint = ProjectShadowEndpoint(m,oldX,oldY,oldX-300.f,oldY-120.f,rayW,cameraW);
+            CHECK(std::abs(endpoint.dx-dx) < 0.0001f && std::abs(endpoint.dy-dy) < 0.0001f);
+            CHECK(std::abs(endpoint.depthRatio-w/cameraW) < 1e-6f);
+        }
+    float zoom[3][4]{{0.5f},{0,0.5f},{}};
+    CHECK(ProjectShadowEndpoint(zoom,100,100,32,0,1,1).depthRatio == 1.f);
+    CHECK(ProjectShadowEndpoint(zoom,100,100,33,0,1,1).depthRatio == 0.f);
+    CHECK(ProjectShadowEndpoint(zoom,100,100,10,0,1,-1).depthRatio == 0.f);
+    zoom[0][0] = 0.f;
+    CHECK(ProjectShadowEndpoint(zoom,100,100,10,0,1,1).depthRatio == 0.f);
+}
+
 TEST(hard_shadow_motion_requires_agreement_on_both_sides)
 {
     using UpscaleInput::ShadowEdgeWeight;

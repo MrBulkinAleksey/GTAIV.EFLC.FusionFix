@@ -210,6 +210,41 @@ INPUT_SHARED bool SearchShadowEndpoint(float pixelsSquared, float current, float
         ShadowMismatch(current,neighbour) < ShadowMinEvidence && ShadowMismatch(current,tracked) < ShadowMinEvidence;
 }
 
+// The measured shift is in the previous view. Find the point in the current
+// raster that projects onto the old road sample under rotation and zoom
+// alone. For a chase parallel to the road, that point is also on the road.
+struct ShadowEndpoint
+{
+    float dx, dy, depthRatio;
+};
+
+#ifdef __cplusplus
+inline constexpr ShadowEndpoint ProjectShadowEndpoint(const float (&m)[3][4],
+#else
+ShadowEndpoint ProjectShadowEndpoint(float3x4 m,
+#endif
+    float oldX, float oldY, float shiftX, float shiftY, float rayW, float cameraW)
+{
+    // Solve (ray.xy + M.xy * delta) / (ray.w + M.w * delta) = old.
+    // Using shift * rayW avoids subtracting two large homogeneous pixels.
+    const float a = m[0][0] - oldX*m[2][0], b = m[0][1] - oldX*m[2][1];
+    const float c = m[1][0] - oldY*m[2][0], d = m[1][1] - oldY*m[2][1];
+    const float det = a*d - b*c;
+    ShadowEndpoint result = {0.f,0.f,0.f};
+    if (!(det > 1e-6f && cameraW > 0.f && rayW > 0.f)) return result;
+    const float scale = rayW / det;
+    const float x = (d*shiftX - b*shiftY)*scale;
+    const float y = (a*shiftY - c*shiftX)*scale;
+    const float w = rayW + m[2][0]*x + m[2][1]*y;
+    // Apply the same 64-pixel search limit in both views. The two W
+    // ratios map the centre's reciprocal depth to the expected endpoint.
+    if (!(w > 0.f && x*x + y*y <= 4096.f)) return result;
+    result.dx = x;
+    result.dy = y;
+    result.depthRatio = w / cameraW;
+    return result;
+}
+
 // A moving shadow changes the signed lighting contribution on the same
 // receiver. Require a nearby edge with the same polarity and a better
 // match along the tracked motion than along the receiver motion.

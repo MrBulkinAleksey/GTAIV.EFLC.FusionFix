@@ -294,10 +294,14 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     {
         // The near tap still lies inside the swept strip. Confirm the
         // opposite side at the predicted endpoint on the same receiver.
-        const int2 endpoint = p + int2(round(shift));
-        if (all(endpoint == tap)) return mv;
+        const ShadowEndpoint projected = ProjectShadowEndpoint(previousXYW,old.x,old.y,shift.x,shift.y,ray.z,camera.z);
+        if (!(projected.depthRatio > 0.0)) return mv;
+        const float2 offset = round(float2(projected.dx,projected.dy));
+        const int2 endpoint = p + int2(offset);
+        if (dot(offset,offset) > 4096.0 || all(endpoint == tap) || all(endpoint == p)) return mv;
         tap = endpoint;
-        if (!ShadowNeighbour(tap,now.y,limit,neighbour)) return mv;
+        const float expected = now.y * projected.depthRatio;
+        if (!ShadowNeighbour(tap,expected,limit * projected.depthRatio,neighbour)) return mv;
         [branch] if (!(ShadowMismatch(neighbour.x,prior.x) < ShadowMinEvidence)) return mv;
     }
     const float weight = ShadowEdgeWeight(now.x,neighbour.x,prior.x,match.x);
