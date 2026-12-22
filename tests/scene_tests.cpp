@@ -2947,6 +2947,21 @@ TEST(taa_and_upscale_motion_dilation_require_support_at_the_nearest_depth)
     CHECK(ForegroundSupported(gather(1.f,{0.f,0.f,0.999f,0.999f}),1.f));
 }
 
+TEST(history_neighbours_use_only_the_boundary_they_can_cross)
+{
+    for (int size : {1,2,3,7,533,853,1280,1920,4096})
+    {
+        const float texel = 1.f / float(size);
+        for (int p = 0; p < size; ++p)
+            for (int offset = -1; offset <= 1; ++offset)
+            {
+                const float centre = (float(p) + 0.5f) * texel;
+                CHECK(RasterHistory::HistoryNeighbourAxis(centre,texel,offset) ==
+                      (p + offset >= 0 && p + offset < size));
+            }
+    }
+}
+
 TEST(taa_border_clamping_cannot_confirm_a_single_foreground_tap)
 {
     using namespace RasterHistory;

@@ -149,6 +149,17 @@ bool InputForeground(float candidate, float depth, float tolerance)
     return candidate > 0.0f && candidate < depth-tolerance;
 }
 
+// The receiver is inside the image. An immediate neighbour can cross
+// only the boundary in the direction of its offset. The unrolled 3x3
+// gather can share the same four axis comparisons across all taps.
+#ifdef __cplusplus
+inline constexpr
+#endif
+bool HistoryNeighbourAxis(float centre, float texel, int offset)
+{
+    return offset < 0 ? centre >= texel : (offset > 0 ? centre + texel < 1.0f : true);
+}
+
 // The local resolve sees normalized coordinates. A positive sum means
 // a strict majority of the visible neighbours are behind the receiver,
 // just like ThinForeground on the helper's integer grid.

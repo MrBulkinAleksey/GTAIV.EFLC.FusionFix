@@ -360,7 +360,8 @@ float2 HistoryMotion(sampler2D vectors, float2 uv, float2 texel, float2 offset, 
     [branch]
     if (any(offset != 0.0))
     {
-        float2 donor = clamp(uv + offset * texel, 0.5 * texel, 1.0 - 0.5 * texel);
+        // HistoryDonor only returns offsets inside the active image.
+        float2 donor = uv + offset * texel;
         float2 candidate = tex2Dlod(vectors, float4(donor, 0.0, 0.0)).xy;
         float2 source = donor + candidate;
         float2 target = uv + candidate;
@@ -381,10 +382,11 @@ float2 HistoryDonor(sampler2D depths, float2 uv, float2 texel, float centre,
     [unroll]
     for (int i = 0; i < 8; ++i)
     {
-        float2 offset = ForegroundOffsets[i];
+        int2 offset = ForegroundOffsets[i];
         float2 tap = uv + offset * texel;
         float d = tex2Dlod(depths, float4(tap, 0.0, 0.0)).r;
-        bool inside = InsideRaster(tap.x, tap.y, 1.0, 1.0);
+        bool inside = HistoryNeighbourAxis(uv.x, texel.x, offset.x) &&
+                      HistoryNeighbourAxis(uv.y, texel.y, offset.y);
         votes += HistoryDepthVote(inside, d, centre + edge);
         // A clamped tap cannot confirm its own motion. Only standard
         // depth reserves zero and filters non-donors before sorting.
