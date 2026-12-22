@@ -136,6 +136,28 @@ namespace RenderScene
         }
     };
 
+    // Collect and query in immutable source order. A mesh can occur at
+    // several placements with different texture tiers or animated samplers.
+    // PlacementSets may pin a row after packing, so resolve its visibility
+    // against the committed packet before publishing an emitter.
+    class PublishedTextureRows
+    {
+        struct Entry { size_t source; uint32_t packet; };
+        std::vector<Entry> rows;
+    public:
+        void Clear() { rows.clear(); }
+        bool Empty() const { return rows.empty(); }
+        void Record(size_t source, uint32_t packet) { rows.push_back({source,packet}); }
+
+        uint32_t Texture(size_t source, const Instance* instances, size_t& cursor) const
+        {
+            while (cursor < rows.size() && rows[cursor].source < source) ++cursor;
+            if (cursor == rows.size() || rows[cursor].source != source) return 0;
+            const auto& item = instances[rows[cursor].packet];
+            return item.ResidencyOnly() ? 0u : item.DiffuseTextureSlot;
+        }
+    };
+
     // Half-open range to copy into a persistent GPU buffer. A shorter
     // draw only changes the count when its entire prefix is unchanged.
     struct BufferRange { size_t begin, end; };

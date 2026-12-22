@@ -5523,6 +5523,36 @@ TEST(scene_visible_rows_share_geometry_without_reassigning_cached_materials)
     CHECK(before[0] == 7 && after[1] == 9);
 }
 
+TEST(scene_window_textures_follow_visible_placements_of_the_same_mesh)
+{
+    RS::Instance packet[4]{};
+    RS::PublishedTextureRows rows;
+    for (unsigned i = 1; i < 4; ++i)
+    {
+        packet[i].Id = 42;
+        packet[i].DiffuseTextureSlot = 100+i;
+        rows.Record(2*i,i);
+    }
+    // Admission can pin a replacement after its texture was recorded.
+    packet[2].SetResidencyOnly();
+    size_t cursor = 0;
+    CHECK(rows.Texture(0,packet,cursor) == 0u);
+    CHECK(rows.Texture(2,packet,cursor) == 101u);
+    CHECK(rows.Texture(2,packet,cursor) == 101u); // second pane on that instance
+    CHECK(rows.Texture(3,packet,cursor) == 0u);   // filtered or deferred
+    CHECK(rows.Texture(4,packet,cursor) == 0u);
+    CHECK(rows.Texture(6,packet,cursor) == 103u);
+    CHECK(rows.Texture(7,packet,cursor) == 0u);
+    // A motion-only frame may skip every earlier row.
+    cursor = 0;
+    CHECK(rows.Texture(6,packet,cursor) == 103u);
+    rows.Clear();
+    cursor = 0;
+    CHECK(rows.Empty() && !rows.Texture(2,packet,cursor));
+    rows.Record(4,1);
+    CHECK(rows.Texture(4,packet,cursor) == 101u);
+}
+
 TEST(scene_mesh_cost_rows_follow_reorders_feedback_and_eviction)
 {
     RS::MeshCosts<unsigned> costs;

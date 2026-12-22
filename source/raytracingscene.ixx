@@ -228,7 +228,7 @@ namespace
         Vector center, tangent;
         float halfWidth, halfHeight;
         bool night;
-        uint64_t meshId;
+        size_t sourceRow;
         float strength, verticalSign;
         uint32_t cornerUV, acrossUV, verticalUV;
         bool shadowOnly;
@@ -666,7 +666,7 @@ namespace
         uint32_t displayUploads = 0, lastDisplayUpload = 0;
         uint64_t nextTextureRetry = 0;
         RenderScene::MeshCosts<MeshCost> meshCosts;
-        std::unordered_map<uint64_t, uint32_t> windowSlots;
+        RenderScene::PublishedTextureRows windowSlots;
         uint64_t nextCacheSweep = 0, nextAudit = 0;
         uint32_t auditSerial = 0, auditSubmitted = 0;
         uint32_t paintFinish = 0;
@@ -694,7 +694,7 @@ namespace
             signs.clear();
             displays.clear();
             signTextures.fill(0);
-            windowSlots.clear();
+            windowSlots.Clear();
             signSamples.clear();
             fullGeneration = 1;
             placements = {};
@@ -4555,7 +4555,7 @@ namespace
 
     // A single material can span a row of unrelated shops. Recover each upright
     // rectangle from a triangle with a vertical edge instead of using mesh bounds.
-    void CollectWindows(const Instance& inst, WindowList& panels)
+    void CollectWindows(const Instance& inst, size_t sourceRow, WindowList& panels)
     {
         const auto& mesh = *inst.mesh;
         if ((!mesh.window && !mesh.facade) || mesh.emissiveMultiplier <= 0.0f) return;
@@ -4588,7 +4588,7 @@ namespace
                 const bool baseA = std::abs(c.z-a.z) < std::abs(c.z-b.z);
                 const auto uv = [&](int k) { return mesh.uvs.empty() ? 0u : mesh.uvs[mesh.indices[i + k%3]]; };
                 panels.push_back({center, across * (1.f/w), w*0.5f, h*0.5f, mesh.emissiveNight,
-                    mesh.id, mesh.emissiveMultiplier, (baseA ? edge.z : -edge.z) > 0.f ? 1.f : -1.f,
+                    sourceRow, mesh.emissiveMultiplier, (baseA ? edge.z : -edge.z) > 0.f ? 1.f : -1.f,
                     uv(baseA ? j : j+1), uv(j+2), uv(baseA ? j+1 : j), mesh.facade});
                 break;
             }
@@ -6872,7 +6872,7 @@ namespace
                 for (const auto row : staticCache.windowRows)
                 {
                     const auto& inst = (*staticCache.instances)[row];
-                    if (keep(inst)) CollectWindows(inst,*windows);
+                    if (keep(inst)) CollectWindows(inst,row,*windows);
                 }
                 staticCache.windows = std::move(windows);
                 staticCache.filtered = std::move(filtered);
@@ -7034,9 +7034,11 @@ namespace
 
     // Keep panel texture handles in sync with the current upload, including
     // motion-only frames. These emitters do not consume native light slots.
-    unsigned PublishWindows(Protocol::FrameData& frame, const Snapshot* snapshot, PublishedPanes& publishedPanes)
+    unsigned PublishWindows(Protocol::Shared& shared, const Snapshot* snapshot, PublishedPanes& publishedPanes)
     {
-        if (!snapshot || !snapshot->windows || link.windowSlots.empty()) return 0;
+        if (!snapshot || !snapshot->windows || link.windowSlots.Empty()) return 0;
+        auto& frame = shared.Frame;
+        size_t cursor = 0;
         const Vector eye{frame.EyePosition[0], frame.EyePosition[1], frame.EyePosition[2]};
         float distance[Protocol::MaxWindows]{};
         unsigned count = 0;
@@ -7047,8 +7049,8 @@ namespace
             const auto delta = pane.center - eye;
             const float d2 = Dot(delta, delta);
             if (!(gain > 0.01f && d2 < 40.f*40.f)) continue;
-            const auto slot = link.windowSlots.find(pane.meshId);
-            if (slot == link.windowSlots.end()) continue;
+            const auto slot = link.windowSlots.Texture(pane.sourceRow,shared.Instances,cursor);
+            if (!slot) continue;
             unsigned index = count;
             if (count == Protocol::MaxWindows)
             {
@@ -7060,7 +7062,7 @@ namespace
             publishedPanes[index] = &pane;
             frame.Windows[index] = { {pane.center.x, pane.center.y, pane.center.z}, pane.halfHeight,
                 {pane.tangent.x * pane.halfWidth, pane.tangent.y * pane.halfWidth},
-                gain, pane.verticalSign, slot->second, pane.cornerUV, pane.acrossUV, pane.verticalUV };
+                gain, pane.verticalSign, slot, pane.cornerUV, pane.acrossUV, pane.verticalUV };
         }
         return count;
     }
@@ -7291,7 +7293,7 @@ namespace
         PublishDimmers(shared, snapshot);
         PublishDamage(shared);
         PublishedPanes publishedPanes{};
-        const auto windows = PublishWindows(shared.Frame, snapshot, publishedPanes);
+        const auto windows = PublishWindows(shared, snapshot, publishedPanes);
         BindWindowLights(shared.Frame, snapshot ? snapshot->windows.get() : nullptr, publishedPanes);
         const auto frame = FrameHistory::Frame();
         unsigned matched = 0, transformed = 0, changed = 0, offscreenTracks = 0;
@@ -8186,7 +8188,7 @@ namespace
         auto previousDisplays = std::move(link.displays);
         link.displays.clear();
         link.signs.clear();
-        link.windowSlots.clear();
+        link.windowSlots.Clear();
         link.dynamicSlots.assign(snapshot ? snapshot->instances.size() : 0, UINT32_MAX);
         std::swap(link.previousPoses, link.publishedPoses);
         link.publishedPoses.Reset(link.dynamicSlots.size());
@@ -8591,7 +8593,7 @@ namespace
                         out.Layers |= PublishTexture(mesh.dirtTexture,instance.detailedTexture,serial,now,decodeBudget,texBytes,false,instance.closeTexture);
                 }
                 if (mesh.window && diffuseSlot && index >= snapshot->instances.size())
-                    link.windowSlots[mesh.id] = diffuseSlot;
+                    link.windowSlots.Record(snapshot->world->rows[index-snapshot->instances.size()],instances-1);
                 out.MaterialSlots = mesh.IsSignal() ? SignalGroup(instance) : 0u;
                 if (mesh.signalDisc) out.MaterialSlots |= Protocol::SolidEmission;
                 out.MaterialSlots |= mesh.additiveBlend;
