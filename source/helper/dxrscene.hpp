@@ -2144,8 +2144,8 @@ namespace DxrScene
             build.Inputs.NumDescs = 1;
             build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
             build.Inputs.pGeometryDescs = &geometry;
-            const bool emitCompact = measureCompact && !dynamic && !detailPage && !cutout &&
-                !emissive && !storefront && frameCompactCount < MaxCompactsPerFrame;
+            const bool rigidOpaque = !dynamic && !cutout && !emissive && !storefront;
+            const bool emitCompact = measureCompact && rigidOpaque && !detailPage && frameCompactCount < MaxCompactsPerFrame;
             if (emitCompact) build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
             uint32_t opacitySlot=0;
             auto* inputs=&geometry.Triangles;
@@ -2183,9 +2183,9 @@ namespace DxrScene
             const uint64_t bindAttributes = indexBytes + uint64_t(mesh.Vertices)*20;
             const auto bindBytes = bindAttributes + vertexNormalBytes + (posedTangents ? uint64_t(mesh.Vertices)*4 : 0);
             const auto posedBytes = vertexBytes + Bottom::PoseWords(poseFlags,mesh.Indices,mesh.Vertices)*4ull + vertexNormalBytes;
+            const auto rasterBytes = !dynamic && (shared->Frame.SceneEpoch & Protocol::RasterEpoch) ? vertexBytes + indexBytes : 0u;
             const auto bytes = allocationBytes(sizes.ResultDataMaxSizeInBytes) +
-                (dynamic ? allocationBytes(posedBytes) + allocationBytes(bindBytes) :
-                 (shared->Frame.SceneEpoch & Protocol::RasterEpoch) ? vertexBytes + indexBytes : 0u);
+                (dynamic ? allocationBytes(posedBytes) + allocationBytes(bindBytes) : rasterBytes);
             const uint32_t worldBudget = (blasBudgetMiB << 20) - Protocol::StorefrontBlasBudgetBytes;
             const uint64_t limit = storefront ? Protocol::StorefrontBlasBudgetBytes : worldBudget;
             const uint64_t taken = storefront ? residentStorefrontBytes : residentBytes - residentStorefrontBytes;
@@ -2223,7 +2223,15 @@ namespace DxrScene
                     uint64_t(mesh.Vertices)*4*(int(hasUvs)+int(hasColors))) : nullptr;
             // Density is indexed backwards from UV0. Keep all other stream offsets relative to UV0.
             const uint32_t poseIndices = triCount + smoothBase + (smooth ? mesh.Indices : 0u);
-            std::vector<uint32_t> attributes(poseIndices + (dynamic ? mesh.Indices : 0u), 0u);
+            // Appending four optional blocker faces used to relocate all
+            // triangle attributes. Reserve their space without uploading
+            // unused words or shifting the raster data on meshes with none.
+            constexpr size_t blockerWords = sizeof(blockers) / sizeof(uint32_t);
+            const size_t rasterWords = rasterBytes / sizeof(uint32_t);
+            const size_t attributeWords = size_t(poseIndices) + (dynamic ? mesh.Indices : 0u);
+            std::vector<uint32_t> attributes;
+            attributes.reserve(attributeWords + rasterWords + (rigidOpaque ? blockerWords : 0u));
+            attributes.resize(attributeWords);
             auto* uvs = attributes.data() + triCount;
             for (uint32_t t = 0; t < triCount; ++t)
             {
@@ -2279,7 +2287,7 @@ namespace DxrScene
                 const float nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx;
                 const float area2 = nx*nx + ny*ny + nz*nz;
                 if (!dynamic) normals[t] = Protocol::PackOctNormal(nx,ny,nz);
-                if (!dynamic && !cutout && !emissive && !storefront)
+                if (rigidOpaque)
                 {
                     const unsigned bin = t & 3u;
                     if (area2 > 0.04f && area2 > areas[bin] && std::isfinite(area2))
@@ -2420,15 +2428,15 @@ namespace DxrScene
             {
                 const auto first = attributes.size();
                 entry.blockerOffset = static_cast<uint32_t>(first-triCount);
-                attributes.resize(first + sizeof(blockers)/sizeof(uint32_t));
+                attributes.resize(first + blockerWords);
                 std::memcpy(attributes.data()+first,blockers,sizeof(blockers));
             }
-            if (!dynamic && (shared->Frame.SceneEpoch & Protocol::RasterEpoch))
+            if (rasterWords)
             {
                 const auto first = attributes.size();
                 entry.rasterOffset = uint32_t(triCount + first);
-                attributes.resize(first + (vertexBytes + indexBytes) / 4);
-                std::memcpy(attributes.data()+first,data,vertexBytes+indexBytes);
+                attributes.resize(first + rasterWords);
+                std::memcpy(attributes.data()+first,data,rasterBytes);
             }
             if (dynamic) entry.poseIndices = poseIndices;
             entry.uvs = std::move(attributes);
