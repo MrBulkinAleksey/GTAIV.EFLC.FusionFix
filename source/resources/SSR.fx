@@ -2286,11 +2286,22 @@ float4 TemporalResult(float4 c)
 // drawn by a second run of SSRTemporal_PS that leaves the real one alone. Red: last frame's light
 // dropped because last frame's depth there shows another surface, white: it was off screen; green: kept, darker as the clamp to this frame's
 // neighbourhood pulls it further; blue: how noisy this frame's light is around the pixel, its
-// spread over its mean. Magenta: no history at all; yellow: a
-// neighbourhood all alike, which takes this frame's value as it is.
+// spread over its mean. Magenta marks missing history. Yellow marks a
+// zero-width clamp in all four channels, including ambient replacement.
 bool GIHistoryDebug()
 {
     return fTemporalAnySurface > 0.0 && fDebugMode > 9.5;
+}
+
+float4 TemporalSpread(float4 mean, float4 sumSquares, bool indirect)
+{
+    float4 spread = sqrt(max(sumSquares / 9.0 - mean * mean, 0.0));
+    // Smoothed GI can be constant across nine pixels while changing
+    // between frames. Apply its minimum window before the zero test so
+    // rounding a tiny variance to zero cannot switch off accumulation.
+    if (indirect)
+        spread = max(spread, 0.25 * abs(mean));
+    return spread;
 }
 
 float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
@@ -2333,19 +2344,11 @@ float4 SSRTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         }
     }
     m1 /= 9.0;
-    float4 spread = sqrt(max(m2 / 9.0 - m1 * m1, 0.0));
-    // A neighbourhood all alike clamps any history to the current value, as where a glossy
-    // surface reflects nothing this frame.
+    float4 spread = TemporalSpread(m1, m2, fTemporalAnySurface > 0.0);
+    // Flat reflections and all-zero GI still need no history.
     [branch]
     if (all(spread <= 0.0))
         return GIHistoryDebug() ? float4(1.0, 1.0, 0.0, 1.0) : TemporalResult(current);
-    // Indirect light arrives smoothed, so its 3x3 neighbourhood barely spreads even where it is
-    // noisy at a larger scale, and 1.5 times that spread held the history to this frame's blotches
-    // (debug view 10 showed them black). The depth test already drops the history of another
-    // surface; the window only has to catch light that changed, so it is at least a quarter of
-    // the light either way.
-    if (fTemporalAnySurface > 0.0)
-        spread = max(spread, 0.25 * abs(m1));
     float4 lo = m1 - 1.5 * spread, hi = m1 + 1.5 * spread;
 
     if (fTemporalAnySurface <= 0.0)
@@ -2688,14 +2691,13 @@ GIContactOutput GIContactTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
         }
     }
     m1 /= 9.0;
-    float4 spread = sqrt(max(m2 / 9.0 - m1 * m1, 0.0));
-    // Each kept as it is with no history or a neighbourhood all alike, which clamps any history to it
+    float4 spread = TemporalSpread(m1, m2, true);
+    // Each output can independently have no history or a zero-width window.
     bool giNow = fTemporalBlend <= 0.0 || all(spread <= 0.0);
     bool contactNow = fContactBlend <= 0.0 || hi <= lo;
     [branch]
     if (giNow && contactNow)
         return o;
-    spread = max(spread, 0.25 * abs(m1));
     float4 giLo = m1 - 1.5 * spread, giHi = m1 + 1.5 * spread;
 
     if (!giNow)
