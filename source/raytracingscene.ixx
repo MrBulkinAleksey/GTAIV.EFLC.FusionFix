@@ -190,7 +190,7 @@ namespace
         bool detailedTexture = false;
         bool closeTexture = false;
         uint16_t signTrack = 0;
-        uint16_t modelIndex = UINT16_MAX; // CPU only, for the material inspector
+        uint16_t modelIndex = UINT16_MAX; // CPU bindings for lamps, damage, displays and inspection
 
         Vector WorldVertex(uint32_t index) const
         {
@@ -203,14 +203,21 @@ namespace
             };
         }
 
-        bool operator==(const Instance& other) const
+        // A motion packet can update only the transform, contact and skin palette.
+        // Keep the collector and the render thread on the same membership test.
+        bool SameBinding(const Instance& other) const
         {
             return placementSet == other.placementSet && incomplete == other.incomplete &&
                 signTrack == other.signTrack && owner == other.owner && part == other.part && mesh == other.mesh && dynamicMeshId == other.dynamicMeshId &&
-                contact == other.contact && waterZ == other.waterZ && deform == other.deform && palette == other.palette && overrideTexture == other.overrideTexture &&
+                modelIndex == other.modelIndex && deform == other.deform && overrideTexture == other.overrideTexture &&
                 playerHead == other.playerHead && lensGlass == other.lensGlass && reflectorOptics == other.reflectorOptics &&
                 surfaceOverride == other.surfaceOverride && flags == other.flags && colorRgb8 == other.colorRgb8 &&
-                detailedTexture == other.detailedTexture && closeTexture == other.closeTexture &&
+                detailedTexture == other.detailedTexture && closeTexture == other.closeTexture;
+        }
+
+        bool operator==(const Instance& other) const
+        {
+            return SameBinding(other) && contact == other.contact && waterZ == other.waterZ && palette == other.palette &&
                 std::memcmp(objectToWorld, other.objectToWorld, sizeof(objectToWorld)) == 0;
         }
     };
@@ -7753,17 +7760,36 @@ namespace
             }
     }
 
+    enum class PacketUpdate { Motion, Setup, Streaming, World, Membership, Binding, Pose };
+
+    const CpuScopes::Id& FullPacketScope(PacketUpdate reason)
+    {
+        static const CpuScopes::Id setup("DXR.Full.Setup"), streaming("DXR.Full.Streaming"),
+            world("DXR.Full.World"), membership("DXR.Full.Membership"),
+            binding("DXR.Full.Binding"), pose("DXR.Full.Pose");
+        switch (reason)
+        {
+        case PacketUpdate::Streaming: return streaming;
+        case PacketUpdate::World: return world;
+        case PacketUpdate::Membership: return membership;
+        case PacketUpdate::Binding: return binding;
+        case PacketUpdate::Pose: return pose;
+        default: return setup;
+        }
+    }
+
     // Retain the acknowledged instance table and texture assignments while only transforms
     // and poses change. Validate the entire dynamic prefix before touching shared memory.
-    bool PublishMotion(Protocol::Shared& shared, const Snapshot& next)
+    PacketUpdate PublishMotion(Protocol::Shared& shared, const Snapshot& next)
     {
         static const CpuScopes::Id motionId("DXR.Publish.Motion");
         const CpuScopes::Scope motionScope(motionId);
         const auto& old = *link.sent;
-        if (next.missingOwners != old.missingOwners || next.world != old.world || next.instances.size() != old.instances.size() ||
-            next.instances.size() != link.dynamicSlots.size() || next.includeBuildings != old.includeBuildings ||
-            next.swapRevision != old.swapRevision)
-            return false;
+        if (next.world != old.world || next.includeBuildings != old.includeBuildings || next.swapRevision != old.swapRevision)
+            return PacketUpdate::World;
+        if (next.instances.size() != old.instances.size() || next.instances.size() != link.dynamicSlots.size() ||
+            next.missingOwners != old.missingOwners)
+            return PacketUpdate::Membership;
         // Preserve admission priority on full packets, but match surviving slots independently of distance.
         auto order = [](const auto& instances)
         {
@@ -7824,21 +7850,15 @@ namespace
                         return item.owner == a.owner && item.part == a.part &&
                             item.mesh->id == a.mesh->id && item.dynamicMeshId == a.dynamicMeshId;
                     });
-                    if (j == DxrScene::InstanceIndex::Missing) return false;
+                    if (j == DxrScene::InstanceIndex::Missing) return PacketUpdate::Membership;
                 }
                 else j = before[k];
                 remapped[i] = link.dynamicSlots[j];
             }
             const auto& b = old.instances[j];
-            if (a.placementSet != b.placementSet || a.incomplete != b.incomplete ||
-                a.owner != b.owner || a.part != b.part || a.mesh != b.mesh || a.flags != b.flags || a.dynamicMeshId != b.dynamicMeshId ||
-                a.signTrack != b.signTrack || a.deform != b.deform || a.playerHead != b.playerHead || a.lensGlass != b.lensGlass ||
-                a.reflectorOptics != b.reflectorOptics ||
-                a.overrideTexture != b.overrideTexture || a.detailedTexture != b.detailedTexture || a.closeTexture != b.closeTexture ||
-                a.surfaceOverride != b.surfaceOverride || a.colorRgb8 != b.colorRgb8)
-                return false;
+            if (!a.SameBinding(b)) return PacketUpdate::Binding;
             if (link.dynamicSlots[j] == UINT32_MAX || !a.dynamicMeshId) continue;
-            if (!a.palette || a.palette->empty()) return false;
+            if (!a.palette || a.palette->empty()) return PacketUpdate::Pose;
             if (indexPoses)
             {
                 if (!poseIndexReady)
@@ -7849,12 +7869,12 @@ namespace
                 const auto key = DxrScene::InstanceIndex::Hash(a.dynamicMeshId, 0);
                 if (link.poseIndex.Find(key, false, [&](size_t slot)
                     { return next.instances[slot].dynamicMeshId == a.dynamicMeshId; }) != DxrScene::InstanceIndex::Missing)
-                    return false;
+                    return PacketUpdate::Pose;
                 link.poseIndex.Insert(key, i);
             }
-            else if (!posed->insert(a.dynamicMeshId).second) return false;
+            else if (!posed->insert(a.dynamicMeshId).second) return PacketUpdate::Pose;
             bytes += sizeof(Protocol::Geometry) + a.palette->size() * sizeof(SkinMatrix);
-            if (bytes > Protocol::GeometryCapacity) return false;
+            if (bytes > Protocol::GeometryCapacity) return PacketUpdate::Pose;
         }
         if (!sameOrder)
         {
@@ -7894,14 +7914,14 @@ namespace
                 (inst.deform ? Protocol::GeometryFlags::Deform : 0u), uint32_t(inst.palette->size()) };
             RenderScene::MeshView source;
             source.palette = RenderScene::Raw(*inst.palette);
-            if (!RenderScene::AppendGeometry(shared,written,record,source)) return false;
+            if (!RenderScene::AppendGeometry(shared,written,record,source)) return PacketUpdate::Pose;
             link.publishedPoses.Record(slot,inst.dynamicMeshId,inst.palette);
             if (cost) cost->lastPoseFrame = shared.Frame.FrameIndex;
         }
         shared.GeometryBytes = static_cast<uint32_t>(written);
         shared.MotionOnly = 1;
         ++link.fastPackets;
-        return true;
+        return PacketUpdate::Motion;
     }
 
     // A changed epoch makes the helper drain its previous scene. Report
@@ -8134,8 +8154,11 @@ namespace
             return publication;
         }
 
-        if (sameProperties && snapshot && link.sent && !sceneChanged && !link.moreToSend && !costsChanged && !retryTexture &&
-            !sweepCaches && PublishMotion(shared, *snapshot))
+        PacketUpdate update = PacketUpdate::Setup;
+        if (sameProperties && snapshot && link.sent && !sceneChanged)
+            update = link.moreToSend || costsChanged || retryTexture || sweepCaches ?
+                PacketUpdate::Streaming : PublishMotion(shared, *snapshot);
+        if (update == PacketUpdate::Motion)
         {
             shared.TextureBytes = RefreshTextures(shared,now);
             ++shared.Serial;
@@ -8144,6 +8167,7 @@ namespace
             return publication;
         }
         static const CpuScopes::Id fullId("DXR.Publish.Full");
+        const CpuScopes::Scope reasonScope(FullPacketScope(update));
         const CpuScopes::Scope fullScope(fullId);
         ++link.fullPackets;
         link.refresh.clear();

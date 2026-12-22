@@ -141,6 +141,17 @@ The grid report counts each build once. `reset` covers an unavailable previous g
 
 Full packet CPU scopes separate residency and placement checks (`DXR.Publish.Admission`), geometry, texture and instance writes (`DXR.Publish.Pack`) and placement fallback (`DXR.Publish.Commit`). These are nested in `DXR.Publish.Full`. Other work includes setup and sign updates. World lookups check the mesh ID against the live cost entry, and eviction clears the index before removing entries.
 
+Each full packet also records one `DXR.Full.*` scope for the first condition that required it. Compare calls per frame and mean time across these rows. Their durations overlap `DXR.Publish.Full`.
+
+| Scope suffix | Reason |
+| --- | --- |
+| Setup | Initial packet, scene reset, paint or player visibility change |
+| Streaming | Pending transfers, residency costs, texture retry or cache sweep |
+| World | Static visibility, building set or swap revision changed |
+| Membership | Actor count, missing owners or instance mapping changed |
+| Binding | A matched instance changed model, placement or material properties |
+| Pose | Invalid or duplicate palette upload or insufficient geometry space |
+
 Actor arrivals and departures still require a membership packet. If the static suffix is byte-identical, preserve physical slots in the overlap and move only the displaced edge. The helper rechecks GPU descriptor blocks against their previous contents, including newly exposed slots on growth. Compare `DXR scene upload per build`, full packet CPU time and TLAS decisions during a drive. Exercise removal, reappearance and camera cuts with mirrors and storefronts visible.
 
 `DXR scene upload per build` separates changed metadata rows from unchanged rows copied to bridge gaps. Each row costs 168 bytes. Sparse uploads combine gaps of up to 32 rows and retain the largest 23 gaps when the packet would need more than 24 copies. In the detailed scene profile, `DX12 group_frame` reports changed rows in `_dirty` and matched zero-motion rows in `_stationary`. These categories overlap when a stationary object changes material. The existing `_moving` count describes membership in the dynamic prefix. In `DXR subset reuse`, prefix packets count builds that skip the static suffix. Older logs used this label for reused GPU offset tables, now counted separately.
