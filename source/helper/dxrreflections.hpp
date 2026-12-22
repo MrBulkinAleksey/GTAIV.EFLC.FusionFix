@@ -1524,6 +1524,7 @@ namespace DxrReflections
                     heightAtSubmit[slot] = height;
                     asyncAtSubmit[slot] = asyncFlags;
                     gridAtSubmit[slot] = gridWork;
+                    giAtSubmit[slot] = {cb.frame, shadeSurface ? cb.flags : 0u, lastSurface ? lastSampling : 0u};
                 }
 
                 // Sample the existing indirect count after the last timestamp.
@@ -1788,6 +1789,8 @@ namespace DxrReflections
         uint32_t asyncProbes = 0, asyncVolumes = 0;
         double timingSumsMs[TimestampsPerFrame - 1]{};
         GridWork gridAtSubmit[FrameSlots]{};
+        GiCoverageStats::Sample giAtSubmit[FrameSlots]{};
+        GiCoverageStats giStats{};
         bool waterSampleAtSubmit[FrameSlots]{};
         WaterTileStats waterStats{};
         LightGridStats gridStats{};
@@ -2290,6 +2293,7 @@ namespace DxrReflections
                 minWidth = maxWidth = widthAtSubmit[slot];
                 minHeight = maxHeight = heightAtSubmit[slot];
                 asyncProbes = asyncVolumes = 0;
+                giStats = {};
                 volumeTimes = {};
                 waterStats = {};
             }
@@ -2304,6 +2308,7 @@ namespace DxrReflections
             asyncProbes += (asyncAtSubmit[slot] & Protocol::ReflectionFlags::Probes) != 0;
             asyncVolumes += (asyncAtSubmit[slot] & Protocol::ReflectionFlags::Fog) != 0;
             gridStats.Record(gridAtSubmit[slot]);
+            giStats.Record(giAtSubmit[slot]);
             budgetWindow.Record(total,targetAtSubmit[slot],pressureAtSubmit[slot]);
             gpuMs[timingSamples] = total;
             ++timingSamples;
@@ -2318,6 +2323,9 @@ namespace DxrReflections
                     log("DXR light grid: %u builds, %u reused, %u inactive, builds by reset %u key %u height %u, reused across heights %u",
                         gridStats.Builds(), gridStats.reused, timingSamples - gridStats.Builds() - gridStats.reused,
                         gridStats.resets, gridStats.changed, gridStats.height, gridStats.band);
+                if (giStats.traced)
+                    log("DXR GI coverage: %u/%u traced frames with screen GI, %u continuous entries, first frame %u",
+                        giStats.mixed, giStats.traced, giStats.entries, giStats.firstEntry);
                 const double tFill = timingSumsMs[3] * inv;
                 const double tTemp = timingSumsMs[4] * inv;
                 const double tFilter = timingSumsMs[5] * inv;

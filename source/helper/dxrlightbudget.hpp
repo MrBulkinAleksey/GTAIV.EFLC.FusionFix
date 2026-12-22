@@ -23,6 +23,27 @@ namespace DxrReflections
         bool operator==(const ScreenGiCoverage&) const = default;
     };
 
+    // Keep the preceding submission with its sample. A change can straddle
+    // two timing windows, and query slots need not retire in scene order.
+    struct GiCoverageStats
+    {
+        struct Sample { uint32_t frame, flags, previous; };
+        uint32_t traced = 0, mixed = 0, entries = 0, firstEntry = 0;
+
+        void Record(Sample sample)
+        {
+            namespace F = RenderScene::ReflectionFlags;
+            if (!(sample.flags & F::DiffuseGI)) return;
+            ++traced;
+            if (!(sample.flags & F::ScreenGI)) return;
+            ++mixed;
+            if (!(sample.flags & F::HistoryValid) ||
+                (sample.previous & (F::DiffuseGI | F::ScreenGI)) != F::DiffuseGI) return;
+            if (!entries || sample.frame < firstEntry) firstEntry = sample.frame;
+            ++entries;
+        }
+    };
+
     // The host may cover a different share of the same visible paths
     // without changing the set of enabled effects.
     constexpr uint32_t ChangedCoverage(uint32_t current, uint32_t previous,

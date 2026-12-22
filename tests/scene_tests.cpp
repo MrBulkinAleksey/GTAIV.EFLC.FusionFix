@@ -2551,6 +2551,25 @@ TEST(gi_keeps_deferred_hits_when_only_one_texture_fits)
     }
 }
 
+TEST(gi_coverage_counts_screen_entries_only_on_continuous_traced_frames)
+{
+    namespace F = RS::ReflectionFlags;
+    constexpr auto traced = F::DiffuseGI | F::HistoryValid;
+    constexpr auto mixed = traced | F::ScreenGI;
+    DxrReflections::GiCoverageStats stats{};
+    stats.Record({1,F::ScreenGI,traced});
+    stats.Record({2,traced,0});
+    stats.Record({3,mixed & ~F::HistoryValid,traced});
+    stats.Record({4,mixed,mixed});
+    stats.Record({5,mixed,0});
+    CHECK(stats.traced == 4 && stats.mixed == 3 && !stats.entries);
+    stats = {};
+    stats.Record({303,mixed,traced});
+    stats.Record({301,mixed,traced});
+    stats.Record({302,traced,mixed});
+    CHECK(stats.traced == 3 && stats.mixed == 2 && stats.entries == 2 && stats.firstEntry == 301);
+}
+
 TEST(gi_coverage_handover_reseeds_only_the_diffuse_reservoir)
 {
     using namespace DxrReflections;
