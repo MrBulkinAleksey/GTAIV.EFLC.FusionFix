@@ -2,11 +2,33 @@
 
 #include <cstdint>
 #include "renderer/display_transfer.hpp"
+#include "renderer/frame_pacing.hpp"
 
 struct ID3D12Resource;
 
 namespace RenderScene::DX12
 {
+    // A previous raster can exist even when lighting was not captured.
+    // Width and height are nonzero for every submitted grid, including
+    // the first frame from hosts whose frame IDs start at zero.
+    struct InputHistory
+    {
+        uint64_t frameId = 0;
+        uint32_t width = 0, height = 0;
+        float offsetX = 0.f, offsetY = 0.f;
+        bool lighting = false, sun = false;
+
+        constexpr InputHistory Previous(uint64_t current, bool reset) const
+        {
+            return !reset && width && height && ConsecutiveFrames(frameId,current) ? *this : InputHistory{};
+        }
+
+        static constexpr float Scale(uint32_t previous, uint32_t current)
+        {
+            return previous && current && previous != current ? float(previous) / current : 1.f;
+        }
+    };
+
     struct UpscaleInputs
     {
         ID3D12Resource* color = nullptr;

@@ -24,8 +24,8 @@ class UpscaleInputs
     ComPtr<ID3D12DescriptorHeap> heap;
     ComPtr<ID3D12Resource> motion, reactive, composition;
     ComPtr<ID3D12Resource> lighting[2];
-    uint64_t lastFrame = 0;
-    bool lastLit = false, lastSun = false;
+    using InputHistory = RenderScene::DX12::InputHistory;
+    InputHistory history;
     UINT unlitFrames = 0;
     struct ScratchRetry
     {
@@ -34,8 +34,6 @@ class UpscaleInputs
     };
     ScratchRetry motionRetry, maskRetry, lightingRetry;
     D3D12_RESOURCE_DESC scratchDesc{};
-    UINT lastWidth = 0, lastHeight = 0;
-    float lastRasterOffsetX = 0.f, lastRasterOffsetY = 0.f;
     UINT stride = 0;
     struct PageViews
     {
@@ -295,7 +293,7 @@ public:
 
     void DiscardHistory()
     {
-        lastFrame = 0;
+        history = {};
         shadowInputs = {};
     }
 
@@ -342,11 +340,11 @@ public:
             }
         }
         // The motion window also applies to DLSS and motion-only FSR.
-        const bool adjacent = !frame.reset && lastFrame && RenderScene::ConsecutiveFrames(lastFrame, frame.frameId);
-        const bool reuse = adjacent && lastLit && store && view && (view->Flags & RenderScene::ReflectionFlags::HistoryValid);
+        const auto prior = history.Previous(frame.frameId,frame.reset);
+        const bool reuse = prior.lighting && store && view && (view->Flags & RenderScene::ReflectionFlags::HistoryValid);
         // FSR masks can compare any two lit frames. A shadow match also
         // needs sunlight in both fields and continuous DXR history.
-        const bool shadowReuse = reuse && frame.sunShadow.CanReuse(lastSun);
+        const bool shadowReuse = reuse && frame.sunShadow.CanReuse(prior.sun);
         const bool sampleHistory = reactive ? reuse : shadowReuse;
         const UINT lightingFeatures = UpscaleInput::LightingFeatures(lit, reactive && frame.reactive, store, sampleHistory);
         const bool bindLit = (lightingFeatures & UpscaleInput::InputLighting) != 0;
@@ -390,25 +388,19 @@ public:
         using namespace UpscaleInput;
         const UINT features = lightingFeatures | (frame.reactive ? InputTransparency : 0u) |
             (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u);
-        const float scaleX = adjacent && lastWidth != frame.width ? float(lastWidth) / frame.width : 1.f;
-        const float scaleY = adjacent && lastHeight != frame.height ? float(lastHeight) / frame.height : 1.f;
+        const float scaleX = InputHistory::Scale(prior.width,frame.width);
+        const float scaleY = InputHistory::Scale(prior.height,frame.height);
         const Constants constants{frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u,
             {0.5f - frame.rasterOffsetX,0.5f - frame.rasterOffsetY},
-            {lastRasterOffsetX,lastRasterOffsetY},{scaleX,scaleY},lastWidth,lastHeight,depth,
-            PreviousMotionWindow(frame.width, frame.height, scaleX, scaleY,
-                adjacent ? lastRasterOffsetX : 0.f, adjacent ? lastRasterOffsetY : 0.f)};
+            {prior.offsetX,prior.offsetY},{scaleX,scaleY},prior.width,prior.height,depth,
+            PreviousMotionWindow(frame.width,frame.height,scaleX,scaleY,prior.offsetX,prior.offsetY)};
         shadowInputs = {};
         if (shadowReuse && track)
             shadowInputs = constants;
         if (current) RenderScene::DX12::TransitionCompute(cmd, false, current);
         Run(cmd, page, shadowOnly ? shadowMotion.Get() : prepare.Get(), constants, frame.width, frame.height);
-        lastFrame = frame.frameId;
-        lastLit = store;
-        lastSun = store && frame.sunShadow.present;
-        lastWidth = frame.width;
-        lastHeight = frame.height;
-        lastRasterOffsetX = frame.rasterOffsetX;
-        lastRasterOffsetY = frame.rasterOffsetY;
+        history = {frame.frameId,frame.width,frame.height,frame.rasterOffsetX,frame.rasterOffsetY,
+                   store,store && frame.sunShadow.present};
         frame.motion = WritesPreparedMotion(shadowOnly,features) ? motion.Get() : nullptr;
         frame.mask = reactive.Get();
         frame.composition = composition.Get();

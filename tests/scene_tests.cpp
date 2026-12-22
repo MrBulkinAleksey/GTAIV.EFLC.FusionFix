@@ -3492,6 +3492,31 @@ TEST(upscale_camera_pan_keeps_disocclusions_outside_history)
     CHECK(InputBorrowInside(852.5f, 532.5f, -1, -1, full));
 }
 
+TEST(upscale_history_keeps_the_zero_based_grid_and_discards_stale_offsets)
+{
+    using RS::DX12::InputHistory;
+    CHECK(!InputHistory{}.Previous(1,false).width);
+    InputHistory grid{0,853,533,0.375f,0.25f,true,true};
+    const auto prior = grid.Previous(1,false);
+    CHECK(prior.lighting && prior.sun && prior.width == 853 && prior.height == 533);
+    const float sx = InputHistory::Scale(prior.width,1280);
+    const float sy = InputHistory::Scale(prior.height,800);
+    CHECK(sx == 853.f / 1280.f && sy == 533.f / 800.f);
+    const auto window = UpscaleInput::PreviousMotionWindow(1280,800,sx,sy,prior.offsetX,prior.offsetY);
+    CHECK(!UpscaleInput::MotionVisible(1279.5f,400.f,window));
+    CHECK(UpscaleInput::MotionVisible(1279.f,400.f,window));
+    for (auto stale : {grid.Previous(0,false),grid.Previous(1,true),grid.Previous(2,false)})
+    {
+        CHECK(!stale.width && !stale.height && !stale.offsetX && !stale.offsetY);
+        CHECK(!stale.lighting && !stale.sun);
+        CHECK(InputHistory::Scale(stale.width,1280) == 1.f);
+    }
+    grid.lighting = grid.sun = false;
+    CHECK(grid.Previous(1,false).width == 853);
+    grid.frameId = UINT64_MAX;
+    CHECK(!grid.Previous(0,false).width);
+}
+
 TEST(upscale_donors_and_reflections_must_fit_the_previous_raster_after_jitter)
 {
     using namespace UpscaleInput;
