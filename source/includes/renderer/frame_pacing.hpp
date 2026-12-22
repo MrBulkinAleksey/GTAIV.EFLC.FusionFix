@@ -385,6 +385,10 @@ namespace RenderScene
         std::array<uint64_t, Capacity> times{};
         std::array<bool, Capacity> known{};
 
+        // A pending read keeps the successful checkpoints for the next
+        // poll. Invalidate them only when recording a new frame in this slot.
+        void Reset() { known.fill(false); }
+
         template<class Read>
         bool Fetch(size_t i, Read&& read)
         {

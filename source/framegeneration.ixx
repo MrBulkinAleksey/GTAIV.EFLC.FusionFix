@@ -314,6 +314,7 @@ namespace
         IDirect3DQuery9* presented = nullptr;       // rendered image ready, before Present or late EndScene
         std::array<IDirect3DQuery9*, MaxCheckpoints> queries{};
         std::array<uint32_t, MaxCheckpoints> draws{};
+        RenderScene::FrameTimeline<MaxCheckpoints> timeline;
         size_t count = 0;
         size_t evaluate = 0;                       // index of the pre-Evaluate stamp, zero is the frame start
         bool evaluated = false;
@@ -417,7 +418,7 @@ namespace
                 continue;
             }
 
-            RenderScene::FrameTimeline<MaxCheckpoints> timeline;
+            auto& timeline = f.timeline;
             auto read = [&](size_t i, uint64_t& time)
             {
                 status = f.queries[i]->GetData(&time, sizeof(time), 0);
@@ -429,6 +430,14 @@ namespace
             for (int which = first; which < 2 && valid; ++which)
                 valid = timeline.DrawAt(f.draws, f.count, Aim(which), read, draws[which]);
             if (status != S_OK) return status == S_FALSE;
+            // Only deferred GPU pacing needs both exchange edges for the
+            // decision. Resolve them before updating either moving average
+            // so that a pending checkpoint cannot count this frame twice.
+            const bool split = bDeferredFlow && nPacing == 2;
+            const bool diagnose = f.diagnostics && (nDebug & Debug::PacingLog);
+            const bool edges = valid && (split || diagnose) && f.evaluated && f.evaluate + 1 < f.count - 1 &&
+                timeline.Fetch(f.evaluate, read) && timeline.Fetch(f.evaluate + 1, read);
+            if (split && status != S_OK) return status == S_FALSE;
             f.issued = false;
             if (!valid) continue;
             for (int which = first; which < 2; ++which)
@@ -440,13 +449,12 @@ namespace
             // Never smear the helper wait over hundreds of geometry draws.
             // Reuse timestamps already fetched in either binary search.
             const auto& times = timeline.times;
-            const bool exchange = f.evaluated && f.evaluate + 1 < f.count - 1 &&
-                timeline.Fetch(f.evaluate, read) && timeline.Fetch(f.evaluate + 1, read) &&
+            const bool exchange = edges &&
                 EvaluateInterval.Observe(times.front(), times[f.evaluate], times[f.evaluate + 1], times[f.count - 1]);
 
             // Fractions need no clock frequency. Optional logging cannot
             // delay or invalidate the pacing decision for this frame.
-            if (!f.diagnostics || !(nDebug & Debug::PacingLog)) continue;
+            if (!diagnose) continue;
             UINT64 frequency = 0, presented = 0;
             if (f.frequency->GetData(&frequency, sizeof(frequency), 0) != S_OK || !frequency) continue;
             const double total = static_cast<double>(times[f.count - 1] - times.front());
@@ -525,6 +533,7 @@ namespace
         auto& f = GpuFrames[GpuSlot];
         // Results that never came in four frames are dropped
         f.issued = false;
+        f.timeline.Reset();
         f.count = f.evaluate = 0;
         f.evaluated = f.presentAfterEvaluate = false;
         f.discard = false;

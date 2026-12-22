@@ -875,15 +875,18 @@ TEST(frame_pacing_rejects_missing_or_backwards_timestamps)
     const std::array<uint32_t, 5> draws{0, 16, 32, 48, 64};
     std::array<uint64_t, 5> ticks{10, 11, 12, 13, 14};
     bool pending = true;
-    auto read = [&](size_t i, uint64_t& t) { t = ticks[i]; return !pending || i != 2; };
+    std::array<unsigned, 5> reads{};
+    auto read = [&](size_t i, uint64_t& t) { ++reads[i]; t = ticks[i]; return !pending || i != 2; };
     double draw = -1;
     CHECK(!timeline.DrawAt(draws, 5, 0.5, read, draw));
     CHECK(draw == -1);
     pending = false;
     CHECK(timeline.DrawAt(draws, 5, 0.5, read, draw) && draw == 32);
-    timeline = {};
+    CHECK(reads[0] == 1 && reads[4] == 1 && reads[2] == 2);
+    timeline.Reset();
     ticks[2] = 15;
     CHECK(!timeline.DrawAt(draws, 5, 0.5, read, draw));
+    CHECK(reads[0] == 2 && reads[4] == 2 && reads[2] == 3);
     CHECK(!timeline.DrawAt(draws, 2, 0.5, read, draw));
     CHECK(!timeline.DrawAt(draws, 6, 0.5, read, draw));
 }
