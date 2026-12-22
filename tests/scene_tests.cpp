@@ -2029,6 +2029,25 @@ TEST(reflection_tiles_load_each_border_texel_once_without_overwriting_centres)
     }
 }
 
+TEST(reflection_filter_decodes_every_potential_spatial_normal)
+{
+    using namespace DxrReflections;
+    CHECK(!SpatialNormalNeeded(0.1f));
+    CHECK(SpatialNormalNeeded(0.15f));
+    for (unsigned tap = 1; tap < 255; ++tap)
+    {
+        const float rough = RS::DecodeHalf(RS::PackHalfUV(float(tap) / 255.f));
+        CHECK(!SpatialNormalNeeded(-rough));
+        CHECK(!SpatialNormalNeeded(-1.f - rough));
+        for (unsigned centre = 1; centre < 255; ++centre)
+        {
+            const float receiver = RS::DecodeHalf(RS::PackHalfUV(float(centre) / 255.f));
+            if (receiver >= SpatialRoughness && std::abs(rough - receiver) <= SpatialRoughnessTolerance)
+                CHECK(SpatialNormalNeeded(rough));
+        }
+    }
+}
+
 TEST(reflection_filter_loads_the_entire_kernel_for_each_spatial_lane)
 {
     using DxrReflections::FilterBorderMask;

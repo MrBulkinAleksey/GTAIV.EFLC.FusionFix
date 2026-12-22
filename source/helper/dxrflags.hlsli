@@ -426,6 +426,16 @@ static DXR_SHARED const DXR_UINT LensWords = 19u;
 static DXR_SHARED const DXR_UINT HeaderWords = EventCount + 64u * LensWords;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
 
+static DXR_SHARED const float SpatialRoughness = 0.25f;
+static DXR_SHARED const float SpatialRoughnessTolerance = 0.12f;
+
+// Only static hits can contribute to the spatial kernel. A smoother
+// neighbour can still supply its normal to a rougher centre.
+DXR_SHARED bool SpatialNormalNeeded(float signedRoughness)
+{
+    return signedRoughness >= SpatialRoughness - SpatialRoughnessTolerance;
+}
+
 // Only roughness bytes below 51 (0.2) can carry a separate sharp layer.
 // Test halfway between codes so the signed FP16 guide, including its
 // emission tag, always agrees with the original receiver byte.

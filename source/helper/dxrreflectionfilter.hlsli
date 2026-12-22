@@ -490,8 +490,9 @@ bool LoadFilterTap(uint index, int2 q)
     tileColor[index] = color;
     const float depth = currentReflectionGeometry[q].z;
     float4 guide = reflectionGuide[q];
+    const bool hit = color.a > 0.08 && depth > 0.0;
     float normalZ = 0.0;
-    if (!(disabledOptimizations & DisableFilterTile))
+    [branch] if (!(disabledOptimizations & DisableFilterTile) && hit && SpatialNormalNeeded(guide.w))
     {
         const float3 normal = UnpackOctNormal(guide.xy);
         guide.xy = normal.xy;
@@ -499,7 +500,7 @@ bool LoadFilterTap(uint index, int2 q)
     }
     tileDepthNormalZ[index] = float2(depth,normalZ);
     tileGuide[index] = guide;
-    return guide.w >= 0.25 && color.a > 0.08 && depth > 0.0;
+    return hit && guide.w >= SpatialRoughness;
 }
 
 float3 FilterNormal(float2 xy, int index)
@@ -607,7 +608,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float weight = 1.0;
 
     [branch]
-    if (!movingHit && guide.w >= 0.25)
+    if (!movingHit && guide.w >= SpatialRoughness)
     {
         const float3 normal = FilterNormal(guide.xy,centreIndex);
         bool smallKernel = false;
@@ -648,7 +649,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 const float4 other = tileGuide[k];
                 // Only static taps survive here. Their roughness is already untagged.
                 if (other.w < 0.0 || (other.z > 0.0) != (guide.z > 0.0)) continue;
-                if (abs(other.w - guide.w) > 0.12 || dot(normal, FilterNormal(other.xy,k)) < 0.9) continue;
+                if (abs(other.w - guide.w) > SpatialRoughnessTolerance || dot(normal, FilterNormal(other.xy,k)) < 0.9) continue;
                 const float range = (other.z - guide.z) * inverseRange;
                 const float w = gauss[abs(x)] * gauss[abs(y)] * value.a / (1.0+range*range);
                 sum += value.rgb * w;
