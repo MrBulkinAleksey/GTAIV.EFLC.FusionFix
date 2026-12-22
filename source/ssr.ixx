@@ -263,13 +263,6 @@ export void RenderScreenSpaceReflections()
         discard();
         return;
     }
-    // The trace, resolve and temporal pass share this binding. A zero
-    // temporal blend seeds history before the shader reads motion.
-    BindMotionVectors(effect, true);
-    // Last frame's fog pass copied this depth along with the history; this frame's has not
-    // run yet.
-    BindHistoryDepth(effect, h);
-
     // _DEFERRED_GBUFFER_2_ is (specular intensity, gloss, AO). Gloss decides what reflects:
     // car paint sits around 0.8, roads and walls around 0.2-0.35. Car paint stores almost no
     // specular intensity here, so that channel is not used.
@@ -279,10 +272,12 @@ export void RenderScreenSpaceReflections()
     effect->SetFloat(h.fGlossCutoff, hasSpecular ? R.fSSRGlossCutoff : -1.0f);
 
     // Last frame's camera, which the scene history and the accumulation were rendered with
-    D3DXVECTOR4 reprojRows[4];
-    ViewToClipRows(vp, reprojRows);
-    effect->SetVectorArray(h.vec4ViewToPrevClip, reprojRows, 4);
-    memcpy(R.SSRReprojRows, reprojRows, sizeof(reprojRows));
+    ViewToClipRows(vp, R.SSRReprojRows);
+    if (!BindReprojection(effect, h, R.SSRReprojRows))
+    {
+        discard();
+        return;
+    }
     R.bSSRReprojValid = true;
 
     effect->SetFloat(h.fMaxDistance, R.fSSRMaxDistance);

@@ -297,29 +297,22 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
         !SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip)) return;
 
     // Missing colour history still permits the independent DXR guide.
-    const bool ssr = wantSsr && SUCCEEDED(effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture));
-    if (!capture && !ssr) return;
-    if (ssr)
+    bool ssr = false;
+    if (wantSsr)
     {
-        BindMotionVectors(effect, !R.bSSRHistoryThisFrame);
-        effect->SetTexture(h.SkinIDTex2D, R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr);
-
-        // The history and its depth come from one fog pass, this frame's if it already ran.
-        if (R.bSSRHistoryThisFrame)
-        {
-            D3DXVECTOR4 rows[4];
-            ViewToClipRows(vp, rows, true);
-            effect->SetVectorArray(h.vec4ViewToPrevClip, rows, 4);
-        }
-        else
-            effect->SetVectorArray(h.vec4ViewToPrevClip, R.SSRReprojRows, 4);
-        BindHistoryDepth(effect, h, R.bSSRHistoryThisFrame);
-        effect->SetFloat(h.fMaxDistance, R.fSSRMaxDistance);
-        effect->SetFloat(h.fThickness, R.fSSRThickness);
-        effect->SetFloat(h.fEdgeFade, R.fSSREdgeFade);
-        effect->SetFloat(h.fWaterIntensity, R.fSSRWaterIntensity);
-        effect->SetFloat(h.fWaterBlur, R.fSSRWaterBlur);
+        // History and depth come from this frame's fog pass if it already ran.
+        D3DXVECTOR4 rows[4];
+        if (R.bSSRHistoryThisFrame) ViewToClipRows(vp, rows, true);
+        ssr = SUCCEEDED(effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture)) &&
+              BindReprojection(effect, h, R.bSSRHistoryThisFrame ? rows : R.SSRReprojRows, R.bSSRHistoryThisFrame) &&
+              SUCCEEDED(effect->SetTexture(h.SkinIDTex2D, R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr)) &&
+              SUCCEEDED(effect->SetFloat(h.fMaxDistance, R.fSSRMaxDistance)) &&
+              SUCCEEDED(effect->SetFloat(h.fThickness, R.fSSRThickness)) &&
+              SUCCEEDED(effect->SetFloat(h.fEdgeFade, R.fSSREdgeFade)) &&
+              SUCCEEDED(effect->SetFloat(h.fWaterIntensity, R.fSSRWaterIntensity)) &&
+              SUCCEEDED(effect->SetFloat(h.fWaterBlur, R.fSSRWaterBlur));
     }
+    if (!capture && !ssr) return;
     effect->SetVector(h.vec4WaterPlane, &plane);
     if (FAILED(effect->SetTexture(h.PreWaterTex2D, R.WaterMaskTex[0])) ||
         FAILED(effect->SetTexture(h.PostWaterTex2D, R.WaterMaskTex[1]))) return;

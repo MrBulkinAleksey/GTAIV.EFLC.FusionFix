@@ -219,15 +219,11 @@ export void RenderIndirectLight(ScreenLightingPass& lighting)
     const bool temporal = gi.HasHistoryPair() && R.fGITemporalBlend > 0.0f;
     if ((!pending && !BindLightingMarch(vp, depth, width, height, temporal, toView)) ||
         FAILED(effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture)) ||
-        FAILED(effect->SetVectorArray(h.vec4ViewToPrevClip, reprojRows, 4)))
+        !BindReprojection(effect, h, reprojRows))
     {
         gi.historyFrame = 0;
         return;
     }
-    BindHistoryDepth(effect, h);
-    // The march and both temporal paths share the scene's motion.
-    // Each blend factor gates its own history independently.
-    BindMotionVectors(effect, true);
     const PostFxResource::IndirectSettings settings{ R.fGIIntensity, R.fGIMaxBrightness, R.fGIOcclusion,
         R.fGIRayLength, R.fGIThickness, R.fGIMaxDistance };
     // Remove the excess gain baked into the previous scene even when

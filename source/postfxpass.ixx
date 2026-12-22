@@ -613,8 +613,8 @@ namespace PostFxPass
 
     // The accumulation passes of SSR.fx follow temporal AA's motion vectors, when it drew them this frame and there is
     // a history to take from them (see TemporalHistoryUV), else the camera alone.
-    export template <typename Handles>
-    void BindMotionVectors(ID3DXEffect* effect, const Handles& h, bool history)
+    template <typename Handles>
+    bool BindMotionVectors(ID3DXEffect* effect, const Handles& h, bool history)
     {
         auto motion = history ? FrameHistory::MotionVectors() : nullptr;
         // A failed parameter update can leave the preceding frame bound.
@@ -625,12 +625,7 @@ namespace PostFxPass
             const auto jitter = FrameHistory::JitterDeltaUV();
             ready = SUCCEEDED(effect->SetFloatArray(h.vec2MotionJitter, jitter.data(), 2));
         }
-        effect->SetFloat(h.fUseMotion, ready ? 1.0f : 0.0f);
-    }
-
-    export void BindMotionVectors(ID3DXEffect* effect, bool history)
-    {
-        BindMotionVectors(effect, PostFxResources.SSREffectHandles, history);
+        return SUCCEEDED(effect->SetFloat(h.fUseMotion, ready ? 1.0f : 0.0f));
     }
 
     // The camera parameters the screen space effects share, under the same names in each effect.
@@ -700,8 +695,8 @@ namespace PostFxPass
 
     // The fog pass replaces this depth partway through the frame. Only
     // use a copy that belongs to the camera used for history coordinates.
-    export template <typename Handles>
-    void BindHistoryDepth(ID3DXEffect* effect, const Handles& h, bool current = false)
+    template <typename Handles>
+    bool BindHistoryDepth(ID3DXEffect* effect, const Handles& h, bool current)
     {
         const auto& R = PostFxResources;
         const auto& camera = current ? FrameHistory::Current() : FrameHistory::Previous();
@@ -710,7 +705,16 @@ namespace PostFxPass
         const float range[] = { camera.Near, camera.LogDepthRange };
         const bool ready = SUCCEEDED(effect->SetTexture(h.PrevDepthTex2D, depth)) && depth &&
                            SUCCEEDED(effect->SetFloatArray(h.vec2PrevDepthRange, range, 2));
-        effect->SetFloat(h.fUsePrevDepth, ready ? 1.0f : 0.0f);
+        return SUCCEEDED(effect->SetFloat(h.fUsePrevDepth, ready ? 1.0f : 0.0f));
+    }
+
+    // Missing textures can use the camera fallback. A failed selector
+    // could instead read a stale texture, so reject that history draw.
+    export template <typename Handles>
+    bool BindReprojection(ID3DXEffect* effect, const Handles& h, const D3DXVECTOR4 (&rows)[4], bool current = false)
+    {
+        return SUCCEEDED(effect->SetVectorArray(h.vec4ViewToPrevClip, rows, 4)) &&
+               BindHistoryDepth(effect, h, current) && BindMotionVectors(effect, h, !current);
     }
 
     // World to reconstruction space rotation rows: the view's axes with x (and z, when _34 is

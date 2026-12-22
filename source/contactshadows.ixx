@@ -94,11 +94,9 @@ static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, L
         {
             D3DXVECTOR4 reprojRows[4];
             ViewToClipRows(vp, reprojRows);
-            BindHistoryDepth(effect, h);
-            BindMotionVectors(effect, true);
-            if (SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, result)) &&
+            if (BindReprojection(effect, h, reprojRows) &&
+                SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, result)) &&
                 SUCCEEDED(effect->SetTexture(h.SSRAccumTex2D, work.History(prev).texture)) &&
-                SUCCEEDED(effect->SetVectorArray(h.vec4ViewToPrevClip, reprojRows, 4)) &&
                 SUCCEEDED(effect->SetFloat(h.fTemporalBlend, R.fContactTemporalBlend)) &&
                 DrawEffectPass(pDevice, effect, h.techContactTemporal, work.History(next).surface, passWidth, passHeight, kProfContactTemporal))
                 result = work.History(next).texture;

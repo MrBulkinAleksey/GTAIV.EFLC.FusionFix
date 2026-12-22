@@ -93,13 +93,13 @@ static bool DrawOcclusion(IDirect3DDevice9* device, rage::grcViewport* viewport,
     const float aoTexel[] = { 1.0f / aoWidth, 1.0f / aoHeight };
     const bool temporal = work.HasHistoryPair();
 
-    effect->SetTexture(h.DepthTex2D, depth);
-    SetDepthRange(effect, h, viewport->mNearClip, viewport->mFarClip);
+    if (FAILED(effect->SetTexture(h.DepthTex2D, depth)) ||
+        !SetDepthRange(effect, h, viewport->mNearClip, viewport->mFarClip)) return false;
     {
         ProfilerScope timed(device, kProfAODepth);
         if (FAILED(device->SetRenderTarget(0, cam.surface)) || !DrawBoundEffectPass(device, effect, 0, screenQuad))
             return false;
-        effect->SetTexture(h.AOCamDepthTexture2D, cam.texture);
+        if (FAILED(effect->SetTexture(h.AOCamDepthTexture2D, cam.texture))) return false;
 
         if (!cam.mips.empty())
         {
@@ -110,38 +110,41 @@ static bool DrawOcclusion(IDirect3DDevice9* device, rage::grcViewport* viewport,
             {
                 const float dimensions[] = { float(mipWidth), float(mipHeight) };
                 const float texel[] = { 1.0f / mipWidth, 1.0f / mipHeight };
-                effect->SetFloatArray(h.vec2PrevMipSize, dimensions, 2);
-                effect->SetFloatArray(h.vec2PrevMipTexel, texel, 2);
-                effect->SetInt(h.iPreviousMip, int(i));
                 mipWidth = (std::max)(1u, mipWidth / 2);
                 mipHeight = (std::max)(1u, mipHeight / 2);
-                ok = SUCCEEDED(device->SetRenderTarget(0, cam.mips[i])) &&
+                ok = SUCCEEDED(effect->SetFloatArray(h.vec2PrevMipSize, dimensions, 2)) &&
+                     SUCCEEDED(effect->SetFloatArray(h.vec2PrevMipTexel, texel, 2)) &&
+                     SUCCEEDED(effect->SetInt(h.iPreviousMip, int(i))) &&
+                     SUCCEEDED(device->SetRenderTarget(0, cam.mips[i])) &&
                      DrawEffectQuad(device, effect, ScreenQuad::Full(float(mipWidth), float(mipHeight)));
             }
             if (FAILED(effect->EndPass()) || !ok) return false;
         }
     }
 
-    SetTargetSize(effect, h, proj, aoWidth, aoHeight);
-    effect->SetFloat(h.fRadius, R.fAmbientOcclusionRadius);
-    effect->SetFloat(h.fProjScale, proj._22 * 0.5f * aoHeight);
+    if (!SetTargetSize(effect, h, proj, aoWidth, aoHeight) ||
+        FAILED(effect->SetFloat(h.fRadius, R.fAmbientOcclusionRadius)) ||
+        FAILED(effect->SetFloat(h.fProjScale, proj._22 * 0.5f * aoHeight))) return false;
     if (gtao)
     {
         auto* normals = R.mNormalRT ? R.mNormalRT->mD3DTexture : nullptr;
-        effect->SetTexture(h.NormalTex2D, normals);
-        effect->SetFloat(h.fUseNormals, normals ? 1.0f : 0.0f);
-        D3DXVECTOR4 toView[3];
-        WorldToViewRows(viewport, toView);
-        effect->SetVectorArray(h.vec4WorldToView, toView, 3);
-        effect->SetFloat(h.fGTAOStrength, R.fAmbientOcclusionGTAOStrength);
-        effect->SetFloat(h.fThinOccluders, R.fAmbientOcclusionGTAOThinOccluders);
+        bool useNormals = SUCCEEDED(effect->SetTexture(h.NormalTex2D, normals)) && normals;
+        if (useNormals)
+        {
+            D3DXVECTOR4 toView[3];
+            WorldToViewRows(viewport, toView);
+            useNormals = SUCCEEDED(effect->SetVectorArray(h.vec4WorldToView, toView, 3));
+        }
         auto offset = temporal ? FrameHistory::NoiseOffset() : std::array<float, 2>{};
-        effect->SetFloatArray(h.vec2NoiseOffset, offset.data(), 2);
+        if (FAILED(effect->SetFloat(h.fUseNormals, useNormals ? 1.0f : 0.0f)) ||
+            FAILED(effect->SetFloat(h.fGTAOStrength, R.fAmbientOcclusionGTAOStrength)) ||
+            FAILED(effect->SetFloat(h.fThinOccluders, R.fAmbientOcclusionGTAOThinOccluders)) ||
+            FAILED(effect->SetFloatArray(h.vec2NoiseOffset, offset.data(), 2))) return false;
     }
     else
     {
-        effect->SetFloat(h.fBias, R.fAmbientOcclusionBias);
-        effect->SetFloat(h.fIntensity, R.fAmbientOcclusionIntensity);
+        if (FAILED(effect->SetFloat(h.fBias, R.fAmbientOcclusionBias)) ||
+            FAILED(effect->SetFloat(h.fIntensity, R.fAmbientOcclusionIntensity))) return false;
     }
 
     // The march clips distant pixels. Leave those fully visible.
@@ -160,13 +163,13 @@ static bool DrawOcclusion(IDirect3DDevice9* device, rage::grcViewport* viewport,
     {
         D3DXVECTOR4 rows[4];
         ViewToClipRows(viewport, rows);
-        effect->SetVectorArray(h.vec4ViewToPrevClip, rows, 4);
-        BindHistoryDepth(effect, h);
-        BindMotionVectors(effect, h, true);
-        effect->SetFloat(h.fTemporalBlend, R.fAmbientOcclusionTemporal);
-        effect->SetTexture(h.AOTexture2D, result);
-        effect->SetTexture(h.AOHistoryTex2D, work.History(prev).texture);
-        if (SUCCEEDED(device->SetRenderTarget(0, work.History(next).surface)) &&
+        // A failed temporal input leaves the current march usable. Only
+        // a complete draw may advance the history pair.
+        if (BindReprojection(effect, h, rows) &&
+            SUCCEEDED(effect->SetFloat(h.fTemporalBlend, R.fAmbientOcclusionTemporal)) &&
+            SUCCEEDED(effect->SetTexture(h.AOTexture2D, result)) &&
+            SUCCEEDED(effect->SetTexture(h.AOHistoryTex2D, work.History(prev).texture)) &&
+            SUCCEEDED(device->SetRenderTarget(0, work.History(next).surface)) &&
             DrawBoundEffectPass(device, effect, 6, aoQuad, kProfAOTemporal))
             result = work.History(next).texture;
     }
@@ -183,9 +186,9 @@ static bool DrawOcclusion(IDirect3DDevice9* device, rage::grcViewport* viewport,
         auto blur = [&](IDirect3DSurface9* target, IDirect3DTexture9* input, float x, float y)
         {
             const float direction[] = { x, y };
-            effect->SetTexture(h.AOTexture2D, input);
-            effect->SetFloatArray(h.vec2BlurDirection, direction, 2);
-            return SUCCEEDED(device->SetRenderTarget(0, target)) && DrawEffectQuad(device, effect, aoQuad);
+            return SUCCEEDED(effect->SetTexture(h.AOTexture2D, input)) &&
+                   SUCCEEDED(effect->SetFloatArray(h.vec2BlurDirection, direction, 2)) &&
+                   SUCCEEDED(device->SetRenderTarget(0, target)) && DrawEffectQuad(device, effect, aoQuad);
         };
         bool ok = true;
         for (int i = 0; ok && i < R.nAmbientOcclusionBlurPasses; ++i)
@@ -198,11 +201,11 @@ static bool DrawOcclusion(IDirect3DDevice9* device, rage::grcViewport* viewport,
     }
 
     auto* albedo = gtao && R.bAmbientOcclusionMultiBounce && R.mDiffuseRT ? R.mDiffuseRT->mD3DTexture : nullptr;
-    effect->SetTexture(h.AlbedoTex2D, albedo);
-    effect->SetFloat(h.fMultiBounce, albedo ? 1.0f : 0.0f);
-    effect->SetTexture(h.AOTexture2D, result);
-    effect->SetFloatArray(h.vec2AOTexelSize, aoTexel, 2);
-    effect->SetFloat(h.fUpsample, half ? 1.0f : 0.0f);
+    const bool bounce = SUCCEEDED(effect->SetTexture(h.AlbedoTex2D, albedo)) && albedo;
+    if (FAILED(effect->SetFloat(h.fMultiBounce, bounce ? 1.0f : 0.0f)) ||
+        FAILED(effect->SetTexture(h.AOTexture2D, result)) ||
+        (half && FAILED(effect->SetFloatArray(h.vec2AOTexelSize, aoTexel, 2))) ||
+        FAILED(effect->SetFloat(h.fUpsample, half ? 1.0f : 0.0f))) return false;
     // OutputAO returns zero RGB and opacity 1 - visibility. Only the
     // stored blue channel is multiplied by the remaining visibility.
     static constexpr RenderStateValue applyStates[] = {
