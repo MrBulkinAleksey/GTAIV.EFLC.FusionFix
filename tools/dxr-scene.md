@@ -580,6 +580,8 @@ Compare `RayTracingLegacyFog = 0` and `1` under `[DEBUG]` with **Ctrl+Shift+F10*
 
 Check overlapping headlights and a flashing emergency vehicle passing a coloured sign. Look for lingering red or blue fog in windows and on wet roads. Cross a shadow boundary in daylight and turn towards the sun. Compare total GPU time at similar budget pressure and use bit 1024 to time fog on the direct queue. With ray counters enabled, `DXR volume cache per frame` reports accepted reflected samples out of all attempted lookups, fresh lamp reservoirs and merged candidates. A cache hit can improve lighting even when the previous budget would have skipped a shadow ray.
 
+With a traffic light in mist, watch a red-to-green transition directly and in a reflection. The old colour should disappear even when both lamps have the same peak intensity. Move past another steady light to change its rank and check for flicker. Repeat near an illuminated sign after the last vehicle leaves.
+
 ## Comparing light, glass and water
 
 Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in `[DEBUG]` and reload with **Ctrl+Shift+F10**. Start at zero and add values to disable individual changes. A change discards history. Let the camera settle before comparing. Use 127 to disable the first seven additions. Use 262016 to disable the next eleven, or 262143 for both groups. Use 1835008 for the three scene and lighting changes below, or 2097151 for all three groups. Use 266338304 for the seven optimizations after `d3828603`, 1879048192 for their three visual extensions, or 2145386496 for both. The whole mask is 2147483647. Some variants share storage, dispatch geometry and compiled shader code. Use the actual `d3828603` package for a build comparison.

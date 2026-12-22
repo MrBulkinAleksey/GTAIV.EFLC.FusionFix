@@ -355,6 +355,26 @@ DXR_SHARED float FacadeScreenWeight(float strength, float travel)
     return 1.f - strength * NearWorldWeight(travel);
 }
 
+// Each half-word holds a one-based current index. Zero expires the slot.
+DXR_SHARED DXR_UINT RemappedLightIndex(DXR_UINT pair, DXR_UINT oldIndex)
+{
+    return ((pair >> ((oldIndex & 1u) * 16u)) & 0xffffu) - 1u;
+}
+
+static DXR_SHARED const DXR_UINT FogFlashBit = 0x8000u;
+
+DXR_SHARED DXR_UINT FogSampleCount(DXR_UINT metadata)
+{
+    return (metadata >> 8u) & 127u;
+}
+
+// Sign and probe lighting can exist without a reservoir. A flash can
+// coexist with a regular lamp and expires the combined RGB for one frame.
+DXR_SHARED bool CanReuseFogIncident(DXR_UINT metadata, DXR_UINT mappedIndex, DXR_UINT currentCount)
+{
+    return !(metadata & FogFlashBit) && (!FogSampleCount(metadata) || mappedIndex < currentCount);
+}
+
 // Apply the same cutoff before drawing a lamp from the remaining ranks.
 // A sample we would discard must not inflate the weight of the others.
 DXR_SHARED bool RankedLampVisible(float score)

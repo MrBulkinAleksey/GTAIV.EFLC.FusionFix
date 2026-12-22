@@ -2,7 +2,7 @@
 uint CurrentLightIndex(uint oldIndex)
 {
     const uint pair = previousToCurrent[oldIndex >> 3u][(oldIndex >> 1u) & 3u];
-    return ((pair >> ((oldIndex & 1u) * 16u)) & 0xffffu) - 1u;
+    return RemappedLightIndex(pair,oldIndex);
 }
 
 float AperturePower(LocalLight lamp, float3 delta, float3 n)

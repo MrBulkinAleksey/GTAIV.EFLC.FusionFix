@@ -46,7 +46,7 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
             bool hasHistory;
             float3 scattered;
             lamp = SampleFogLights(p,seed,lampHint,meta,history,hasHistory,scattered);
-            if (!(meta.x & 0x8000u)) lamp += scattered;
+            if (!(meta.x & FogFlashBit)) lamp += scattered;
             lamp += FogSign(p,seed);
             if (probeHistory && endDistance < 32.0)
                 lamp += 0.08 * (1.0 - smoothstep(20.0,32.0,endDistance)) * CachedBounce(p,-dir);
@@ -55,9 +55,11 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
             if (meta.x == 0u && any(lamp > 0.0))
             {
                 uint3 cell;
-                hasHistory = ReadFogHistory(p,cell,history);
+                uint unused;
+                if (ReadFogHistory(p,cell,history))
+                    hasHistory = ReusableFogIncident(history.z,unused);
             }
-            if (hasHistory && !((history.z | meta.x) & 0x8000u) && any(lamp > 0.0))
+            if (hasHistory && !(meta.x & FogFlashBit) && any(lamp > 0.0))
             {
                 float3 old = FogIncident(history).rgb;
                 float change = abs(RadiancePeak(lamp)-RadiancePeak(old)) / max(0.02,RadiancePeak(lamp));

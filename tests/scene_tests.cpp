@@ -6364,6 +6364,37 @@ TEST(scene_light_identity_wrap_keeps_a_matched_zero_tag)
     CHECK(lights[0].Pad[1]==0.f);
     CHECK((mapping[127]>>16)==1u);
     CHECK((mapping[0]&65535u)==256u);
+    CHECK(DxrReflections::RemappedLightIndex(mapping[0],0u)==255u);
+    CHECK(DxrReflections::CanReuseFogIncident(0x1ffu,DxrReflections::RemappedLightIndex(mapping[127],255u),RS::MaxLights));
+}
+
+TEST(scene_fog_expires_replaced_lamps_but_keeps_reordered_and_sign_only_cells)
+{
+    using namespace DxrReflections;
+    LightHistory history;
+    RS::Light lights[RS::MaxLights]{};
+    uint32_t mapping[RS::MaxLights/2]{};
+    lights[0].Color[0] = 1.f;
+    lights[1].Color[2] = 1.f;
+    lights[1].Position[0] = 2.f;
+    history.Prepare(lights,2,mapping);
+    const unsigned red = (unsigned(lights[0].Pad[1]) << 16u) | 0x100u;
+    const unsigned blue = (unsigned(lights[1].Pad[1]) << 16u) | 0x901u;
+    // Switch red to equally bright green, and move blue up the ranking.
+    lights[0].Color[0] = 0.f;
+    lights[0].Color[1] = 1.f;
+    std::swap(lights[0],lights[1]);
+    history.Prepare(lights,2,mapping);
+    const unsigned expired = RemappedLightIndex(mapping[0],0u);
+    const unsigned retained = RemappedLightIndex(mapping[0],1u);
+    CHECK(expired == ~0u && retained == 0u);
+    CHECK(!CanReuseFogIncident(red,expired,2u));
+    CHECK(CanReuseFogIncident(blue,retained,2u));
+    CHECK(!CanReuseFogIncident(blue,retained,0u));
+    CHECK(FogSampleCount(blue | FogFlashBit) == 9u);
+    CHECK(!CanReuseFogIncident(blue | FogFlashBit,retained,2u));
+    CHECK(!CanReuseFogIncident(FogFlashBit,expired,0u));
+    CHECK(CanReuseFogIncident(0u,expired,0u));
 }
 
 TEST(scene_emitter_layer_ranges_and_blocker_tolerance)

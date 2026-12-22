@@ -200,6 +200,14 @@ float FogLocalPhase(float3 view, uint packed)
     return 0.55 + 0.45 * lobe;
 }
 
+// The mapping rejects removed lights and abrupt colour changes even
+// when the replacement happens to have exactly the same peak intensity.
+bool ReusableFogIncident(uint metadata, out uint id)
+{
+    id = FogSampleCount(metadata) ? CurrentLightIndex(metadata & 255u) : 0xffffffffu;
+    return CanReuseFogIncident(metadata,id,lightCount);
+}
+
 // Interpolate the tetrahedron enclosing the reflected point. Each vertex
 // supplies its own incoming direction. Four reads cover all three axes.
 bool ReflectedFogSample(float3 p, float3 view, out float4 incident)
@@ -218,8 +226,8 @@ bool ReflectedFogSample(float3 p, float3 view, out float4 incident)
     {
         if (weights[j] == 0.0) continue;
         uint4 old = oldFogCells[taps[j]];
-        // A previous police flash must never persist in a reflection.
-        if (old.z & 0x8000u) return false;
+        uint unused;
+        if (!ReusableFogIncident(old.z,unused)) return false;
         float4 value = FogIncident(old);
         if (any(value.rgb > 0.0)) value.rgb *= FogLocalPhase(view,old.w >> 16u);
         incident += value * weights[j];
@@ -277,12 +285,10 @@ void OfferFogLight(inout FogReservoir r, uint candidate, float weight, inout uin
     if (Random(seed) * r.sum < weight) r.id = candidate;
 }
 
-void MergeFogLight(inout FogReservoir r, uint2 old, float3 p, float fresh, inout uint seed)
+void MergeFogLight(inout FogReservoir r, uint2 old, uint id, float3 p, float fresh, inout uint seed)
 {
-    uint count = min((old.x >> 8u) & 127u, 4u);
-    if (!count) return;
-    uint id = CurrentLightIndex(old.x & 255u);
     if (id >= lightCount) return;
+    uint count = min(FogSampleCount(old.x),4u);
     LocalLight lamp = lights[id];
     if (uint(lamp.pad.y) != (old.x >> 16u) || (lamp.flags & (LightFlagEmergency | LightFlagFill))) return;
     FogApertures pair;
@@ -350,10 +356,13 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
         r.samples = 1u;
         float fresh = r.sum;
         uint3 previous;
-        hasHistory = ReadFogHistory(p,previous,history);
-        if (hasHistory)
+        if (ReadFogHistory(p,previous,history))
         {
-            MergeFogLight(r,history.zw,p,fresh,seed);
+            // A flash invalidates the combined radiance, but we can still
+            // retest a regular lamp in the same cell at the new point.
+            uint id;
+            hasHistory = ReusableFogIncident(history.z,id);
+            MergeFogLight(r,history.zw,id,p,fresh,seed);
             int2 cell = int2(previous.xy);
             int2 stepXY = (seed & 1u) ? int2(1,0) : int2(0,1);
             int2 tap = cell + ((seed & 2u) ? stepXY : -stepXY);
@@ -361,10 +370,12 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
             {
                 uint neighbour = FogAddress(uint2(tap),previous.z);
                 uint4 adjacent = oldFogCells[neighbour];
-                MergeFogLight(r,adjacent.zw,p,fresh,seed);
+                uint adjacentId;
+                bool live = ReusableFogIncident(adjacent.z,adjacentId);
+                MergeFogLight(r,adjacent.zw,adjacentId,p,fresh,seed);
                 // Reuse the spatial reservoir tap for one additional transport
                 // step. The previous incident field includes earlier orders.
-                if (!(qualityFlags & DisableFogScatter) && !((adjacent.z | history.z) & 0x8000u))
+                if (!(qualityFlags & DisableFogScatter) && hasHistory && live)
                 {
                     float density = max(0.0,eyePosition.w + fogLightDensity);
                     float gain = min(0.19, density * 5.0);
@@ -402,7 +413,7 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
     }
     if (any(flash > 0.0))
     {
-        meta.x |= 0x8000u;
+        meta.x |= FogFlashBit;
         uint flashHint = 0u;
         if (FogLampVisible(p,flashDelta,flashHint)) result += flash;
     }
