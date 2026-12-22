@@ -231,6 +231,7 @@ namespace PostFxPass
         bool usable = false;
         D3DXPARAMETER_TYPE type = D3DXPT_FLOAT;
         UINT columns = 0;
+        UINT packedBytes = 0;
         std::vector<D3DXHANDLE> elements;
     };
 
@@ -351,27 +352,35 @@ namespace PostFxPass
             if (!snapshot && FAILED(real->GetPixelShaderConstantF(c.reg, have, c.count)))
                 return false;
             float want[16 * 4];
-            std::memcpy(want, have, c.count * 4 * sizeof(float));
-            for (UINT e = 0; e < elements; ++e)
+            bool differs;
+            // A complete float4 array already has the device register layout.
+            // Keep the element handles for drivers that reject a bulk read.
+            if (c.packedBytes && SUCCEEDED(effect->GetValue(c.param, want, c.packedBytes)))
+                differs = !std::equal(want, want + 4 * c.count, have);
+            else
             {
-                D3DXHANDLE h = c.elements[e];
-                if (c.type == D3DXPT_FLOAT)
+                std::memcpy(want, have, c.count * 4 * sizeof(float));
+                for (UINT e = 0; e < elements; ++e)
                 {
-                    if (FAILED(effect->GetFloatArray(h, &want[e * 4], columns))) return false;
+                    D3DXHANDLE h = c.elements[e];
+                    if (c.type == D3DXPT_FLOAT)
+                    {
+                        if (FAILED(effect->GetFloatArray(h, &want[e * 4], columns))) return false;
+                    }
+                    else
+                    {
+                        int v[4] = {};
+                        if (FAILED(c.type == D3DXPT_BOOL ? effect->GetBoolArray(h, v, columns)
+                                                        : effect->GetIntArray(h, v, columns))) return false;
+                        for (UINT k = 0; k < columns; ++k)
+                            want[e * 4 + k] = float(v[k]);
+                    }
                 }
-                else
-                {
-                    int v[4] = {};
-                    if (FAILED(c.type == D3DXPT_BOOL ? effect->GetBoolArray(h, v, columns)
-                                                    : effect->GetIntArray(h, v, columns))) return false;
+                differs = false;
+                for (UINT e = 0; e < elements; ++e)
                     for (UINT k = 0; k < columns; ++k)
-                        want[e * 4 + k] = float(v[k]);
-                }
+                        differs |= want[e * 4 + k] != have[e * 4 + k];
             }
-            bool differs = false;
-            for (UINT e = 0; e < elements; ++e)
-                for (UINT k = 0; k < columns; ++k)
-                    differs |= want[e * 4 + k] != have[e * 4 + k];
             if (differs)
             {
                 if (!RageDirect3DDevice9::SetPixelConstantsBoth(pDevice, c.reg, want, c.count)) return false;
@@ -419,6 +428,9 @@ namespace PostFxPass
             }
             c.type = pd.Type;
             c.columns = (std::min)(pd.Columns, 4u);
+            if (c.set == D3DXRS_FLOAT4 && pd.Type == D3DXPT_FLOAT && pd.Class == D3DXPC_VECTOR &&
+                pd.Columns == 4 && pd.Elements == c.count && c.count > 1 && pd.Bytes == c.count * 4 * sizeof(float))
+                c.packedBytes = pd.Bytes;
             const UINT elements = pd.Elements ? (std::min)(pd.Elements, c.count) : 1;
             for (UINT e = 0; e < elements; ++e)
                 c.elements.push_back(pd.Elements ? effect->GetParameterElement(c.param, e) : c.param);
