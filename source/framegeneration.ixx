@@ -481,7 +481,7 @@ namespace
                 g.atMax = std::max(g.atMax, at);
                 UINT64 generated = 0;
                 if (f.hadGenerated && f.generated->GetData(&generated, sizeof(generated), 0) == S_OK)
-                    g.gaps.Record(times.front(),generated,presented,times[f.count-1],frequency,f.latePresent,f.gapTargetMs);
+                    g.gaps.Record(times.front(),generated,presented,times[f.count-1],frequency,f.latePresent,f.gapTargetMs,Aim(0));
             }
             if (g.frames >= 300)
             {
@@ -491,9 +491,14 @@ namespace
                     g.presents ? g.targetDraw / g.presents : 0.0);
                 const auto& gaps = g.gaps;
                 if (gaps.samples)
+                {
+                    Log("GPU generated Present at %.2f of frame (aimed at %.2f, %u measured), absolute error %.2f ms (peak %.2f)",
+                        gaps.generatedFractionSum / gaps.samples, Aim(0), gaps.samples,
+                        gaps.generatedError.absoluteMs / gaps.samples, gaps.generatedError.peakMs);
                     Log("GPU generated to rendered Present: %.2f ms (%.2f..%.2f, %u measured, %u late), aimed at %.2f ms, absolute error %.2f ms (peak %.2f)",
                         gaps.totalMs / gaps.samples, gaps.minimumMs, gaps.maximumMs, gaps.samples, gaps.late,
                         gaps.error.targetMs / gaps.samples, gaps.error.absoluteMs / gaps.samples, gaps.error.peakMs);
+                }
                 if (gaps.late)
                     Log("GPU generated to late rendered Present: %.2f ms (%u measured)", gaps.lateMs / gaps.late, gaps.late);
                 if (g.exchanges)

@@ -259,11 +259,18 @@ namespace RenderScene
         uint32_t samples = 0, late = 0;
         double totalMs = 0.0, minimumMs = 0.0, maximumMs = 0.0, lateMs = 0.0;
         PresentationError error;
+        double generatedFractionSum = 0.0;
+        PresentationError generatedError;
 
         void Record(uint64_t first, uint64_t generated, uint64_t rendered, uint64_t last,
-            uint64_t frequency, bool atEnd, double targetMs)
+            uint64_t frequency, bool atEnd, double targetMs, double generatedAim)
         {
             if (!frequency || first > generated || generated > rendered || rendered > last || first == last) return;
+            // A well-spaced pair can still start late. Compare the first
+            // marker with its aim on this recording's own GPU timeline.
+            const double frameMs = double(last - first) * 1000.0 / double(frequency);
+            generatedFractionSum += double(generated - first) / double(last - first);
+            generatedError.Record(double(generated - first) * 1000.0 / double(frequency), frameMs * generatedAim);
             const double gap = double(rendered - generated) * 1000.0 / double(frequency);
             if (!samples || gap < minimumMs) minimumMs = gap;
             if (!samples || gap > maximumMs) maximumMs = gap;

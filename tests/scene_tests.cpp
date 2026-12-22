@@ -1078,20 +1078,23 @@ TEST(frame_pacing_includes_late_pairs_without_spreading_flip_cost_over_draws)
     CHECK(timeline.DrawAt(draws,4,0.9,read,draw) && draw == 300.0);
 
     RS::GpuPresentationGaps gaps;
-    gaps.Record(base,base+5,base+10,base+20,1000,false,10.0);
-    gaps.Record(base,base+5,base+20,base+20,1000,true,10.0);
+    gaps.Record(base,base+5,base+10,base+20,1000,false,10.0,0.25);
+    gaps.Record(base,base+5,base+20,base+20,1000,true,10.0,0.25);
     CHECK(gaps.samples == 2 && gaps.late == 1 && gaps.lateMs == 15.0);
     CHECK(gaps.minimumMs == 5.0 && gaps.maximumMs == 15.0 && gaps.totalMs == 20.0);
     // 5 ms early and 5 ms late look perfect in the mean.
     CHECK(gaps.error.targetMs == gaps.totalMs && gaps.error.absoluteMs == 10.0 && gaps.error.peakMs == 5.0);
-    gaps.Record(base,base-1,base+10,base+20,1000,true,10.0);
-    gaps.Record(base,base+8,base+7,base+20,1000,true,10.0);
-    gaps.Record(base,base+8,base+21,base+20,1000,true,10.0);
-    gaps.Record(base,base+8,base+9,base+20,0,true,10.0);
+    gaps.Record(base,base-1,base+10,base+20,1000,true,10.0,0.25);
+    gaps.Record(base,base+8,base+7,base+20,1000,true,10.0,0.25);
+    gaps.Record(base,base+8,base+21,base+20,1000,true,10.0,0.25);
+    gaps.Record(base,base+8,base+9,base+20,0,true,10.0,0.25);
     CHECK(gaps.samples == 2 && gaps.late == 1 && gaps.totalMs == 20.0);
+    CHECK(gaps.generatedFractionSum == 0.5 && gaps.generatedError.absoluteMs == 0.0);
     // A real zero-length gap is a useful bunching measurement.
-    gaps.Record(base,base+10,base+10,base+20,1000,false,7.0);
+    gaps.Record(base,base+10,base+10,base+20,1000,false,7.0,0.25);
     CHECK(gaps.samples == 3 && gaps.minimumMs == 0.0);
+    CHECK(gaps.generatedFractionSum == 1.0 && gaps.generatedError.absoluteMs == 5.0);
+    CHECK(gaps.generatedError.targetMs == 15.0 && gaps.generatedError.peakMs == 5.0);
     CHECK(gaps.error.targetMs == 27.0 && gaps.error.absoluteMs == 17.0 && gaps.error.peakMs == 7.0);
 }
 
