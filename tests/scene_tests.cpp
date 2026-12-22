@@ -4061,6 +4061,35 @@ TEST(environment_sky_never_crosses_a_cut_on_either_half_rate_frame)
     CHECK(camera.AgePlusOne(0xffffffffu,limit) == 3u);
 }
 
+TEST(occlusion_rect_keeps_the_first_four_texel_level_on_partial_edge_tiles)
+{
+    // Compare against direct projection at every level. Include an
+    // entire screen edge, a clipped edge and a one-texel dimension.
+    const float bounds[] = {-0.25f,0.f,0.125f,0.375f,0.5f,0.999f,1.f,1.25f};
+    for (float scale : {0.25f,4.f,5.f,17.25f,213.5f,320.f})
+    for (float lo : bounds)
+    for (float hi : bounds)
+    {
+        if (hi < lo) continue;
+        const int size = int(std::ceil(scale));
+        const auto rect = RS::OcclusionRect::Select(lo,hi,1.f-hi,1.f-lo,scale,scale,size,size,12);
+        for (int level = 0; level < 12; ++level)
+        {
+            const int step = 1 << level;
+            const auto texel = [&](float uv) {
+                return std::clamp(int(uv * scale / float(step)),0,(size - 1) / step);
+            };
+            const int x0 = texel(lo), x1 = texel(hi), y0 = texel(1.f-hi), y1 = texel(1.f-lo);
+            if (x1 - x0 >= 4 || y1 - y0 >= 4) continue;
+            CHECK(rect.level == level);
+            CHECK(rect.x0 == x0 && rect.x1 == x1 && rect.y0 == y0 && rect.y1 == y1);
+            break;
+        }
+    }
+    const auto limited = RS::OcclusionRect::Select(0.f,1.f,0.f,1.f,320.f,199.25f,320,200,2);
+    CHECK(limited.level == 1 && limited.x1 == 159 && limited.y1 == 99);
+}
+
 TEST(occlusion_needs_all_draws_to_prove_invisibility)
 {
     RS::OcclusionBatch samples;

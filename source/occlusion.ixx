@@ -2,6 +2,7 @@ module;
 
 #include <common.hxx>
 #include "FusionLog.hpp"
+#include "renderer/occlusion_query.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -335,27 +336,12 @@ namespace Occlusion
         }
         if (atEdge)
             *atEdge = minU < 0.0f || minV < 0.0f || maxU > 1.0f || maxV > 1.0f;
-        minU = std::max(minU, 0.0f);
-        minV = std::max(minV, 0.0f);
-        maxU = std::min(maxU, 1.0f);
-        maxV = std::min(maxV, 1.0f);
-
         // The level where it covers no more than 4 x 4 texels
-        const float x0 = minU * g.scaleU, x1 = maxU * g.scaleU, y0 = minV * g.scaleV, y1 = maxV * g.scaleV;
-        int level = 0, tx0 = 0, tx1 = 0, ty0 = 0, ty1 = 0;
-        for (;; ++level)
-        {
-            const float scale = 1.0f / float(1 << level);
-            tx0 = std::clamp(int(x0 * scale), 0, g.width[level] - 1);
-            tx1 = std::clamp(int(x1 * scale), 0, g.width[level] - 1);
-            ty0 = std::clamp(int(y0 * scale), 0, g.height[level] - 1);
-            ty1 = std::clamp(int(y1 * scale), 0, g.height[level] - 1);
-            if ((tx1 - tx0 < 4 && ty1 - ty0 < 4) || level + 1 >= g.levels)
-                break;
-        }
-        for (int y = ty0; y <= ty1; ++y)
-            for (int x = tx0; x <= tx1; ++x)
-                if (g.At(level, x, y) >= nearest)
+        const auto rect = RenderScene::OcclusionRect::Select(minU,maxU,minV,maxV,
+            g.scaleU,g.scaleV,g.width[0],g.height[0],g.levels);
+        for (int y = rect.y0; y <= rect.y1; ++y)
+            for (int x = rect.x0; x <= rect.x1; ++x)
+                if (g.At(rect.level, x, y) >= nearest)
                     return Visible;
         return Hidden;
     }
