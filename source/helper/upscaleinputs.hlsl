@@ -148,11 +148,15 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // Mask generation already has the centre alpha. Motion alone only
     // needs transparency for eligible pixels with a usable reflected hit.
     float4 hit = 0.0;
-    const bool needMasks = masks && ReflectionCanRaiseMasks(1.0, reactive, coverage);
+    const bool needMasks = masks && ReflectionCanRaiseMasks(1.0, reactive, coverage, true);
     bool mixReflection = AllowReflectionMotion(hasForeground, thin, alpha, receiverInside);
     [branch] if (reflected && (needMasks || mixReflection))
         hit = reflection[p];
     const bool validHit = hit.w > 0.0 && all(isfinite(hit));
+    // Equal vectors need no blending or disagreement mask. Keep coverage
+    // for composition and HDR highlights, even on a static shot.
+    const bool differentMotion = any(hit.xy != mv);
+    mixReflection = mixReflection && differentMotion;
     // FP16 storage can round an otherwise valid reflected vector past
     // the edge. Keep its mask response but never steer motion off screen.
     [branch] if (validHit && mixReflection)
@@ -163,7 +167,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             mixReflection = AllowReflectionMotion(hasForeground, thin, InputAlpha(p), receiverInside);
     }
     const float hitConfidence = saturate(hit.w);
-    const bool maskReflection = masks && ReflectionCanRaiseMasks(hitConfidence, reactive, coverage);
+    const bool maskReflection = masks && ReflectionCanRaiseMasks(hitConfidence, reactive, coverage, differentMotion);
     [branch] if (validHit && (maskReflection || mixReflection))
     {
         const float4 spec = material[p];

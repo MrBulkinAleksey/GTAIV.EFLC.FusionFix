@@ -82,9 +82,9 @@ INPUT_SHARED float ForegroundMaskLimit(bool thin)
     return thin ? 0.18f : 0.45f;
 }
 
-INPUT_SHARED bool ReflectionCanRaiseMasks(float confidence, float reactive, float coverage)
+INPUT_SHARED bool ReflectionCanRaiseMasks(float confidence, float reactive, float coverage, bool differentMotion)
 {
-    return reactive < confidence || coverage < 0.5f * confidence;
+    return (differentMotion && reactive < confidence) || coverage < 0.5f * confidence;
 }
 
 // Reactive starts at alpha and only grows. Even a saturated HDR peak
