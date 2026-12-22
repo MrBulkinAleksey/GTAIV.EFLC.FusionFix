@@ -308,6 +308,8 @@ Vehicle paint uses foreground queries for environment fallback. Stable paint can
 
 Opaque edges, steep depth changes, interiors, invalid capture matrices, missing INTZ and maps older than two frames keep ordinary tracing. The colour and depth copy is 256 × 256.
 
+Place a bright sign beside a weaker one near an 8 m sampling cell boundary. Both triangle and rectangle proposals use the shortest horizontal distance to the cell, with 12.5 cm of headroom for ray origins and rounding. The 24 m sign masks and lighting keys use the same test. Check cell corners on both grids and the four one-based proposal indices per fine cell. A proposal that never enters any cell consumes CPU budget but no index in the partial upload. Compare against full uploads with the same camera and sign animation.
+
 Adaptive tiled lighting tracks emitter visibility in a 16 × 16 screen grid. It records a subset of weak guide attempts and all successful samples. Eight observed misses can reduce weak proposals to one quarter of their original rate. Surviving samples carry reciprocal probability. Successful guides restore full local sampling on the next frame, subject to the global budget. Fast camera changes reset the grid. Compare signs coming into view and watch for increased noise in dim areas.
 
 A single guided layer only needs a blocker before the light. The query ends at the first qualifying hit and respects alpha and surface placement tolerance (1 mm for controlled emitters, 3 cm for ordinary layers). A black single layer needs no visibility query. Multiple layers keep nearest-hit ordering, including black occluding layers. The cosine path still resolves transmission.

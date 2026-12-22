@@ -351,6 +351,40 @@ namespace DxrReflections
         return key ^ (key >> 16u);
     }
 
+    // Measure to the closest point of the square. A centre distance
+    // expanded by the half-diagonal also accepts unreachable edge cells.
+    inline bool TouchesLightCell(float dx, float dy, float halfWidth, float reach)
+    {
+        dx = (std::max)(0.f,std::abs(dx)-halfWidth);
+        dy = (std::max)(0.f,std::abs(dy)-halfWidth);
+        return dx*dx + dy*dy <= reach*reach;
+    }
+
+    // SampleEmitter's 32x32 grid and SampleSignBounds' 16x16 grid
+    // share a centre. Rectangular proposals store a negative radius.
+    template<int Width, int Step, class Visit>
+    inline void VisitEmitterCells(const float* center, const float* grid, float radius, Visit visit)
+    {
+        constexpr float inset = 0.5f * (16*24 - Width*Step);
+        // History uses the surface position. Rays can start up to 10 cm
+        // along its normal at the 100 m lighting limit.
+        const float reach = EmitterReach + std::abs(radius) + 0.125f;
+        const float cx = center[0] - grid[0] - inset;
+        const float cy = center[1] - grid[1] - inset;
+        const int x0 = (std::max)(0, int(std::floor((cx-reach)/Step)));
+        const int x1 = (std::min)(Width-1, int(std::floor((cx+reach)/Step)));
+        const int y0 = (std::max)(0, int(std::floor((cy-reach)/Step)));
+        const int y1 = (std::min)(Width-1, int(std::floor((cy+reach)/Step)));
+        for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x)
+            {
+                const float dx = cx - 0.5f*Step - x*Step;
+                const float dy = cy - 0.5f*Step - y*Step;
+                if (TouchesLightCell(dx,dy,0.5f*Step,reach))
+                    visit(y*Width+x,dx*dx + dy*dy);
+            }
+    }
+
     // Round the last nonzero distance up for both falloff curves.
     // Paired sources can shift horizontally in either direction.
     struct LightBounds
@@ -372,9 +406,7 @@ namespace DxrReflections
         // cells to tolerate rounding between the CPU and shader grids.
         bool TouchesCell(float dx, float dy) const
         {
-            dx = (std::max)(0.f,std::abs(dx)-12.f);
-            dy = (std::max)(0.f,std::abs(dy)-12.f);
-            return dx*dx + dy*dy <= Horizontal()*Horizontal();
+            return TouchesLightCell(dx,dy,12.f,Horizontal());
         }
     };
 

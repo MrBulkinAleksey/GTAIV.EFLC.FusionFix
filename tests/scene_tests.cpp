@@ -7614,6 +7614,46 @@ TEST(scene_quartic_direct_lights_keep_the_native_range_and_exclude_fills)
     CHECK(DirectRangeWeight(L::Fill | L::Spot,0.75f,true) == 0.34375f);
 }
 
+TEST(scene_emitter_cells_keep_reachable_corners_and_exclude_unreachable_edges)
+{
+    using namespace DxrReflections;
+    const float grid[] = {-1024.f,432.f};
+    auto verify = [&]<int width, int step>(float inset)
+    {
+        for (float radius : {0.5f,-0.5f,4.f,-8.f})
+            for (float x : {-18.f,0.f,8.f,24.f,83.5f,127.f,255.f,384.f})
+            {
+                const float source[] = {grid[0]+inset+x,grid[1]+inset+96.f};
+                bool visited[width*width]{};
+                VisitEmitterCells<width,step>(source,grid,radius,[&](int cell, float d2) {
+                    CHECK(cell >= 0 && cell < width*width);
+                    if (cell < 0 || cell >= width*width) return;
+                    CHECK(!visited[cell]);
+                    visited[cell] = true;
+                    const float dx = x - (cell%width+0.5f)*step;
+                    const float dy = 96.f - (cell/width+0.5f)*step;
+                    CHECK(d2 == dx*dx + dy*dy);
+                });
+                const float reach = EmitterReach + std::abs(radius);
+                for (int i = 0; i < width*width; ++i)
+                {
+                    const float left = float(i%width*step), top = float(i/width*step);
+                    const float dx = x - std::clamp(x,left,left+step);
+                    const float dy = 96.f - std::clamp(96.f,top,top+step);
+                    const float distance = std::sqrt(dx*dx + dy*dy);
+                    if (distance <= reach+0.1f) CHECK(visited[i]);
+                    if (distance > reach+0.13f) CHECK(!visited[i]);
+                }
+            }
+    };
+    verify.operator()<32,8>(64.f);
+    verify.operator()<16,24>(0.f);
+    // The old half-diagonal expansion accepted a 21 m centre distance
+    // for a 16.5 m source even though the closest receiver is 17 m away.
+    CHECK(!TouchesLightCell(21.f,0.f,4.f,16.625f));
+    CHECK(TouchesLightCell(20.5f,0.f,4.f,16.625f));
+}
+
 TEST(scene_light_mask_bounds_preserve_spot_pairs_and_reject_unlit_corners)
 {
     using DxrReflections::LightBounds;

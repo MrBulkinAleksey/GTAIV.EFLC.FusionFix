@@ -853,14 +853,6 @@ namespace DxrReflections
                     };
                     nee.Prepare(scene, cb.gridOrigin, cb.eyePosition[2], signGain);
                     rankedSigns.clear();
-                    auto visitCells = [&](const auto& b, auto visit) {
-                        auto edge = [&](int a, float side) {
-                            return int(std::floor((b.center[a] + side * (16.0f + b.radius) - cb.gridOrigin[a]) / 24.0f));
-                        };
-                        for (int y = (std::max)(0, edge(1,-1)); y <= (std::min)(15, edge(1,1)); ++y)
-                            for (int x = (std::max)(0, edge(0,-1)); x <= (std::min)(15, edge(0,1)); ++x)
-                                visit(y*16+x);
-                    };
                     for (size_t j = 0; j < signs.size(); ++j)
                     {
                         const auto& b = signs[j];
@@ -890,7 +882,8 @@ namespace DxrReflections
                         }
                         if (phase)
                         {
-                            visitCells(b, [&](int cell) { cb.cellKeys[cell] += phase; });
+                            VisitEmitterCells<16,24>(b.center,cb.gridOrigin,b.radius,
+                                [&](int cell, float) { cb.cellKeys[cell] += phase; });
                         }
                     }
                     // Preserve surface emission. Bound only explicit proposals,
@@ -904,7 +897,8 @@ namespace DxrReflections
                         std::memcpy(cb.signExtents[j], b.extent, sizeof(b.extent));
                         cb.signCenters[j][3] = b.radius;
                         cb.signExtents[j][3] = (std::min)(8.0f, signGain(b));
-                        visitCells(b, [&](int cell) { cb.signMasks[cell] |= 1u << j; });
+                        VisitEmitterCells<16,24>(b.center,cb.gridOrigin,b.radius,
+                            [&](int cell, float) { cb.signMasks[cell] |= 1u << j; });
                     }
                 }
                 else nee.Clear();

@@ -92,14 +92,18 @@ namespace DxrReflections
             }
             std::sort(ranked.begin(), ranked.end());
             float scores[1024][4]{};
-            uint32_t count = 0;
+            uint32_t visited = 0;
             for (const auto& entry : ranked)
             {
                 const auto& b = signs[entry.second];
-                for (size_t j = 0; j < b.triangleCount && count < Capacity; ++j)
+                for (size_t j = 0; j < b.triangleCount && visited < Capacity; ++j)
                 {
                     const auto& src = geometry[b.firstTriangle + j];
-                    auto& dst = triangles[count];
+                    // Bound CPU work even if every proposal misses the grid.
+                    // Only advance the upload when a cell takes this row.
+                    ++visited;
+                    const uint32_t candidate = lastTriangle + 1u;
+                    auto& dst = triangles[lastTriangle];
                     dst = { {}, gains[entry.second] / 64.0f, {}, src.Area(), {}, 0 };
                     float center[3], r2[3]{};
                     for (int a = 0; a < 3; ++a)
@@ -121,33 +125,20 @@ namespace DxrReflections
                         j += group-1;
                         for (int a=0; a<3; ++a) center[a] = dst.p[a]+0.5f*(dst.u[a]+dst.v[a]);
                     }
-                    ++count;
-                    // Include receivers at the cell corners. The shader checks true 3D range.
-                    const float reach = 16 + std::abs(dst.radius) + 5.657f;
-                    auto edge = [&](int a, float side) {
-                        return int(std::floor((center[a] + side * reach - grid[a] - 64) / 8));
-                    };
-                    for (int y = (std::max)(0, edge(1,-1)); y <= (std::min)(31, edge(1,1)); ++y)
-                        for (int x = (std::max)(0, edge(0,-1)); x <= (std::min)(31, edge(0,1)); ++x)
+                    const float dz = center[2] - z;
+                    VisitEmitterCells<32,8>(center,grid,dst.radius,[&](int cell, float d2) {
+                        auto* row = scores[cell];
+                        auto* weakest = std::min_element(row, row + 4);
+                        const float score = dst.gain * dst.area / (1 + d2 + dz*dz + dst.area);
+                        if (score > *weakest)
                         {
-                            const float dx = center[0] - grid[0] - 68 - x*8;
-                            const float dy = center[1] - grid[1] - 68 - y*8;
-                            const float dz = center[2] - z;
-                            const float d2 = dx*dx + dy*dy;
-                            if (d2 > reach*reach) continue;
-                            const int cell = y*32 + x;
-                            auto* row = scores[cell];
-                            auto* weakest = std::min_element(row, row + 4);
-                            const float score = dst.gain * dst.area / (1 + d2 + dz*dz + dst.area);
-                            if (score > *weakest)
-                            {
-                                data.cells[cell][weakest-row] = count;
-                                lastTriangle = count;
-                                *weakest = score;
-                            }
+                            data.cells[cell][weakest-row] = candidate;
+                            lastTriangle = candidate;
+                            *weakest = score;
                         }
+                    });
                 }
-                if (count == Capacity) break;
+                if (visited == Capacity) break;
             }
             // An empty rebuild after an empty grid leaves every byte intact.
             if (lastTriangle) ++dataVersion;
