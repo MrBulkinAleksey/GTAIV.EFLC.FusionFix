@@ -31,7 +31,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     float3 diffuse = albedo * ambientColor * lerp(1.0, 0.85, hemiDown) * ambientScale;
     // Visibility modulates the ambient hemisphere only. Directional
     // shadows, lamp visibility and indirect returns are traced separately.
-    const bool nativeWorld = reflection && (hit.family & 128u) && paintCurve.z > 0.0;
+    const bool nativeWorld = reflection && (hit.family & MetaVertexVisibility) && paintCurve.z > 0.0;
     if (nativeWorld) diffuse = albedo * max(0.0,paintAmbient + hemiDown * paintHemisphere);
     diffuse *= 1.0 - hit.ambientLoss;
     float3 highlight = 0.0;

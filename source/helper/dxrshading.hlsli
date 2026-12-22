@@ -228,12 +228,12 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         return tickerColour;
     }
 #endif
-    const bool road = (hit.family & 8388608u) != 0u;
+    const bool road = (hit.family & MetaPavement) != 0u;
     const float3 gridPos = hitPos * (road ? 4.0 : 2.0);
     float3 screenLight = 0.0;
     confidence = 0.0;
     bool onScreen = false;
-    const bool world = reflection && !hit.dynamic && !hit.customPbr && (hit.family & 128u);
+    const bool world = reflection && WorldReflectionSurface(hit.family,hit.staticBuilding,hit.dynamic,hit.customPbr);
     const uint surfaceSlot = hit.slot ^ ScreenLightSalt(road,world);
     // Opposite faces of a pillar can pass the same depth tolerance near
     // a corner. Only the side facing the camera can use its screen light.

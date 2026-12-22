@@ -48,6 +48,22 @@ DXR_META MetaCurrent = 112u;
 DXR_META MetaHistoryOwner = 160u;
 DXR_META MetaPoseDeltaOffset = 164u;
 
+// MetaExtraFlags repacks the low byte. Higher material bits retain their
+// scene packet values even if the vertex stream has no visibility data.
+DXR_META MetaVertexVisibility = 128u;
+DXR_META MetaMasonry = 1u << 19;
+DXR_META MetaPavement = 1u << 23;
+
+#ifdef __cplusplus
+inline constexpr bool WorldReflectionSurface(unsigned family, bool staticBuilding, bool moving, bool customPbr)
+#else
+bool WorldReflectionSurface(uint family, bool staticBuilding, bool moving, bool customPbr)
+#endif
+{
+    return !moving && !customPbr && ((family & MetaVertexVisibility) != 0u ||
+        (staticBuilding && (family & (MetaMasonry | MetaPavement)) != 0u));
+}
+
 // One scale and four packed 8x8 coverage words per bindless slot.
 DXR_META TextureSlotCount = 8192u;
 DXR_META TextureMetaStride = 20u;

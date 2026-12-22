@@ -235,7 +235,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     const uint baseNormal = CornerNormalOffset(address,normalOffset,pbrMaps);
     const uint family = stamp.w & 0x00ffffffu;
     const bool plainWorld = ((meta.y >> 24u) & 255u) <= 3u && !stamp.x &&
-        !(family & ~(128u | 524288u | 8388608u)) && (surface.x & 2u) &&
+        !(family & ~(MetaVertexVisibility | MetaMasonry | MetaPavement)) && (surface.x & 2u) &&
         !(surface.x & (16u | 128u | 256u | 1024u | 16384u));
     const bool simpleOpaque = !(qualityFlags & DisablePlainOpaque) && coarse && plainWorld &&
         (surfaceWetness.x <= 0.0 || (surface.x & 1u));
@@ -260,7 +260,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     {
         const uint4 material = instanceMeta.Load4(instanceId * MetaStride + MetaUvOffset);
         const float3 vertexWeights = float3(1.0-bary.x-bary.y,bary);
-        if (stamp.w & 128u)
+        if (stamp.w & MetaVertexVisibility)
         {
             // One packed word instead of the usual colour triple.
             const uint visibility = surfaceUvs.Load((material.y + primitiveId)*4u);
@@ -338,7 +338,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             info.meshKey = meta.x;
             info.triangleKey = triIndex;
             info.family = family;
-            info.roughness = (family & 524288u) ? 0.67 : (family & 8388608u) ? 0.58 : 0.45;
+            info.roughness = (family & MetaMasonry) ? 0.67 : (family & MetaPavement) ? 0.58 : 0.45;
             info.slot = meta.w;
             return true;
         }
@@ -571,9 +571,9 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         info.roughness = clamp(info.roughness, 0.19, 0.56);
     }
     // Keep the porous substrate rough outside the polished mask.
-    if (stamp.w & (524288u | 1048576u)) info.roughness = max(info.roughness, 0.67*(1.0-polished));
+    if (stamp.w & (MetaMasonry | 1048576u)) info.roughness = max(info.roughness, 0.67*(1.0-polished));
     if (stamp.w & 2097152u) info.specular = clamp(info.specular,0.035,0.06);
-    if (stamp.w & 8388608u)
+    if (stamp.w & MetaPavement)
     {
         info.roughness = max(info.roughness,0.58);
         info.specular = min(info.specular,0.06);
@@ -636,7 +636,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
     {
         // Absorbing materials darken before they develop a glossy film.
         // On exposed paint or metal the water stays on the surface.
-        bool porous = cloth || (stamp.w & 524288u);
+        bool porous = cloth || (stamp.w & MetaMasonry);
         bool coated = (stamp.w & (2048u | 262144u | 2097152u)) != 0u;
         if (porous)
         {
@@ -644,7 +644,7 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
             wetLimit = max(wetLimit,0.29);
             damp *= 0.76 + 0.24*damp;
         }
-        else if (coated || (stamp.w & 8388608u))
+        else if (coated || (stamp.w & MetaPavement))
         {
             float film = damp * saturate(0.45+surfaceWetness.w);
             wetLimit = min(wetLimit,coated ? 0.095 : 0.13);

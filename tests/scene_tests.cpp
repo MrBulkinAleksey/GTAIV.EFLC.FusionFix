@@ -31,6 +31,7 @@
 #include "helper/renderer_temporal_inputs.hpp"
 #include "helper/lightingstudy.hpp"
 #include "helper/dxrflags.hlsli"
+#include "helper/dxrinstance.hlsli"
 #include "helper/dxrspray.hpp"
 #include "helper/upscaleinputflags.hlsli"
 #include "helper/rasterhistory.hlsli"
@@ -2645,6 +2646,22 @@ TEST(reflected_smoke_resolves_the_original_resident_billboard_after_sorting)
     CHECK(resolve(2.f).slot == 0 && resolve(2.f).rotation == rotated.rotation);
     b.Rotation = std::numeric_limits<float>::quiet_NaN();
     CHECK(resolve(2.f).rotation == 0);
+}
+
+TEST(reflected_world_recognizes_static_masonry_and_pavement_without_vertex_visibility)
+{
+    using DxrScene::WorldReflectionSurface;
+    namespace F = RS::InstanceFlags;
+    CHECK(WorldReflectionSurface(DxrScene::MetaVertexVisibility,false,false,false));
+    for (unsigned family : {F::Masonry,F::Pavement})
+    {
+        CHECK(WorldReflectionSurface(family,true,false,false));
+        CHECK(!WorldReflectionSurface(family,false,false,false));
+        CHECK(!WorldReflectionSurface(family,true,true,false));
+        CHECK(!WorldReflectionSurface(family,true,false,true));
+    }
+    CHECK(!WorldReflectionSurface(F::Clearcoat,true,false,false));
+    CHECK(!WorldReflectionSurface(0u,true,false,false));
 }
 
 TEST(reflected_world_rejects_borrowed_shadows_on_hidden_and_nearby_faces)

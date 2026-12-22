@@ -92,6 +92,8 @@ namespace DxrScene
     static_assert(offsetof(InstanceMeta, normalOffset) == MetaNormalOffset);
     static_assert(offsetof(InstanceMeta, blockerInfo) == MetaBlockerInfo);
     static_assert(offsetof(InstanceMeta, extraFlags) == MetaExtraFlags);
+    static_assert(MetaMasonry == Protocol::InstanceFlags::Masonry);
+    static_assert(MetaPavement == Protocol::InstanceFlags::Pavement);
     static_assert(offsetof(InstanceMeta, surface) == MetaSurface);
     static_assert(offsetof(InstanceMeta, layers) == MetaLayers);
     static_assert(offsetof(InstanceMeta, tint) == MetaTint);
@@ -3831,7 +3833,7 @@ namespace DxrScene
                 if (instance.VertexTint() && (bottom.colors || (instance.Flags & Protocol::InstanceFlags::Layer)))
                     meta.extraFlags |= 2u;
                 if (instance.CameraAlbedo()) meta.extraFlags |= 4u;
-                if (visibility) meta.extraFlags |= 128u;
+                if (visibility) meta.extraFlags |= MetaVertexVisibility;
                 if (desc.InstanceMask & TopPlan::MediumMask) meta.extraFlags |= 8u;
                 meta.blockerInfo = i >= dynamic && !bottom.dynamic &&
                     (instance.Flags & Protocol::InstanceFlags::StaticArchitecture) && !bottom.cutout;
