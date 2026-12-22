@@ -348,6 +348,8 @@ RemoveBake estimates a local illumination factor from four neighbouring diffuse 
 
 Vehicle wheels reuse the world matrices copied by skinning. Otherwise the collector reads only the root and required wheel bones. Compare two cars of one model with different steering and suspension positions, then move one beyond 35 m. Their wheel positions must remain independent across the change in pose source. Vehicle beams use the native drawn and submitted lights. The selective renderer does not need a second set of lamp positions from the skeleton.
 
+Stream a vehicle out and back in with DXR active. A replacement skeleton or bone table must rebuild the wheel list. An unreadable bone name can omit a wheel from that snapshot. Check that the wheel returns after a successful read without restarting the renderer.
+
 Vehicle wheels use the fragment child matching each wheel bone. A model may share one drawable between corners or provide separate front and rear meshes. If no wheel geometry is available, a cylinder keeps contact and shadow coverage. Its facets follow steering and suspension while staying aligned with chassis up through a full revolution. Check the contact shadow and reflected outline on a level road and a banked turn. Once the native meshes load, the rim and tread should spin again.
 
 The adapter keeps native BC1–3 mip chains up to 2048×2048 in the close and detailed tiers and 1024×1024 elsewhere. The 8 MiB packet can carry a full 2048×2048 BC3 chain. Linear RGBA fallbacks are capped at 512, 256, 128 and 64 pixels per side. One oversized close decode may exceed the normal per-packet work allowance. A smaller source stays at its original size.

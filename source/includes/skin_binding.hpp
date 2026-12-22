@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace SceneSkin
 {
@@ -212,6 +213,59 @@ namespace SceneSkin
         }
         return true;
     }
+
+    struct WheelBone
+    {
+        uint16_t boneIndex;
+        bool front, right;
+    };
+
+    // A model index can survive a streamed skeleton replacement. A failed
+    // name read leaves usable wheels for this snapshot only. Do not cache
+    // that partial scan or confuse an inaccessible name with an unnamed bone.
+    struct WheelLayout
+    {
+        struct Source
+        {
+            uintptr_t model, skeletonData, bones;
+            uint16_t count;
+            bool operator==(const Source&) const = default;
+        };
+        Source cached{};
+        std::vector<WheelBone> wheels;
+
+        template<class Copy>
+        bool Resolve(Source source, Copy copy)
+        {
+            if (!source.model || !source.skeletonData || !source.bones || !source.count || source.count > MaxBones ||
+                uintptr_t(source.count)*0xE0u > UINTPTR_MAX-source.bones) return false;
+            if (source == cached) return true;
+            cached = {};
+            wheels.clear();
+            bool complete = true, named = false;
+            for (uint16_t b = 0; b < source.count; ++b)
+            {
+                uintptr_t address{};
+                if (!copy(&address,source.bones + uintptr_t(b)*0xE0u,sizeof(address)))
+                {
+                    complete = false;
+                    continue;
+                }
+                if (!address) continue;
+                char name[8];
+                if (!copy(name,address,sizeof(name)))
+                {
+                    complete = false;
+                    continue;
+                }
+                named |= name[0] != 0;
+                if (std::memcmp(name,"wheel_",6) == 0)
+                    wheels.push_back({b,name[6] == 'f' || name[7] == 'f',name[6] == 'r'});
+            }
+            if (complete && named) cached = source;
+            return true;
+        }
+    };
 
     // The skeleton and the rendered chassis may come from different frames.
     // Compose their rotations once for every wheel on the vehicle. Subtract

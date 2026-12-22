@@ -137,6 +137,57 @@ TEST(vehicle_chassis_accepts_both_pose_layouts_and_ignores_padding)
     CHECK(!SceneSkin::RigidChassis(compact));
 }
 
+TEST(wheel_layout_retries_partial_reads_and_invalidates_replaced_skeletons)
+{
+    SceneSkin::WheelLayout layout;
+    SceneSkin::WheelLayout::Source source{1,2,0x20000,4};
+    const char* names[]{"chassis_", "wheel_lf", nullptr, "wheel_rr"};
+    uintptr_t unavailable = reinterpret_cast<uintptr_t>(names[3]);
+    unsigned reads = 0;
+    const auto copy = [&](void* out, uintptr_t address, size_t size) {
+        ++reads;
+        if (address == unavailable) return false;
+        if (size == sizeof(uintptr_t) && address >= source.bones && address-source.bones < 4*0xE0)
+        {
+            const auto offset = address-source.bones;
+            if (offset % 0xE0) return false;
+            const auto name = reinterpret_cast<uintptr_t>(names[offset/0xE0]);
+            std::memcpy(out,&name,size);
+            return true;
+        }
+        for (auto* name : names)
+            if (name && address == reinterpret_cast<uintptr_t>(name) && size == 8)
+            {
+                std::memcpy(out,name,size);
+                return true;
+            }
+        return false;
+    };
+    CHECK(layout.Resolve(source,copy));
+    CHECK(layout.wheels.size() == 1 && layout.wheels[0].boneIndex == 1);
+    unavailable = source.bones + 0xE0;
+    CHECK(layout.Resolve(source,copy));
+    CHECK(layout.wheels.size() == 1 && layout.wheels[0].boneIndex == 3);
+    unavailable = 0;
+    CHECK(layout.Resolve(source,copy));
+    CHECK(layout.wheels.size() == 2 && layout.wheels[0].front && !layout.wheels[0].right &&
+          !layout.wheels[1].front && layout.wheels[1].right);
+    reads = 0;
+    CHECK(layout.Resolve(source,copy) && reads == 0);
+    ++source.skeletonData;
+    names[1] = "chassis_";
+    CHECK(layout.Resolve(source,copy) && layout.wheels.size() == 1 && layout.wheels[0].boneIndex == 3);
+    source.bones += 0x1000;
+    names[2] = "wheel_rf";
+    CHECK(layout.Resolve(source,copy) && layout.wheels.size() == 2 && layout.wheels[0].right);
+    source.count = 2;
+    CHECK(layout.Resolve(source,copy) && layout.wheels.empty());
+    reads = 0;
+    CHECK(layout.Resolve(source,copy) && reads == 0);
+    source.bones = UINTPTR_MAX - 32;
+    CHECK(!layout.Resolve(source,copy) && reads == 0);
+}
+
 TEST(vehicle_wheels_follow_the_rendered_chassis_without_losing_local_motion)
 {
     // Sampled chassis yawed 90 degrees, rendered one rolled 90 degrees.

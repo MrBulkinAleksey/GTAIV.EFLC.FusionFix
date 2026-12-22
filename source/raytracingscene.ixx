@@ -3275,20 +3275,14 @@ namespace
         rasterCurrent = nullptr;
     }
 
-    struct WheelBone
-    {
-        uint16_t boneIndex = 0;
-        bool front = true;
-        bool right = false;
-    };
+    using WheelBone = SceneSkin::WheelBone;
     struct ModelWheelInfo
     {
-        bool resolved = false;
+        SceneSkin::WheelLayout layout;
         float radiusFront = 0.36f;
         float radiusRear = 0.36f;
         float widthFront = 0.25f;
         float widthRear = 0.25f;
-        std::vector<WheelBone> bones;
     };
     std::unordered_map<uint16_t, ModelWheelInfo> wheelCache;
     std::shared_ptr<const Mesh> sharedWheelMesh;
@@ -3341,43 +3335,24 @@ namespace
         return sharedWheelMesh;
     }
 
-    const ModelWheelInfo& ResolveVehicleWheels(uint16_t modelIndex, uintptr_t modelInfo, uintptr_t skeleton)
+    const ModelWheelInfo* ResolveVehicleWheels(uint16_t modelIndex, uintptr_t modelInfo, uintptr_t skelData)
     {
+        if (!modelInfo || skelData <= 0x10000) return nullptr;
         auto& info = wheelCache[modelIndex];
-        if (info.resolved)
-            return info;
-        if (!modelInfo || !skeleton)
-            return info;
+        const auto bones = Read<uintptr_t>(skelData);
+        const auto count = Read<uint16_t>(skelData + 0x14);
+        if (!info.layout.Resolve({modelInfo,skelData,bones,count},Copy)) return nullptr;
+        if (info.layout.wheels.empty()) return &info;
         auto clampDim = [](float v, float lo, float hi, float def) {
             return (std::isfinite(v) && v >= lo && v <= hi) ? v : def;
         };
-        info.radiusFront = clampDim(Read<float>(modelInfo + 0x74), 0.16f, 1.25f, 0.36f);
-        info.radiusRear = clampDim(Read<float>(modelInfo + 0x78), 0.16f, 1.25f, info.radiusFront);
-        info.widthFront = clampDim(Read<float>(modelInfo + 0x7C), 0.08f, 0.70f, 0.25f);
-        info.widthRear = clampDim(Read<float>(modelInfo + 0x80), 0.08f, 0.70f, info.widthFront);
-        const auto skelData = Read<uintptr_t>(skeleton + 0x04);
-        if (!skelData)
-            return info;
-        const auto boneData = Read<uintptr_t>(skelData + 0x00);
-        const auto boneCount = Read<uint16_t>(skelData + 0x14);
-        if (!boneData || !boneCount || boneCount > 192)
-            return info;
-        info.resolved = true;
-        for (uint16_t b = 0; b < boneCount; ++b)
-        {
-            const auto namePtr = Read<uintptr_t>(boneData + size_t(b) * 0xE0);
-            if (!namePtr)
-                continue;
-            char name[16]{};
-            if (!Copy(name, namePtr, sizeof(name) - 1))
-                continue;
-            if (std::strncmp(name, "wheel_", 6) == 0)
-            {
-                const bool isFront = (name[6] == 'f' || name[7] == 'f');
-                info.bones.push_back({ b, isFront, name[6] == 'r' });
-            }
-        }
-        return info;
+        float dims[4]{};
+        if (!Copy(dims,modelInfo + 0x74,sizeof(dims))) std::fill_n(dims,4,0.f);
+        info.radiusFront = clampDim(dims[0], 0.16f, 1.25f, 0.36f);
+        info.radiusRear = clampDim(dims[1], 0.16f, 1.25f, info.radiusFront);
+        info.widthFront = clampDim(dims[2], 0.08f, 0.70f, 0.25f);
+        info.widthRear = clampDim(dims[3], 0.08f, 0.70f, info.widthFront);
+        return &info;
     }
 
     uint32_t PackVehicleColor(const float (&rgb)[3])
@@ -3610,11 +3585,17 @@ namespace
         WheelBone bone;
         MeshList meshes;
     };
-    using WheelModels = std::unordered_map<uint16_t, std::vector<WheelParts>>;
+    struct WheelModel
+    {
+        uintptr_t skeletonData = 0;
+        const ModelWheelInfo* info = nullptr;
+        std::vector<WheelParts> parts;
+    };
+    using WheelModels = std::unordered_map<uint16_t, WheelModel>;
 
     struct VehiclePose
     {
-        uintptr_t skeleton, worldMatrices;
+        uintptr_t skeletonData, worldMatrices;
         uint32_t boneCount;
         SceneSkin::WorldMatrix root;
         // The palette scratch belongs to this candidate only. Do not retain
@@ -3627,10 +3608,11 @@ namespace
         // CVehicle +0xDC4 -> fragInst, +0x64 -> fragCacheEntry, +0x160 -> crSkeleton
         const auto frag = Read<uintptr_t>(vehicle + 0xDC4);
         const auto entry = frag ? Read<uintptr_t>(frag + 0x64) : 0;
-        pose.skeleton = entry ? Read<uintptr_t>(entry + 0x160) : 0;
-        if (!pose.skeleton) return false;
-        pose.worldMatrices = Read<uintptr_t>(pose.skeleton + 0x14);
-        pose.boneCount = Read<uint32_t>(pose.skeleton + 0x10);
+        const auto skeleton = entry ? Read<uintptr_t>(entry + 0x160) : 0;
+        if (!skeleton) return false;
+        pose.skeletonData = Read<uintptr_t>(skeleton + 0x04);
+        pose.worldMatrices = Read<uintptr_t>(skeleton + 0x14);
+        pose.boneCount = Read<uint32_t>(skeleton + 0x10);
         return pose.worldMatrices && pose.boneCount && pose.boneCount <= SceneSkin::MaxBones &&
             Copy(pose.root, pose.worldMatrices, sizeof(pose.root));
     }
@@ -3688,14 +3670,22 @@ namespace
     void AddVehicleWheels(uint32_t flats, const VehiclePaint& paint, uintptr_t vehicle, uint16_t modelIndex, uintptr_t modelInfo, const Placement& vehPlacement,
         Snapshot& snapshot, Stats& stats, uint64_t now, float distanceSquared, WheelModels& models, const VehiclePose& pose)
     {
-        const auto& [skeleton, worldMatrices, boneCount, root, sampled] = pose;
-        const auto& wheelInfo = ResolveVehicleWheels(modelIndex, modelInfo, skeleton);
-        if (wheelInfo.bones.empty()) return;
+        const auto& [skeletonData, worldMatrices, boneCount, root, sampled] = pose;
         // World matrices include intermediate bones such as motorcycle forks.
         // Resolve once per model per snapshot so streamed drawables never outlive their fragment.
-        auto [entry, first] = models.try_emplace(modelIndex);
-        auto& parts = entry->second;
-        if (first && modelInfo)
+        auto& model = models[modelIndex];
+        const bool first = !model.info || model.skeletonData != skeletonData;
+        auto& parts = model.parts;
+        if (first)
+        {
+            parts.clear();
+            model.skeletonData = skeletonData;
+            model.info = ResolveVehicleWheels(modelIndex,modelInfo,skeletonData);
+        }
+        if (!model.info || model.info->layout.wheels.empty()) return;
+        const auto& wheelInfo = *model.info;
+        const auto& wheelBones = wheelInfo.layout.wheels;
+        if (first)
         {
             const auto frag = Read<uintptr_t>(modelInfo + 8);
             const auto [children,count] = ReadFragmentChildren(frag);
@@ -3704,15 +3694,15 @@ namespace
                 const auto child = Read<uintptr_t>(children + i * sizeof(uintptr_t));
                 uint16_t index{};
                 if (!child || !Copy(&index, child + 0x0E, sizeof(index))) continue;
-                const auto bone = std::ranges::find(wheelInfo.bones, index, &WheelBone::boneIndex);
-                if (bone == wheelInfo.bones.end()) continue;
+                const auto bone = std::ranges::find(wheelBones, index, &WheelBone::boneIndex);
+                if (bone == wheelBones.end()) continue;
                 const auto drawable = Read<uintptr_t>(child + 0x90);
                 auto meshes = ReadMeshes(drawable, modelIndex, now, stats, true);
                 if (!meshes.empty()) parts.push_back({*bone, std::move(meshes)});
             }
         }
         const SceneSkin::ChassisTransform frame(root,vehPlacement.rows);
-        for (const auto& wb : wheelInfo.bones)
+        for (const auto& wb : wheelBones)
         {
             if (wb.boneIndex >= boneCount || snapshot.instances.size() == Protocol::MaxInstances)
                 continue;
@@ -4156,7 +4146,7 @@ namespace
             *movingParts |= unavailable;
             if (vehiclePose)
             {
-                vehiclePose->skeleton = skeleton;
+                vehiclePose->skeletonData = skelData;
                 vehiclePose->worldMatrices = worldMats;
                 vehiclePose->boneCount = boneCount;
                 vehiclePose->sampled = inputs.world;
