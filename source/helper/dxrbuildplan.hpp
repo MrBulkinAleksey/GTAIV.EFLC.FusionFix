@@ -53,6 +53,37 @@ namespace DxrScene
         }
     };
 
+    // One device, one indexed triangle list, fixed vertex/index formats,
+    // stride and address presence. Other layouts must query the driver.
+    template<class Info, size_t Capacity = 1024>
+    class IndexedBlasSizes
+    {
+        static_assert(std::has_single_bit(Capacity));
+        struct Entry { uint64_t counts, flags; Info info; };
+        std::vector<Entry> entries = std::vector<Entry>(Capacity);
+
+    public:
+        uint32_t hits = 0, queries = 0;
+
+        template<class Query>
+        Info Get(uint32_t vertices, uint32_t indices, uint32_t geometryFlags, uint32_t buildFlags, Query query)
+        {
+            const auto counts = (uint64_t(vertices) << 32) | indices;
+            const auto flags = (uint64_t(geometryFlags) << 32) | buildFlags;
+            auto& entry = entries[InstanceIndex::Hash(counts,flags) & (Capacity - 1)];
+            if (entry.counts == counts && entry.flags == flags && entry.info.ResultDataMaxSizeInBytes)
+            {
+                ++hits;
+                return entry.info;
+            }
+            ++queries;
+            const auto info = query();
+            if (info.ResultDataMaxSizeInBytes && info.ScratchDataSizeInBytes)
+                entry = {counts,flags,info};
+            return info;
+        }
+    };
+
     // Pack immutable results from one submission into disjoint ranges.
     // No range is ever recycled, even when one member is evicted early.
     struct StaticBlasPages

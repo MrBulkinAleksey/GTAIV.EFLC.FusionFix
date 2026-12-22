@@ -4388,6 +4388,26 @@ TEST(upscale_reflection_motion_ignores_depth_slope_but_preserves_silhouettes)
     CHECK(!AllowReflectionMotion(0,false,0.f,false));
 }
 
+TEST(scene_blas_prebuild_cache_requires_exact_counts_and_flags_even_on_collision)
+{
+    struct Info { uint64_t ResultDataMaxSizeInBytes, ScratchDataSizeInBytes, update; };
+    DxrScene::IndexedBlasSizes<Info,1> sizes;
+    uint32_t calls = 0;
+    auto query = [&]() { return Info{256,512,++calls}; };
+    CHECK(sizes.Get(4,6,0,1,query).update == 1);
+    CHECK(sizes.Get(4,6,0,1,query).update == 1);
+    CHECK(sizes.Get(4,6,1,1,query).update == 2);
+    CHECK(sizes.Get(4,6,1,2,query).update == 3);
+    CHECK(sizes.Get(5,6,1,2,query).update == 4);
+    CHECK(sizes.Get(5,9,1,2,query).update == 5);
+    CHECK(sizes.Get(4,6,0,1,query).update == 6);
+    CHECK(sizes.hits == 1 && sizes.queries == 6);
+    auto failed = []() { return Info{256,0,0}; };
+    CHECK(!sizes.Get(3,3,0,1,failed).ScratchDataSizeInBytes);
+    CHECK(sizes.Get(4,6,0,1,query).update == 6);
+    CHECK(sizes.Get(3,3,0,1,query).update == 7);
+}
+
 TEST(scene_static_blas_packing_preserves_alignment_and_fills_gaps_without_reusing_live_ranges)
 {
     using Pages = DxrScene::StaticBlasPages;

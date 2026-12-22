@@ -2069,6 +2069,7 @@ namespace DxrScene
         }
 #endif
 
+        IndexedBlasSizes<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO> blasSizes;
         struct BlasAllocations
         {
             uint64_t ticks = 0;
@@ -2138,8 +2139,18 @@ namespace DxrScene
                         build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DISABLE_OMMS;
                     }
 #endif
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
-            device->GetRaytracingAccelerationStructurePrebuildInfo(&build.Inputs, &sizes);
+            const auto querySizes = [&]()
+            {
+                // Prebuild can inspect address presence but cannot read GPU
+                // memory. Both streams will be bound before recording the build.
+                inputs->VertexBuffer.StartAddress = inputs->IndexBuffer = instances->GetGPUVirtualAddress();
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
+                device->GetRaytracingAccelerationStructurePrebuildInfo(&build.Inputs,&info);
+                return info;
+            };
+            const auto sizes = geometry.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES
+                ? blasSizes.Get(mesh.Vertices,mesh.Indices,uint32_t(geometry.Flags),uint32_t(build.Inputs.Flags),querySizes)
+                : querySizes();
             requiredBytes = UINT32_MAX;
             if (!sizes.ResultDataMaxSizeInBytes || !sizes.ScratchDataSizeInBytes)
                 return false;
@@ -2764,6 +2775,9 @@ namespace DxrScene
             if (ringGeometryUploads || stagedGeometryUploads)
                 log("DXR BLAS uploads: %u in scene ring, %u temporary buffers",ringGeometryUploads,stagedGeometryUploads);
             ringGeometryUploads = stagedGeometryUploads = 0;
+            if (blasSizes.queries || blasSizes.hits)
+                log("DXR indexed BLAS sizing: %u driver queries, %u cache hits",blasSizes.queries,blasSizes.hits);
+            blasSizes.queries = blasSizes.hits = 0;
             if (failedTextureUploads)
             {
                 log("DXR texture upload failures: %u slots cleared",failedTextureUploads);
