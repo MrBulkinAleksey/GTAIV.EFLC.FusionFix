@@ -940,7 +940,7 @@ public:
     // Count successful draws, including submeshes that reuse an upload.
     struct TireMotionStats
     {
-        unsigned frames, rigid, skinned, unmatched, replayed, stabilized, layoutOverrides;
+        unsigned frames, rigid, skinned, unmatched, replayed, stabilized, layoutOverrides, hubMatches;
         bool tracing;
 
         void Begin()
@@ -953,8 +953,8 @@ public:
             if (frames == 300)
             {
                 FusionLog::Write("FrameGeneration", "Motion",
-                    "Tyre draws over %u scenes, rigid %u, skinned %u, rigid unmatched %u, replayed %u, spin stabilized %u, tyre/rim layout overrides %u",
-                    frames, rigid, skinned, unmatched, replayed, stabilized, layoutOverrides);
+                    "Tyre draws over %u scenes, rigid %u, skinned %u, rigid unmatched %u, replayed %u, spin stabilized %u, tyre/rim layout overrides %u, hub matches across meshes %u",
+                    frames, rigid, skinned, unmatched, replayed, stabilized, layoutOverrides, hubMatches);
                 *this = {};
             }
             tracing = true;
@@ -1204,6 +1204,20 @@ public:
         return best;
     }
 
+    // The original WVP, jitter and tyre deformation are in the pose.
+    // No buffer from the previous LOD is read. Reject ambiguous poses.
+    static const DrawRecord* FindPreviousHub(const EntityRecord& entity, const GtaIV::WheelPose& current)
+    {
+        const DrawRecord* match = nullptr;
+        for (const auto& draw : entity.Draws)
+        {
+            if (draw.Wheel < 0 || !current.CompatibleHub(WheelsPrevious[draw.Wheel])) continue;
+            if (match && !WheelsPrevious[match->Wheel].SameUpload(WheelsPrevious[draw.Wheel])) return nullptr;
+            match = &draw;
+        }
+        return match;
+    }
+
     // Consecutive submeshes often use the same palette. Store it once,
     // keeping offsets stable even when the pool grows.
     static bool ReadBonePalette(IDirect3DDevice9* device, int32_t& offset)
@@ -1316,7 +1330,14 @@ public:
             draw.NumVertices = numVertices;
             scope.ResolveMotion();
             if (scope.previous)
+            {
                 previous = FindPrevious(*scope.previous, scope.current->Draws.size(), draw);
+                if (!previous && draw.Wheel >= 0)
+                {
+                    previous = FindPreviousHub(*scope.previous, WheelsCurrent[draw.Wheel]);
+                    if (previous && TireStats.tracing) ++TireStats.hubMatches;
+                }
+            }
             if (draw.Wheel >= 0 && TireStats.tracing)
             {
                 ++TireStats.rigid;

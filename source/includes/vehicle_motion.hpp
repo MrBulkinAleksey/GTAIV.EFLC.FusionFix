@@ -110,6 +110,11 @@ namespace GtaIV
 
         const float* Center() const { return data + 12; }
 
+        static constexpr float Dot3(const float* a, const float* b)
+        {
+            return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+        }
+
         // c67 is relative to the vehicle. Suspension and steering can
         // move the hub a little, but a jump to another axle or across
         // the chassis is less reliable than dropping one history sample.
@@ -117,6 +122,25 @@ namespace GtaIV
         {
             constexpr float maxHubTravel = 0.6f;
             return distanceSquared >= 0.f && distanceSquared <= maxHubTravel * maxHubTravel;
+        }
+
+        // A rigid tyre replays today's vertices at both endpoints. A buffer
+        // or LOD change can reuse the transform only in the same hub frame.
+        // Allow small suspension and steering changes, and arbitrary spin.
+        bool CompatibleHub(const WheelPose& previous) const
+        {
+            const auto* old = previous.data;
+            const float dx = data[12]-old[12], dy = data[13]-old[13], dz = data[14]-old[14];
+            if (!(dx*dx + dy*dy + dz*dz <= 0.15f*0.15f) || data[42] != old[42]) return false;
+            for (int i = 0; i < 12; i += 4)
+            {
+                const float a = Dot3(data+i,data+i), b = Dot3(old+i,old+i);
+                if (!(a >= 0.98f*b && b >= 0.98f*a)) return false;
+            }
+            const float axle = Dot3(data,old);
+            return axle > 0.f && axle*axle >= 0.95f*Dot3(data,data)*Dot3(old,old) &&
+                RenderScene::BasisDeterminant(data,data+4,data+8) *
+                RenderScene::BasisDeterminant(old,old+4,old+8) > 0.f;
         }
 
         void FinishCapture(float x, float y, bool deformed)
@@ -143,9 +167,6 @@ namespace GtaIV
         // Apply only to a temporary previous pose, never the pose history.
         bool StabilizeSpin(const WheelPose& current)
         {
-            const auto dot = [](const float* a, const float* b) {
-                return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
-            };
             float basis[2][3][3], scale[3]{};
             for (int i = 0; i < 2; ++i)
             {
@@ -153,25 +174,25 @@ namespace GtaIV
                 for (int row = 0; row < 3; ++row)
                 {
                     const auto* v = (i ? current.data : data) + 4*row;
-                    const float length = std::sqrt(dot(v,v));
+                    const float length = std::sqrt(Dot3(v,v));
                     if (!(length > 1e-6f) || !std::isfinite(length)) return false;
                     if (!i) scale[row] = length;
                     for (int k = 0; k < 3; ++k) axes[row][k] = v[k]/length;
                 }
                 for (int row = 0; row < 3; ++row)
-                    if (std::abs(dot(axes[row],axes[(row+1)%3])) > 0.001f) return false;
+                    if (std::abs(Dot3(axes[row],axes[(row+1)%3])) > 0.001f) return false;
             }
             const auto& old = basis[0];
             const auto& now = basis[1];
             if (RenderScene::BasisDeterminant(old[0],old[1],old[2]) *
                 RenderScene::BasisDeterminant(now[0],now[1],now[2]) < 0.f) return false;
-            const float steering = dot(old[0],now[0]);
+            const float steering = Dot3(old[0],now[0]);
             if (!(steering > 0.5f)) return false;
 
             // Best in-plane rotation of the old radial axes onto the current
             // pair. Summing both projections cancels the steering component.
-            const float c = dot(old[1],now[1]) + dot(old[2],now[2]);
-            const float s = dot(old[2],now[1]) - dot(old[1],now[2]);
+            const float c = Dot3(old[1],now[1]) + Dot3(old[2],now[2]);
+            const float s = Dot3(old[2],now[1]) - Dot3(old[1],now[2]);
             const float norm = std::sqrt(c*c+s*s);
             if (!(norm > 1e-6f) || c >= 0.98f*norm) return false;
             // Leave slow tread motion intact. Fade out the twist by 45 degrees.

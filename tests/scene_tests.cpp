@@ -279,6 +279,36 @@ TEST(rigid_tire_motion_tracks_spin_suspension_and_deformation_independently_of_j
     CHECK(!next.Valid());
 }
 
+TEST(wheel_lod_history_requires_a_nearby_hub_with_matching_scale_axle_and_handedness)
+{
+    GtaIV::WheelPose old;
+    old.data[0] = old.data[5] = old.data[10] = 1.f;
+    old.data[12] = -0.75f;
+    old.data[13] = 1.5f;
+    auto next = old;
+    next.data[14] += 0.09f;
+    next.data[5] = next.data[10] = -1.f;
+    next.data[38] = 16.f;
+    next.data[40] = 0.002f;
+    CHECK(next.CompatibleHub(old));
+    next.data[13] = -1.5f;
+    CHECK(!next.CompatibleHub(old));
+    next = old;
+    next.data[12] = 0.75f;
+    CHECK(!next.CompatibleHub(old));
+    next = old;
+    next.data[0] = next.data[5] = -1.f;
+    CHECK(!next.CompatibleHub(old));
+    next = old;
+    next.data[5] = -1.f;
+    CHECK(!next.CompatibleHub(old));
+    next.data[5] = 1.1f;
+    CHECK(!next.CompatibleHub(old));
+    next = old;
+    next.data[42] = 1.f;
+    CHECK(!next.CompatibleHub(old));
+}
+
 TEST(interpolated_tire_preserves_the_hub_steering_and_contact_patch_during_fast_spin)
 {
     for (float side : {-1.f,1.f})
