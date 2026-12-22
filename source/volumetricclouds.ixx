@@ -179,7 +179,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     ProfilerScope timed(pDevice, reflection ? reflectionSection : kProfClouds);
     auto& R = PostFxResources;
     // DrawSkyReflection has replaced the old map, even if this cloud
-    // pass fails. A skipped half-rate update never enters this function.
+    // pass fails. DrawSkyReflection bypasses us on dropped updates.
     if (reflection && reflectionSection == kProfCloudReflectionMap) R.carCloudFrame = 0;
     auto status = [&](const char* why) { (reflection ? R.szCloudsReflectionStatus : R.szCloudsStatus) = why; };
     auto& clouds = R.screenClouds;

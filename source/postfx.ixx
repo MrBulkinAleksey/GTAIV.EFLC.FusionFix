@@ -1795,6 +1795,10 @@ private:
     // right after it there, as into the reflection map (DrawSkyReflection).
     static int __fastcall DrawSky(int _this, void* edx, int a2, int a3, char a4, char a5, int a6, char a7)
     {
+        // A hidden or half-rate water reflection still executes the game
+        // commands. Its device draws are dropped, including our sky passes.
+        if (RenderSkip::DropsDraws())
+            return hbDrawSkyHook.fun(_this, edx, a2, a3, a4, a5, a6, a7);
         auto pDevice = rage::grcDevice::GetD3DDevice();
         if (!bDeviceLost)
             PbrSkyBeforeDraw(pDevice);
@@ -1999,6 +2003,10 @@ private:
     static inline injector::hook_back<int(__fastcall*)(int, void*, int, int, char, char, int, char)> hbDrawSkyReflection;
     static int __fastcall DrawSkyReflection(int _this, void* edx, int a2, int a3, char a4, char a5, int a6, char a7)
     {
+        // A dropped draw reports success without touching the map. Keep
+        // the cloud stamp and sky tables from the last real update.
+        if (RenderSkip::DropsDraws())
+            return hbDrawSkyReflection.fun(_this, edx, a2, a3, a4, a5, a6, a7);
         auto pSkyDevice = rage::grcDevice::GetD3DDevice();
         if (!bDeviceLost)
             PbrSkyBeforeDraw(pSkyDevice);
