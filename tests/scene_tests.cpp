@@ -1230,8 +1230,8 @@ TEST(occlusion_targets_limit_depth_mips_and_only_accumulate_gtao)
 
 TEST(screen_handoff_keeps_fallback_targets_across_short_or_interrupted_runs)
 {
-    RS::ScreenHandoff handoff;
-    constexpr uint32_t limit = RS::ScreenHandoff::RetireFrames;
+    RS::ScreenTargetRetirement handoff;
+    constexpr uint32_t limit = RS::ScreenTargetRetirement::RetireFrames;
     CHECK(!handoff.Observe(0));
     for (uint32_t frame = 1; frame < limit; ++frame)
     {

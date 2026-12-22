@@ -10,7 +10,7 @@ namespace RenderScene
     // Keep host scratch through short handoffs and alternating fallback
     // frames. Only a continuous stretch of confirmed helper frames can
     // retire it. A busy guide can defer the release beyond that point.
-    struct ScreenHandoff
+    struct ScreenTargetRetirement
     {
         static constexpr uint32_t RetireFrames = 600;
         uint32_t last = 0, consecutive = 0;

@@ -182,7 +182,7 @@ public:
         DWORD failedAt = 0;
         uint32_t historyFrame = 0;
         int historyIndex = 0;
-        RenderScene::ScreenHandoff handoff{};
+        RenderScene::ScreenTargetRetirement handoff{};
 
         void Release()
         {
