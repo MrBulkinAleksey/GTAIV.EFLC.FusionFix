@@ -980,8 +980,6 @@ private:
             }
             if (!captured && hdr)
                 captured = SUCCEEDED(pDevice->StretchRect(hdr, nullptr, R.SSRHistorySurf, nullptr, D3DTEXF_NONE));
-            RenderSkip::glassReplays = 0;
-            RenderSkip::tickerReplays = RenderSkip::lensReplays = RenderSkip::signalReplays = RenderSkip::sirenReplays = 0;
             R.bSSRHistoryThisFrame = captured;
             R.nSSRHistoryFrame = captured ? FrameHistory::Frame() : 0;
             SSRTrace::Line("fog pass: history %s", captured ? "copied" : "copy failed");
@@ -997,6 +995,10 @@ private:
         R.nPreAlphaDepthFrame = 0;
         R.nSSRHistoryFrame = 0;
         R.bSSRHistoryThisFrame = false;
+        // The adapter publishes LensReplayMask even when this capture is
+        // skipped or state setup fails. Invalidate it with the scene.
+        RenderSkip::glassReplays = 0;
+        RenderSkip::tickerReplays = RenderSkip::lensReplays = RenderSkip::signalReplays = RenderSkip::sirenReplays = 0;
 
         SavedFrameTargets targets(pDevice);
         SavedSamplerRange<0, 2> samplers(pDevice);
