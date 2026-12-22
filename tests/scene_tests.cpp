@@ -915,6 +915,21 @@ TEST(frame_pacing_includes_late_pairs_without_spreading_flip_cost_over_draws)
     CHECK(gaps.error.targetMs == 27.0 && gaps.error.absoluteMs == 17.0 && gaps.error.peakMs == 7.0);
 }
 
+TEST(frame_pacing_reads_a_valid_clock_once_per_ring_slot_recording)
+{
+    RS::FrameTimeline<5> timeline;
+    CHECK(!timeline.ValidCount(2) && timeline.ValidCount(3));
+    CHECK(timeline.ValidCount(5) && !timeline.ValidCount(6));
+    unsigned polls = 0;
+    auto clock = [&] { return ++polls >= 2; };
+    CHECK(!timeline.CheckClock(clock));
+    CHECK(timeline.CheckClock(clock));
+    CHECK(!timeline.Fetch(4, [](size_t, uint64_t&) { return false; }));
+    CHECK(timeline.CheckClock(clock) && polls == 2);
+    timeline.Reset();
+    CHECK(timeline.CheckClock(clock) && polls == 3);
+}
+
 TEST(frame_pacing_rejects_missing_or_backwards_timestamps)
 {
     RS::FrameTimeline<5> timeline;

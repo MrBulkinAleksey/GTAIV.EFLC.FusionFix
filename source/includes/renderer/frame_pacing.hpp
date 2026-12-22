@@ -405,10 +405,25 @@ namespace RenderScene
     {
         std::array<uint64_t, Capacity> times{};
         std::array<bool, Capacity> known{};
+        bool clockReady = false;
 
-        // A pending read keeps the successful checkpoints for the next
-        // poll. Invalidate them only when recording a new frame in this slot.
-        void Reset() { known.fill(false); }
+        // The two frame boundaries need at least one interior sample.
+        static constexpr bool ValidCount(size_t count) { return count >= 3 && count <= Capacity; }
+
+        // The clock check and the checkpoints retire independently. Keep
+        // successful reads until the ring slot starts another frame.
+        void Reset()
+        {
+            clockReady = false;
+            known.fill(false);
+        }
+
+        template<class Read>
+        bool CheckClock(Read&& read)
+        {
+            if (!clockReady) clockReady = read();
+            return clockReady;
+        }
 
         template<class Read>
         bool Fetch(size_t i, Read&& read)
@@ -421,7 +436,7 @@ namespace RenderScene
         template<class Read>
         bool DrawAt(const std::array<uint32_t, Capacity>& draws, size_t count, double fraction, Read&& read, double& draw)
         {
-            if (count < 3 || count > Capacity || !(fraction >= 0.0 && fraction <= 1.0)) return false;
+            if (!ValidCount(count) || !(fraction >= 0.0 && fraction <= 1.0)) return false;
             size_t lo = 0, hi = count - 1;
             if (!Fetch(hi, read) || !Fetch(lo, read) || times[hi] <= times[lo]) return false;
             const double aim = fraction * static_cast<double>(times[hi] - times[lo]);

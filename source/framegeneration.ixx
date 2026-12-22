@@ -409,16 +409,21 @@ namespace
         {
             auto& f = GpuFrames[(GpuSlot + step) % GpuFrames.size()];
             if (!f.issued) continue;
-            BOOL disjoint = TRUE;
-            HRESULT status = f.disjoint->GetData(&disjoint, sizeof(disjoint), 0);
-            if (status != S_OK) return status == S_FALSE;
-            if (disjoint || f.count < 3)
+            auto& timeline = f.timeline;
+            HRESULT status = S_OK;
+            const bool validClock = timeline.CheckClock([&]
             {
+                BOOL disjoint = TRUE;
+                status = f.disjoint->GetData(&disjoint, sizeof(disjoint), 0);
+                return status == S_OK && !disjoint;
+            });
+            if (!validClock)
+            {
+                if (status != S_OK) return status == S_FALSE;
                 f.issued = false;
                 continue;
             }
 
-            auto& timeline = f.timeline;
             auto read = [&](size_t i, uint64_t& time)
             {
                 status = f.queries[i]->GetData(&time, sizeof(time), 0);
@@ -518,14 +523,15 @@ namespace
         if (bGpuRecording)
         {
             auto& f = GpuFrames[GpuSlot];
-            // ReadGpuFrames polls the disjoint query and final timestamp
-            // first. Queue the optional frequency before both markers.
-            if (!f.discard && f.diagnostics && FAILED(f.frequency->Issue(D3DISSUE_END))) f.diagnostics = false;
-            const bool last = f.discard || Checkpoint(device, DrawsThisFrame);
+            // A frame without an interior checkpoint cannot predict a draw.
+            // Still end its disjoint query, but never let it stall the ring.
+            const bool measure = !f.discard && f.timeline.ValidCount(f.count + 1);
+            if (measure && f.diagnostics && FAILED(f.frequency->Issue(D3DISSUE_END))) f.diagnostics = false;
+            const bool last = !measure || Checkpoint(device, DrawsThisFrame);
             const bool ended = SUCCEEDED(f.disjoint->Issue(D3DISSUE_END));
             bGpuRecording = false;
             if (!last || !ended) return SuspendGpuTiming();
-            f.issued = !f.discard;
+            f.issued = measure;
         }
         if (!ReadGpuFrames()) return SuspendGpuTiming();
 
