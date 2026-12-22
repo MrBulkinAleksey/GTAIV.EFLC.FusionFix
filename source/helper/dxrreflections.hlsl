@@ -229,6 +229,7 @@ static const uint LightFlagOccludeFill = 1024u;
 static const uint LightFlagDxrContact = 256u;
 #include "dxrinstance.hlsli"
 #include "dxrflags.hlsli"
+#include "reflectionstamp.hlsli"
 #include "rasterhistory.hlsli"
 #include "dxrmis.hlsli"
 static const uint WorldMask = 0x01u;
@@ -915,8 +916,7 @@ void TraceGlass(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= size)) return;
     if (all(id.xy == 0u))
     {
-        // Pack the producing scene frame into integers that are exact in the shared FP16 texture.
-        outputGlassReflection[id.xy] = float4(frame & 2047u, (frame >> 11) & 2047u, frame >> 22, -1.0);
+        outputGlassReflection[id.xy] = float4(PackReflectionStamp(frame).rgb, -1.0);
         return;
     }
     const float2 samplePosition = (float2(id.xy) + 0.5) * float2(renderSize) / float2(size);

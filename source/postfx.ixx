@@ -3,6 +3,7 @@ module;
 #include <common.hxx>
 #include <raytracing_scene_protocol.hpp>
 #include <renderer/light_depth.hpp>
+#include "helper/reflectionstamp.hlsli"
 #include "nightshadows/ShadowLookupLayout.hpp"
 #include <d3dx9tex.h>
 #include <algorithm>
@@ -2883,9 +2884,9 @@ public:
 
         // The helper runs after translucent draws. Project the glass world position into the last reflection texture.
         const auto& vp = previous.ViewProjectionNoJitter;
-        const uint32_t frame = previous.Frame;
+        const auto stamp = RenderScene::PackReflectionStamp(previous.Frame);
         const float constants[5][4] = {
-            { float(frame & 2047u), float((frame >> 11) & 2047u), float(frame >> 22), -1.0f },
+            { stamp.rgb[0], stamp.rgb[1], stamp.rgb[2], -1.0f },
             { vp._11, vp._21, vp._31, vp._41 },
             { vp._12, vp._22, vp._32, vp._42 },
             { vp._14, vp._24, vp._34, vp._44 },

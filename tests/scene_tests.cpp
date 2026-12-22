@@ -38,6 +38,7 @@
 #include "helper/dxrspray.hpp"
 #include "helper/upscaleinputflags.hlsli"
 #include "helper/rasterhistory.hlsli"
+#include "helper/reflectionstamp.hlsli"
 #include "helper/dxrglassbounds.hpp"
 #include "helper/dxrbuildplan.hpp"
 #include "helper/dxropacity.hpp"
@@ -3320,6 +3321,22 @@ TEST(only_opaque_foreground_emission_replaces_surface_motion)
     CHECK(!EmissionHidesSurface(5.01f,5.f,0.f));
     CHECK(!EmissionHidesSurface(-1.f,5.f,0.f));
     CHECK(!EmissionHidesSurface(3.f,-1.f,0.f));
+}
+
+TEST(shared_reflection_stamp_round_trips_through_half_float_channels)
+{
+    for (unsigned frame : {0u, 1u, 2047u, 2048u, 0x3fffffu, 0x400000u, 0x80000000u, 0xffffffffu})
+    {
+        const auto stamp = RS::PackReflectionStamp(frame);
+        unsigned recovered = 0;
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            const float stored = RS::DecodeHalf(RS::PackHalfUV(stamp.rgb[i]));
+            CHECK(stored == stamp.rgb[i]);
+            recovered |= unsigned(stored) << (11u * i);
+        }
+        CHECK(recovered == frame);
+    }
 }
 
 TEST(screen_reflection_replay_requires_matching_lens_and_pre_fog_contribution)

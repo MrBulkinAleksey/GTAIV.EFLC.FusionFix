@@ -19,6 +19,7 @@ module;
 #include <unordered_map>
 #include "FusionLog.hpp"
 #include "exterior_hemisphere.hpp"
+#include "helper/reflectionstamp.hlsli"
 #include "raytracing_scene_protocol.hpp"
 
 export module ssr;
@@ -270,10 +271,9 @@ export void RenderScreenSpaceReflections()
     const float invSize[] = { 1.f / width, 1.f / height };
     const bool hasRayGrid = (rayAvailable || R.bGlassReflections) && h.vec2RayReflectionInvSize &&
         SUCCEEDED(effect->SetFloatArray(h.vec2RayReflectionInvSize, invSize, 2));
-    const auto frame = R.nRTReflectionFrame;
-    const float stamp[] = { float(frame & 2047u), float((frame >> 11) & 2047u), float(frame >> 22) };
+    const auto stamp = RenderScene::PackReflectionStamp(R.nRTReflectionFrame);
     const bool rtOn = rayAvailable && hasRayGrid && h.RayReflectionsTex2D && h.rayFrameStamp &&
-        h.fUseRayReflections && SUCCEEDED(effect->SetFloatArray(h.rayFrameStamp, stamp, 3)) &&
+        h.fUseRayReflections && SUCCEEDED(effect->SetFloatArray(h.rayFrameStamp, stamp.rgb, 3)) &&
         SUCCEEDED(effect->SetTexture(h.RayReflectionsTex2D, R.RayWorldTexture()));
     if (!rtOn && h.RayReflectionsTex2D) effect->SetTexture(h.RayReflectionsTex2D, nullptr);
     if ((!rtOn && !ssrOn) || (h.fUseRayReflections && FAILED(effect->SetFloat(h.fUseRayReflections, rtOn ? 1.f : 0.f))))

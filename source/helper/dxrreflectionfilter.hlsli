@@ -559,7 +559,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     if (stamp || !(depthC > 0.0))
     {
         if (enhanced) reflectionMotion[coord] = 0.0;
-        outputReflection[coord] = stamp ? float4(frame & 2047u, (frame >> 11) & 2047u, frame >> 22, 0.0) : 0.0;
+        outputReflection[coord] = stamp ? float4(PackReflectionStamp(frame).rgb, 0.0) : 0.0;
         return;
     }
 
