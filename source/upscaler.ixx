@@ -2166,6 +2166,8 @@ namespace
             case Stage::SceneReset: stage = "scene reset"; break;
             case Stage::BeginFrame: stage = "begin frame"; break;
             case Stage::Lighting: stage = "DXR and inputs"; break;
+            case Stage::BackendWithScreen: stage = "upscaler with pending screen effects"; break;
+            case Stage::SubmitWithScreen: stage = "submit with pending screen effects"; break;
             case Stage::Backend: stage = "upscaler"; break;
             case Stage::Submit: stage = "submit"; break;
             case Stage::Finish: stage = "finish"; break;
@@ -2905,16 +2907,13 @@ export namespace Upscaler
     // The queued copy and the forward draw are ordered on the GPU. The shader checks the copied frame stamp.
     bool HasReflectionCopy() { return rtCopySubmitted; }
 
-    // The D3D9 passes can start before the previous GPU-synchronised
-    // evaluation has finished recording. Never wait here.
-    bool RecordingRayTracing()
+    // D3D9 can start the next frame before the helper publishes the
+    // preceding screen effects. Never wait for the SDK or GPU here.
+    bool PendingScreenSubmission()
     {
         if (state != State::Ready || configureFailed || dxrRetry.Suppressed() || !helper.pending ||
             pendingCommand != Protocol::Command::Evaluate || !helper.shared) return false;
-        using Stage = Protocol::EvaluateStage;
-        const auto stage = helper.shared->Progress;
-        return stage == Stage::Pending || stage == Stage::Scene ||
-            stage == Stage::BeginFrame || stage == Stage::Lighting;
+        return Protocol::ScreenSubmissionPending(helper.shared->Progress);
     }
 
     bool HasGlassReflectionCopy()

@@ -127,8 +127,18 @@ namespace UpscalerProtocol
     enum class EvaluateStage : uint32_t
     {
         Pending, Scene, BeginFrame, Lighting, Backend, Submit, Finish, FinishWithoutScene,
-        SceneReset // Replacing the scene epoch can retire thousands of resources.
+        SceneReset, // Replacing the scene epoch can retire thousands of resources.
+        BackendWithScreen, SubmitWithScreen // The original list still owns a pending screen acknowledgement.
     };
+
+    // Recording ends before the SDK dispatch. The game can start the next
+    // lighting pass at any time up to publication after queue submission.
+    constexpr bool ScreenSubmissionPending(EvaluateStage stage)
+    {
+        using S = EvaluateStage;
+        return stage == S::Pending || stage == S::Scene || stage == S::BeginFrame || stage == S::Lighting ||
+            stage == S::BackendWithScreen || stage == S::SubmitWithScreen;
+    }
 
     enum class Backend : uint32_t
     {

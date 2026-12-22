@@ -9015,11 +9015,11 @@ namespace
                     // A late acknowledgement must not split their decision.
                     if (link.screenDecisionFrame != frame)
                     {
-                        const bool recording = Upscaler::RecordingRayTracing();
+                        const bool pending = Upscaler::PendingScreenSubmission();
                         const auto confirmed = std::atomic_ref(packet->ScreenSerial).load(std::memory_order_acquire);
                         const auto skipped = confirmed == packet->FrameSerial ? packet->SkippedScreenEffects : 0u;
                         link.screenDecision = link.completedScreen.Select(packet->Frame.FrameIndex,
-                            packet->FrameSerial, confirmed, packet->Frame.Flags, recording, skipped);
+                            packet->FrameSerial, confirmed, packet->Frame.Flags, pending, skipped);
                         link.screenDecisionFrame = frame;
                     }
                     return link.screenDecision;

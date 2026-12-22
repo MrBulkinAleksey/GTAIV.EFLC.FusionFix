@@ -1521,6 +1521,26 @@ TEST(generation_output_skips_only_opted_in_reset_or_expired_copies)
     CHECK(NeedsGeneratedOutput(Output::Always,true,true));
 }
 
+TEST(diffuse_handoff_covers_sdk_and_submit_until_the_screen_serial_is_published)
+{
+    namespace F = RS::ReflectionFlags;
+    using S = UpscalerProtocol::EvaluateStage;
+    using UpscalerProtocol::ScreenSubmissionPending;
+    constexpr auto requested = F::HistoryValid | F::DiffuseGI | F::AmbientOcclusion;
+    const RS::ScreenHandoff last{100,50,requested};
+    for (auto stage : {S::Pending,S::Scene,S::BeginFrame,S::Lighting,S::BackendWithScreen,S::SubmitWithScreen})
+    {
+        const bool pending = ScreenSubmissionPending(stage);
+        CHECK(last.Select(101,51,50,requested,pending) == requested);
+        CHECK(last.Select(101,51,50,F::DiffuseGI,pending) == 0u);
+        CHECK(last.Select(102,52,50,requested,pending) == 0u);
+        // The helper may publish between reading Progress and ScreenSerial.
+        CHECK(last.Select(101,51,51,requested,pending,F::DiffuseGI) == (requested & ~F::DiffuseGI));
+    }
+    for (auto stage : {S::Backend,S::Submit,S::Finish,S::FinishWithoutScene,S::SceneReset})
+        CHECK(last.Select(101,51,50,requested,ScreenSubmissionPending(stage)) == 0u);
+}
+
 TEST(reactive_handle_requires_host_opt_in_and_dlss_without_ray_targets_to_be_optional)
 {
     using T = UpscalerProtocol::Texture;

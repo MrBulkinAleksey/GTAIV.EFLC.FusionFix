@@ -2839,7 +2839,10 @@ namespace
             }
             device.Stamp(cmd);
             if (logDxrEvaluate) Log("DXR first Evaluate: inputs recorded, starting backend dispatch");
-            shared.Progress = Protocol::EvaluateStage::Backend;
+            // ScreenSerial is published only after SubmitFrame. Keep the
+            // handoff alive through the SDK while the original list exists.
+            const bool pendingScreen = screenSubmission.packet && screenSubmission.serial;
+            shared.Progress = pendingScreen ? Protocol::EvaluateStage::BackendWithScreen : Protocol::EvaluateStage::Backend;
             const auto upscalerStart = GetTickCount64();
             bool evaluated = true;
             if (!native)
@@ -2888,6 +2891,7 @@ namespace
             bool copyScene = native && !frame.litColor && !sideOutputs;
             if (!evaluated)
             {
+                shared.Progress = Protocol::EvaluateStage::Backend;
                 device.DiscardFrame(cmd, "discard evaluate");
                 cmd = nullptr;
                 frame.litColor = nullptr;
@@ -2921,7 +2925,8 @@ namespace
 
             if (logDxrEvaluate)
                 Log("DXR first Evaluate: backend result %d, %s", int(evaluated), cmd ? "submitting frame" : "discarded frame");
-            shared.Progress = Protocol::EvaluateStage::Submit;
+            shared.Progress = pendingScreen && evaluated ?
+                Protocol::EvaluateStage::SubmitWithScreen : Protocol::EvaluateStage::Submit;
             const auto submitStart = GetTickCount64();
             // A CPU client copies only successful results. GPU clients
             // always need their fence advanced, including on SDK failure.

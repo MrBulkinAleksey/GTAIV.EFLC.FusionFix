@@ -578,7 +578,7 @@ namespace RenderScene
         }
     };
 
-    // A previous packet may still be recording while the next host scene
+    // A previous packet may still await submission while the next host scene
     // begins. Bridge only one pending acknowledgement, for unchanged effects
     // that the last completed submission actually recorded.
     struct ScreenHandoff
@@ -586,11 +586,11 @@ namespace RenderScene
         uint32_t frame = 0, serial = 0, flags = 0;
 
         constexpr uint32_t Select(uint32_t current, uint32_t submitted, uint32_t confirmed,
-            uint32_t requested, bool recording, uint32_t skipped = 0) const
+            uint32_t requested, bool pending, uint32_t skipped = 0) const
         {
             if (!submitted) return 0;
             if (confirmed == submitted) return requested & ~skipped;
-            if (!recording || !serial || confirmed != serial || serial + 1u != submitted ||
+            if (!pending || !serial || confirmed != serial || serial + 1u != submitted ||
                 frame + 1u != current || !(requested & ReflectionFlags::HistoryValid)) return 0;
             return requested & flags;
         }
