@@ -233,6 +233,8 @@ The colours refer to the main reflection buffer. Separately traced window reflec
 
 ## Exterior reflection sources
 
+With Physical Sky active, freeze time and weather and turn the camera. Check the SkyView update and reuse counts under PbrSky. Identical sun elevation, haze, palette and timecycle colours should reuse the view across frames. Changing just the palette should preserve the reference ray per row when available. Moving the sun or changing haze must update both. The base atmosphere tables still refresh every 300 frames, after a gap of more than two frames or when haze changes by more than 2%. Check a device reset and the first sunrise after night for a fresh view.
+
 Use matching ASI and helper builds. Set `RayTracedEnvironment = 1` under `[REFLECTIONS]` to reuse the exterior paraboloid. The default is on. Set it to 0 for a comparison with the previous SSR and DXR path. The native map still supplies the sky on ray misses in both modes.
 
 With half-rate reflections enabled, teleport from a shaded street to an open road on a skipped update. Inspect the helper environment input on the cut and on the next frame. A capture from before the cut must stay unavailable on both frames, even if it is only two frames old. A capture from the new shot can supply sky immediately.

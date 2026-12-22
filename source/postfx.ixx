@@ -1601,10 +1601,12 @@ private:
                         rage::grmShaderInfo::getShaderParamData(R.CloudInscatteringIdx)[0], sunDir[0], sunDir[1], sunDir[2],
                         sky[0], sky[1], sky[2], moon[0], moon[1], moon[2]);
                 log.Component("PbrSky");
-                log.Printf("physical sky: %s; effect %s (hr 0x%08lX); share %.2f, sun height %.3f, haze %.2f; tables for haze %.2f, view drawn frame %u of %u, skies drawn %u, side table %s\n",
+                log.Printf("physical sky: %s; effect %s (hr 0x%08lX); share %.2f, sun height %.3f, haze %.2f; tables for haze %.2f, view valid frame %u of %u, skies drawn %u, side table %s\n",
                         R.szPbrSkyStatus, R.SkyEffect ? "built" : "missing", static_cast<unsigned long>(R.hrSkyEffect), R.fPbrSkyLastStrength,
                         R.fPbrSkyLastSunHeight, R.fPbrSkyLastHaze, R.fSkyTablesHaze, unsigned(R.nSkyViewFrame), unsigned(FrameHistory::Frame()),
                         unsigned(R.nPbrSkyDraws), R.bSkySideUsed ? "used" : "inline");
+                log.Printf("SkyView since last log: %u updates, %u reuses\n", R.nSkyViewUpdates, R.nSkyViewReuses);
+                R.nSkyViewUpdates = R.nSkyViewReuses = 0;
                 log.Printf("physical sky in the clouds: share %.2f, table times %.2f on screen, sun hue %.2f %.2f %.2f\n",
                         R.CloudLastPbrShare, R.CloudLastSkyUnits, R.CloudLastSunHue[0], R.CloudLastSunHue[1], R.CloudLastSunHue[2]);
                 log.Printf("physical sky in the fog: share %.2f, aerial perspective %.2f (level %d%s), table times %.2f on screen, haze %.2f\n",

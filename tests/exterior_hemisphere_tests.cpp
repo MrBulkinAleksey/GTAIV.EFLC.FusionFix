@@ -1,5 +1,36 @@
 #include "check.hpp"
 #include "exterior_hemisphere.hpp"
+#include "sky_view.hpp"
+
+TEST(physical_sky_reuses_only_tables_with_unchanged_inputs)
+{
+    using Update = GtaIV::SkyUpdate;
+    constexpr GtaIV::SkyViewInputs last{0.25f, 1.f, {1.f,2.f,3.f}, {2.f,3.f,4.f,5.f}, false};
+    CHECK(last.Plan(last,1,1.f,299,true) == Update::Reuse);
+    CHECK(last.Plan(last,2,1.f,299,false) == Update::Reuse);
+    CHECK(last.Plan(last,3,1.f,299,true) == Update::All);
+    CHECK(last.Plan(last,1,1.f,300,true) == Update::All);
+    CHECK(last.Plan(last,1,-1.f,1,true) == Update::All);
+
+    auto current = last;
+    current.horizonPalette = true;
+    CHECK(current.Plan(last,1,1.f,1,true) == Update::View);
+    CHECK(current.Plan(last,1,1.f,1,false) == Update::SideAndView);
+    current = last;
+    current.colour[2] += 0.001f;
+    CHECK(current.Plan(last,1,1.f,1,true) == Update::View);
+    current = last;
+    current.azimuth[3] += 0.001f;
+    CHECK(current.Plan(last,1,1.f,1,true) == Update::View);
+    current = last;
+    current.sunHeight += 0.000001f;
+    CHECK(current.Plan(last,1,1.f,1,true) == Update::SideAndView);
+    current = last;
+    current.haze = 1.01f;
+    CHECK(current.Plan(last,1,1.f,1,true) == Update::SideAndView);
+    current.haze = 1.03f;
+    CHECK(current.Plan(last,1,1.f,1,true) == Update::All);
+}
 
 TEST(ray_clouds_cover_the_whole_dome_after_a_cut_and_update_each_tile_once)
 {

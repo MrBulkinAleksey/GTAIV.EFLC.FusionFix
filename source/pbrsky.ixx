@@ -5,6 +5,7 @@ module;
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include "sky_view.hpp"
 
 export module pbrsky;
 
@@ -50,10 +51,6 @@ constexpr float kGroundAlbedo = 0.3f;
 constexpr float kCameraHeight = 0.1f;
 // The haze, times an Earth-like clear day's, in CWeather::eWeatherType order.
 constexpr float kWeatherHaze[] = { 1.0f, 1.3f, 1.1f, 2.5f, 4.0f, 3.0f, 8.0f, 4.0f };
-// The two tables drawn again once the haze has moved this much from what they were drawn for, and every few seconds
-// all the same: one drawn wrong stays until it is drawn again.
-constexpr float kHazeRedraw = 0.02f;
-constexpr uint32_t kTablesRedrawFrames = 300;
 // Below the horizon the sky hands back to the timecycle: all the table's from a sun height (sine) of -0.07 (4
 // degrees below), none from -0.17 (10 degrees).
 constexpr float kNightStart = -0.07f;
@@ -96,20 +93,20 @@ export void RegisterPbrSkyParams()
 
 // The timecycle's sky as gta_atmoscatt_clouds' vertex shader makes it: SkyColor, plus the azimuth colours (west and
 // east, here their mean) towards the horizon, AzimuthStrength of them at the horizon, none from 1 / AzimuthHeight up.
-static void TimecycleSky(D3DXVECTOR4& sky, D3DXVECTOR4& azimuth)
+static GtaIV::SkyViewInputs TimecycleSky(float sunHeight, float haze)
 {
     const auto& skyColour = rage::grmShaderInfo::getShaderParamData(nSkyColorIdx);
     const auto& west = rage::grmShaderInfo::getShaderParamData(nAzimuthColorIdx);
     const auto& east = rage::grmShaderInfo::getShaderParamData(nAzimuthColorEastIdx);
     const float strength = rage::grmShaderInfo::getShaderParamData(nAzimuthStrengthIdx)[0];
     const float azimuthHeight = rage::grmShaderInfo::getShaderParamData(nAzimuthHeightIdx)[0];
-    sky = D3DXVECTOR4(skyColour[0], skyColour[1], skyColour[2], 0.0f);
-    azimuth = D3DXVECTOR4(0.5f * (west[0] + east[0]) * strength, 0.5f * (west[1] + east[1]) * strength,
-                          0.5f * (west[2] + east[2]) * strength, azimuthHeight);
+    return {sunHeight, haze, {skyColour[0], skyColour[1], skyColour[2]},
+        {0.5f * (west[0] + east[0]) * strength, 0.5f * (west[1] + east[1]) * strength,
+         0.5f * (west[2] + east[2]) * strength, azimuthHeight}, PostFxResources.bPbrSkyHorizonHue};
 }
 
 // Draws the tables the frame needs into their targets. Leaves the device as it found it.
-static bool DrawTables(IDirect3DDevice9* pDevice, float sunHeight, float haze)
+static bool DrawTables(IDirect3DDevice9* pDevice, const GtaIV::SkyViewInputs& inputs, GtaIV::SkyUpdate update)
 {
     auto& R = PostFxResources;
     ID3DXEffect* effect = R.SkyEffect;
@@ -128,18 +125,16 @@ static bool DrawTables(IDirect3DDevice9* pDevice, float sunHeight, float haze)
         !SetDataSamplerStates(pDevice, 1, D3DTEXF_LINEAR))
         return false;
 
-    const D3DXVECTOR4 air(haze, kCameraHeight, kGroundAlbedo, kMieG);
-    const float sunCos = std::sqrt(std::max(0.0f, 1.0f - sunHeight * sunHeight));
-    const D3DXVECTOR4 sun(sunCos, 0.0f, sunHeight, 0.0f);
-    D3DXVECTOR4 skyColour, azimuth;
-    TimecycleSky(skyColour, azimuth);
+    const D3DXVECTOR4 air(inputs.haze, kCameraHeight, kGroundAlbedo, kMieG);
+    const float sunCos = std::sqrt(std::max(0.0f, 1.0f - inputs.sunHeight * inputs.sunHeight));
+    const D3DXVECTOR4 sun(sunCos, 0.0f, inputs.sunHeight, 0.0f);
     const D3DXVECTOR4 match(kPalette, kSunCeiling, kKnee, kCeiling);
     if (FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4Air"), &air)) ||
         FAILED(effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3Sun"), &sun.x, 3)) ||
-        FAILED(effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3SkyColour"), &skyColour.x, 3)) ||
-        FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4Azimuth"), &azimuth)) ||
+        FAILED(effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec3SkyColour"), inputs.colour, 3)) ||
+        FAILED(effect->SetFloatArray(effect->GetParameterByName(nullptr, "vec4Azimuth"), inputs.azimuth, 4)) ||
         FAILED(effect->SetVector(effect->GetParameterByName(nullptr, "vec4Match"), &match)) ||
-        FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fHorizonPalette"), R.bPbrSkyHorizonHue ? 1.0f : 0.0f)))
+        FAILED(effect->SetFloat(effect->GetParameterByName(nullptr, "fHorizonPalette"), inputs.horizonPalette ? 1.0f : 0.0f)))
         return false;
 
     auto draw = [&](const char* technique, IDirect3DSurface9* target, UINT width, UINT height, bool cached = false)
@@ -167,20 +162,16 @@ static bool DrawTables(IDirect3DDevice9* pDevice, float sunHeight, float haze)
         return SUCCEEDED(effect->End()) && ok;
     };
 
-    static uint32_t tablesFrame = 0;
-    const uint32_t frame = FrameHistory::Frame();
-    if (R.fSkyTablesHaze < 0.0f || std::abs(haze - R.fSkyTablesHaze) > kHazeRedraw * R.fSkyTablesHaze ||
-        frame - tablesFrame >= kTablesRedrawFrames)
+    if (update == GtaIV::SkyUpdate::All)
     {
         R.fSkyTablesHaze = -1.0f;
         if (!draw("SkyTransmittance", R.SkyTransmittanceSurf, 256, 64) ||
             !draw("SkyMultiScatter", R.SkyMultiScatterSurf, 32, 32)) return false;
-        R.fSkyTablesHaze = haze;
-        tablesFrame = frame;
+        R.fSkyTablesHaze = inputs.haze;
     }
 
     R.bSkySideUsed = R.SkySideSurf && SetDataSamplerStates(pDevice, 2, D3DTEXF_POINT) &&
-        draw("SkySide", R.SkySideSurf, 1, R.SkyViewHeight) &&
+        (update == GtaIV::SkyUpdate::View || draw("SkySide", R.SkySideSurf, 1, R.SkyViewHeight)) &&
         draw("SkyViewCached", R.SkyViewSurf, R.SkyViewWidth, R.SkyViewHeight, true);
     return R.bSkySideUsed || draw("SkyView", R.SkyViewSurf, R.SkyViewWidth, R.SkyViewHeight);
 }
@@ -268,18 +259,28 @@ export void PbrSkyBeforeDraw(IDirect3DDevice9* pDevice)
     if (!frame) return skip("no camera scene");
     if (R.nSkyViewFrame != frame)
     {
-        const float haze = WeatherHaze();
-        // After frames with no sky (a loading screen, the night) the first two tables are drawn again too: drawn
-        // once and kept, anything they caught on a frame the device was not ready would stay in every sky.
-        if (!R.nSkyViewFrame || frame - R.nSkyViewFrame > 2)
-            R.fSkyTablesHaze = -1.0f;
-        R.fPbrSkyLastHaze = haze;
-        // Never into SkyView while it is bound for the fog
-        const bool detached = !aerialBinding.bound || SetTextureBoth(pDevice, kAerialStage, nullptr);
-        const bool drawn = detached && DrawTables(pDevice, sunHeight, haze);
-        if (aerialBinding.bound)
-            SetTextureBoth(pDevice, kAerialStage, R.SkyViewTex->mD3DTexture);
-        if (!drawn) return skip("sky table draw failed");
+        static GtaIV::SkyViewInputs last;
+        static uint32_t tablesFrame = 0;
+        const auto inputs = TimecycleSky(sunHeight, WeatherHaze());
+        R.fPbrSkyLastHaze = inputs.haze;
+        const auto update = R.nSkyViewFrame ? inputs.Plan(last, frame - R.nSkyViewFrame, R.fSkyTablesHaze,
+            frame - tablesFrame, R.bSkySideUsed) : GtaIV::SkyUpdate::All;
+        if (update == GtaIV::SkyUpdate::Reuse)
+            ++R.nSkyViewReuses;
+        else
+        {
+            // Invalidate before any write. A partial failure must never
+            // match the old inputs on a later draw in this frame.
+            R.nSkyViewFrame = 0;
+            const bool detached = !aerialBinding.bound || SetTextureBoth(pDevice, kAerialStage, nullptr);
+            const bool drawn = detached && DrawTables(pDevice, inputs, update);
+            if (aerialBinding.bound)
+                SetTextureBoth(pDevice, kAerialStage, R.SkyViewTex->mD3DTexture);
+            if (!drawn) return skip("sky table draw failed");
+            if (update == GtaIV::SkyUpdate::All) tablesFrame = frame;
+            last = inputs;
+            ++R.nSkyViewUpdates;
+        }
         R.nSkyViewFrame = frame;
     }
 

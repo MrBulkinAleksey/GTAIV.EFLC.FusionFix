@@ -859,7 +859,8 @@ public:
     rage::grcRenderTargetPC* SkyViewTex = nullptr;
     IDirect3DSurface9* SkyViewSurf = nullptr;
     float fSkyTablesHaze = -1.0f;   // the haze the first two tables were drawn for, < 0 not drawn
-    uint32_t nSkyViewFrame = 0;     // FrameHistory::Frame() SkyView was drawn in, 0 never
+    uint32_t nSkyViewFrame = 0;     // Last frame with a valid SkyView, including reuse
+    uint32_t nSkyViewUpdates = 0, nSkyViewReuses = 0;
     // The strength the sky last took the table at, and why it did not, for the Ctrl+Shift+F10 log.
     float fPbrSkyLastStrength = 0.0f, fPbrSkyLastHaze = 0.0f, fPbrSkyLastSunHeight = 0.0f;
     const char* szPbrSkyStatus = "not run yet";
