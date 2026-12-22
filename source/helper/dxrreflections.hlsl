@@ -869,7 +869,7 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, uint2 size, out 
         if (!debugView || debugView == 6u)
         {
             const float3 hitPos = reflected.Origin + reflected.Direction * hit.t + hit.paneOffset;
-            // Match the wall and pavement lighting of opaque facades.
+            // Match the local lighting of opaque facades.
             const float facadeStrength = FacadeLightingStrength(normal.z,glassRoughness);
             light = ShadeHit(hit, hitPos, eye, -reflected.Direction, glassRoughness * glassRoughness * hit.t * 0.06,
                 true, confidence, 1.0, true, facadeStrength);

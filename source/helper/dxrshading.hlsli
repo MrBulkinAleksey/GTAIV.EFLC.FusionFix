@@ -253,17 +253,13 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     // Opposite faces of a pillar can pass the same depth tolerance near
     // a corner. Only the side facing the camera can use its screen light.
     float facing = 1.0;
-    float screenWeight = 1.0;
-    const bool facadeCandidate = facadeStrength > 0.0 && !hit.dynamic && !hit.foliage && (world || hit.staticBuilding);
-    if (world || facadeCandidate)
+    const bool facadeCandidate = facadeStrength > 0.0 && !hit.dynamic && !hit.foliage && !hit.customPbr &&
+        (world || hit.staticBuilding);
+    const float screenWeight = facadeCandidate ? FacadeScreenWeight(facadeStrength,hit.t) : 1.0;
+    if (world && screenWeight > 0.0)
     {
-        const float3 face = RayFace(hit);
-        if (world)
-        {
-            facing = dot(face,eye-hitPos);
-            screenCacheWeight = min(screenCacheWeight,ReflectedWorldCacheWeight(hit.t,facing));
-        }
-        if (facadeCandidate) screenWeight = FacadeScreenWeight(facadeStrength,hit.t,face.z);
+        facing = dot(RayFace(hit),eye-hitPos);
+        screenCacheWeight = min(screenCacheWeight,ReflectedWorldCacheWeight(hit.t,facing));
     }
     screenCacheWeight = min(screenCacheWeight,screenWeight);
     if (!hit.customPbr && facing > 0.0 && screenWeight > 0.0)

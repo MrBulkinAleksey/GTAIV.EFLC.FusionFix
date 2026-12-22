@@ -573,16 +573,16 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         // Preserve the host SSR decision. A short full-resolution search can
         // still find small nearby objects missed at half resolution.
         bool mappedHit = false;
-        ScreenHit screen;
+        // Even the longest contact march (6 m) ends inside the 8 m
+        // local-light fade. A screen-only hit cannot supply that blend.
+        const bool allowContact = vehicle || !MayNeedFacadeLighting(shading.z,rough);
         bool mainSearch = !(flags & FlagHasSsrMask);
-        [branch] if ((!debugView || debugView == 8u) && dist < (mainSearch ? 35.0 : 20.0) && rough < 0.35 &&
+        [branch] if (allowContact && (!debugView || debugView == 8u) && dist < (mainSearch ? 35.0 : 20.0) && rough < 0.35 &&
             (mainSearch || budgetPressure < 0.75))
         {
+            ScreenHit screen;
             float reach = mainSearch ? lerp(6.0,3.0,budgetPressure) : 2.0;
-            // A screen-only contact cannot blend in local wall or floor lighting.
-            const bool contactHit = StaticScreenContact(relativeOrigin,reflDir,min(ray.TMax,reach),8u,0.1,screen);
-            if (contactHit && (vehicle ||
-                FacadeScreenWeight(FacadeLightingStrength(shading.z,rough),screen.travel,screen.normalZ) >= 1.0))
+            if (StaticScreenContact(relativeOrigin,reflDir,min(ray.TMax,reach),8u,0.1,screen))
             {
                 mapped = secondaryColor[screen.pixel].rgb;
                 mappedHit = all(isfinite(mapped));

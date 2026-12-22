@@ -318,24 +318,25 @@ DXR_SHARED float ReflectedWorldCacheWeight(float travel, float facing)
     return facing <= 0.f ? 0.f : 1.f - NearWorldWeight(travel);
 }
 
-DXR_SHARED float VerticalSurfaceWeight(float normalZ)
+// Only the reflecting pane needs to be vertical. The reflected surface
+// can turn from floor to wall to ceiling behind a single camera occluder.
+static DXR_SHARED const float FacadeTiltLimit = 0.25f;
+static DXR_SHARED const float FacadeRoughnessLimit = 0.22f;
+
+DXR_SHARED bool MayNeedFacadeLighting(float receiverZ, float roughness)
 {
-    return FadeAtLimit(normalZ < 0.f ? -normalZ : normalZ,0.15f,0.25f);
+    return receiverZ > -FacadeTiltLimit && receiverZ < FacadeTiltLimit && roughness < FacadeRoughnessLimit;
 }
 
-// A foreground object hides part of a reflected wall or floor from the
-// camera. Rebuild both sides of that silhouette with the same lighting.
 DXR_SHARED float FacadeLightingStrength(float receiverZ, float roughness)
 {
-    return VerticalSurfaceWeight(receiverZ) * FadeAtLimit(roughness,0.15f,0.22f);
+    const float vertical = FadeAtLimit(receiverZ < 0.f ? -receiverZ : receiverZ,0.15f,FacadeTiltLimit);
+    return vertical * FadeAtLimit(roughness,0.15f,FacadeRoughnessLimit);
 }
 
-DXR_SHARED float FacadeScreenWeight(float strength, float travel, float hitZ)
+DXR_SHARED float FacadeScreenWeight(float strength, float travel)
 {
-    // The two ramps have disjoint support. Keep ceilings and steep slopes
-    // eligible for the ordinary screen path.
-    const float surface = VerticalSurfaceWeight(hitZ) + FadeAtLimit(-hitZ,-0.9f,-0.7f);
-    return 1.f - strength * surface * NearWorldWeight(travel);
+    return 1.f - strength * NearWorldWeight(travel);
 }
 
 // When a nearby surface loses its screen lighting, two overlapping lamps
