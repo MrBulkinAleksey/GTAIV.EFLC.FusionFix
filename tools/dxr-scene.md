@@ -694,6 +694,8 @@ With frame generation preparing a HUD-less frame, the shared motion texture grad
 
 The FrameGeneration log records the first successful rigid tyre replay with stabilized spin. With `FrameGenerationDebug = 8`, compare tyre draw counts over 300 scenes. Rigid includes valid captures, unmatched counts missing previous poses, and replayed counts successful motion draws. Stationary parts can match without needing replay. Skinned tyres are counted separately. These counts include traffic.
 
+Use the `Player vehicle` line to isolate the occupied vehicle from traffic. The marker is recorded when the game builds the scene list. Allow one queued scene after enabling tracing. Both tyre paths report captured, unmatched, moving and successfully replayed draws. Compare moving with replayed during a drive. The final rigid count tracks spin correction, and the final skinned count tracks draws that sampled the previous bone palette. These counters measure draw submission. Depth testing can still reject individual pixels. Exit the car and let a full interval elapse with traffic in view. Only the aggregate counters should keep increasing.
+
 The layout override count covers tyres and rims with unused blend channels. Check that VS2 and VS4 select a single bone through BLENDINDICES0.x even with weights present. VS1 and VS3 ignore both indices and weights. Unrecognized vehicle shaders keep the layout-based selection.
 
 Check a wheel that disappears and returns after a damage or LOD transition. A collapsed transform must not become the previous endpoint of a visible tyre. A fully collapsed wheel covers no pixels and should leave sun shadow tracking available. A singular transform that can still cover pixels must flag partial motion. Mirrored wheels remain eligible.

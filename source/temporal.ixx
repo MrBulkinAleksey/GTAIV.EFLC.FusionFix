@@ -664,7 +664,7 @@ public:
     public:
         enum class Type : uint32_t
         {
-            SceneBegin, SceneEnd, EntityBegin, VehicleBegin, EntityEnd
+            SceneBegin, SceneEnd, EntityBegin, VehicleBegin, PlayerVehicleBegin, EntityEnd
         };
 
         Type type;
@@ -683,8 +683,9 @@ public:
             {
             case Type::SceneBegin: OnSceneBegin(); break;
             case Type::SceneEnd: OnSceneEnd(); break;
-            case Type::EntityBegin: OnEntityBegin(entity, false); break;
-            case Type::VehicleBegin: OnEntityBegin(entity, true); break;
+            case Type::EntityBegin:
+            case Type::VehicleBegin:
+            case Type::PlayerVehicleBegin: OnEntityBegin(entity, type); break;
             case Type::EntityEnd: OnEntityEnd(entity); break;
             }
         }
@@ -696,6 +697,10 @@ public:
     };
 
     static inline bool bBuildingSceneList = false;
+    // Identify the car on the list builder. The render thread only receives
+    // the marker, even when the player leaves the car before replay.
+    static inline std::atomic<bool> TracePlayerTires = false;
+    static inline uintptr_t BuildingPlayerCar = 0;
 
     static void Append(CTemporalDC::Type type, void* entity = nullptr)
     {
@@ -718,7 +723,11 @@ public:
                 result = hook.unsafe_thiscall<int>(entity, a2, a3, a4, a5);
             else
             {
-                Append(N == 1 ? CTemporalDC::Type::VehicleBegin : CTemporalDC::Type::EntityBegin, entity);
+                auto marker = CTemporalDC::Type::EntityBegin;
+                if constexpr (N == 1)
+                    marker = BuildingPlayerCar && BuildingPlayerCar == reinterpret_cast<uintptr_t>(entity) ?
+                        CTemporalDC::Type::PlayerVehicleBegin : CTemporalDC::Type::VehicleBegin;
+                Append(marker, entity);
                 result = hook.unsafe_thiscall<int>(entity, a2, a3, a4, a5);
                 Append(CTemporalDC::Type::EntityEnd, entity);
             }
@@ -914,6 +923,7 @@ public:
         float WorldViewProj[16]{};
         bool Skinned = false;
         bool SingleBone = false;
+        bool PlayerTire = false;
         int32_t Bones = -1;             // current bones, offset in the current bone pool
         int32_t PrevBones = -1;         // previous bones, offset in the previous bone pool
         int32_t BoneRow = -1;
@@ -967,11 +977,20 @@ public:
     struct TireMotionStats
     {
         unsigned frames, rigid, skinned, unmatched, replayed, stabilized, layoutOverrides, hubMatches;
+        struct PlayerDraws
+        {
+            unsigned captured, unmatched, moving, replayed, adjusted;
+        };
+        PlayerDraws playerRigid, playerSkinned;
+        unsigned playerScenes;
+        bool playerSeen;
         bool tracing;
 
         void Begin()
         {
-            if (!FrameGeneration::TraceObjectMotion())
+            const bool enabled = FrameGeneration::TraceObjectMotion();
+            if (enabled != tracing) TracePlayerTires.store(enabled,std::memory_order_relaxed);
+            if (!enabled)
             {
                 if (tracing) *this = {};
                 return;
@@ -981,8 +1000,13 @@ public:
                 FusionLog::Write("FrameGeneration", "Motion",
                     "Tyre draws over %u scenes, rigid %u, skinned %u, rigid unmatched %u, replayed %u, spin stabilized %u, tyre/rim layout overrides %u, hub matches across meshes %u",
                     frames, rigid, skinned, unmatched, replayed, stabilized, layoutOverrides, hubMatches);
+                FusionLog::Write("FrameGeneration", "Motion",
+                    "Player vehicle in %u scenes, tyre draws captured/unmatched/moving/replayed, rigid %u/%u/%u/%u (spin stabilized %u), skinned %u/%u/%u/%u (previous palette %u)",
+                    playerScenes, playerRigid.captured, playerRigid.unmatched, playerRigid.moving, playerRigid.replayed, playerRigid.adjusted,
+                    playerSkinned.captured, playerSkinned.unmatched, playerSkinned.moving, playerSkinned.replayed, playerSkinned.adjusted);
                 *this = {};
             }
+            playerSeen = false;
             tracing = true;
             ++frames;
         }
@@ -1025,6 +1049,7 @@ public:
     {
         void* entity;
         bool vehicle;
+        bool playerVehicle;
         EntityRecord* current = nullptr;
         const EntityRecord* previous = nullptr;
 
@@ -1100,10 +1125,21 @@ public:
         SAFE_RELEASE(SceneDepthSurface);
     }
 
-    static void OnEntityBegin(void* entity, bool vehicle)
+    static void OnEntityBegin(void* entity, CTemporalDC::Type marker)
     {
         if (bCapturing || bCapturingPlayerShadow)
-            EntityStack.push_back({entity, vehicle || (!EntityStack.empty() && EntityStack.back().vehicle)});
+        {
+            const bool vehicle = marker != CTemporalDC::Type::EntityBegin;
+            const bool playerVehicle = marker == CTemporalDC::Type::PlayerVehicleBegin;
+            if (playerVehicle && TireStats.tracing && !TireStats.playerSeen)
+            {
+                ++TireStats.playerScenes;
+                TireStats.playerSeen = true;
+            }
+            const auto* parent = EntityStack.empty() ? nullptr : &EntityStack.back();
+            EntityStack.push_back({entity, vehicle || (parent && parent->vehicle),
+                playerVehicle || (!vehicle && parent && parent->playerVehicle)});
+        }
     }
 
     static void OnEntityEnd(void* entity)
@@ -1266,7 +1302,7 @@ public:
     // before reading c64, which doubles as the start of the bone palette.
     enum class WheelRead { Ready, Hidden, Failed };
     static WheelRead ReadWheel(IDirect3DDevice9* device, DrawRecord& draw, const DeclInfo& layout,
-        GtaIV::MotionPath& path)
+        GtaIV::MotionPath& path, bool& skinnedTire)
     {
         IDirect3DVertexShader9* shader = nullptr;
         if (FAILED(device->GetVertexShader(&shader)) || !shader)
@@ -1277,7 +1313,8 @@ public:
         if (path == GtaIV::MotionPath::MissingIndices) return WheelRead::Failed;
         if (TireStats.tracing)
         {
-            TireStats.skinned += GtaIV::SkinnedTireShader(id);
+            skinnedTire = GtaIV::SkinnedTireShader(id);
+            TireStats.skinned += skinnedTire;
             TireStats.layoutOverrides += layout.Skinned &&
                 path != GtaIV::VehicleMotionPath(0, layout.Skinned, layout.HasWeights);
         }
@@ -1327,8 +1364,9 @@ public:
             SUCCEEDED(device->GetStreamSource(slot, &positionBuffer, &positionOffset, &positionStride)) && positionBuffer &&
             SUCCEEDED(device->GetVertexShaderConstantF(0, draw.World, 4));
         auto path = declInfo.Skinned ? GtaIV::MotionPath::Weighted : GtaIV::MotionPath::Rigid;
+        bool skinnedTire = false;
         const auto wheel = readable && bCapturing && scope.vehicle ?
-            ReadWheel(device, draw, declInfo, path) : WheelRead::Ready;
+            ReadWheel(device, draw, declInfo, path, skinnedTire) : WheelRead::Ready;
         const bool skinned = path == GtaIV::MotionPath::Weighted || path == GtaIV::MotionPath::SingleBone;
         if (!readable || wheel != WheelRead::Ready || (skinned && !ReadBonePalette(device, draw.Bones)))
         {
@@ -1381,6 +1419,14 @@ public:
             });
         const bool wheelMoved = previous && draw.Wheel >= 0 && WheelsCurrent[draw.Wheel].Changed(WheelsPrevious[previous->Wheel]);
         const bool moved = worldMoved || poseMoved || wheelMoved;
+        const bool playerTire = scope.playerVehicle && TireStats.tracing && (draw.Wheel >= 0 || skinnedTire);
+        if (playerTire)
+        {
+            auto& counts = skinnedTire ? TireStats.playerSkinned : TireStats.playerRigid;
+            ++counts.captured;
+            counts.unmatched += !previous;
+            counts.moving += moved;
+        }
         if (!moved && !shadow)
         {
             decl->Release();
@@ -1401,6 +1447,7 @@ public:
         capture.StreamCount = declInfo.Streams;
         capture.Skinned = skinned;
         capture.SingleBone = draw.Stream.singleBone;
+        capture.PlayerTire = playerTire;
         capture.Bones = draw.Bones;
         std::memcpy(capture.World, draw.World, sizeof(capture.World));
 
@@ -1917,6 +1964,11 @@ public:
                     {
                         ++TireStats.replayed;
                         TireStats.stabilized += stabilized;
+                        if (capture.PlayerTire)
+                        {
+                            ++TireStats.playerRigid.replayed;
+                            TireStats.playerRigid.adjusted += stabilized;
+                        }
                     }
                     static bool reported = false;
                     if (stabilized && !reported)
@@ -1957,7 +2009,14 @@ public:
             else if (!boundGeometry.BindShader(device, VelocityRigidVS)) continue;
 
             if (capture.Draw(device) && (capture.PrevBones < 0 || (previousReady && capture.BoneRow >= 0)))
+            {
                 ++drawn;
+                if (capture.PlayerTire)
+                {
+                    ++TireStats.playerSkinned.replayed;
+                    TireStats.playerSkinned.adjusted += capture.PrevBones >= 0;
+                }
+            }
         }
 
         if (Captures.previousPose) device->SetTexture(D3DVERTEXTEXTURESAMPLER0, nullptr);
@@ -3075,7 +3134,11 @@ public:
             {
                 bBuildingSceneList = IsCameraScene();
                 if (bBuildingSceneList)
+                {
+                    BuildingPlayerCar = TracePlayerTires.load(std::memory_order_relaxed) && CPlayer::findPlayerCar ?
+                        CPlayer::findPlayerCar() : 0;
                     Append(CTemporalDC::Type::SceneBegin);
+                }
             };
 
             CRenderPhaseDeferredLighting_SceneToGBuffer::OnAfterBuildRenderList() += []()
