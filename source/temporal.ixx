@@ -1146,12 +1146,12 @@ public:
         if (!VelocityWheelVS || (id == 2762 && FAILED(device->GetVertexShaderConstantB(9, &deform, 1))) ||
             FAILED(device->GetVertexShaderConstantF(64, pose.data, deform ? 6 : 4)) ||
             FAILED(device->GetVertexShaderConstantF(8, pose.data + 24, 4))) return false;
-        pose.data[40] = TemporalAA::CurrentCamera.JitterNdc[0];
-        pose.data[41] = TemporalAA::CurrentCamera.JitterNdc[1];
-        pose.data[42] = deform ? 1.f : 0.f;
+        const auto& jitter = TemporalAA::CurrentCamera.JitterNdc;
+        pose.FinishCapture(jitter[0], jitter[1], deform != FALSE);
         if (!pose.Valid()) return false;
-        draw.Wheel = static_cast<int32_t>(WheelsCurrent.size());
-        WheelsCurrent.push_back(pose);
+        if (WheelsCurrent.empty() || !pose.SameUpload(WheelsCurrent.back()))
+            WheelsCurrent.push_back(pose);
+        draw.Wheel = static_cast<int32_t>(WheelsCurrent.size() - 1);
         return true;
     }
 
@@ -1693,7 +1693,19 @@ public:
 
         const bool previousReady = Captures.previousPose && bSkinnedMotionVectors && UploadPreviousBones(device, sampler);
         size_t drawn = 0;
-        int32_t boundPose = -1;
+        int32_t boundPose = -1, boundWheel = -1, boundPrevWheel = -1;
+        // Only wheel draws write c21..c42. Tyre and rim submeshes can
+        // share either endpoint, even across a rigid or skinned draw.
+        const auto bindWheel = [&](UINT reg, const auto& pool, int32_t index, int32_t& bound)
+        {
+            if (index < 0 || size_t(index) >= pool.size()) return false;
+            if (index == bound) return true;
+            bound = -1;
+            if (FAILED(device->SetVertexShaderConstantF(reg, pool[index].data, GtaIV::WheelPose::Registers)))
+                return false;
+            bound = index;
+            return true;
+        };
         for (auto& capture : Captures.draws)
         {
             if (!capture.BindGeometry(device) || FAILED(device->SetRenderState(D3DRS_CULLMODE, capture.CullMode))) continue;
@@ -1703,8 +1715,8 @@ public:
                 // Both transforms and both WVPs come from the original
                 // draw. Keep the currently bound skinned palette intact.
                 constexpr UINT rows = GtaIV::WheelPose::Registers;
-                if (SUCCEEDED(device->SetVertexShaderConstantF(21, WheelsCurrent[capture.Wheel].data, rows)) &&
-                    SUCCEEDED(device->SetVertexShaderConstantF(21 + rows, WheelsPrevious[capture.PrevWheel].data, rows)) &&
+                if (bindWheel(21, WheelsCurrent, capture.Wheel, boundWheel) &&
+                    bindWheel(21 + rows, WheelsPrevious, capture.PrevWheel, boundPrevWheel) &&
                     SUCCEEDED(device->SetVertexShader(VelocityWheelVS)) && capture.Draw(device)) ++drawn;
                 continue;
             }

@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace GtaIV
 {
@@ -73,6 +74,23 @@ namespace GtaIV
         {
             constexpr float maxHubTravel = 0.6f;
             return distanceSquared >= 0.f && distanceSquared <= maxHubTravel * maxHubTravel;
+        }
+
+        void FinishCapture(float x, float y, bool deformed)
+        {
+            // Both native tire shaders read only XYZ from c64..c67.
+            // Normalize padding before validation and pose comparisons.
+            data[3] = data[7] = data[11] = data[15] = 0.f;
+            data[40] = x;
+            data[41] = y;
+            data[42] = deformed ? 1.f : 0.f;
+        }
+
+        bool SameUpload(const WheelPose& other) const
+        {
+            // Replaying the same wheel also requires its exact clip matrix
+            // and raster offset, even though neither implies object motion.
+            return std::memcmp(data, other.data, sizeof(data)) == 0;
         }
 
         bool Valid() const

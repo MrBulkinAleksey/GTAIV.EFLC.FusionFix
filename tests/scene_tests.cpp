@@ -227,6 +227,26 @@ TEST(rigid_tire_motion_tracks_spin_suspension_and_deformation_independently_of_j
     CHECK(!next.Valid());
 }
 
+TEST(wheel_upload_ignores_transform_padding_and_keeps_each_raster_endpoint)
+{
+    GtaIV::WheelPose tire;
+    tire.data[0] = tire.data[5] = tire.data[10] = 1.f;
+    tire.data[12] = -0.75f;
+    tire.FinishCapture(0.f, 0.f, false);
+    auto rim = tire;
+    for (int i : {3,7,11,15}) rim.data[i] = std::numeric_limits<float>::quiet_NaN();
+    rim.FinishCapture(0.f, 0.f, false);
+    CHECK(rim.Valid() && !rim.Changed(tire) && rim.SameUpload(tire));
+    rim.FinishCapture(0.001f, 0.f, false);
+    CHECK(!rim.Changed(tire) && !rim.SameUpload(tire));
+    rim = tire;
+    rim.data[39] = 2.f;
+    CHECK(!rim.Changed(tire) && !rim.SameUpload(tire));
+    rim.data[14] = std::numeric_limits<float>::quiet_NaN();
+    rim.FinishCapture(0.f, 0.f, false);
+    CHECK(!rim.Valid());
+}
+
 TEST(deferred_presentation_has_one_slot_at_frame_end)
 {
     using Outcome = RS::PresentOutcome;
