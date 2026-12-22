@@ -5905,6 +5905,61 @@ TEST(scene_light_cell_keys_track_shape_and_window_emission)
     CHECK(WindowCellKey(pane) != lit);
 }
 
+TEST(scene_light_tree_reduces_the_same_power_and_reach_as_a_full_scan)
+{
+    using DxrReflections::LightTree;
+    namespace F = RS::LightFlags;
+    RS::Light lamps[256]{};
+    uint32_t masks[256][8]{};
+    masks[0][0] = masks[255][0] = 0xffffffffu;
+    masks[0][1] = 0xffffu;
+    masks[255][1] = 0x1ffffu;
+    for (unsigned i = 0; i < 256; ++i)
+    {
+        auto& lamp = lamps[i];
+        lamp.Position[0] = float(i % 11);
+        lamp.Position[1] = float(i % 7);
+        lamp.Position[2] = float(i % 5);
+        lamp.Flags = F::Volume(0.5f,float(i % 3)) | (i % 2 ? F::Spot : 0u);
+        lamp.HalfSpacing = i % 2 ? 0.75f : 0.f;
+        lamp.Color[i % 3] = float(i % 13);
+        lamp.InverseRadius = float(1u + i % 23) / 32.f;
+    }
+    LightTree tree{};
+    for (unsigned count : {64u,65u,127u,255u,256u})
+    {
+        tree.Build(lamps,count,masks);
+        CHECK(tree.dense[0] == 0u && tree.dense[7] == 0x80000000u);
+        bool seen[256]{};
+        for (unsigned i = 0; i < count; ++i)
+        {
+            CHECK(tree.ids[i] < count && !seen[tree.ids[i]]);
+            seen[tree.ids[i]] = true;
+        }
+        for (unsigned level = 1; level <= 64; level *= 2)
+            for (unsigned k = 0; k < level; ++k)
+            {
+                const auto& node = tree.nodes[level + k];
+                float power = 0.f, inverseRadius = 1e20f;
+                for (unsigned j = k * count / level; j < (k + 1) * count / level; ++j)
+                {
+                    const auto& lamp = lamps[tree.ids[j]];
+                    for (float channel : lamp.Color)
+                        power = (std::max)(power,channel * (1.f + F::VolumeGain(lamp.Flags)));
+                    inverseRadius = (std::min)(inverseRadius,lamp.InverseRadius);
+                    CHECK(node.lo[0] <= lamp.Position[0] - lamp.HalfSpacing);
+                    CHECK(node.hi[0] >= lamp.Position[0] + lamp.HalfSpacing);
+                }
+                CHECK(node.power == power && node.inverseRadius == inverseRadius);
+            }
+    }
+    masks[255][1] = 0u;
+    for (auto& lamp : lamps)
+        for (auto& channel : lamp.Color) channel = 0.f;
+    tree.Build(lamps,64,masks);
+    CHECK(tree.dense[7] == 0u && tree.nodes[1].power == 0.f);
+}
+
 TEST(scene_light_grid_tracks_membership_separately_from_radiance)
 {
     using namespace DxrReflections;

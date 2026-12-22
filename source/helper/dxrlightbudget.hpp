@@ -311,6 +311,83 @@ namespace DxrReflections
         }
     };
 
+    // Balanced tree over at most 256 lights. Keep the original indices
+    // intact for history and lens tags. Each leaf holds up to four indices.
+    struct LightTree
+    {
+        struct Node { float lo[3], power, hi[3], inverseRadius; };
+        Node nodes[128]{};
+        uint32_t ids[256]{}, dense[8]{};
+
+        void Build(const RenderScene::Light* lights, uint32_t lightCount, const uint32_t (&masks)[256][8])
+        {
+            for (unsigned i = 0; i < lightCount; ++i) ids[i] = i;
+            const unsigned words = (lightCount + 31u) / 32u;
+            for (auto& mask : dense) mask = 0;
+            for (unsigned i = 0; i < 256; ++i)
+            {
+                unsigned count = 0;
+                for (unsigned word = 0; word < words && count <= 48; ++word)
+                    count += std::popcount(masks[i][word]);
+                if (count > 48) dense[i / 32] |= 1u << (i % 32);
+            }
+            Split(lights,lightCount,1,0,64);
+        }
+
+    private:
+        void Split(const RenderScene::Light* lights, uint32_t lightCount, unsigned node, unsigned leaf, unsigned span)
+        {
+            // Derive boundaries from the same rational fractions as the GPU
+            // even when the light count is not a power of two.
+            const unsigned first = leaf * lightCount / 64;
+            const unsigned end = (leaf + span) * lightCount / 64;
+            auto& box = nodes[node];
+            for (unsigned j = first; j < end; ++j)
+            {
+                const auto& l = lights[ids[j]];
+                const float offset = LightBounds(l).offset;
+                for (unsigned k = 0; k < 3; ++k)
+                {
+                    const float margin = k < 2 ? offset : 0.f;
+                    const float lo = l.Position[k] - margin, hi = l.Position[k] + margin;
+                    box.lo[k] = first == j ? lo : (std::min)(box.lo[k],lo);
+                    box.hi[k] = first == j ? hi : (std::max)(box.hi[k],hi);
+                }
+            }
+            // Only the position bounds choose a split. Evaluate the light
+            // strength and reach once per lamp, then reduce over the children.
+            if (node >= 64)
+            {
+                box.power = 0.f;
+                box.inverseRadius = 1e20f;
+                for (unsigned j = first; j < end; ++j)
+                {
+                    const auto& l = lights[ids[j]];
+                    const float fogBound = 1.f + RenderScene::LightFlags::VolumeGain(l.Flags);
+                    for (float channel : l.Color)
+                        box.power = (std::max)(box.power,channel * fogBound);
+                    box.inverseRadius = (std::min)(box.inverseRadius,std::abs(l.InverseRadius));
+                }
+                return;
+            }
+            unsigned axis = 0;
+            for (unsigned k = 1; k < 3; ++k)
+                if (box.hi[k]-box.lo[k] > box.hi[axis]-box.lo[axis]) axis = k;
+            const unsigned mid = (leaf + span / 2) * lightCount / 64;
+            std::nth_element(ids + first, ids + mid, ids + end, [&](unsigned a, unsigned b) {
+                const float x = lights[a].Position[axis], y = lights[b].Position[axis];
+                return x < y || (x == y && a < b);
+            });
+            Split(lights,lightCount,2 * node,leaf,span / 2);
+            Split(lights,lightCount,2 * node + 1,leaf + span / 2,span / 2);
+            const auto& left = nodes[2 * node];
+            const auto& right = nodes[2 * node + 1];
+            box.power = (std::max)(left.power,right.power);
+            box.inverseRadius = (std::min)(left.inverseRadius,right.inverseRadius);
+        }
+    };
+    static_assert(sizeof(LightTree) == 5152 && RenderScene::MaxLights == 256);
+
     // Copy only unfaded samples. Leave a metre for receiver rotation
     // and depth tolerance, even when the previous camera was farther away.
     inline float LightingReuseDistance(float pressure, float previousPressure, float travelSquared)

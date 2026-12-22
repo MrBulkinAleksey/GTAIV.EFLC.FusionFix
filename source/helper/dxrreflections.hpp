@@ -128,64 +128,6 @@ namespace DxrReflections
     };
     static_assert(sizeof(SceneExtras) == 16);
 
-    // Balanced tree over at most 256 lights. Keep the original indices
-    // intact for history and lens tags. Each leaf holds up to four indices.
-    struct LightTree
-    {
-        struct Node { float lo[3], power, hi[3], inverseRadius; };
-        Node nodes[128]{};
-        uint32_t ids[256]{}, dense[8]{};
-
-        void Build(const Constants& cb)
-        {
-            for (unsigned i = 0; i < cb.lightCount; ++i) ids[i] = i;
-            for (unsigned i = 0; i < 256; ++i)
-            {
-                unsigned count = 0;
-                for (auto mask : cb.masks[i]) count += std::popcount(mask);
-                if (count > 48) dense[i / 32] |= 1u << (i % 32);
-            }
-            Split(cb, 1, 0, 64);
-        }
-
-        void Split(const Constants& cb, unsigned node, unsigned leaf, unsigned span)
-        {
-            // Derive boundaries from the same rational fractions as the GPU
-            // even when the light count is not a power of two.
-            const unsigned first = leaf * cb.lightCount / 64;
-            const unsigned end = (leaf + span) * cb.lightCount / 64;
-            auto& box = nodes[node];
-            box.inverseRadius = 1e20f;
-            for (unsigned j = first; j < end; ++j)
-            {
-                const auto& l = cb.lights[ids[j]];
-                const float fogBound = 1.f + Protocol::LightFlags::VolumeGain(l.Flags);
-                const float offset = LightBounds(l).offset;
-                for (unsigned k = 0; k < 3; ++k)
-                {
-                    const float margin = k < 2 ? offset : 0.f;
-                    const float lo = l.Position[k] - margin, hi = l.Position[k] + margin;
-                    box.lo[k] = first == j ? lo : (std::min)(box.lo[k],lo);
-                    box.hi[k] = first == j ? hi : (std::max)(box.hi[k],hi);
-                    box.power = (std::max)(box.power, l.Color[k]*fogBound);
-                }
-                box.inverseRadius = (std::min)(box.inverseRadius, std::abs(l.InverseRadius));
-            }
-            if (node >= 64) return;
-            unsigned axis = 0;
-            for (unsigned k = 1; k < 3; ++k)
-                if (box.hi[k]-box.lo[k] > box.hi[axis]-box.lo[axis]) axis = k;
-            const unsigned mid = (leaf + span / 2) * cb.lightCount / 64;
-            std::nth_element(ids + first, ids + mid, ids + end, [&](unsigned a, unsigned b) {
-                const float x = cb.lights[a].Position[axis], y = cb.lights[b].Position[axis];
-                return x < y || (x == y && a < b);
-            });
-            Split(cb, 2 * node, leaf, span / 2);
-            Split(cb, 2 * node + 1, leaf + span / 2, span / 2);
-        }
-    };
-    static_assert(sizeof(LightTree) == 5152 && Protocol::MaxLights == 256);
-
     // The direct frame fence covers both allocators. Submit only after the
     // SDK accepts the recording so discarded frames never publish fog work.
     template <UINT FrameSlots>
@@ -1168,7 +1110,7 @@ namespace DxrReflections
                 if (useTree)
                 {
                     LightTree tree{};
-                    tree.Build(cb);
+                    tree.Build(cb.lights,cb.lightCount,cb.masks);
                     shadowMasks.Build(cb.lights, cb.lightCount, tree.ids, shadowCells);
                     std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + TreeOffset, &tree, sizeof(tree));
                 }
