@@ -66,6 +66,22 @@ namespace
     constexpr auto KeepAll = [](uint64_t) { return true; };
 }
 
+TEST(scene_metadata_reuses_only_the_current_descriptor_transform_comparison)
+{
+    using DxrScene::InstanceMeta;
+    const InstanceMeta old{};
+    CHECK(!old.Changed(old,false));
+    CHECK(old.Changed(old,true));
+    for (size_t byte = 0; byte < sizeof(old); ++byte)
+    {
+        InstanceMeta row{};
+        reinterpret_cast<unsigned char*>(&row)[byte] = 1;
+        const bool inMatrix = byte >= DxrScene::MetaCurrent && byte < DxrScene::MetaHistoryOwner;
+        CHECK(row.Changed(old,inMatrix));
+        CHECK(row.Changed(old,false) == !inMatrix);
+    }
+}
+
 TEST(scene_metadata_updates_distinguish_changed_and_bridged_rows)
 {
     for (bool sparse : {false,true})

@@ -65,46 +65,6 @@ namespace DxrScene
     constexpr uint32_t CameraMask = 0x20u;
     using LogFunction = void (*)(const char*, ...);
 
-    struct InstanceMeta
-    {
-        uint32_t triangleOffset; // word offset of packed normals
-        uint32_t albedoAndFlags; // low 24 bits: 0xBBGGRR average tint, high 8 bits: Protocol::InstanceFlags
-        uint32_t diffuseTexSlot; // 1-based slot in textureData table, 0 = none
-        uint32_t meshSlot;       // mesh hash, packed PBR, coating or pane optics, or emissive multiplier bits
-        uint32_t uvOffset, colorOffset, tangentOffset, materialSlots;
-        float previous[3][4];
-        uint32_t motionKind, normalOffset, blockerInfo, extraFlags; // bit 0 static building, remaining bits index opaque faces
-        uint32_t surface, layers, tint, damage;
-        float current[3][4]; // deferred hit material frame
-        uint32_t historyOwner, poseDeltaOffset; // high bit tags a rigid detail page, never a pose address
-    };
-    static_assert(sizeof(InstanceMeta) == MetaStride);
-    static_assert(offsetof(InstanceMeta, triangleOffset) == MetaTriangleOffset);
-    static_assert(offsetof(InstanceMeta, albedoAndFlags) == MetaAlbedoAndFlags);
-    static_assert(offsetof(InstanceMeta, diffuseTexSlot) == MetaDiffuseTexSlot);
-    static_assert(offsetof(InstanceMeta, meshSlot) == MetaMeshSlot);
-    // ConfirmReceiver and ResolveMaterial read the header with one Load4.
-    static_assert(MetaTriangleOffset == 0 && MetaAlbedoAndFlags == 4 &&
-                  MetaDiffuseTexSlot == 8 && MetaMeshSlot == 12);
-    static_assert(offsetof(InstanceMeta, uvOffset) == MetaUvOffset);
-    static_assert(offsetof(InstanceMeta, colorOffset) == MetaColorOffset);
-    static_assert(offsetof(InstanceMeta, tangentOffset) == MetaTangentOffset);
-    static_assert(offsetof(InstanceMeta, materialSlots) == MetaMaterialSlots);
-    static_assert(offsetof(InstanceMeta, previous) == MetaPrevious);
-    static_assert(offsetof(InstanceMeta, motionKind) == MetaMotionKind);
-    static_assert(offsetof(InstanceMeta, normalOffset) == MetaNormalOffset);
-    static_assert(offsetof(InstanceMeta, blockerInfo) == MetaBlockerInfo);
-    static_assert(offsetof(InstanceMeta, extraFlags) == MetaExtraFlags);
-    static_assert(MetaMasonry == Protocol::InstanceFlags::Masonry);
-    static_assert(MetaPavement == Protocol::InstanceFlags::Pavement);
-    static_assert(offsetof(InstanceMeta, surface) == MetaSurface);
-    static_assert(offsetof(InstanceMeta, layers) == MetaLayers);
-    static_assert(offsetof(InstanceMeta, tint) == MetaTint);
-    static_assert(offsetof(InstanceMeta, damage) == MetaDamage);
-    static_assert(offsetof(InstanceMeta, current) == MetaCurrent);
-    static_assert(offsetof(InstanceMeta, historyOwner) == MetaHistoryOwner);
-    static_assert(offsetof(InstanceMeta, poseDeltaOffset) == MetaPoseDeltaOffset);
-
 #if defined(D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_BYTE_ALIGNMENT) && D3D12_SDK_VERSION >= 619
     inline bool SupportsOpacityMaps(ID3D12Device* device)
     {
@@ -3653,13 +3613,19 @@ namespace DxrScene
                 // but upload only changed descriptors. An exposed slot may
                 // contain padding in an older rotating buffer.
                 const bool exposed = placed >= placedInstances;
-                const bool different = exposed || replaced || std::memcmp(&previousDescs[placed],&desc,sizeof(desc));
+                constexpr size_t matrixBytes = sizeof(desc.Transform);
+                static_assert(matrixBytes == 48 && sizeof(desc) == matrixBytes + 16);
+                const bool transformChanged = exposed ||
+                    std::memcmp(previousDescs[placed].Transform,desc.Transform,matrixBytes) != 0;
+                const bool tailChanged = exposed ||
+                    std::memcmp(reinterpret_cast<const uint8_t*>(&previousDescs[placed])+matrixBytes,
+                        reinterpret_cast<const uint8_t*>(&desc)+matrixBytes,sizeof(desc)-matrixBytes) != 0;
+                const bool different = replaced || transformChanged || tailChanged;
                 if (different)
                 {
                     previousMeshes[placed] = instance.Id;
                     blockRevision[placed / DescsPerBlock] = revision;
-                    if (exposed || std::memcmp(reinterpret_cast<const uint8_t*>(&previousDescs[placed])+48,
-                        reinterpret_cast<const uint8_t*>(&desc)+48,16))
+                    if (tailChanged)
                         tailRevision[placed / DescsPerBlock] = revision;
                 }
                 // Even on a resize, compare overlapping descriptors for
@@ -3818,7 +3784,6 @@ namespace DxrScene
                 // Emission flags and draw indices reuse both halves of MaterialSlots.
                 meta.materialSlots = emissive ? instance.MaterialSlots :
                     Protocol::FilterTexturePair(instance.MaterialSlots,resident);
-                std::memcpy(meta.current, instance.Transform, sizeof(meta.current));
                 meta.surface = instance.Surface;
                 if (!bottom.cutout && !bottom.emissive && (meta.surface & Protocol::SurfaceFlags::LodTransition))
                     meta.surface |= Protocol::SurfaceFlags::Opaque;
@@ -3878,14 +3843,18 @@ namespace DxrScene
                     if (j < lastTransforms.size() && matches(j))
                     {
                         const auto& previous = lastTransforms[j].Transform;
-                        meta.motionKind = InstanceMotionKind(meta.current,previous,meta.poseDeltaOffset);
+                        meta.motionKind = InstanceMotionKind(instance.Transform,previous,meta.poseDeltaOffset);
                         if (meta.motionKind == MotionReproject)
                             std::memcpy(meta.previous,previous,sizeof(meta.previous));
                     }
                 }
-                const bool rowChanged = placed >= known || std::memcmp(&meta,&residentMeta[placed],sizeof(meta)) != 0;
+                // A slot exposed after a shrink can still have valid metadata
+                // even though its previous descriptor is gone or masked.
+                const bool rowChanged = placed >= known || meta.Changed(residentMeta[placed],exposed ?
+                    std::memcmp(residentMeta[placed].current,instance.Transform,matrixBytes) != 0 : transformChanged);
                 if (rowChanged)
                 {
+                    std::memcpy(meta.current,instance.Transform,matrixBytes);
                     residentMeta[placed] = meta;
                     updates.Mark(placed,sparse);
                 }

@@ -8,6 +8,7 @@
 #include <type_traits>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -188,6 +189,56 @@ namespace DxrScene
             if (count) copy(first,count);
         }
     };
+
+    struct InstanceMeta
+    {
+        uint32_t triangleOffset; // word offset of packed normals
+        uint32_t albedoAndFlags; // low 24 bits: 0xBBGGRR average tint, high 8 bits: Protocol::InstanceFlags
+        uint32_t diffuseTexSlot; // 1-based slot in textureData table, 0 = none
+        uint32_t meshSlot;       // mesh hash, packed PBR, coating or pane optics, or emissive multiplier bits
+        uint32_t uvOffset, colorOffset, tangentOffset, materialSlots;
+        float previous[3][4];
+        uint32_t motionKind, normalOffset, blockerInfo, extraFlags; // bit 0 static building, remaining bits index opaque faces
+        uint32_t surface, layers, tint, damage;
+        float current[3][4]; // deferred hit material frame
+        uint32_t historyOwner, poseDeltaOffset; // high bit tags a rigid detail page, never a pose address
+
+        // A live TLAS slot and its metadata always carry identical current
+        // transforms. Compare the remaining fields, including previous motion.
+        bool Changed(const InstanceMeta& old, bool transformChanged) const
+        {
+            return transformChanged || historyOwner != old.historyOwner || poseDeltaOffset != old.poseDeltaOffset ||
+                std::memcmp(this,&old,MetaCurrent) != 0;
+        }
+    };
+    static_assert(sizeof(InstanceMeta) == MetaStride);
+    static_assert(offsetof(InstanceMeta, triangleOffset) == MetaTriangleOffset);
+    static_assert(offsetof(InstanceMeta, albedoAndFlags) == MetaAlbedoAndFlags);
+    static_assert(offsetof(InstanceMeta, diffuseTexSlot) == MetaDiffuseTexSlot);
+    static_assert(offsetof(InstanceMeta, meshSlot) == MetaMeshSlot);
+    // ConfirmReceiver and ResolveMaterial read the header with one Load4.
+    static_assert(MetaTriangleOffset == 0 && MetaAlbedoAndFlags == 4 &&
+                  MetaDiffuseTexSlot == 8 && MetaMeshSlot == 12);
+    static_assert(offsetof(InstanceMeta, uvOffset) == MetaUvOffset);
+    static_assert(offsetof(InstanceMeta, colorOffset) == MetaColorOffset);
+    static_assert(offsetof(InstanceMeta, tangentOffset) == MetaTangentOffset);
+    static_assert(offsetof(InstanceMeta, materialSlots) == MetaMaterialSlots);
+    static_assert(offsetof(InstanceMeta, previous) == MetaPrevious);
+    static_assert(offsetof(InstanceMeta, motionKind) == MetaMotionKind);
+    static_assert(offsetof(InstanceMeta, normalOffset) == MetaNormalOffset);
+    static_assert(offsetof(InstanceMeta, blockerInfo) == MetaBlockerInfo);
+    static_assert(offsetof(InstanceMeta, extraFlags) == MetaExtraFlags);
+    static_assert(MetaMasonry == RenderScene::InstanceFlags::Masonry);
+    static_assert(MetaPavement == RenderScene::InstanceFlags::Pavement);
+    static_assert(offsetof(InstanceMeta, surface) == MetaSurface);
+    static_assert(offsetof(InstanceMeta, layers) == MetaLayers);
+    static_assert(offsetof(InstanceMeta, tint) == MetaTint);
+    static_assert(offsetof(InstanceMeta, damage) == MetaDamage);
+    static_assert(offsetof(InstanceMeta, historyOwner) == MetaHistoryOwner);
+    static_assert(offsetof(InstanceMeta, poseDeltaOffset) == MetaPoseDeltaOffset);
+    static_assert(offsetof(InstanceMeta,current) == MetaCurrent);
+    static_assert(offsetof(InstanceMeta,historyOwner) == MetaCurrent + sizeof(InstanceMeta::current));
+    static_assert(offsetof(InstanceMeta,poseDeltaOffset) + sizeof(uint32_t) == MetaStride);
 
     // Unlike texture headers, metadata spans are filled from a complete
     // CPU mirror. Bridge small holes and keep the largest remaining gaps
