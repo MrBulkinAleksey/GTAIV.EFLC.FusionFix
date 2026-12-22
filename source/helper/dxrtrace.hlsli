@@ -874,6 +874,24 @@ void Trace(uint3 id : SV_DispatchThreadID)
 groupshared ReflectionJob reflectionJobs[64];
 groupshared uint materialCounts, materialOrder[64];
 
+// Both 8x8 shading passes use this queue independently. The caller
+// clears materialCounts and synchronizes before entering the function.
+uint MaterialRank(uint bin, bool active, out uint count)
+{
+    // At most 64 lanes contribute, so byte counters never carry. One
+    // reservation per wave works on both wave32 and wave64.
+    uint vote = active ? (1u << (bin * 8u)) : 0u;
+    uint votes = WaveActiveSum(vote);
+    uint base = 0u;
+    if (WaveIsFirstLane()) InterlockedAdd(materialCounts,votes,base);
+    uint rank = ((WaveReadLaneFirst(base) + WavePrefixSum(vote)) >> (bin*8u)) & 255u;
+    GroupMemoryBarrierWithGroupSync();
+    uint4 counts = (uint4(materialCounts,materialCounts,materialCounts,materialCounts) >> uint4(0,8,16,24)) & 255u;
+    uint first = (bin > 0u ? counts.x : 0u) + (bin > 1u ? counts.y : 0u) + (bin > 2u ? counts.z : 0u);
+    count = counts.x+counts.y+counts.z+counts.w;
+    return first+rank;
+}
+
 [numthreads(8,8,1)]
 void TraceSorted(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
@@ -890,20 +908,12 @@ void TraceSorted(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     }
     // Park the payload before the prefix sum. Only the lane index moves.
     if (active) reflectionJobs[lane] = job;
-    // At most 64 lanes contribute, so byte counters never carry. One
-    // reservation per wave works on both wave32 and wave64.
-    uint vote = active ? (1u << (bin * 8u)) : 0u;
-    uint votes = WaveActiveSum(vote);
-    uint base = 0u;
-    if (WaveIsFirstLane()) InterlockedAdd(materialCounts,votes,base);
-    rank = ((WaveReadLaneFirst(base) + WavePrefixSum(vote)) >> (bin*8u)) & 255u;
-    GroupMemoryBarrierWithGroupSync();
-    uint4 counts = (uint4(materialCounts,materialCounts,materialCounts,materialCounts) >> uint4(0,8,16,24)) & 255u;
-    uint first = (bin > 0u ? counts.x : 0u) + (bin > 1u ? counts.y : 0u) + (bin > 2u ? counts.z : 0u);
-    if (active) materialOrder[first+rank] = lane;
+    uint count;
+    rank = MaterialRank(bin,active,count);
+    if (active) materialOrder[rank] = lane;
     // Only the shared order and job payload cross lanes. UAV writes to
     // inactive pixels are disjoint from every FinishReflection destination.
     GroupMemoryBarrierWithGroupSync();
-    if (lane < counts.x+counts.y+counts.z+counts.w)
+    if (lane < count)
         FinishReflection(reflectionJobs[materialOrder[lane]]);
 }

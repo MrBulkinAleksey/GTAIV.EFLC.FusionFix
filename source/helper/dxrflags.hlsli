@@ -549,6 +549,15 @@ DXR_SHARED bool InactiveDiffuseHit(DXR_UINT tag)
     return (tag & (ReusedDiffuseTag | InvalidDiffuseTag | NoLightingReceiverTag)) != 0u;
 }
 
+// The local-position bit covers posed and rigid movers plus static
+// materials needing object coordinates. It costs no extra metadata load.
+DXR_SHARED DXR_UINT DiffuseShadeBin(DXR_UINT tag)
+{
+    if (!tag || InactiveDiffuseHit(tag)) return 0u;
+    if (tag == ScreenDiffuseTag) return 1u;
+    return (tag & DiffuseLocalPosition) ? 3u : 2u;
+}
+
 DXR_SHARED DXR_UINT GiReservoirTag(DXR_UINT normalOct, DXR_UINT age, DXR_UINT samples)
 {
     return (normalOct & GiNormalMask) | ((age & 15u) << 20u) | (samples << GiCountShift);

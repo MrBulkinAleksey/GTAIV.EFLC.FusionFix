@@ -4506,6 +4506,25 @@ TEST(scene_blas_prebuild_cache_requires_exact_counts_and_flags_even_on_collision
     CHECK(sizes.Get(3,3,0,1,query).update == 7);
 }
 
+TEST(scene_gi_shading_queue_preserves_owner_and_tag_on_partial_tiles)
+{
+    using namespace DxrReflections;
+    CHECK(DiffuseShadeBin(0u) == 0u);
+    CHECK(DiffuseShadeBin(NoLightingReceiverTag) == 0u);
+    CHECK(DiffuseShadeBin(InvalidDiffuseTag) == 0u);
+    CHECK(DiffuseShadeBin(ReusedDiffuseTag) == 0u);
+    CHECK(DiffuseShadeBin(ScreenDiffuseTag) == 1u);
+    CHECK(DiffuseShadeBin(DiffuseHitTag(0,true,false)) == 2u);
+    const auto tag = DiffuseHitTag(65534,true,true);
+    CHECK(DiffuseShadeBin(tag) == 3u);
+    for (uint32_t lane = 0; lane < 64; ++lane)
+    {
+        const auto job = (lane << GiCountShift) | tag;
+        CHECK((job >> GiCountShift) == lane);
+        CHECK((job & 0xffffffu) == tag);
+    }
+}
+
 TEST(scene_blas_scratch_reuses_only_after_wrap_and_resets_on_growth)
 {
     DxrScene::BlasScratch scratch;

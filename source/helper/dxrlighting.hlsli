@@ -11,12 +11,12 @@ struct LightingReceiver
     uint tag;
 };
 
-bool LoadLightingReceiver(uint2 cell, out LightingReceiver r)
+bool LoadLightingReceiver(uint2 cell, uint tag, out LightingReceiver r)
 {
     r = (LightingReceiver)0;
     if (giMode)
     {
-        r.tag = giReservoirs[cell * uint2(4,2) + uint2(3,0)];
+        r.tag = tag;
         // Empty, rejected and reused cells have no prepared geometry.
         if (InactiveDiffuseHit(r.tag)) return false;
     }
@@ -46,6 +46,12 @@ bool LoadLightingReceiver(uint2 cell, out LightingReceiver r)
     return r.fade > 0.0;
 }
 
+uint LightingHitTag(uint2 cell)
+{
+    [branch] if (giMode) return giReservoirs[cell * uint2(4,2) + uint2(3,0)];
+    return 0u;
+}
+
 RWStructuredBuffer<SunLighting> sunLighting : register(u39);
 RWStructuredBuffer<LocalLighting> localLighting : register(u40);
 RWStructuredBuffer<StorefrontEmission> storefrontEmission : register(u41);
@@ -71,7 +77,7 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
     const uint2 slot = uint2(id.x * 2u,id.y);
     ResetShadowKeys(slot);
     LightingReceiver r;
-    if (!LoadLightingReceiver(id.xy,r)) return;
+    if (!LoadLightingReceiver(id.xy,LightingHitTag(id.xy),r)) return;
     const uint2 pixel = r.pixel;
     const float3 relativePos = r.relative, n = r.n, origin = EyePosition() + r.relativeOrigin;
     const float distanceToEye = r.distanceToEye;
@@ -130,7 +136,7 @@ void TraceLocalShadows(uint3 id : SV_DispatchThreadID)
     if (!(passOptions.w & SunShadowPass)) ResetShadowKeys(slot);
     if (flags & FlagReservoirs) reservoirs[slot] = 0u;
     LightingReceiver r;
-    if (!LoadLightingReceiver(id.xy,r)) return;
+    if (!LoadLightingReceiver(id.xy,LightingHitTag(id.xy),r)) return;
 
     // The sun pass has already advanced the disk sampler and updated its
     // part of the shared high word, including on the first frame of a cut.
@@ -332,12 +338,38 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
 }
 
 [numthreads(8, 8, 1)]
-void ShadeLighting(uint3 id : SV_DispatchThreadID)
+void ShadeLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
-    if (any(id.xy * 2u >= renderSize)) return;
+    uint tag = 0u;
+#ifdef DEFERRED_DIFFUSE
+    // Keep miss and inactive lanes together. Move the tag with its owner
+    // before any lane can overwrite its hit with a completed GI reservoir.
+    // The high byte is free until resampling. Edge lanes join all barriers.
+    if (!(disabledOptimizations & DisableSort) && giMode)
+    {
+        if (!lane) materialCounts = 0u;
+        const bool valid = all(id.xy * 2u < renderSize);
+        [branch] if (valid) tag = LightingHitTag(id.xy);
+        GroupMemoryBarrierWithGroupSync();
+        uint count;
+        const uint rank = MaterialRank(DiffuseShadeBin(tag),valid,count);
+        if (valid) materialOrder[rank] = (lane << GiCountShift) | tag;
+        GroupMemoryBarrierWithGroupSync();
+        if (lane >= count) return;
+        const uint job = materialOrder[lane];
+        const uint owner = job >> GiCountShift;
+        id.xy = (id.xy & ~7u) + uint2(owner & 7u, owner >> 3u);
+        tag = job & 0x00ffffffu;
+    }
+    else
+#endif
+    {
+        if (any(id.xy * 2u >= renderSize)) return;
+        tag = LightingHitTag(id.xy);
+    }
     const bool eager = (disabledOptimizations & DisableLightingStores) != 0u;
     LightingReceiver r;
-    if (!LoadLightingReceiver(id.xy,r))
+    if (!LoadLightingReceiver(id.xy,tag,r))
     {
         if (r.tag == ReusedDiffuseTag) return;
         // Resolve tests LightSurface first. Future history reads validate
