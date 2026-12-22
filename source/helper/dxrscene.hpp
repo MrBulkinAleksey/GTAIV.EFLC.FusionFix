@@ -562,17 +562,8 @@ namespace DxrScene
                 std::memcpy(gridXY,origin,sizeof(gridXY));
                 std::fill_n(geometryCells,256,0u);
                 for (const auto& box : footprints)
-                {
-                    int lo[2], hi[2];
-                    for (int a=0; a<2; ++a)
-                    {
-                        lo[a] = int(std::clamp(std::floor((box.lo[a]-origin[a]-12.f)/24.f),0.f,16.f));
-                        hi[a] = int(std::clamp(std::floor((box.hi[a]-origin[a]+12.f)/24.f),-1.f,15.f));
-                    }
-                    for (int y=lo[1];y<=hi[1];++y)
-                        for (int x=lo[0];x<=hi[0];++x)
-                            geometryCells[y*16+x] += box.key;
-                }
+                    DxrReflections::AddCasterCells(geometryCells,box.lo[0]-origin[0],box.lo[1]-origin[1],
+                        box.hi[0]-origin[0],box.hi[1]-origin[1],box.key);
                 gridCached = true;
             }
             std::memcpy(keys,geometryCells,sizeof(keys));
@@ -587,8 +578,9 @@ namespace DxrScene
                 const auto& inst = lastTransforms[index];
                 if (inst.ResidencyOnly()) continue;
                 const float x = inst.Transform[0][3], y = inst.Transform[1][3];
-                const float u = (x - origin[0]) / 24.f, v = (y - origin[1]) / 24.f;
-                const bool nearby = u > -1 && v > -1 && u < 17 && v < 17;
+                const float u = x - origin[0], v = y - origin[1];
+                constexpr float reach = DxrReflections::DiffuseHistoryReach;
+                const bool nearby = u >= -reach && v >= -reach && u < 384.f+reach && v < 384.f+reach;
                 if (!nearby && !(local && trackBounds)) continue;
                 const uint32_t hash = DxrReflections::MovingCasterKey(inst);
                 if (local && trackBounds)
@@ -603,13 +595,11 @@ namespace DxrScene
                     if (box.valid)
                         local->AddCaster(box.lo[0]-origin[0],box.lo[1]-origin[1],
                             box.hi[0]-origin[0],box.hi[1]-origin[1],hash,refit);
-                    else local->AddCaster(x-origin[0],y-origin[1],x-origin[0],y-origin[1],hash,refit);
+                    else local->AddCaster(u,v,u,v,hash,refit);
                 }
-                else if (local) local->Add(x-origin[0],y-origin[1],hash);
+                else if (local) local->Add(u,v,hash);
                 if (!nearby) continue;
-                for (int j = std::max(0, int(std::floor(v - 0.5f))); j <= std::min(15, int(v + 0.5f)); ++j)
-                    for (int i = std::max(0, int(std::floor(u - 0.5f))); i <= std::min(15, int(u + 0.5f)); ++i)
-                        keys[j * 16 + i] += hash;
+                DxrReflections::AddCasterCells(keys,u,v,u,v,hash);
             }
         }
 

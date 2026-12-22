@@ -7299,6 +7299,27 @@ TEST(scene_lighting_epoch_tracks_active_reflection_hemisphere_and_sun_terms)
     CHECK(epoch() != ggx);
 }
 
+TEST(scene_geometry_history_covers_the_last_metres_of_diffuse_rays)
+{
+    using namespace DxrReflections;
+    uint32_t keys[256]{};
+    // A receiver just left of x=24 can hit the far side of the old
+    // 12 m padding, including the bias of a ray starting along the normal.
+    AddCasterCells(keys,40.0625f,18.f,45.f,19.f,1u);
+    CHECK(keys[0] == 1u && keys[1] == 1u && keys[2] == 1u && keys[3] == 0u);
+    AddCasterCells(keys,40.25f,18.f,40.25f,18.f,2u);
+    CHECK(keys[0] == 1u && keys[1] == 3u && keys[2] == 3u);
+    // Include casters beyond either grid edge only while within reach.
+    AddCasterCells(keys,-16.f,0.f,-16.f,0.f,4u);
+    AddCasterCells(keys,400.f,383.f,400.f,383.f,8u);
+    CHECK(keys[0] == 5u && keys[255] == 8u);
+    AddCasterCells(keys,-20.f,0.f,-17.f,1.f,16u);
+    AddCasterCells(keys,401.f,380.f,410.f,384.f,32u);
+    CHECK(keys[0] == 5u && keys[255] == 8u);
+    AddCasterCells(keys,-1e20f,-1e20f,1e20f,1e20f,64u);
+    for (auto key : keys) CHECK(key >= 64u && key < 80u);
+}
+
 TEST(scene_lighting_keys_distinguish_half_turns_and_preserve_motion_quantization)
 {
     using namespace DxrReflections;
