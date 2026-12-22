@@ -542,22 +542,33 @@ namespace RenderScene
         }
 
         template<class Read>
-        bool DrawAt(const std::array<uint32_t, Capacity>& draws, size_t count, double fraction, Read&& read, double& draw)
+        bool DrawAt(const std::array<uint32_t, Capacity>& draws, size_t count, double fraction, Read&& read, double& draw,
+            size_t origin = 0)
         {
-            if (!ValidCount(count) || !(fraction >= 0.0 && fraction <= 1.0)) return false;
-            size_t lo = 0, hi = count - 1;
-            if (!Fetch(hi, read) || !Fetch(lo, read) || times[hi] <= times[lo]) return false;
-            const double aim = fraction * static_cast<double>(times[hi] - times[lo]);
+            if (!ValidCount(count) || origin >= count - 1 || !(fraction >= 0.0 && fraction <= 1.0)) return false;
+            size_t lo = origin, hi = count - 1;
+            if (!Fetch(hi, read) || !Fetch(0, read) || times[hi] <= times[0]) return false;
+            // Immediate interpolation can finish well after recording starts.
+            // Delay by a fraction of the full period from that flip. Bound
+            // the search to draws still reachable after the generated image.
+            if (origin && (!Fetch(origin, read) || times[origin] < times[0] || times[origin] > times[hi] ||
+                draws[origin] < draws[0] || draws[origin] > draws[hi])) return false;
+            const double aim = fraction * static_cast<double>(times[hi] - times[0]);
+            if (origin && aim > static_cast<double>(times[hi] - times[origin]))
+            {
+                draw = draws[hi];
+                return true;
+            }
             while (hi - lo > 1)
             {
                 const size_t mid = (lo + hi) / 2;
                 if (!Fetch(mid, read) || times[mid] < times[lo] || times[mid] > times[hi] ||
                     draws[mid] < draws[lo] || draws[mid] > draws[hi]) return false;
                 // The first timestamp at the aim wins, including ties.
-                if (static_cast<double>(times[mid] - times[0]) < aim) lo = mid;
+                if (static_cast<double>(times[mid] - times[origin]) < aim) lo = mid;
                 else hi = mid;
             }
-            const double start = static_cast<double>(times[lo] - times[0]);
+            const double start = static_cast<double>(times[lo] - times[origin]);
             const double span = static_cast<double>(times[hi] - times[lo]);
             const double part = span > 0.0 ? (aim - start) / span : 0.0;
             // Both sides of a draw-free exchange have the same count N.

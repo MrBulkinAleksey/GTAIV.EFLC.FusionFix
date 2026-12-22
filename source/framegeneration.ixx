@@ -316,6 +316,7 @@ namespace
         std::array<uint32_t, MaxCheckpoints> draws{};
         RenderScene::FrameTimeline<MaxCheckpoints> timeline;
         size_t count = 0;
+        size_t gamePresent = 0;                    // immediate generated flip, zero if unobserved
         size_t evaluate = 0;                       // index of the pre-Evaluate stamp, zero is the frame start
         bool evaluated = false;
         bool presentAfterEvaluate = false;
@@ -327,11 +328,6 @@ namespace
         uint32_t presentedDraw = 0;
         double gapTargetMs = 0.0;
         bool issued = false;                        // the frame is over, its results are awaited
-
-        void StampGenerated()
-        {
-            hadGenerated = generated && SUCCEEDED(generated->Issue(D3DISSUE_END));
-        }
     };
     std::array<GpuFrame, 4> GpuFrames;
     uint32_t GpuSlot = 0;
@@ -347,7 +343,7 @@ namespace
         uint32_t frames = 0, presents = 0, exchanges = 0;
         RenderScene::GpuPresentationGaps gaps;
         double exchangeMs = 0.0;
-        double frameMs = 0.0, at = 0.0, atMin = 1e9, atMax = 0.0;
+        double frameMs = 0.0, at = 0.0, atMin = 1e9, atMax = 0.0, aimed = 0.0;
         double actualDraw = 0.0, targetDraw = 0.0, totalDraws = 0.0;
     } GpuStats;
 
@@ -436,9 +432,10 @@ namespace
             };
             double draws[2]{};
             const int first = bDeferredFlow ? 0 : 1;
+            const size_t origin = bDeferredFlow ? 0 : f.gamePresent;
             bool valid = true;
             for (int which = first; which < 2 && valid; ++which)
-                valid = timeline.DrawAt(f.draws, f.count, Aim(which), read, draws[which]);
+                valid = timeline.DrawAt(f.draws, f.count, Aim(which), read, draws[which], origin);
             if (status != S_OK) return status == S_FALSE;
             // Only deferred GPU pacing needs both exchange edges for the
             // decision. Resolve them before updating either moving average
@@ -477,7 +474,7 @@ namespace
                 g.exchangeMs += static_cast<double>(times[f.evaluate + 1] - times[f.evaluate]) * 1000.0 / static_cast<double>(frequency);
             }
             if (f.hadPresent && f.presented->GetData(&presented, sizeof(presented), 0) == S_OK &&
-                presented >= times.front() && presented <= times[f.count - 1])
+                presented >= times[origin] && presented <= times[f.count - 1])
             {
                 double at = static_cast<double>(presented - times.front()) / total;
                 ++g.presents;
@@ -488,17 +485,19 @@ namespace
                 g.targetDraw += draws[1];
                 g.totalDraws += f.draws[f.count - 1];
                 g.at += at;
+                g.aimed += std::min(1.0, Aim(1) + static_cast<double>(times[origin] - times.front()) / total);
                 g.atMin = std::min(g.atMin, at);
                 g.atMax = std::max(g.atMax, at);
-                UINT64 generated = 0;
-                if (f.hadGenerated && f.generated->GetData(&generated, sizeof(generated), 0) == S_OK)
+                // The immediate marker was already read by DrawAt.
+                UINT64 generated = times[origin];
+                if (f.hadGenerated && (origin || (f.generated && f.generated->GetData(&generated, sizeof(generated), 0) == S_OK)))
                     g.gaps.Record(times.front(),generated,presented,times[f.count-1],frequency,f.latePresent,f.gapTargetMs,Aim(0));
             }
             if (g.frames >= 300)
             {
                 Log("GPU pacing (FrameGenerationPacing %d) over %u frames: %.2f ms of GPU work a frame, rendered frame presented at %.2f of it (%.2f..%.2f, aimed at %.2f, %u measured), draw call %.0f of %.0f (target %.0f)",
                     nPacing, g.frames, g.frameMs / g.frames, g.presents ? g.at / g.presents : 0.0, g.presents ? g.atMin : 0.0, g.presents ? g.atMax : 0.0,
-                    Aim(1), g.presents, g.presents ? g.actualDraw / g.presents : 0.0, g.presents ? g.totalDraws / g.presents : 0.0,
+                    g.presents ? g.aimed / g.presents : Aim(1), g.presents, g.presents ? g.actualDraw / g.presents : 0.0, g.presents ? g.totalDraws / g.presents : 0.0,
                     g.presents ? g.targetDraw / g.presents : 0.0);
                 const auto& gaps = g.gaps;
                 if (gaps.samples)
@@ -537,7 +536,7 @@ namespace
             auto& f = GpuFrames[GpuSlot];
             // A frame without an interior checkpoint cannot predict a draw.
             // Still end its disjoint query, but never let it stall the ring.
-            const bool measure = !f.discard && f.timeline.ValidCount(f.count + 1);
+            const bool measure = !f.discard && f.timeline.ValidCount(f.count + 1) && f.count > f.gamePresent + 1;
             if (measure && f.diagnostics && FAILED(f.frequency->Issue(D3DISSUE_END))) f.diagnostics = false;
             const bool last = !measure || Checkpoint(device, DrawsThisFrame);
             const bool ended = SUCCEEDED(f.disjoint->Issue(D3DISSUE_END));
@@ -552,7 +551,7 @@ namespace
         // Results that never came in four frames are dropped
         f.issued = false;
         f.timeline.Reset();
-        f.count = f.evaluate = 0;
+        f.count = f.evaluate = f.gamePresent = 0;
         f.evaluated = f.presentAfterEvaluate = false;
         f.discard = false;
         f.hadGenerated = f.hadPresent = false;
@@ -903,7 +902,7 @@ namespace
             {
                 auto& f = GpuFrames[GpuSlot];
                 if (generated)
-                    f.StampGenerated();
+                    f.hadGenerated = f.generated && SUCCEEDED(f.generated->Issue(D3DISSUE_END));
                 else if (GeneratedAt.QuadPart)
                 {
                     f.hadPresent = SUCCEEDED(f.presented->Issue(D3DISSUE_END));
@@ -1131,10 +1130,19 @@ namespace
             if (GetCurrentThreadId() == RenderThread && Pending.ObserveGamePresent())
             {
                 ScheduleRenderedFrame(Now());
-                if (bGpuRecording && GpuFrames[GpuSlot].diagnostics && !GpuFrames[GpuSlot].discard && !DeviceUnavailable())
+                auto& f = GpuFrames[GpuSlot];
+                if (bGpuRecording && !f.discard && (nPacing == 2 || f.diagnostics) &&
+                    f.count < MaxCheckpoints - 3 && !DeviceUnavailable())
                 {
-                    measured = &GpuFrames[GpuSlot];
-                    measured->StampGenerated();
+                    // Copy, generation and bridge waits precede this marker.
+                    // Keep the frame boundary for estimating the full period.
+                    auto* device = RageDirect3DDevice9::GetRuntimeDevice();
+                    if (device && Checkpoint(device, DrawsThisFrame))
+                    {
+                        measured = &f;
+                        f.gamePresent = f.count - 1;
+                        f.hadGenerated = true;
+                    }
                 }
             }
             id=Upscaler::TakeCameraPresent();
@@ -1142,7 +1150,7 @@ namespace
         }
         HRESULT Complete(HRESULT result)
         {
-            if (measured && result != D3D_OK) measured->hadGenerated = false;
+            if (measured && result != D3D_OK) measured->discard = true;
             return result;
         }
         ~CameraPresent()

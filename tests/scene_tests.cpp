@@ -1034,6 +1034,39 @@ TEST(frame_pacing_matches_linear_interpolation_with_sparse_queries)
     }
 }
 
+TEST(immediate_gpu_prediction_starts_the_full_period_delay_at_the_game_flip)
+{
+    const uint64_t base = uint64_t(1) << 55;
+    std::array<uint64_t,6> ticks{base,base+4,base+8,base+12,base+16,base+20};
+    const std::array<uint32_t,6> draws{0,0,40,80,120,160};
+    std::array<unsigned,6> reads{};
+    bool pending = true;
+    auto read = [&](size_t i, uint64_t& time)
+    {
+        ++reads[i];
+        time = ticks[i];
+        return !pending || i != 1;
+    };
+    RS::FrameTimeline<6> timeline;
+    double draw = -1;
+    CHECK(!timeline.DrawAt(draws,6,0.5,read,draw,1) && draw == -1);
+    pending = false;
+    // At 20 ms per frame, a generated flip at 4 ms needs the real one
+    // at 14 ms, even though only 16 ms remain after the first flip.
+    CHECK(timeline.DrawAt(draws,6,0.5,read,draw,1) && draw == 100.0);
+    CHECK(timeline.DrawAt(draws,6,0.5,read,draw) && draw == 60.0);
+    CHECK(timeline.DrawAt(draws,6,0.9,read,draw,1) && draw == 160.0);
+    CHECK(timeline.DrawAt(draws,6,0.0,read,draw,1) && draw == 0.0);
+    CHECK(reads[0] == 1 && reads[1] == 2 && reads[5] == 1);
+    CHECK(!timeline.DrawAt(draws,6,0.5,read,draw,5));
+    for (uint64_t invalid : {base-1,base+21})
+    {
+        timeline.Reset();
+        ticks[1] = invalid;
+        CHECK(!timeline.DrawAt(draws,6,0.5,read,draw,1));
+    }
+}
+
 TEST(frame_pacing_uses_the_edges_of_a_long_draw_free_exchange)
 {
     const uint64_t base = uint64_t(1) << 55;
