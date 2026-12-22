@@ -3397,6 +3397,19 @@ TEST(checker_recovery_only_uses_diagonal_anchors_at_mixed_rates)
         }
 }
 
+TEST(scene_rebuilt_light_keys_separate_diffuse_reflection_and_glass)
+{
+    using DxrReflections::RebuiltLightSalt;
+    using DxrReflections::ScreenLightSalt;
+    // The distant cache shares the same texture and key format as screen lighting.
+    std::array<unsigned,7> salts{
+        RebuiltLightSalt(false,false),RebuiltLightSalt(true,false),RebuiltLightSalt(true,true),
+        ScreenLightSalt(false,false),ScreenLightSalt(false,true),
+        ScreenLightSalt(true,false),ScreenLightSalt(true,true)};
+    std::sort(salts.begin(),salts.end());
+    CHECK(std::adjacent_find(salts.begin(),salts.end()) == salts.end());
+}
+
 TEST(scene_radiance_rejects_mismatched_colour_and_stamp)
 {
     using namespace DxrReflections;

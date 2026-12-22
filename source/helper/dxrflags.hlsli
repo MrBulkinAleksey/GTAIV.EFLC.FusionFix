@@ -724,6 +724,19 @@ static_assert(sizeof(StorefrontEmission) == 24);
 #undef LightingRgb
 #endif
 
+// Separate road cell sizes and the two screen HDR limiting rules.
+DXR_SHARED DXR_UINT ScreenLightSalt(bool road, bool world)
+{
+    return (road ? 0x68bc21ebu : 0u) ^ (world ? 0x5719a2c3u : 0u);
+}
+
+// RebuiltLight uses different ambient and probe estimates for diffuse
+// bounces and reflections. Glass also handles the local light tail separately.
+DXR_SHARED DXR_UINT RebuiltLightSalt(bool reflection, bool storefront)
+{
+    return storefront ? 0x7d91386du : (reflection ? 0x7345a339u : 0xb9821e57u);
+}
+
 // A cache texel pair is published with two 32-bit exchanges. The stamp
 // repeats the key tag. Screen cache entries have two spare bits for the
 // low frame bits so a torn refresh of the same key can also be rejected.

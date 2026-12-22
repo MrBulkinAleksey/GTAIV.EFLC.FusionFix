@@ -230,8 +230,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     confidence = 0.0;
     bool onScreen = false;
     const bool world = reflection && !hit.dynamic && !hit.customPbr && (hit.family & 128u);
-    // Separate the two HDR limiting rules in the shared screen cache.
-    const uint surfaceSlot = hit.slot ^ (road ? 0x68bc21ebu : 0u) ^ (world ? 0x5719a2c3u : 0u);
+    const uint surfaceSlot = hit.slot ^ ScreenLightSalt(road,world);
     // Opposite faces of a pillar can pass the same depth tolerance near
     // a corner. Only the side facing the camera can use its screen light.
     float facing = 1.0;
@@ -302,6 +301,8 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         }
     }
 
+    // Both local caches must distinguish the lighting model used below.
+    const uint rebuiltStamp = lightingStamp ^ RebuiltLightSalt(reflection,storefront);
     uint writeMode = 0u, writeKey = 0u;
     // A separate 2 MiB region stores irradiance on matte static triangles.
     // Quantized view and normal bins limit changes in the weak specular term.
@@ -314,7 +315,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     {
         CountEvent(53);
         uint material = Hash(hit.triangleKey ^ Hash(hit.slot) ^ Hash(hit.diffuseSlot));
-        uint salt = material ^ lightingStamp ^ RadianceSurface(hit.family,viewDir,hit.frontFace);
+        uint salt = material ^ rebuiltStamp ^ RadianceSurface(hit.family,viewDir,hit.frontFace);
         uint key = RadianceKey(int3(floor(hitPos * (road ? 8.0 : 4.0))),salt,hit.worldNormal,hit.frontFace);
         uint2 at = uint2((key & 1023u)*2u,1024u+((key >> 10u) & 255u));
         uint tag = key >> 18u;
@@ -333,8 +334,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     // local light. Keep it separate from the long-lived screen-derived irradiance.
     if (distantCache && !writeMode && inGrid)
     {
-        const uint salt = lightingStamp ^ (storefront ? 0x7d91386du : 0x7345a339u);
-        const uint key = RadianceKey(int3(round(hitPos * 2.0)), hit.slot ^ salt, hit.worldNormal, hit.frontFace);
+        const uint key = RadianceKey(int3(round(hitPos * 2.0)), hit.slot ^ rebuiltStamp, hit.worldNormal, hit.frontFace);
         float3 cached;
         if (ReadRadiance(key, cached, hit.t > 60.0 ? 6u : 3u))
             return lerp(cached * max(hit.albedo,0.12),cachedLight,cacheBlend);
