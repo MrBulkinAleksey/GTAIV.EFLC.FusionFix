@@ -305,8 +305,11 @@ bool TryReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
     int2 tile = int2(floor((EyePosition().xy + relative.xy - gridOrigin.xy) / 24.0));
     if (any(tile < 0) || any(tile >= 16)) return false;
     uint i = tile.y * 16 + tile.x;
+    // A changed world cell invalidates every receiver in it. Test the
+    // constant buffer before fetching either per-pixel history guide.
+    [branch] if (!(cellKeys[i >> 2u][i & 3u] & 0x80000000u)) return false;
     const uint category = LightingMaterialClass(pixel);
-    if (!(cellKeys[i >> 2u][i & 3u] & 0x80000000u) || ReceiverReactivity(pixel) > 0.02 || category == 2u) return false;
+    if (ReceiverReactivity(pixel) > 0.02 || category == 2u) return false;
     float2 velocity;
     if (!ReadReceiverVelocity(pixel,velocity)) return false;
     float2 motion = velocity * float2(renderSize);

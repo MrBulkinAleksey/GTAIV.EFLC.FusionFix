@@ -224,13 +224,15 @@ float ResampleLocalShadow(uint2 cell, uint2 pixel, float3 relativePos, float3 po
         {
             const int2 tap = center + side * j;
             if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
-            const float4 guide = previousSurface[tap];
-            if (!(guide.z > 0.0 && abs(guide.z - depth) <= max(0.05,0.01 * depth) &&
-                dot(n,UnpackOctNormal(guide.xy)) >= 0.92)) continue;
+            // Every cell has a fresh count, even if it had no receiver
+            // or only the two dominant lamps. Skip its surface in that case.
             const int2 address = int2(tap.x * 2,tap.y);
             const uint packed = oldReservoirs[address];
             const uint count = min((packed >> 8u) & 255u, j == 0 ? 5u : 1u);
-            if (!count) continue;
+            [branch] if (!count) continue;
+            const float4 guide = previousSurface[tap];
+            if (!(guide.z > 0.0 && abs(guide.z - depth) <= max(0.05,0.01 * depth) &&
+                dot(n,UnpackOctNormal(guide.xy)) >= 0.92)) continue;
             CountEvent(16);
             const uint oldIndex = packed & 255u;
             const uint candidate = CurrentLightIndex(oldIndex);
