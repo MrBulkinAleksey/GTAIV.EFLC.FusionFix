@@ -2826,7 +2826,7 @@ namespace
                 device.MarkInputRefinement(cmd);
                 auto* reflected = rendered.reflectionMotion;
                 if (reflected) RenderScene::DX12::TransitionCompute(cmd, true, reflected);
-                inputs.Dispatch(device, cmd, frame, reflected, false, rtFrame, shared.HudLess != 0);
+                inputs.Dispatch(device, cmd, frame, reflected, rtFrame, shared.HudLess != 0);
                 if (reflected) RenderScene::DX12::TransitionCompute(cmd, false, reflected);
             }
             device.Stamp(cmd);
@@ -2893,7 +2893,7 @@ namespace
                     if (!copyScene)
                     {
                         device.Transition(cmd, true, { T::Color, T::Output });
-                        inputs.Dispatch(device, cmd, frame, nullptr, true);
+                        inputs.ScaleFallback(cmd, frame);
                         device.Transition(cmd, false, { T::Color, T::Output });
                     }
                 }

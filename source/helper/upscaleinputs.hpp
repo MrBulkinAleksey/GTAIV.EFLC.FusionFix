@@ -16,6 +16,7 @@ class UpscaleInputs
     static_assert(sizeof(Constants) == 32 * sizeof(UINT));
     static constexpr UINT SizeConstants = sizeof(Constants) / sizeof(UINT);
     static constexpr UINT SrvCount = 8, Count = SrvCount + 5;
+    UINT inputPages = 0; // the immutable fallback page follows the temporal ring
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> prepare, fallback, shadowMotion;
     Constants shadowInputs{};
@@ -86,13 +87,18 @@ class UpscaleInputs
             motion.Get(), reactive.Get(), composition.Get(), d.Texture(T::Output), nullptr
         };
         static_assert(std::size(textures) == Count);
-        for (UINT slot = 0; slot < Device::Frames; ++slot)
+        for (UINT slot = 0; slot < inputPages; ++slot)
         {
             pages[slot].motion = motion != nullptr;
             pages[slot].masks = reactive != nullptr;
             for (UINT i = 0; i < Count; ++i) WriteView(d.device.Get(),cpu,i,textures[i]);
             cpu.ptr += SIZE_T(Count) * stride;
         }
+        // A retry can use any allocator. Its immutable page must never
+        // point into a retired DXR, lighting or motion allocation.
+        if (fallback)
+            for (UINT i = 0; i < Count; ++i)
+                WriteView(d.device.Get(),cpu,i,(i == 0 || i == SrvCount + 3) ? textures[i] : nullptr);
     }
 
     static HRESULT CreateScratch(ID3D12Device* dev, const D3D12_RESOURCE_DESC& desc,
@@ -183,8 +189,8 @@ class UpscaleInputs
 
     void RetireLighting()
     {
-        // Count at most once per direct BeginFrame, including a spatial
-        // retry. A full ring has waited on every older allocator.
+        // Count at most once per evaluation. A full ring has waited
+        // on every older allocator.
         // Generate never samples these textures. Mark unused pages stale
         // even if the next allocation reuses the same address and parity.
         constexpr UINT idleLimit = 60;
@@ -210,7 +216,8 @@ public:
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        hd.NumDescriptors = Device::Frames * Count;
+        inputPages = enhance || shadows ? Device::Frames : 0u;
+        hd.NumDescriptors = (inputPages + (needSpatialFallback ? 1u : 0u)) * Count;
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)))) return false;
         D3D12_DESCRIPTOR_RANGE ranges[2] = {
             { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SrvCount, 0, 0, 0 },
@@ -286,10 +293,22 @@ public:
         return true;
     }
 
-    void DiscardHistory() { lastFrame = 0; }
+    void DiscardHistory()
+    {
+        lastFrame = 0;
+        shadowInputs = {};
+    }
+
+    // The failed evaluation already accounted for scratch lifetime.
+    // This replacement list only scales the game colour into the output.
+    void ScaleFallback(ID3D12GraphicsCommandList* cmd, const FrameParams& frame)
+    {
+        const Constants sizes{frame.width,frame.height,frame.outputWidth,frame.outputHeight};
+        Run(cmd, inputPages, fallback.Get(), sizes, frame.outputWidth, frame.outputHeight);
+    }
 
     bool Dispatch(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame, ID3D12Resource* reflected,
-        bool spatial, const RenderScene::FrameData* view = nullptr, bool generating = false)
+        const RenderScene::FrameData* view, bool generating = false)
     {
         using T = Protocol::Texture;
         const UINT page = d.direct.frame;
@@ -297,18 +316,18 @@ public:
         auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
         cpu.ptr += SIZE_T(base) * stride;
         auto* dev = d.device.Get();
-        if (!spatial && maskRetry.backoff.Pending())
+        if (maskRetry.backoff.Pending())
         {
             EnsureMasks(d);
             // After mask recovery, give DXGI time to account for both
             // allocations before considering the larger history pair.
             if (reactive) lightingRetry.backoff.Failed(GetTickCount64());
         }
-        const bool shadowOnly = !spatial && !prepare;
+        const bool shadowOnly = !prepare;
         // Interpolation can run with either upscaler. Give pending FSR
         // mask allocations priority over the optional lighting history.
         const bool track = generating && shadowMotion && frame.sunShadow.moving && (reactive || maskRetry.disabled);
-        const bool lit = !spatial && (reactive || shadowOnly || track) && frame.litColor;
+        const bool lit = (reactive || shadowOnly || track) && frame.litColor;
         using Projection = RenderScene::LightingDepthProjection;
         const auto depth = lit && view ?
             Projection::From(*view,frame.width,frame.height,Projection::DepthAxis::InverseViewDepth) : Projection{};
@@ -323,7 +342,7 @@ public:
             }
         }
         // The motion window also applies to DLSS and motion-only FSR.
-        const bool adjacent = !spatial && !frame.reset && lastFrame && RenderScene::ConsecutiveFrames(lastFrame, frame.frameId);
+        const bool adjacent = !frame.reset && lastFrame && RenderScene::ConsecutiveFrames(lastFrame, frame.frameId);
         const bool reuse = adjacent && lastLit && store && view && (view->Flags & RenderScene::ReflectionFlags::HistoryValid);
         // FSR masks can compare any two lit frames. A shadow match also
         // needs sunlight in both fields and continuous DXR history.
@@ -382,24 +401,18 @@ public:
         if (shadowReuse && track)
             shadowInputs = constants;
         if (current) RenderScene::DX12::TransitionCompute(cmd, false, current);
-        auto* pipeline = spatial ? fallback.Get() : (shadowOnly ? shadowMotion.Get() : prepare.Get());
-        Run(cmd, page, pipeline, constants,
-            spatial ? frame.outputWidth : frame.width, spatial ? frame.outputHeight : frame.height);
-        // The fallback replaces a discarded recording. Never reuse that frame.
-        lastFrame = spatial ? 0 : frame.frameId;
+        Run(cmd, page, shadowOnly ? shadowMotion.Get() : prepare.Get(), constants, frame.width, frame.height);
+        lastFrame = frame.frameId;
         lastLit = store;
         lastSun = store && frame.sunShadow.present;
-        if (!spatial)
-        {
-            lastWidth = frame.width;
-            lastHeight = frame.height;
-            lastRasterOffsetX = frame.rasterOffsetX;
-            lastRasterOffsetY = frame.rasterOffsetY;
-            frame.motion = WritesPreparedMotion(shadowOnly,features) ? motion.Get() : nullptr;
-            frame.mask = reactive.Get();
-            frame.composition = composition.Get();
-            RenderScene::DX12::TransitionCompute(cmd, true, current, frame.motion, frame.mask, frame.composition);
-        }
+        lastWidth = frame.width;
+        lastHeight = frame.height;
+        lastRasterOffsetX = frame.rasterOffsetX;
+        lastRasterOffsetY = frame.rasterOffsetY;
+        frame.motion = WritesPreparedMotion(shadowOnly,features) ? motion.Get() : nullptr;
+        frame.mask = reactive.Get();
+        frame.composition = composition.Get();
+        RenderScene::DX12::TransitionCompute(cmd, true, current, frame.motion, frame.mask, frame.composition);
         return true;
     }
 
@@ -425,7 +438,7 @@ public:
                 return false;
             }
             if (reset) DiscardHistory();
-            return Dispatch(d, cmd, frame, nullptr, false, view);
+            return Dispatch(d, cmd, frame, nullptr, view);
         }
         if (reset || !frame.motion || !shadowInputs.width) return false;
         auto* current = lighting[frame.frameId & 1].Get();
