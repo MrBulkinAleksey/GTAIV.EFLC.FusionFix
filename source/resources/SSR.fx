@@ -392,7 +392,7 @@ static const float SSR_SCALE = 1.0;
 
 float3 SampleHistory(float2 uv)
 {
-    return clamp(tex2D(HistoryTex, uv).rgb, 0.0, HISTORY_CLAMP) * SSR_SCALE;
+    return clamp(tex2Dlod(HistoryTex, float4(uv, 0, 0)).rgb, 0.0, HISTORY_CLAMP) * SSR_SCALE;
 }
 
 // Material IDs belong to the current frame, even when the colour came
@@ -403,7 +403,7 @@ float3 SampleHistoryBlurred(float2 uv, float radiusPixels)
 {
     // The late lens replay carries the original HDR colour. Keep a bright
     // vehicle hit sharp instead of averaging it with four dark body taps.
-    float3 centre = tex2D(HistoryTex, uv).rgb;
+    float3 centre = tex2Dlod(HistoryTex, float4(uv, 0, 0)).rgb;
     float3 c = clamp(centre, 0.0, HISTORY_CLAMP) * SSR_SCALE;
     [branch]
     if (max(centre.x, max(centre.y, centre.z)) > HISTORY_CLAMP)
@@ -412,17 +412,18 @@ float3 SampleHistoryBlurred(float2 uv, float radiusPixels)
         if (fmod(material, 8.0) == 2.0) return clamp(centre, 0.0, 32.0) * SSR_SCALE;
     }
 
-    if (radiusPixels <= 0.0)
-        return c;
-
-    float2 r = radiusPixels * vec2InvViewportSize;
-
-    c += SampleHistory(uv + r);
-    c += SampleHistory(uv - r);
-    c += SampleHistory(uv + float2(r.x, -r.y));
-    c += SampleHistory(uv + float2(-r.x, r.y));
-
-    return c * 0.2;
+    // History has no mip chain. Explicit LOD keeps FXC from hoisting
+    // the four gradient-dependent reads out of the blur branch.
+    [branch] if (radiusPixels > 0.0)
+    {
+        float2 r = radiusPixels * vec2InvViewportSize;
+        c += SampleHistory(uv + r);
+        c += SampleHistory(uv - r);
+        c += SampleHistory(uv + float2(r.x, -r.y));
+        c += SampleHistory(uv + float2(-r.x, r.y));
+        c *= 0.2;
+    }
+    return c;
 }
 
 #ifndef NUM_STEPS
@@ -882,7 +883,7 @@ float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade)
 // The colour of a hit from TraceHit, blurred by blurPixels at fMaxDistance, with its confidence.
 float4 HitColour(float4 hit, float blurPixels)
 {
-    if (hit.z <= 0.0)
+    [branch] if (hit.z <= 0.0)
         return 0.0;
     float3 colour = SampleHistoryBlurred(hit.xy, blurPixels * hit.w);
     if (any(colour != colour))
