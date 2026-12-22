@@ -2844,6 +2844,13 @@ namespace
                 preparation.Begin(frame.frameId, frame.reset || shared.GenerateReset != 0 || PairExpired(pairStart));
                 const bool sharedMotion = frame.motion != nullptr;
                 const bool refined = inputs.RefineShadowMotion(device, cmd, frame, dxrFrame ? rtFrame : nullptr, preparation.reset);
+                // Track gaps without enabling per-frame timestamp tracing.
+                // A dedicated dispatch with no output motion only seeded history.
+                generationStats.sunFrames += frame.sunShadow.present;
+                generationStats.partialSun += frame.sunShadow.present && frame.partialMotion;
+                generationStats.shadowEligible += frame.sunShadow.moving;
+                generationStats.shadowSearches += refined && frame.motion;
+                generationStats.shadowSeeds += refined && !frame.motion;
                 auto& trace = device.current->trace[device.current->frame];
                 if (trace.id)
                 {
@@ -2993,6 +3000,7 @@ namespace
         {
             uint32_t prepares = 0, prepareFailed = 0, prepareResets = 0, prepareGaps = 0;
             uint32_t generates = 0, unprepared = 0, resets = 0, failed = 0, gaps = 0;
+            uint32_t sunFrames = 0, partialSun = 0, shadowEligible = 0, shadowSearches = 0, shadowSeeds = 0;
             uint64_t lastId = 0;
         } generationStats;
 
@@ -3019,6 +3027,9 @@ namespace
                     "%u Prepare: %u failed, %u reset, %u with a gap",
                     g.generates, request, g.unprepared, g.resets, g.failed, g.gaps, g.prepares,
                     g.prepareFailed, g.prepareResets, g.prepareGaps);
+            if (g.prepares)
+                Log("Frame generation shadow motion over %u prepares, RT sun %u, partial sun motion %u, eligible %u, searches %u, seed-only dispatches %u",
+                    g.prepares, g.sunFrames, g.partialSun, g.shadowEligible, g.shadowSearches, g.shadowSeeds);
             g = {};
             g.lastId = shared.FrameId;
         }
