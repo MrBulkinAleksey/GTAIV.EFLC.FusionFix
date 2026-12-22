@@ -5,6 +5,7 @@ module;
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include "FusionLog.hpp"
@@ -163,7 +164,9 @@ namespace PostFxProfiler
     static RenderScene::GpuProfileBlock<kProfAll> block;
     static std::string profilerTargetNames[kProfilerTargets] = { "no target locked (the screen)" };
     static int nProfilerTargets = 1;
-    static std::unordered_map<const void*, int> profilerTargetIds; // the game's targets by address
+    // Keys point into the fixed name array, never into game-owned targets.
+    // Each name is immutable until the query ring and the map are cleared.
+    static std::unordered_map<std::string_view, int> profilerTargetIds;
     static std::vector<int> ownSectionStack;
 
     // Whether the profiler ran last frame: PostFxProfiler is a live setting, Ctrl+Shift+F10 turns it on
@@ -201,6 +204,12 @@ namespace PostFxProfiler
             ReleaseProfilerFrame(f);
         nProfilerFrame = -1;
         block = {};
+        profilerTargetIds.clear();
+        nProfilerTargets = 1;
+        std::fill(profilerTargetStack.begin(),profilerTargetStack.end(),0);
+        nProfilerOpenTarget = -1;
+        nProfilerOwnSections = 0;
+        ownSectionStack.clear();
     }
 
     static bool CreateProfilerFrame(IDirect3DDevice9* pDevice, ProfilerFrame& f)
@@ -372,9 +381,6 @@ namespace PostFxProfiler
             if (bProfilerRunning)
             {
                 ReleaseProfiler();
-                ResetProfilerSums();
-                nProfilerOpenTarget = -1;
-                nProfilerOwnSections = 0;
                 bProfilerRunning = false;
                 FusionLog::Block log("PostFx", "Profiler");
                 log.Printf("off\n");
@@ -525,22 +531,13 @@ namespace PostFxProfiler
     {
         if (!rt)
             return 0;
-        std::string name = rt->mName ? rt->mName : "unnamed target";
-        // A target the game made again, as on a resolution change, can take the address of another.
-        if (auto it = profilerTargetIds.find(rt); it != profilerTargetIds.end() && (it->second == 0 || profilerTargetNames[it->second] == name))
+        const std::string_view name = rt->mName ? rt->mName : "unnamed target";
+        if (auto it = profilerTargetIds.find(name); it != profilerTargetIds.end())
             return it->second;
-        int id = -1;
-        for (int i = 1; i < nProfilerTargets; ++i)
-            if (profilerTargetNames[i] == name)
-                id = i;
-        if (id < 0 && nProfilerTargets < kProfilerTargets)
-        {
-            id = nProfilerTargets++;
-            profilerTargetNames[id] = std::move(name);
-        }
-        if (id < 0)
-            id = 0; // out of sections: counted with the screen
-        profilerTargetIds[rt] = id;
+        if (nProfilerTargets >= kProfilerTargets) return 0;
+        const int id = nProfilerTargets++;
+        profilerTargetNames[id] = name;
+        profilerTargetIds.emplace(profilerTargetNames[id],id);
         return id;
     }
 
@@ -556,7 +553,7 @@ namespace PostFxProfiler
         if (profilerTargetStack.size() >= 16)
             profilerTargetStack.clear();
         profilerTargetStack.push_back(bEnabled ? ProfilerTargetId(color ? color : depth) : 0);
-        SwitchProfilerTarget(rage::grcDevice::GetD3DDevice());
+        if (bEnabled) SwitchProfilerTarget(rage::grcDevice::GetD3DDevice());
     }
 
     static void __fastcall ProfilerUnlockRenderTarget(void* factory, void*, uint32_t index, void* resolveFlags, int32_t unused)
@@ -565,7 +562,7 @@ namespace PostFxProfiler
         if (index != 0 || profilerTargetStack.empty())
             return;
         profilerTargetStack.pop_back();
-        SwitchProfilerTarget(rage::grcDevice::GetD3DDevice());
+        if (bEnabled) SwitchProfilerTarget(rage::grcDevice::GetD3DDevice());
     }
 
     static void InstallProfilerTargetHooks()
