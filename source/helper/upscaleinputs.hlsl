@@ -229,9 +229,24 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 
 static const float ShadowMinInverseDepth = 1.0 / 32.0;
 
-// The previous lighting field is immutable. When there is no upscaler
-// history, evaluate the neighbouring texel directly from the two colours
-// instead of reading a UAV another group could still be writing.
+// The dedicated pass cannot read the neighbour's in-flight lighting UAV.
+// Reject silhouettes before loading either HDR colour in that variant.
+bool ShadowNeighbour(int2 tap, float inverseZ, float limit, out float light)
+{
+    light = 0.0;
+    if (any(uint2(tap) >= renderSize)) return false;
+#ifdef STORE_SHADOW_INPUTS
+    const float z = LightingInverseDepth(depth[tap],inverseDepth.x,inverseDepth.y);
+    [branch] if (!(abs(z - inverseZ) <= limit)) return false;
+    light = LightingDelta(tap,max(litScene[tap].rgb,0.0));
+#else
+    const float2 neighbour = preparedLighting[tap];
+    if (!(abs(neighbour.y - inverseZ) <= limit)) return false;
+    light = neighbour.x;
+#endif
+    return true;
+}
+
 float2 ShadowVelocity(int2 p, float2 now, float2 mv)
 {
     const float2 centre = float2(p) + sampleOffset;
@@ -269,21 +284,27 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     // shading changes need no host motion or transparency lookup.
     const float2 match = previousLighting[int2(trackRaster)];
     [branch] if (!(abs(match.y * ray.z - now.y) <= limit) || !ShadowMatchPossible(now.x,prior.x,match.x)) return mv;
-    const int2 tap = p + int2(round(shift * min(1.0,3.0 * rsqrt(pixelsSq))));
-    if (any(tap < 0) || any(tap >= int2(renderSize))) return mv;
 #ifdef STORE_SHADOW_INPUTS
-    // Reject a silhouette before reading both HDR colour buffers. This
-    // pass cannot read the neighbour's in-flight lighting UAV.
-    const float neighbourDepth = LightingInverseDepth(depth[tap],inverseDepth.x,inverseDepth.y);
-    [branch] if (!(abs(neighbourDepth - now.y) <= limit)) return mv;
     [branch] if (features & InputTransparency)
         if (InputAlpha(p) >= 0.1) return mv;
-    const float neighbourLight = LightingDelta(tap,max(litScene[tap].rgb,0.0));
-#else
-    const float2 neighbour = preparedLighting[tap];
-    if (!(abs(neighbour.y - now.y) <= limit)) return mv;
-    const float neighbourLight = neighbour.x;
 #endif
+    const int2 tap = p + int2(round(shift * min(1.0,3.0 * rsqrt(pixelsSq))));
+    float neighbourLight;
+    if (!ShadowNeighbour(tap,now.y,limit,neighbourLight)) return mv;
+    [branch] if (SearchShadowEndpoint(pixelsSq,now.x,neighbourLight,prior.x,match.x))
+    {
+        // The near tap still lies inside the swept strip. Confirm the
+        // opposite side at the predicted endpoint on the same receiver.
+        const int2 endpoint = p + int2(round(shift));
+        if (all(endpoint == tap)) return mv;
+        if (!ShadowNeighbour(endpoint,now.y,limit,neighbourLight)) return mv;
+        [branch] if (!(ShadowMismatch(neighbourLight,prior.x) < ShadowMinEvidence)) return mv;
+        const float2 donor = velocity[endpoint];
+        const float2 delta = (donor - mv) * float2(renderSize);
+        if (!MotionWithinViewport(donor.x,donor.y) || !FollowsCameraProjection(delta.x,delta.y,1.0)) return mv;
+        [branch] if (features & InputTransparency)
+            if (InputAlpha(endpoint) >= 0.1) return mv;
+    }
     const float weight = ShadowEdgeWeight(now.x,neighbourLight,prior.x,match.x);
 #ifndef STORE_SHADOW_INPUTS
     // The shared field already contains the neighbouring light. Only a

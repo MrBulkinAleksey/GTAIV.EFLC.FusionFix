@@ -158,6 +158,16 @@ INPUT_SHARED bool ShadowMatchPossible(float current, float prior, float tracked)
     return contrast - ShadowMismatch(current,tracked) > ShadowMinEvidence;
 }
 
+// A fast edge can move past the three-pixel neighbourhood in one frame.
+// Only search farther on a flat patch with a close tracked match. A local
+// edge of opposite polarity or a bright highlight rules out this search.
+// The caller has already checked the contrast and ShadowMatchPossible.
+INPUT_SHARED bool SearchShadowEndpoint(float pixelsSquared, float current, float neighbour, float prior, float tracked)
+{
+    return pixelsSquared > 9.f && current < ShadowMinEvidence && prior < ShadowMinEvidence &&
+        ShadowMismatch(current,neighbour) < ShadowMinEvidence && ShadowMismatch(current,tracked) < ShadowMinEvidence;
+}
+
 // A moving shadow changes the signed lighting contribution on the same
 // receiver. Require a nearby edge with the same polarity and a better
 // match along the tracked motion than along the receiver motion.

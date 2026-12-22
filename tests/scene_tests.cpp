@@ -3013,6 +3013,28 @@ TEST(interpolation_tracks_only_matching_moving_dark_edges)
     CHECK(ShadowEdgeWeight(0.f,0.2f,0.2f,0.f) == 0.f); // highlight
 }
 
+TEST(fast_shadow_edges_can_cross_the_near_tap_in_either_direction)
+{
+    using namespace UpscaleInput;
+    // At an eight-pixel displacement, a three-pixel tap can still
+    // lie on the same side of the edge as the receiver.
+    for (bool entering : {false,true})
+    {
+        const float current = entering ? -0.25f : 0.f;
+        const float prior = entering ? 0.f : -0.25f;
+        CHECK(ShadowMatchPossible(current,prior,current));
+        CHECK(ShadowEdgeWeight(current,current,prior,current) == 0.f);
+        CHECK(SearchShadowEndpoint(64.f,current,current,prior,current));
+        CHECK(ShadowEdgeWeight(current,prior,prior,current) == 1.f);
+        CHECK(!SearchShadowEndpoint(9.f,current,current,prior,current));
+        CHECK(!SearchShadowEndpoint(64.f,current,prior,prior,current));
+        CHECK(!SearchShadowEndpoint(64.f,current,current,prior,current+0.03f));
+        CHECK(!SearchShadowEndpoint(64.f,current,current-0.1f,prior,current));
+    }
+    CHECK(!SearchShadowEndpoint(64.f,-0.25f,-0.25f,0.2f,-0.25f));
+    CHECK(!SearchShadowEndpoint(64.f,0.2f,0.2f,-0.25f,0.2f));
+}
+
 TEST(hard_shadow_motion_requires_agreement_on_both_sides)
 {
     using UpscaleInput::ShadowEdgeWeight;
