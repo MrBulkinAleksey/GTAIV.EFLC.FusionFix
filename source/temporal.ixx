@@ -947,7 +947,24 @@ public:
     static inline uint32_t PlayerShadowFrame = 0;
     static inline void* PlayerShadowEntity = nullptr;
     static inline bool bCapturingPlayerShadow = false;
-    struct EntityScope { void* entity; bool vehicle; };
+    struct EntityScope
+    {
+        void* entity;
+        bool vehicle;
+        EntityRecord* current = nullptr;
+        const EntityRecord* previous = nullptr;
+
+        void ResolveMotion()
+        {
+            if (current) return;
+            // Nested entities can rehash the current map. References to its
+            // records stay valid until capture ends, unlike map iterators.
+            current = &EntitiesCurrent[entity];
+            if (TemporalAA::CurrentCamera.Cut) return;
+            const auto prior = EntitiesPrevious.find(entity);
+            if (prior != EntitiesPrevious.end()) previous = &prior->second;
+        }
+    };
     static inline std::vector<EntityScope> EntityStack;
     static inline IDirect3DSurface9* SceneDepthSurface = nullptr;
     static inline bool bCapturing = false;
@@ -1065,13 +1082,9 @@ public:
     // The same draw in the previous frame: the same mesh, and of those, a car's four wheels drawing one, the one that
     // stood nearest (the same place in the entity's list first, as a tie). By the list's place alone, a draw more or
     // fewer before them (lights, damage, a LOD) took another wheel's matrix, and the wheel smeared towards it.
-    static const DrawRecord* FindPrevious(void* entity, size_t ordinal, const DrawRecord& current)
+    static const DrawRecord* FindPrevious(const EntityRecord& entity, size_t ordinal, const DrawRecord& current)
     {
-        auto it = EntitiesPrevious.find(entity);
-        if (it == EntitiesPrevious.end())
-            return nullptr;
-
-        auto& draws = it->second.Draws;
+        const auto& draws = entity.Draws;
         auto matches = [&](const DrawRecord& d)
         {
             return d.IndexBuffer == current.IndexBuffer && d.VertexBuffer == current.VertexBuffer &&
@@ -1079,6 +1092,12 @@ public:
                 d.PrimitiveCount == current.PrimitiveCount && d.NumVertices == current.NumVertices &&
                 (d.Bones >= 0) == (current.Bones >= 0) && (d.Wheel >= 0) == (current.Wheel >= 0);
         };
+
+        // Only wheels have a maximum travel check. For a single other
+        // draw there is no tie to resolve with a world or bone position.
+        if (draws.empty()) return nullptr;
+        if (draws.size() == 1 && current.Wheel < 0)
+            return matches(draws.front()) ? &draws.front() : nullptr;
 
         float position[3];
         const float* bones = current.Bones >= 0 && static_cast<size_t>(current.Bones + BoneFloats) <= BonesCurrent.size() ? &BonesCurrent[current.Bones] : nullptr;
@@ -1160,8 +1179,8 @@ public:
         if (type != D3DPT_TRIANGLELIST && type != D3DPT_TRIANGLESTRIP)
             return;
 
-        const auto [entity, vehicle] = EntityStack.back();
-        const bool shadow = bCapturingPlayerShadow && entity == PlayerShadowEntity && PlayerShadowCaptures.draws.size() < 48;
+        auto& scope = EntityStack.back();
+        const bool shadow = bCapturingPlayerShadow && scope.entity == PlayerShadowEntity && PlayerShadowCaptures.draws.size() < 48;
         if (!bCapturing && !shadow) return;
 
         // What every draw is recorded with: most entities stand still, and the rest of the state is taken only for
@@ -1185,7 +1204,7 @@ public:
             FAILED(device->GetStreamSource(slot, &positionBuffer, &positionOffset, &positionStride)) || !positionBuffer ||
             FAILED(device->GetVertexShaderConstantF(0, draw.World, 4)) ||
             (declInfo.Skinned && !ReadBonePalette(device, draw.Bones)) ||
-            (bCapturing && vehicle && !declInfo.Skinned && !ReadWheel(device, draw)))
+            (bCapturing && scope.vehicle && !declInfo.Skinned && !ReadWheel(device, draw)))
         {
             if (bCapturing) PartialMotion = true;
             decl->Release();
@@ -1206,9 +1225,10 @@ public:
             draw.StartIndex = startIndex;
             draw.PrimitiveCount = primitiveCount;
             draw.NumVertices = numVertices;
-            auto& draws = EntitiesCurrent[entity].Draws;
-            if (!TemporalAA::CurrentCamera.Cut)
-                previous = FindPrevious(entity, draws.size(), draw);
+            scope.ResolveMotion();
+            auto& draws = scope.current->Draws;
+            if (scope.previous)
+                previous = FindPrevious(*scope.previous, draws.size(), draw);
             draws.push_back(draw);
         }
 
