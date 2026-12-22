@@ -123,6 +123,8 @@ With counters off, reflection-only pixels covered by the shared SSR mask can ski
 
 Check `DXR light grid` alongside the 300-frame GPU timing report. With a fixed camera and fixed lamp order, change a lit lamp from red to blue. Its shading and lighting history must respond even when the shared grid can reuse its masks. Check a dense cell with at least 64 scene lights and switch the last lit source in a tree leaf off and back on. The dense mask must recover that leaf. Moving a lamp, changing its radius or steering a spotlight must still refresh coverage. Compare with shared masks disabled using performance bit 512.
 
+With the same lights and XY tile, move the eye vertically from 10.1 to 10.9 m. Both cluster resolutions stay centred at 10.5 m and can reuse the masks. Crossing 11 m must rebuild both levels. Check the same transition below zero and compare the edge of a paired beam on the fine grid with the grid disabled.
+
 - Compare `DXR early exits per frame` with `DXR selective per frame` and the classify GPU duration. A material rejection skips unprojection for a pixel that previously could fail later. It does not imply a saved DXR traversal.
 - Compare first blockers against single emitter queries. Check dimmer-controlled lenses and layered signs in front of opaque walls. Keep exposure, budget and camera position consistent.
 - For periodic CPU spikes compare `DXR.Collect.Static` with `DXR.Static.Scan`, `DXR.Static.Rank`, `DXR.Static.LodMeshes` and `DXR.Static.Instances`. The latter four measure pool traversal, visibility and sorting, parent selection and model resolution, and placement assembly. These are nested timings. Use a capture long enough for several refreshes and compare p95 and p99 frame times.

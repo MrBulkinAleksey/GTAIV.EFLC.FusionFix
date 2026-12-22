@@ -111,7 +111,12 @@ uint ClusterBase(uint3 cell)
 
 float3 ClusterOrigin()
 {
-    return float3(gridOrigin.xy, eyePosition.z - 32.0);
+    return float3(gridOrigin.xy,ClusterHeight(eyePosition.z) - 32.0);
+}
+
+float3 FineClusterOrigin()
+{
+    return float3(gridOrigin.xy + 180.0,ClusterHeight(eyePosition.z) - 8.0);
 }
 
 // Only surface lighting uses this grid. Spot attenuation reaches zero
@@ -151,7 +156,7 @@ uint ClusterTile(uint3 cell)
 float3 ClusterCenter(uint3 cell)
 {
     if (cell.z < 8u) return ClusterOrigin() + (float3(cell)+0.5)*float3(12,12,8);
-    return float3(gridOrigin.xy+180.0,eyePosition.z-8.0) +
+    return FineClusterOrigin() +
         (float3(cell.xy,cell.z-8u)+0.5)*float3(1.5,1.5,2.0);
 }
 
@@ -386,7 +391,7 @@ LightIterator BeginSurfaceLights(float3 pos, bool primary = false)
     if (!offset) return iter;
     if (!legacy && lightCount >= 16u)
     {
-        float3 relative = pos - float3(gridOrigin.xy+180.0,eyePosition.z-8.0);
+        float3 relative = pos - FineClusterOrigin();
         int3 fine = int3(floor(relative/float3(1.5,1.5,2.0)));
         if (all(fine >= 0) && all(fine < int3(32,32,8)))
             offset = ClusterBase(uint3(fine.xy,fine.z+8))+1u;

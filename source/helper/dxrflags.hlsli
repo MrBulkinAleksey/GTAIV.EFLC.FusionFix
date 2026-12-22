@@ -2,6 +2,7 @@
 #define DXR_SURFACE_FLAGS
 
 #ifdef __cplusplus
+#include <cmath>
 namespace DxrReflections
 {
 #define DXR_UINT unsigned
@@ -1036,6 +1037,19 @@ DXR_SHARED bool PrimaryShadowLight(DXR_UINT lightFlags)
 {
     return !(lightFlags & LightFlagEmergency) && (!(lightFlags & LightFlagFill) ||
         (lightFlags & (LightFlagWindow | LightFlagOutdoorFill)));
+}
+
+// Build and address both cluster resolutions from the same world anchor.
+// Small camera movements within one metre band leave membership unchanged.
+#ifdef __cplusplus
+inline float ClusterHeight(float eyeZ)
+{
+    using std::floor;
+#else
+float ClusterHeight(float eyeZ)
+{
+#endif
+    return floor(eyeZ) + 0.5f;
 }
 
 DXR_SHARED DXR_UINT ClusterWordFlags(DXR_UINT word, DXR_UINT mask, DXR_UINT eligible)

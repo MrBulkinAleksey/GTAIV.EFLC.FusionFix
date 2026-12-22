@@ -1270,8 +1270,9 @@ namespace DxrReflections
                             {
                                 changes.gridState = retain ? 2u : 1u;
                                 curLightGridHash = LightGridKey(cb.lights,cb.lightCount,cb.qualityFlags,disabled,useTree);
-                                // Hints tolerate small vertical shifts. Cluster masks do not.
-                                if (retain && gridAnchor[2] == cb.eyePosition[2] &&
+                                // Hints tolerate vertical shifts across bands. Masks require
+                                // the exact height used by both cluster resolutions.
+                                if (retain && ClusterHeight(gridAnchor[2]) == ClusterHeight(cb.eyePosition[2]) &&
                                     lastLightGridHash != 0 && curLightGridHash == lastLightGridHash)
                                     skipLightGridDispatch = true;
                             }

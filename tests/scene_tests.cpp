@@ -5950,6 +5950,19 @@ TEST(scene_light_grid_tracks_membership_separately_from_radiance)
     CHECK(LightGridKey(lamps,64,DisableWorldBlockers,0,true) != spot);
 }
 
+TEST(scene_light_cluster_height_keeps_both_grids_stable_within_a_metre)
+{
+    using DxrReflections::ClusterHeight;
+    for (float base : {-100.f,-1.f,0.f,10.f,125.f})
+    {
+        const float anchor = ClusterHeight(base);
+        CHECK(anchor == base + 0.5f);
+        CHECK(ClusterHeight(base - 0.01f) == anchor - 1.f);
+        CHECK(ClusterHeight(base + 0.99f) == anchor);
+        CHECK(ClusterHeight(base + 1.f) == anchor + 1.f);
+    }
+}
+
 TEST(scene_light_mask_bounds_preserve_spot_pairs_and_reject_unlit_corners)
 {
     using DxrReflections::LightBounds;
