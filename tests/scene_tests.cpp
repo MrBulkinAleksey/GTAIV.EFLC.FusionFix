@@ -5969,6 +5969,26 @@ TEST(log_depth_matches_the_original_decode_across_camera_ranges)
     CHECK(RS::ComputeLogDepthRange(std::numeric_limits<float>::quiet_NaN(), 10.f) == 0.f);
 }
 
+TEST(steady_history_keeps_view_distance_when_clip_planes_change)
+{
+    constexpr float oldNear = 0.15f;
+    const float oldRange = RS::ComputeLogDepthRange(oldNear, 1500.f);
+    const auto identity = RS::LogDepthHistory(oldNear,oldRange,oldNear,oldRange);
+    CHECK(identity.scale == 1.f && identity.bias == 0.f);
+    for (float nearClip : {0.01f, oldNear, 0.5f})
+        for (float farClip : {500.f, 1500.f, 4000.f})
+        {
+            const float range = RS::ComputeLogDepthRange(nearClip, farClip);
+            const auto history = RS::LogDepthHistory(oldNear,oldRange,nearClip,range);
+            for (float distance : {0.5f, 6.1f, 80.f, 499.f})
+            {
+                const float previous = std::log2(distance / oldNear) / oldRange;
+                const float current = std::log2(distance / nearClip) / range;
+                CHECK(std::abs(previous * history.scale + history.bias - current) < 0.000001f);
+            }
+        }
+}
+
 TEST(light_volume_depth_handles_cones_crossing_the_camera)
 {
     constexpr float nearClip = 0.05f, farClip = 4500.f;

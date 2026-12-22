@@ -2182,7 +2182,11 @@ public:
         if (!depthRT || !depthRT->mD3DTexture || !DepthHistory.Ensure(device, HistoryWidth, HistoryHeight, D3DFMT_R32F))
             return;
 
-        bool historyValid = CanReproject(DepthHistory.written);
+        const bool historyValid = CanReproject(DepthHistory.written);
+        const auto history = historyValid
+            ? RenderScene::LogDepthHistory(PreviousCamera.Near, PreviousCamera.LogDepthRange,
+                                           CurrentCamera.Near, CurrentCamera.LogDepthRange)
+            : RenderScene::LogDepthTransform{};
         auto width = static_cast<float>(HistoryWidth);
         auto height = static_cast<float>(HistoryHeight);
         // A neighbourhood more than 2% of the distance deep is an edge
@@ -2191,7 +2195,7 @@ public:
         {
             1.0f / width, 1.0f / height, width, height,
             0.1f, 0.5f, 0.25f, historyValid ? 1.0f : 0.0f,
-            edge, 0.0f, 0.0f, 0.0f,
+            edge, history.scale, history.bias, 0.0f,
         };
 
         const bool drawn = RunFullscreen(device, { DepthHistory.Next(), SteadyDepthPS, width, height, constants, 3 },

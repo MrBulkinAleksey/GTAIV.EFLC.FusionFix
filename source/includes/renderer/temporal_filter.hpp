@@ -139,6 +139,20 @@ namespace RenderScene
         return std::isfinite(ratio) ? std::log2(ratio) : 0.f;
     }
 
+    // Both cameras are valid when history is available. Re-encode the
+    // same view distance before clamping it to the current neighbourhood.
+    struct LogDepthTransform
+    {
+        float scale = 1.f, bias = 0.f;
+    };
+
+    inline LogDepthTransform LogDepthHistory(float previousNear, float previousRange, float currentNear, float currentRange)
+    {
+        const float shift = previousNear == currentNear ? 0.f :
+            float(std::log2(double(previousNear) / currentNear) / currentRange);
+        return {previousRange / currentRange, shift};
+    }
+
     // One axis of the 3x3 Gaussian reconstruction kernel. Subtract the
     // nearest tap's squared distance before exponentiating. The common
     // jitter squared term cancels, and one weight is always exactly one.

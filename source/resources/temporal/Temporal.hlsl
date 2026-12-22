@@ -518,7 +518,7 @@ sampler2D SteadyMotionTex : register(s2);
 
 float4 gSteadyTexel  : register(c0); // 1 / width, 1 / height, width, height
 float4 gSteadyBlend  : register(c1); // x: minimum current weight, y: maximum, z: weight per pixel of motion, w: history valid
-float4 gSteadyEdge   : register(c2); // x: depth range of the neighbourhood that counts as an edge
+float4 gSteadyEdge   : register(c2); // x: edge threshold, yz: previous to current log depth scale and bias
 
 float4 PS_SteadyDepth(float2 uv : TEXCOORD0) : COLOR0
 {
@@ -542,7 +542,10 @@ float4 PS_SteadyDepth(float2 uv : TEXCOORD0) : COLOR0
 
     float2 motion = HistoryMotion(SteadyMotionTex, uv, gSteadyTexel.xy, nearestOffset, receiver);
     float2 historyUV = uv + motion;
-    float history = clamp(tex2Dlod(SteadyHistTex, float4(historyUV, 0.0, 0.0)).r, layers.closest, farthest);
+    float previous = tex2Dlod(SteadyHistTex, float4(historyUV, 0.0, 0.0)).r;
+    // Clear depth represents sky even when the far plane moves out.
+    float converted = previous >= 1.0 ? 1.0 : previous * gSteadyEdge.y + gSteadyEdge.z;
+    float history = clamp(converted, layers.closest, farthest);
     float speed = length(motion * gSteadyTexel.zw);
     float weight = lerp(gSteadyBlend.x, gSteadyBlend.y, saturate(speed * gSteadyBlend.z));
     return float4(lerp(history, now, weight), 0.0, 0.0, 1.0);
