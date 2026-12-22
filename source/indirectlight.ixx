@@ -82,7 +82,6 @@ static bool RenderFused(IDirect3DDevice9* pDevice, ID3DXEffect* effect, const D3
     effect->SetTexture(h.ContactInTex2D, shadows.targets[Layout::Filter].texture);
     effect->SetTexture(h.SSRAccumTex2D, gi.History(prev).texture);
     effect->SetTexture(h.ContactHistTex2D, shadows.History(contactPrev).texture);
-    BindMotionVectors(effect, history || contactHistory);
     effect->SetFloat(h.fTemporalBlend, history ? R.fGITemporalBlend : 0.0f);
     effect->SetFloat(h.fContactBlend, contactHistory ? R.fContactTemporalBlend : 0.0f);
     if (!DrawEffectPass(pDevice, effect, h.techGIContactTemporal, gi.History(next).surface,
@@ -218,7 +217,9 @@ export void RenderIndirectLight(IDirect3DDevice9* pDevice)
     effect->SetTexture(h.DepthTex2D, depth);
     effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture);
     BindHistoryDepth(effect, h);
-    BindMotionVectors(effect, true); // The scene history was validated above, independent of GI accumulation.
+    // The march and both temporal paths share the scene's motion.
+    // Each blend factor gates its own history independently.
+    BindMotionVectors(effect, true);
     if (hasNormals)
         effect->SetTexture(h.NormalTex2D, R.mNormalRT->mD3DTexture);
     effect->SetFloat(h.fUseGBufferNormals, (hasNormals && R.bSSRGBufferNormals) ? 1.0f : 0.0f);
@@ -296,7 +297,6 @@ export void RenderIndirectLight(IDirect3DDevice9* pDevice)
         effect->SetTexture(h.SSRResultTex2D, gathered);
         effect->SetTexture(h.SSRAccumTex2D, gi.History(prev).texture);
         const bool history = FrameHistory::CanReproject(gi.historyFrame);
-        BindMotionVectors(effect, history);
         effect->SetFloat(h.fTemporalBlend, history ? R.fGITemporalBlend : 0.0f);
         effect->SetFloat(h.fTemporalAnySurface, 1.0f);
         // The SSR pass left the menu's debug view in fDebugMode; view 10 would turn this pass into its own.

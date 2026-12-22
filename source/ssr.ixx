@@ -234,7 +234,9 @@ export void RenderScreenSpaceReflections()
 
     effect->SetTexture(h.DepthTex2D, depth);
     effect->SetTexture(h.HistoryTex2D, ssrOn ? R.SSRHistoryTex->mD3DTexture : nullptr);
-    BindMotionVectors(effect, ssrOn || rtOn);
+    // The trace, resolve and temporal pass share this binding. A zero
+    // temporal blend seeds history before the shader reads motion.
+    BindMotionVectors(effect, true);
     // Last frame's fog pass copied this depth along with the history; this frame's has not
     // run yet.
     BindHistoryDepth(effect, h);
@@ -495,7 +497,6 @@ export void RenderScreenSpaceReflections()
         effect->SetTexture(h.SSRAccumTex2D, previous.texture);
         effect->SetTexture(h.SSRHitDistTex2D, distanceTex);
         const bool history = FrameHistory::CanReproject(work.historyFrame);
-        BindMotionVectors(effect, history);
         effect->SetFloat(h.fTemporalBlend, history ? R.fSSRTemporalBlend : 0.0f);
         effect->SetFloat(h.fTemporalAnySurface, 0.0f);
         if (SSRTrace::Active())

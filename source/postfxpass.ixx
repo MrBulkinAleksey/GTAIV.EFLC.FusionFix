@@ -565,10 +565,15 @@ namespace PostFxPass
     void BindMotionVectors(ID3DXEffect* effect, const Handles& h, bool history)
     {
         auto motion = history ? FrameHistory::MotionVectors() : nullptr;
-        auto jitter = FrameHistory::JitterDeltaUV();
-        effect->SetTexture(h.MotionTex2D, motion);
-        effect->SetFloat(h.fUseMotion, motion ? 1.0f : 0.0f);
-        effect->SetFloatArray(h.vec2MotionJitter, jitter.data(), 2);
+        // A failed parameter update can leave the preceding frame bound.
+        // Fall back to the camera unless both motion inputs are current.
+        bool ready = SUCCEEDED(effect->SetTexture(h.MotionTex2D, motion)) && motion;
+        if (ready)
+        {
+            const auto jitter = FrameHistory::JitterDeltaUV();
+            ready = SUCCEEDED(effect->SetFloatArray(h.vec2MotionJitter, jitter.data(), 2));
+        }
+        effect->SetFloat(h.fUseMotion, ready ? 1.0f : 0.0f);
     }
 
     export void BindMotionVectors(ID3DXEffect* effect, bool history)
