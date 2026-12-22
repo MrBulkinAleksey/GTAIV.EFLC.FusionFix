@@ -628,10 +628,10 @@ float3 SampleSignBounds(float3 origin, float3 n, float3 diffuseDir, inout uint s
 
 // Convert the area density to solid angle for every proposal covering this
 // direction, including overlapping triangles. Visibility is evaluated separately.
-float NeePdf(uint4 ids, float4 probabilities, float3 origin, float3 dir)
+float NeePdf(uint4 ids, float4 probabilities, float3 origin, float3 dir, uint count)
 {
     float pdf = 0.0;
-    [unroll] for (uint i = 0; i < 4; ++i)
+    [unroll(4)] for (uint i = 0; i < count; ++i)
     {
         if (probabilities[i] <= 0.0) continue;
         NeeTriangle tri = neeTriangles[max(1u, ids[i]) - 1u];
@@ -644,7 +644,7 @@ float NeePdf(uint4 ids, float4 probabilities, float3 origin, float3 dir)
         bool rect = tri.radius < 0.0;
         float bound = rect ? max(uvt.x,uvt.y) : uvt.x+uvt.y;
         if (all(uvt.xy >= -1e-6) && bound <= 1.000001 && uvt.z > 0.0)
-            pdf += MeshDensity(probabilities[i],rect,uvt.z,abs(det));
+            pdf += MeshDensityFromDistanceSquared(probabilities[i],rect,uvt.z*uvt.z,abs(det));
     }
     return pdf;
 }
@@ -703,10 +703,20 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
         [branch] if (companion && needWeight)
         {
             float cosine = CosineDensity(saturate(dot(n,diffuseDir)));
-            diffuseWeight = EmitterBalance(cosine,NeePdf(ids,weights,origin,diffuseDir),false);
+            diffuseWeight = EmitterBalance(cosine,NeePdf(ids,weights,origin,diffuseDir,4u),false);
         }
         if (dot(n,delta) <= 0.0) return 0.0;
-        ray.Direction = normalize(delta);
+        const float distanceSquared = dot(delta,delta);
+        ray.Direction = delta * rsqrt(distanceSquared);
+        // The sampled point is on this proposal by construction. A second
+        // barycentric test can lose it on thin edges. Keep the sampled
+        // distance even when the ray reaches a different emitter first.
+        const float det = abs(dot(target.u,cross(ray.Direction,target.v)));
+        density = MeshDensityFromDistanceSquared(weights[selected],target.radius < 0.0,distanceSquared,det);
+        // Only the other three proposals can contribute overlap. Replace
+        // the chosen slot with the last one before tracing visibility.
+        ids[selected] = ids.w;
+        weights[selected] = weights.w;
     }
 
     // Both proposals use the same emission stack and visibility query.
@@ -723,7 +733,7 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     else
     {
         CountEvent(21);
-        density = NeePdf(ids,weights,origin,ray.Direction);
+        density += NeePdf(ids,weights,origin,ray.Direction,3u);
         if (density <= 0.0) return 0.0;
     }
     if (tile < GuideTiles && t > 0.0) InterlockedOr(workList[GUIDE_OBSERVATIONS + tile],2u);

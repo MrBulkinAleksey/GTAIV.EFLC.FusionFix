@@ -57,9 +57,9 @@ DXR_MIS float GgxVisibleWeight(float nv, float nl, float rootV, float rootL)
 }
 
 // det is the projected parallelogram area. A triangle covers half of it.
-DXR_MIS float MeshDensity(float probability, bool rectangle, float distanceToPlane, float det)
+DXR_MIS float MeshDensityFromDistanceSquared(float probability, bool rectangle, float distanceSquared, float det)
 {
-    return probability * (rectangle ? 1.0f : 2.0f) * distanceToPlane * distanceToPlane / det;
+    return det >= 1e-8f ? probability * (rectangle ? 1.0f : 2.0f) * distanceSquared / det : 0.0f;
 }
 
 DXR_MIS float SignDensity(float area, float axisCosine)

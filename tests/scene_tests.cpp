@@ -6619,13 +6619,21 @@ TEST(scene_emitter_balance_preserves_overlapping_proposals)
     using namespace DxrReflections;
     // A perpendicular rectangle of area 4 at 2 m and two equiprobable
     // triangles spanning that rectangle give the same density per sr.
-    CHECK(MeshDensity(1,true,2,4)==1.f);
-    CHECK(MeshDensity(0.5f,false,2,4)==1.f);
+    CHECK(MeshDensityFromDistanceSquared(1,true,4,4)==1.f);
+    CHECK(MeshDensityFromDistanceSquared(0.5f,false,4,4)==1.f);
+    // At a grazing angle the chosen point remains on its own proposal.
+    // A closer layer affects visibility but not this sampled distance.
+    for (bool rectangle : {false,true})
+        for (float det : {1e-8f,0.001f,0.75f,4.f})
+            CHECK(MeshDensityFromDistanceSquared(0.25f,rectangle,25.f,det) == (rectangle ? 6.25f : 12.5f)/det);
+    CHECK(MeshDensityFromDistanceSquared(0.25f,true,25.f,0.f) == 0.f);
+    CHECK(MeshDensityFromDistanceSquared(0.25f,false,25.f,1e-9f) == 0.f);
     CHECK(SignDensity(1,1)==1.f && SignDensity(1,0.5f)==8.f);
     CHECK(CosineDensity(-1)==0.f && std::abs(CosineDensity(1)*3.14159265f-1)<1e-6f);
     CHECK(EmitterBalance(1e-10f,0)==1.f && GuideFactor(0.1f,0,true)==0.f);
     CHECK(GuideFactor(0.2f,0.1f,false)==1.f && GuideFactor(0.1f,0.2f,false)==0.5f);
-    const float overlap=MeshDensity(0.75f,true,2,4)+MeshDensity(0.25f,false,1,2);
+    const float overlap = MeshDensityFromDistanceSquared(0.75f,true,4,4) + MeshDensityFromDistanceSquared(0.25f,false,1,2);
+    CHECK(overlap == 1.f);
     for (float q : {overlap,0.00001f,0.05f,10000.f})
         for (float nl : {1e-8f,0.01f,0.35f,1.f})
         {
