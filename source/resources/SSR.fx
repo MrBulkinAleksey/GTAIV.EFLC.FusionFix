@@ -532,13 +532,18 @@ bool OutsideViewport(float2 uv)
     return !(all(uv >= 0.0) && all(uv < 1.0));
 }
 
+float HistoryDepthTolerance(float z)
+{
+    return 0.05 * z + 0.1;
+}
+
 // Include the bounds test in the branch guarding the texture read. A
 // logical operator at the call site can still evaluate both operands.
 bool HistoryMatches(float2 uv, float expectedZ, bool checkDepth, bool offScreen)
 {
     [branch]
     if (!offScreen && fUsePrevDepth > 0.0 && checkDepth)
-        return abs(PrevLinearDepth(uv) - expectedZ) <= 0.05 * expectedZ + 0.1;
+        return abs(PrevLinearDepth(uv) - expectedZ) <= HistoryDepthTolerance(expectedZ);
     return !offScreen;
 }
 
@@ -569,12 +574,17 @@ float3 ReconstructNormal(float2 uv, float3 C)
 }
 
 // _DEFERRED_GBUFFER_1_ decoded the way deferred_lighting decodes it, in world space.
-float3 GBufferNormalWorld(float2 uv)
+float3 GBufferNormalVector(float2 uv)
 {
     float4 g = tex2Dlod(NormalTex, float4(uv, 0, 0));
     float3 f = frac(g.w * float3(0.998046875, 7.984375, 63.875));
     f.xy -= f.yz * 0.125;
-    return normalize(g.xyz * 256.0 + f - 127.999992);
+    return g.xyz * 256.0 + f - 127.999992;
+}
+
+float3 GBufferNormalWorld(float2 uv)
+{
+    return normalize(GBufferNormalVector(uv));
 }
 
 // vec4WaterToView rotates world into reconstruction space; its transpose rotates back.
@@ -595,7 +605,7 @@ float3 WorldToView(float3 v)
 // faces the camera and the reflected ray heads straight back, and roads turn into noise.
 float3 GBufferNormal(float2 uv)
 {
-    return normalize(WorldToView(GBufferNormalWorld(uv)));
+    return normalize(WorldToView(GBufferNormalVector(uv)));
 }
 
 // Interleaved gradient noise in (0, 1], fixed per pixel so it does not flicker between frames.
@@ -849,7 +859,7 @@ float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade)
     if (fUsePrevDepth > 0.0 && confidence > 0.0)
     {
         float prevZ = PrevLinearDepth(histUV);
-        float tolerance = 0.05 * prevSurfZ + 0.1;
+        float tolerance = HistoryDepthTolerance(prevSurfZ);
         confidence *= 1.0 - smoothstep(tolerance * 0.5, tolerance, abs(prevZ - prevSurfZ));
     }
 
@@ -987,7 +997,15 @@ float3 ScreenFallback(float3 C, float3 n, out float weight)
     for (int k = 1; k <= 24; ++k)
     {
         float2 pathUV = lerp(ray.uv0, endUV, k / 24.0);
-        float pathZ = LinearDepth(pathUV);
+        float rawDepth = tex2Dlod(DepthTex, float4(pathUV, 0, 0)).r;
+        // A gap past a foreground silhouette can expose sky. Leave it
+        // to the environment instead of projecting it onto a wall.
+        if (rawDepth >= 0.9999)
+        {
+            if (behind) break;
+            continue;
+        }
+        float pathZ = DecodeDepth(rawDepth);
         if (pathZ < C.z * 0.7)
         {
             behind = true;
@@ -1008,16 +1026,27 @@ float3 ScreenFallback(float3 C, float3 n, out float weight)
             break;
         if (!HistoryMatches(pathHist, expectedDepth, true, false))
             continue;
-        float2 r = 0.01 * float2(vec2InvViewportSize.x / vec2InvViewportSize.y, 1.0);
-        float3 c = 0.0;
-        c += tex2Dlod(HistoryTex, float4(pathHist, 0, 0)).rgb;
-        c += tex2Dlod(HistoryTex, float4(saturate(pathHist + float2(r.x, 0.0)), 0, 0)).rgb;
-        c += tex2Dlod(HistoryTex, float4(saturate(pathHist - float2(r.x, 0.0)), 0, 0)).rgb;
-        c += tex2Dlod(HistoryTex, float4(saturate(pathHist + float2(0.0, r.y)), 0, 0)).rgb;
-        c += tex2Dlod(HistoryTex, float4(saturate(pathHist - float2(0.0, r.y)), 0, 0)).rgb;
+        // The cross extends 1% of the screen height. Its centre may
+        // belong to the road while an arm still lands on the player.
+        float3 c = tex2Dlod(HistoryTex, float4(pathHist, 0, 0)).rgb;
+        float taps = 1.0;
+        [branch] if (fUsePrevDepth > 0.0)
+        {
+            float2 r = 0.01 * float2(vec2InvViewportSize.x / vec2InvViewportSize.y, 1.0);
+            float tolerance = HistoryDepthTolerance(expectedDepth);
+            [loop] for (int j = 0; j < 4; ++j)
+            {
+                float2 offset = j < 2 ? float2(r.x, 0.0) : float2(0.0, r.y);
+                float2 tap = pathHist + (j % 2 == 0 ? offset : -offset);
+                if (OutsideViewport(tap)) continue;
+                if (abs(PrevLinearDepth(tap) - expectedDepth) > tolerance) continue;
+                c += tex2Dlod(HistoryTex, float4(tap, 0, 0)).rgb;
+                taps += 1.0;
+            }
+        }
         // Near enough to what the ray would have hit to take its full weight, as the hits
         // beside it do; at fFallback's 0.8 the figure stayed a shade darker.
-        return clamp(c * 0.2, 0.0, HISTORY_CLAMP) * SSR_SCALE;
+        return clamp(c / taps, 0.0, HISTORY_CLAMP) * SSR_SCALE;
     }
     // No point past him: NeighbourFill takes over.
     weight = 0.0;
