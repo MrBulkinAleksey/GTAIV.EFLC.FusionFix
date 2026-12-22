@@ -3185,6 +3185,25 @@ TEST(interpolation_tracks_only_matching_moving_dark_edges)
     CHECK(ShadowEdgeWeight(0.f,0.2f,0.2f,0.f) == 0.f); // highlight
 }
 
+TEST(shadow_edges_reject_a_nearby_tyre_and_follow_a_static_road_through_camera_motion)
+{
+    using UpscaleInput::StaticShadowReceiver;
+    for (float w : {0.5f,1.f,2.f})
+    {
+        // The centre at x=100 projects to 108. A stationary tap at
+        // x=140 projects to 150 under a 5% increase in magnification.
+        CHECK(StaticShadowReceiver(108.f,50.f,108.f*w,50.f*w,w));
+        CHECK(StaticShadowReceiver(150.f,50.f,150.f*w,50.f*w,w));
+        CHECK(!StaticShadowReceiver(148.f,50.f,150.f*w,50.f*w,w));
+        // A wheel travelling with the camera stays at x=103. The road
+        // under it moved by just over eight pixels at the same depth.
+        CHECK(!StaticShadowReceiver(103.f,50.f,111.15f*w,50.f*w,w));
+        CHECK(StaticShadowReceiver(111.f,50.f,111.15f*w,50.f*w,w));
+        CHECK(!StaticShadowReceiver(111.f,51.f,111.15f*w,50.f*w,w));
+    }
+    CHECK(!StaticShadowReceiver(108.f,50.f,-108.f,-50.f,-1.f));
+}
+
 TEST(fast_shadow_edges_can_cross_the_near_tap_in_either_direction)
 {
     using namespace UpscaleInput;

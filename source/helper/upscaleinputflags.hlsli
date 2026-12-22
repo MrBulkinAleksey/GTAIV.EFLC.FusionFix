@@ -135,6 +135,13 @@ INPUT_SHARED bool MotionVisible(float x, float y, MotionWindow bounds)
     return x >= bounds.left && y >= bounds.top && x < bounds.right && y < bounds.bottom;
 }
 
+// Compare the measured previous position to the camera projection at
+// this tap. Even one static road has a velocity gradient during a turn.
+INPUT_SHARED bool StaticShadowReceiver(float oldX, float oldY, float clipX, float clipY, float clipW)
+{
+    return FollowsCameraProjection(clipX - clipW*oldX, clipY - clipW*oldY, clipW);
+}
+
 INPUT_SHARED bool InputBorrowInside(float x, float y, int dx, int dy, MotionWindow bounds)
 {
     return MotionVisible(x,y,bounds) && MotionVisible(x + float(dx),y + float(dy),bounds);

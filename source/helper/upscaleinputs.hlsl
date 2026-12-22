@@ -231,18 +231,17 @@ static const float ShadowMinInverseDepth = 1.0 / 32.0;
 
 // The dedicated pass cannot read the neighbour's in-flight lighting UAV.
 // Reject silhouettes before loading either HDR colour in that variant.
-bool ShadowNeighbour(int2 tap, float inverseZ, float limit, out float light)
+bool ShadowNeighbour(int2 tap, float inverseZ, float limit, out float2 field)
 {
-    light = 0.0;
+    field = 0.0;
     if (any(uint2(tap) >= renderSize)) return false;
 #ifdef STORE_SHADOW_INPUTS
     const float z = LightingInverseDepth(depth[tap],inverseDepth.x,inverseDepth.y);
     [branch] if (!(abs(z - inverseZ) <= limit)) return false;
-    light = LightingDelta(tap,max(litScene[tap].rgb,0.0));
+    field = float2(LightingDelta(tap,max(litScene[tap].rgb,0.0)),z);
 #else
-    const float2 neighbour = preparedLighting[tap];
-    if (!(abs(neighbour.y - inverseZ) <= limit)) return false;
-    light = neighbour.x;
+    field = preparedLighting[tap];
+    if (!(abs(field.y - inverseZ) <= limit)) return false;
 #endif
     return true;
 }
@@ -264,9 +263,8 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     const float3 ray = mul(previousXYW,float4(centre,0.0,1.0));
     const float3 translation = float3(previousXYW[0].z,previousXYW[1].z,previousXYW[2].z);
     const float3 camera = ray + translation * now.y;
-    const float2 drift = camera.xy - camera.z * old;
     const float limit = 0.04 * now.y;
-    if (!FollowsCameraProjection(drift.x,drift.y,camera.z) ||
+    if (!StaticShadowReceiver(old.x,old.y,camera.x,camera.y,camera.z) ||
         !(abs(prior.y * camera.z - now.y) <= limit)) return mv;
 
     // Zero reciprocal depth removes eye translation while retaining
@@ -288,32 +286,37 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     [branch] if (features & InputTransparency)
         if (InputAlpha(p) >= 0.1) return mv;
 #endif
-    const int2 tap = p + int2(round(shift * min(1.0,3.0 * rsqrt(pixelsSq))));
-    float neighbourLight;
-    if (!ShadowNeighbour(tap,now.y,limit,neighbourLight)) return mv;
-    [branch] if (SearchShadowEndpoint(pixelsSq,now.x,neighbourLight,prior.x,match.x))
+    int2 tap = p + int2(round(shift * min(1.0,3.0 * rsqrt(pixelsSq))));
+    float2 neighbour;
+    if (!ShadowNeighbour(tap,now.y,limit,neighbour)) return mv;
+    [branch] if (SearchShadowEndpoint(pixelsSq,now.x,neighbour.x,prior.x,match.x))
     {
         // The near tap still lies inside the swept strip. Confirm the
         // opposite side at the predicted endpoint on the same receiver.
         const int2 endpoint = p + int2(round(shift));
         if (all(endpoint == tap)) return mv;
-        if (!ShadowNeighbour(endpoint,now.y,limit,neighbourLight)) return mv;
-        [branch] if (!(ShadowMismatch(neighbourLight,prior.x) < ShadowMinEvidence)) return mv;
-        const float2 donor = velocity[endpoint];
-        const float2 delta = (donor - mv) * float2(renderSize);
-        if (!MotionWithinViewport(donor.x,donor.y) || !FollowsCameraProjection(delta.x,delta.y,1.0)) return mv;
-        [branch] if (features & InputTransparency)
-            if (InputAlpha(endpoint) >= 0.1) return mv;
+        tap = endpoint;
+        if (!ShadowNeighbour(tap,now.y,limit,neighbour)) return mv;
+        [branch] if (!(ShadowMismatch(neighbour.x,prior.x) < ShadowMinEvidence)) return mv;
     }
-    const float weight = ShadowEdgeWeight(now.x,neighbourLight,prior.x,match.x);
-#ifndef STORE_SHADOW_INPUTS
-    // The shared field already contains the neighbouring light. Only a
-    // surviving correction needs to exclude dilation and reflected motion.
+    const float weight = ShadowEdgeWeight(now.x,neighbour.x,prior.x,match.x);
     [branch] if (!(weight > 0.0)) return mv;
+#ifndef STORE_SHADOW_INPUTS
+    // Keep reflected motion and repaired inputs intact.
     [branch] if (any(velocity[p] != mv)) return mv;
     [branch] if (features & InputTransparency)
         if (InputAlpha(p) >= 0.1) return mv;
 #endif
+    // A tyre at the contact patch can pass the road's depth test. Check
+    // both short and long edge candidates against their own camera motion.
+    const float2 donor = velocity[tap];
+    const float2 tapCentre = float2(tap) + sampleOffset;
+    const float2 tapOld = tapCentre + donor * float2(renderSize);
+    const float3 tapClip = mul(previousXYW,float4(tapCentre,neighbour.y,1.0));
+    if (!MotionWithinViewport(donor.x,donor.y) || !MotionVisible(tapOld.x,tapOld.y,motionWindow) ||
+        !StaticShadowReceiver(tapOld.x,tapOld.y,tapClip.x,tapClip.y,tapClip.z)) return mv;
+    [branch] if (features & InputTransparency)
+        if (InputAlpha(tap) >= 0.1) return mv;
     return mv - shift * weight / float2(renderSize);
 }
 
