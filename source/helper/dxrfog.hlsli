@@ -48,8 +48,9 @@ float3 FogAperturePower(LocalLight lamp, float3 delta)
     float distanceSq = d2 * lamp.inverseRadius * lamp.inverseRadius;
     float range = 1.0 - distanceSq;
     if (d2 < 0.01 || !InApertureRange(lamp.flags,range,(passOptions.w & QuarticLights) != 0u)) return 0.0;
-    float3 l = delta * rsqrt(d2);
-    float power = DirectAttenuation(lamp,l,l,RangeAttenuation(lamp,range));
+    // No receiver normal in air. Only a projector needs the unit direction.
+    float power = RangeAttenuation(lamp,range);
+    if (lamp.flags & LightFlagSpot) power *= SpotAttenuation(lamp,delta * rsqrt(d2));
     if (lamp.flags >> 22u)
     {
         float radius = float((lamp.flags >> 13u) & 511u) / 256.0;
@@ -81,7 +82,7 @@ float3 FogLamp(float3 p, inout uint hint, bool volume)
             direct = c;
         }
     }
-    if (strongest > 0.002)
+    if (RankedLampVisible(strongest))
     {
         const float3 delta = target - p;
         float distanceToLamp = length(delta);
@@ -293,6 +294,9 @@ void MergeFogLight(inout FogReservoir r, uint2 old, uint id, float3 p, float fre
     if (uint(lamp.pad.y) != (old.x >> 16u) || (lamp.flags & (LightFlagEmergency | LightFlagFill))) return;
     FogApertures pair;
     float power = RadiancePeak(FogLampPower(lamp,p,pair));
+    // Apply the fresh cutoff at the destination before a previous cell's
+    // normalization can amplify a lamp outside the current proposal set.
+    if (!RankedLampVisible(power)) return;
     float weight = power * f16tof32(old.y);
     if (weight <= 0.0 || !isfinite(weight)) return;
     CountEvent(49);
@@ -342,7 +346,7 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
         FogApertures pair;
         float3 c = FogLampPower(lamp,p,pair);
         float power = RadiancePeak(c);
-        if (power <= 0.002) continue;
+        if (!RankedLampVisible(power)) continue;
         if (lamp.flags & LightFlagEmergency)
         {
             if (power > RadiancePeak(flash)) { flash = c; flashDelta = pair.delta; }

@@ -525,32 +525,32 @@ float FillPower(LocalLight light, float range, float cosine, float3 dir)
     return PointFillAttenuation(range,cosine);
 }
 
+float SpotAttenuation(LocalLight light, float3 dir)
+{
+    const float cosAngle = dot(-dir, light.direction);
+    if (cosAngle <= light.outerCos) return 0.0;
+    float spot = SpotConeWeight(cosAngle,light.outerCos,light.innerCos);
+    // A projected cutoff needs a well-defined horizontal axis.
+    if ((light.flags & LightFlagAsymmetricBeam) && abs(light.direction.z) < 0.7)
+    {
+        float3 right = normalize(cross(light.direction, float3(0, 0, 1)));
+        float3 up = cross(right, light.direction);
+        float lx = dot(-dir, right);
+        float ly = dot(-dir, up);
+        float cutoff = smoothstep(0.14 + max(0.0, lx) * 0.18, -0.02, ly);
+        float lobeSum = exp(-18.0 * ((lx - 0.12) * (lx - 0.12) + (ly + 0.05) * (ly + 0.05))) +
+                        exp(-18.0 * ((lx + 0.12) * (lx + 0.12) + (ly + 0.05) * (ly + 0.05)));
+        spot *= BeamWeight(cutoff,lobeSum);
+    }
+    return spot;
+}
+
 float DirectAttenuation(LocalLight light, float3 normal, float3 dir, float attenDist)
 {
     const float nl = dot(normal, dir);
     if (nl <= 0.0) return 0.0;
-
-    float spot = 1.0;
-    if (light.flags & LightFlagSpot)
-    {
-        const float cosAngle = dot(-dir, light.direction);
-        if (cosAngle <= light.outerCos) return 0.0;
-        spot = SpotConeWeight(cosAngle,light.outerCos,light.innerCos);
-        // A projected cutoff needs a well-defined horizontal axis.
-        if ((light.flags & LightFlagAsymmetricBeam) && abs(light.direction.z) < 0.7)
-        {
-            float3 right = normalize(cross(light.direction, float3(0, 0, 1)));
-            float3 up = cross(right, light.direction);
-            float lx = dot(-dir, right);
-            float ly = dot(-dir, up);
-            float cutoff = smoothstep(0.14 + max(0.0, lx) * 0.18, -0.02, ly);
-            float lobeSum = exp(-18.0 * ((lx - 0.12) * (lx - 0.12) + (ly + 0.05) * (ly + 0.05))) +
-                            exp(-18.0 * ((lx + 0.12) * (lx + 0.12) + (ly + 0.05) * (ly + 0.05)));
-            spot *= BeamWeight(cutoff,lobeSum);
-        }
-    }
-
-    return attenDist * spot * nl;
+    if (light.flags & LightFlagSpot) attenDist *= SpotAttenuation(light,dir);
+    return attenDist * nl;
 }
 
 float3 WeightGuide(float3 pairedLight, float3 guideOnly, float cosine, float density, bool companion)
