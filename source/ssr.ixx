@@ -405,13 +405,13 @@ export void RenderScreenSpaceReflections()
             if (traceOk && canTraceGlass) R.vehicleGlassRequestFrame = FrameHistory::Frame();
             effect->SetTexture(h.vehicleGlassTex, nullptr);
             ProfilerMark(pDevice, kProfSSRTrace, false);
-            if (gate && !distances)
+            const bool distanceBound = SUCCEEDED(effect->SetTexture(h.SSRHitDistTex2D, gate && distances ? distanceTex : nullptr));
+            if (gate && (!distances || !distanceBound))
             {
                 neighbours = false;
                 effect->SetFloat(h.fNeighbourFill, 0.0f);
             }
-            effect->SetFloat(h.fFillMinDistance, gate && distances ? R.fSSRNeighbourFillMinDistance / (std::max)(R.fSSRMaxDistance, 0.01f) : 0.0f);
-            effect->SetTexture(h.SSRHitDistTex2D, gate && distances ? distanceTex : nullptr);
+            effect->SetFloat(h.fFillMinDistance, gate && neighbours ? R.fSSRNeighbourFillMinDistance / (std::max)(R.fSSRMaxDistance, 0.01f) : 0.0f);
         }
         else
         {
@@ -419,13 +419,15 @@ export void RenderScreenSpaceReflections()
             effect->SetTexture(h.MarchDepthTex2D, nullptr);
         }
 
-        const bool boundTrace = SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, trace));
+        // The effect retains texture parameters across techniques. A failed
+        // bind must not publish the previous pass as this frame's trace.
+        traceOk = traceOk && SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, trace));
         if (ssrOn && traceOk && rtOn)
         {
             // Half-size SSR already has one confidence per guide cell.
             // Full-size SSR needs the minimum across all covered pixels.
             bool ready = half;
-            if (!half && boundTrace && hasRayGrid && targets[Layout::HalfGuide].surface)
+            if (!half && hasRayGrid && targets[Layout::HalfGuide].surface)
             {
                 const auto guide = work.layout.size[Layout::HalfGuide];
                 screenQuad = ScreenQuad::Full(float(guide.width), float(guide.height));
@@ -447,19 +449,18 @@ export void RenderScreenSpaceReflections()
                 IDirect3DTexture9* texs[2] = { filterTexture, fill };
                 for (int step = 0; step < 2; ++step)
                 {
-                    effect->SetTexture(h.SSRFallbackTex2D, fill);
+                    if (FAILED(effect->SetTexture(h.SSRFallbackTex2D, fill))) break;
                     effect->SetFloat(h.fSpreadRadius, step ? 36.0f : 18.0f);
                     if (!draw(2, surfs[step])) break;
                     fill = texs[step];
                 }
             }
         }
-        if (!fill)
+        if (FAILED(effect->SetTexture(h.SSRFallbackTex2D, fill)) || !fill)
         {
             effect->SetFloat(h.fFallback, 0.0f);
             effect->SetFloat(h.fNeighbourFill, 0.0f);
         }
-        effect->SetTexture(h.SSRFallbackTex2D, fill);
         ProfilerMark(pDevice, kProfSSRResolve, true);
         resolved = traceOk && draw(3, ssrSurf);
         ProfilerMark(pDevice, kProfSSRResolve, false);
@@ -477,12 +478,11 @@ export void RenderScreenSpaceReflections()
     bool denoised = false;
     if (ssrOn && R.fSSRDenoiseRadius > 0.0f && filterSurface && filterTexture && h.techSSRDenoise)
     {
-        effect->SetTexture(h.SSRResultTex2D, ssrTex);
-        // The radius is in full size pixels, so the blur covers the same part of the screen.
-        effect->SetTexture(h.SSRFallbackTex2D, trace);
+        const bool bound = SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, ssrTex)) &&
+                           SUCCEEDED(effect->SetTexture(h.SSRFallbackTex2D, trace));
         const auto denoise = BindSurfaceDenoise(effect, half, rtOn ? 2.0f : 1.0f);
         SSRTrace::Contents(pDevice, "denoise input", ssrTex);
-        denoised = DrawEffectPass(pDevice, effect, denoise, filterSurface, passWidth, passHeight, kProfSSRDenoise);
+        denoised = bound && DrawEffectPass(pDevice, effect, denoise, filterSurface, passWidth, passHeight, kProfSSRDenoise);
         effect->SetTexture(h.SSRFallbackTex2D, nullptr);
         if (denoised) SSRTrace::Contents(pDevice, "denoise output", filterTexture);
     }
@@ -493,9 +493,9 @@ export void RenderScreenSpaceReflections()
         const int next = work.historyIndex ^ 1;
         const auto& previous = work.History(work.historyIndex);
         const auto& current = work.History(next);
-        effect->SetTexture(h.SSRResultTex2D, ssrResult);
-        effect->SetTexture(h.SSRAccumTex2D, previous.texture);
-        effect->SetTexture(h.SSRHitDistTex2D, distanceTex);
+        const bool bound = SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, ssrResult)) &&
+                           SUCCEEDED(effect->SetTexture(h.SSRAccumTex2D, previous.texture)) &&
+                           SUCCEEDED(effect->SetTexture(h.SSRHitDistTex2D, distanceTex));
         const bool history = FrameHistory::CanReproject(work.historyFrame);
         effect->SetFloat(h.fTemporalBlend, history ? R.fSSRTemporalBlend : 0.0f);
         effect->SetFloat(h.fTemporalAnySurface, 0.0f);
@@ -508,8 +508,8 @@ export void RenderScreenSpaceReflections()
             SSRTrace::Contents(pDevice, "temporal input", ssrResult);
             SSRTrace::Contents(pDevice, "temporal history", previous.texture);
         }
-        temporal = DrawEffectPass(pDevice, effect, h.techSSRTemporal, current.surface,
-                                  passWidth, passHeight, kProfSSRTemporal);
+        temporal = bound && DrawEffectPass(pDevice, effect, h.techSSRTemporal, current.surface,
+                                           passWidth, passHeight, kProfSSRTemporal);
         if (temporal)
         {
             ssrResult = current.texture;
