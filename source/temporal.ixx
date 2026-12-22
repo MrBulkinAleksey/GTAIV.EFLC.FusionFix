@@ -1599,14 +1599,29 @@ public:
     static inline uint32_t MotionFrame = 0;
     static inline bool PartialMotion = false;
 
+    // A render-scale change can replace the G-buffer between passes.
+    // Both gathers require one depth texel per history pixel.
+    static IDirect3DTexture9* CurrentLogDepth()
+    {
+        const auto& camera = TemporalAA::CurrentCamera;
+        if (static_cast<UINT>(camera.Width) != HistoryWidth || static_cast<UINT>(camera.Height) != HistoryHeight)
+            return nullptr;
+        auto* target = rage::grcTextureFactoryPC::GetRTByName("_DEFERRED_GBUFFER_3_");
+        auto* texture = target ? target->mD3DTexture : nullptr;
+        D3DSURFACE_DESC desc{};
+        if (!texture || FAILED(texture->GetLevelDesc(0, &desc)) ||
+            desc.Width != HistoryWidth || desc.Height != HistoryHeight)
+            return nullptr;
+        return texture;
+    }
+
     static bool RenderCameraMotion(IDirect3DDevice9* device, PostFxPass::SavedSamplerRange<0, 1>& sampler,
         IDirect3DSurface9* sceneDepth, IDirect3DSurface9*& writtenDepth)
     {
         using namespace TemporalAA;
 
-        auto depthRT = rage::grcTextureFactoryPC::GetRTByName("_DEFERRED_GBUFFER_3_");
-        if (!depthRT || !depthRT->mD3DTexture)
-            return false;
+        auto* logDepth = CurrentLogDepth();
+        if (!logDepth) return false;
 
         auto& camera = CurrentCamera;
         float constants[MotionPixelRegisters * 4]{};
@@ -1636,7 +1651,7 @@ public:
             return false;
         const bool ready = SetFullscreenStates(device, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN) &&
             SUCCEEDED(device->SetRenderState(D3DRS_COLORWRITEENABLE1, 0x0F)) &&
-            sampler.BindForDraw(0, depthRT->mD3DTexture, D3DTEXF_POINT) &&
+            sampler.BindForDraw(0, logDepth, D3DTEXF_POINT) &&
             SUCCEEDED(device->SetPixelShaderConstantF(0, constants, MotionPixelRegisters));
         const auto draw = [&](IDirect3DPixelShader9* shader)
         {
@@ -2202,8 +2217,8 @@ public:
             return;
         if (!MotionRT.Current()) return;
         auto device = RealDevice();
-        auto depthRT = rage::grcTextureFactoryPC::GetRTByName("_DEFERRED_GBUFFER_3_");
-        if (!depthRT || !depthRT->mD3DTexture || !DepthHistory.Ensure(device, HistoryWidth, HistoryHeight, D3DFMT_R32F))
+        auto* logDepth = CurrentLogDepth();
+        if (!logDepth || !DepthHistory.Ensure(device, HistoryWidth, HistoryHeight, D3DFMT_R32F))
             return;
 
         const bool historyValid = CanReproject(DepthHistory.written);
@@ -2223,7 +2238,7 @@ public:
         };
 
         const bool drawn = RunFullscreen(device, { DepthHistory.Next(), SteadyDepthPS, width, height, constants, 3 },
-            { { 0, depthRT->mD3DTexture }, { 1, DepthHistory.Previous() }, { 2, MotionRT.Texture() } });
+            { { 0, logDepth }, { 1, DepthHistory.Previous() }, { 2, MotionRT.Texture() } });
         if (drawn) DepthHistory.Commit();
     }
 
