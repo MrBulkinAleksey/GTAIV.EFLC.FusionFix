@@ -449,9 +449,19 @@ public:
     int nGIRays = 4;
     int nGISteps = 8;
     ScreenTargets<LightingLayout> giWork;
-    // What deferred_lighting gets this frame, null while there is none.
+    // Keep the previous result for SSGI feedback until the next march.
+    // Only the current result can contribute to deferred lighting and DXR.
     IDirect3DTexture9* GIResult = nullptr;
     uint32_t nGIResultFrame = 0; // Lighting can use a fresh result without temporal accumulation.
+    IDirect3DTexture9* CurrentGIResult() const
+    {
+        return nGIResultFrame && nGIResultFrame == FrameHistory::Frame() ? GIResult : nullptr;
+    }
+    void ClearGIResult()
+    {
+        GIResult = nullptr;
+        nGIResultFrame = 0;
+    }
     IndirectSettings giResultSettings{};
     bool bGIBound = false;
     // mMaterialIdRT on s11 during lighting, for skin in the light volume shaders.
@@ -1142,7 +1152,7 @@ public:
         namespace F = RayTracingSceneProtocol::ReflectionFlags;
         uint32_t result = RTReflectionsEnabled() ? F::Reflections : 0u;
         if (nAOAppliedFrame && nAOAppliedFrame == FrameHistory::Frame()) result |= F::ScreenAO;
-        if (GIResult && nGIResultFrame && nGIResultFrame == FrameHistory::Frame()) result |= F::ScreenGI;
+        if (CurrentGIResult()) result |= F::ScreenGI;
         if (pAmbientOcclusion && pAmbientOcclusion->get()) result |= RayTracingSceneProtocol::ReflectionFlags::AmbientOcclusion;
         if (pSunShadows && pSunShadows->get()) result |= RayTracingSceneProtocol::ReflectionFlags::SunShadows;
         if (pLocalShadows && pLocalShadows->get()) result |= RayTracingSceneProtocol::ReflectionFlags::LocalShadows;

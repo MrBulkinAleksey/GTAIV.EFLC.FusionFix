@@ -260,8 +260,7 @@ private:
         R.giWork.Release();
         R.ContactResult = nullptr;
         R.bContactValid = false;
-        R.GIResult = nullptr;
-        R.nGIResultFrame = 0;
+        R.ClearGIResult();
 
         R.skinLight.Release();
         R.sceneWidth = R.sceneHeight = 0;
@@ -2827,8 +2826,16 @@ public:
             R.bMaterialIdBound = true;
         }
 
-        // Indirect light, black while there is none; unbound after lighting.
-        BindDataSampler(pDevice, 8, R.GIResult ? static_cast<IDirect3DBaseTexture9*>(R.GIResult) : R.TransparentTex(), D3DTEXF_LINEAR);
+        // The early bind precedes the march. Leave last frame's feedback
+        // intact but never expose it as this frame's indirect light.
+        auto* gi = R.CurrentGIResult();
+        if (!gi || !BindDataSampler(pDevice, 8, gi, D3DTEXF_LINEAR))
+        {
+            // Neither DXR nor the next feedback correction should subtract
+            // a contribution that deferred lighting could not sample.
+            if (gi) R.ClearGIResult();
+            BindDataSampler(pDevice, 8, R.TransparentTex(), D3DTEXF_LINEAR);
+        }
         R.bGIBound = true;
 
         // Match the SSR receiver mask in all four deferred reflection

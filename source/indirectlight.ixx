@@ -112,8 +112,8 @@ export IndirectPass PrepareIndirectLight(IDirect3DDevice9* device)
     auto& gi = R.giWork;
     const auto& h = R.SSREffectHandles;
     auto skip = [&] {
-        gi.historyFrame = R.nGIResultFrame = 0;
-        R.GIResult = nullptr;
+        gi.historyFrame = 0;
+        R.ClearGIResult();
         return IndirectPass::Skip;
     };
     if (!R.SSGIEnabled() || R.fGIIntensity <= 0.0f || !R.SSREffect || !h.techSSGI)
@@ -140,11 +140,7 @@ export IndirectPass PrepareIndirectLight(IDirect3DDevice9* device)
         .scalar = false
     });
     // The previous output may have been a filter or history fallback.
-    if (gi.layout != plan)
-    {
-        R.GIResult = nullptr;
-        R.nGIResultFrame = 0;
-    }
+    if (gi.layout != plan) R.ClearGIResult();
     if (!PrepareScreenTargets(device, gi, plan)) return skip();
     const bool fuse = R.bFusedLightingPasses && !debugHistory && R.SSRDebugMode() != R.kContactDebugMode &&
         gi.targets[Layout::Filter].surface && gi.targets[Layout::Full].surface && gi.HasHistoryPair() &&
@@ -159,8 +155,7 @@ export void RenderIndirectLight(ScreenLightingPass& lighting)
     auto& R = PostFxResources;
     auto& gi = R.giWork;
     IDirect3DTexture9* prevGI = FrameHistory::CanReproject(R.nGIResultFrame) ? R.GIResult : nullptr;
-    R.GIResult = nullptr;
-    R.nGIResultFrame = 0;
+    R.ClearGIResult();
     auto* vp = rage::GetCurrentViewport();
     auto* depth = LightingDepth();
     auto& h = R.SSREffectHandles;
