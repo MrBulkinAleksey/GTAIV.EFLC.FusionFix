@@ -64,11 +64,8 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
         light = clamp(sceneColor[pixel].rgb, 0.0, 16.0);
         return true;
     }
-    if (storefront && spread <= 0.0)
-    {
-        light = max(secondaryColor[pixel].rgb, 0.0);
-        return true;
-    }
+    // A perfectly sharp pane still needs the same HDR response as a
+    // subpixel blur. PaneNeighbourWeight already excludes its outer taps.
     const bool subpixel = !storefront && spread <= 0.002;
     light = ScreenTap(secondaryColor[pixel].rgb,filterMode,subpixel);
     // Resolve subpixel hits on polished paint and the windscreen bounce
