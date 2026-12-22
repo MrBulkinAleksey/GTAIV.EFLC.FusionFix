@@ -144,13 +144,15 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     // The nearest fallback accepts a wider normal cone than GI. If it
     // has zero weight, the same tap also contributes nothing below.
     const float nearestAlignment = smoothstep(0.82,0.97,nearest.x);
-    const bool useNearest = !reuseTaps || (nearestAlignment > 0.0 && stable > 0.0);
+    // Empty cells invalidate the surface without clearing their payload.
+    // The comparison path must also respect this validity check.
+    const bool useNearest = nearest.x > InvalidAlignment && (!reuseTaps || (nearestAlignment > 0.0 && stable > 0.0));
     [branch] if (useNearest)
     {
         history = previousLighting[tap];
         if (separate) lastOcclusion = UnpackRgba8(receiverMaterials[VisibilityIndex(uint2(tap),parity ^ 1u)]);
     }
-    if (useNearest && nearest.x > InvalidAlignment && all(isfinite(history)))
+    if (useNearest && all(isfinite(history)))
     {
         const float keep = nearestAlignment * trust * stable * shadowPersistence;
         // Visibility can change even on a stationary, uniformly lit receiver.

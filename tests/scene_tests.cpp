@@ -2158,15 +2158,20 @@ TEST(temporary_diffuse_hits_never_publish_gi_history)
 {
     using namespace DxrReflections;
     static_assert(RS::MaxInstances < 65536u);
-    for (unsigned tag : {0u, InvalidDiffuseTag, ScreenDiffuseTag, ReusedDiffuseTag})
+    for (unsigned tag : {0u, InvalidDiffuseTag, ScreenDiffuseTag, ReusedDiffuseTag, NoLightingReceiverTag})
+    {
         CHECK(GiReservoirCount(tag) == 0u);
+        CHECK(InactiveDiffuseHit(tag) == (tag != 0u && tag != ScreenDiffuseTag));
+    }
+    CHECK(NoLightingReceiverTag != InvalidDiffuseTag && NoLightingReceiverTag != ReusedDiffuseTag);
     for (unsigned id : {0u, unsigned(RS::MaxInstances - 1u)})
         for (bool front : {false,true})
             for (bool local : {false,true})
             {
                 const unsigned tag = DiffuseHitTag(id,front,local);
                 CHECK(GiReservoirCount(tag) == 0u);
-                CHECK((tag & (ReusedDiffuseTag | ScreenDiffuseTag | InvalidDiffuseTag)) == 0u);
+                CHECK(!InactiveDiffuseHit(tag));
+                CHECK((tag & ScreenDiffuseTag) == 0u);
                 CHECK((tag & 65535u) == id + 1u);
                 CHECK(bool(tag & 65536u) == front);
                 CHECK(bool(tag & DiffuseLocalPosition) == local);

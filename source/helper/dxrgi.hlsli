@@ -400,7 +400,11 @@ bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
     if (any(cell * 2u >= renderSize)) return false;
     uint2 pixel = LightingPixel(cell);
     const uint packed = rasterSurfaces[SurfaceIndex(pixel)];
-    if (!(packed & LightSurface)) return false;
+    if (!(packed & LightSurface))
+    {
+        inactiveTag = NoLightingReceiverTag;
+        return false;
+    }
     bool valid;
     float3 relative = RelativeWorldAt(int2(pixel),valid);
     float dist = length(relative);

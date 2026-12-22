@@ -17,9 +17,8 @@ bool LoadLightingReceiver(uint2 cell, out LightingReceiver r)
     if (giMode)
     {
         r.tag = giReservoirs[cell * uint2(4,2) + uint2(3,0)];
-        // TraceDiffuseHits already wrote reused cells. Neither kind
-        // has a prepared position, normal or direction to read.
-        if (r.tag == InvalidDiffuseTag || r.tag == ReusedDiffuseTag) return false;
+        // Empty, rejected and reused cells have no prepared geometry.
+        if (InactiveDiffuseHit(r.tag)) return false;
     }
     r.pixel = LightingPixel(cell);
     if (giMode && !(qualityFlags & DisablePreparedReceivers))
@@ -31,7 +30,11 @@ bool LoadLightingReceiver(uint2 cell, out LightingReceiver r)
     else
     {
         const uint packed = rasterSurfaces[SurfaceIndex(r.pixel)];
-        if (!(packed & LightSurface)) return false;
+        if (!(packed & LightSurface))
+        {
+            r.tag = NoLightingReceiverTag;
+            return false;
+        }
         bool valid;
         r.relative = RelativeWorldAt(int2(r.pixel), valid);
         if (!valid) return false;
@@ -334,14 +337,22 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
 void ShadeLighting(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy * 2u >= renderSize)) return;
+    const bool eager = (disabledOptimizations & DisableLightingStores) != 0u;
     LightingReceiver r;
     if (!LoadLightingReceiver(id.xy,r))
     {
-        if (r.tag != ReusedDiffuseTag) ClearLightingSample(id.xy);
+        if (r.tag == ReusedDiffuseTag) return;
+        // Resolve tests LightSurface first. Future history reads validate
+        // the surface depth before using colour, variance or visibility.
+        // A failed sample on a real receiver still needs all four clears.
+        if (!eager && r.tag == NoLightingReceiverTag)
+        {
+            if (flags & FlagLightingHistory) lightingSurface[id.xy] = 0.0;
+        }
+        else ClearLightingSample(id.xy);
         return;
     }
     // The direct passes initialize their own reservoirs and blocker keys.
-    const bool eager = (disabledOptimizations & DisableLightingStores) != 0u;
     if (eager) ClearLightingSample(id.xy);
     const bool written = WriteLightingSample(id,r);
     if (!written && !eager) ClearLightingSample(id.xy);

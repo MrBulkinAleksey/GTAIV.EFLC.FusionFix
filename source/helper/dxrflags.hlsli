@@ -359,8 +359,16 @@ static DXR_SHARED const DXR_UINT ReusedDiffuseTag = 1u << 17;
 static DXR_SHARED const DXR_UINT InvalidDiffuseTag = 1u << 18;
 static DXR_SHARED const DXR_UINT ScreenDiffuseTag = 1u << 19;
 static DXR_SHARED const DXR_UINT DiffuseLocalPosition = 1u << 20;
+// No LightSurface bit in rasterSurfaces. Unlike a failed reconstruction,
+// this cell cannot be sampled by the current spatial resolve.
+static DXR_SHARED const DXR_UINT NoLightingReceiverTag = 1u << 21;
 static DXR_SHARED const DXR_UINT GiNormalMask = (1u << 20u) - 1u;
 static DXR_SHARED const DXR_UINT GiCountShift = 24u;
+
+DXR_SHARED bool InactiveDiffuseHit(DXR_UINT tag)
+{
+    return (tag & (ReusedDiffuseTag | InvalidDiffuseTag | NoLightingReceiverTag)) != 0u;
+}
 
 DXR_SHARED DXR_UINT GiReservoirTag(DXR_UINT normalOct, DXR_UINT age, DXR_UINT samples)
 {

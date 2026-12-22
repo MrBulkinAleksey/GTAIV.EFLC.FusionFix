@@ -852,7 +852,7 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 8388608 | Per-buffer tracking of changed instance descriptors | Instance KiB in DXR scene upload per build, including subset lists |
 | 16777216 | Reuse of emitter sampling data and partial triangle uploads | Compare full uploads with copies through the highest referenced triangle. Move from many signs to one, then none, and back across all frame slots. Check both fog and surface emission. |
 | 33554432 | Skip diffuse proposal weights on emitter misses | Surface time near illuminated signs and on open streets |
-| 67108864 | Skip initial clears of valid lighting cells | Surface time with nearby geometry filling the screen |
+| 67108864 | Skip initial clears of valid lighting cells and unused payloads of empty cells | Compare surface time on nearby geometry and open sky. Pan from a bright sign to the sky and back. Check for stale lighting and occlusion with GI on and off, including the direct resolve path. |
 | 134217728 | Reuse matching lighting history taps and skip zero weights | Surface time with motion and at rest |
 | 268435456 | Static row, slot and visibility reuse across full packets | Static visibility rebuilds and hits with bits 1 and 1048576 clear |
 | 536870912 | Reuse of transformed emitter triangles | DXR emitter geometry rebuilds and full packets reused |
