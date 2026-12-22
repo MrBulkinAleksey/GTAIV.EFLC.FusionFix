@@ -2816,7 +2816,7 @@ namespace
                     screen,device.compute.queue ? &device.fog : nullptr,&screenSubmission);
                 frame.litColor = rendered.color;
                 if (frame.litColor)
-                    frame.sunShadow = RenderScene::SunShadowInput::From(*rtFrame,screenSubmission.activeFlags,frame.partialMotion);
+                    frame.sunShadow = RenderScene::SunShadowInput::From(*rtFrame,screenSubmission.TemporalInputFlags(),frame.partialMotion);
                 transition(false);
             }
             const bool generationRequested = fsr.HasFrameGeneration() && shared.HudLess;

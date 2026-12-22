@@ -3183,6 +3183,34 @@ TEST(shadow_motion_requires_two_sunlit_fields_and_continuous_dxr_history)
     CHECK(!RS::SunShadowInput::From(frame,frame.Flags,false).present);
 }
 
+TEST(shadow_motion_resamples_continuous_lighting_when_the_render_grid_changes)
+{
+    namespace F = RS::ReflectionFlags;
+    using RS::DX12::InputHistory;
+    RS::FrameData frame{};
+    frame.Flags = F::SunShadows | F::HistoryValid;
+    frame.SunIntensity = 1.f;
+    frame.RelativeWorldToPreviousClip[0][3] = 0.25f;
+    const InputHistory previous{17,853,533,0.375f,0.25f,true,true};
+    RS::ScreenSubmission submitted{};
+    submitted.activeFlags = frame.Flags & ~F::HistoryValid;
+    const auto shadow = [&](bool continuous, unsigned changed, bool partial) {
+        const auto reuse = DxrReflections::PlanLightingHistory(frame.Flags,continuous,false,changed);
+        submitted.rescaledHistory = reuse.Rescaled();
+        return RS::SunShadowInput::From(frame,submitted.TemporalInputFlags(),partial);
+    };
+    const auto valid = shadow(true,0u,false);
+    CHECK(valid.CanReuse(previous.Previous(18,false).sun));
+    CHECK(!(submitted.activeFlags & F::HistoryValid));
+    CHECK(!valid.CanReuse(previous.Previous(19,false).sun));
+    CHECK(!valid.CanReuse(previous.Previous(18,true).sun));
+    CHECK(!shadow(false,0u,false).CanReuse(true));
+    CHECK(!shadow(true,F::SunShadows,false).CanReuse(true));
+    CHECK(!shadow(true,0u,true).CanReuse(true));
+    frame.Flags &= ~F::HistoryValid;
+    CHECK(!shadow(true,0u,false).CanReuse(true));
+}
+
 TEST(shadow_match_rejection_keeps_every_edge_with_positive_weight)
 {
     using namespace UpscaleInput;

@@ -1070,6 +1070,14 @@ namespace RenderScene
         Packet* packet = nullptr;
         uint32_t serial = 0, gpuUs = 0, activeFlags = 0;
         bool localPass = false;
+        // DXR histories sampled on the original pixel grid must restart on
+        // resize. The upscaler keeps both grid extents and raster offsets.
+        bool rescaledHistory = false;
+
+        constexpr uint32_t TemporalInputFlags() const
+        {
+            return activeFlags | (rescaledHistory ? ReflectionFlags::HistoryValid : 0u);
+        }
 
         void Publish() const
         {

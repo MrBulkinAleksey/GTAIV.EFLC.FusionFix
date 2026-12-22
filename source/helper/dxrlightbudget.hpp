@@ -45,10 +45,11 @@ namespace DxrReflections
     };
 
     // Probes and light clusters use world cells. Fog uses an angular grid.
-    // Only the histories indexed by render pixels require equal extents.
+    // Screen histories without a resampling step require equal extents.
     struct LightingHistoryReuse
     {
         bool fixedGrids, pixels;
+        constexpr bool Rescaled() const { return fixedGrids && !pixels; }
     };
 
     constexpr LightingHistoryReuse PlanLightingHistory(uint32_t flags, bool continuous,

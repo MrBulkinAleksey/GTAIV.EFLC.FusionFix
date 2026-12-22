@@ -1589,7 +1589,8 @@ namespace DxrReflections
                 sceneEpoch = frame->SceneEpoch;
                 if ((reflections || surfaceLighting) && (!wantsSurface || lighting))
                 {
-                    const auto recorded = scene.RecordedEffects(gpuUs, cb.flags, (shadowPasses & LocalShadowPass) != 0u);
+                    auto recorded = scene.RecordedEffects(gpuUs, cb.flags, (shadowPasses & LocalShadowPass) != 0u);
+                    recorded.rescaledHistory = reuseHistory.Rescaled();
                     if (pending) *pending = recorded;
                     else recorded.Publish();
                 }
