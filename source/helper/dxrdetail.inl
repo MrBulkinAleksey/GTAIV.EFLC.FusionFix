@@ -686,7 +686,7 @@ void PrepareDetail(std::vector<Bottom*>& added)
                     page.mesh.Id=id;
                     MeshUpload upload{page.mesh,reinterpret_cast<const uint8_t*>(page.words.data())};
                     bool built=false;
-                    try { built=BuildBottom(upload,bytes,true); }
+                    try { built=BuildBottom(upload,bytes,nullptr); }
                     catch (const std::runtime_error&)
                     {
                         detail.disabled=true;

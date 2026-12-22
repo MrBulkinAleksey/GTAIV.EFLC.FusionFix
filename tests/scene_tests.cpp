@@ -4388,6 +4388,29 @@ TEST(upscale_reflection_motion_ignores_depth_slope_but_preserves_silhouettes)
     CHECK(!AllowReflectionMotion(0,false,0.f,false));
 }
 
+TEST(scene_static_blas_packing_preserves_alignment_and_fills_gaps_without_reusing_live_ranges)
+{
+    using Pages = DxrScene::StaticBlasPages;
+    Pages pages;
+    CHECK(!pages.Reserve(0));
+    CHECK(!pages.Reserve(UINT64_MAX));
+    const auto first = pages.Reserve(257);
+    CHECK(first && first->page == 0 && first->offset == 0);
+    const auto second = pages.Reserve(Pages::Bytes - 511);
+    CHECK(second && second->page == 1 && second->offset == 0);
+    const auto fill = pages.Reserve(Pages::Bytes - 512);
+    CHECK(fill && fill->page == 0 && fill->offset == 512);
+    const auto last = pages.Reserve(1);
+    CHECK(last && last->page == 1 && last->offset == Pages::Bytes - 256);
+    CHECK(pages.count == 2);
+    for (uint32_t i = 2; i < RS::MaxNewMeshes; ++i)
+    {
+        const auto whole = pages.Reserve(Pages::Bytes);
+        CHECK(whole && whole->page == i && whole->offset == 0);
+    }
+    CHECK(!pages.Reserve(1));
+}
+
 TEST(scene_upload_cursor_separates_packet_slots_and_preserves_space_after_overflow)
 {
     DxrScene::SceneUploadCursor cursor;

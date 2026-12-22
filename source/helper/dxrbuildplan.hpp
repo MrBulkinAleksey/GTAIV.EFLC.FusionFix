@@ -53,6 +53,31 @@ namespace DxrScene
         }
     };
 
+    // Pack immutable results from one submission into disjoint ranges.
+    // No range is ever recycled, even when one member is evicted early.
+    struct StaticBlasPages
+    {
+        static constexpr uint32_t Bytes = RenderScene::BlasAlignment;
+        static constexpr uint32_t Alignment = 256;
+        static_assert(Bytes % Alignment == 0);
+        struct Range { uint32_t page, offset; };
+        uint32_t used[RenderScene::MaxNewMeshes]{};
+        uint32_t count = 0;
+
+        std::optional<Range> Reserve(uint64_t bytes)
+        {
+            if (!bytes || bytes > Bytes) return {};
+            const auto span = (uint32_t(bytes) + Alignment - 1) & ~(Alignment - 1);
+            uint32_t page = 0;
+            while (page < count && Bytes - used[page] < span) ++page;
+            if (page == RenderScene::MaxNewMeshes) return {};
+            if (page == count) ++count;
+            const Range range{page,used[page]};
+            used[page] += span;
+            return range;
+        }
+    };
+
     // BeginPacket retires the allocator fence before resetting this cursor.
     // The slot belongs to a packet, independent of the displayed frame number.
     struct SceneUploadCursor

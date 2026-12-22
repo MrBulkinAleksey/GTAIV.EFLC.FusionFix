@@ -2069,8 +2069,21 @@ namespace DxrScene
         }
 #endif
 
-        bool BuildBottom(const MeshUpload& input, uint32_t& requiredBytes, bool detailPage = false)
+        struct BlasAllocations
         {
+            uint64_t ticks = 0;
+            uint32_t created = 0, sharedRanges = 0;
+        };
+        struct BlasBatch
+        {
+            StaticBlasPages pages;
+            ComPtr<ID3D12Resource> buffers[Protocol::MaxNewMeshes];
+            BlasAllocations allocations;
+        };
+
+        bool BuildBottom(const MeshUpload& input, uint32_t& requiredBytes, BlasBatch* batch)
+        {
+            const bool detailPage = !batch;
             const auto& mesh = input.mesh;
             const auto* data = input.data;
             constexpr UINT PositionSize = 3 * sizeof(float);
@@ -2351,9 +2364,33 @@ namespace DxrScene
                 bottomScratch = Buffer((std::max)(sizes.ScratchDataSizeInBytes, (std::max)(scratchCapacity * 2, uint64_t(8ull << 20))),
                     false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
-            auto result = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                true, dynamic ? L"DxrBlasDynamic" : L"DxrBlasStatic", dynamic ? &mesh : nullptr);
-            build.DestAccelerationStructureData = result->GetGPUVirtualAddress();
+            // Only share immutable BLAS recorded together. Each Bottom keeps
+            // its own reference until its retirement fence. Admission still
+            // charges a full page per mesh, an upper bound even after eviction.
+            static_assert(StaticBlasPages::Alignment == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT);
+            const auto range = batch && !dynamic ? batch->pages.Reserve(sizes.ResultDataMaxSizeInBytes) : std::nullopt;
+            ComPtr<ID3D12Resource> result;
+            if (range && range->offset)
+            {
+                result = batch->buffers[range->page];
+                ++batch->allocations.sharedRanges;
+            }
+            else
+            {
+                LARGE_INTEGER start{}, finish{};
+                if (batch) QueryPerformanceCounter(&start);
+                result = Buffer(range ? StaticBlasPages::Bytes : sizes.ResultDataMaxSizeInBytes, false,
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true,
+                    dynamic ? L"DxrBlasDynamic" : L"DxrBlasStatic", dynamic ? &mesh : nullptr);
+                if (batch)
+                {
+                    QueryPerformanceCounter(&finish);
+                    batch->allocations.ticks += finish.QuadPart - start.QuadPart;
+                    ++batch->allocations.created;
+                    if (range) batch->buffers[range->page] = result;
+                }
+            }
+            build.DestAccelerationStructureData = result->GetGPUVirtualAddress() + (range ? range->offset : 0);
             build.ScratchAccelerationStructureData = (detailPage ? pageScratch.Get() : bottomScratch.Get())->GetGPUVirtualAddress();
             if (detailPage)
             {
@@ -2520,6 +2557,7 @@ namespace DxrScene
         // reporting window. Unrelated stage peaks can occur on different frames.
         struct BuildStages
         {
+            BlasAllocations allocations;
             LARGE_INTEGER begin, packet, reclaimed, residency, textures, geometry, instances, end;
             uint64_t wait;
             uint32_t frame, textureBytes, meshes, refits, releases;
@@ -2750,6 +2788,9 @@ namespace DxrScene
                     s.frame, span(s.begin,s.packet), s.wait*ms, span(s.packet,s.reclaimed), s.releases, span(s.reclaimed,s.residency),
                     span(s.residency,s.textures), s.textureBytes/1024, span(s.textures,s.geometry), s.meshes,
                     s.refits, span(s.geometry,s.instances), span(s.instances,s.end));
+                if (s.meshes)
+                    log("DXR BLAS results frame %u: %u buffers created in %.3f ms, %u allocations avoided by packing",
+                        s.frame,s.allocations.created,s.allocations.ticks*ms,s.allocations.sharedRanges);
                 log("DXR scene allocator wait %.3f ms/build, TLAS %u rebuilds, %u updates, %u unchanged",
                     ms * waitTicks / buildCount, rebuilt, updated, skipped);
             }
@@ -3224,6 +3265,7 @@ namespace DxrScene
                 updatedBottoms.push_back(&bottom);
                 ++updatedPoses;
             }
+            std::optional<BlasBatch> results;
             for (const auto& upload : meshUploads)
             {
                 const auto& mesh = upload.mesh;
@@ -3236,13 +3278,15 @@ namespace DxrScene
                     requiredBytes = static_cast<uint32_t>(present->second.bytes);
                 else
                 {
-                    resident = BuildBottom(upload,requiredBytes);
+                    if (!results) results.emplace();
+                    resident = BuildBottom(upload,requiredBytes,&*results);
                     if (resident) added.push_back(&bottoms.at(mesh.Id));
                     newBottoms += resident;
                     rejectedMeshes += !resident;
                 }
                 shared->MeshResults[shared->MeshResultCount++] = { mesh.Id, requiredBytes, resident ? 1u : 0u };
             }
+            if (results) stages.allocations = results->allocations;
             residentBytes -= retiredBytes;
             residentStorefrontBytes -= retiredStorefrontBytes;
             if (dynMapped)
