@@ -197,9 +197,8 @@ float FoamNoise(float2 p)
 
 // Look across the water plane in metres. Only accept a break in the mask
 // with nearby solid geometry, so screen edges and distant silhouettes stay clear.
-float WaterContact(float3 relativePos, float2 offset)
+float WaterContact(float3 relativePos, float4 clip)
 {
-    const float4 clip = mul(worldToClip,float4(relativePos + float3(offset,0.0),0.0));
     if (clip.w <= 0.01) return 0.0;
     const float2 uv = clip.xy / clip.w * float2(0.5,-0.5) + 0.5;
     const int2 tap = int2(floor(uv * float2(renderSize) + jitter));
@@ -216,15 +215,23 @@ float ShoreFoam(float3 relativePos, float2 slope, float dist, out float2 breaker
     breaker = 0.0;
     float2 shore = 0.0;
     if (dist >= 42.0) return 0.0;
+    // Opposite taps have equal radii. Project each offset once and
+    // divide by the individual clip W only inside WaterContact.
+    const float4 centre = mul(worldToClip,float4(relativePos,0.0));
+    static const float2 axes[4] = {
+        float2(1,0), float2(0.707106781,0.707106781),
+        float2(0,1), float2(-0.707106781,0.707106781)
+    };
     float contact = 0.0;
     [unroll]
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < 4; ++i)
     {
-        const float angle = i * 0.785398163;
-        const float2 axis = float2(cos(angle),sin(angle));
-        float weight = WaterContact(relativePos,axis * ((i & 1) ? 0.32 : 0.16));
-        shore += axis * weight;
-        contact += weight;
+        const float2 axis = axes[i];
+        const float4 offset = mul(worldToClip,float4(axis * ((i & 1) ? 0.32 : 0.16),0.0,0.0));
+        const float plus = WaterContact(relativePos,centre + offset);
+        const float minus = WaterContact(relativePos,centre - offset);
+        shore += axis * (plus - minus);
+        contact += plus + minus;
     }
     if (contact <= 0.0) return 0.0;
     const float2 p = (EyePosition().xy + relativePos.xy) + slope * 0.12;
