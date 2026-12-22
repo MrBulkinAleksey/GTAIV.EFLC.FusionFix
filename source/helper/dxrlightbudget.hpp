@@ -446,25 +446,45 @@ namespace DxrReflections
     // along its normal at the 100 m lighting limit.
     inline constexpr float DiffuseHistoryReach = EmitterReach + 0.125f;
 
-    // Include the complete diffuse segment in the geometry revision.
-    // Clip before conversion so entirely off-grid bounds produce no cells.
-    inline void VisitCasterCells(float left, float bottom, float right, float top, auto visit)
-    {
-        const auto cell = [](float edge) {
-            return int(std::clamp(std::floor(edge/24.f),-1.f,16.f));
-        };
-        const int x0 = (std::max)(0,cell(left-DiffuseHistoryReach));
-        const int y0 = (std::max)(0,cell(bottom-DiffuseHistoryReach));
-        const int x1 = (std::min)(15,cell(right+DiffuseHistoryReach));
-        const int y1 = (std::min)(15,cell(top+DiffuseHistoryReach));
-        for (int y = y0; y <= y1; ++y)
-            for (int x = x0; x <= x1; ++x)
-                visit(y*16+x);
-    }
-
+    // Surface history and probe depth moments have different ray lengths.
+    // Probe origins occupy the first and middle coordinates of each tile.
+    template<bool Probes = false>
     inline void AddCasterCells(uint32_t (&keys)[256], float left, float bottom, float right, float top, uint32_t key)
     {
-        VisitCasterCells(left,bottom,right,top,[&](int i) { keys[i] += key; });
+        constexpr float reach = Probes ? ProbeRayReach : DiffuseHistoryReach;
+        if constexpr (Probes)
+        {
+            left -= ProbeGeometryInset;
+            right -= ProbeGeometryInset;
+            bottom -= ProbeGeometryInset;
+            top -= ProbeGeometryInset;
+            constexpr float last = 15.f*ProbeGeometryStep + ProbeSpacing;
+            if (right < -reach || top < -reach || left > last+reach || bottom > last+reach) return;
+        }
+        // Clip before conversion so entirely off-grid bounds produce no cells.
+        const auto cell = [](float edge) {
+            constexpr float step = Probes ? ProbeGeometryStep : 24.f;
+            return int(std::clamp(std::floor(edge/step),-1.f,16.f));
+        };
+        const int x0 = (std::max)(0,cell(left-reach));
+        const int y0 = (std::max)(0,cell(bottom-reach));
+        const int x1 = (std::min)(15,cell(right+reach));
+        const int y1 = (std::min)(15,cell(top+reach));
+        const auto gap = [](int tile, float lo, float hi) {
+            const float start = tile*ProbeGeometryStep;
+            return (std::max)(0.f,(std::max)(start-hi,lo-(start+ProbeSpacing)));
+        };
+        for (int y = y0; y <= y1; ++y)
+        {
+            const float dy = Probes ? gap(y,bottom,top) : 0.f;
+            const float remaining = reach*reach - dy*dy;
+            for (int x = x0; x <= x1; ++x)
+            {
+                const float dx = Probes ? gap(x,left,right) : 0.f;
+                if (dx*dx > remaining) continue;
+                keys[y*16+x] += key;
+            }
+        }
     }
 
     // SampleEmitter's 32x32 grid and SampleSignBounds' 16x16 grid

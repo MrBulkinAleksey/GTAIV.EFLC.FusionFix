@@ -552,18 +552,21 @@ namespace DxrScene
             }
         }
 
-        const DxrReflections::StaticCasterCells& StaticKeys(const float* origin) const
+        const DxrReflections::StaticCasterCells& StaticKeys(const float* origin, bool probes) const
         {
-            if (!gridCached || std::memcmp(gridXY,origin,sizeof(gridXY)))
+            if (!gridCached || (probes && !gridHasProbes) || std::memcmp(gridXY,origin,sizeof(gridXY)))
             {
                 std::memcpy(gridXY,origin,sizeof(gridXY));
                 staticCells = {};
                 for (const auto& box : footprints)
-                    DxrReflections::VisitCasterCells(box.lo[0]-origin[0],box.lo[1]-origin[1],
-                        box.hi[0]-origin[0],box.hi[1]-origin[1],[&](int i) {
-                            staticCells.geometry[i] += box.keys.geometry;
-                            staticCells.lighting[i] += box.keys.lighting;
-                        });
+                {
+                    const float left = box.lo[0]-origin[0], bottom = box.lo[1]-origin[1];
+                    const float right = box.hi[0]-origin[0], top = box.hi[1]-origin[1];
+                    DxrReflections::AddCasterCells(staticCells.lighting,left,bottom,right,top,box.keys.lighting);
+                    if (probes)
+                        DxrReflections::AddCasterCells<true>(staticCells.geometry,left,bottom,right,top,box.keys.geometry);
+                }
+                gridHasProbes = probes;
                 gridCached = true;
             }
             return staticCells;
@@ -723,7 +726,7 @@ namespace DxrScene
         // including a failed upload or recovery of an auxiliary map.
         std::bitset<Protocol::MaxTextureSlots> staticTextures;
         bool staticTexturesChanged = false;
-        mutable bool gridCached = false;
+        mutable bool gridCached = false, gridHasProbes = false;
         mutable float gridXY[2]{};
         mutable DxrReflections::StaticCasterCells staticCells{};
         mutable bool staticGridValid = false;

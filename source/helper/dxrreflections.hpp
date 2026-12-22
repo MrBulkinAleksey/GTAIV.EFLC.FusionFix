@@ -1024,7 +1024,7 @@ namespace DxrReflections
                 if (hashLighting)
                 {
                     uint32_t movingKeys[256]{};
-                    const auto& fixed = scene.StaticKeys(cb.gridOrigin);
+                    const auto& fixed = scene.StaticKeys(cb.gridOrigin,(cb.flags & F::Probes) != 0);
                     if (cb.flags & F::Probes)
                         std::memcpy(frameBytes + GeometryOffset,fixed.geometry,sizeof(fixed.geometry));
                     scene.HashCasters(cb.gridOrigin,movingKeys,nullptr,false);

@@ -196,6 +196,11 @@ static DXR_SHARED const DXR_UINT FlagProbes = 1u << 28;
 static DXR_SHARED const DXR_UINT ProbeAtlasWidth = 16u * 9u;
 static DXR_SHARED const DXR_UINT ProbeAtlasHeight = 16u * 8u;
 static DXR_SHARED const float ProbeSpacing = 4.0f;
+static DXR_SHARED const float ProbeRayReach = ProbeSpacing * 8.0f;
+// Group 2x2 probe columns per geometry key. Anchor the 16x16 table at
+// the same centre as the lighting grid so a 24 m scroll moves whole tiles.
+static DXR_SHARED const float ProbeGeometryStep = ProbeSpacing * 2.0f;
+static DXR_SHARED const float ProbeGeometryInset = 8.0f * (24.0f - ProbeGeometryStep);
 
 // The reservoir normalizes only the traced bounce. Dividing the separate
 // receiver probe by its sample count makes a static wall brighten whenever

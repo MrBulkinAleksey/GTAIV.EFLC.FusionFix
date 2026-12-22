@@ -860,7 +860,7 @@ uint2 ProbeAddress(int3 cell)
 
 float4 ProbeTag(int3 cell)
 {
-    int2 tile = int2(floor((float2(cell.xy)*ProbeSpacing-gridOrigin.xy)/24.0));
+    int2 tile = int2(floor((float2(cell.xy)*ProbeSpacing-gridOrigin.xy-ProbeGeometryInset)/ProbeGeometryStep));
     uint i = uint(clamp(tile.y,0,15)*16 + clamp(tile.x,0,15));
     uint salt = probeGeometry[i>>2u][i&3u];
     // All four integers are exactly representable even far from the origin.

@@ -90,7 +90,7 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         ray.Origin = origin;
         ray.Direction = DiffuseDirection((k & 1u) ? -axis : axis, DiffuseSample(ProbeSampleIndex(base.x,base.y) + k));
         ray.TMin = 0.04;
-        ray.TMax = max(16.0,spacing*8.0);
+        ray.TMax = ProbeRayReach;
         HitInfo hit;
         float3 incident = lerp(skyHorizonColor, skyZenithColor, saturate(ray.Direction.z)) * saturate(ray.Direction.z);
         float d = ray.TMax;

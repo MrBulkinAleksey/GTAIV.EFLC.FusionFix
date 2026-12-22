@@ -7622,6 +7622,31 @@ TEST(scene_geometry_history_covers_the_last_metres_of_diffuse_rays)
     for (auto key : keys) CHECK(key >= 64u && key < 80u);
 }
 
+TEST(probe_geometry_keys_cover_full_rays_and_scroll_with_the_world_grid)
+{
+    using namespace DxrReflections;
+    static_assert(ProbeRayReach == 32.f && ProbeGeometryStep == 8.f && ProbeGeometryInset == 128.f);
+    uint32_t probes[256]{}, surfaces[256]{};
+    // The last probe in the x=192..216 lighting tile sits at x=212.
+    // It can see x=244 even though a diffuse receiver in that tile cannot.
+    AddCasterCells<true>(probes,244.f,196.f,245.f,197.f,1u);
+    AddCasterCells(surfaces,244.f,196.f,245.f,197.f,1u);
+    CHECK(probes[8*16+10] == 1u && probes[8*16+9] == 0u);
+    CHECK(surfaces[8*16+8] == 0u);
+    AddCasterCells<true>(probes,244.125f,196.f,245.f,197.f,2u);
+    AddCasterCells<true>(probes,236.f,220.f,237.f,221.f,4u);
+    CHECK(probes[8*16+10] == 1u);
+    CHECK(probes[8*16+11] == 7u);
+
+    // A scroll of +24 m in X and -24 m in Y preserves all overlapping tags.
+    uint32_t before[256]{}, after[256]{};
+    AddCasterCells<true>(before,180.f,182.f,211.f,199.f,8u);
+    AddCasterCells<true>(after,156.f,206.f,187.f,223.f,8u);
+    for (int y = 0; y < 13; ++y)
+        for (int x = 3; x < 16; ++x)
+            CHECK(before[y*16+x] == after[(y+3)*16+x-3]);
+}
+
 TEST(scene_moving_bounds_follow_the_resident_pose_and_expire_with_the_packet)
 {
     struct Mesh
