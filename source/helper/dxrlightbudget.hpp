@@ -139,6 +139,15 @@ namespace DxrReflections
         return key;
     }
 
+    // ShadeHit reads the screen cache for water even without world
+    // reflections. Glass only queries the adaptive distant cache.
+    constexpr bool NeedsLightingKeys(uint32_t flags, bool adaptiveGlass, uint32_t water, float waterIntensity)
+    {
+        namespace F = RenderScene::ReflectionFlags;
+        return (flags & (F::Reflections | F::DiffuseGI | F::Probes)) || adaptiveGlass ||
+            ((water & RenderScene::WaterFlags::Reflection) && waterIntensity > 0.f);
+    }
+
     // Include the environment sampled by probe misses and off-screen
     // specular lighting. Ignore small changes within a quantization step.
     // Use the effective pass flags after optional inputs and pipelines fall back.

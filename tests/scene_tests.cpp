@@ -5786,6 +5786,20 @@ TEST(scene_paired_spots_share_native_power_and_skip_dark_apertures)
     }
 }
 
+TEST(scene_light_cell_keys_follow_radiance_consumers_including_water_only_views)
+{
+    using DxrReflections::NeedsLightingKeys;
+    namespace F = RS::ReflectionFlags;
+    namespace W = RS::WaterFlags;
+    CHECK(NeedsLightingKeys(0u,false,W::Reflection,1.f));
+    CHECK(!NeedsLightingKeys(0u,false,W::Reflection,0.f));
+    CHECK(!NeedsLightingKeys(F::Adaptive | F::SunShadows,false,W::Shadow | W::Refraction | W::Caustics,1.f));
+    CHECK(!NeedsLightingKeys(F::LocalShadows | F::AmbientOcclusion | F::Fog,false,0u,0.f));
+    CHECK(NeedsLightingKeys(0u,true,0u,0.f));
+    for (auto flag : {F::Reflections,F::DiffuseGI,F::Probes})
+        CHECK(NeedsLightingKeys(flag,false,0u,0.f));
+}
+
 TEST(scene_lighting_epoch_tracks_sky_interior_and_effective_inputs)
 {
     using DxrReflections::LightingEpoch;

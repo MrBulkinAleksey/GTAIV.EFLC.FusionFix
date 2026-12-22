@@ -810,7 +810,7 @@ namespace DxrReflections
                     cb.rippleCount = ripples.Prepare(scene, cb.eyePosition, cb.gridOrigin, frame->WaterTimeMs,
                         update, frame->Fx);
                 }
-                const bool hashLighting = reuse || reflections || cb.giMode || (cb.flags & F::Probes);
+                const bool hashLighting = NeedsLightingKeys(cb.flags,traceGlass && reuse,cb.waterFlags,cb.waterIntensity);
                 if (lighting && (cb.flags & F::Emissive))
                 {
                     for (unsigned j = 0; j < Protocol::MaxWindows; ++j)
@@ -820,7 +820,7 @@ namespace DxrReflections
                         // Native fill lights store the original window index.
                         if (!scene.HasTexture(w.TextureSlot)) continue;
                         cb.windows[j] = w;
-                        const uint32_t windowKey = hashLighting || traceWater ? WindowCellKey(w) : 0u;
+                        const uint32_t windowKey = hashLighting ? WindowCellKey(w) : 0u;
                         auto edge = [&](int axis, float sign) {
                             const float radius = std::abs(w.Axis[axis]) + 8.0f;
                             return int(std::floor((w.Center[axis] + sign*radius - cb.gridOrigin[axis]) / 24.0f));
@@ -864,7 +864,7 @@ namespace DxrReflections
                         }
                         if (d2 < 125.0f * 125.0f)
                             rankedSigns.emplace_back(-(std::min)(gain, 8.0f) * b.radius*b.radius / (1.0f + d2), j);
-                        if (!b.draw || b.draw > Protocol::MaxEmissiveDraws) continue;
+                        if (!hashLighting || !b.draw || b.draw > Protocol::MaxEmissiveDraws) continue;
                         // Age cached indirect light locally as an animated atlas changes frames.
                         uint32_t phase = 0;
                         if (cb.emission[b.draw - 1].Active)
@@ -973,7 +973,7 @@ namespace DxrReflections
                     if (x1 < x0 || y1 < y0) continue;
                     const float cx = l.Position[0] - cb.gridOrigin[0] - 12.f;
                     const float cy = l.Position[1] - cb.gridOrigin[1] - 12.f;
-                    const uint32_t lightKey = hashLighting || traceWater ? LightCellKey(l) : 0u;
+                    const uint32_t lightKey = hashLighting ? LightCellKey(l) : 0u;
                     for (int y = y0; y <= y1; ++y)
                         for (int x = x0; x <= x1; ++x)
                         {
@@ -1004,33 +1004,29 @@ namespace DxrReflections
                         for (int x = (std::max)(0, cell(l, 0, -margin)); x <= x1; ++x)
                             cb.lampMasks[y * 16 + x][j / 32] |= 1u << (j % 32);
                 }
-                uint32_t geometryKeys[256]{}, movingKeys[256]{};
-                if (hashLighting)
-                {
-                    scene.StaticKeys(cb.gridOrigin,geometryKeys);
-                    scene.HashCasters(cb.gridOrigin,movingKeys,nullptr,false);
-                    for (UINT i=0;i<256;++i)
-                    {
-                        cb.cellKeys[i] ^= geometryKeys[i]*0x85ebca6bu;
-                        cb.cellKeys[i] ^= movingKeys[i]*0x9e3779b9u;
-                    }
-                }
                 // b0 fills 64 KiB. Reserve the top bit for one-frame reuse,
                 // comparing the full hashes before packing the shader keys.
                 const uint32_t receiverGuides = (inputs.motion ? HasReceiverMotion : 0u) |
                     (inputs.partialMotion ? PartialReceiverMotion : 0u) | (inputs.material ? HasMaterialGuide : 0u);
                 const bool trackCells = useShortHistory && reuse && (cb.flags & F::DiffuseGI)
                     && CanReuseReceiverLighting(receiverGuides) && !(cb.qualityFlags & DisableLightingReuse);
-                const bool compareCells = trackCells && haveCellKeys && !resetCache && (cb.flags & F::HistoryValid)
-                    && stableLighting && !std::memcmp(lastGridXY, cb.gridOrigin, sizeof(lastGridXY));
-                for (unsigned i = 0; i < 256; ++i)
+                uint32_t geometryKeys[256]{};
+                if (hashLighting)
                 {
-                    const uint32_t key = cb.cellKeys[i];
-                    const bool stable = compareCells && key == lastCellKeys[i];
-                    lastCellKeys[i] = key;
-                    cb.cellKeys[i] = (key & 0x7fffffffu) | (stable ? 0x80000000u : 0u);
+                    uint32_t movingKeys[256]{};
+                    scene.StaticKeys(cb.gridOrigin,geometryKeys);
+                    scene.HashCasters(cb.gridOrigin,movingKeys,nullptr,false);
+                    const bool compareCells = trackCells && haveCellKeys && !resetCache && (cb.flags & F::HistoryValid)
+                        && stableLighting && !std::memcmp(lastGridXY, cb.gridOrigin, sizeof(lastGridXY));
+                    for (unsigned i = 0; i < 256; ++i)
+                    {
+                        const uint32_t key = cb.cellKeys[i] ^ (geometryKeys[i] * 0x85ebca6bu) ^ (movingKeys[i] * 0x9e3779b9u);
+                        const bool stable = compareCells && key == lastCellKeys[i];
+                        if (trackCells) lastCellKeys[i] = key;
+                        cb.cellKeys[i] = (key & 0x7fffffffu) | (stable ? 0x80000000u : 0u);
+                    }
+                    if (trackCells) std::memcpy(lastGridXY, cb.gridOrigin, sizeof(lastGridXY));
                 }
-                std::memcpy(lastGridXY, cb.gridOrigin, sizeof(lastGridXY));
                 haveCellKeys = false;
                 if (cb.lightCount)
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
