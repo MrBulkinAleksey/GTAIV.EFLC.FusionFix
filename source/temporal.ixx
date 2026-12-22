@@ -850,6 +850,19 @@ public:
     struct EntityRecord
     {
         std::vector<DrawRecord> Draws;
+        GtaIV::MotionDrawCounts Counts;
+
+        void Append(const DrawRecord& draw)
+        {
+            Draws.push_back(draw);
+            Counts.Add(draw.PrimitiveCount);
+        }
+
+        void Clear()
+        {
+            Draws.clear();
+            Counts = {};
+        }
     };
 
     static constexpr uint32_t MaxStreams = 4;
@@ -1096,11 +1109,14 @@ public:
                 (d.Bones >= 0) == (current.Bones >= 0) && (d.Wheel >= 0) == (current.Wheel >= 0);
         };
 
-        // Only wheels have a maximum travel check. For a single other
-        // draw there is no tie to resolve with a world or bone position.
-        if (draws.empty()) return nullptr;
         if (draws.size() == 1 && current.Wheel < 0)
             return matches(draws.front()) ? &draws.front() : nullptr;
+        if (!entity.Counts.Possible(current.PrimitiveCount)) return nullptr;
+        const DrawRecord* best = ordinal < draws.size() && matches(draws[ordinal]) ? &draws[ordinal] : nullptr;
+        // Only wheels need a travel check even after an unambiguous
+        // match. A reordered part still needs the ordinary mesh search.
+        if (best && current.Wheel < 0 && !entity.Counts.MayRepeat(current.PrimitiveCount))
+            return best;
 
         float position[3];
         const float* bones = current.Bones >= 0 && static_cast<size_t>(current.Bones + BoneFloats) <= BonesCurrent.size() ? &BonesCurrent[current.Bones] : nullptr;
@@ -1114,7 +1130,6 @@ public:
             return (p[0] - position[0]) * (p[0] - position[0]) + (p[1] - position[1]) * (p[1] - position[1]) + (p[2] - position[2]) * (p[2] - position[2]);
         };
 
-        const DrawRecord* best = ordinal < draws.size() && matches(draws[ordinal]) ? &draws[ordinal] : nullptr;
         float bestDistance = best ? distance(*best) : 0.0f;
         if (best && bestDistance == 0.0f)
             return best;
@@ -1229,10 +1244,9 @@ public:
             draw.PrimitiveCount = primitiveCount;
             draw.NumVertices = numVertices;
             scope.ResolveMotion();
-            auto& draws = scope.current->Draws;
             if (scope.previous)
-                previous = FindPrevious(*scope.previous, draws.size(), draw);
-            draws.push_back(draw);
+                previous = FindPrevious(*scope.previous, scope.current->Draws.size(), draw);
+            scope.current->Append(draw);
         }
 
         const bool worldMoved = previous && std::memcmp(previous->World, draw.World, sizeof(draw.World)) != 0;
@@ -1544,7 +1558,7 @@ public:
                 it = EntitiesCurrent.erase(it);
             else
             {
-                it->second.Draws.clear();
+                it->second.Clear();
                 ++it;
             }
         }

@@ -32,6 +32,26 @@ namespace GtaIV
         constexpr bool operator==(const MotionStream&) const = default;
     };
 
+    // Equal meshes must have the same primitive count. One bit per
+    // bucket can rule out a match or a second candidate, never confirm
+    // identity. Counts that collide simply keep the full search.
+    class MotionDrawCounts
+    {
+        uint32_t seen = 0, repeated = 0;
+        static constexpr uint32_t Bit(uint32_t primitives) { return 1u << (primitives & 31u); }
+
+    public:
+        constexpr void Add(uint32_t primitives)
+        {
+            const auto bit = Bit(primitives);
+            repeated |= seen & bit;
+            seen |= bit;
+        }
+
+        constexpr bool Possible(uint32_t primitives) const { return (seen & Bit(primitives)) != 0; }
+        constexpr bool MayRepeat(uint32_t primitives) const { return (repeated & Bit(primitives)) != 0; }
+    };
+
     // Append-only pose pools keep offsets stable across reallocations.
     // Discard the result at the end of each capture, before the pools swap.
     class MotionPoseComparison

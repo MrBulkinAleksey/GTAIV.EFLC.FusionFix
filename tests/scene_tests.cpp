@@ -178,6 +178,28 @@ TEST(object_motion_marks_unreplayed_animation_partial_only_when_the_palette_chan
     CHECK(partial && calls == 3);
 }
 
+TEST(object_motion_count_filter_preserves_wheel_and_collision_candidates)
+{
+    GtaIV::MotionDrawCounts counts;
+    CHECK(!counts.Possible(919));
+    for (unsigned n : {3593u,2950u,1949u,837u,780u,771u,176u,24u,919u}) counts.Add(n);
+    CHECK(counts.Possible(3593) && !counts.MayRepeat(3593));
+    CHECK(counts.Possible(919) && !counts.MayRepeat(919));
+    counts.Add(919);
+    CHECK(counts.MayRepeat(919));
+    counts.Add(3593 + 32);
+    CHECK(counts.MayRepeat(3593) && counts.MayRepeat(3593 + 32));
+    counts = {};
+    for (unsigned n = 0; n < 32; ++n)
+    {
+        CHECK(!counts.Possible(n));
+        counts.Add(n);
+        CHECK(counts.Possible(n) && !counts.MayRepeat(n));
+        counts.Add(n);
+        CHECK(counts.MayRepeat(n));
+    }
+}
+
 TEST(object_motion_matches_the_addressed_positions_and_topology)
 {
     using Stream = GtaIV::MotionStream;
