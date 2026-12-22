@@ -69,6 +69,19 @@ namespace RenderScene
         }
     };
 
+    // The scene copied before fog contains the previous bounce at the
+    // gain used to draw it. A live settings change can leave its grid intact.
+    struct IndirectLightSettings
+    {
+        float intensity{}, maxBrightness{}, occlusion{}, rayLength{}, thickness{}, maxDistance{};
+        constexpr bool operator==(const IndirectLightSettings&) const = default;
+
+        constexpr float ExcessFraction() const
+        {
+            return intensity > 1.f ? 1.f - 1.f / intensity : 0.f;
+        }
+    };
+
     // Contact shadows and indirect light share the same filtering stages.
     // The full-size output is only needed after a half-size march.
     struct LightingTargets

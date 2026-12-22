@@ -173,6 +173,7 @@ public:
     using ScreenFormat = RenderScene::ScreenGrid::Format;
     using OcclusionLayout = RenderScene::OcclusionTargets;
     using LightingLayout = RenderScene::LightingTargets;
+    using IndirectSettings = RenderScene::IndirectLightSettings;
     using ReflectionLayout = RenderScene::ReflectionTargets;
     template<class Layout> struct ScreenTargets
     {
@@ -436,6 +437,7 @@ public:
     // What deferred_lighting gets this frame, null while there is none.
     IDirect3DTexture9* GIResult = nullptr;
     uint32_t nGIResultFrame = 0; // Lighting can use a fresh result without temporal accumulation.
+    IndirectSettings giResultSettings{};
     bool bGIBound = false;
     // mMaterialIdRT on s11 during lighting, for skin in the light volume shaders.
     bool bMaterialIdBound = false;

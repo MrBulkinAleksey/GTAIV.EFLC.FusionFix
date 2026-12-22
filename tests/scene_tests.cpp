@@ -1228,6 +1228,23 @@ TEST(occlusion_targets_limit_depth_mips_and_only_accumulate_gtao)
     CHECK(T::Plan(0, 1, use) == T{});
 }
 
+TEST(indirect_light_feedback_removes_the_gain_of_the_frame_that_lit_the_scene)
+{
+    using Settings = RS::IndirectLightSettings;
+    Settings previous{4.f,4.f,1.f,4.f,0.5f,60.f};
+    auto current = previous;
+    CHECK(current == previous);
+    current.intensity = 0.5f;
+    CHECK(current != previous);
+    CHECK(previous.intensity * (1.f - previous.ExcessFraction()) == 1.f);
+    CHECK(current.ExcessFraction() == 0.f);
+    CHECK(Settings{}.ExcessFraction() == 0.f);
+    previous = current;
+    current.rayLength = 2.f;
+    CHECK(current != previous);
+    CHECK(current.ExcessFraction() == previous.ExcessFraction());
+}
+
 TEST(screen_lighting_preserves_the_march_grid_and_uses_only_requested_targets)
 {
     using T = RS::LightingTargets;

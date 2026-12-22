@@ -222,29 +222,37 @@ export void RenderIndirectLight(ScreenLightingPass& lighting)
     // The march and both temporal paths share the scene's motion.
     // Each blend factor gates its own history independently.
     BindMotionVectors(effect, true);
-    effect->SetFloat(h.fGIRayLength, R.fGIRayLength);
-    effect->SetFloat(h.fGIThickness, R.fGIThickness);
-    effect->SetFloat(h.fGIMaxViewDistance, R.fGIMaxDistance);
-    effect->SetFloat(h.fGIIntensity, R.fGIIntensity);
-    effect->SetFloat(h.fGIMaxBrightness, R.fGIMaxBrightness);
-    effect->SetFloat(h.fGIOcclusion, R.fGIOcclusion);
-    // Last frame's scene holds the surfaces' colour times the indirect light at fGIIntensity;
-    // the rays take all but an intensity 1 share of it back out, see SSGI_PS.
-    const bool feedback = R.fGIIntensity > 1.0f && R.mDiffuseRT && R.mDiffuseRT->mD3DTexture &&
+    const PostFxResource::IndirectSettings settings{ R.fGIIntensity, R.fGIMaxBrightness, R.fGIOcclusion,
+        R.fGIRayLength, R.fGIThickness, R.fGIMaxDistance };
+    // Remove the excess gain baked into the previous scene even when
+    // this frame starts a new accumulation at a different intensity.
+    const float excess = R.giResultSettings.ExcessFraction();
+    const bool feedback = excess > 0.0f && R.mDiffuseRT && R.mDiffuseRT->mD3DTexture &&
                           prevGI && prevGI != raw.texture;
     const bool feedbackBound = SUCCEEDED(effect->SetTexture(h.AlbedoLinearTex2D, feedback ? R.mDiffuseRT->mD3DTexture : nullptr)) &&
                                SUCCEEDED(effect->SetTexture(h.GIPrevTex2D, feedback ? prevGI : nullptr));
     // The occlusion deferred_lighting already takes off the ambient, so SSGI_PS does not take it off again.
     const bool specular = R.mSpecularRT && R.mSpecularRT->mD3DTexture;
-    const float priorGain = feedback && feedbackBound ? 1.0f - 1.0f / R.fGIIntensity : 0.0f;
+    const float priorGain = feedback && feedbackBound ? excess : 0.0f;
 
-    if (FAILED(effect->SetFloat(h.fGIRespectAO, specular ? 1.0f : 0.0f)) ||
+    if (FAILED(effect->SetFloat(h.fGIRayLength, settings.rayLength)) ||
+        FAILED(effect->SetFloat(h.fGIThickness, settings.thickness)) ||
+        FAILED(effect->SetFloat(h.fGIMaxViewDistance, settings.maxDistance)) ||
+        FAILED(effect->SetFloat(h.fGIIntensity, settings.intensity)) ||
+        FAILED(effect->SetFloat(h.fGIMaxBrightness, settings.maxBrightness)) ||
+        FAILED(effect->SetFloat(h.fGIOcclusion, settings.occlusion)) ||
+        FAILED(effect->SetFloat(h.fGIRespectAO, specular ? 1.0f : 0.0f)) ||
         FAILED(effect->SetFloat(h.fGIFeedback, priorGain)) ||
         !lighting.Begin() || !DrawEffectPass(pDevice, effect, h.techSSGI, raw.surface, width, height, kProfGIMarch))
     {
         gi.historyFrame = 0;
         return;
     }
+
+    // Both the fused and separate filters read this stamp. Keep contact
+    // history independent when only the indirect light settings changed.
+    if (settings != R.giResultSettings) gi.historyFrame = 0;
+    R.giResultSettings = settings;
 
     // FusedLightingPasses: the contact shadows left waiting (RenderContactShadows) go through the same three
     // passes, each for both into two targets

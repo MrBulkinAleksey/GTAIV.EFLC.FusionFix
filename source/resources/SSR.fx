@@ -2401,10 +2401,8 @@ float4 SSGI_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
                     float2 histUV = SurfaceHistoryUV(sampleUV, hitClip, surfaceZ, expectedDepth);
                     if (HistoryMatches(histUV, expectedDepth, true, OutsideViewport(histUV)))
                     {
-                        // Last frame's lighting added the surface's colour times the indirect
-                        // light it got. All of that but an intensity 1 share comes back out:
-                        // otherwise fGIIntensity multiplied every bounce again, and at 3 surfaces
-                        // next to each other lit each other brighter every frame, up to the caps.
+                        // Remove the previous frame's gain above unity
+                        // before applying the current gain to this bounce.
                         float3 L = GIHitBox(HistoryTex, histUV);
                         [branch]
                         if (fGIFeedback > 0.0)
