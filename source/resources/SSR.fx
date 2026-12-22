@@ -456,8 +456,22 @@ float3 ReconstructViewPos(float2 S, float z)
 
 float2 ViewToUV(float3 P)
 {
-    float2 S = ((P.xy / P.z) - vec4ProjInfo.zw) / vec4ProjInfo.xy;
-    return S * vec2InvViewportSize;
+    // Keep pixel-to-UV conversion uniform across all steps of the ray.
+    float2 scale = vec2InvViewportSize / vec4ProjInfo.xy;
+    return (P.xy / P.z - vec4ProjInfo.zw) * scale;
+}
+
+// Ray taps exclude both endpoints, unlike history UVs which include zero.
+bool OutsideRayViewport(float2 uv)
+{
+    float2 margin = min(uv, 1.0 - uv);
+    return min(margin.x, margin.y) <= 0.0;
+}
+
+// Keep rays travelling towards the camera in front of the near plane.
+float ScreenRayLength(float startZ, float dirZ, float limit)
+{
+    return dirZ < 0.0 ? min(limit, (startZ - fNearPlane * 2.0) / -dirZ) : limit;
 }
 
 float4 HistoryDirection(float3 direction)
@@ -1511,7 +1525,7 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss, float surfaceWeigh
                 for (int k = 0; k < 2; ++k)
                 {
                     float2 tapUV = centre + (k == 0 ? dirs.xy : dirs.zw) * stepUV;
-                    if (any(tapUV <= 0.0) || any(tapUV >= 1.0))
+                    if (OutsideRayViewport(tapUV))
                         continue;
                     float4 s = tex2Dlod(RayReflectionsTex, float4(tapUV, 0, 0));
                     float sDepth = abs(s.a);
@@ -2022,12 +2036,10 @@ float4 ContactShadows_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     // otherwise distant tile seams and kerb edges shadowed themselves as dotted lines.
     float3 P0 = C + n * (0.03 + C.z * 0.005);
 
-    // A ray heading back towards the camera must stay in front of the near plane.
-    float len = fCSLength;
-    if (L.z < 0.0)
-        len = min(len, (P0.z - fNearPlane * 2.0) / -L.z);
+    float len = ScreenRayLength(P0.z, L.z, fCSLength);
     if (len <= 0.0)
         return float4(0.0, 0.0, 0.0, 1.0);
+    float3 displacement = L * len;
 
     // While accumulating, vec2NoiseOffset moves every pixel's steps on each frame, so the
     // accumulation averages the steps out instead of keeping one frame's noise.
@@ -2035,13 +2047,13 @@ float4 ContactShadows_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float occlusion = 0.0;
     float prevZ = P0.z;
 
-    [loop] [fastopt]
-    for (int i = 0; i < CS_STEPS; ++i)
+    [loop]
+    for (float i = 0.0; i < CS_STEPS; ++i)
     {
-        float t = ((float) i + jitter) / (float) CS_STEPS;
-        float3 P = P0 + L * (len * t);
+        float t = (i + jitter) / (float) CS_STEPS;
+        float3 P = P0 + displacement * t;
         float2 sampleUV = ViewToUV(P);
-        if (any(sampleUV <= 0.0) || any(sampleUV >= 1.0))
+        if (OutsideRayViewport(sampleUV))
             break;
 
         // The depth buffer only holds the front of things. Anything a sample lands behind by
@@ -2300,34 +2312,34 @@ float4 SSGI_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     float3 sum = 0.0;
     float hits = 0.0;
 
-    [loop] [fastopt]
-    for (int r = 0; r < GI_RAYS; ++r)
+    // Avoid FXC's signed constant reuse in nested fastopt loops with
+    // user-selected counts. All supported counts are exact in float.
+    [loop]
+    for (float r = 0.0; r < GI_RAYS; ++r)
     {
-        float u1 = frac(jitter + (float) r * 0.618034);
-        float u2 = frac(jitter2 + (float) r * 0.7548777);
+        float u1 = frac(jitter + r * 0.618034);
+        float u2 = frac(jitter2 + r * 0.7548777);
         float phi = 6.2831853 * u1;
         float sinTheta = sqrt(u2);
         float3 dir = T * (cos(phi) * sinTheta) + B * (sin(phi) * sinTheta) + n * sqrt(1.0 - u2);
 
-        // A ray heading back towards the camera must stay in front of the near plane.
-        float len = fGIRayLength;
-        if (dir.z < 0.0)
-            len = min(len, (P0.z - fNearPlane * 2.0) / -dir.z);
+        float len = ScreenRayLength(P0.z, dir.z, fGIRayLength);
         if (len <= 0.0)
             continue;
 
+        float3 displacement = dir * len;
         float prevZ = P0.z;
-        [loop] [fastopt]
-        for (int i = 0; i < GI_STEPS; ++i)
+        [loop]
+        for (float i = 0.0; i < GI_STEPS; ++i)
         {
             // Steps grow with the distance, denser next to the surface but reaching the ray's
             // end; with steps growing with its square, most fell within its first fifth, and a
             // wall got nothing from the sunlit pavement a metre or two below.
-            float s = ((float) i + jitter) / (float) GI_STEPS;
+            float s = (i + jitter) / (float) GI_STEPS;
             float t = s * sqrt(s);
-            float3 P = P0 + dir * (len * t);
+            float3 P = P0 + displacement * t;
             float2 sampleUV = ViewToUV(P);
-            if (any(sampleUV <= 0.0) || any(sampleUV >= 1.0))
+            if (OutsideRayViewport(sampleUV))
                 break;
 
             float surfaceZ = LinearDepth(sampleUV);
