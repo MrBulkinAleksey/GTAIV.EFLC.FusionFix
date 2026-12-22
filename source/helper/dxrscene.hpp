@@ -83,6 +83,9 @@ namespace DxrScene
     static_assert(offsetof(InstanceMeta, albedoAndFlags) == MetaAlbedoAndFlags);
     static_assert(offsetof(InstanceMeta, diffuseTexSlot) == MetaDiffuseTexSlot);
     static_assert(offsetof(InstanceMeta, meshSlot) == MetaMeshSlot);
+    // ConfirmReceiver and ResolveMaterial read the header with one Load4.
+    static_assert(MetaTriangleOffset == 0 && MetaAlbedoAndFlags == 4 &&
+                  MetaDiffuseTexSlot == 8 && MetaMeshSlot == 12);
     static_assert(offsetof(InstanceMeta, uvOffset) == MetaUvOffset);
     static_assert(offsetof(InstanceMeta, colorOffset) == MetaColorOffset);
     static_assert(offsetof(InstanceMeta, tangentOffset) == MetaTangentOffset);

@@ -29,15 +29,6 @@ uint ReceiverRgb565(float3 colour)
     return rgb.r | (rgb.g << 5u) | (rgb.b << 11u);
 }
 
-// Exact hits keep these inputs local to one lane. Only the finished
-// material words cross the patch barrier.
-struct ReceiverHit
-{
-    uint instanceId, primitiveId;
-    float2 bary;
-    float t;
-};
-
 float ReceiverTextureLod(float distanceToEye)
 {
     return clamp(log2(max(distanceToEye,1.0)*0.125),0.0,5.0);
@@ -46,7 +37,7 @@ float ReceiverTextureLod(float distanceToEye)
 // Only a solid surface with an emissive layer can reach the camera
 // query. Keep separate forward layers and banded emitters on their
 // existing paths. Emission here reserves HDR energy, never adds it.
-float3 ReceiverEmission(ReceiverHit hit, uint address, uint3 meta)
+float3 ReceiverEmission(SurfaceHit hit, uint address, uint3 meta)
 {
     if (!(flags & FlagHasEmissive) || !meta.y || (meta.x & (64u << 24u))) return 0.0;
     uint4 offsets = instanceMeta.Load4(address + MetaUvOffset);
@@ -89,13 +80,17 @@ float3 ReceiverEmission(ReceiverHit hit, uint address, uint3 meta)
     return texel.rgb * vertex.rgb * (strength*alpha);
 }
 
+uint PackReceiverFinish(uint fallback, float rough, float metal, float spec)
+{
+    uint3 finish = uint3(round(saturate(float3(rough,metal,spec))*float3(31,31,63)));
+    return ReceiverFinish(fallback,finish.x,finish.y,finish.z);
+}
+
 // Ordinary receivers retain the host's full-resolution diffuse when
 // available. Emissive solids use the whole material word for the HDR estimate.
-uint2 CaptureReceiverMaterial(ReceiverHit hit, out bool shareable)
+uint2 CaptureReceiverMaterial(SurfaceHit hit, uint address, uint3 meta, uint surface, out bool shareable)
 {
     shareable = false;
-    uint address = hit.instanceId * MetaStride;
-    uint3 meta = instanceMeta.Load3(address + MetaAlbedoAndFlags);
     bool emissive = (meta.x & (32u << 24u)) != 0u;
     uint identity = ReceiverIdentity(hit.instanceId,meta.y,emissive);
     [branch] if (emissive)
@@ -103,13 +98,20 @@ uint2 CaptureReceiverMaterial(ReceiverHit hit, out bool shareable)
         float3 emitted = ReceiverEmission(hit,address,meta);
         return uint2(identity,PackCacheHdr10(emitted));
     }
-    uint surface = instanceMeta.Load(address + MetaSurface);
     bool pbr = (surface & 16384u) != 0u;
+    const bool hasDiffuse = (flags & FlagHasDiffuse) != 0u;
+    float rough = 0.45, metal = 0.0, spec = 0.04, wetLimit = 0.14;
+    // The host supplies the colour. With no PBR codes the entire
+    // finish is constant, independent of UVs and the diffuse slot.
+    [branch] if (hasDiffuse && !pbr)
+    {
+        shareable = true;
+        return uint2(identity,PackReceiverFinish(0u,rough,metal,spec));
+    }
     uint map = 0u;
     if (HasPbrMaps(surface) && meta.y && PbrMapAffectsFinish(meta.z))
         map = instanceMeta.Load(address + MetaMaterialSlots) >> 16u;
     float2 roughMetal = 1.0;
-    const bool hasDiffuse = (flags & FlagHasDiffuse) != 0u;
     float3 base = UnpackRgba8(meta.x).rgb;
     shareable = ShareReceiverMaterial(identity,hasDiffuse,map);
     [branch] if (!shareable)
@@ -125,12 +127,10 @@ uint2 CaptureReceiverMaterial(ReceiverHit hit, out bool shareable)
         }
         if (map) roughMetal = SampleTextureRGBALod(map,uv,lod).gb;
     }
-    float rough = 0.45, metal = 0.0, spec = 0.04, wetLimit = 0.14;
     if (pbr) ApplyPbrCodes(meta.z,(meta.z >> 24u) & 7u,roughMetal,rough,metal,spec,wetLimit);
-    uint3 finish = uint3(round(saturate(float3(rough,metal,spec))*float3(31,31,63)));
     uint fallback = 0u;
     [branch] if (!hasDiffuse) fallback = ReceiverRgb565(base);
-    return uint2(identity,ReceiverFinish(fallback,finish.x,finish.y,finish.z));
+    return uint2(identity,PackReceiverFinish(fallback,rough,metal,spec));
 }
 
 float3 ReceiverBase(uint finish)
@@ -249,10 +249,10 @@ uint SelectReceiver(uint2 p, bool sharedMask, bool lighting, out float3 relative
 }
 
 uint ConfirmReceiver(uint request, float3 relative, float3 host, float distanceToEye,
-    bool witness, out bool planar, out ReceiverHit hit)
+    bool witness, bool capture, out bool planar, out uint2 material)
 {
     planar = false;
-    hit = (ReceiverHit)0;
+    material = 0u;
 
     // The host has already resolved visibility. Only query its depth interval
     // in the existing TLAS. Reuse the same alpha and vertex-normal streams
@@ -268,19 +268,28 @@ uint ConfirmReceiver(uint request, float3 relative, float3 host, float distanceT
     float3x4 transform;
     if (!IntersectMaterial(ray,RAY_FLAG_NONE,false,false,surface,transform,CameraMask)) return 0u;
     uint address = surface.instanceId * MetaStride;
-    uint triangleId = instanceMeta.Load(address) + surface.primitiveId;
-    float3 face = TriangleNormal(triangleId,transform,ray.Direction);
-    uint offset = CornerNormalOffset(address);
+    // The triangle base and material header occupy four consecutive words.
+    // Keep the scalar path for queries that only need the normal.
+    uint4 header = 0u;
+    [branch] if (capture) header = instanceMeta.Load4(address);
+    else header.x = instanceMeta.Load(address + MetaTriangleOffset);
+    float3 face = TriangleNormal(header.x + surface.primitiveId,transform,ray.Direction);
+    uint dedicated = instanceMeta.Load(address + MetaNormalOffset);
+    uint surfaceFlags = 0u;
+    [branch] if (!dedicated || capture) surfaceFlags = instanceMeta.Load(address + MetaSurface);
+    uint offset = CornerNormalOffset(address,dedicated,HasPbrMaps(surfaceFlags));
     float3 n = ShadingNormal(offset,surface.primitiveId,surface.bary,transform,ray.Direction,face,0.0);
     if (!(dot(n,host) > 0.45)) return 0u;
     CountEvent(65);
-    hit.instanceId = surface.instanceId;
-    hit.primitiveId = surface.primitiveId;
-    hit.bary = surface.bary;
-    hit.t = surface.t;
     uint2 oct = uint2(round(saturate(PackOctNormal(n)*0.5+0.5)*2047.0));
     if (witness && dot(face,n) > 0.999 && dot(face,host) > 0.992 && abs(surface.t-distanceToEye) < 0.012)
         planar = (instanceMeta.Load(address + MetaBlockerInfo) & 1u) != 0u;
+    [branch] if (capture)
+    {
+        bool shareable;
+        material = CaptureReceiverMaterial(surface,address,header.yzw,surfaceFlags,shareable);
+        planar = planar && shareable;
+    }
     return request | (oct.y << 11u) | oct.x;
 }
 
@@ -339,15 +348,9 @@ uint ResolveVisibility(uint2 p, uint2 nominal, bool inside, bool sharedMask, boo
         bool planar = false;
         [branch] if (trace)
         {
-            ReceiverHit hit;
             result = ConfirmReceiver(request,relative,host,distanceToEye,
-                share && anchor && all(nominal == p) && (request & LightSurface),planar,hit);
-            [branch] if (capture && (result & LightSurface))
-            {
-                bool shareable;
-                material = CaptureReceiverMaterial(hit,shareable);
-                planar = planar && shareable;
-            }
+                share && anchor && all(nominal == p) && (request & LightSurface),
+                capture && (request & LightSurface),planar,material);
         }
         if (share && !phase && anchor)
         {
