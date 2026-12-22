@@ -205,7 +205,7 @@ uint SunHintIndex(float3 origin)
 }
 static const uint DenseCluster = 0x80000000u;
 
-uint ClusterLeafMask(float3 center, uint firstLeaf)
+uint ClusterLeafMask(float3 center, float3 extent, uint firstLeaf)
 {
     uint mask = 0u;
     [loop]
@@ -214,9 +214,9 @@ uint ClusterLeafMask(float3 center, uint firstLeaf)
         uint node = 64u + firstLeaf + bit;
         float4 low = lightNodes[2u * node];
         float4 high = lightNodes[2u * node + 1u];
-        // Expand each leaf box by the cluster half extents and the same
-        // rounding margin as ReachesCluster. Receivers retest exact bounds.
-        float3 d = max(0.0, max(low.xyz - center, center - high.xyz) - float3(6.02,6.02,4.02));
+        // The CPU box already includes paired apertures. Use the same
+        // padded cell as the individual light tests at either resolution.
+        float3 d = max(0.0, max(low.xyz - center, center - high.xyz) - extent);
         if (low.w > 0.0 && dot(d,d) * high.w * high.w <= 1.0001)
             mask |= 1u << bit;
     }
@@ -250,13 +250,14 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
     if (passOptions.z && DenseLightCell(ClusterTile(id)))
     {
         float3 center = ClusterCenter(id);
+        const float3 extent = ClusterExtent(id);
         // Expand each surviving leaf once per cluster. Preserve tree order
         // for reservoir sampling and never touch the two shadow hints.
         uint header = DenseCluster;
         uint word = 0u, mask = 0u;
         [unroll] for (uint halfIndex = 0u; halfIndex < 2u; ++halfIndex)
         {
-            uint leaves = ClusterLeafMask(center, halfIndex * 32u);
+            uint leaves = ClusterLeafMask(center,extent,halfIndex * 32u);
             [loop] while (leaves)
             {
                 uint leaf = firstbitlow(leaves) + halfIndex * 32u;
@@ -265,7 +266,7 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
                 [loop] for (uint j = leaf * lightCount / 64u; j < end; ++j)
                 {
                     uint i = lightOrder[j >> 2u][j & 3u];
-                    if (!ReachesCluster(i,center,ClusterExtent(id))) continue;
+                    if (!ReachesCluster(i,center,extent)) continue;
                     if ((j >> 5u) != word)
                     {
                         if (mask)
