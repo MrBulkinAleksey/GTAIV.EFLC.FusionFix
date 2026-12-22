@@ -89,7 +89,7 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
     std::vector<DWORD> words(effect.size() / sizeof(DWORD));
     std::memcpy(words.data(), effect.data(), effect.size());
     unsigned checked = 0;
-    unsigned skinFilters = 0;
+    unsigned skinFilters = 0, gtaoPasses = 0;
     bool generalFilter = false, unitFilter = false, fullUnitFilter = false, fullTwoFilter = false;
     for (size_t start = 0; start + 2 < words.size(); ++start)
     {
@@ -98,8 +98,8 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
             continue;
         MarchBounds bounds;
         DWORD samples[16]{};
-        bool denoise = false, skin = false;
-        unsigned branches = 0;
+        bool denoise = false, skin = false, gtao = false;
+        unsigned branches = 0, rotations = 0;
         size_t i = start + 1;
         for (;;)
         {
@@ -114,7 +114,9 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
                 const std::string_view table(effect.data() + i * sizeof(DWORD), count * sizeof(DWORD));
                 denoise |= table.find("fDenoiseSSROnly") != std::string_view::npos;
                 skin |= table.find("vec4SkinStep") != std::string_view::npos;
+                gtao |= table.find("fGTAOStrength") != std::string_view::npos;
             }
+            if (op == D3DSIO_SINCOS) ++rotations;
             if (skin && (op == D3DSIO_IF || op == D3DSIO_IFC)) ++branches;
             if ((denoise || skin) && !CountTextureRead(op, words.data() + i, count, samples)) return false;
             if (!bounds.Observe(token, words.data() + i, count))
@@ -123,6 +125,14 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
                 return false;
             }
             i += count;
+        }
+        if (gtao)
+        {
+            // Only the azimuth rotates. The normal and both horizon
+            // contributions are integrated in the slice basis.
+            std::printf("%s GTAO sincos instructions %u\n", name, rotations);
+            if (rotations != 1) return false;
+            ++gtaoPasses;
         }
         if (skin)
         {
@@ -158,6 +168,7 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
         checked += bounds.checked;
         start = i - 1;
     }
+    if (std::strcmp(name, "AO") == 0) return gtaoPasses == 1;
     std::printf("%s checked %u compiled march limits\n", name, checked);
     return checked != 0 && (std::strcmp(name, "SSR") != 0 ||
         (generalFilter && unitFilter && fullUnitFilter && fullTwoFilter && skinFilters == 2));
@@ -280,7 +291,7 @@ TEST(packaged_effects_match_their_source_and_default_bytecode)
             if (bytes && !expected.empty() && SizeofResource(plugin, info) == expected.size() &&
                 std::memcmp(bytes, expected.data(), expected.size()) == 0)
             {
-                if ((effect.id == 136 || effect.id == 138) && std::strcmp(extension, ".fxo") == 0)
+                if ((effect.id == 133 || effect.id == 136 || effect.id == 138) && std::strcmp(extension, ".fxo") == 0)
                     return CheckEffectShaders(expected, effect.name);
                 return true;
             }

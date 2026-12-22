@@ -249,17 +249,21 @@ float3 GBufferViewNormal(float2 uv)
     float4 g = tex2Dlod(NormalTex, float4(uv, 0, 0));
     float3 f = frac(g.w * float3(0.998046875, 7.984375, 63.875));
     f.xy -= f.yz * 0.125;
-    float3 n = normalize(g.xyz * 256.0 + f - 127.999992);
+    // Rotation is linear. Normalize once after transforming the decoded vector.
+    float3 n = g.xyz * 256.0 + f - 127.999992;
     return normalize(float3(dot(vec4WorldToView[0].xyz, n),
                             dot(vec4WorldToView[1].xyz, n),
                             dot(vec4WorldToView[2].xyz, n)));
 }
 
-float FastAcos(float x)
+// Tangential part of the cosine integral, acos(c) - c * sin(acos(c)).
+// Use a cubic fit for acos since its error now enters the arc directly.
+float HorizonArc(float c, float sinSquared)
 {
-    float a = saturate(abs(x));
-    float r = (-0.156583 * a + 1.570796) * sqrt(1.0 - a);
-    return x >= 0.0 ? r : PI - r;
+    float a = abs(c);
+    float r = ((-0.0187293 * a + 0.0742610) * a - 0.2121144) * a + 1.5707288;
+    r *= sqrt(1.0 - a);
+    return (c >= 0.0 ? r : PI - r) - c * sqrt(sinSquared);
 }
 
 // Ground truth ambient occlusion (Jimenez et al. 2016, after Intel's XeGTAO): in a few slices
@@ -269,9 +273,10 @@ float FastAcos(float x)
 // gives the visible fraction of the sky, so a corner, a gap under a car or the ground along a
 // wall darkens as much as it is closed in, and open ground keeps its full light. Occluders
 // fade out over the outer part of fRadius, so a building behind a ped does not darken him.
-float ComputeGTAO(float2 ssC, float2 uv, float3 C, float3 n)
+float ComputeGTAO(float2 ssC, float3 C, float3 n)
 {
     float3 viewV = normalize(-C);
+    float facing = saturate(dot(n, viewV));
     float radiusPx = min(abs(fProjScale) * fRadius / C.z, 0.25 / vec2InvViewportSize.y);
     if (radiusPx < 1.0)
         return 1.0;
@@ -300,14 +305,10 @@ float ComputeGTAO(float2 ssC, float2 uv, float3 C, float3 n)
         // screen leads at this depth.
         float3 dirV = float3(omega * vec4ProjInfo.xy, 0.0);
         float3 orthoDir = normalize(dirV - dot(dirV, viewV) * viewV);
-        float3 axis = normalize(cross(orthoDir, viewV));
-        float3 projN = n - axis * dot(n, axis);
-        float projLen = length(projN);
-        float cosN = saturate(dot(projN, viewV) / max(projLen, 1e-4));
-        float angN = (dot(orthoDir, projN) >= 0.0 ? 1.0 : -1.0) * FastAcos(cosN);
-
-        // Horizons start at the tangent plane on each side.
-        float sinN = sin(angN);
+        // The projected normal in this orthonormal basis is (facing, side).
+        // Only the two tangent limits need its normalized direction.
+        float side = dot(orthoDir, n);
+        float sinN = clamp(side * rsqrt(max(facing * facing + side * side, 1e-12)), -1.0, 1.0);
         float lowCos0 = -sinN;
         float lowCos1 = sinN;
         float horizonCos0 = lowCos0;
@@ -325,8 +326,8 @@ float ComputeGTAO(float2 ssC, float2 uv, float3 C, float3 n)
             float mip = DepthMip(offsetPx);
             float3 delta0 = OffsetPosition(ssC + offset, mip) - C;
             float3 delta1 = OffsetPosition(ssC - offset, mip) - C;
-            float len0 = length(delta0);
-            float len1 = length(delta1);
+            float invLen0 = rsqrt(max(dot(delta0, delta0), 1e-8));
+            float invLen1 = rsqrt(max(dot(delta1, delta1), 1e-8));
             // A thin object, a pole or a railing, raises the horizon as if a wall stood
             // there, and the ground around it darkened in its shape. Stretching the depth part
             // of the distance (XeGTAO's thin occluder compensation) lets samples far in front
@@ -334,19 +335,19 @@ float ComputeGTAO(float2 ssC, float2 uv, float3 C, float3 n)
             float3 thin = float3(1.0, 1.0, 1.0 + fThinOccluders);
             float fall0 = saturate(length(delta0 * thin) * falloffMul + falloffAdd);
             float fall1 = saturate(length(delta1 * thin) * falloffMul + falloffAdd);
-            float sampleCos0 = lerp(lowCos0, dot(delta0, viewV) / max(len0, 1e-4), fall0);
-            float sampleCos1 = lerp(lowCos1, dot(delta1, viewV) / max(len1, 1e-4), fall1);
+            float sampleCos0 = lerp(lowCos0, dot(delta0, viewV) * invLen0, fall0);
+            float sampleCos1 = lerp(lowCos1, dot(delta1, viewV) * invLen1, fall1);
             horizonCos0 = max(horizonCos0, sampleCos0);
             horizonCos1 = max(horizonCos1, sampleCos1);
         }
 
-        float h0 = -FastAcos(horizonCos1);
-        float h1 = FastAcos(horizonCos0);
-        h0 = angN + clamp(h0 - angN, -PI * 0.5, PI * 0.5);
-        h1 = angN + clamp(h1 - angN, -PI * 0.5, PI * 0.5);
-        float arc0 = (cosN + 2.0 * h0 * sinN - cos(2.0 * h0 - angN)) * 0.25;
-        float arc1 = (cosN + 2.0 * h1 * sinN - cos(2.0 * h1 - angN)) * 0.25;
-        visibility += projLen * (arc0 + arc1);
+        // max with the tangent already limits each arc to the lit hemisphere.
+        // Expand cos(2h - N) and absorb the projection length into facing
+        // and side. The negative half-slice reverses only the side term.
+        float2 h = min(float2(horizonCos0, horizonCos1), 1.0);
+        float2 sinSquared = saturate(1.0 - h * h);
+        float arc = HorizonArc(h.x, sinSquared.x) - HorizonArc(h.y, sinSquared.y);
+        visibility += 0.5 * (facing * (sinSquared.x + sinSquared.y) + side * arc);
     }
     visibility /= (float) GTAO_SLICES;
     return pow(saturate(visibility), fGTAOStrength);
@@ -382,7 +383,7 @@ float4 ComputeAO(float2 uv, float2 vPos, uniform bool gtao)
         if (fUseNormals > 0.0)
             n = GBufferViewNormal(uv);
         n = (dot(n, C) > 0.0) ? -n : n;
-        A = ComputeGTAO(ssC, uv, C, n);
+        A = ComputeGTAO(ssC, C, n);
     }
     else
     {
