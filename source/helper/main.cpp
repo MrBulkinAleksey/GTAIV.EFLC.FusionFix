@@ -1677,10 +1677,10 @@ namespace
             return true;
         }
 
-        void WaitLocal(uint64_t value, DWORD timeout)
+        void WaitLocal(uint64_t value, DWORD timeout, bool* pending = nullptr)
         {
             if (!value) return;
-            RequireGpu(D3D12Sync::WaitForFence(fence.Get(), value, fenceEvent, timeout), "present fence");
+            RequireGpu(D3D12Sync::WaitForFence(fence.Get(), value, fenceEvent, timeout, pending), "present fence");
         }
 
         // The window follows the size of the game's window's client area; the swap chain stretches into it
@@ -1816,10 +1816,10 @@ namespace
         }
 
         // Return false if the next frame interrupts the remaining delay.
-        bool WaitForPresentationDelay(double aim, int64_t pairStart, int64_t shownAt, int64_t frequency)
+        bool WaitForPresentationDelay(double aim, int64_t pairStart, int64_t generated, int64_t lateCopy, int64_t frequency)
         {
             const auto acquired = FrameQpc();
-            const double delay = RenderScene::RemainingPresentationDelay(aim,pairStart,shownAt,acquired,frequency);
+            const double delay = RenderScene::RemainingPresentationDelay(aim,pairStart,generated,lateCopy,acquired,frequency);
             if (delay <= 0.0) return true;
             const auto elapsed = [&] { return Win32FrameClock::Milliseconds(FrameQpc() - acquired); };
             const auto interrupted = [&] { return interruptPacing.load(std::memory_order_relaxed); };
@@ -1874,9 +1874,10 @@ namespace
                 // Show resets cadence on an occluded or stalled flip.
                 const bool pace = aim > 0.0 && cadence.milliseconds > 0.0;
                 bool cut = pace && interruptPacing.load(std::memory_order_relaxed);
+                bool pendingCopy = false;
                 if (pace && !cut)
                 {
-                    WaitLocal(generated.copied, 2000);
+                    WaitLocal(generated.copied, 2000, &pendingCopy);
                     cut = interruptPacing.load(std::memory_order_relaxed);
                 }
                 const auto shownAt = FrameQpc();
@@ -1888,7 +1889,7 @@ namespace
                 if (pace && !cut && renderedOnTime)
                 {
                     if (RetireIfStale(job)) return;
-                    cut = !WaitForPresentationDelay(aim,job.pairStart,shownAt,frequency);
+                    cut = !WaitForPresentationDelay(aim,job.pairStart,generated.presentStart,pendingCopy ? shownAt : 0,frequency);
                 }
                 if (RetireIfStale(job)) return;
                 const auto rendered = Show(job, presentTexture, nullptr, 0, presentFence, job.presentValue);

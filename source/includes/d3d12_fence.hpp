@@ -23,10 +23,15 @@ namespace D3D12Sync
         }
     }
 
-    inline bool WaitForFence(ID3D12Fence* fence, UINT64 value, HANDLE event, DWORD timeout)
+    inline bool WaitForFence(ID3D12Fence* fence, UINT64 value, HANDLE event, DWORD timeout, bool* pending = nullptr)
     {
-        if (value == UINT64_MAX) return false;
+        if (value == UINT64_MAX)
+        {
+            if (pending) *pending = false;
+            return false;
+        }
         auto completed = fence->GetCompletedValue();
+        if (pending) *pending = completed < value;
         if (completed >= value) return completed != UINT64_MAX;
         return WaitPending(fence, value, event, timeout, completed);
     }

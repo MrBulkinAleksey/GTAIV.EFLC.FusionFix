@@ -530,19 +530,25 @@ TEST(helper_pacing_skips_an_occluded_or_expired_first_flip)
 TEST(helper_pacing_includes_the_second_latency_wait_and_limits_old_pairs)
 {
     const int64_t start = int64_t(1) << 55;
-    const auto delay = [&](int copied, int acquired, double target = 8.0) {
-        return RS::RemainingPresentationDelay(target,start,start+copied,start+acquired,1000);
+    const auto delay = [&](int generated, int acquired, double target = 8.0) {
+        return RS::RemainingPresentationDelay(target,start,start+generated,0,start+acquired,1000);
     };
     CHECK(delay(5,5) == 8.0);
     CHECK(delay(5,8) == 5.0);
-    CHECK(delay(5,13) == 0.0);
     CHECK(delay(5,25) == 0.0);
     CHECK(delay(5,6,0.0) == 0.0);
     CHECK(delay(245,248) == 2.0);
     CHECK(delay(250,250) == 0.0);
     CHECK(delay(6,5) == 0.0);
     CHECK(delay(-1,5) == 0.0);
-    CHECK(RS::RemainingPresentationDelay(8.0,start,start,start,0) == 0.0);
+    CHECK(RS::RemainingPresentationDelay(8.0,start,start,0,start,0) == 0.0);
+    // A six millisecond Present plus two milliseconds acquiring the
+    // second slot covers the gap unless the GPU was still copying.
+    CHECK(delay(5,13) == 0.0);
+    CHECK(RS::RemainingPresentationDelay(8.0,start,start+5,start+12,start+13,1000) == 7.0);
+    CHECK(RS::RemainingPresentationDelay(8.0,start,start+5,start+12,start+20,1000) == 0.0);
+    CHECK(RS::RemainingPresentationDelay(8.0,start,start+5,start+4,start+13,1000) == 0.0);
+    CHECK(RS::RemainingPresentationDelay(8.0,start,start+5,start+247,start+248,1000) == 2.0);
 }
 
 TEST(presentation_cadence_restarts_after_a_cut_pause_or_invalid_interval)

@@ -106,15 +106,16 @@ namespace RenderScene
         return presented >= pairStart && returned >= presented && !FrameExpired(pairStart,returned,frequency);
     }
 
-    // The latency slot for the rendered frame can take most of the gap
-    // after the generated copy. Only wait out the balance, and never extend
-    // the pair past its continuity window on purpose.
-    inline double RemainingPresentationDelay(double targetMs, int64_t pairStart, int64_t copied,
+    // Count a blocking Present towards the CPU gap when its copy has
+    // already completed on return. If the copy was still pending, start
+    // spacing at completion so queued GPU work cannot bunch both flips.
+    inline double RemainingPresentationDelay(double targetMs, int64_t pairStart, int64_t generated, int64_t lateCopy,
         int64_t acquired, int64_t frequency)
     {
-        if (!(targetMs > 0.0) || copied < pairStart || acquired < copied ||
+        const auto origin = lateCopy ? lateCopy : generated;
+        if (!(targetMs > 0.0) || generated < pairStart || origin < generated || acquired < origin ||
             FrameExpired(pairStart, acquired, frequency)) return 0.0;
-        const double left = targetMs - FrameIntervalMs(copied, acquired, frequency);
+        const double left = targetMs - FrameIntervalMs(origin, acquired, frequency);
         if (left <= 0.0) return 0.0;
         const double budget = 250.0 - FrameIntervalMs(pairStart, acquired, frequency);
         return left < budget ? left : budget;
