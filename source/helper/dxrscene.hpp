@@ -899,20 +899,27 @@ namespace DxrScene
             // BeginPacket checked the fence, including device removal. Only
             // detach the completed prefix, never a later build's resources.
             const auto batch = RetiredBatch::Completed(retired,lastObservedCompletion);
-            if (pressure || (headroom && headroom < (256ull << 20))) meshPool.Clear();
+            if (meshPool.bytes && (pressure || (headroom && headroom < (256ull << 20)))) meshPool.Clear();
             if (!batch.count) return 0;
             const auto end = retired.begin() + batch.count;
-            uint64_t kept = 0;
+            // All three resources of a dynamic mesh retire on the same fence.
+            // Charge the full batch against pending bytes, but only schedule
+            // the resources still owned by the release queue.
+            auto releases = batch;
             if (!pressure && headroom >= (256ull << 20))
             {
                 for (auto it = retired.begin(); it != end; ++it)
                 {
                     if (it->kind == MeshBuffer::None) continue;
                     const auto size = it->resource->GetDesc().Width;
-                    if (meshPool.Keep(it->kind,size,*it)) kept += size;
+                    if (meshPool.Keep(it->kind,size,*it))
+                    {
+                        --releases.count;
+                        releases.bytes -= size;
+                    }
                 }
             }
-            if (releaseJob && headroom && batch.CanDefer(headroom,ReleaseBusy()))
+            if (releaseJob && headroom && releases.CanDefer(headroom,ReleaseBusy()))
             {
                 try
                 {
@@ -924,9 +931,9 @@ namespace DxrScene
                     {
                         ready.clear();
                     });
-                    backgroundBytes = batch.bytes - kept;
+                    backgroundBytes = releases.bytes;
                     ++backgroundBatches;
-                    backgroundResources += batch.count;
+                    backgroundResources += releases.count;
                 }
                 catch (const std::exception&)
                 {
@@ -2323,8 +2330,8 @@ namespace DxrScene
         IndexedBlasSizes<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO> blasSizes;
         struct BlasAllocations
         {
-            uint64_t ticks = 0;
-            uint32_t created = 0, sharedRanges = 0;
+            uint64_t ticks = 0, skinTicks = 0;
+            uint32_t created = 0, sharedRanges = 0, skinCreated = 0, skinReused = 0;
         };
         struct BlasBatch
         {
@@ -2600,11 +2607,21 @@ namespace DxrScene
             auto vertexState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             if (dynamic)
             {
-                bool reused = false;
+                LARGE_INTEGER start{}, finish{};
+                if (batch) QueryPerformanceCounter(&start);
+                bool reusedVb = false, reusedIb = false;
                 persistentVb = DynamicBuffer(MeshBuffer::Vertices,allocationBytes(posedBytes),
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"DxrDynVb",mesh,reused);
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"DxrDynVb",mesh,reusedVb);
                 persistentIb = DynamicBuffer(MeshBuffer::Bind,allocationBytes(bindBytes),
-                    D3D12_RESOURCE_STATE_COPY_DEST,L"DxrDynBindIb",mesh,reused);
+                    D3D12_RESOURCE_STATE_COPY_DEST,L"DxrDynBindIb",mesh,reusedIb);
+                if (batch)
+                {
+                    QueryPerformanceCounter(&finish);
+                    const auto hits = uint32_t(reusedVb) + uint32_t(reusedIb);
+                    batch->allocations.skinTicks += finish.QuadPart - start.QuadPart;
+                    batch->allocations.skinCreated += 2 - hits;
+                    batch->allocations.skinReused += hits;
+                }
                 list->CopyBufferRegion(persistentIb.Get(), 0, upload.buffer, upload.offset, bindBytes);
                 Transition(persistentIb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 inputs->VertexBuffer.StartAddress = persistentVb->GetGPUVirtualAddress();
@@ -3094,6 +3111,9 @@ namespace DxrScene
                 if (s.meshes)
                     log("DXR BLAS results frame %u: %u buffers created in %.3f ms, %u allocations avoided by packing",
                         s.frame,s.allocations.created,s.allocations.ticks*ms,s.allocations.sharedRanges);
+                if (s.allocations.skinCreated || s.allocations.skinReused)
+                    log("DXR skin buffers frame %u: %u created, %u reused, %.3f ms to acquire",
+                        s.frame,s.allocations.skinCreated,s.allocations.skinReused,s.allocations.skinTicks*ms);
                 log("DXR scene allocator wait %.3f ms/build, TLAS %u rebuilds, %u updates, %u unchanged",
                     ms * waitTicks / buildCount, rebuilt, updated, skipped);
             }

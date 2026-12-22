@@ -13,6 +13,7 @@
 #include <cstring>
 #include <optional>
 #include <memory>
+#include <new>
 #include <vector>
 #include <utility>
 
@@ -150,7 +151,9 @@ namespace DxrScene
             if (!Eligible(kind,size) || bytes > Limit-size) return false;
             auto& bin = bins[size_t(kind)*Classes + size/Step-1];
             if (bin.size() >= 128) return false;
-            bin.push_back(std::move(item));
+            // Cache growth is optional. Release normally if the bin cannot grow.
+            try { bin.push_back(std::move(item)); }
+            catch (const std::bad_alloc&) { return false; }
             bytes += size;
             return true;
         }
