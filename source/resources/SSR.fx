@@ -291,9 +291,10 @@ uniform float4 vec4ProjInfo;
 
 uniform float4 vec4ViewToPrevClip[4];
 // Temporal AA's motion vectors are bound (MotionTex): previous - current position in texture coordinates, without
-// the jitter, which vec2MotionJitter (previous - current) adds back for the jittered histories.
+// the jitter. Add previous minus current jitter in UV (xy), then measure
+// drift on the full scene grid (zw), independent of the march resolution.
 uniform float fUseMotion;
-uniform float2 vec2MotionJitter;
+uniform float4 vec4MotionReprojection;
 uniform float fUsePrevDepth; // 1 when PrevDepthTex holds the depth HistoryTex was taken with
 uniform float2 vec2PrevDepthRange; // fNearPlane and fLogDepthRange of the scene PrevDepthTex was drawn in, see PrevLinearDepth
 
@@ -497,7 +498,7 @@ float2 HistoryUV(float4 clip)
 // temporal AA's motion vectors, peds, vehicles and objects that moved themselves are followed too.
 // checkDepth indicates whether clip.w still predicts the surface depth. Accumulations can use a
 // neighbourhood clamp when it does not. Direct scene lookups need a depth estimate either way.
-float2 TemporalHistoryUV(float2 uv, float4 clip, out bool checkDepth)
+float2 MotionHistoryUV(float2 uv, float4 clip, uniform bool direct, out bool checkDepth)
 {
     float2 prevUV = HistoryUV(clip);
     checkDepth = true;
@@ -506,13 +507,25 @@ float2 TemporalHistoryUV(float2 uv, float4 clip, out bool checkDepth)
     {
         // MotionUV saturates off-screen vectors before the jitter correction.
         float2 velocity = tex2Dlod(MotionTex, float4(uv, 0, 0)).xy;
-        float2 moved = all(abs(velocity) < 1.0) ? uv + velocity + vec2MotionJitter : -1.0;
-        // More than a pixel and a half from where the camera alone takes it
-        if (any(abs(moved - prevUV) > 1.5 * vec2InvViewportSize))
-            checkDepth = false;
+        float2 moved = all(abs(velocity) < 1.0) ? uv + velocity + vec4MotionReprojection.xy : -1.0;
+        float2 drift = moved - prevUV;
+        if (direct)
+        {
+            // Match ReceiverHistoryDepth in rasterhistory.hlsli. A one-pixel
+            // diagonal displacement matters even in a half-size pass.
+            float2 pixels = drift * vec4MotionReprojection.zw;
+            checkDepth = dot(pixels, pixels) < 1.0;
+        }
+        else
+            checkDepth = all(abs(drift) <= 1.5 * vec2InvViewportSize);
         prevUV = moved;
     }
     return prevUV;
+}
+
+float2 TemporalHistoryUV(float2 uv, float4 clip, out bool checkDepth)
+{
+    return MotionHistoryUV(uv, clip, false, checkDepth);
 }
 
 // XY motion relocates a sample but cannot predict its change in depth.
@@ -522,7 +535,7 @@ float2 TemporalHistoryUV(float2 uv, float4 clip, out bool checkDepth)
 float2 SurfaceHistoryUV(float2 uv, float4 clip, float depth, out float expectedDepth)
 {
     bool cameraOnly;
-    float2 previous = TemporalHistoryUV(uv, clip, cameraOnly);
+    float2 previous = MotionHistoryUV(uv, clip, true, cameraOnly);
     expectedDepth = cameraOnly ? clip.w : depth;
     return previous;
 }

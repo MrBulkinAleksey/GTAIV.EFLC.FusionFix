@@ -399,7 +399,7 @@ public:
         D3DXHANDLE techEnvironment, EnvironmentColorTex2D, EnvironmentDepthTex2D, fEnvironmentDepthSide;
         D3DXHANDLE SSRAccumTex2D, fTemporalBlend, techSSRTemporal, SSRFallbackTex2D, SSRHitDistTex2D;
         D3DXHANDLE MarchDepthTex2D, fStepsPerPixel, fMarchFullDepth;
-        D3DXHANDLE MotionTex2D, fUseMotion, vec2MotionJitter;
+        D3DXHANDLE MotionTex2D, fUseMotion, vec4MotionReprojection;
         D3DXHANDLE fTemporalAnySurface, fGIRayLength, fGIThickness, fGIMaxViewDistance, fGIIntensity, techSSGI;
         D3DXHANDLE fGIMaxBrightness, techGIUpsample, AlbedoTex2D, AlbedoLinearTex2D, GIPrevTex2D, fGIFeedback, fGIOcclusion, fGIRespectAO;
         D3DXHANDLE SceneTex2D, SkinIDTex2D, SkinLightTex2D, vec4SkinStep, fSkinStrength;
@@ -1431,7 +1431,7 @@ public:
     {
         D3DXHANDLE AOTexture2D, AOCamDepthTexture2D, DepthTex2D, NormalTex2D;
         D3DXHANDLE vec4WorldToView, fUseNormals, fGTAOStrength, fThinOccluders, vec2NoiseOffset, fMultiBounce, AlbedoTex2D;
-        D3DXHANDLE AOHistoryTex2D, PrevDepthTex2D, MotionTex2D, vec4ViewToPrevClip, fUseMotion, vec2MotionJitter, fUsePrevDepth, vec2PrevDepthRange, fTemporalBlend;
+        D3DXHANDLE AOHistoryTex2D, PrevDepthTex2D, MotionTex2D, vec4ViewToPrevClip, fUseMotion, vec4MotionReprojection, fUsePrevDepth, vec2PrevDepthRange, fTemporalBlend;
         D3DXHANDLE vec2AOTexelSize, fUpsample;
 
         D3DXHANDLE vec2InvViewportSize;
@@ -1710,7 +1710,7 @@ public:
                          { &AOEffectHandles.fMultiBounce, "fMultiBounce" }, { &AOEffectHandles.AlbedoTex2D, "AlbedoTex2D" },
                          { &AOEffectHandles.AOHistoryTex2D, "AOHistoryTex2D" }, { &AOEffectHandles.PrevDepthTex2D, "PrevDepthTex2D" },
                          { &AOEffectHandles.MotionTex2D, "MotionTex2D" }, { &AOEffectHandles.vec4ViewToPrevClip, "vec4ViewToPrevClip" },
-                         { &AOEffectHandles.fUseMotion, "fUseMotion" }, { &AOEffectHandles.vec2MotionJitter, "vec2MotionJitter" },
+                         { &AOEffectHandles.fUseMotion, "fUseMotion" }, { &AOEffectHandles.vec4MotionReprojection, "vec4MotionReprojection" },
                          { &AOEffectHandles.fUsePrevDepth, "fUsePrevDepth" }, { &AOEffectHandles.vec2PrevDepthRange, "vec2PrevDepthRange" },
                          { &AOEffectHandles.fTemporalBlend, "fTemporalBlend" }, { &AOEffectHandles.vec2AOTexelSize, "vec2AOTexelSize" },
                          { &AOEffectHandles.fUpsample, "fUpsample" } })
@@ -1833,7 +1833,7 @@ public:
                 h.techSSRTemporal = SSREffect->GetTechniqueByName("SSRTemporal");
                 h.MotionTex2D = SSREffect->GetParameterByName(nullptr, "MotionTex2D");
                 h.fUseMotion = SSREffect->GetParameterByName(nullptr, "fUseMotion");
-                h.vec2MotionJitter = SSREffect->GetParameterByName(nullptr, "vec2MotionJitter");
+                h.vec4MotionReprojection = SSREffect->GetParameterByName(nullptr, "vec4MotionReprojection");
                 h.fTemporalAnySurface = SSREffect->GetParameterByName(nullptr, "fTemporalAnySurface");
                 h.fGIRayLength = SSREffect->GetParameterByName(nullptr, "fGIRayLength");
                 h.fGIThickness = SSREffect->GetParameterByName(nullptr, "fGIThickness");

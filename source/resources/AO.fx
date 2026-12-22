@@ -118,7 +118,7 @@ uniform float fMultiBounce;        // 1 brightens occlusion on light surfaces, w
 // Accumulation over frames, see TemporalAO_PS.
 uniform float4 vec4ViewToPrevClip[4];
 uniform float fUseMotion;
-uniform float2 vec2MotionJitter;
+uniform float4 vec4MotionReprojection; // xy is previous minus current jitter in UV, as in SSR.fx
 uniform float fUsePrevDepth;
 uniform float2 vec2PrevDepthRange; // fNearPlane and fLogDepthRange of the scene PrevDepthTex was drawn in
 uniform float fTemporalBlend;      // share of last frame's GTAO kept
@@ -465,7 +465,7 @@ float4 TemporalAO_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     {
         // MotionUV saturates off-screen vectors before the jitter correction.
         float2 velocity = tex2Dlod(MotionTex, float4(uv, 0, 0)).xy;
-        float2 moved = all(abs(velocity) < 1.0) ? uv + velocity + vec2MotionJitter : -1.0;
+        float2 moved = all(abs(velocity) < 1.0) ? uv + velocity + vec4MotionReprojection.xy : -1.0;
         if (any(abs(moved - prevUV) > 1.5 * vec2InvViewportSize))
             checkDepth = false;
         prevUV = moved;

@@ -623,7 +623,9 @@ namespace PostFxPass
         if (ready)
         {
             const auto jitter = FrameHistory::JitterDeltaUV();
-            ready = SUCCEEDED(effect->SetFloatArray(h.vec2MotionJitter, jitter.data(), 2));
+            const auto& R = PostFxResources;
+            const D3DXVECTOR4 reprojection(jitter[0], jitter[1], float(R.sceneWidth), float(R.sceneHeight));
+            ready = SUCCEEDED(effect->SetVector(h.vec4MotionReprojection, &reprojection));
         }
         return SUCCEEDED(effect->SetFloat(h.fUseMotion, ready ? 1.0f : 0.0f));
     }
