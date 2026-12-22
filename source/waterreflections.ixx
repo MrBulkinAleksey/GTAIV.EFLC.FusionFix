@@ -280,12 +280,9 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
     }
 
     D3DMATRIX proj = *(D3DMATRIX*)vp->mProjectionMatrix;
-    const float axisSign[3] = { -1.0f, 1.0f, (proj._34 < 0.0f) ? -1.0f : 1.0f };
-
-    D3DXVECTOR4 plane(viewInv.m[0][2] * axisSign[0],
-                      viewInv.m[1][2] * axisSign[1],
-                      viewInv.m[2][2] * axisSign[2],
-                      viewInv.m[3][2] - waterLevel);
+    D3DXVECTOR4 toView[3];
+    WorldToViewRows(vp, toView);
+    const D3DXVECTOR4 plane(toView[0].z, toView[1].z, toView[2].z, viewInv.m[3][2] - waterLevel);
 
     const float width = float(R.WaterMaskDesc.Width);
     const float height = float(R.WaterMaskDesc.Height);
@@ -313,18 +310,16 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
               SUCCEEDED(effect->SetFloat(h.fWaterBlur, R.fSSRWaterBlur));
     }
     if (!capture && !ssr) return;
-    effect->SetVector(h.vec4WaterPlane, &plane);
+    // The effect retains old constants on failure. Never stamp a guide
+    // reconstructed with the previous camera as current.
+    const D3DXVECTOR4 worldX(toView[0].x, toView[1].x, toView[2].x, viewInv.m[3][0]);
+    const D3DXVECTOR4 worldY(toView[0].y, toView[1].y, toView[2].y, viewInv.m[3][1]);
     if (FAILED(effect->SetTexture(h.PreWaterTex2D, R.WaterMaskTex[0])) ||
-        FAILED(effect->SetTexture(h.PostWaterTex2D, R.WaterMaskTex[1]))) return;
-
-    D3DXVECTOR4 toView[3];
-    WorldToViewRows(vp, toView);
-    effect->SetVectorArray(h.vec4WaterToView, toView, 3);
-
-    D3DXVECTOR4 worldX(toView[0].x, toView[1].x, toView[2].x, viewInv.m[3][0]);
-    D3DXVECTOR4 worldY(toView[0].y, toView[1].y, toView[2].y, viewInv.m[3][1]);
-    effect->SetVector(h.vec4WaterWorldX, &worldX);
-    effect->SetVector(h.vec4WaterWorldY, &worldY);
+        FAILED(effect->SetTexture(h.PostWaterTex2D, R.WaterMaskTex[1])) ||
+        FAILED(effect->SetVector(h.vec4WaterPlane, &plane)) ||
+        FAILED(effect->SetVectorArray(h.vec4WaterToView, toView, 3)) ||
+        FAILED(effect->SetVector(h.vec4WaterWorldX, &worldX)) ||
+        FAILED(effect->SetVector(h.vec4WaterWorldY, &worldY))) return;
 
     ScreenSpacePass state(pDevice, kWaterSSRRenderStates);
     const D3DVIEWPORT9 viewport{ 0, 0, DWORD(width), DWORD(height), 0.0f, 1.0f };
@@ -333,15 +328,15 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
 
     // Take the water normal map from the actual game draw on s0.
     IDirect3DBaseTexture9* surface = state.OriginalTexture(0);
-    if (FAILED(effect->SetTexture(h.SurfaceTex2D, surface))) return;
-    effect->SetFloat(h.fWaterNormalStrength, surface ? R.fSSRWaterNormalStrength : 0.0f);
+    if (FAILED(effect->SetTexture(h.SurfaceTex2D, surface)) ||
+        FAILED(effect->SetFloat(h.fWaterNormalStrength, surface ? R.fSSRWaterNormalStrength : 0.0f))) return;
     // The rain's rings, as the game's water shader takes them (WaterRainRings): its reflection is
     // drawn over by this one, which hid them.
     {
         const auto rings = WaterRainRings();
         R.nWaterSsrSurface = surface ? 1 : 0;
         const D3DXVECTOR4 v(surface ? rings[0] : 0.0f, rings[1], rings[2], rings[3]);
-        effect->SetVector(h.vec4WaterRings, &v);
+        if (FAILED(effect->SetVector(h.vec4WaterRings, &v))) return;
     }
 
     UINT passes = 0;
