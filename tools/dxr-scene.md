@@ -580,6 +580,8 @@ Compare `RayTracingLegacyFog = 0` and `1` under `[DEBUG]` with **Ctrl+Shift+F10*
 
 Check overlapping headlights and a flashing emergency vehicle passing a coloured sign. Look for lingering red or blue fog in windows and on wet roads. Cross a shadow boundary in daylight and turn towards the sun. Compare total GPU time at similar budget pressure and use bit 1024 to time fog on the direct queue. With ray counters enabled, `DXR volume cache per frame` reports accepted reflected samples out of all attempted lookups, fresh lamp reservoirs and merged candidates. A cache hit can improve lighting even when the previous budget would have skipped a shadow ray.
 
+Set `RayTracedVolumeLightBoost = 0` and compare the same view in clear weather and rain. Check that the submitted `FogLightDensity` stays zero. When aerial extinction covers the full scene density, `FogDensity` should stay zero as well. Restore the boost to 2 and check that beams can return without adding background extinction.
+
 With a traffic light in mist, watch a red-to-green transition directly and in a reflection. The old colour should disappear even when both lamps have the same peak intensity. Move past another steady light to change its rank and check for flicker. Repeat near an illuminated sign after the last vehicle leaves.
 
 With temporal upscaling enabled, hold the camera still at a sharp sun shaft. Check that the beam stays aligned with its occluder across the jitter sequence and a render scale change. Compare the hardware and manual volume filters with bit 32768 of `RayTracingPerfDisable`.

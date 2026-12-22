@@ -23,6 +23,14 @@ namespace RayTracingSceneProtocol
         }
     }
 
+    // Both zeroes are intentional. Aerial perspective can account for
+    // all extinction and the player can disable extra beam scattering.
+    inline void SetVolumeFog(FrameData& frame, float density, float aerialExtinction, float lightBoost)
+    {
+        frame.FogDensity = density > aerialExtinction ? density - aerialExtinction : 0.f;
+        frame.FogLightDensity = density * lightBoost;
+    }
+
     // Translate the game's shader families at the producer boundary.
     namespace InstanceFlags
     {

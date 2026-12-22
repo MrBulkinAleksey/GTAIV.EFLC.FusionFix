@@ -2455,8 +2455,7 @@ public:
             rtInput.TargetMs = RenderScale::RayTargetMs(
                 (rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Budget) != 0, rtInput.Fx.Debug != 0);
             rtInput.EffectPressure = RenderScale::EffectPressure();
-            rtInput.FogDensity = rtTargets.FogDensity;
-            rtInput.FogLightDensity = rtTargets.FogLightDensity;
+            RayTracingSceneProtocol::SetVolumeFog(rtInput, rtTargets.SceneFogDensity, rtTargets.AerialExtinction, rtTargets.VolumeLightBoost);
             frame.RtFeatures = rtTargets.RequestedFeatures;
             frame.RtWaterModes = rtTargets.WaterFlags;
             D3DSURFACE_DESC water{};
@@ -2483,38 +2482,34 @@ public:
                 // Match WetGround's full-rain reference for airborne effects.
                 rtInput.Fx.Rain[3] = CWeather::Rain && std::isfinite(rainNow) ?
                     std::clamp(rainNow / 0.7f,0.f,1.f) : std::clamp(rtInput.Wetness,0.f,1.f);
-                auto weatherProps = [](CWeather::eWeatherType w, float& cloud, float& fog) {
-                    switch (w)
-                    {
-                        case CWeather::EXTRASUNNY:  cloud = 0.08f; fog = 0.0004f; break;
-                        case CWeather::SUNNY:       cloud = 0.22f; fog = 0.0007f; break;
-                        case CWeather::SUNNY_WINDY: cloud = 0.30f; fog = 0.0008f; break;
-                        case CWeather::CLOUDY:      cloud = 0.72f; fog = 0.0014f; break;
-                        case CWeather::RAIN:        cloud = 0.90f; fog = 0.0026f; break;
-                        case CWeather::DRIZZLE:     cloud = 0.80f; fog = 0.0022f; break;
-                        case CWeather::FOGGY:       cloud = 0.65f; fog = 0.0065f; break;
-                        case CWeather::LIGHTNING:   cloud = 0.96f; fog = 0.0032f; break;
-                        default:                    cloud = 0.25f; fog = 0.0008f; break;
-                    }
-                };
-                float wCloud = 0.25f, wFog = 0.0008f;
-                if (CWeather::OldWeatherType && CWeather::NewWeatherType && CWeather::InterpolationValue)
-                {
-                    float c0 = 0.25f, f0 = 0.0008f, c1 = 0.25f, f1 = 0.0008f;
-                    weatherProps(*CWeather::OldWeatherType, c0, f0);
-                    weatherProps(*CWeather::NewWeatherType, c1, f1);
-                    const float t = std::clamp(*CWeather::InterpolationValue, 0.0f, 1.0f);
-                    wCloud = c0 + (c1 - c0) * t;
-                    wFog = f0 + (f1 - f0) * t;
-                }
                 if (rtInput.Wetness <= 0.001f && rainNow > 0.01f)
                     rtInput.Wetness = rainNow;
                 if (rtInput.CloudCover <= 0.001f)
-                    rtInput.CloudCover = wCloud;
-                if (rtInput.FogDensity <= 0.0f && wFog > 0.0f)
-                    rtInput.FogDensity = wFog;
-                if (rtInput.FogLightDensity <= 0.0f && wFog > 0.0f)
-                    rtInput.FogLightDensity = std::clamp(wFog * (1.4f + 1.6f * rainNow), 0.0006f, 0.012f);
+                {
+                    const auto cloudCover = [](CWeather::eWeatherType w)
+                    {
+                        switch (w)
+                        {
+                            case CWeather::EXTRASUNNY:  return 0.08f;
+                            case CWeather::SUNNY:       return 0.22f;
+                            case CWeather::SUNNY_WINDY: return 0.30f;
+                            case CWeather::CLOUDY:      return 0.72f;
+                            case CWeather::RAIN:        return 0.90f;
+                            case CWeather::DRIZZLE:     return 0.80f;
+                            case CWeather::FOGGY:       return 0.65f;
+                            case CWeather::LIGHTNING:   return 0.96f;
+                            default:                    return 0.25f;
+                        }
+                    };
+                    rtInput.CloudCover = 0.25f;
+                    if (CWeather::OldWeatherType && CWeather::NewWeatherType && CWeather::InterpolationValue)
+                    {
+                        const float c0 = cloudCover(*CWeather::OldWeatherType);
+                        const float c1 = cloudCover(*CWeather::NewWeatherType);
+                        const float t = std::clamp(*CWeather::InterpolationValue, 0.0f, 1.0f);
+                        rtInput.CloudCover = c0 + (c1 - c0) * t;
+                    }
+                }
                 if (sunLen2 < 0.01f)
                 {
                     const float angle = (hour - 6.0f) * (3.14159265f / 12.0f);

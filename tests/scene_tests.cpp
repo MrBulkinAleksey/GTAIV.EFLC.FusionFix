@@ -6415,6 +6415,22 @@ TEST(scene_light_identity_wrap_keeps_a_matched_zero_tag)
     CHECK(DxrReflections::CanReuseFogIncident(0x1ffu,DxrReflections::RemappedLightIndex(mapping[127],255u),RS::MaxLights));
 }
 
+TEST(scene_fog_preserves_an_explicit_zero_boost_and_fully_attenuated_background)
+{
+    auto frame = std::make_unique<RS::FrameData>();
+    constexpr float density = 0.0015f;
+    for (float aerial : {0.f,0.5f*density,density,2.f*density})
+    {
+        RayTracingSceneProtocol::SetVolumeFog(*frame,density,aerial,2.f);
+        const float remaining = (std::max)(0.f,density-aerial);
+        CHECK(frame->FogDensity == remaining);
+        CHECK(frame->FogLightDensity == 2.f*density);
+        RayTracingSceneProtocol::SetVolumeFog(*frame,density,aerial,0.f);
+        CHECK(frame->FogDensity == remaining);
+        CHECK(frame->FogLightDensity == 0.f);
+    }
+}
+
 TEST(scene_fog_expires_replaced_lamps_but_keeps_reordered_and_sign_only_cells)
 {
     using namespace DxrReflections;
