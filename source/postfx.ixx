@@ -108,7 +108,7 @@ private:
         R.environmentFrame = 0;
         ReleaseHalfCloudMaps();
         ReleaseRayCloudMap();
-        R.carCloudSize = 0;
+        R.carCloudSize = R.carCloudReuses = R.carCloudMarches = 0;
         ReleaseTarget(R.CloudSkyRefTex, R.CloudSkyRefSurf);
         R.nCloudSkyRefFrame = 0;
         ReleaseTarget(R.SkyTransmittanceTex, R.SkyTransmittanceSurf);
@@ -1565,9 +1565,12 @@ private:
                 log.Printf("clouds in reflections: %s; %u reflection map and %u water reflection skies since the last log; viewport %lu,%lu %lux%lu of a %ux%u target\n",
                         R.szCloudsReflectionStatus, R.nCloudReflectionCalls, R.nCloudWaterReflectionCalls, R.CloudReflectionViewport.X, R.CloudReflectionViewport.Y,
                         R.CloudReflectionViewport.Width, R.CloudReflectionViewport.Height, R.CloudReflectionTarget[0], R.CloudReflectionTarget[1]);
+                if (R.carCloudReuses || R.carCloudMarches)
+                    log.Printf("exterior vehicle clouds since last log: %u hemisphere reuses, %u separate marches\n",
+                        R.carCloudReuses, R.carCloudMarches);
                 if (R.carCloudSize)
                     log.Printf("exterior vehicle cloud march %ux%u before compositing\n", R.carCloudSize, R.carCloudSize);
-                R.carCloudSize = 0;
+                R.carCloudSize = R.carCloudReuses = R.carCloudMarches = 0;
                 if (R.rayCloudRequest)
                     log.Printf("DXR cloud map requested %u, allocated %u, tile %u, last frame %u, updates since last log %u full and %u tiled\n",
                         R.rayCloudRequest, R.rayCloudSize, R.rayCloudSize ? R.RayCloudTileSize() : 0u, R.nRayCloudFrame,

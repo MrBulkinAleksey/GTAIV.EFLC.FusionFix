@@ -94,6 +94,10 @@ TEST(exterior_hemisphere_recovers_the_camera_and_orients_clouds)
     const float nearby[]{-961,900,15}, remote[]{-961,900,65};
     CHECK(sky.NearEye(nearby));
     CHECK(!sky.NearEye(remote));
+    const float boundary[]{sky.origin[0]+16.f,sky.origin[1],sky.origin[2]};
+    const float outside[]{boundary[0],boundary[1],boundary[2]+0.25f};
+    CHECK(sky.NearEye(boundary));
+    CHECK(!sky.NearEye(outside));
     float u=0.5f, v=0.5f;
     sky.WorldUV(u,v);
     CHECK(u==0.5f && v==0.5f);

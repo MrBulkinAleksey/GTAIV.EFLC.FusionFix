@@ -232,14 +232,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     if (!vp)
         return status("no viewport");
 
-    // The game's clouds: until the sky has been drawn once these read zero.
-    // gta_atmoscatt_clouds colours its clouds CloudColor, brightened by CloudInscatteringRange
-    // towards the sun, less the cloud's own shadow, plus SunsetColor where the sun lights them.
-    // TopCloudColor belongs to its separate high layer and tinted these clouds cyan.
-    const auto& cloudColour = rage::grmShaderInfo::getShaderParamData(R.CloudColorIdx);
-    const auto& sunsetColour = rage::grmShaderInfo::getShaderParamData(R.SunsetColorIdx);
-    const float inscattering = rage::grmShaderInfo::getShaderParamData(R.CloudInscatteringIdx)[0];
-    const auto& sunDirection = rage::grmShaderInfo::getShaderParamData(R.CloudSunDirectionIdx);
+    // Until the sky has been drawn once its exposure reads zero.
     const float skyExposure = rage::grmShaderInfo::getShaderParamData(R.CloudExposureIdx)[0];
     float exposure = skyExposure * R.fVolumetricCloudsBrightness;
     if (exposure <= 0.0f)
@@ -305,10 +298,12 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     // Planar maps also need a null scene depth, and the half-size pass uses s4.
     const bool halfReflection = paraboloid ? R.bCarCloudReflectionsHalfRes : R.bVolumetricCloudsReflectionsHalfRes;
     constexpr DWORD cloudInputs = (1u << 1) | (1u << 2) | (1u << 7);
+    // A render-scale change can retire the scene history without touching
+    // the world map. Validate the eye from the pass that wrote the map.
     const bool reuse = paraboloid && desc.Format == D3DFMT_A16B16G16R16F && R.fineReflections && R.RTReflectionsEnabled() &&
-        R.RayCloudTex && R.nRayCloudFrame && R.nRayCloudFrame == R.nCloudAccumFrame &&
+        R.RayCloudTex && R.nRayCloudFrame &&
         (R.nRayCloudFrame == FrameHistory::Frame() || FrameHistory::CanReproject(R.nRayCloudFrame)) &&
-        hemisphere.NearEye(R.cloudHistoryEye);
+        hemisphere.NearEye(R.rayCloudEye);
     SavedVertexInput savedVertexInput(pDevice);
     SavedShaders shaders(pDevice);
     SavedFullscreenConstants constants(pDevice);
@@ -336,13 +331,20 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
                 R.fVolumetricCloudsReflectionBrightness)) &&
             DrawFixedSamplerPass<4>(pDevice, effect, handles.techRayCloudComposite, inputs, quad))
         {
-            R.carCloudSize = 0;
+            ++R.carCloudReuses;
             status("reused DXR hemisphere");
             SAFE_RELEASE(sceneSurface);
             return;
         }
     }
 
+    // gta_atmoscatt_clouds colours its clouds CloudColor, brightened by CloudInscatteringRange
+    // towards the sun, less the cloud's own shadow, plus SunsetColor where the sun lights them.
+    // TopCloudColor belongs to its separate high layer and tinted these clouds cyan.
+    const auto& cloudColour = rage::grmShaderInfo::getShaderParamData(R.CloudColorIdx);
+    const auto& sunsetColour = rage::grmShaderInfo::getShaderParamData(R.SunsetColorIdx);
+    const float inscattering = rage::grmShaderInfo::getShaderParamData(R.CloudInscatteringIdx)[0];
+    const auto& sunDirection = rage::grmShaderInfo::getShaderParamData(R.CloudSunDirectionIdx);
     const D3DMATRIX& proj = *(const D3DMATRIX*)vp->mProjectionMatrix;
     effect->SetFloat(handles.fNearPlane, vp->mNearClip);
     effect->SetFloat(handles.fLogDepthRange, FrameHistory::LogDepthRange(vp->mNearClip, vp->mFarClip));
@@ -853,6 +855,9 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             R.nRayCloudFrame = drawHemisphere() ? FrameHistory::Frame() : 0;
             if (R.nRayCloudFrame)
             {
+                R.rayCloudEye[0] = worldX.w;
+                R.rayCloudEye[1] = worldY.w;
+                R.rayCloudEye[2] = worldZ.w;
                 if (tile) ++R.rayCloudTileUpdates;
                 else ++R.rayCloudFullUpdates;
             }
@@ -890,14 +895,22 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             if (drawPass(handles.techCloudsUpscale, sceneSurface, width, height, true, kProfCloudsComposite))
             {
                 status("drawn at half resolution");
-                if (paraboloid) R.carCloudSize = halfTarget->width;
+                if (paraboloid)
+                {
+                    ++R.carCloudMarches;
+                    R.carCloudSize = halfTarget->width;
+                }
             }
         }
     }
     else if (drawPass(directClouds, sceneSurface, width, height, true, kProfCloudsMarch))
     {
         status("drawn at full resolution");
-        if (paraboloid) R.carCloudSize = UINT(width);
+        if (paraboloid)
+        {
+            ++R.carCloudMarches;
+            R.carCloudSize = UINT(width);
+        }
     }
 
     SAFE_RELEASE(sceneSurface);

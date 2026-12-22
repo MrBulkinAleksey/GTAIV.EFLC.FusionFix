@@ -817,6 +817,7 @@ public:
     IDirect3DTexture9* RayCloudTex = nullptr;
     IDirect3DSurface9* RayCloudSurf = nullptr;
     uint32_t nRayCloudFrame = 0;
+    float rayCloudEye[3]{}; // Last hemisphere update, independent of screen-space accumulation.
     uint32_t rayCloudFullUpdates = 0, rayCloudTileUpdates = 0;
     float cloudHistoryEye[3]{}, cloudHistoryWind[2]{};
     uint32_t nCloudAccumFrame = 0; // FrameHistory::Frame() of the accumulation, 0 if none
@@ -899,6 +900,7 @@ public:
     D3DVIEWPORT9 CloudReflectionViewport = {};
     UINT CloudReflectionTarget[2] = {};
     UINT carCloudSize = 0; // Last completed exterior cloud march since the previous log, before any upscale.
+    UINT carCloudReuses = 0, carCloudMarches = 0;
     HRESULT hrCloudsEffect = S_OK;
     IDirect3DTexture9* CloudNoiseTexture = nullptr;
     bool cloudNoiseDefaultPool = false;
