@@ -244,8 +244,9 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
     const bool capture = waterFlags && TemporalAA::UsesRayTracingBridge();
     const bool history = R.bSSRHistoryThisFrame || FrameHistory::CanReproject(R.nSSRHistoryFrame);
     auto* depth = LightingDepth();
-    const bool ssr = history && R.SSREnabled() && R.bSSRReprojValid && R.fSSRWaterIntensity > 0.0f;
-    if ((!capture && !ssr) || !R.SSREffect || !R.SSREffectHandles.techSSRWater || !depth || (ssr && !R.SSRHistoryTex))
+    const bool wantSsr = history && R.SSREnabled() && R.bSSRReprojValid && R.fSSRWaterIntensity > 0.0f &&
+        R.SSRHistoryTex && R.SSRHistoryTex->mD3DTexture;
+    if ((!capture && !wantSsr) || !R.SSREffect || !R.SSREffectHandles.techSSRWater || !depth)
         return;
 
     IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
@@ -287,13 +288,14 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
     auto& h = R.SSREffectHandles;
     ID3DXEffect* effect = R.SSREffect;
 
-    effect->SetTexture(h.DepthTex2D, depth);
-    SetTargetSize(effect, h, proj, width, height);
-    SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip);
+    if (FAILED(effect->SetTexture(h.DepthTex2D, depth)) || !SetTargetSize(effect, h, proj, width, height) ||
+        !SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip)) return;
 
+    // Missing colour history still permits the independent DXR guide.
+    const bool ssr = wantSsr && SUCCEEDED(effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture));
+    if (!capture && !ssr) return;
     if (ssr)
     {
-        effect->SetTexture(h.HistoryTex2D, R.SSRHistoryTex->mD3DTexture);
         BindMotionVectors(effect, !R.bSSRHistoryThisFrame);
         effect->SetTexture(h.SkinIDTex2D, R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr);
 

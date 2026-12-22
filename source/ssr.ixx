@@ -245,12 +245,15 @@ export void RenderScreenSpaceReflections()
     auto setPassSize = [&](float w, float hgt)
     {
         screenQuad = ScreenQuad::Full(w, hgt);
-        SetTargetSize(effect, h, proj, w, hgt);
+        return SetTargetSize(effect, h, proj, w, hgt);
     };
-    setPassSize(passWidth, passHeight);
-
-    effect->SetTexture(h.DepthTex2D, depth);
-    effect->SetTexture(h.HistoryTex2D, ssrOn ? R.SSRHistoryTex->mD3DTexture : nullptr);
+    if (!setPassSize(passWidth, passHeight) || !SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip) ||
+        FAILED(effect->SetTexture(h.DepthTex2D, depth)) ||
+        FAILED(effect->SetTexture(h.HistoryTex2D, ssrOn ? R.SSRHistoryTex->mD3DTexture : nullptr)))
+    {
+        discard();
+        return;
+    }
     // The trace, resolve and temporal pass share this binding. A zero
     // temporal blend seeds history before the shader reads motion.
     BindMotionVectors(effect, true);
@@ -265,8 +268,6 @@ export void RenderScreenSpaceReflections()
     effect->SetTexture(h.SpecularTex2D, hasSpecular ? R.mSpecularRT->mD3DTexture : nullptr);
     effect->SetFloat(h.fGlossBoost, hasSpecular ? R.fSSRGlossBoost : 0.0f);
     effect->SetFloat(h.fGlossCutoff, hasSpecular ? R.fSSRGlossCutoff : -1.0f);
-
-    SetDepthRange(effect, h, vp->mNearClip, vp->mFarClip);
 
     // Last frame's camera, which the scene history and the accumulation were rendered with
     D3DXVECTOR4 reprojRows[4];
@@ -392,20 +393,22 @@ export void RenderScreenSpaceReflections()
         if (ssrOn)
         {
             ProfilerMark(pDevice, kProfSSRTrace, true);
+            bool gridReady = true;
             if (!fullDepth)
             {
                 const auto march = work.layout.size[Layout::MarchDepth];
-                if (!half) setPassSize(float(march.width), float(march.height));
-                fullDepth = !draw(4, targets[Layout::MarchDepth].surface);
-                if (!half) setPassSize(width, height);
+                const bool sized = half || setPassSize(float(march.width), float(march.height));
+                fullDepth = !sized || !draw(4, targets[Layout::MarchDepth].surface);
+                if (!half) gridReady = setPassSize(width, height);
             }
-            effect->SetTexture(h.MarchDepthTex2D, fullDepth ? nullptr : targets[Layout::MarchDepth].texture);
-            effect->SetFloat(h.fMarchFullDepth, fullDepth ? 1.0f : 0.0f);
+            if (FAILED(effect->SetTexture(h.MarchDepthTex2D, fullDepth ? nullptr : targets[Layout::MarchDepth].texture)))
+                fullDepth = true;
+            const bool marchReady = gridReady && SUCCEEDED(effect->SetFloat(h.fMarchFullDepth, fullDepth ? 1.0f : 0.0f));
 
             // Before denoising, its target is free for short paint-to-window rays.
             // A missing replay, camera cut or resize must not reuse stale hits.
             bool glass = false;
-            const bool canTraceGlass = passes > 5 && vehicleUnits && R.bGlassReflections &&
+            const bool canTraceGlass = marchReady && passes > 5 && vehicleUnits && R.bGlassReflections &&
                 h.vehicleGlassTex && h.useVehicleGlass && filterSurface && filterTexture;
             auto* previousGlass = R.vehicleGlass.targets[0].texture;
             if (canTraceGlass && RenderSkip::glassReplays && previousGlass && R.vehicleGlassFrame == R.nSSRHistoryFrame &&
@@ -420,9 +423,9 @@ export void RenderScreenSpaceReflections()
 
             // The march also writes how far its rays went, for the accumulation and the fill's distance gate.
             bool distances = false;
-            if ((temporal || gate) && distanceSurf && distanceTex)
+            if (marchReady && (temporal || gate) && distanceSurf && distanceTex)
                 distances = draw(0, targets[Layout::Trace].surface, distanceSurf);
-            traceOk = distances || draw(0, targets[Layout::Trace].surface);
+            traceOk = distances || (marchReady && draw(0, targets[Layout::Trace].surface));
             // A driver may accept R16F allocation but reject this MRT combination.
             // Retire it on the next layout change, outside the active effect.
             if (traceOk && (temporal || gate) && distanceSurf && !distances && *R.scalarDistance)
@@ -441,7 +444,9 @@ export void RenderScreenSpaceReflections()
         }
         else
         {
-            effect->SetFloat(h.fMarchFullDepth, 1.0f);
+            // Only water will march. Its setup must not inherit a stale
+            // half-depth selection when the full-depth flag fails.
+            R.bSSRReprojValid = SUCCEEDED(effect->SetFloat(h.fMarchFullDepth, 1.0f));
             effect->SetTexture(h.MarchDepthTex2D, nullptr);
         }
 
@@ -555,10 +560,9 @@ export void RenderScreenSpaceReflections()
     }
 
     const int debugMode = R.SSRDebugMode();
-    if (debugMode && debugMode < R.kGlassDebugMode && R.SSRDebugSurf && h.techSSRDebug && hasNormals)
+    if (debugMode && debugMode < R.kGlassDebugMode && R.SSRDebugSurf && h.techSSRDebug && hasNormals &&
+        (!half || setPassSize(width, height)))
     {
-        if (half)
-            setPassSize(width, height);
         // View 3 reads where the rays hit straight from the march: smoothing and accumulation
         // would average the positions of neighbouring hits into places no ray went.
         effect->SetTexture(h.SSRResultTex2D, debugMode == 3 ? ssrTex : ssrResult);

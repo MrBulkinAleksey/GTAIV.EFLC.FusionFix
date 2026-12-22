@@ -106,9 +106,23 @@ namespace PostFxPass
             {
                 const auto& h = R.SSREffectHandles;
                 if (R.SSREffect)
-                    for (auto handle : { h.SSRResultTex2D, h.SSRAccumTex2D, h.SSRHitDistTex2D, h.SSRFallbackTex2D,
-                                         h.MarchDepthTex2D, h.GIPrevTex2D, h.ContactInTex2D, h.ContactHistTex2D })
+                {
+                    for (auto handle : { h.SSRResultTex2D, h.SSRAccumTex2D })
                         if (handle) R.SSREffect->SetTexture(handle, nullptr);
+                    // Lighting runs between the opaque and water marches.
+                    // Replacing a GI or contact target must leave the
+                    // current half-resolution reflection depth bound.
+                    if constexpr (std::is_same_v<Layout, PostFxResource::ReflectionLayout>)
+                    {
+                        for (auto handle : { h.SSRHitDistTex2D, h.SSRFallbackTex2D, h.MarchDepthTex2D, h.vehicleGlassTex })
+                            if (handle) R.SSREffect->SetTexture(handle, nullptr);
+                    }
+                    else
+                    {
+                        for (auto handle : { h.GIPrevTex2D, h.ContactInTex2D, h.ContactHistTex2D })
+                            if (handle) R.SSREffect->SetTexture(handle, nullptr);
+                    }
+                }
             }
             for (int i = 0; i < Layout::Count; ++i)
                 if (work.layout.size[i] != plan.size[i]) work.targets[i].Release();
