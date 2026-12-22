@@ -496,7 +496,7 @@ float2 HistoryUV(float4 clip)
 // Where the surface at uv was last frame, for the accumulations. The camera alone takes it to HistoryUV; with
 // temporal AA's motion vectors, peds, vehicles and objects that moved themselves are followed too.
 // checkDepth indicates whether clip.w still predicts the surface depth. Accumulations can use a
-// neighbourhood clamp when it does not. Direct reflection lookups need a depth estimate either way.
+// neighbourhood clamp when it does not. Direct scene lookups need a depth estimate either way.
 float2 TemporalHistoryUV(float2 uv, float4 clip, out bool checkDepth)
 {
     float2 prevUV = HistoryUV(clip);
@@ -519,7 +519,7 @@ float2 TemporalHistoryUV(float2 uv, float4 clip, out bool checkDepth)
 // For an independently moving surface use the current view depth, as
 // the helper does for receiver history. Reject unrelated layers even
 // when the motion vector lands exactly on a silhouette.
-float2 ReflectionHistoryUV(float2 uv, float4 clip, float depth, out float expectedDepth)
+float2 SurfaceHistoryUV(float2 uv, float4 clip, float depth, out float expectedDepth)
 {
     bool cameraOnly;
     float2 previous = TemporalHistoryUV(uv, clip, cameraOnly);
@@ -810,7 +810,7 @@ float4 TraceHit(float3 C, float3 n, float jitter, float distanceFade)
     // Follow the object struck by the ray. A stationary camera can still
     // see a moving light several pixels from its previous position.
     float prevSurfZ;
-    float2 histUV = ReflectionHistoryUV(finalUV, HistoryClip(surfP), surfZ, prevSurfZ);
+    float2 histUV = SurfaceHistoryUV(finalUV, HistoryClip(surfP), surfZ, prevSurfZ);
 
     float2 edge = saturate(min(min(finalUV, histUV), 1.0 - max(finalUV, histUV)) / max(fEdgeFade, 1e-4));
     float e = min(edge.x, edge.y);
@@ -1003,7 +1003,7 @@ float3 ScreenFallback(float3 C, float3 n, out float weight)
         float3 pathP = ViewPosFromUVZ(pathUV, pathZ);
         float4 pathClip = HistoryClip(pathP);
         float expectedDepth;
-        float2 pathHist = ReflectionHistoryUV(pathUV, pathClip, pathZ, expectedDepth);
+        float2 pathHist = SurfaceHistoryUV(pathUV, pathClip, pathZ, expectedDepth);
         if (OutsideViewport(pathHist))
             break;
         if (!HistoryMatches(pathHist, expectedDepth, true, false))
@@ -1488,7 +1488,7 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss, float surfaceWeigh
         return 0.0;
 
     float expectedDepth;
-    float2 source = ReflectionHistoryUV(uv, old, C.z, expectedDepth);
+    float2 source = SurfaceHistoryUV(uv, old, C.z, expectedDepth);
     // A newly exposed part of the frame has no corresponding texels.
     // Searching from a clamped position stretches the border into it.
     if (OutsideViewport(source))
@@ -2395,10 +2395,11 @@ float4 SSGI_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
                     // The step ends behind the object. Follow the actual hit
                     // surface, including its motion, to the scene we sample.
                     float4 hitClip = HistoryClip(P * (surfaceZ / P.z));
-                    bool checkDepth;
-                    float2 histUV = TemporalHistoryUV(sampleUV, hitClip, checkDepth);
-                    bool offScreen = !(hitClip.w > 0.0) || OutsideViewport(histUV);
-                    if (HistoryMatches(histUV, hitClip.w, checkDepth, offScreen))
+                    // This is a direct radiance sample with no temporal
+                    // clamp. Reject an unrelated layer even on a moving hit.
+                    float expectedDepth;
+                    float2 histUV = SurfaceHistoryUV(sampleUV, hitClip, surfaceZ, expectedDepth);
+                    if (HistoryMatches(histUV, expectedDepth, true, OutsideViewport(histUV)))
                     {
                         // Last frame's lighting added the surface's colour times the indirect
                         // light it got. All of that but an intensity 1 share comes back out:
