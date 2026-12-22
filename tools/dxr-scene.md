@@ -307,7 +307,7 @@ RemoveBake estimates a local illumination factor from four neighbouring diffuse 
 
 ### Close textures and PBR
 
-Vehicle wheels and lamp apertures share the vehicle's skeleton lookup. When skinning has copied all world matrices, both use that same capture until the next candidate. Otherwise the collector reads only the root and required bones. Compare two cars of one model with different steering and suspension positions, then move one beyond 35 m. Their wheel and lamp positions must remain independent across the change in pose source.
+Vehicle wheels reuse the world matrices copied by skinning. Otherwise the collector reads only the root and required wheel bones. Compare two cars of one model with different steering and suspension positions, then move one beyond 35 m. Their wheel positions must remain independent across the change in pose source. Vehicle beams use the native drawn and submitted lights. The selective renderer does not need a second set of lamp positions from the skeleton.
 
 Vehicle wheels use the fragment child matching each wheel bone. A model may share one drawable between corners or provide separate front and rear meshes. If no wheel geometry is available, a cylinder keeps contact and shadow coverage. Use the mesh and albedo views to check the wheel parts.
 

@@ -238,8 +238,6 @@ namespace
 
     using SignUV = std::array<float, 6>;
 
-    using VehicleLamps = RayTracingSceneProtocol::VehicleLamps;
-
     using WorldView = RenderScene::FilteredInstances<Instance>;
 
     struct Snapshot
@@ -258,7 +256,6 @@ namespace
         std::vector<Instance> instances;
         std::vector<std::pair<uint64_t,std::array<float,3>>> missingOwners;
         std::vector<VehicleDimmers> dimmers;
-        std::vector<VehicleLamps> lamps;
         std::vector<SignUV> signUV;
         // Only the driver has aimed insets. Keep targets independent of the
         // dynamic slot order and out of the per-instance storage.
@@ -5287,75 +5284,7 @@ namespace
         return true;
     }
 
-    // CE component slots 50..57. Place each live lamp in the same chassis
-    // transform as the geometry, even when skeleton updates lag the entity.
-    void CollectVehicleLamps(const Candidate& car, uintptr_t model, const VehiclePose& pose,
-        const MeshList& meshes, Snapshot& scene)
-    {
-        if (!model || !SceneCEBase()) return;
-        const auto components = Read<uintptr_t>(model+0xCC);
-        const auto& root = pose.root;
-        int32_t bones[8]{};
-        if (!components || !Copy(bones,components+50*sizeof(int32_t),sizeof(bones))) return;
-        VehicleLamps lamps{};
-        lamps.ownerKey = VehicleBeamHistoryKey(uint32_t(car.entity));
-        // Cache the local projection plane per drawable. Multiple cars of
-        // the same model share it regardless of their position or heading.
-        struct Fit { uint64_t signature = 0; float clearance[2]{}; unsigned fitted = 0; };
-        static std::unordered_map<uint16_t,Fit> fits;
-        auto& fit = fits[car.model];
-        uint64_t signature = model;
-        for (const auto& m : meshes) signature = signature*16777619u ^ m->id;
-        if (fit.signature != signature) fit = Fit{signature};
-        float clearance = 0.f;
-        for (unsigned i=0; i<8; ++i)
-        {
-            Vector pos;
-            if (bones[i] <= 0 || uint32_t(bones[i]) >= pose.boneCount) continue;
-            if (pose.sampled)
-            {
-                const auto& t = pose.sampled[bones[i]][3];
-                pos = Vector{t[0],t[1],t[2]};
-            }
-            else if (!Copy(&pos,pose.worldMatrices+size_t(bones[i])*0x40+0x30,sizeof(pos))) continue;
-            if (!(Dot(pos,pos)>0.f)) continue;
-            const Vector delta = pos-Vector{root[3][0],root[3][1],root[3][2]};
-            if (!(Dot(delta,delta)<144.f)) continue;
-            float local[3]{}, placed[3]{};
-            for (int j=0; j<3; ++j) local[j] = Dot(delta,{root[j][0],root[j][1],root[j][2]});
-            if (i < 2 && lamps.ownerKey)
-            {
-                if (!(fit.fitted & (1u<<i)))
-                {
-                    const VehicleLamps::Point lens{local[0],local[1],local[2]};
-                    for (const auto& m : meshes)
-                    {
-                        // Controlled bulbs also participate in opaque shadow queries.
-                        if (!(m->materialFlags & Protocol::InstanceFlags::VehicleLamp) &&
-                            (m->emissive || m->decal || m->storefront || m->cutout ||
-                             (m->materialFlags & Protocol::InstanceFlags::ThinGlass))) continue;
-                        fit.clearance[i] = (std::max)(fit.clearance[i],Protocol::FrontBeamClearance(lens,m->positions));
-                    }
-                    fit.fitted |= 1u<<i;
-                }
-                clearance = (std::max)(clearance,fit.clearance[i]);
-            }
-            for (int j=0; j<3; ++j)
-            {
-                const auto& r = car.placement.rows[j];
-                placed[j] = r[0]*local[0]+r[1]*local[1]+r[2]*local[2]+r[3];
-            }
-            lamps.positions[i] = {placed[0],placed[1],placed[2]};
-            lamps.valid |= 1u<<i;
-        }
-        // Shift both apertures together along the chassis, never down
-        // the tilted beam. Preserve lens spacing and the visible emitters.
-        const auto& r = car.placement.rows;
-        lamps.frontOffset = {r[0][1]*clearance,r[1][1]*clearance,r[2][1]*clearance};
-        if (lamps.valid) scene.lamps.push_back(lamps);
-    }
-
-    void FillLights(Protocol::FrameData& out, const Snapshot* snapshot)
+    void FillLights(Protocol::FrameData& out)
     {
         // Preserve the main view's drawn lights before adding off-screen sources.
         if (drawnLightFrame != out.FrameIndex)
@@ -6830,7 +6759,6 @@ namespace
             {
                 const auto modelInfo = models[candidate.model].info;
                 const bool posed = vehiclePose.sampled || ReadVehiclePose(candidate.entity, vehiclePose);
-                if (posed && extendedRange) CollectVehicleLamps(candidate, modelInfo, vehiclePose, modelMeshes, *snapshot);
                 AddMirrors(candidate, modelInfo, modelMeshes, carBones.get(),
                     driverCar == candidate.entity, *snapshot, stats);
                 if (posed && SceneSkin::RigidChassis(vehiclePose.root))
@@ -7706,7 +7634,7 @@ namespace
         CaptureTickerRun(regs.esp, capture);
     }
 
-    void FillFrameData(Protocol::FrameData& out, const Snapshot* snapshot)
+    void FillFrameData(Protocol::FrameData& out)
     {
         out = currentFrame;
         out.NightEmission = NightEmission();
@@ -7778,7 +7706,7 @@ namespace
                 nextEmissionLog = now + 10000;
             }
         }
-        FillLights(out,snapshot);
+        FillLights(out);
         // Retain off-screen casters of visible lights across the next collection.
         std::lock_guard lock(priorityCameraMutex);
         priorityCasters.clear();
@@ -8071,7 +7999,7 @@ namespace
         // Always update per-frame camera, sky, sun and light parameters when reflections are active.
         // Keep captured managed textures alive through all uploads and early exits.
         struct ReleaseSprites { ~ReleaseSprites() { spriteDraws.clear(); } } releaseSprites;
-        FillFrameData(shared.Frame,snapshot.get());
+        FillFrameData(shared.Frame);
         // Apply the recovery override after the current debug settings.
         // Leave the adapter policy, material flags and saved INI intact.
         if (exactCounts) shared.Frame.Fx.Paint.DisabledQuality |= RenderScene::AccelerationOptions::StableTop;
