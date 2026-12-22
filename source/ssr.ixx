@@ -167,7 +167,15 @@ export void RenderScreenSpaceReflections()
     };
 
     const bool rtOn = R.RTReflectionsEnabled() && R.bRTReflectionValid && R.RayWorldTexture() && FrameHistory::CanReproject(R.nRTReflectionFrame);
-    bool ssrOn = enabled && !(rtOn && R.HelperScreenEffect(R.ScreenReflection)) && FrameHistory::CanReproject(R.nSSRHistoryFrame);
+    const bool helperTrace = enabled && rtOn && R.HelperScreenEffect(R.ScreenReflection);
+    if (helperTrace && work.layout.size[Layout::Trace].width && work.handoff.Observe(FrameHistory::Frame()))
+    {
+        // Keep the full-size resolve and pre-fog scene for DXR and water.
+        // A pending guide copy defers retirement until a later frame.
+        PrepareScreenTargets<Layout>(nullptr, work, {});
+        R.ReleaseVehicleGlass();
+    }
+    bool ssrOn = enabled && !helperTrace && FrameHistory::CanReproject(R.nSSRHistoryFrame);
     if (!ssrOn && !rtOn)
     {
         discard();

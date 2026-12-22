@@ -182,6 +182,7 @@ public:
         DWORD failedAt = 0;
         uint32_t historyFrame = 0;
         int historyIndex = 0;
+        RenderScene::ScreenHandoff handoff{};
 
         void Release()
         {
@@ -189,6 +190,7 @@ public:
             layout = {};
             failedAt = historyFrame = 0;
             historyIndex = 0;
+            handoff = {};
         }
         bool HasHistoryPair() const { return targets[Layout::History0].surface && targets[Layout::History1].surface; }
         const PassTarget& History(int index) const { return targets[Layout::History0 + index]; }

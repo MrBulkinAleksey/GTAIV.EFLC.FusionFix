@@ -1228,6 +1228,27 @@ TEST(occlusion_targets_limit_depth_mips_and_only_accumulate_gtao)
     CHECK(T::Plan(0, 1, use) == T{});
 }
 
+TEST(screen_handoff_keeps_fallback_targets_across_short_or_interrupted_runs)
+{
+    RS::ScreenHandoff handoff;
+    constexpr uint32_t limit = RS::ScreenHandoff::RetireFrames;
+    CHECK(!handoff.Observe(0));
+    for (uint32_t frame = 1; frame < limit; ++frame)
+    {
+        CHECK(!handoff.Observe(frame));
+        CHECK(!handoff.Observe(frame));
+    }
+    // A missed confirmation breaks the run. A busy guide can retry
+    // immediately once the full uninterrupted run has elapsed.
+    for (uint32_t frame = limit + 1; frame < 2 * limit; ++frame)
+        CHECK(!handoff.Observe(frame));
+    CHECK(handoff.Observe(2 * limit));
+    CHECK(handoff.Observe(2 * limit + 1));
+    CHECK(!handoff.Observe(2 * limit + 3));
+    CHECK(!handoff.Observe(0));
+    CHECK(!handoff.consecutive);
+}
+
 TEST(indirect_light_feedback_removes_the_gain_of_the_frame_that_lit_the_scene)
 {
     using Settings = RS::IndirectLightSettings;

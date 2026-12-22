@@ -121,7 +121,13 @@ export IndirectPass PrepareIndirectLight(IDirect3DDevice9* device)
         if (gi.layout.size[Layout::Raw].width) PrepareScreenTargets(nullptr, gi, Layout{});
         return skip();
     }
-    if (R.HelperScreenEffect(R.ScreenBounce) || !device || !MatchesSceneGrid(rage::GetCurrentViewport()) ||
+    if (R.HelperScreenEffect(R.ScreenBounce))
+    {
+        if (gi.layout.size[Layout::Raw].width && gi.handoff.Observe(FrameHistory::Frame()))
+            PrepareScreenTargets(nullptr, gi, Layout{});
+        return skip();
+    }
+    if (!device || !MatchesSceneGrid(rage::GetCurrentViewport()) ||
         !LightingDepth() || !R.SSRHistoryTex || !R.SSRHistoryTex->mD3DTexture ||
         !FrameHistory::CanReproject(R.nSSRHistoryFrame))
         return skip();

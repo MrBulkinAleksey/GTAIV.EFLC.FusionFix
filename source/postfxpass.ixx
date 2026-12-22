@@ -80,6 +80,7 @@ namespace PostFxPass
     export template<class Layout>
     bool PrepareScreenTargets(IDirect3DDevice9* device, PostFxResource::ScreenTargets<Layout>& work, const Layout& plan)
     {
+        if (plan.size[0].width) work.handoff = {};
         if (work.layout != plan)
         {
             // A settings change can replace the guide outside a scene
@@ -114,6 +115,7 @@ namespace PostFxPass
             work.layout = plan;
             work.historyFrame = work.failedAt = 0;
             work.historyIndex = 0;
+            work.handoff = {};
         }
         else if (!work.failedAt || PassTargetCoolingDown(work.failedAt))
         {

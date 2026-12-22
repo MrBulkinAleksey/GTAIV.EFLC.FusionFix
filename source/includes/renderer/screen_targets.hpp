@@ -7,6 +7,31 @@
 
 namespace RenderScene
 {
+    // Keep host scratch through short handoffs and alternating fallback
+    // frames. Only a continuous stretch of confirmed helper frames can
+    // retire it. A busy guide can defer the release beyond that point.
+    struct ScreenHandoff
+    {
+        static constexpr uint32_t RetireFrames = 600;
+        uint32_t last = 0, consecutive = 0;
+
+        constexpr bool Observe(uint32_t frame)
+        {
+            if (!frame)
+            {
+                *this = {};
+                return false;
+            }
+            if (frame != last)
+            {
+                if (frame != last + 1u) consecutive = 0;
+                if (consecutive < RetireFrames) ++consecutive;
+                last = frame;
+            }
+            return consecutive == RetireFrames;
+        }
+    };
+
     struct ScreenGrid
     {
         enum class Format : uint32_t { L8 = 1, R16F = 2, R32F = 4, RGBA16F = 8 };
