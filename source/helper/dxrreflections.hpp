@@ -220,7 +220,6 @@ namespace DxrReflections
             ResetMeasurements();
             lensSample = 0;
             pressure = {};
-            target = 0;
             activeWidth = activeHeight = 0;
             previousGlass = lastFeedback = false;
             psoTrace.Reset();
@@ -350,14 +349,11 @@ namespace DxrReflections
                 }
 
                 const float requested = (frame->Flags & Protocol::ReflectionFlags::Budget) ? frame->TargetMs : 0.f;
-                if ((requested > 0) != (target > 0) || sceneChanged || !hasHistory)
-                {
-                    if (requested != target || sceneChanged) pressure.value = 0;
-                    pressure.load = {};
-                }
-                target = requested;
+                // Diagnostic views change the shader workload. Keep their
+                // timings in the log, outside the quality controller.
+                pressure.BeginFrame(requested, sceneChanged, hasHistory && !frame->Fx.Debug && !lastDebugView);
                 ReadCounters(log);
-                const uint32_t gpuUs = ReadTimings(log, frame->SceneEpoch);
+                const uint32_t gpuUs = ReadTimings(log);
 
                 if (glass && !psoGlass && !glassFailed)
                 {
@@ -1487,9 +1483,9 @@ namespace DxrReflections
                     mark(16, lighting);
                     cmd->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qBase, queries.count + 1,
                         queryReadback.Get(), uint64_t(qBase) * sizeof(uint64_t));
-                    targetAtSubmit[slot] = target;
+                    targetAtSubmit[slot] = pressure.targetMs;
                     pressureAtSubmit[slot] = cb.budgetPressure;
-                    epochAtSubmit[slot] = frame->SceneEpoch;
+                    budgetGeneration[slot] = pressure.generation;
                     widthAtSubmit[slot] = width;
                     heightAtSubmit[slot] = height;
                     asyncAtSubmit[slot] = asyncFlags;
@@ -1671,7 +1667,6 @@ namespace DxrReflections
         uint32_t profiles = 0, lastDisabled = ~0u;
         double gpuMs[300]{};
         RenderScene::RayPressure pressure{};
-        float target = 0;
         float previousLightingPressure = 1.f;
         bool lastFeedback = false;
         ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass, psoResolve;
@@ -1742,7 +1737,7 @@ namespace DxrReflections
         UINT slot = 0;
         float targetAtSubmit[FrameSlots]{}, pressureAtSubmit[FrameSlots]{};
         RenderScene::GpuBudgetWindow budgetWindow{};
-        uint32_t epochAtSubmit[FrameSlots]{};
+        uint32_t budgetGeneration[FrameSlots]{};
         UINT widthAtSubmit[FrameSlots]{}, heightAtSubmit[FrameSlots]{};
         RenderScene::GpuStageQueries<TimestampsPerFrame - 1> timingQueries[FrameSlots]{};
         UINT asyncAtSubmit[FrameSlots]{};
@@ -2225,7 +2220,7 @@ namespace DxrReflections
             profiles = 0;
         }
 
-        uint32_t ReadTimings(LogFunction log, uint32_t epoch)
+        uint32_t ReadTimings(LogFunction log)
         {
             auto& queries = timingQueries[slot];
             if (!mappedTicks || !queries.count) return 0;
@@ -2241,8 +2236,7 @@ namespace DxrReflections
             // Measure actual DXR submissions, never generated frames or presentation waits.
             // Normalize each sample by its submitted budget so moving targets cannot starve this window.
             uint32_t gpuUs = 0;
-            if (epochAtSubmit[slot] == epoch && target > 0 && widthAtSubmit[slot] == activeWidth &&
-                heightAtSubmit[slot] == activeHeight && pressure.Record(total, targetAtSubmit[slot]))
+            if (pressure.RecordSubmission(total, targetAtSubmit[slot], budgetGeneration[slot]))
                 gpuUs = uint32_t(total * 1000.0 + 0.5);
             if (!timingSamples)
             {
@@ -2297,7 +2291,7 @@ namespace DxrReflections
                 log("DXR GPU window: median %.2f ms, width %u-%u, height %u-%u, async probes %u frames, async fog %u frames",
                     median, minWidth, maxWidth, minHeight, maxHeight, asyncProbes, asyncVolumes);
                 log("DXR GPU p95 %.2f ms p99 %.2f ms, target %.2f ms, pressure %.3f",
-                    percentile(95), percentile(99), target, pressure.value);
+                    percentile(95), percentile(99), pressure.targetMs, pressure.value);
                 if (budgetWindow.samples)
                     log("DXR submitted budget: %u/%u frames over target, average %.2f ms (%.2f to %.2f), average effective pressure %.3f",
                         budgetWindow.over, budgetWindow.samples, budgetWindow.MeanTarget(),

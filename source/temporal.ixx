@@ -2400,7 +2400,8 @@ public:
             rtInput.Fx.Debug = Upscaler::RayReflectionView.load();
             rtInput.MaxRayDistance = (std::min)(rtTargets.SceneRadius, 200.0f);
             rtInput.Flags = RayTracingSceneProtocol::ReflectionFlags::Enabled | rtTargets.FeatureFlags;
-            rtInput.TargetMs = RenderScale::RayTargetMs((rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Budget) != 0);
+            rtInput.TargetMs = RenderScale::RayTargetMs(
+                (rtInput.Flags & RayTracingSceneProtocol::ReflectionFlags::Budget) != 0, rtInput.Fx.Debug != 0);
             rtInput.EffectPressure = RenderScale::EffectPressure();
             rtInput.FogDensity = rtTargets.FogDensity;
             rtInput.FogLightDensity = rtTargets.FogLightDensity;

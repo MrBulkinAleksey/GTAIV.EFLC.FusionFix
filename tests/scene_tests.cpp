@@ -6010,6 +6010,45 @@ TEST(ray_pressure_trims_load_against_each_submitted_target)
     CHECK(pressure.value == 0.5625f);
 }
 
+TEST(ray_pressure_keeps_quality_but_rejects_delayed_samples_after_a_resize_or_debug_view)
+{
+    RS::RayPressure pressure;
+    pressure.BeginFrame(10.f, true, false);
+    const auto full = pressure.generation;
+    for (unsigned i = 0; i < 30; ++i) CHECK(pressure.RecordSubmission(12, 10.f, full));
+    CHECK(pressure.value == 0.125f);
+    pressure.BeginFrame(8.f, false, true);
+    CHECK(pressure.RecordSubmission(10, 10.f, full));
+    CHECK(pressure.load.samples == 1 && pressure.load.sum == 1.0);
+
+    // Both the scene scale and target changed on the same host update.
+    pressure.BeginFrame(7.f, false, false);
+    const auto reduced = pressure.generation;
+    CHECK(pressure.value == 0.125f && !pressure.load.samples);
+    CHECK(!pressure.RecordSubmission(12, 10.f, full));
+    CHECK(pressure.RecordSubmission(7, 7.f, reduced));
+    pressure.BeginFrame(10.f, false, false);
+    CHECK(!pressure.RecordSubmission(12, 10.f, full));
+    CHECK(!pressure.RecordSubmission(7, 7.f, reduced));
+
+    // Enter and leave diagnostics at the same extent and target.
+    pressure.BeginFrame(10.f, false, false);
+    const auto diagnostic = pressure.generation;
+    pressure.BeginFrame(10.f, false, false);
+    CHECK(!pressure.RecordSubmission(40, 10.f, diagnostic));
+    CHECK(pressure.value == 0.125f && !pressure.load.samples);
+    const auto resumed = pressure.generation;
+    pressure.BeginFrame(10.f, false, true);
+    CHECK(pressure.RecordSubmission(11, 10.f, resumed));
+    pressure.BeginFrame(0.f, false, true);
+    CHECK(pressure.value == 0.f && !pressure.load.samples);
+    pressure.BeginFrame(10.f, false, true);
+    CHECK(!pressure.RecordSubmission(11, 10.f, resumed));
+    pressure.value = 0.5f;
+    pressure.BeginFrame(10.f, true, true);
+    CHECK(pressure.value == 0.f);
+}
+
 TEST(dynamic_inputs_follow_the_live_render_targets_during_mode_changes)
 {
     using Budget = RS::ResolutionBudget;

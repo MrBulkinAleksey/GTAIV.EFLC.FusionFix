@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 namespace RenderScene
 {
@@ -37,6 +38,28 @@ namespace RenderScene
     {
         TimingWindow load{};
         float value = 0.f;
+        float targetMs = 0.f;
+        uint32_t generation = 0;
+
+        // A resize can coincide with a change of target. Preserve learned
+        // quality, but keep pending timings from entering the new window,
+        // even if the previous extent returns before readback.
+        void BeginFrame(float requestedMs, bool sceneChanged, bool continuous)
+        {
+            const bool restart = sceneChanged || (requestedMs > 0) != (targetMs > 0);
+            if (restart) value = 0.f;
+            if (restart || !continuous)
+            {
+                load = {};
+                ++generation;
+            }
+            targetMs = requestedMs;
+        }
+
+        bool RecordSubmission(double ms, float submittedTargetMs, uint32_t submittedGeneration)
+        {
+            return generation == submittedGeneration && targetMs > 0 && Record(ms, submittedTargetMs);
+        }
 
         bool Record(double ms, float submittedTargetMs)
         {

@@ -96,6 +96,7 @@ namespace
     int targetFps = 0;
     bool adaptiveEffects = false;
     bool rayTimingRequested = false;
+    bool rayDebugView = false;
     float configuredRayMs = 3.f;
     RenderScene::RayBudget rayBudget;
     uint64_t resumeTimingsAt = 0;
@@ -606,7 +607,7 @@ namespace
     // Sample the scene through the upscale, before presentation. Never flush to obtain a timestamp.
     void StartTimer()
     {
-        if ((!bDynamic && !adaptiveEffects && !rayTimingRequested) || !targetFps || timerUnsupported || timing ||
+        if ((!bDynamic && !adaptiveEffects && !rayTimingRequested) || !targetFps || timerUnsupported || timing || rayDebugView ||
             GetTickCount64() < resumeTimingsAt) return;
         auto device = RageDirect3DDevice9::GetRuntimeDevice();
         if (!device) return;
@@ -807,7 +808,7 @@ namespace
         for (auto& t : timers) t.Release();
         timerUnsupported = timing = bDynamic = false;
         rayBudget.Reset(targetFps);
-        rayTimingRequested = false;
+        rayTimingRequested = rayDebugView = false;
         // Applying the old fraction to a new quality would immediately
         // resize the new scene again before collecting any GPU timings.
         resolution.Reset();
@@ -899,8 +900,17 @@ export namespace RenderScale
             RenderWidth, RenderHeight, MaxRenderWidth, MaxRenderHeight);
     }
     float EffectPressure() { return resolution.effectPressure; }
-    float RayTargetMs(bool enabled)
+    float RayTargetMs(bool enabled, bool debugView = false)
     {
+        // The first diagnostic frame may already have a timestamp open.
+        // Close it normally but freeze automatic quality at the last game
+        // settings until an ordinary scene can be measured again.
+        if (debugView && !rayDebugView)
+        {
+            DiscardTimings();
+            rayBudget.ClearWindow();
+        }
+        rayDebugView = debugView;
         rayTimingRequested = enabled && !configuredRayMs && targetFps && !timerUnsupported;
         return rayTimingRequested ? rayBudget.targetMs : configuredRayMs > 0.f ? configuredRayMs : 3.f;
     }
