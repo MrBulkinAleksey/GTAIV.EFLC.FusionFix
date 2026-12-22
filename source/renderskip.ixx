@@ -3,6 +3,7 @@ module;
 #include <common.hxx>
 #include "FusionLog.hpp"
 #include "exterior_hemisphere.hpp"
+#include "renderer/occlusion_query.hpp"
 #include "renderer/shadow_cascade.hpp"
 #include <algorithm>
 #include <atomic>
@@ -78,7 +79,7 @@ export namespace RenderSkip
     // Render thread: the pass being drawn now is left out, its draws dropped (whatever else of it goes through)
     bool DropsDraws();
     // Render thread, around the game's water draws: an occlusion query of the water seen, outside the reflections' passes
-    void BeginWaterQuery();
+    bool BeginWaterQuery();
     void EndWaterQuery();
     // The water's pixels seen by the latest query answered (a frame or few old), -1 while none is known
     int64_t WaterPixelsSeen();
@@ -162,22 +163,30 @@ namespace RenderSkip
     }
 
     // The water seen: the queries of the last few frames, up to 4 water draws in each
-    constexpr int WaterQueryFrames = 4, WaterQueriesPerFrame = 4;
+    constexpr int WaterQueryFrames = 4;
+    constexpr uint32_t WaterQueriesPerFrame = 4;
     constexpr uint32_t WaterAnswerMaxAge = 4;
     struct WaterQueries
     {
         IDirect3DQuery9* queries[WaterQueriesPerFrame]{};
-        int issued = 0;
+        RenderScene::OcclusionBatch samples;
         uint32_t frame = ~0u;
         bool pending = false;
+
+        void DiscardQuery(uint32_t index)
+        {
+            queries[index]->Release();
+            queries[index] = nullptr;
+            samples.incomplete = pending = true;
+        }
     };
     WaterQueries waterQueries[WaterQueryFrames];
     int waterSlot = 0;
     bool bWaterQueryOpen = false;
     bool bWaterQueriesFailed = false;
     uint32_t firstWaterCaptureQuery = ~0u;
-    uint32_t waterAnswerFrame = ~0u;    // the scene frame of the latest query answered
-    uint64_t waterAnswerPixels = 0;
+    uint32_t waterAnswerFrame = 0;    // the scene frame of the latest query answered
+    int64_t waterAnswerPixels = -1;
     uint32_t waterDecided = ~0u;
     bool bWaterUnseen = false;
     // Stats: frames of the water's reflection left out with no water seen, drawn with it seen or not known; water draws
@@ -197,8 +206,9 @@ namespace RenderSkip
                 }
             w = {};
         }
-        bWaterQueryOpen = false;
-        firstWaterCaptureQuery = waterAnswerFrame = ~0u;
+        bWaterQueryOpen = bWaterQueriesFailed = bWaterUnseen = false;
+        waterAnswerFrame = 0;
+        firstWaterCaptureQuery = waterDecided = ~0u;
     }
 
     // A device reset gives the queries back on the render thread, which uses them: the game resets on the main thread
@@ -224,32 +234,23 @@ namespace RenderSkip
                 nWaterLost++;
                 continue;
             }
-            uint64_t sum = 0;
-            bool ready = true, failed = false;
-            for (int i = 0; i < w.issued && ready; ++i)
+            // Resume at the first unanswered draw on the next poll.
+            auto& samples = w.samples;
+            while (samples.received < samples.issued)
             {
                 DWORD pixels = 0;
-                const auto hr = w.queries[i]->GetData(&pixels, sizeof(pixels), 0);
-                if (hr == S_OK)
-                    sum += pixels;
-                else if (hr == S_FALSE)
-                    ready = false;
-                else
-                    failed = true, ready = false;
+                const auto hr = w.queries[samples.received]->GetData(&pixels, sizeof(pixels), 0);
+                if (hr == S_FALSE) break;
+                if (hr != S_OK) w.DiscardQuery(samples.received);
+                samples.Collect(hr == S_OK ? pixels : 0u);
             }
-            if (failed)
-            {
-                w.pending = false;
-                nWaterLost++;
-                continue;
-            }
-            if (!ready)
-                continue;
+            if (samples.received != samples.issued) continue;
             w.pending = false;
-            if (waterAnswerFrame == ~0u || int32_t(w.frame - waterAnswerFrame) > 0)
+            if (samples.incomplete) nWaterLost++;
+            if (!waterAnswerFrame || int32_t(w.frame - waterAnswerFrame) > 0)
             {
                 waterAnswerFrame = w.frame;
-                waterAnswerPixels = sum;
+                waterAnswerPixels = samples.VisiblePixels();
             }
         }
     }
@@ -258,17 +259,17 @@ namespace RenderSkip
     bool WaterUnseen()
     {
         const uint32_t frame = TemporalAA::SceneFrame;
+        DropStaleWaterQueries();
         if (waterDecided == frame)
             return bWaterUnseen;
         waterDecided = frame;
-        DropStaleWaterQueries();
         PollWaterQueries();
         const auto seen = WaterPixelsSeen();
         const bool known = seen >= 0;
         bWaterUnseen = seen == 0;
         (bWaterUnseen ? nWaterUnseenFrames : known ? nWaterSeenFrames : nWaterUnknownFrames)++;
         if (known)
-            waterPixelsSum += waterAnswerPixels;
+            waterPixelsSum += uint64_t(seen);
         return bWaterUnseen;
     }
 
@@ -1348,18 +1349,18 @@ namespace RenderSkip
     }
 
     // In the reflections' own passes the water is drawn into them, or dropped with them: not the water seen
-    void BeginWaterQuery()
+    bool BeginWaterQuery()
     {
         DropStaleWaterQueries();
         if (!bWaterReflectionWhenSeen || bWaterQueriesFailed || bWaterQueryOpen || !bLockHooked)
-            return;
+            return false;
         for (int i = 0; i < depth; ++i)
             if (stack[i].kind == WaterReflection || stack[i].kind == ReflectionMap)
-                return;
+                return false;
         auto device = RageDirect3DDevice9::GetRuntimeDevice();
         const uint32_t frame = TemporalAA::SceneFrame;
         if (!device || !frame)
-            return;
+            return false;
         auto* w = &waterQueries[waterSlot];
         if (w->frame != frame)
         {
@@ -1368,21 +1369,29 @@ namespace RenderSkip
             w = &waterQueries[waterSlot];
             if (w->pending)
                 nWaterLost++;
-            w->issued = 0;
+            w->samples = {};
             w->pending = false;
             w->frame = frame;
         }
-        if (w->issued >= WaterQueriesPerFrame)
-            return;
-        auto& query = w->queries[w->issued];
+        if (w->samples.issued >= WaterQueriesPerFrame)
+        {
+            w->samples.incomplete = true;
+            return false;
+        }
+        auto& query = w->queries[w->samples.issued];
         if (!query && FAILED(device->CreateQuery(D3DQUERYTYPE_OCCLUSION, &query)))
         {
             query = nullptr;
             bWaterQueriesFailed = true;  // no occlusion queries on this device: the reflection is drawn as the game says
-            return;
+            return false;
         }
-        query->Issue(D3DISSUE_BEGIN);
+        if (FAILED(query->Issue(D3DISSUE_BEGIN)))
+        {
+            w->DiscardQuery(w->samples.issued);
+            return false;
+        }
         bWaterQueryOpen = true;
+        return true;
     }
 
     void EndWaterQuery()
@@ -1391,7 +1400,12 @@ namespace RenderSkip
             return;
         bWaterQueryOpen = false;
         auto& w = waterQueries[waterSlot];
-        w.queries[w.issued++]->Issue(D3DISSUE_END);
+        if (FAILED(w.queries[w.samples.issued]->Issue(D3DISSUE_END)))
+        {
+            w.DiscardQuery(w.samples.issued);
+            return;
+        }
+        ++w.samples.issued;
         w.pending = true;
         nWaterQueries++;
     }
@@ -1416,10 +1430,10 @@ namespace RenderSkip
 
     int64_t WaterPixelsSeen()
     {
-        if (waterAnswerFrame == ~0u || bWaterQueriesFailed ||
+        if (!bWaterReflectionWhenSeen || bWaterQueriesFailed ||
             !TemporalAA::CameraHistory.AgePlusOne(waterAnswerFrame, WaterAnswerMaxAge))
             return -1;
-        return int64_t(waterAnswerPixels);
+        return waterAnswerPixels;
     }
 
     float SunElevation()

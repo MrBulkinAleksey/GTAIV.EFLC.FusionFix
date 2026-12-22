@@ -12,6 +12,7 @@
 #include "renderer/ray_budget.hpp"
 #include "renderer/resolution_budget.hpp"
 #include "renderer/temporal_filter.hpp"
+#include "renderer/occlusion_query.hpp"
 #include "renderer/view.hpp"
 #include "renderer/light_depth.hpp"
 #include "renderer/shadow_cascade.hpp"
@@ -3419,6 +3420,26 @@ TEST(environment_sky_never_crosses_a_cut_on_either_half_rate_frame)
     camera.Advance(1,true,false);
     CHECK(!camera.AgePlusOne(0,limit));
     CHECK(camera.AgePlusOne(0xffffffffu,limit) == 3u);
+}
+
+TEST(occlusion_needs_all_draws_to_prove_invisibility)
+{
+    RS::OcclusionBatch samples;
+    CHECK(samples.VisiblePixels() == -1);
+    samples.issued = 2;
+    samples.Collect(0u);
+    CHECK(samples.VisiblePixels() == -1);
+    samples.Collect(0u);
+    CHECK(samples.VisiblePixels() == 0);
+    samples.incomplete = true;
+    CHECK(samples.VisiblePixels() == -1);
+    samples = {};
+    samples.issued = 2;
+    samples.incomplete = true;
+    samples.Collect(0xffffffffu);
+    CHECK(samples.VisiblePixels() == -1);
+    samples.Collect(2u);
+    CHECK(samples.VisiblePixels() == 0x100000001ll);
 }
 
 TEST(delayed_water_visibility_must_come_from_the_same_camera_shot)

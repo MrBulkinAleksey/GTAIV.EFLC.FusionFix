@@ -1388,9 +1388,9 @@ private:
         ProfilerMark(pProfileDevice, kProfWaterGame, true);
         // The water seen, for WaterReflectionWhenSeen: the game's own draws alone
         const uint32_t beforeWater = RenderSkip::DrawCount();
-        RenderSkip::BeginWaterQuery();
+        const bool measuring = RenderSkip::BeginWaterQuery();
         shWaterRender.unsafe_ccall<void>(a1);
-        RenderSkip::EndWaterQuery();
+        if (measuring) RenderSkip::EndWaterQuery();
         ProfilerMark(pProfileDevice, kProfWaterGame, false);
         // Visibility can lag a camera cut. If this call submitted no draws,
         // skip the second copy and leave a later water call eligible.
