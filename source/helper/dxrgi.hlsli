@@ -168,18 +168,32 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
             if (candidates < originalCandidates) CountEvent(62);
             if (candidates > originalCandidates) CountEvent(63);
         }
+        // Keep lanes on the same proposal even if some centres miss.
+        // ProjectLighting already checked the centre's bounds and surface.
         [loop] for (uint j = 0; j < candidates; ++j)
         {
-            int2 tap = center + (j == 0 ? int2(0,0) : j == 1 ? offset : int2(-offset.y,offset.x));
-            if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
-            float agreement = prior.nearest.x;
-            [branch] if (j != 0u) agreement = MatchLightingSurface(tap,prior.depth,n,prior.category).x;
-            if (!CompatibleGiSurface(agreement)) continue;
+            int2 tap = center;
+            [branch] if (j == 0u)
+            {
+                if (!CompatibleGiSurface(prior.nearest.x)) continue;
+            }
+            else
+            {
+                tap += j == 1u ? offset : int2(-offset.y,offset.x);
+                if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
+            }
             int2 a = tap * int2(4,2);
             uint tag = oldGiReservoirs[a + int2(3,0)];
             uint count = min(GiReservoirCount(tag), j == 0 ? 4u : 1u);
             uint age = GiReservoirAge(tag);
-            if (!count || age >= 4u) continue;
+            [branch] if (!count || age >= 4u) continue;
+            // TraceDiffuseHits writes the tag for every cell. Empty and
+            // expired neighbours need neither depth nor normal decoding.
+            [branch] if (j != 0u)
+            {
+                float agreement = MatchLightingSurface(tap,prior.depth,n,prior.category).x;
+                if (!CompatibleGiSurface(agreement)) continue;
+            }
             GiPath candidate = (GiPath)0;
             candidate.position = asfloat(uint3(oldGiReservoirs[a], oldGiReservoirs[a + int2(1,0)],
                 oldGiReservoirs[a + int2(2,0)]));
