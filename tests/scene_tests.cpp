@@ -11,6 +11,7 @@
 #include "renderer/materials.hpp"
 #include "renderer/ray_budget.hpp"
 #include "renderer/resolution_budget.hpp"
+#include "renderer/resize_targets.hpp"
 #include "renderer/temporal_filter.hpp"
 #include "renderer/occlusion_query.hpp"
 #include "renderer/view.hpp"
@@ -5822,6 +5823,39 @@ TEST(dynamic_inputs_follow_the_live_render_targets_during_mode_changes)
     CHECK(Budget::NeedsDynamicInputs(false, 852, 533, 853, 533));
     CHECK(Budget::NeedsDynamicInputs(false, 853, 532, 853, 533));
     CHECK(!Budget::NeedsDynamicInputs(false, 853, 533, 853, 533));
+}
+
+TEST(resize_keeps_only_busy_inputs_and_releases_each_completed_owner_once)
+{
+    struct Resource
+    {
+        int refs = 1, polls = 0;
+        bool ready = false;
+        void AddRef() { ++refs; }
+        void Release() { --refs; }
+    } motion, depth, scene, gbuffer;
+    auto complete = [](Resource* target) { ++target->polls; return target->ready; };
+    scene.ready = true;
+    std::array<Resource*, 4> inputs{ &motion, &depth, nullptr, &scene };
+    RS::RetainPendingCopies(inputs, complete);
+    CHECK(motion.refs == 2 && depth.refs == 2 && scene.refs == 1);
+    CHECK(!inputs[2] && !inputs[3]);
+    motion.Release();
+    depth.Release();
+    scene.Release();
+
+    Resource* targets[]{ &gbuffer, nullptr };
+    gbuffer.ready = motion.ready = true;
+    CHECK(RS::CollectResizeTargets(targets, complete));
+    CHECK(!RS::CollectResizeTargets(inputs, complete));
+    CHECK(gbuffer.refs == 0 && motion.refs == 0 && depth.refs == 1 && scene.refs == 0);
+    CHECK(!RS::CollectResizeTargets(inputs, complete));
+    CHECK(motion.polls == 2 && depth.polls == 3 && scene.polls == 1);
+
+    // Reset must drop every remaining default-pool reference.
+    CHECK(RS::CollectResizeTargets(inputs, [](Resource*) { return true; }));
+    CHECK(RS::CollectResizeTargets(inputs, complete));
+    CHECK(motion.refs == 0 && depth.refs == 0 && depth.polls == 3);
 }
 
 TEST(resolution_budget_preserves_quality_on_reload_and_waits_for_retirement)

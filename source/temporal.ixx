@@ -298,12 +298,11 @@ public:
 
     bool RetireIfIdle()
     {
-        return image && TemporalAA::SceneFrame - lastUsed >= 60 && Release(true);
+        return image && TemporalAA::SceneFrame - lastUsed >= 60 && CanRelease() && Release();
     }
 
-    bool Release(bool deferBusy = false)
+    bool Release()
     {
-        if (deferBusy && !CanRelease()) return false;
         lastUsed = 0;
         return image.Release();
     }
@@ -490,22 +489,25 @@ public:
         ColorHistory.written = 0;
     }
 
-    // Shared by the pre-reset hook and PostFX resource teardown. Only a
-    // render-size change may defer the scene copy until the bridge is done.
-    static void ReleaseSceneTargets(bool resizing = false)
+    // Shared by the pre-reset hook and PostFX resource teardown.
+    static void ReleaseSceneTargets()
     {
-        SceneCopy.Release(resizing);
+        SceneCopy.Release();
         RainLayer.Release();
         RainFrame = 0;
         StippleFrame = 0;
     }
 
-    static void ReleaseResources(bool resizing = false)
+    static void ReleaseResources(RenderScale::ResizeCopies* resizing = nullptr)
     {
-        MotionRT.Release(resizing);
-        DepthRT.Release(resizing);
-        ReactiveRT.Release(resizing);
-        ReleaseSceneTargets(resizing);
+        // A busy texture of the old size must not block Ensure on the first
+        // frame of the new size. Only a live resize retains bridge inputs.
+        if (resizing)
+            resizing->KeepTemporal({ MotionRT.Texture(), DepthRT.Texture(), ReactiveRT.Texture(), SceneCopy.Texture() });
+        MotionRT.Release();
+        DepthRT.Release();
+        ReactiveRT.Release();
+        ReleaseSceneTargets();
         OpaqueRT.Release();
         ColorHistory.Release();
         DepthHistory.Release();
@@ -3129,9 +3131,9 @@ export namespace TemporalAA
     }
 
     // Dynamic resolution: the motion vectors, depth and history at the new render size, between frames
-    void ResizeResources(uint32_t width, uint32_t height)
+    void ResizeResources(uint32_t width, uint32_t height, RenderScale::ResizeCopies& retained)
     {
-        Temporal::ReleaseResources(true);
+        Temporal::ReleaseResources(&retained);
         Temporal::CreateResources(width, height);
     }
 

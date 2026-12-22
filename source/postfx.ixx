@@ -232,10 +232,9 @@ private:
         }
         R.bGIBound = R.bContactBound = R.bMaterialIdBound = false;
         R.ReleaseVehicleGlass();
-        // Reset must release the default pool. During a render-scale
-        // change, keep a busy output until EnsureRayTarget can replace it.
-        if (bDeviceLost || Upscaler::TargetCopiesComplete(R.RayWorldTexture())) R.rayWorld.Release();
-        if (bDeviceLost || Upscaler::TargetCopiesComplete(R.RayStorefrontTexture())) R.rayStorefront.Release();
+        // Dynamic resize has already retained outstanding helper writes.
+        R.rayWorld.Release();
+        R.rayStorefront.Release();
         R.nRTReflectionFrame = R.nRTGlassReflectionFrame = R.nRTEvaluationFrame = 0;
         R.bRTReflectionValid = R.bGlassFrameValid = false;
 
@@ -678,19 +677,15 @@ private:
         };
         // Dynamic resolution: the scene's targets were resized between frames; the temporal resources follow them, and
         // the G-buffer pointers are looked up again (the screen-space effects size themselves from the viewport)
-        RenderScale::OnDynamicResize = [](uint32_t width, uint32_t height, RenderScale::ResizeInputs& retained)
+        RenderScale::OnDynamicResize = [](uint32_t width, uint32_t height, RenderScale::ResizeCopies& retained)
         {
             auto& R = PostFxResources;
-            retained = { R.SSRHistoryTex ? R.SSRHistoryTex->mD3DTexture : nullptr,
-                R.reflectionWork.GuideTexture(), R.WaterGuide };
-            for (auto*& input : retained)
-            {
-                if (Upscaler::TargetCopiesComplete(input)) input = nullptr;
-                else input->AddRef();
-            }
+            retained.KeepScreen({ R.SSRHistoryTex ? R.SSRHistoryTex->mD3DTexture : nullptr,
+                R.reflectionWork.GuideTexture(), R.WaterGuide, R.RayWorldTexture(), R.RayStorefrontTexture() });
+            // Drop old histories before allocating the new screen targets.
+            TemporalAA::ResizeResources(width, height, retained);
             R.ReleaseWaterMask();
             CreateScreenSpaceTargets(width, height);
-            TemporalAA::ResizeResources(width, height);
             RefreshGBufferTargets();
         };
 

@@ -12,6 +12,7 @@ module;
 
 #include "FusionLog.hpp"
 #include "renderer/ray_budget.hpp"
+#include "renderer/resize_targets.hpp"
 #include "renderer/resolution_budget.hpp"
 
 export module renderscale;
@@ -52,10 +53,24 @@ export namespace RenderScale
 
     // Dynamic resolution: called on the render thread after the scene's targets were resized, to recreate the temporal
     // resources at the new size (set by the post processing, which owns them)
-    // The pre-fog scene, reflection trace and water guide can still be
-    // pending on the bridge when PostFX replaces its screen-sized targets.
-    using ResizeInputs = std::array<IDirect3DTexture9*, 3>;
-    inline void (*OnDynamicResize)(uint32_t width, uint32_t height, ResizeInputs& retained) = nullptr;
+    struct ResizeCopies
+    {
+        std::array<IDirect3DTexture9*, 5> screen{};
+        std::array<IDirect3DTexture9*, 4> temporal{};
+
+        void KeepScreen(decltype(screen) inputs)
+        {
+            RenderScene::RetainPendingCopies(inputs, Upscaler::TargetCopiesComplete);
+            screen = inputs;
+        }
+
+        void KeepTemporal(decltype(temporal) inputs)
+        {
+            RenderScene::RetainPendingCopies(inputs, Upscaler::TargetCopiesComplete);
+            temporal = inputs;
+        }
+    };
+    inline void (*OnDynamicResize)(uint32_t width, uint32_t height, ResizeCopies& retained) = nullptr;
 }
 
 namespace
@@ -113,33 +128,18 @@ namespace
     // A resize retires one owning resource per unique target. A texture's
     // level-zero surface is a borrowed alias, never a second owner.
     IDirect3DResource9* retiredTargets[std::size(ScaledTargets)]{};
-    RenderScale::ResizeInputs retiredInputs{};
-    size_t retiredCount = 0;
+    RenderScale::ResizeCopies retiredCopies{};
     IDirect3DQuery9* retiredFence = nullptr;
-    bool retirementFailed = false;
+    enum class Retirement { Idle, Scene, Copies, Failed };
+    Retirement retirement = Retirement::Idle;
 
-    bool RetiredCopiesComplete()
+    template<class Complete>
+    void CollectRetired(Complete complete)
     {
-        for (size_t i = 0; i < retiredCount; ++i)
-            if (!Upscaler::TargetCopiesComplete(retiredTargets[i])) return false;
-        for (auto* input : retiredInputs)
-            if (!Upscaler::TargetCopiesComplete(input)) return false;
-        return true;
-    }
-
-    void ReleaseRetired()
-    {
-        for (auto& input : retiredInputs)
-        {
-            if (input) input->Release();
-            input = nullptr;
-        }
-        while (retiredCount)
-        {
-            auto& target = retiredTargets[--retiredCount];
-            target->Release();
-            target = nullptr;
-        }
+        bool empty = RenderScene::CollectResizeTargets(retiredTargets, complete);
+        empty &= RenderScene::CollectResizeTargets(retiredCopies.screen, complete);
+        empty &= RenderScene::CollectResizeTargets(retiredCopies.temporal, complete);
+        if (empty) retirement = Retirement::Idle;
     }
 
     // FullScreenCopy at the screen size, and the targets FullScreenCopy had at the render size. The game
@@ -648,7 +648,7 @@ namespace
 
     void HoldRetiredUntilReset()
     {
-        retirementFailed = true;
+        retirement = Retirement::Failed;
         LogOnce(10, "Dynamic resolution retirement query failed, holding old targets until reset");
     }
 
@@ -656,7 +656,7 @@ namespace
     void ResizeSceneTargets(uint32_t w, uint32_t h)
     {
         auto device = RageDirect3DDevice9::GetRuntimeDevice();
-        if (!device || !RenderScale::OnDynamicResize || retiredCount || rage::grcDevice::IsDeviceLost()) return;
+        if (!device || !RenderScale::OnDynamicResize || retirement != Retirement::Idle || rage::grcDevice::IsDeviceLost()) return;
         const auto now = GetTickCount64();
         auto failed = [&](const char* stage, std::string_view name, HRESULT hr)
         {
@@ -753,14 +753,14 @@ namespace
                 resizedDepth = item.surface;
             if (item.texture)
             {
-                retiredTargets[retiredCount++] = rt->mD3DTexture;
+                retiredTargets[j] = rt->mD3DTexture;
                 rt->mD3DTexture = item.texture;
                 item.texture = nullptr;
                 if (rt->mD3DSurface) rt->mD3DSurface = item.surface;
             }
             else
             {
-                retiredTargets[retiredCount++] = rt->mD3DSurface;
+                retiredTargets[j] = rt->mD3DSurface;
                 rt->mD3DSurface = item.surface;
                 item.surface = nullptr;
             }
@@ -775,7 +775,8 @@ namespace
         SceneDepth = resizedDepth;
         BoundDepth = {};
         ApplyGlobalScreenSize(bInScene);
-        RenderScale::OnDynamicResize(w, h, retiredInputs);
+        retirement = Retirement::Scene;
+        RenderScale::OnDynamicResize(w, h, retiredCopies);
         if (FAILED(retiredFence->Issue(D3DISSUE_END)))
             HoldRetiredUntilReset();
         Log("dynamic: render size %ux%u (max %ux%u)", w, h, MaxRenderWidth, MaxRenderHeight);
@@ -800,10 +801,9 @@ namespace
     {
         RestoreScene();
         PostOutput.Release();
-        ReleaseRetired();
+        CollectRetired([](IDirect3DResource9*) { return true; });
         if (retiredFence) retiredFence->Release();
         retiredFence = nullptr;
-        retirementFailed = false;
         for (auto& t : timers) t.Release();
         timerUnsupported = timing = bDynamic = false;
         rayBudget.Reset(targetFps);
@@ -922,16 +922,15 @@ export namespace RenderScale
         }
         // The 1.5 s delay limits resolution changes, not GPU reclamation.
         // Never poll an unissued query, even after reloading the settings.
-        if (retiredCount && !retirementFailed)
+        if (retirement == Retirement::Scene)
         {
             const HRESULT result = retiredFence->GetData(nullptr, 0, 0);
-            // The game event alone cannot establish completion on a
-            // separate bridge queue. Poll without delaying this frame.
-            if (result == S_OK && RetiredCopiesComplete())
-                ReleaseRetired();
-            else if (FAILED(result))
-                HoldRetiredUntilReset();
+            if (result == S_OK) retirement = Retirement::Copies;
+            else if (FAILED(result)) HoldRetiredUntilReset();
         }
+        // The game event alone cannot establish completion on a separate bridge queue.
+        if (retirement == Retirement::Copies)
+            CollectRetired(Upscaler::TargetCopiesComplete);
         // A device reset will recreate the entire scene at the new quality.
         // Do not resize the old scene first, even when leaving dynamic FSR.
         if (scaleChanging) return;
@@ -944,7 +943,8 @@ export namespace RenderScale
         if (!bActive && !adaptiveEffects && !adjustRays) { DiscardTimings(); return; }
         const auto now = GetTickCount64();
         if (now < resumeTimingsAt) return;
-        const bool canResize = !retiredCount && now >= retryResizeAt;
+        const bool canResize = retirement == Retirement::Idle && now >= retryResizeAt;
+        const bool retirementFailed = retirement == Retirement::Failed;
         static auto antialiasing = FusionFixSettings.GetRef("PREF_ANTIALIASING");
         bool fsr = antialiasing && antialiasing->get() == FusionFixSettings.AntialiasingText.eFSR &&
             Upscaler::MayBeAvailable(Upscaler::Backend::FSR);
