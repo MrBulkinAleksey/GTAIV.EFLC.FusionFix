@@ -200,6 +200,9 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         [branch] if (features & InputLighting) rgb = max(litScene[p].rgb, 0.0);
         else rgb = max(scene[p].rgb, 0.0);
     }
+    // Both masks take a maximum. An HDR highlight can already dominate
+    // the lighting change, in which case there is no depth test to do.
+    reactive = max(reactive, saturate(Peak(rgb) - 1.0) * highlight);
     if (storeLighting)
     {
         // Compare the signed lighting contribution on the same receiver.
@@ -226,7 +229,6 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             }
         }
     }
-    reactive = max(reactive, saturate(Peak(rgb) - 1.0) * highlight);
     reactiveOut[p] = saturate(reactive);
     compositionOut[p] = saturate(coverage);
 }
@@ -244,7 +246,8 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     const float2 oldRaster = old * previousScale + previousRasterOffset;
     if (!InsideRaster(oldRaster.x,oldRaster.y,previousSize.x,previousSize.y)) return mv;
     const float2 prior = previousLighting[int2(oldRaster)];
-    if (min(now.x,prior.x) >= -0.06 || abs(now.x - prior.x) <= ShadowMinEvidence) return mv;
+    [branch] if (!(prior.y > 0.0) || min(now.x,prior.x) >= -0.06 ||
+        abs(now.x - prior.x) <= ShadowMinEvidence) return mv;
 
     // Reject disocclusions and motion inconsistent with a static receiver.
     // Project the direction once. The receiver adds the translation
@@ -268,13 +271,8 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     const float2 trackRaster = tracked * previousScale + previousRasterOffset;
     [branch] if (!InsideRaster(trackRaster.x,trackRaster.y,previousSize.x,previousSize.y)) return mv;
 
-    // Only check the host textures for a usable shift. Keep dilated
-    // silhouettes, reflected motion and transparent pixels unchanged.
-#ifndef STORE_SHADOW_INPUTS
-    if (any(velocity[p] != mv)) return mv;
-#endif
-    [branch] if (features & InputTransparency)
-        if (InputAlpha(p) >= 0.1) return mv;
+    // First confirm the moving edge in lighting history. Ordinary
+    // shading changes need no host motion or transparency lookup.
     const float2 match = previousLighting[int2(trackRaster)];
     [branch] if (!(abs(match.y * ray.z - now.y) <= limit) || !ShadowMatchPossible(now.x,prior.x,match.x)) return mv;
     const int2 tap = p + int2(round(shift * min(1.0,3.0 * rsqrt(pixelsSq))));
@@ -284,6 +282,8 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     // pass cannot read the neighbour's in-flight lighting UAV.
     const float neighbourDepth = LightingInverseDepth(depth[tap]);
     [branch] if (!(abs(neighbourDepth - now.y) <= limit)) return mv;
+    [branch] if (features & InputTransparency)
+        if (InputAlpha(p) >= 0.1) return mv;
     const float neighbourLight = LightingDelta(tap,max(litScene[tap].rgb,0.0));
 #else
     const float2 neighbour = currentLighting[tap];
@@ -291,6 +291,14 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     const float neighbourLight = neighbour.x;
 #endif
     const float weight = ShadowEdgeWeight(now.x,neighbourLight,prior.x,match.x);
+#ifndef STORE_SHADOW_INPUTS
+    // The shared field already contains the neighbouring light. Only a
+    // surviving correction needs to exclude dilation and reflected motion.
+    [branch] if (!(weight > 0.0)) return mv;
+    [branch] if (any(velocity[p] != mv)) return mv;
+    [branch] if (features & InputTransparency)
+        if (InputAlpha(p) >= 0.1) return mv;
+#endif
     return mv - shift * weight / float2(renderSize);
 }
 
