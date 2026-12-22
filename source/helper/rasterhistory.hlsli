@@ -149,6 +149,17 @@ bool InputForeground(float candidate, float depth, float tolerance)
     return candidate > 0.0f && candidate < depth-tolerance;
 }
 
+// The local resolve sees normalized coordinates. A positive sum means
+// a strict majority of the visible neighbours are behind the receiver,
+// just like ThinForeground on the helper's integer grid.
+#ifdef __cplusplus
+inline constexpr
+#endif
+float HistoryDepthVote(bool inside, float depth, float farLimit)
+{
+    return inside ? (depth > farLimit ? 1.0f : -1.0f) : 0.0f;
+}
+
 #ifndef __cplusplus
 // Strict depth comparisons keep the first equal-depth donor. Prefer an
 // edge neighbour to a corner without changing the nearest-depth test.

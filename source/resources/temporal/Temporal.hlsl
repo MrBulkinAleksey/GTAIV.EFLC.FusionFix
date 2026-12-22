@@ -372,6 +372,34 @@ float2 HistoryMotion(sampler2D vectors, float2 uv, float2 texel, float2 offset, 
     return motion;
 }
 
+// Share the eight depth taps between donor selection and the thin
+// silhouette test. Steady depth also needs the full range for clamping.
+float2 HistoryDonor(sampler2D depths, float2 uv, float2 texel, float centre,
+                    float edge, bool logarithmic, out ForegroundDepths layers, out float farthest)
+{
+    layers.closest = layers.second = farthest = centre;
+    float2 nearest = 0.0;
+    float votes = 0.0;
+    [unroll]
+    for (int i = 0; i < 8; ++i)
+    {
+        float2 offset = ForegroundOffsets[i];
+        float2 tap = uv + offset * texel;
+        float d = tex2Dlod(depths, float4(tap, 0.0, 0.0)).r;
+        bool inside = InsideRaster(tap.x, tap.y, 1.0, 1.0);
+        votes += HistoryDepthVote(inside, d, centre + edge);
+        // A clamped tap cannot confirm its own motion. Only standard
+        // depth reserves zero and filters non-donors before sorting.
+        if (!inside || (!logarithmic && !InputForeground(d, centre, edge))) d = centre;
+        if (d < layers.closest) nearest = offset;
+        layers = AddForegroundDepth(layers, d);
+        farthest = max(farthest, d);
+    }
+    bool supported = logarithmic ? SteadyForegroundSupported(layers, centre, edge)
+                                 : ForegroundSupported(layers, centre);
+    return supported && votes <= 0.0 ? nearest : float2(0.0, 0.0);
+}
+
 ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
 {
     static const float2 offsets[9] =
@@ -414,25 +442,11 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
         [branch]
         if (HistoryReceiver(MotionTex, uv, receiver))
         {
-            // Match the helper's two-sample foreground test. A single
-            // clamped border pixel cannot confirm its own motion.
             float centreDepth = tex2Dlod(DepthTex, float4(uv, 0.0, 0.0)).r;
-            float tolerance = InputDepthTolerance(centreDepth);
-            ForegroundDepths layers = {centreDepth, centreDepth};
-            float2 closestOffset = 0.0;
-            [unroll]
-            for (int j = 0; j < 8; ++j)
-            {
-                float2 offset = ForegroundOffsets[j];
-                float2 tap = uv + offset * gTexel.xy;
-                float depth = tex2Dlod(DepthTex, float4(tap, 0.0, 0.0)).r;
-                if (InputForeground(depth, centreDepth, tolerance) && InsideRaster(tap.x, tap.y, 1.0, 1.0))
-                {
-                    if (depth < layers.closest) closestOffset = offset;
-                    layers = AddForegroundDepth(layers, depth);
-                }
-            }
-            if (!ForegroundSupported(layers, centreDepth)) closestOffset = 0.0;
+            ForegroundDepths layers;
+            float farthest;
+            float2 closestOffset = HistoryDonor(DepthTex, uv, gTexel.xy, centreDepth,
+                                                InputDepthTolerance(centreDepth), false, layers, farthest);
 
             float2 motion = HistoryMotion(MotionTex, uv, gTexel.xy, closestOffset, receiver);
             float2 historyUV = uv + motion;
@@ -512,22 +526,10 @@ float4 PS_SteadyDepth(float2 uv : TEXCOORD0) : COLOR0
     [branch] if (gSteadyBlend.w <= 0.0)
         return float4(now, 0.0, 0.0, 1.0);
 
-    ForegroundDepths layers = {now, now};
-    float farthest = now;
-    float2 nearestOffset = 0.0;
-
-    [unroll]
-    for (int i = 0; i < 8; ++i)
-    {
-        float2 offset = ForegroundOffsets[i];
-        float2 tap = uv + offset * gSteadyTexel.xy;
-        float d = tex2Dlod(SteadyNowTex, float4(tap, 0.0, 0.0)).r;
-        // A clamped border tap can't supply a second foreground vote.
-        if (!InsideRaster(tap.x, tap.y, 1.0, 1.0)) d = now;
-        if (d < layers.closest) nearestOffset = offset;
-        layers = AddForegroundDepth(layers, d);
-        farthest = max(farthest, d);
-    }
+    ForegroundDepths layers;
+    float farthest;
+    float2 nearestOffset = HistoryDonor(SteadyNowTex, uv, gSteadyTexel.xy, now,
+                                        gSteadyEdge.x, true, layers, farthest);
 
     // Flat surfaces barely move with the jitter
     [branch]
@@ -538,9 +540,6 @@ float4 PS_SteadyDepth(float2 uv : TEXCOORD0) : COLOR0
     [branch] if (!HistoryReceiver(SteadyMotionTex, uv, receiver))
         return float4(now, 0.0, 0.0, 1.0);
 
-    // Keep an isolated foreground sample in the depth clamp, but don't
-    // let that sample move the receiver's history across the silhouette.
-    if (!SteadyForegroundSupported(layers, now, gSteadyEdge.x)) nearestOffset = 0.0;
     float2 motion = HistoryMotion(SteadyMotionTex, uv, gSteadyTexel.xy, nearestOffset, receiver);
     float2 historyUV = uv + motion;
     float history = clamp(tex2Dlod(SteadyHistTex, float4(historyUV, 0.0, 0.0)).r, layers.closest, farthest);

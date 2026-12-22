@@ -2800,7 +2800,18 @@ TEST(upscale_thin_foreground_counts_only_visible_neighbours)
                             if ((dx || dy) && unsigned(int(x)+dx) < w && unsigned(int(y)+dy) < h)
                                 ++neighbours;
                     for (unsigned farCount = 0; farCount <= neighbours; ++farCount)
-                        CHECK(ThinForeground(farCount,x,y,w,h) == (farCount > neighbours/2u));
+                    {
+                        const bool thin = ThinForeground(farCount,x,y,w,h);
+                        CHECK(thin == (farCount > neighbours/2u));
+                        float votes = 0.f;
+                        for (unsigned i = 0; i < 8; ++i)
+                        {
+                            // Clamped taps outside the image can repeat a far texel.
+                            const float d = i < farCount || i >= neighbours ? 1.f : 0.95f;
+                            votes += RasterHistory::HistoryDepthVote(i < neighbours,d,0.95f);
+                        }
+                        CHECK((votes > 0.f) == thin);
+                    }
                 }
 }
 
