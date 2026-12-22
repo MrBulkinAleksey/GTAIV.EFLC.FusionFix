@@ -670,6 +670,7 @@ static DXR_SHARED const DXR_UINT HasCurrentSceneMotion = 131072u;
 static DXR_SHARED const DXR_UINT AdditiveSkyOutput = 262144u;
 static DXR_SHARED const DXR_UINT HasSurfaceHistory = 524288u;
 static DXR_SHARED const DXR_UINT HasFlashResolve = 1u << 20;
+static DXR_SHARED const DXR_UINT QuarticLights = 1u << 21;
 
 // Guide Z is a positive hit distance, -1 for clear sky, or -2 for
 // transient glow over native sky. The latter never borrows lamp history.
@@ -1133,10 +1134,31 @@ DXR_SHARED bool ShortLightBounds(DXR_UINT kind, bool refine)
     return (kind & LightFlagSpot) || (refine && (kind & fills) == LightFlagFill);
 }
 
-// The range term is 1 - d^2/r^2. Round the threshold down for partial coverage.
-DXR_SHARED bool InApertureRange(DXR_UINT kind, float range)
+DXR_SHARED bool QuarticLight(DXR_UINT kind, bool enabled)
 {
-    return range > ((kind & LightFlagSpot) ? 0.57735f : 0.0f);
+    return enabled && !(kind & LightFlagFill);
+}
+
+// The range term is 1 - d^2/r^2. The quartic lobe vanishes at the
+// fourth root of 0.1. Round the early rejection threshold down.
+DXR_SHARED bool InApertureRange(DXR_UINT kind, float range, bool quartic = false)
+{
+    const float limit = QuarticLight(kind,quartic) ? 0.56234f : ((kind & LightFlagSpot) ? 0.57735f : 0.0f);
+    return range > limit;
+}
+
+DXR_SHARED float DirectRangeWeight(DXR_UINT kind, float range, bool quartic)
+{
+    const float d = range * range;
+    const float power = QuarticLight(kind,quartic) ? (d*d - 0.1f) * (1.f/0.9f) :
+        ((kind & LightFlagSpot) ? 1.5f*d - 0.5f : d);
+    return power > 0.f ? power : 0.f;
+}
+
+// Conservative cluster bounds in squared units of light radius.
+DXR_SHARED float LightRangeSquared(DXR_UINT kind, bool refine, bool quartic)
+{
+    return QuarticLight(kind,quartic) ? 0.438f : (ShortLightBounds(kind,refine) ? 0.423f : 1.0001f);
 }
 
 DXR_SHARED bool PairedSpot(DXR_UINT kind, float halfSpacing, float horizontalSquared)

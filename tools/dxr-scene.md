@@ -217,6 +217,8 @@ Keep a storefront in view and track a pedestrian walking behind the camera. Chec
 
 ## Reflected building shadows
 
+For a night comparison, frame the railing from (-32.3, 966.6, 17.0). Compare the linear HDR tiles crossing the bottom of the screen with the corresponding reflected tile strip. The GTA adapter selects the direct light falloff from deferred_lighting PS6, PS8, PS14 and PS16. For range `q = saturate(1 - distance² / radius²)` the multiplier is `max(0, (q⁴ - 0.1) / 0.9)`. The helper uses this curve for local direct lighting, visibility estimates and fog. Fills keep their own lobes. Other adapters keep the original light profile by default.
+
 At the entrance near (-34.4, 962.9, 17.6), frame the railing and the player's feet in the polished facade. Pan slowly across the tiled floor. Look for pale stripes and a bright copy of the player that follow camera occlusion. Check the raw reflection and the composite. Sun shadows should stay attached to the world as the camera moves. Compare GPU time with the pane filling the frame.
 
 On smooth vertical world receivers the helper shades nearby static floor hits locally, even where the camera sees the floor. A short screen contact on that floor must also go through material traversal. Screen lighting returns gradually over 4–8 m of reflected travel. Vehicle receivers keep their own contact and cache rules.

@@ -6406,6 +6406,7 @@ TEST(scene_lighting_epoch_tracks_sky_interior_and_effective_inputs)
     namespace F = RS::ReflectionFlags;
     auto frame = std::make_unique<RS::FrameData>();
     const auto initial = LightingEpoch(*frame,F::DiffuseGI,0u);
+    CHECK(LightingEpoch(*frame,F::DiffuseGI,0u,true) != initial);
     frame->Fx.AmbientWeights()[1] = 0.5f;
     CHECK(LightingEpoch(*frame,F::DiffuseGI,0u) != initial);
     frame->Fx.AmbientWeights()[1] = 0.f;
@@ -6646,6 +6647,33 @@ TEST(scene_light_grid_reports_height_only_when_the_light_key_is_stable)
                       GridWork::Reuse,GridWork::ReuseBand})
         stats.Record(work);
     CHECK(stats.Builds() == 3 && stats.reused == 2 && stats.band == 1);
+}
+
+TEST(scene_quartic_direct_lights_keep_the_native_range_and_exclude_fills)
+{
+    using namespace DxrReflections;
+    namespace L = RS::LightFlags;
+    const float cutoff = 1.f - std::sqrt(std::sqrt(0.1f));
+    for (uint32_t kind : {0u,L::Spot})
+    {
+        RS::Light lamp{};
+        lamp.InverseRadius = 1.f/40.f;
+        lamp.Flags = kind;
+        const LightBounds bounds(lamp,true,true);
+        const float reach = 40.f * std::sqrt(cutoff);
+        CHECK(bounds.reach > reach && bounds.reach < reach + 0.1f);
+        CHECK(LightRangeSquared(kind,true,true) > cutoff);
+        CHECK(InApertureRange(kind,0.57f,true));
+        CHECK(!InApertureRange(kind,0.56f,true));
+        CHECK(DirectRangeWeight(kind,0.57f,true) > 0.f);
+        CHECK(DirectRangeWeight(kind,0.56f,true) == 0.f);
+        CHECK(std::abs(DirectRangeWeight(kind,1.f,true) - 1.f) < 1e-6f);
+        CHECK(std::abs(DirectRangeWeight(kind,0.75f,true) - 0.24045139f) < 1e-6f);
+    }
+    CHECK(DirectRangeWeight(0u,0.75f,false) == 0.5625f);
+    CHECK(DirectRangeWeight(L::Spot,0.75f,false) == 0.34375f);
+    CHECK(DirectRangeWeight(L::Fill | L::WrappedFill,0.75f,true) == 0.5625f);
+    CHECK(DirectRangeWeight(L::Fill | L::Spot,0.75f,true) == 0.34375f);
 }
 
 TEST(scene_light_mask_bounds_preserve_spot_pairs_and_reject_unlit_corners)

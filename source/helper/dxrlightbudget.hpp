@@ -151,10 +151,11 @@ namespace DxrReflections
     // Include the environment sampled by probe misses and off-screen
     // specular lighting. Ignore small changes within a quantization step.
     // Use the effective pass flags after optional inputs and pipelines fall back.
-    inline uint32_t LightingEpoch(const RenderScene::FrameData& frame, uint32_t flags, uint32_t quality)
+    inline uint32_t LightingEpoch(const RenderScene::FrameData& frame, uint32_t flags, uint32_t quality, bool quartic = false)
     {
         namespace F = RenderScene::ReflectionFlags;
         uint32_t key = quality * 0x9e3779b9u;
+        if (quartic) key ^= QuarticLights;
         key = RenderScene::MixSceneWord(key,flags & (F::Probes | F::Emissive | F::HasGlassSceneColor));
         const auto mix = [&](float value) { key = RenderScene::MixSceneWord(key,QuantizeLighting(value)); };
         mix(frame.SunIntensity);
@@ -293,18 +294,18 @@ namespace DxrReflections
         return key ^ (key >> 16u);
     }
 
-    // Spots and ordinary point fills use max(1.5 * (1 - d^2/r^2)^2 - 0.5, 0).
-    // The last nonzero distance is just below 0.651r. Paired sources
-    // can shift horizontally in either direction, never in height.
+    // Round the last nonzero distance up for both falloff curves.
+    // Paired sources can shift horizontally in either direction.
     struct LightBounds
     {
         float reach, offset;
 
-        explicit LightBounds(const RenderScene::Light& lamp, bool refine = true)
+        explicit LightBounds(const RenderScene::Light& lamp, bool refine = true, bool quartic = false)
         {
             const bool spot = (lamp.Flags & RenderScene::LightFlags::Spot) != 0;
             const float radius = lamp.InverseRadius > 0.f ? 1.f / lamp.InverseRadius : 1e20f;
-            reach = ShortLightBounds(lamp.Flags,refine) ? 0.651f * radius : radius;
+            reach = QuarticLight(lamp.Flags,quartic) ? 0.662f * radius :
+                (ShortLightBounds(lamp.Flags,refine) ? 0.651f * radius : radius);
             offset = spot ? (std::max)(0.f,lamp.HalfSpacing) : 0.f;
         }
 

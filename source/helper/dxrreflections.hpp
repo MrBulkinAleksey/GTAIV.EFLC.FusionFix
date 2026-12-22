@@ -751,7 +751,7 @@ namespace DxrReflections
                 if (cb.qualityFlags != lastQualityFlags || useMaterials != lastReceiverMaterials)
                     cb.flags &= ~F::HistoryValid;
                 if (!inputs.glassColor) cb.flags &= ~F::HasGlassSceneColor;
-                cb.cacheEpoch = LightingEpoch(*frame, cb.flags, cb.qualityFlags);
+                cb.cacheEpoch = LightingEpoch(*frame, cb.flags, cb.qualityFlags, inputs.quarticLights);
                 const bool stableLighting = reuse && cb.cacheEpoch == lastLightingEpoch;
                 if (stableLighting) cb.flags |= 1u << 31;
                 if (!inputs.diffuse) cb.flags &= ~Protocol::ReflectionFlags::HasDiffuse;
@@ -938,7 +938,7 @@ namespace DxrReflections
                 for (uint32_t i = 0; i < cb.lightCount; ++i)
                 {
                     const auto& l = frame->Lights[i];
-                    const LightBounds bounds(l, !(cb.qualityFlags & DisableClusterCulling));
+                    const LightBounds bounds(l, !(cb.qualityFlags & DisableClusterCulling), inputs.quarticLights);
                     uint32_t fogSlabs = 0;
                     if (fog.enabled && !(l.Flags & Protocol::LightFlags::Fill))
                     {
@@ -1157,6 +1157,7 @@ namespace DxrReflections
                     receiverGuides | (storefrontEmission ? HasStorefrontEmission : 0u) |
                     (reuseReservoirs ? HasLocalShadowHistory : 0u) | surfaceOptions |
                     (reuseEnvironment ? HasEnvironmentHistory : 0u) | (storeGlass ? StoreGlassDistance : 0u) |
+                    (inputs.quarticLights ? QuarticLights : 0u) |
                     (targets.additiveSky && !frame->Fx.Debug && !(cb.qualityFlags & DisablePaintGlassSky) ? AdditiveSkyOutput : 0u) |
                     (captureLenses ? CaptureLensReport : 0u) | shadowPasses };
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + OptionsOffset, options, sizeof(options));

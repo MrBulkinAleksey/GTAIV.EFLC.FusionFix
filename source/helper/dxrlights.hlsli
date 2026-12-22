@@ -119,8 +119,8 @@ float3 FineClusterOrigin()
     return float3(gridOrigin.xy + 180.0,ClusterHeight(eyePosition.z) - 8.0);
 }
 
-// Only surface lighting uses this grid. Spot attenuation reaches zero
-// at squared normalized distance 1 - sqrt(1/3). Leave a rounding margin.
+// Only surface lighting uses this grid. Keep the range in sync with
+// the CPU cell and fog slab bounds, including the host falloff curve.
 bool ReachesCluster(uint i, float3 center, float3 extent)
 {
     // A paired beam can reach the receiver from either aperture.
@@ -129,7 +129,7 @@ bool ReachesCluster(uint i, float3 center, float3 extent)
     float inv = lights[i].inverseRadius;
     const uint kind = lights[i].flags;
     const bool refine = !(qualityFlags & DisableClusterCulling);
-    const float limit = ShortLightBounds(kind,refine) ? 0.423 : 1.0001;
+    const float limit = LightRangeSquared(kind,refine,(passOptions.w & QuarticLights) != 0u);
     const float nearestSq = dot(d,d);
     if (nearestSq*inv*inv > limit) return false;
     // The largest axial projection and shortest distance bound the
@@ -484,12 +484,9 @@ bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0, 
 
 
 
-// The game's deferred spot pass subtracts 1/3 from the squared range term
-// and scales by 1.5. Light beyond about 0.65 of the radius contributes nothing.
 float RangeAttenuation(LocalLight light, float range)
 {
-    const float d = range * range;
-    return (light.flags & LightFlagSpot) ? max(0.0, 1.5 * d - 0.5) : d;
+    return DirectRangeWeight(light.flags,range,(passOptions.w & QuarticLights) != 0u);
 }
 
 // deferred_lighting PS11/12, with the cone factor equal to one for point fills.

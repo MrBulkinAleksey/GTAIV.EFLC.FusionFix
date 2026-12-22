@@ -9,7 +9,7 @@ float AperturePower(LocalLight lamp, float3 delta, float3 n)
 {
     const float d2 = dot(delta,delta);
     const float range = 1.0 - d2 * lamp.inverseRadius * lamp.inverseRadius;
-    if (d2 <= 0.16 || !InApertureRange(lamp.flags,range)) return 0.0;
+    if (d2 <= 0.16 || !InApertureRange(lamp.flags,range,(passOptions.w & QuarticLights) != 0u)) return 0.0;
     return max(0.0, RadiancePeak(lamp.color) * DirectAttenuation(lamp,n,delta * rsqrt(d2),RangeAttenuation(lamp, range)));
 }
 
