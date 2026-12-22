@@ -7367,6 +7367,54 @@ TEST(scene_moving_bounds_follow_the_resident_pose_and_expire_with_the_packet)
     CHECK(meshes.MovingBounds(0,transform) == box && mesh.calls == 3);
 }
 
+TEST(scene_moving_light_history_tracks_materials_and_reused_texture_slots)
+{
+    using namespace DxrReflections;
+    RS::Instance object{};
+    object.Flags = RS::InstanceFlags::DynamicRigid;
+    object.Id = 42;
+    object.DiffuseTextureSlot = 1;
+    object.MaterialSlots = 2u | (3u << 16);
+    object.Layers = 4u | (5u << 16);
+    object.Damage = 6u | (1u << 16);
+    uint32_t versions[6]{};
+    auto key = [&] {
+        return CasterTextureKey(MovingCasterKey(object),object,[&](uint32_t i) {
+            CHECK(i < 6);
+            return i < 6 ? versions[i] : 0u;
+        });
+    };
+    const auto initial = key();
+    object.SetCameraVisible(false);
+    object.SetCameraAlbedo(true);
+    object.WaterZ = 10.f;
+    object.Contact = 1;
+    ++versions[5]; // Rigid metadata stores Owner in place of Damage.
+    CHECK(key() == initial);
+    object.AlbedoRgb8 |= 0x112233u;
+    CHECK(key() != initial);
+    for (unsigned i=0; i<5; ++i)
+    {
+        const auto before = key();
+        ++versions[i];
+        CHECK(key() != before);
+    }
+    object.Flags = RS::InstanceFlags::DynamicSkinned | RS::InstanceFlags::Emissive;
+    const auto emitter = key();
+    ++versions[1];
+    ++versions[2]; // Emission band and draw row are not texture handles.
+    CHECK(key() == emitter);
+    ++versions[5];
+    CHECK(key() != emitter);
+    object.Flags |= RS::InstanceFlags::ControlledEmitter | (1u << 24);
+    const auto controlled = key();
+    object.Flags += 1u << 24;
+    object.MaterialSlots += 1u << 16;
+    CHECK(key() == controlled);
+    object.DiffuseTextureSlot = RS::MaxTextureSlots + 1u;
+    CHECK(key() != controlled);
+}
+
 TEST(scene_lighting_keys_distinguish_half_turns_and_preserve_motion_quantization)
 {
     using namespace DxrReflections;

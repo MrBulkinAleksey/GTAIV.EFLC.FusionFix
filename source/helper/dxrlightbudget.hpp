@@ -140,16 +140,59 @@ namespace DxrReflections
 
     inline uint32_t MovingCasterKey(const RenderScene::Instance& instance)
     {
-        uint32_t key = instance.Owner ^ uint32_t(instance.Id) ^ uint32_t(instance.Id >> 32u);
+        using RenderScene::MixSceneWord;
+        uint32_t key = MixSceneWord(instance.Owner,uint32_t(instance.Id));
+        key = MixSceneWord(key,uint32_t(instance.Id >> 32u));
         auto mix = [&](float value) {
-            key = RenderScene::MixSceneWord(key,std::bit_cast<uint32_t>(std::floor(value)));
+            key = MixSceneWord(key,std::bit_cast<uint32_t>(std::floor(value)));
         };
         for (const auto& row : instance.Transform)
         {
             mix(row[3]*4.f);
             for (int k = 0; k < 3; ++k) mix(row[k]*8.f+0.5f);
         }
+        // A stationary placement can change its finish or texture bindings.
+        // Ignore camera visibility, camera albedo and water contact metadata.
+        constexpr uint32_t cameraBits = (1u << 24) | (1u << 28);
+        key = MixSceneWord(key,instance.AlbedoRgb8 & ~cameraBits);
+        // Controlled emitters are remapped by owner in EmissionControls.
+        // Their control and draw row numbers can change with packet order.
+        const bool controlled = (instance.Flags & RenderScene::InstanceFlags::ControlledEmitter) != 0;
+        const uint32_t flags = instance.Flags & ~RenderScene::InstanceFlags::ArticulatedPart;
+        key = MixSceneWord(key,controlled ? flags & 0x00ffffffu : flags);
+        key = MixSceneWord(key,instance.DiffuseTextureSlot);
+        key = MixSceneWord(key,controlled ? instance.MaterialSlots & 0xffffu : instance.MaterialSlots);
+        key = MixSceneWord(key,instance.Reserved);
+        key = MixSceneWord(key,instance.Surface);
+        key = MixSceneWord(key,instance.Layers);
+        key = MixSceneWord(key,instance.Tint);
+        if (!(instance.Flags & RenderScene::InstanceFlags::DynamicRigid))
+            key = MixSceneWord(key,instance.Damage);
         return key ^ (key >> 16u);
+    }
+
+    // A replacement upload can keep the same slot number. Track missing
+    // textures too so the first successful upload changes the cell key.
+    inline uint32_t CasterTextureKey(uint32_t key, const RenderScene::Instance& instance, auto version)
+    {
+        const auto track = [&](uint32_t slot) {
+            if (slot && slot <= RenderScene::MaxTextureSlots)
+                key = RenderScene::MixSceneWord(key,version(slot-1));
+        };
+        track(instance.DiffuseTextureSlot);
+        if (instance.MaterialSlots && !(instance.Flags & RenderScene::InstanceFlags::Emissive))
+        {
+            track(instance.MaterialSlots & 65535u);
+            track(instance.MaterialSlots >> 16);
+        }
+        if (instance.Layers)
+        {
+            track(instance.Layers & 65535u);
+            track(instance.Layers >> 16);
+        }
+        if (instance.Damage && !(instance.Flags & RenderScene::InstanceFlags::DynamicRigid))
+            track(instance.Damage & 65535u);
+        return key;
     }
 
     inline uint32_t StaticCasterKey(const RenderScene::Instance& instance)

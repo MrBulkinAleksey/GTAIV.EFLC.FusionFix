@@ -585,7 +585,8 @@ namespace DxrScene
                 constexpr float reach = DxrReflections::DiffuseHistoryReach;
                 const bool nearby = right >= -reach && top >= -reach && left < 384.f+reach && bottom < 384.f+reach;
                 if (!nearby && !(local && trackBounds)) continue;
-                const uint32_t hash = DxrReflections::MovingCasterKey(inst);
+                const uint32_t hash = DxrReflections::CasterTextureKey(DxrReflections::MovingCasterKey(inst),inst,
+                    [&](uint32_t texture) { return coverage[texture].version; });
                 if (local && trackBounds)
                     local->AddCaster(left,bottom,right,top,hash,descriptorMeshes.Moving(index)->refitFrame);
                 else if (local) local->Add(u,v,hash);
@@ -3470,28 +3471,11 @@ namespace DxrScene
                     auto physical = instance;
                     if (canonical && role==3) physical.SetCameraVisible(true);
                     auto& box = footprints.emplace_back();
-                    box.key = DxrReflections::StaticCasterKey(physical);
-                    // A missing map can arrive after this static placement.
-                    // Track its slot even when it cannot be bound yet.
-                    auto track = [&](uint32_t slot)
-                    {
-                        if (!slot || slot > coverage.size()) return;
-                        staticTextures.set(slot-1);
-                        box.key = (box.key ^ coverage[slot-1].version)*0x85ebca6bu;
-                    };
-                    track(instance.DiffuseTextureSlot);
-                    if (!emissive && instance.MaterialSlots)
-                    {
-                        track(instance.MaterialSlots & 65535u);
-                        track(instance.MaterialSlots >> 16);
-                    }
-                    if (instance.Layers)
-                    {
-                        track(instance.Layers & 65535u);
-                        track(instance.Layers >> 16);
-                    }
-                    if (instance.Damage && !(instance.Flags & Protocol::InstanceFlags::DynamicRigid))
-                        track(instance.Damage & 65535u);
+                    box.key = DxrReflections::CasterTextureKey(DxrReflections::StaticCasterKey(physical),physical,
+                        [&](uint32_t index) {
+                            staticTextures.set(index);
+                            return coverage[index].version;
+                        });
                     for (int a=0; a<3; ++a)
                     {
                         const auto& m = desc.Transform[a];
