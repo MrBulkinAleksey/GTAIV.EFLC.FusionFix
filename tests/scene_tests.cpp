@@ -3019,6 +3019,19 @@ TEST(polished_vertical_reflections_light_nearby_floor_independently_of_camera_oc
     CHECK(slope > 0.f && slope < 1.f);
 }
 
+TEST(reflected_floor_second_shadow_follows_local_weight_and_fades_before_rank_changes)
+{
+    using DxrReflections::SecondFloorShadow;
+    CHECK(SecondFloorShadow(0.f,1.f,0.f,0.f) == 0.f);
+    CHECK(SecondFloorShadow(1.f,0.002f,0.f,0.f) == 0.f);
+    CHECK(SecondFloorShadow(1.f,1.f,0.8f,0.f) == 1.f);
+    CHECK(SecondFloorShadow(0.5f,1.f,0.f,0.25f) == 0.5f);
+    CHECK(SecondFloorShadow(1.f,1.f,0.f,0.375f) == 0.5f);
+    CHECK(SecondFloorShadow(1.f,1.f,0.f,0.5f) == 0.f);
+    CHECK(std::abs(SecondFloorShadow(1.f,1.f,0.9f,0.f) - 0.5f) < 1e-5f);
+    CHECK(SecondFloorShadow(1.f,1.f,1.f,0.f) == 0.f);
+}
+
 TEST(ambient_visibility_retains_corner_weights_and_does_not_shift_ordinary_streams)
 {
     namespace G = RS::GeometryFlags;

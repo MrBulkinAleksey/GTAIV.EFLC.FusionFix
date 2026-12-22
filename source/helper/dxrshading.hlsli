@@ -372,7 +372,10 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         writeMode = 1u;
         writeKey = key;
     }
-    float3 rebuilt = RebuiltLight(hit, hitPos, viewDir, SurfaceLightOptions(reflection, storefront));
+    LightEvalOptions options = SurfaceLightOptions(reflection, storefront);
+    // A reduced screen weight already excludes both local cache writes.
+    options.floorWeight = 1.0 - screenWeight;
+    float3 rebuilt = RebuiltLight(hit, hitPos, viewDir, options);
     // Limit both endpoints before blending. Clipping after interpolation
     // makes the brighter estimate take over near the projection boundary.
     if (world) rebuilt = min(rebuilt,ScreenRadianceLimit);

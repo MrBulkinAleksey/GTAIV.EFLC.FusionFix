@@ -225,6 +225,8 @@ At the entrance near (-34.4, 962.9, 17.6), frame the railing and the player's fe
 
 On smooth vertical world receivers the helper shades nearby static floor hits locally, even where the camera sees the floor. A short screen contact on that floor must also go through material traversal. Screen lighting returns gradually over 4–8 m of reflected travel. Vehicle receivers keep their own contact and cache rules.
 
+At night, cross the overlap of two ceiling lamps in that reflection. The second lamp gets at most one extra visibility query where the local floor estimate replaces screen lighting. Its shadow fades with the same 4–8 m transition, as the third lamp approaches the second in power, and as budget pressure rises from 0.25 to 0.5. Check the tile beneath each lamp and the midpoint while panning. Compare the reflection interval, shadow ray count and frame time with the same view. CompactTrace keeps its unshadowed local lighting.
+
 Repeat with SSR enabled and turn towards the railing until the lower pane is seen obliquely. On promoted facade finishes below eye level, even a confident SSR hit permits a DXR ray. The resolve favours valid DXR coverage, fading back to ordinary screen priority over 8–12 m from the camera. Check that SSR still fills missing ray coverage and that switching DXR off leaves the ordinary SSR result intact.
 
 Check short screen contacts near a car and along a shaded curb during a slow pan far from the world origin. Reflection, sun and diffuse contact searches keep the biased origin relative to the camera. The diffuse queue adds the eye only after a screen miss. Compare sorted and unsorted diffuse rays and the fallback without prepared receivers.

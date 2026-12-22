@@ -318,6 +318,15 @@ DXR_SHARED float FloorScreenWeight(float strength, float travel, float floorZ)
     return 1.f - strength * FadeAtLimit(-floorZ,-0.9f,-0.7f) * NearWorldWeight(travel);
 }
 
+// When a nearby floor loses its screen lighting, two overlapping lamps
+// can exchange first place. Shadow both across that boundary. Fade out
+// the second test before another light can displace it at the next rank.
+DXR_SHARED float SecondFloorShadow(float localWeight, float second, float third, float pressure)
+{
+    if (localWeight <= 0.f || second <= 0.002f || third >= second) return 0.f;
+    return localWeight * FadeAtLimit(third,0.8f * second,second) * FadeAtLimit(pressure,0.25f,0.5f);
+}
+
 // A zeroed frame has no vertex visibility adjustment, including when
 // replaying older captures. The two channels share a per-frame bias.
 DXR_SHARED float MaterialAmbientLoss(float r, float g, float weightR, float weightG, float bias)

@@ -3,6 +3,7 @@ struct LightEvalOptions
     bool reflection;
     bool storefront;
     bool probePass;
+    float floorWeight;
 };
 
 LightEvalOptions SurfaceLightOptions(bool reflection = false, bool storefront = false)
@@ -238,6 +239,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         reservoirTotal *= scale;
     }
     const bool tail = chosen != 0xffffffffu && chosenScore > 0.002 && reservoirTotal > 0.0;
+    float secondShadow = 0.0;
+    [branch] if (options.floorWeight > 0.0)
+        secondShadow = SecondFloorShadow(options.floorWeight,bestScore.y,bestScore.z,budgetPressure);
     [loop]
     for (uint rank = 0; rank < (tail ? 5u : 4u); ++rank)
     {
@@ -253,15 +257,19 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         const float dist = length(toLight);
         float3 rad = light.color * bestAtten[slot];
         if (sampled) rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
-        if ((rank == 0u && hit.t < 50.0) || (sampled && hit.t < 35.0))
+        if ((rank == 0u && hit.t < 50.0) || (sampled && hit.t < 35.0) || (rank == 1u && secondShadow > 0.0))
         {
             float3 shadowOrigin = worldPos + lift;
             float3 toSample = sampled ? toLight-lift : light.position-shadowOrigin;
             const float sampleDist = length(toSample);
             float3 shadowDir = toSample / max(sampleDist,1e-5);
             float limit = ShadowReach(sampleDist,0.35);
-            if (SecondaryShadow(shadowOrigin,shadowDir,limit,1u,probePass,shadowMin)) continue;
-            if (!sampled && hit.t < LampTintLimit && sampleDist > 0.4 && hitRoughness < 0.35 && budgetPressure < 0.5)
+            if (SecondaryShadow(shadowOrigin,shadowDir,limit,1u,probePass,shadowMin))
+            {
+                if (rank != 1u || secondShadow >= 1.0) continue;
+                rad *= 1.0 - secondShadow;
+            }
+            if (rank == 0u && hit.t < LampTintLimit && sampleDist > 0.4 && hitRoughness < 0.35 && budgetPressure < 0.5)
                 rad *= LightTransmission(shadowOrigin,shadowDir,shadowMin,limit,LightingDetailWeight(hit.t,LampTintLimit));
         }
         float roughness = sampled ? hitRoughness : saturate(hitRoughness + LampRadius(light) / max(2.0 * dist, 0.5));
