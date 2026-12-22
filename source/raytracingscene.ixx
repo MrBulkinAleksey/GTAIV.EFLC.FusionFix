@@ -4614,46 +4614,52 @@ namespace
             if (Dot(pos-eye,pos-eye) > 45.f*45.f) continue;
             if (drawn) light.Flags |= Protocol::LightFlags::OutdoorFill;
             if (!panels) continue;
-            float best = 1e9f;
+            float best = 1e9f, selectedU = 0.f, selectedZ = 0.f;
             for (const auto& pane : *panels)
             {
                 if (pane.shadowOnly && !drawn) continue;
                 if (pane.night && frame.NightEmission < 0.05f) continue;
                 const auto d = pos - pane.center;
+                // Even an overhead fill must lie within 1.5 m of the opening.
+                const float vertical = (std::max)(0.f, std::abs(d.z) - pane.halfHeight);
+                if (vertical > 1.5f) continue;
                 const auto& t = pane.tangent;
-                const float u = Dot(d,t), depth = d.x*t.y - d.y*t.x;
-                if (std::abs(depth) > 2.75f) continue;
+                const float depth = d.x*t.y - d.y*t.x;
+                const float depth2 = depth*depth;
+                if (std::abs(depth) > 2.75f || depth2 >= best) continue;
                 // Fascia lights can sit above the transom and beyond the last
                 // pane. Measure to the nearest point of glass, not its centre.
+                const float u = Dot(d,t);
                 const float over = (std::max)(0.f, std::abs(u) - pane.halfWidth);
-                const float above = d.z - pane.halfHeight;
-                const float vertical = (std::max)(0.f, std::abs(d.z) - pane.halfHeight);
                 const float edge2 = over*over + vertical*vertical;
-                const float distance2 = depth*depth + edge2;
+                const float distance2 = depth2 + edge2;
                 if (distance2 * light.InverseRadius * light.InverseRadius >= 1.f) continue;
                 // Extend the old half-metre bounds only above the opening,
                 // within 15% of the light radius and close to this facade.
                 if (over > 0.5f || vertical > 0.5f)
                 {
-                    if (above <= 0.f || distance2 > 2.75f*2.75f || edge2 > 1.5f*1.5f ||
+                    if (d.z <= pane.halfHeight || distance2 > 2.75f*2.75f || edge2 > 1.5f*1.5f ||
                         edge2 * light.InverseRadius * light.InverseRadius > 0.15f*0.15f) continue;
                 }
                 const float score = distance2 + 0.01f*(u*u + d.z*d.z) + (pane.shadowOnly ? 1.f : 0.f);
-                if (score >= best) continue;
+                if (!(score < best)) continue;
                 best = score;
                 selected = &pane;
-                const float width = (std::min)(pane.halfWidth, 2.5f);
-                const float height = (std::min)(pane.halfHeight, 1.6f);
-                const auto center = pane.center + t * std::clamp(u, width-pane.halfWidth, pane.halfWidth-width);
-                light.Direction[0] = center.x;
-                light.Direction[1] = center.y;
-                light.Direction[2] = center.z + std::clamp(d.z, height-pane.halfHeight, pane.halfHeight-height);
-                light.OuterCos = t.x * width;
-                light.InnerCos = t.y * width;
-                light.Pad[0] = height;
-                light.Flags |= Protocol::LightFlags::Window;
+                selectedU = u;
+                selectedZ = d.z;
             }
             if (!selected) continue;
+            const auto& pane = *selected;
+            const float width = (std::min)(pane.halfWidth, 2.5f);
+            const float height = (std::min)(pane.halfHeight, 1.6f);
+            const auto center = pane.center + pane.tangent * std::clamp(selectedU, width-pane.halfWidth, pane.halfWidth-width);
+            light.Direction[0] = center.x;
+            light.Direction[1] = center.y;
+            light.Direction[2] = center.z + std::clamp(selectedZ, height-pane.halfHeight, pane.halfHeight-height);
+            light.OuterCos = pane.tangent.x * width;
+            light.InnerCos = pane.tangent.y * width;
+            light.Pad[0] = height;
+            light.Flags |= Protocol::LightFlags::Window;
             light.Flags &= ~Protocol::LightFlags::OutdoorFill;
             ++matched;
             if (drawn)
@@ -7042,6 +7048,7 @@ namespace
         const Vector eye{frame.EyePosition[0], frame.EyePosition[1], frame.EyePosition[2]};
         float distance[Protocol::MaxWindows]{};
         unsigned count = 0;
+        unsigned farthest = Protocol::MaxWindows;
         for (const auto& pane : *snapshot->windows)
         {
             if (pane.shadowOnly) continue;
@@ -7049,15 +7056,23 @@ namespace
             const auto delta = pane.center - eye;
             const float d2 = Dot(delta, delta);
             if (!(gain > 0.01f && d2 < 40.f*40.f)) continue;
+            // Rejected panes leave the farthest slot unchanged. Preserve
+            // the first maximum on ties so equal distances keep their slots.
+            if (count == Protocol::MaxWindows)
+            {
+                if (farthest == Protocol::MaxWindows)
+                    farthest = unsigned(std::max_element(distance, distance + count) - distance);
+                if (d2 >= distance[farthest]) continue;
+            }
             const auto slot = link.windowSlots.Texture(pane.sourceRow,shared.Instances,cursor);
             if (!slot) continue;
             unsigned index = count;
-            if (count == Protocol::MaxWindows)
+            if (count < Protocol::MaxWindows) ++count;
+            else
             {
-                index = unsigned(std::max_element(distance, distance + count) - distance);
-                if (d2 >= distance[index]) continue;
+                index = farthest;
+                farthest = Protocol::MaxWindows;
             }
-            else ++count;
             distance[index] = d2;
             publishedPanes[index] = &pane;
             frame.Windows[index] = { {pane.center.x, pane.center.y, pane.center.z}, pane.halfHeight,
