@@ -36,6 +36,16 @@ INPUT_SHARED bool AllowMotionDilation(INPUT_UINT features, bool thin, bool recei
     return !thin && (!finiteMotion || (receiverInside && !(features & InputInterpolation)));
 }
 
+#ifdef __cplusplus
+// The host supplies bounded UV motion. Transparency alone has no output
+// without masks, reflection motion or shadow lighting. Keep the normal
+// preparation path for incomplete captures and any additional features.
+inline constexpr bool CanSkipInputDispatch(unsigned features, bool partialMotion)
+{
+    return !partialMotion && (features & ~InputTransparency) == InputInterpolation;
+}
+#endif
+
 // Highlights follow the SDK colour even when the optional history pair
 // could not be allocated. Only a writable pair can reuse previous lighting.
 INPUT_SHARED INPUT_UINT LightingFeatures(bool litSceneAvailable, bool gatherAlpha, bool store, bool reuse)

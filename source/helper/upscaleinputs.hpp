@@ -349,6 +349,17 @@ public:
         const bool sampleHistory = reactive ? reuse : shadowReuse;
         const UINT lightingFeatures = UpscaleInput::LightingFeatures(lit, reactive && frame.reactive, store, sampleHistory);
         const bool bindLit = (lightingFeatures & UpscaleInput::InputLighting) != 0;
+        using namespace UpscaleInput;
+        const UINT features = lightingFeatures | (frame.reactive ? InputTransparency : 0u) |
+            (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u) |
+            (generating ? InputInterpolation : 0u);
+        // Even a direct read of the host texture advances the raster grid
+        // and breaks the lighting chain. No stale shadow pass may follow.
+        history = {frame.frameId,frame.width,frame.height,frame.rasterOffsetX,frame.rasterOffsetY,
+                   store,store && frame.sunShadow.present};
+        shadowInputs = {};
+        if (CanSkipInputDispatch(features, frame.partialMotion)) return false;
+        if (!shadowOnly) d.MarkInputRefinement(cmd);
         const UINT slot = UINT(frame.frameId & 1);
         auto* current = store ? lighting[slot].Get() : nullptr;
         auto* previous = sampleHistory ? lighting[slot ^ 1].Get() : nullptr;
@@ -389,27 +400,22 @@ public:
             WriteView(dev,cpu,6,reflected ? d.Texture(T::RtSpecular) : nullptr);
             views.reflection = reflected != nullptr;
         }
-        using namespace UpscaleInput;
-        const UINT features = lightingFeatures | (frame.reactive ? InputTransparency : 0u) |
-            (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u) |
-            (generating ? InputInterpolation : 0u);
         const float scaleX = InputHistory::Scale(prior.width,frame.width);
         const float scaleY = InputHistory::Scale(prior.height,frame.height);
         const Constants constants{frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u,
             {0.5f - frame.rasterOffsetX,0.5f - frame.rasterOffsetY},
             {prior.offsetX,prior.offsetY},{scaleX,scaleY},prior.width,prior.height,depth,
             PreviousMotionWindow(frame.width,frame.height,scaleX,scaleY,prior.offsetX,prior.offsetY)};
-        shadowInputs = {};
         if (shadowReuse && track)
             shadowInputs = constants;
+        if (reflected) RenderScene::DX12::TransitionCompute(cmd, true, reflected);
         if (current) RenderScene::DX12::TransitionCompute(cmd, false, current);
         Run(cmd, page, shadowOnly ? shadowMotion.Get() : prepare.Get(), constants, frame.width, frame.height);
-        history = {frame.frameId,frame.width,frame.height,frame.rasterOffsetX,frame.rasterOffsetY,
-                   store,store && frame.sunShadow.present};
         frame.motion = WritesPreparedMotion(shadowOnly,features) ? motion.Get() : nullptr;
         frame.mask = reactive.Get();
         frame.composition = composition.Get();
         RenderScene::DX12::TransitionCompute(cmd, true, current, frame.motion, frame.mask, frame.composition);
+        if (reflected) RenderScene::DX12::TransitionCompute(cmd, false, reflected);
         return true;
     }
 

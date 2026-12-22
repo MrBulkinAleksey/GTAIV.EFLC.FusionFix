@@ -2821,13 +2821,7 @@ namespace
             }
             const bool generationRequested = fsr.HasFrameGeneration() && shared.HudLess;
             if (enhance)
-            {
-                device.MarkInputRefinement(cmd);
-                auto* reflected = rendered.reflectionMotion;
-                if (reflected) RenderScene::DX12::TransitionCompute(cmd, true, reflected);
-                inputs.Dispatch(device, cmd, frame, reflected, rtFrame, generationRequested);
-                if (reflected) RenderScene::DX12::TransitionCompute(cmd, false, reflected);
-            }
+                inputs.Dispatch(device, cmd, frame, rendered.reflectionMotion, rtFrame, generationRequested);
             device.Stamp(cmd);
             if (logDxrEvaluate) Log("DXR first Evaluate: inputs recorded, starting backend dispatch");
             // ScreenSerial is published only after SubmitFrame. Keep the

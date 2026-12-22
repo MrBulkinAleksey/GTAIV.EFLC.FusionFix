@@ -3268,6 +3268,20 @@ TEST(interpolation_keeps_road_depth_paired_with_road_motion_next_to_a_moving_tyr
     }
 }
 
+TEST(interpolation_bypasses_only_an_empty_motion_refinement)
+{
+    using namespace UpscaleInput;
+    for (unsigned flags : {InputInterpolation, InputInterpolation | InputTransparency})
+    {
+        CHECK(CanSkipInputDispatch(flags,false));
+        CHECK(!CanSkipInputDispatch(flags,true));
+        for (unsigned extra : {InputReflection, OutputMasks, InputLighting, OutputLighting, InputLightingHistory})
+            CHECK(!CanSkipInputDispatch(flags | extra,false));
+    }
+    CHECK(!CanSkipInputDispatch(0u,false));
+    CHECK(!CanSkipInputDispatch(InputTransparency,false));
+}
+
 TEST(shadow_history_seeding_preserves_the_original_motion_resource)
 {
     using namespace UpscaleInput;
