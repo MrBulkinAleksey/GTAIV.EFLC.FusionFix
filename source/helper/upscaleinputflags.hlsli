@@ -26,6 +26,15 @@ static INPUT_SHARED const INPUT_UINT InputReflection = 1u << 2;
 static INPUT_SHARED const INPUT_UINT OutputMasks = 1u << 3;
 static INPUT_SHARED const INPUT_UINT InputLightingHistory = 1u << 4;
 static INPUT_SHARED const INPUT_UINT OutputLighting = 1u << 5;
+static INPUT_SHARED const INPUT_UINT InputInterpolation = 1u << 6;
+
+// FSR frame interpolation pairs the nearest depth in a 3x3 block with
+// motion at that coordinate. Pre-dilation would give the next row of
+// road a tyre vector at road depth. Still repair non-finite inputs.
+INPUT_SHARED bool AllowMotionDilation(INPUT_UINT features, bool thin, bool receiverInside, bool finiteMotion)
+{
+    return !thin && (!finiteMotion || (receiverInside && !(features & InputInterpolation)));
+}
 
 // Highlights follow the SDK colour even when the optional history pair
 // could not be allocated. Only a writable pair can reuse previous lighting.

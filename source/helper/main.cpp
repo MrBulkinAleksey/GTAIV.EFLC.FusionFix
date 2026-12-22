@@ -2819,12 +2819,13 @@ namespace
                     frame.sunShadow = RenderScene::SunShadowInput::From(*rtFrame,screenSubmission.activeFlags,frame.partialMotion);
                 transition(false);
             }
+            const bool generationRequested = fsr.HasFrameGeneration() && shared.HudLess;
             if (enhance)
             {
                 device.MarkInputRefinement(cmd);
                 auto* reflected = rendered.reflectionMotion;
                 if (reflected) RenderScene::DX12::TransitionCompute(cmd, true, reflected);
-                inputs.Dispatch(device, cmd, frame, reflected, rtFrame, shared.HudLess != 0);
+                inputs.Dispatch(device, cmd, frame, reflected, rtFrame, generationRequested);
                 if (reflected) RenderScene::DX12::TransitionCompute(cmd, false, reflected);
             }
             device.Stamp(cmd);
@@ -2841,7 +2842,7 @@ namespace
             device.Stamp(cmd);
             // A failed preparation leaves the upscaled frame: Generate of this frame fails instead
             // Recorded into the same command list, which is not executed when the upscaler failed
-            const bool prepareGeneration = evaluated && fsr.HasFrameGeneration() && shared.HudLess;
+            const bool prepareGeneration = evaluated && generationRequested;
             if (prepareGeneration)
             {
                 generationStats.prepareGaps += preparation.frameId != 0 &&

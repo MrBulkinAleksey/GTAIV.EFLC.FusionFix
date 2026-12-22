@@ -391,7 +391,8 @@ public:
         }
         using namespace UpscaleInput;
         const UINT features = lightingFeatures | (frame.reactive ? InputTransparency : 0u) |
-            (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u);
+            (reflected ? InputReflection : 0u) | (reactive ? OutputMasks : 0u) |
+            (generating ? InputInterpolation : 0u);
         const float scaleX = InputHistory::Scale(prior.width,frame.width);
         const float scaleY = InputHistory::Scale(prior.height,frame.height);
         const Constants constants{frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u,

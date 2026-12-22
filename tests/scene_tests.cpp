@@ -3230,6 +3230,25 @@ TEST(hard_shadow_motion_requires_agreement_on_both_sides)
     CHECK(last == 0.8f);
 }
 
+TEST(interpolation_keeps_road_depth_paired_with_road_motion_next_to_a_moving_tyre)
+{
+    using namespace UpscaleInput;
+    constexpr float road = 0.99f, tyre = 0.94f;
+    // At a sloped road edge the first asphalt pixel is the nearest
+    // sample for a pixel two columns away from the tyre.
+    const auto layers = AddForegroundDepth(AddForegroundDepth({road,road},tyre),tyre);
+    CHECK(ForegroundSupported(layers,road));
+    for (unsigned flags : {0u, OutputMasks, InputReflection | OutputMasks | InputTransparency})
+    {
+        CHECK(AllowMotionDilation(flags,false,true,true));
+        CHECK(!AllowMotionDilation(flags | InputInterpolation,false,true,true));
+        CHECK(!AllowMotionDilation(flags,false,false,true));
+        CHECK(AllowMotionDilation(flags | InputInterpolation,false,false,false));
+        CHECK(!AllowMotionDilation(flags | InputInterpolation,true,false,false));
+        CHECK(!AllowMotionDilation(flags,true,true,true));
+    }
+}
+
 TEST(shadow_history_seeding_preserves_the_original_motion_resource)
 {
     using namespace UpscaleInput;

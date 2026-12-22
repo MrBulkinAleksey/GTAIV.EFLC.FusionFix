@@ -116,7 +116,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // Keep a wire's own motion even where a second silhouette crosses it.
     const bool thin = ThinForeground(farCount,id.x,id.y,renderSize.x,renderSize.y);
     const bool hasForeground = InputForeground(layers.closest,z,tolerance);
-    const bool dilate = ForegroundSupported(layers,z) && !thin && (receiverInside || !finiteMotion);
+    const bool dilate = AllowMotionDilation(features,thin,receiverInside,finiteMotion) && ForegroundSupported(layers,z);
     const float edgeLimit = ForegroundMaskLimit(thin);
     const bool maskEdge = masks && hasForeground && reactive < edgeLimit;
     [branch] if (dilate || maskEdge)
