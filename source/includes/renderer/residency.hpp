@@ -149,12 +149,12 @@ namespace RenderScene
         bool Empty() const { return rows.empty(); }
         void Record(size_t source, uint32_t packet) { rows.push_back({source,packet}); }
 
-        uint32_t Texture(size_t source, const Instance* instances, size_t& cursor) const
+        const Instance* Find(size_t source, const Instance* instances, size_t& cursor) const
         {
             while (cursor < rows.size() && rows[cursor].source < source) ++cursor;
-            if (cursor == rows.size() || rows[cursor].source != source) return 0;
+            if (cursor >= rows.size() || rows[cursor].source != source) return nullptr;
             const auto& item = instances[rows[cursor].packet];
-            return item.ResidencyOnly() ? 0u : item.DiffuseTextureSlot;
+            return item.ResidencyOnly() || !item.DiffuseTextureSlot ? nullptr : &item;
         }
     };
 

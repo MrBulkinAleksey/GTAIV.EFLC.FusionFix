@@ -8,6 +8,7 @@
 #include "static_pool_scan.hpp"
 #include "interior_visibility.hpp"
 #include "renderer/half.hpp"
+#include "renderer/emission.hpp"
 #include "renderer/materials.hpp"
 #include "renderer/ray_budget.hpp"
 #include "renderer/resolution_budget.hpp"
@@ -5523,6 +5524,34 @@ TEST(scene_visible_rows_share_geometry_without_reassigning_cached_materials)
     CHECK(before[0] == 7 && after[1] == 9);
 }
 
+TEST(scene_window_area_lights_follow_the_current_emission_draw)
+{
+    using namespace RS::EmissionControl;
+    RS::Instance item{};
+    RS::EmissiveDraw draws[RS::MaxEmissiveDraws]{};
+    CHECK(!WindowDraw(item,draws));
+    item.MaterialSlots = (RS::MaxEmissiveDraws << 16) | 3u;
+    CHECK(!WindowDraw(item,draws));
+    auto& draw = draws[RS::MaxEmissiveDraws-1];
+    draw = {{1.f,0.f,0.f},0.f,{0.f,1.f,0.f},2.f};
+    CHECK(WindowDraw(item,draws) == &draw);
+    CHECK(draw.Strength == 0.f);
+    RS::WindowEmitter pane{};
+    pane.CornerUV = RS::PackHalf2(0.f,0.f);
+    pane.AcrossUV = RS::PackHalf2(1.f,0.f);
+    pane.VerticalUV = RS::PackHalf2(0.f,1.f);
+    TransformWindowUVs(pane,draw);
+    CHECK(pane.AcrossUV == RS::PackHalf2(1.f,0.f));
+    // Rotation and scrolling across a wrap must preserve the whole span.
+    draw = {{0.f,-1.f,2048.25f},3.f,{2.f,0.f,-1024.125f},1.f};
+    TransformWindowUVs(pane,draw);
+    CHECK(pane.CornerUV == RS::PackHalf2(0.25f,-0.125f));
+    CHECK(pane.AcrossUV == RS::PackHalf2(0.25f,1.875f));
+    CHECK(pane.VerticalUV == RS::PackHalf2(-0.75f,-0.125f));
+    item.MaterialSlots = (RS::MaxEmissiveDraws+1u) << 16;
+    CHECK(!WindowDraw(item,draws));
+}
+
 TEST(scene_window_textures_follow_visible_placements_of_the_same_mesh)
 {
     RS::Instance packet[4]{};
@@ -5536,21 +5565,23 @@ TEST(scene_window_textures_follow_visible_placements_of_the_same_mesh)
     // Admission can pin a replacement after its texture was recorded.
     packet[2].SetResidencyOnly();
     size_t cursor = 0;
-    CHECK(rows.Texture(0,packet,cursor) == 0u);
-    CHECK(rows.Texture(2,packet,cursor) == 101u);
-    CHECK(rows.Texture(2,packet,cursor) == 101u); // second pane on that instance
-    CHECK(rows.Texture(3,packet,cursor) == 0u);   // filtered or deferred
-    CHECK(rows.Texture(4,packet,cursor) == 0u);
-    CHECK(rows.Texture(6,packet,cursor) == 103u);
-    CHECK(rows.Texture(7,packet,cursor) == 0u);
+    CHECK(!rows.Find(0,packet,cursor));
+    CHECK(rows.Find(2,packet,cursor) == &packet[1]);
+    CHECK(rows.Find(2,packet,cursor) == &packet[1]); // second pane on that instance
+    CHECK(!rows.Find(3,packet,cursor));             // filtered or deferred
+    CHECK(!rows.Find(4,packet,cursor));
+    CHECK(rows.Find(6,packet,cursor) == &packet[3]);
+    CHECK(!rows.Find(7,packet,cursor));
     // A motion-only frame may skip every earlier row.
     cursor = 0;
-    CHECK(rows.Texture(6,packet,cursor) == 103u);
+    CHECK(rows.Find(6,packet,cursor) == &packet[3]);
     rows.Clear();
     cursor = 0;
-    CHECK(rows.Empty() && !rows.Texture(2,packet,cursor));
+    CHECK(rows.Empty() && !rows.Find(2,packet,cursor));
     rows.Record(4,1);
-    CHECK(rows.Texture(4,packet,cursor) == 101u);
+    CHECK(rows.Find(4,packet,cursor) == &packet[1]);
+    packet[1].DiffuseTextureSlot = 0;
+    CHECK(!rows.Find(4,packet,cursor));
 }
 
 TEST(scene_mesh_cost_rows_follow_reorders_feedback_and_eviction)

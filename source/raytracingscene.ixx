@@ -4558,7 +4558,9 @@ namespace
     void CollectWindows(const Instance& inst, size_t sourceRow, WindowList& panels)
     {
         const auto& mesh = *inst.mesh;
-        if ((!mesh.window && !mesh.facade) || mesh.emissiveMultiplier <= 0.0f) return;
+        // A visible draw can override a zero gain even without bound
+        // material parameters. Shadow-only facades have no draw override.
+        if (!mesh.window && !(mesh.facade && mesh.emissiveMultiplier > 0.f)) return;
         for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3)
         {
             const Vector v[] = { inst.WorldVertex(mesh.indices[i]), inst.WorldVertex(mesh.indices[i+1]),
@@ -4643,6 +4645,9 @@ namespace
                 }
                 const float score = distance2 + 0.01f*(u*u + d.z*d.z) + (pane.shadowOnly ? 1.f : 0.f);
                 if (!(score < best)) continue;
+                // A dark material can start emitting through its animated draw.
+                if (pane.strength <= 0.f &&
+                    std::find(publishedPanes.begin(),publishedPanes.end(),&pane) == publishedPanes.end()) continue;
                 best = score;
                 selected = &pane;
                 selectedU = u;
@@ -7047,15 +7052,15 @@ namespace
         size_t cursor = 0;
         const Vector eye{frame.EyePosition[0], frame.EyePosition[1], frame.EyePosition[2]};
         float distance[Protocol::MaxWindows]{};
+        const Protocol::EmissiveDraw* draws[Protocol::MaxWindows]{};
         unsigned count = 0;
         unsigned farthest = Protocol::MaxWindows;
         for (const auto& pane : *snapshot->windows)
         {
             if (pane.shadowOnly) continue;
-            const float gain = pane.strength * (pane.night ? frame.NightEmission : 1.f);
             const auto delta = pane.center - eye;
             const float d2 = Dot(delta, delta);
-            if (!(gain > 0.01f && d2 < 40.f*40.f)) continue;
+            if (!(d2 < 40.f*40.f) || (pane.night && frame.NightEmission <= 0.f)) continue;
             // Rejected panes leave the farthest slot unchanged. Preserve
             // the first maximum on ties so equal distances keep their slots.
             if (count == Protocol::MaxWindows)
@@ -7064,8 +7069,11 @@ namespace
                     farthest = unsigned(std::max_element(distance, distance + count) - distance);
                 if (d2 >= distance[farthest]) continue;
             }
-            const auto slot = link.windowSlots.Texture(pane.sourceRow,shared.Instances,cursor);
-            if (!slot) continue;
+            const auto* item = link.windowSlots.Find(pane.sourceRow,shared.Instances,cursor);
+            if (!item) continue;
+            const auto* draw = RenderScene::EmissionControl::WindowDraw(*item,shared.Emission);
+            const float gain = (draw ? draw->Strength : pane.strength) * (pane.night ? frame.NightEmission : 1.f);
+            if (!(gain > 0.01f)) continue;
             unsigned index = count;
             if (count < Protocol::MaxWindows) ++count;
             else
@@ -7074,11 +7082,14 @@ namespace
                 farthest = Protocol::MaxWindows;
             }
             distance[index] = d2;
+            draws[index] = draw;
             publishedPanes[index] = &pane;
             frame.Windows[index] = { {pane.center.x, pane.center.y, pane.center.z}, pane.halfHeight,
                 {pane.tangent.x * pane.halfWidth, pane.tangent.y * pane.halfWidth},
-                gain, pane.verticalSign, slot, pane.cornerUV, pane.acrossUV, pane.verticalUV };
+                gain, pane.verticalSign, item->DiffuseTextureSlot, pane.cornerUV, pane.acrossUV, pane.verticalUV };
         }
+        for (unsigned i = 0; i < count; ++i)
+            if (draws[i]) RenderScene::EmissionControl::TransformWindowUVs(frame.Windows[i],*draws[i]);
         return count;
     }
 
@@ -7307,9 +7318,6 @@ namespace
     {
         PublishDimmers(shared, snapshot);
         PublishDamage(shared);
-        PublishedPanes publishedPanes{};
-        const auto windows = PublishWindows(shared, snapshot, publishedPanes);
-        BindWindowLights(shared.Frame, snapshot ? snapshot->windows.get() : nullptr, publishedPanes);
         const auto frame = FrameHistory::Frame();
         unsigned matched = 0, transformed = 0, changed = 0, offscreenTracks = 0;
         for (size_t j = 0; j < link.signs.size(); ++j)
@@ -7362,6 +7370,10 @@ namespace
             out.Strength = 0.f;
             out.Active = 2.f;
         }
+        // The pane lights must see the same draw rows as this frame's hits.
+        PublishedPanes publishedPanes{};
+        const auto windows = PublishWindows(shared, snapshot, publishedPanes);
+        BindWindowLights(shared.Frame, snapshot ? snapshot->windows.get() : nullptr, publishedPanes);
         static uint32_t lastSweep = 0;
         if (frame - lastSweep >= 120u)
         {
