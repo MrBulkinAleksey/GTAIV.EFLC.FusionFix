@@ -2396,8 +2396,8 @@ TEST(interpolation_tracks_only_matching_moving_dark_edges)
 {
     using UpscaleInput::ShadowEdgeWeight;
     // The leading and trailing edges have opposite contrast.
-    CHECK(ShadowEdgeWeight(-0.2f,0.f,0.f,-0.2f) == 0.8f);
-    CHECK(ShadowEdgeWeight(0.f,-0.2f,-0.2f,0.f) == 0.8f);
+    CHECK(ShadowEdgeWeight(-0.2f,0.f,0.f,-0.2f) == 1.f);
+    CHECK(ShadowEdgeWeight(0.f,-0.2f,-0.2f,0.f) == 1.f);
     const float partial = ShadowEdgeWeight(-0.2f,-0.1f,0.f,-0.21f);
     CHECK(partial > 0.f && partial < 0.8f);
     CHECK(ShadowEdgeWeight(-0.2f,0.f,-0.2f,-0.2f) == 0.f); // stationary
@@ -2405,6 +2405,29 @@ TEST(interpolation_tracks_only_matching_moving_dark_edges)
     CHECK(ShadowEdgeWeight(-0.2f,-0.4f,0.f,-0.2f) == 0.f); // wrong direction
     CHECK(ShadowEdgeWeight(-0.2f,0.f,0.f,0.f) == 0.f); // bad match
     CHECK(ShadowEdgeWeight(0.f,0.2f,0.2f,0.f) == 0.f); // highlight
+}
+
+TEST(hard_shadow_motion_requires_agreement_on_both_sides)
+{
+    using UpscaleInput::ShadowEdgeWeight;
+    CHECK(ShadowEdgeWeight(-0.3f,-0.1f,0.f,-0.3f) == 0.8f); // different far side
+    CHECK(ShadowEdgeWeight(-0.3f,0.f,0.f,-0.26f) == 0.8f); // different near side
+    CHECK(ShadowEdgeWeight(-0.3f,0.1f,0.1f,-0.3f) == 0.8f); // bright contribution
+    for (float edge : {0.14f,0.16f,0.18f})
+    {
+        const float weight = ShadowEdgeWeight(-edge,0.f,0.f,-edge);
+        CHECK(weight > 0.8f && weight < 1.f);
+        CHECK(weight == ShadowEdgeWeight(0.f,-edge,-edge,0.f));
+    }
+    float last = 1.f;
+    for (int step = 0; step <= 40; ++step)
+    {
+        const float offset = float(step) * 0.001f;
+        const float weight = ShadowEdgeWeight(-0.3f,-offset,0.f,-0.3f);
+        CHECK(weight <= last && weight >= 0.8f);
+        last = weight;
+    }
+    CHECK(last == 0.8f);
 }
 
 TEST(shadow_history_seeding_preserves_the_original_motion_resource)

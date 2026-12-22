@@ -160,10 +160,22 @@ INPUT_SHARED float ShadowEdgeWeight(float current, float neighbour, float prior,
     if (!(change * edge > 0.f && (current < -0.06f || prior < -0.06f))) return 0.f;
     float contrast = change < 0.f ? -change : change;
     float local = edge < 0.f ? -edge : edge;
-    float evidence = (contrast < local ? contrast : local) - ShadowMismatch(current,tracked);
+    float mismatch = ShadowMismatch(current,tracked);
+    float evidence = (contrast < local ? contrast : local) - mismatch;
     if (!(evidence > ShadowMinEvidence)) return 0.f;
-    // Leave some weight on the underlying surface even at hard edges.
-    return evidence >= 0.135f ? 0.8f : (evidence - ShadowMinEvidence) * 8.f;
+    if (evidence < 0.135f) return (evidence - ShadowMinEvidence) * 8.f;
+
+    // At a hard edge the neighbour should also match the other side
+    // of the previous shadow. Keeping 20% of the road vector even on
+    // a perfect match leaves a tenth of the shift at the midpoint.
+    // Fade back to the mixed vector for highlights or unequal endpoints.
+    float opposite = ShadowMismatch(neighbour,prior);
+    float error = mismatch > opposite ? mismatch : opposite;
+    float light = current > prior ? current : prior;
+    if (light > error) error = light;
+    if (error >= ShadowMinEvidence) return 0.8f;
+    float strength = evidence >= 0.185f ? 1.f : (evidence - 0.135f) * 20.f;
+    return 0.8f + 0.2f * strength * (1.f - error / ShadowMinEvidence);
 }
 
 #undef INPUT_SHARED
