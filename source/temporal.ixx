@@ -937,6 +937,33 @@ public:
     static inline GtaIV::MotionPoseComparison PoseComparison;
     static inline std::vector<GtaIV::WheelPose> WheelsCurrent, WheelsPrevious;
 
+    // Count successful draws, including submeshes that reuse an upload.
+    // Extra shader identification for skinned tyres is diagnostic only.
+    struct TireMotionStats
+    {
+        unsigned frames, rigid, skinned, unmatched, replayed, stabilized;
+        bool tracing;
+
+        void Begin()
+        {
+            if (!FrameGeneration::TraceObjectMotion())
+            {
+                if (tracing) *this = {};
+                return;
+            }
+            if (frames == 300)
+            {
+                FusionLog::Write("FrameGeneration", "Motion",
+                    "Tyre draws over %u scenes, rigid %u, skinned %u, rigid unmatched %u, replayed %u, spin stabilized %u",
+                    frames, rigid, skinned, unmatched, replayed, stabilized);
+                *this = {};
+            }
+            tracing = true;
+            ++frames;
+        }
+    };
+    static inline TireMotionStats TireStats{};
+
     // Track the state touched by replay while recording each draw. Motion
     // and player shadows have separate lifetimes and can use different poses.
     struct CaptureBatch
@@ -1005,6 +1032,7 @@ public:
         EndCaptureCleanup();
         ClearPlayerShadowCaptures();
         PartialMotion = false;
+        TireStats.Begin();
         const bool reset = bSceneReset.exchange(false);
         if (reset)
         {
@@ -1195,15 +1223,21 @@ public:
         return true;
     }
 
-    // Read only rigid vehicle draws. A wheel uses its own transform
-    // before WVP, so the body's world matrix cannot identify its pose.
+    // Rigid tyres use their own transform before WVP. Only inspect the
+    // skinned shader ID when counting draws for generation diagnostics.
     enum class WheelRead { Ready, Hidden, Failed };
-    static WheelRead ReadWheel(IDirect3DDevice9* device, DrawRecord& draw)
+    static WheelRead ReadWheel(IDirect3DDevice9* device, DrawRecord& draw, bool skinned)
     {
         IDirect3DVertexShader9* shader = nullptr;
-        if (FAILED(device->GetVertexShader(&shader)) || !shader) return WheelRead::Failed;
+        if (FAILED(device->GetVertexShader(&shader)) || !shader)
+            return skinned ? WheelRead::Ready : WheelRead::Failed;
         const auto id = DrawCapture::ShaderNumber(shader, false);
         shader->Release();
+        if (skinned)
+        {
+            TireStats.skinned += GtaIV::SkinnedTireShader(id);
+            return WheelRead::Ready;
+        }
         if (!GtaIV::RigidTireShader(id)) return WheelRead::Ready;
 
         BOOL deform = FALSE;
@@ -1250,8 +1284,8 @@ public:
             SUCCEEDED(device->GetStreamSource(slot, &positionBuffer, &positionOffset, &positionStride)) && positionBuffer &&
             SUCCEEDED(device->GetVertexShaderConstantF(0, draw.World, 4)) &&
             (!declInfo.Skinned || ReadBonePalette(device, draw.Bones));
-        const auto wheel = readable && bCapturing && scope.vehicle && !declInfo.Skinned ?
-            ReadWheel(device,draw) : WheelRead::Ready;
+        const auto wheel = readable && bCapturing && scope.vehicle && (!declInfo.Skinned || TireStats.tracing) ?
+            ReadWheel(device,draw,declInfo.Skinned) : WheelRead::Ready;
         if (!readable || wheel != WheelRead::Ready)
         {
             // A fully collapsed wheel contributes no pixels. Dropping it
@@ -1279,6 +1313,11 @@ public:
             scope.ResolveMotion();
             if (scope.previous)
                 previous = FindPrevious(*scope.previous, scope.current->Draws.size(), draw);
+            if (draw.Wheel >= 0 && TireStats.tracing)
+            {
+                ++TireStats.rigid;
+                TireStats.unmatched += !previous;
+            }
             scope.current->Append(draw);
         }
 
@@ -1779,6 +1818,7 @@ public:
         size_t drawn = 0;
         int32_t boundPose = -1, boundWheel = -1, boundPrevWheel = -1;
         const bool stabilizeTires = Captures.wheels && FrameGeneration::UsesHudLess();
+        bool stabilized = false;
         // Only wheel draws write c21..c42. Tyre and rim submeshes can
         // share either endpoint, even across a rigid or skinned draw.
         const auto bindWheel = [&](UINT reg, const auto& pool, int32_t index, int32_t& bound,
@@ -1792,7 +1832,7 @@ public:
             if (current)
             {
                 pose = &adjusted.emplace(*pose);
-                adjusted->StabilizeSpin(*current);
+                stabilized = adjusted->StabilizeSpin(*current);
             }
             if (FAILED(device->SetVertexShaderConstantF(reg, pose->data, GtaIV::WheelPose::Registers)))
                 return false;
@@ -1814,7 +1854,21 @@ public:
                 if (bindWheel(21, WheelsCurrent, capture.Wheel, boundWheel) &&
                     bindWheel(21 + rows, WheelsPrevious, capture.PrevWheel, boundPrevWheel,
                         stabilizeTires ? &WheelsCurrent[capture.Wheel] : nullptr) &&
-                    SUCCEEDED(device->SetVertexShader(VelocityWheelVS)) && capture.Draw(device)) ++drawn;
+                    SUCCEEDED(device->SetVertexShader(VelocityWheelVS)) && capture.Draw(device))
+                {
+                    ++drawn;
+                    if (TireStats.tracing)
+                    {
+                        ++TireStats.replayed;
+                        TireStats.stabilized += stabilized;
+                    }
+                    static bool reported = false;
+                    if (stabilized && !reported)
+                    {
+                        FusionLog::Write("FrameGeneration", "Motion", "First rigid tyre replay with stabilized spin");
+                        reported = true;
+                    }
+                }
                 continue;
             }
 

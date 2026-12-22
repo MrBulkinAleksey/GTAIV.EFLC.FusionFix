@@ -16,6 +16,11 @@ namespace GtaIV
         return shader == 2760 || shader == 2762;
     }
 
+    constexpr bool SkinnedTireShader(uint32_t shader)
+    {
+        return shader == 2761 || shader == 2763;
+    }
+
     // A shared index buffer can address several parts of one vertex buffer.
     // The stream binding and signed base vertex can split the same byte
     // displacement differently between draws.

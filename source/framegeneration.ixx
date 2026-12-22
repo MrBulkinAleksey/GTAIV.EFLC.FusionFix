@@ -1809,6 +1809,11 @@ export namespace FrameGeneration
         return mode != Mode::Off;
     }
 
+    bool TraceObjectMotion()
+    {
+        return IsEnabled() && (nDebug & Debug::PacingLog);
+    }
+
     // The frame before the HUD will be captured: tells Evaluate, which comes earlier in the frame
     bool UsesHudLess()
     {
