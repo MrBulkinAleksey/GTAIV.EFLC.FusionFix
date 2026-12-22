@@ -132,6 +132,41 @@ float InputDepthTolerance(float depth)
     float tolerance = (1.0f-depth)*0.04f;
     return tolerance > 1e-6f ? tolerance : 1e-6f;
 }
+
+#ifdef __cplusplus
+inline constexpr
+#endif
+bool InputForeground(float candidate, float depth, float tolerance)
+{
+    return candidate > 0.0f && candidate < depth-tolerance;
+}
+
+// Start both depths at the receiver. Two foreground votes must support
+// the nearest layer, even when a thinner object crosses a wider one.
+struct ForegroundDepths
+{
+    float closest, second;
+};
+
+#ifdef __cplusplus
+inline constexpr
+#endif
+ForegroundDepths AddForegroundDepth(ForegroundDepths depths, float candidate)
+{
+    const float farther = candidate < depths.closest ? depths.closest : candidate;
+    depths.second = farther < depths.second ? farther : depths.second;
+    depths.closest = candidate < depths.closest ? candidate : depths.closest;
+    return depths;
+}
+
+#ifdef __cplusplus
+inline constexpr
+#endif
+bool ForegroundSupported(ForegroundDepths depths, float receiver)
+{
+    return depths.second < receiver && depths.second - depths.closest <= InputDepthTolerance(depths.closest);
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -9,6 +9,10 @@ namespace UpscaleInput
 using RasterHistory::FollowsCameraProjection;
 using RasterHistory::InsideRaster;
 using RasterHistory::InputDepthTolerance;
+using RasterHistory::InputForeground;
+using RasterHistory::ForegroundDepths;
+using RasterHistory::AddForegroundDepth;
+using RasterHistory::ForegroundSupported;
 #define INPUT_UINT unsigned
 #define INPUT_SHARED inline constexpr
 #else
@@ -58,31 +62,6 @@ INPUT_SHARED float LightingDepthError(float current, float previous, float wRati
     bool followsCamera = FollowsCameraProjection(dx,dy,wRatio);
     float delta = previous * (followsCamera ? wRatio : 1.f) - current;
     return delta < 0.f ? -delta : delta;
-}
-
-INPUT_SHARED bool InputForeground(float candidate, float depth, float tolerance)
-{
-    return candidate > 0.0f && candidate < depth-tolerance;
-}
-
-// Start both depths at the receiver. Two foreground votes must support
-// the nearest layer, even when a thinner object crosses a wider one.
-struct ForegroundDepths
-{
-    float closest, second;
-};
-
-INPUT_SHARED ForegroundDepths AddForegroundDepth(ForegroundDepths depths, float candidate)
-{
-    const float farther = candidate < depths.closest ? depths.closest : candidate;
-    depths.second = farther < depths.second ? farther : depths.second;
-    depths.closest = candidate < depths.closest ? candidate : depths.closest;
-    return depths;
-}
-
-INPUT_SHARED bool ForegroundSupported(ForegroundDepths depths, float receiver)
-{
-    return depths.second < receiver && depths.second - depths.closest <= InputDepthTolerance(depths.closest);
 }
 
 // A strict majority of the neighbours that exist in the active rectangle.

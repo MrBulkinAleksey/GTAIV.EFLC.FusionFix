@@ -414,9 +414,11 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
         [branch]
         if (HistoryReceiver(MotionTex, uv, receiver))
         {
-            // Start below the centre depth so a smooth slope keeps its vector.
+            // Match the helper's two-sample foreground test. A single
+            // clamped border pixel cannot confirm its own motion.
             float centreDepth = tex2Dlod(DepthTex, float4(uv, 0.0, 0.0)).r;
-            float closestDepth = centreDepth - InputDepthTolerance(centreDepth);
+            float tolerance = InputDepthTolerance(centreDepth);
+            ForegroundDepths layers = {centreDepth, centreDepth};
             float2 closestOffset = 0.0;
             [unroll]
             for (int j = 0; j < 9; ++j)
@@ -424,12 +426,13 @@ ResolveOut PS_TemporalResolve(float2 uv : TEXCOORD0)
                 if (j == 4) continue;
                 float2 tap = uv + offsets[j] * gTexel.xy;
                 float depth = tex2Dlod(DepthTex, float4(tap, 0.0, 0.0)).r;
-                if (depth < closestDepth)
+                if (InputForeground(depth, centreDepth, tolerance) && InsideRaster(tap.x, tap.y, 1.0, 1.0))
                 {
-                    closestDepth = depth;
-                    closestOffset = offsets[j];
+                    if (depth < layers.closest) closestOffset = offsets[j];
+                    layers = AddForegroundDepth(layers, depth);
                 }
             }
+            if (!ForegroundSupported(layers, centreDepth)) closestOffset = 0.0;
 
             float2 motion = HistoryMotion(MotionTex, uv, gTexel.xy, closestOffset, receiver);
             float2 historyUV = uv + motion;

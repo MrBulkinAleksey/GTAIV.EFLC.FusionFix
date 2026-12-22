@@ -2422,9 +2422,10 @@ TEST(upscale_mask_limits_preserve_reactivity_and_composition_independently)
                     }
 }
 
-TEST(upscale_motion_dilation_requires_support_at_the_nearest_depth)
+TEST(taa_and_upscale_motion_dilation_require_support_at_the_nearest_depth)
 {
-    using namespace UpscaleInput;
+    using namespace RasterHistory;
+    using UpscaleInput::ReflectionMotionCandidate;
     constexpr float z = 0.99f;
     const auto gather = [](float receiver, const std::array<float,4>& taps)
     {
@@ -2447,6 +2448,20 @@ TEST(upscale_motion_dilation_requires_support_at_the_nearest_depth)
     } while (std::next_permutation(crossing.begin(),crossing.end()));
     CHECK(ForegroundSupported(gather(z,{0.94f,0.941f,0.f,1.f}),z));
     CHECK(ForegroundSupported(gather(1.f,{0.f,0.f,0.999f,0.999f}),1.f));
+}
+
+TEST(taa_border_clamping_cannot_confirm_a_single_foreground_tap)
+{
+    using namespace RasterHistory;
+    // At the left border both samples return the same clamped texel.
+    // Only the second position belongs to the active raster.
+    constexpr float z = 0.99f;
+    ForegroundDepths layers{z,z};
+    for (float x : {-0.5f,0.5f})
+        if (InsideRaster(x,0.5f,8,8) && InputForeground(0.94f,z,InputDepthTolerance(z)))
+            layers = AddForegroundDepth(layers,0.94f);
+    CHECK(layers.closest == 0.94f && !ForegroundSupported(layers,z));
+    CHECK(ForegroundSupported(AddForegroundDepth(layers,0.94f),z));
 }
 
 TEST(upscale_thin_foreground_counts_only_visible_neighbours)
