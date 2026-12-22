@@ -332,7 +332,20 @@ export bool PbrSkySunHue(float heightKm, float sunSine, float hue[3])
     constexpr double kOzone[3] = { 0.650e-3, 1.881e-3, 0.085e-3 };
     constexpr double kMieExtinction = 4.440e-3;
     constexpr int kSteps = 40;
-    const double haze = WeatherHaze();
+    // The scene and its reflections sample the same cloud layer. Only
+    // the solar elevation matters here, even when the view is mirrored.
+    struct Sample
+    {
+        float height, sine, haze;
+        float rgb[3];
+    };
+    static Sample last{0.f, 0.f, -1.f, {}};
+    const float haze = WeatherHaze();
+    if (last.height == heightKm && last.sine == sunSine && last.haze == haze)
+    {
+        std::copy_n(last.rgb, 3, hue);
+        return true;
+    }
     const double r = kGround + std::max(double(heightKm), 0.0);
     // Past the planet's edge as seen from that height, the last light that grazes it: the sky's sun goes down at
     // the ground's horizon while the clouds above still catch it, red.
@@ -341,24 +354,26 @@ export bool PbrSkySunHue(float heightKm, float sunSine, float hue[3])
     const double b = r * mu;
     const double tMax = -b + std::sqrt(std::max(b * b - (r * r - kTop * kTop), 0.0));
     const double dt = tMax / kSteps;
-    double depth[3] = {};
+    // Integrate the three densities once. Their spectral coefficients
+    // and the spacing between samples are constant along this ray.
+    double rayleigh = 0.0, mie = 0.0, ozone = 0.0;
     for (int i = 0; i < kSteps; ++i)
     {
         const double t = (i + 0.5) * dt;
         const double h = std::max(std::sqrt(r * r + t * t + 2.0 * r * mu * t) - kGround, 0.0);
-        const double rayleigh = std::exp(-h / 8.0), mie = std::exp(-h / 1.2) * haze;
-        const double ozone = std::max(0.0, 1.0 - std::abs(h - 25.0) / 15.0);
-        for (int c = 0; c < 3; ++c)
-            depth[c] += (kRayleigh[c] * rayleigh + kMieExtinction * mie + kOzone[c] * ozone) * dt;
+        rayleigh += std::exp(-h / 8.0);
+        mie += std::exp(-h / 1.2);
+        ozone += std::max(0.0, 1.0 - std::abs(h - 25.0) / 15.0);
     }
     double transmittance[3];
     for (int c = 0; c < 3; ++c)
-        transmittance[c] = std::exp(-depth[c]);
+        transmittance[c] = std::exp(-dt * (kRayleigh[c] * rayleigh + kMieExtinction * haze * mie + kOzone[c] * ozone));
     const double luma = 0.2126 * transmittance[0] + 0.7152 * transmittance[1] + 0.0722 * transmittance[2];
-    if (luma <= 1e-30)
+    if (!(luma > 1e-30))
         return false;
     for (int c = 0; c < 3; ++c)
         hue[c] = float(std::clamp(transmittance[c] / luma, 0.0, 2.0));
+    last = {heightKm, sunSine, haze, {hue[0], hue[1], hue[2]}};
     return true;
 }
 
