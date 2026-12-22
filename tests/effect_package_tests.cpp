@@ -85,18 +85,18 @@ static bool CountTextureRead(DWORD op, const DWORD* args, DWORD count, DWORD (&s
 
 // CTAB offsets are relative to the header after the four-character tag.
 // FXC assigns different sampler slots to the water and opaque traces.
-static DWORD HistorySampler(const DWORD* comment, DWORD count)
+static DWORD SamplerSlot(const DWORD* comment, DWORD count, std::string_view target)
 {
     if (count < 8 || comment[0] != MAKEFOURCC('C','T','A','B')) return 16;
     const auto* header = comment + 1;
     const std::string_view bytes(reinterpret_cast<const char*>(header), (count - 1) * sizeof(DWORD));
     const DWORD entries = header[3], offset = header[4];
     if (offset % 4 || offset > bytes.size() || entries > (bytes.size() - offset) / 20) return 16;
-    constexpr std::string_view target("HistoryTex", sizeof("HistoryTex")); // include the terminator
     for (DWORD i = 0; i < entries; ++i)
     {
         const auto* entry = header + offset / 4 + 5 * i;
-        if (entry[0] < bytes.size() && bytes.substr(entry[0], target.size()) == target)
+        if (entry[0] < bytes.size() && target.size() < bytes.size() - entry[0] &&
+            bytes[entry[0] + target.size()] == 0 && bytes.substr(entry[0], target.size()) == target)
             return entry[1] >> 16;
     }
     return 16;
@@ -108,7 +108,7 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
     std::vector<DWORD> words(effect.size() / sizeof(DWORD));
     std::memcpy(words.data(), effect.data(), effect.size());
     unsigned checked = 0;
-    unsigned skinFilters = 0, gtaoPasses = 0, blurPasses = 0;
+    unsigned skinFilters = 0, gtaoPasses = 0, blurPasses = 0, waterPasses = 0;
     bool generalFilter = false, unitFilter = false, fullUnitFilter = false, fullTwoFilter = false;
     for (size_t start = 0; start + 2 < words.size(); ++start)
     {
@@ -118,8 +118,9 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
         MarchBounds bounds;
         DWORD samples[16]{};
         bool denoise = false, skin = false, gtao = false;
-        bool blur = false;
-        DWORD historySlot = 16;
+        bool blur = false, water = false;
+        DWORD historySlot = 16, surfaceSlot = 16;
+        unsigned surfaceTaps = 0;
         unsigned nesting = 0, centreDepth = 0, blurTaps = 0;
         unsigned branches = 0, rotations = 0;
         size_t i = start + 1;
@@ -141,15 +142,23 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
                     table.find("fWaterBlur") != std::string_view::npos)
                 {
                     blur = true;
-                    historySlot = HistorySampler(words.data() + i, count);
+                    historySlot = SamplerSlot(words.data() + i, count, "HistoryTex");
                     if (historySlot >= 16) return false;
+                }
+                if (table.find("vec4WaterRings") != std::string_view::npos)
+                {
+                    water = true;
+                    surfaceSlot = SamplerSlot(words.data() + i, count, "SurfaceTex");
+                    if (surfaceSlot >= 16) return false;
                 }
             }
             if (op == D3DSIO_SINCOS) ++rotations;
             if (skin && (op == D3DSIO_IF || op == D3DSIO_IFC)) ++branches;
             if (op == D3DSIO_IF || op == D3DSIO_IFC) ++nesting;
             if (op == D3DSIO_ENDIF && nesting) --nesting;
-            if ((denoise || skin || blur) && !CountTextureRead(op, words.data() + i, count, samples)) return false;
+            if ((denoise || skin || blur || water) && !CountTextureRead(op, words.data() + i, count, samples)) return false;
+            if (water && nesting && op == D3DSIO_TEXLDL && (words[i + 2] & D3DSP_REGNUM_MASK) == surfaceSlot)
+                ++surfaceTaps;
             if (blur && op == D3DSIO_TEXLDL && (words[i + 2] & D3DSP_REGNUM_MASK) == historySlot)
             {
                 if (samples[historySlot] == 1) centreDepth = nesting;
@@ -161,6 +170,12 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
                 return false;
             }
             i += count;
+        }
+        if (water)
+        {
+            std::printf("%s guarded water normal taps %u\n", name, surfaceTaps);
+            if (samples[surfaceSlot] != 3 || surfaceTaps != 3) return false;
+            ++waterPasses;
         }
         if (blur)
         {
@@ -213,7 +228,8 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
     if (std::strcmp(name, "AO") == 0) return gtaoPasses == 1;
     std::printf("%s checked %u compiled march limits\n", name, checked);
     return checked != 0 && (std::strcmp(name, "SSR") != 0 ||
-        (generalFilter && unitFilter && fullUnitFilter && fullTwoFilter && skinFilters == 2 && blurPasses >= 2));
+        (generalFilter && unitFilter && fullUnitFilter && fullTwoFilter &&
+         skinFilters == 2 && blurPasses >= 2 && waterPasses >= 3));
 }
 
 TEST(fxc_loop_guard_follows_the_signed_scalar_consumed_by_break_ge)

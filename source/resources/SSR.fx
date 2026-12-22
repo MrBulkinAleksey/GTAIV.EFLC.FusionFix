@@ -258,6 +258,7 @@ sampler2D SurfaceTex
     AddressV = Wrap;
     MinFilter = LINEAR;
     MagFilter = LINEAR;
+    MipFilter = NONE;
 };
 
 sampler2D RayCloudTex
@@ -1790,18 +1791,24 @@ float3 WaterNormal(float2 worldXY, float distSq, out float2 normalXY)
 {
     float near = max(1.0 - distSq * 0.0004, 0.0);
 
-    float2 slope = (tex2D(SurfaceTex, worldXY * 0.002).zw - 0.5) * 0.0512 * (1.0 - near);
-    slope += (tex2D(SurfaceTex, worldXY * 0.01).zw - 0.5) * 1.024;
-    slope += (tex2D(SurfaceTex, worldXY * 0.0454545468).zw - 0.5) * 0.465454549 * near;
+    // SurfaceTex uses level zero. Implicit gradients moved all three
+    // reads ahead of the water coverage test, even in the guide pass.
+    float2 slope = (tex2Dlod(SurfaceTex, float4(worldXY * 0.002, 0, 0)).zw - 0.5) * 0.0512 * (1.0 - near);
+    slope += (tex2Dlod(SurfaceTex, float4(worldXY * 0.01, 0, 0)).zw - 0.5) * 1.024;
+    [branch] if (near > 0.0)
+        slope += (tex2Dlod(SurfaceTex, float4(worldXY * 0.0454545468, 0, 0)).zw - 0.5) * 0.465454549 * near;
     slope *= fWaterNormalStrength;
 
     [branch]
     if (vec4WaterRings.x > 0.0)
     {
         float fade = saturate(sqrt(distSq) * vec4WaterRings.z + vec4WaterRings.w);
-        float2 rings = WaterRingGrid(worldXY, 1.0, 0.7, 0.0) + WaterRingGrid(worldXY, 1.37, 0.57, 5.3) +
-                       WaterRingGrid(worldXY, 0.83, 0.86, 11.7);
-        slope += rings * 7.0 * vec4WaterRings.x * fade;
+        [branch] if (fade > 0.0)
+        {
+            float2 rings = WaterRingGrid(worldXY, 1.0, 0.7, 0.0) + WaterRingGrid(worldXY, 1.37, 0.57, 5.3) +
+                           WaterRingGrid(worldXY, 0.83, 0.86, 11.7);
+            slope += rings * 7.0 * vec4WaterRings.x * fade;
+        }
     }
 
     float3 nWorld = normalize(float3(slope, 1.0));
@@ -1816,7 +1823,7 @@ float4 WaterSample(float2 uv, float2 vPos, bool traceSSR, out float4 guide)
     // The water plane extends under everything, including tunnels below water level, so
     // only reflect where the game actually drew water this frame.
     float3 diff = abs(tex2Dlod(PostWaterTex, float4(uv, 0, 0)).rgb - tex2Dlod(PreWaterTex, float4(uv, 0, 0)).rgb);
-    if (max(diff.r, max(diff.g, diff.b)) < 1e-4)
+    [branch] if (max(diff.r, max(diff.g, diff.b)) < 1e-4)
         return 0.0;
 
     float3 dir = float3((vPos + 0.5f) * vec4ProjInfo.xy + vec4ProjInfo.zw, 1.0);
