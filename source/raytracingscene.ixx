@@ -1568,6 +1568,12 @@ namespace
         float min[3];
         float max[3];
 
+        float DiagonalSquared() const
+        {
+            const float x = max[0] - min[0], y = max[1] - min[1], z = max[2] - min[2];
+            return x*x + y*y + z*z;
+        }
+
         float DistanceSquared(const float centre[3]) const
         {
             float distance = 0.0f;
@@ -1608,6 +1614,8 @@ namespace
         float priorityDistanceSquared = 0.0f;
         uint32_t surface = 0;
         bool requiresPose = false;
+        bool recentlyVisible = false;
+        uint8_t nativeAlpha = 255;
         int32_t animatedHandle = -1;
     };
 
@@ -5922,22 +5930,27 @@ namespace
             {
                 const float future = bounds.DistanceSquared(predicted);
                 if (future < limitSquared)
-                    prefetch.push_back({placement,entity,0,index,flags,distanceSquared,bounds,future,0,false,animatedHandle});
+                    prefetch.emplace_back(Candidate{placement,entity,0,index,flags,distanceSquared,bounds,future})
+                        .animatedHandle = animatedHandle;
             }
             if (distanceSquared <= limitSquared)
             {
                 // Skip faded-out MLO interior LOD shells (e.g., SS_hospLOD) and hidden entities whose
                 // native alpha at CEntity+0x63 is 0 so they never block open interior doorways.
-                if (SceneCEBase() && (movingRoot || distanceSquared < 150.f * 150.f) &&
-                    (flags & (Protocol::InstanceFlags::Building | Protocol::InstanceFlags::Object)) &&
-                    Read<uint8_t>(entity + 0x63) == 0)
-                    return;
+                const bool checkAlpha = game && (movingRoot || distanceSquared < 150.f * 150.f) &&
+                    (flags & (Protocol::InstanceFlags::Building | Protocol::InstanceFlags::Object));
+                uint8_t alpha = checkAlpha ? Read<uint8_t>(entity + 0x63) : uint8_t(255);
+                if (!alpha) return;
                 constexpr uint32_t propFlags = 0x40010000u;
                 if (extendedRange && (flags & Protocol::InstanceFlags::Object) &&
                     (Read<uint32_t>(entity+0x24)&propFlags) == propFlags &&
                     ProceduralGround::ReplacedByGrass(entity,index,std::sqrt(distanceSquared))) return;
                 const bool dynamic = (flags & (Protocol::InstanceFlags::Vehicle | Protocol::InstanceFlags::Ped)) != 0;
                 const uintptr_t parent = dynamic ? 0 : Read<uintptr_t>(entity + 0x4c);
+                // Distant children still contribute to the native LOD fade.
+                // Only the near-field visibility test may reject zero alpha.
+                if (game && !checkAlpha && parent && collection == Collection::Static)
+                    alpha = Read<uint8_t>(entity + 0x63);
                 uint32_t surface = 0;
                 if (!dynamic && rules)
                     for (const auto& r:*rules)
@@ -5951,7 +5964,10 @@ namespace
                         if (r.removeBake) surface|=Protocol::SurfaceFlags::RemoveBake;
                     }
                 auto& outCandidates = collection == Collection::Static ? staticCandidates : candidates;
-                outCandidates.push_back({ placement, entity, parent, index, flags, distanceSquared, bounds, 0.f, surface, requiresPose, animatedHandle });
+                auto& candidate = outCandidates.emplace_back(Candidate{placement, entity, parent, index, flags,
+                    distanceSquared, bounds, 0.f, surface, requiresPose});
+                candidate.nativeAlpha = alpha;
+                candidate.animatedHandle = animatedHandle;
                 if (flags & Protocol::InstanceFlags::Building)
                     ++stats.buildings;
                 else if (flags & Protocol::InstanceFlags::Vehicle)
@@ -6289,53 +6305,34 @@ namespace
             constexpr float nearDistanceSquared = 45.0f * 45.0f;
             constexpr uint64_t visibilityGraceMs = 2000;
             std::erase_if(staticCache.visibleUntil, [now](const auto& entry) { return entry.second <= now; });
-            for (auto& candidate : staticCandidates)
-            {
-                candidate.priorityDistanceSquared = candidate.distanceSquared;
-                if (candidate.distanceSquared <= nearDistanceSquared)
-                    continue;
-                const bool visible = candidate.bounds.Intersects(camera.frustum) || visibleInGlass(candidate.bounds) ||
-                    affectsLighting(candidate.bounds);
-                if (visible)
-                    staticCache.visibleUntil[candidate.entity] = now + visibilityGraceMs;
-                const float weight = visible ? 0.5f : staticCache.visibleUntil.contains(candidate.entity) ? 0.7f : 1.0f;
-                const float ahead = movingView && visible ? candidate.bounds.DistanceSquared(predicted) : candidate.distanceSquared;
-                candidate.priorityDistanceSquared = (std::max)(nearDistanceSquared,
-                    (std::min)(candidate.distanceSquared,ahead)*weight);
-            }
-            // Small, distant dummy props only. Buildings, parent LOD groups, dynamic
-            // casters and recently visible props stay eligible for secondary rays.
-            if (camera.adaptive && camera.frustum.count)
-                std::erase_if(staticCandidates, [&](const Candidate& c)
-                {
-                    if (c.parent || !(c.flags & Protocol::InstanceFlags::Object) || c.distanceSquared < 80.f * 80.f ||
-                        staticCache.visibleUntil.contains(c.entity)) return false;
-                    float diagonal = 0;
-                    for (int k = 0; k < 3; ++k)
-                    {
-                        const float size = c.bounds.max[k] - c.bounds.min[k];
-                        diagonal += size * size;
-                    }
-                    return diagonal < 1.f;
-                });
-            // Sort a compact key instead of moving a transform and bounds on every swap.
+            // Filter while collecting compact sort keys. Keep the visibility
+            // decision with the candidate for both sides of an LOD group.
             struct Ranked { float priority, distance; const Candidate* candidate; };
             static std::vector<Ranked> ranked;
             ranked.clear();
             ranked.reserve(staticCandidates.size());
-            for (const auto& c : staticCandidates)
+            for (auto& c : staticCandidates)
             {
-                float prio = c.priorityDistanceSquared;
+                float prio = c.distanceSquared;
+                const bool distant = c.distanceSquared > nearDistanceSquared;
+                const bool visible = distant && (c.bounds.Intersects(camera.frustum) ||
+                    visibleInGlass(c.bounds) || affectsLighting(c.bounds));
+                if (visible) staticCache.visibleUntil[c.entity] = now + visibilityGraceMs;
+                c.recentlyVisible = visible || staticCache.visibleUntil.contains(c.entity);
+                if (distant)
+                {
+                    // Retain parent groups, casters and recently visible props for secondary rays.
+                    if (camera.adaptive && camera.frustum.count && !c.parent && !c.recentlyVisible &&
+                        (c.flags & Protocol::InstanceFlags::Object) && c.distanceSquared >= 80.f * 80.f &&
+                        c.bounds.DiagonalSquared() < 1.f) continue;
+                    const float weight = visible ? 0.5f : c.recentlyVisible ? 0.7f : 1.0f;
+                    const float ahead = movingView && visible ? c.bounds.DistanceSquared(predicted) : c.distanceSquared;
+                    prio = (std::max)(nearDistanceSquared, (std::min)(c.distanceSquared,ahead)*weight);
+                }
                 // Keep distant LOD/SLOD city skyline buildings ahead of behind-camera props when near MaxInstances.
                 if (extendedRange && !c.parent && (c.flags & Protocol::InstanceFlags::Building) &&
-                    c.distanceSquared > 220.f * 220.f)
-                {
-                    const float sx = c.bounds.max[0] - c.bounds.min[0];
-                    const float sy = c.bounds.max[1] - c.bounds.min[1];
-                    const float sz = c.bounds.max[2] - c.bounds.min[2];
-                    if (sx * sx + sy * sy + sz * sz > 400.f)
-                        prio *= 0.08f;
-                }
+                    c.distanceSquared > 220.f * 220.f && c.bounds.DiagonalSquared() > 400.f)
+                    prio *= 0.08f;
                 ranked.push_back({prio, c.distanceSquared, &c});
             }
             std::sort(ranked.begin(), ranked.end(), [](const Ranked& a, const Ranked& b)
@@ -6381,9 +6378,8 @@ namespace
                     selected.group = &g;
                     g.keepDetail |= !(candidate.flags & Protocol::InstanceFlags::Building);
                     g.nearest = (std::min)(g.nearest, candidate.distanceSquared);
-                    g.protectedDetail |= staticCache.visibleUntil.contains(candidate.entity);
-                    const auto alpha = game ? Read<uint8_t>(candidate.entity + 0x63) : uint8_t(255);
-                    g.nativeAlpha = (std::max)(g.nativeAlpha, alpha);
+                    g.protectedDetail |= candidate.recentlyVisible;
+                    g.nativeAlpha = (std::max)(g.nativeAlpha, candidate.nativeAlpha);
                 }
             }
             for (auto& item : selections)
@@ -6400,7 +6396,7 @@ namespace
                     // Preserve native fades, reflected geometry, casters and
                     // recently visible groups. Only shift the fallback LOD band.
                     const float pressure = camera.frustum.count && !g.protectedDetail &&
-                        !staticCache.visibleUntil.contains(candidate.entity) ? camera.lodPressure : 0.f;
+                        !candidate.recentlyVisible ? camera.lodPressure : 0.f;
                     const float radiusHD = std::sqrt(DetailedBuildingRadiusSquared) - 16.f*pressure;
                     const bool native = g.nativeAlpha > 0 && g.nativeAlpha < 239;
                     const int detail = native ? g.nativeAlpha :
@@ -6448,7 +6444,7 @@ namespace
             phase.emplace(emitId);
             auto world = std::make_shared<std::vector<Instance>>();
             const size_t previousSize = staticCache.instances ? staticCache.instances->size() : 0;
-            world->reserve((std::min)(Protocol::MaxInstances,(std::max)(previousSize,staticCandidates.size()*2)));
+            world->reserve((std::min)(Protocol::MaxInstances,(std::max)(previousSize,ranked.size()*2)));
             staticCache.windowRows.clear();
             staticCache.movingParts.clear();
             staticCache.signTracks.clear();
