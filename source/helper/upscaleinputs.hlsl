@@ -240,8 +240,7 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     const float2 prior = previousLighting[int2(oldRaster)];
     if (min(now.x,prior.x) >= -0.06 || abs(now.x - prior.x) <= ShadowMinEvidence) return mv;
 
-    // Reject disocclusions, moving geometry, dilated silhouettes and
-    // reflections that already have a different motion estimate.
+    // Reject disocclusions and motion inconsistent with a static receiver.
     // Project the direction once. The receiver adds the translation
     // column scaled by its reciprocal view depth.
     const float3 ray = mul(previousXYW,float4(centre,0.0,1.0));
@@ -251,11 +250,6 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     const float limit = 0.04 * now.y;
     if (!FollowsCameraProjection(drift.x,drift.y,camera.z) ||
         !(abs(prior.y * camera.z - now.y) <= limit)) return mv;
-#ifndef STORE_SHADOW_INPUTS
-    if (any(velocity[p] != mv)) return mv;
-#endif
-    [branch] if (features & InputTransparency)
-        if (InputAlpha(p) >= 0.1) return mv;
 
     // Zero reciprocal depth removes eye translation while retaining
     // rotation and lens changes. A chase camera and its subject can share
@@ -266,7 +260,15 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     const float pixelsSq = dot(shift,shift);
     if (!(pixelsSq >= 2.25 && pixelsSq <= 4096.0) || !MotionVisible(tracked.x,tracked.y,motionWindow)) return mv;
     const float2 trackRaster = tracked * previousScale + previousRasterOffset;
-    if (!InsideRaster(trackRaster.x,trackRaster.y,previousSize.x,previousSize.y)) return mv;
+    [branch] if (!InsideRaster(trackRaster.x,trackRaster.y,previousSize.x,previousSize.y)) return mv;
+
+    // Only check the host textures for a usable shift. Keep dilated
+    // silhouettes, reflected motion and transparent pixels unchanged.
+#ifndef STORE_SHADOW_INPUTS
+    if (any(velocity[p] != mv)) return mv;
+#endif
+    [branch] if (features & InputTransparency)
+        if (InputAlpha(p) >= 0.1) return mv;
     const float2 match = previousLighting[int2(trackRaster)];
     [branch] if (!(abs(match.y * ray.z - now.y) <= limit) || !ShadowMatchPossible(now.x,prior.x,match.x)) return mv;
     const int2 tap = p + int2(round(shift * min(1.0,3.0 * rsqrt(pixelsSq))));
