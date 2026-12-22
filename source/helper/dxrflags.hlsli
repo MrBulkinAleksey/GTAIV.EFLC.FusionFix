@@ -382,23 +382,37 @@ DXR_SHARED bool RankedLampVisible(float score)
     return score > 0.002f;
 }
 
-// Keep the current, unoccluded lamp power separate from its sampling
-// weight. History proposals include a normalization and a sample count.
+// One full contribution or two half contributions. Keep these independent
+// of the reservoir weight so visibility can mask each aperture separately.
+struct FogApertureWeights
+{
+    float first, second;
+};
+
+DXR_SHARED FogApertureWeights FogWeights(float first, float second, bool split)
+{
+    FogApertureWeights weights;
+    weights.first = split ? 0.5f * first : first;
+    weights.second = split ? 0.5f * second : 0.f;
+    return weights;
+}
+
 struct FogReservoir
 {
     DXR_UINT id;
-    float power;
+    FogApertureWeights apertures;
     float sum;
     DXR_UINT samples;
 };
 
-DXR_SHARED FogReservoir OfferFogLight(FogReservoir r, DXR_UINT candidate, float power, float weight, float draw)
+DXR_SHARED FogReservoir OfferFogLight(FogReservoir r, DXR_UINT candidate, FogApertureWeights apertures,
+    float weight, float draw)
 {
     r.sum += weight;
     if (draw * r.sum < weight)
     {
         r.id = candidate;
-        r.power = power;
+        r.apertures = apertures;
     }
     return r;
 }

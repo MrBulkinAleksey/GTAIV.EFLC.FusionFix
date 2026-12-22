@@ -42,7 +42,7 @@ LightIterator BeginFogLights(float3 p, out uint fogSlice)
     return CoarseLights(it);
 }
 
-float3 FogAperturePower(LocalLight lamp, float3 delta)
+float FogApertureAttenuation(LocalLight lamp, float3 delta)
 {
     float d2 = dot(delta,delta);
     float distanceSq = d2 * lamp.inverseRadius * lamp.inverseRadius;
@@ -58,7 +58,7 @@ float3 FogAperturePower(LocalLight lamp, float3 delta)
         float weight = saturate(1.0 - distanceSq / max(radius*radius,1e-6));
         power *= 1.0 + gain * weight * weight;
     }
-    return lamp.color * power;
+    return power;
 }
 
 float3 FogLamp(float3 p, inout uint hint, bool volume)
@@ -74,7 +74,7 @@ float3 FogLamp(float3 p, inout uint hint, bool volume)
     {
         const LocalLight light = lights[i];
         if (light.flags & LightFlagFill) continue;
-        const float3 c = FogAperturePower(light,light.position-p);
+        const float3 c = light.color * FogApertureAttenuation(light,light.position-p);
         if (RadiancePeak(c) > strongest)
         {
             strongest = RadiancePeak(c);
@@ -250,13 +250,12 @@ float3 ApertureOffset(LocalLight lamp)
 struct FogApertures
 {
     float3 delta, other;
-    float3 firstPower, secondPower;
     bool split;
 };
 
-float3 FogLampPower(LocalLight lamp, float3 p, out FogApertures pair)
+FogApertures LocateFogApertures(LocalLight lamp, float3 p)
 {
-    pair = (FogApertures)0;
+    FogApertures pair = (FogApertures)0;
     pair.delta = lamp.position - p;
     // A native vehicle projection can stand for both headlamps. Resolve
     // the nearer aperture before the cone test and visibility query.
@@ -265,12 +264,22 @@ float3 FogLampPower(LocalLight lamp, float3 p, out FogApertures pair)
         const float3 right = ApertureOffset(lamp);
         pair.delta += dot(pair.delta,right) > 0.0 ? -right : right;
         pair.split = !(qualityFlags & DisablePairedSpotlights) && budgetPressure < 0.6;
+        if (pair.split) pair.other = 2.0*(lamp.position-p)-pair.delta;
     }
-    pair.firstPower = FogAperturePower(lamp,pair.delta);
-    if (!pair.split) return pair.firstPower;
-    pair.other = 2.0*(lamp.position-p)-pair.delta;
-    pair.secondPower = FogAperturePower(lamp,pair.other);
-    return 0.5*(pair.firstPower + pair.secondPower);
+    return pair;
+}
+
+FogApertureWeights EvaluateFogApertures(LocalLight lamp, FogApertures pair)
+{
+    float first = FogApertureAttenuation(lamp,pair.delta);
+    float second = 0.0;
+    [branch] if (pair.split) second = FogApertureAttenuation(lamp,pair.other);
+    return FogWeights(first,second,pair.split);
+}
+
+float3 FogLampPower(float3 color, FogApertureWeights apertures)
+{
+    return color * apertures.first + color * apertures.second;
 }
 
 void MergeFogLight(inout FogReservoir r, uint2 old, uint id, float3 p, float fresh, inout uint seed)
@@ -281,19 +290,17 @@ void MergeFogLight(inout FogReservoir r, uint2 old, uint id, float3 p, float fre
     if (uint(lamp.pad.y) != (old.x >> 16u) || (lamp.flags & (LightFlagEmergency | LightFlagFill))) return;
     // Both history taps are evaluated at p. The selected lamp already
     // passed the same cone, range and split-aperture tests here.
-    float power = r.power;
+    FogApertureWeights apertures = r.apertures;
     [branch] if (id != r.id)
-    {
-        FogApertures pair;
-        power = RadiancePeak(FogLampPower(lamp,p,pair));
-    }
+        apertures = EvaluateFogApertures(lamp,LocateFogApertures(lamp,p));
+    float power = RadiancePeak(FogLampPower(lamp.color,apertures));
     // Apply the fresh cutoff at the destination before a previous cell's
     // normalization can amplify a lamp outside the current proposal set.
     if (!RankedLampVisible(power)) return;
     float weight = power * f16tof32(old.y);
     if (weight <= 0.0 || !isfinite(weight)) return;
     CountEvent(49);
-    r = OfferFogLight(r,id,power,min(weight,2.0*fresh)*float(count),Random(seed));
+    r = OfferFogLight(r,id,apertures,min(weight,2.0*fresh)*float(count),Random(seed));
     r.samples += count;
 }
 
@@ -336,15 +343,16 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
     {
         LocalLight lamp = lights[i];
         if (lamp.flags & LightFlagFill) continue;
-        FogApertures pair;
-        float3 c = FogLampPower(lamp,p,pair);
+        FogApertures pair = LocateFogApertures(lamp,p);
+        FogApertureWeights apertures = EvaluateFogApertures(lamp,pair);
+        float3 c = FogLampPower(lamp.color,apertures);
         float power = RadiancePeak(c);
         if (!RankedLampVisible(power)) continue;
         if (lamp.flags & LightFlagEmergency)
         {
             if (power > RadiancePeak(flash)) { flash = c; flashDelta = pair.delta; }
         }
-        else r = OfferFogLight(r,i,power,power,Random(seed));
+        else r = OfferFogLight(r,i,apertures,power,Random(seed));
     }
     float3 result = 0.0;
     if (r.sum > 0.0)
@@ -381,16 +389,18 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
             }
         }
         LocalLight lamp = lights[r.id];
-        FogApertures pair;
-        float3 c = FogLampPower(lamp,p,pair);
-        float w = min(65504.0,r.sum / (float(r.samples) * max(1e-6,r.power)));
+        // The reservoir keeps both cone evaluations at this point. Only
+        // the aperture positions are needed again for visibility.
+        FogApertures pair = LocateFogApertures(lamp,p);
+        float3 c = FogLampPower(lamp.color,r.apertures);
+        float w = min(65504.0,r.sum / (float(r.samples) * max(1e-6,RadiancePeak(c))));
         float3 direction = pair.delta;
         if (pair.split)
         {
             // Visibility belongs to each aperture. The reservoir still
             // proposes the pair once, with its combined unoccluded power.
-            float3 a = pair.firstPower;
-            float3 b = pair.secondPower;
+            float3 a = lamp.color * r.apertures.first;
+            float3 b = lamp.color * r.apertures.second;
             if (any(a > 0.0) && !FogLampVisible(p,pair.delta,hint)) a = 0.0;
             uint secondHint = hint;
             if (any(b > 0.0) && !FogLampVisible(p,pair.other,secondHint)) b = 0.0;
@@ -399,9 +409,10 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
                 // Both the camera and reflected volume must see the direction
                 // of the surviving headlamp when a post hides its partner.
                 float3 source = pair.delta * RadiancePeak(a) + pair.other * RadiancePeak(b);
-                if (dot(source,source) > 1e-8) direction = source;
+                // Each aperture now includes its half weight before squaring.
+                if (dot(source,source) > 2.5e-9) direction = source;
             }
-            result = LimitRadiance((a+b)*(0.5*w),8.0);
+            result = LimitRadiance((a+b)*w,8.0);
         }
         else if (FogLampVisible(p,pair.delta,hint)) result = LimitRadiance(c*w,8.0);
         uint2 oct = uint2(round(saturate(PackOctNormal(direction)*0.5+0.5)*255.0));

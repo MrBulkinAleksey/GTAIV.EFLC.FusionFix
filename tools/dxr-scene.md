@@ -586,6 +586,8 @@ Check overlapping headlights and a flashing emergency vehicle passing a coloured
 
 Set `RayTracedVolumeLightBoost = 0` and compare the same view in clear weather and rain. Check that the submitted `FogLightDensity` stays zero. When aerial extinction covers the full scene density, `FogDensity` should stay zero as well. Restore the boost to 2 and check that beams can return without adding background extinction.
 
+Hold a vehicle with paired headlights still in mist, then move behind a post that blocks one headlamp. Check that the surviving beam retains its own direction and half contribution when the same lamp wins the temporal and spatial samples. Compare the direct and reflected volume and repeat with a single streetlamp.
+
 With a traffic light in mist, watch a red-to-green transition directly and in a reflection. The old colour should disappear even when both lamps have the same peak intensity. Move past another steady light to change its rank and check for flicker. Repeat near an illuminated sign after the last vehicle leaves.
 
 With temporal upscaling enabled, hold the camera still at a sharp sun shaft. Check that the beam stays aligned with its occluder across the jitter sequence and a render scale change. Compare the hardware and manual volume filters with bit 32768 of `RayTracingPerfDisable`.
