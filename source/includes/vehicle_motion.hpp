@@ -40,15 +40,20 @@ namespace GtaIV
 
     public:
         template<class Compare>
-        bool Changed(int32_t now, int32_t prior, Compare compare)
+        bool NeedsReplay(int32_t now, int32_t prior, bool available, bool& partialMotion, Compare compare)
         {
+            // Without vertex texture replay, a changed palette leaves only
+            // rigid motion. Once coverage is partial, no more comparisons
+            // are needed unless we can actually replay a pose.
+            if (!available && partialMotion) return false;
             if (current != now || previous != prior)
             {
                 changed = compare();
                 current = now;
                 previous = prior;
             }
-            return changed;
+            if (changed && !available) partialMotion = true;
+            return changed && available;
         }
     };
 

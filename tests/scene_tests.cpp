@@ -144,18 +144,36 @@ TEST(object_motion_reuses_only_the_same_palette_pair_within_one_capture)
 {
     GtaIV::MotionPoseComparison poses;
     int calls = 0;
-    bool moved = true;
+    bool moved = true, partial = false;
     auto compare = [&] { ++calls; return moved; };
-    CHECK(poses.Changed(0, 0, compare));
-    CHECK(poses.Changed(0, 0, compare) && calls == 1);
+    CHECK(poses.NeedsReplay(0, 0, true, partial, compare));
+    CHECK(poses.NeedsReplay(0, 0, true, partial, compare) && calls == 1);
     moved = false;
-    CHECK(!poses.Changed(0, 576, compare));
-    CHECK(!poses.Changed(0, 576, compare) && calls == 2);
+    CHECK(!poses.NeedsReplay(0, 576, true, partial, compare));
+    CHECK(!poses.NeedsReplay(0, 576, true, partial, compare) && calls == 2);
     moved = true;
-    CHECK(poses.Changed(576, 576, compare) && calls == 3);
+    CHECK(poses.NeedsReplay(576, 576, true, partial, compare) && calls == 3);
     poses = {};
     moved = false;
-    CHECK(!poses.Changed(576, 576, compare) && calls == 4);
+    CHECK(!poses.NeedsReplay(576, 576, true, partial, compare) && calls == 4);
+    CHECK(!partial);
+}
+
+TEST(object_motion_marks_unreplayed_animation_partial_only_when_the_palette_changes)
+{
+    GtaIV::MotionPoseComparison poses;
+    bool partial = false;
+    int calls = 0;
+    auto compare = [&] { return ++calls > 1; };
+    CHECK(!poses.NeedsReplay(0, 0, false, partial, compare));
+    CHECK(!partial && calls == 1);
+    CHECK(!poses.NeedsReplay(576, 0, false, partial, compare));
+    CHECK(partial && calls == 2);
+    CHECK(!poses.NeedsReplay(1152, 0, false, partial, compare));
+    CHECK(partial && calls == 2);
+    // A previous failure must not suppress a supported replay.
+    CHECK(poses.NeedsReplay(1152, 0, true, partial, compare));
+    CHECK(partial && calls == 3);
 }
 
 TEST(object_motion_matches_the_addressed_positions_and_topology)

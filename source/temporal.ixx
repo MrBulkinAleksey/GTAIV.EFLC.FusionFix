@@ -1040,8 +1040,11 @@ public:
                 if (elements[i].Usage == D3DDECLUSAGE_BLENDINDICES)
                     info.Skinned = true;
             }
+            return DeclCache.emplace(decl, info).first->second;
         }
-        return DeclCache.emplace(decl, info).first->second;
+        // A transient query failure invalidates this capture only.
+        static const DeclInfo missing{};
+        return missing;
     }
 
     // Where a draw stands, to tell draws of one mesh apart: skinned, its first bone's offset from the entity (a car's
@@ -1164,13 +1167,13 @@ public:
         // What every draw is recorded with: most entities stand still, and the rest of the state is taken only for
         // the draws that moved
         IDirect3DVertexDeclaration9* decl = nullptr;
-        if (device->GetVertexDeclaration(&decl) != S_OK || !decl)
-            return;
         IDirect3DIndexBuffer9* indices = nullptr;
-        device->GetIndices(&indices);
-        if (!indices)
+        if (device->GetVertexDeclaration(&decl) != S_OK || !decl ||
+            FAILED(device->GetIndices(&indices)) || !indices)
         {
-            decl->Release();
+            if (bCapturing) PartialMotion = true;
+            SAFE_RELEASE(decl);
+            SAFE_RELEASE(indices);
             return;
         }
         IDirect3DVertexBuffer9* positionBuffer = nullptr;
@@ -1178,7 +1181,7 @@ public:
         const auto& declInfo = GetDeclInfo(decl);
         const UINT slot = declInfo.PositionStream;
         DrawRecord draw;
-        if (!declInfo.Streams || declInfo.Streams > MaxStreams ||
+        if (!declInfo.Streams || declInfo.Streams > MaxStreams || declInfo.PositionType == D3DDECLTYPE_UNUSED ||
             FAILED(device->GetStreamSource(slot, &positionBuffer, &positionOffset, &positionStride)) || !positionBuffer ||
             FAILED(device->GetVertexShaderConstantF(0, draw.World, 4)) ||
             (declInfo.Skinned && !ReadBonePalette(device, draw.Bones)) ||
@@ -1210,12 +1213,12 @@ public:
         }
 
         const bool worldMoved = previous && std::memcmp(previous->World, draw.World, sizeof(draw.World)) != 0;
-        const float* prior = previous && declInfo.Skinned && bSkinnedMotionVectors && bVertexTextureSupported
-            ? PreviousBones(*previous) : nullptr;
-        const bool poseMoved = prior && PoseComparison.Changed(draw.Bones, previous->Bones, [&]
-        {
-            return std::memcmp(prior, &BonesCurrent[draw.Bones], BoneFloats * sizeof(float)) != 0;
-        });
+        const float* prior = previous && declInfo.Skinned ? PreviousBones(*previous) : nullptr;
+        const bool poseMoved = prior && PoseComparison.NeedsReplay(draw.Bones, previous->Bones,
+            bSkinnedMotionVectors && bVertexTextureSupported, PartialMotion, [&]
+            {
+                return std::memcmp(prior, &BonesCurrent[draw.Bones], BoneFloats * sizeof(float)) != 0;
+            });
         const bool wheelMoved = previous && draw.Wheel >= 0 && WheelsCurrent[draw.Wheel].Changed(WheelsPrevious[previous->Wheel]);
         const bool moved = worldMoved || poseMoved || wheelMoved;
         if (!moved && !shadow)
