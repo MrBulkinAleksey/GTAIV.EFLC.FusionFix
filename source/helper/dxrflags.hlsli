@@ -896,6 +896,13 @@ DXR_SHARED DXR_UINT LightingLumaBits(DXR_UINT word)
     return word & 0x7fff0000u;
 }
 
+// Start with the projected nearest tap, then flip X, Y and both axes.
+// The first iteration can reuse the nearest sample across the whole wave.
+DXR_SHARED int LightingHistoryCorner(int i, int nearestX, int nearestY)
+{
+    return i ^ (nearestX | (nearestY << 1));
+}
+
 DXR_SHARED DXR_UINT ReceiverIdentity(DXR_UINT instanceId, DXR_UINT diffuseSlot, bool emissive)
 {
     return (instanceId & 32767u) | (emissive ? EmissiveReceiverBit : 0u) | (diffuseSlot << 16u);

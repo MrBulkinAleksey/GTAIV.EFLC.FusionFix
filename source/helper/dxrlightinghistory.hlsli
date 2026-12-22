@@ -186,6 +186,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     const float2 coord = reprojection.grid;
     float secondMoment = 0.0;
     const int2 base = int2(floor(coord));
+    const int2 nearestCorner = tap - base;
     const float2 f = frac(coord);
     float4 sum = 0.0;
     float4 priorOcclusion = 0.0;
@@ -197,13 +198,16 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
-        const int2 corner = int2(i & 1, i >> 1);
+        // Keep the weights in their original grid coordinates. Only
+        // permute the visits, including in the comparison path.
+        const int index = LightingHistoryCorner(i,nearestCorner.x,nearestCorner.y);
+        const int2 corner = int2(index & 1, index >> 1);
         const int2 at = base + corner;
         if (any(at < 0) || any(at * 2 >= int2(renderSize))) continue;
         const float2 w = lerp(1.0 - f, f, float2(corner));
         const float footprint = w.x * w.y;
         if (reuseTaps && footprint == 0.0) continue;
-        const bool sameTap = reuseTaps && all(at == tap);
+        const bool sameTap = reuseTaps && i == 0;
         float alignment = nearest.x;
         float stability = stable;
         [branch] if (!sameTap)

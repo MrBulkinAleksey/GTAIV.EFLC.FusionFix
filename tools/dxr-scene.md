@@ -856,7 +856,7 @@ Use normal gameplay rendering. Keep the camera, resolution, graphics settings, t
 | 16777216 | Reuse of emitter sampling data and partial triangle uploads | Compare full uploads with copies through the highest referenced triangle. Move from many signs to one, then none, and back across all frame slots. Check both fog and surface emission. |
 | 33554432 | Skip diffuse proposal weights on emitter misses | Surface time near illuminated signs and on open streets |
 | 67108864 | Skip initial clears of valid lighting cells and unused payloads of empty cells, including resolved GI history | Compare surface and resolve times on nearby geometry and open sky. Pan from a bright sign to the sky and back. Check for stale lighting and occlusion with GI on and off, including the direct resolve path. A dark receiver still replaces its previous lighting with zero. |
-| 134217728 | Reuse matching lighting history taps and skip zero weights | Surface time with motion and at rest |
+| 134217728 | Reuse matching lighting history taps and skip zero weights | Compare shading and history time with motion and at rest. Both paths gather the nearest corner first. Check a diagonal pan across half-cell boundaries and the last row and column at odd resolutions. |
 | 268435456 | Static row, slot and visibility reuse across full packets | Static visibility rebuilds and hits with bits 1 and 1048576 clear |
 | 536870912 | Reuse of transformed emitter triangles | DXR emitter geometry rebuilds and full packets reused |
 | 1073741824 | In-packet texture slot reuse | Game DXR.Publish time and texture slot hits in RayTracing.Transfers |

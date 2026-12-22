@@ -2353,6 +2353,34 @@ TEST(lighting_history_matches_rotating_pixel_centres_and_odd_edges)
         }
 }
 
+TEST(lighting_history_visits_the_nearest_tap_first_without_changing_the_bilinear_footprint)
+{
+    using DxrReflections::LightingCoordinate;
+    using DxrReflections::LightingHistoryCorner;
+    for (unsigned extent : {1u,2u,3u,4u,533u,800u,1281u})
+        for (unsigned phase : {0u,1u})
+            for (float position : {0.f,0.5f,1.f,1.5f,1.75f,2.25f,extent-1.25f,extent-0.25f})
+                for (float fy : {0.f,0.25f,0.5f,0.75f})
+                {
+                    const float x = LightingCoordinate((std::max)(0.f,position),extent,phase);
+                    const int base = int(x);
+                    const int nearest = int(x+0.5f) - base;
+                    const float fx = x - base;
+                    unsigned visited = 0;
+                    float total = 0.f;
+                    for (int i = 0; i < 4; ++i)
+                    {
+                        const int index = LightingHistoryCorner(i,nearest,int(fy+0.5f));
+                        const int u = index & 1, v = index >> 1;
+                        if (!i) CHECK(base+u == int(x+0.5f) && v == int(fy+0.5f));
+                        visited |= 1u << index;
+                        if ((base+u)*2 < int(extent))
+                            total += (u ? fx : 1.f-fx) * (v ? fy : 1.f-fy);
+                    }
+                    CHECK(visited == 15u && total == 1.f);
+                }
+}
+
 TEST(upscale_lighting_reprojects_depth_and_pixels_across_camera_and_clip_changes)
 {
     using namespace UpscaleInput;
