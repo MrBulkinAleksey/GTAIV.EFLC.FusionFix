@@ -6061,7 +6061,17 @@ namespace
         static std::unordered_map<uint32_t, ModelBatch> batches;
         constexpr uint32_t buildingKey = 1u << 24;
         const bool stageLod = stageEnabled && includeBuildings;
-        std::unordered_map<uint32_t, MeshList> byModel;
+        // A key resolves once per collection. Batch eviction runs before
+        // resolution and later insertions preserve references across rehash.
+        // Keep consumed warmups and uncached drawables in the frame itself.
+        struct FrameMeshes
+        {
+            MeshList owned;
+            const MeshList* cached = nullptr;
+
+            const MeshList& Get() const { return cached ? *cached : owned; }
+        };
+        std::unordered_map<uint32_t, FrameMeshes> byModel;
         if (refreshStatic)
         {
             if (staged) byModel.reserve(staticCache.lodWarmup.models.size());
@@ -6111,6 +6121,7 @@ namespace
             auto [entry, added] = byModel.try_emplace(key);
             if (added)
             {
+                auto& meshes = entry->second.owned;
                 const auto drawable = ReadDrawable(modelIndex);
                 if (!drawable) ++stats.unloaded;
                 const auto info = models[modelIndex].info;
@@ -6129,27 +6140,30 @@ namespace
                     {
                         if (building && refreshStatic)
                         {
-                            entry->second = std::move(saved->second.meshes);
+                            meshes = std::move(saved->second.meshes);
                             batches.erase(saved);
                         }
-                        else entry->second = saved->second.meshes;
-                        stats.meshes[size_t(MeshStatus::Ready)] += uint32_t(entry->second.size());
-                        return entry->second;
+                        else entry->second.cached = &saved->second.meshes;
+                        stats.meshes[size_t(MeshStatus::Ready)] += uint32_t(entry->second.Get().size());
+                        return entry->second.Get();
                     }
                     batches.erase(key);
                 }
                 const auto before = stats.meshes;
-                entry->second = ReadMeshes(drawable, modelIndex, now, stats, allowSkinned, selection, false, nullptr, animated, distantVehicle, object);
-                if (distantVehicle && !hasWorldGeometry(entry->second))
-                    entry->second = ReadMeshes(drawable, modelIndex, now, stats, true, selection);
+                meshes = ReadMeshes(drawable, modelIndex, now, stats, allowSkinned, selection, false, nullptr, animated, distantVehicle, object);
+                bool missingRoot = selection == DrawableMeshes::Storefronts ? meshes.empty() : !hasWorldGeometry(meshes);
+                if (distantVehicle && missingRoot)
+                {
+                    meshes = ReadMeshes(drawable, modelIndex, now, stats, true, selection);
+                    missingRoot = !hasWorldGeometry(meshes);
+                }
                 // Breakable fragment props (CDummyObject/CObject) often have an empty root drawable at frag+0xB4
                 // and store the undamaged component drawables at fragTypeChild +0x90.
-                const bool missingRoot = selection == DrawableMeshes::Storefronts ? entry->second.empty() : !hasWorldGeometry(entry->second);
                 const bool traffic = selection == DrawableMeshes::WorldAndStorefronts && info &&
                     Read<uint8_t>(info + 0x43) == 3;
                 const auto signalLens = [](const auto& mesh) { return mesh->IsSignal(); };
                 // A pole in the root does not imply the separate head drawables are present.
-                if (missingRoot || (traffic && !std::ranges::any_of(entry->second, signalLens)))
+                if (missingRoot || (traffic && !std::ranges::any_of(meshes, signalLens)))
                 {
                     if (info)
                     {
@@ -6184,20 +6198,23 @@ namespace
                                     if (!missingRoot && (!haveBindTransform || !std::ranges::any_of(part, signalLens)))
                                         continue;
                                     for (auto& m : part)
-                                        entry->second.push_back(std::move(m));
+                                        meshes.push_back(std::move(m));
                                 }
                             }
                         }
                     }
                 }
-                if (cacheable && !(building && refreshStatic) && !entry->second.empty() && !stats.incompleteModels.test(modelIndex) &&
+                if (cacheable && !(building && refreshStatic) && !meshes.empty() && !stats.incompleteModels.test(modelIndex) &&
                     before[size_t(MeshStatus::Buffers)] == stats.meshes[size_t(MeshStatus::Buffers)] &&
                     before[size_t(MeshStatus::Invalid)] == stats.meshes[size_t(MeshStatus::Invalid)])
-                    batches.emplace(key,ModelBatch{identity,building ? staticCache.lastRefresh + Scan::RefreshMs + 60 :
+                {
+                    const auto saved = batches.emplace(key,ModelBatch{identity,building ? staticCache.lastRefresh + Scan::RefreshMs + 60 :
                         now + 48u + (modelIndex*17u % 48u),
-                        entry->second,additiveModels.contains(modelIndex)});
+                        std::move(meshes),additiveModels.contains(modelIndex)});
+                    entry->second.cached = &saved.first->second.meshes;
+                }
             }
-            return entry->second;
+            return entry->second.Get();
         };
 
         if (refreshStatic)
