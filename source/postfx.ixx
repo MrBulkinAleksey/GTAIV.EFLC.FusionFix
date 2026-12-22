@@ -108,6 +108,7 @@ private:
         R.environmentFrame = 0;
         ReleaseHalfCloudMaps();
         ReleaseRayCloudMap();
+        R.carCloudFrame = 0;
         R.carCloudSize = R.carCloudReuses = R.carCloudMarches = 0;
         ReleaseTarget(R.CloudSkyRefTex, R.CloudSkyRefSurf);
         R.nCloudSkyRefFrame = 0;

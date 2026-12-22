@@ -178,6 +178,9 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
     ProfilerScope timedAll(pDevice, reflection ? kProfCloudReflection : -1);
     ProfilerScope timed(pDevice, reflection ? reflectionSection : kProfClouds);
     auto& R = PostFxResources;
+    // DrawSkyReflection has replaced the old map, even if this cloud
+    // pass fails. A skipped half-rate update never enters this function.
+    if (reflection && reflectionSection == kProfCloudReflectionMap) R.carCloudFrame = 0;
     auto status = [&](const char* why) { (reflection ? R.szCloudsReflectionStatus : R.szCloudsStatus) = why; };
     auto& clouds = R.screenClouds;
     const bool enabled = R.VolumetricCloudsEnabled();
@@ -332,6 +335,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             DrawFixedSamplerPass<4>(pDevice, effect, handles.techRayCloudComposite, inputs, quad))
         {
             ++R.carCloudReuses;
+            R.carCloudFrame = FrameHistory::Frame();
             status("reused DXR hemisphere");
             SAFE_RELEASE(sceneSurface);
             return;
@@ -898,6 +902,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
                 if (paraboloid)
                 {
                     ++R.carCloudMarches;
+                    R.carCloudFrame = FrameHistory::Frame();
                     R.carCloudSize = halfTarget->width;
                 }
             }
@@ -909,6 +914,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         if (paraboloid)
         {
             ++R.carCloudMarches;
+            R.carCloudFrame = FrameHistory::Frame();
             R.carCloudSize = UINT(width);
         }
     }

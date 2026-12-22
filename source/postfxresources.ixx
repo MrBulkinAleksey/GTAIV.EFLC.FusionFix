@@ -390,7 +390,7 @@ public:
         D3DXHANDLE techSkinLight, techSkinScatter, techSkinScatterFinal, techSkinDebug;
         D3DXHANDLE techGIContactDenoise, techGIContactTemporal, techGIContactUpsample, ContactInTex2D, ContactHistTex2D, fContactBlend;
         D3DXHANDLE rayFrameStamp, WetMaskTex2D, wetReflectionScale;
-        D3DXHANDLE RayCloudTex2D, fRayCloudBrightness, vec2RayCloudOffset, fineReflections;
+        D3DXHANDLE RayCloudTex2D, vec2RayCloudBrightness, vec2RayCloudOffset, fineReflections;
         D3DXHANDLE RayReflectionsTex2D, fUseRayReflections, vec2RayReflectionInvSize;
     } SSREffectHandles = {};
 
@@ -913,6 +913,7 @@ public:
     UINT CloudReflectionTarget[2] = {};
     UINT carCloudSize = 0; // Last completed exterior cloud march since the previous log, before any upscale.
     UINT carCloudReuses = 0, carCloudMarches = 0;
+    uint32_t carCloudFrame = 0; // Last successful cloud composite into the game's exterior map.
     HRESULT hrCloudsEffect = S_OK;
     IDirect3DTexture9* CloudNoiseTexture = nullptr;
     bool cloudNoiseDefaultPool = false;
@@ -1830,7 +1831,7 @@ public:
                 h.RayCloudTex2D = SSREffect->GetParameterByName(nullptr, "RayCloudTex2D");
                 h.fineReflections = SSREffect->GetParameterByName(nullptr, "fFineReflections");
                 h.vec2RayCloudOffset = SSREffect->GetParameterByName(nullptr, "vec2RayCloudOffset");
-                h.fRayCloudBrightness = SSREffect->GetParameterByName(nullptr, "fRayCloudBrightness");
+                h.vec2RayCloudBrightness = SSREffect->GetParameterByName(nullptr, "vec2RayCloudBrightness");
                 h.RayReflectionsTex2D = SSREffect->GetParameterByName(nullptr, "RayReflectionsTex2D");
                 h.fUseRayReflections = SSREffect->GetParameterByName(nullptr, "fUseRayReflections");
                 h.vec2RayReflectionInvSize = SSREffect->GetParameterByName(nullptr, "vec2RayReflectionInvSize");

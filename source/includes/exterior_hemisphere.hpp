@@ -47,6 +47,13 @@ namespace GtaIV
     // Share the same origin and axes between the cloud draw and the DXR capture.
     struct ExteriorHemisphere
     {
+        // The game can draw the exterior map after the scene and skip
+        // the next update at half rate. The same sky then serves two frames.
+        static constexpr bool HasVehicleClouds(unsigned frame, unsigned drawn, bool interior, bool materialIds)
+        {
+            return materialIds && !interior && drawn && frame - drawn <= 2u;
+        }
+
         float origin[3]{}, basis[4]{};
 
         // An odd integer reduction maps every destination centre to

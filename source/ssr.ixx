@@ -290,8 +290,8 @@ export void RenderScreenSpaceReflections()
     effect->SetFloat(h.fFallback, fillEnabled ? R.fSSRFallback : 0.0f);
     effect->SetFloat(h.fNeighbourFill, fillEnabled ? R.fSSRNeighbourFill : 0.0f);
     // Car bodies: SSR's colour in the units of the game's parabolic map, see fSSRVehicleUnits (last frame's c39.w).
-    const bool vehicleUnits = R.mMaterialIdRT && R.mMaterialIdRT->mD3DTexture;
-    effect->SetTexture(h.SkinIDTex2D, vehicleUnits ? R.mMaterialIdRT->mD3DTexture : nullptr);
+    auto* materialIds = R.mMaterialIdRT ? R.mMaterialIdRT->mD3DTexture : nullptr;
+    const bool vehicleUnits = SUCCEEDED(effect->SetTexture(h.SkinIDTex2D, materialIds)) && materialIds;
     effect->SetFloat(h.fVehicleScale, vehicleUnits ? R.VehicleReflectionScale() : 1.0f);
     // Debug view 3 has SSRTrace_PS write where its rays hit in place of the hit, and SSR_PS pass it on.
     const auto rayView = Upscaler::RayReflectionView.load();
@@ -336,7 +336,16 @@ export void RenderScreenSpaceReflections()
         const float offset[] = { 2.f * texel, texel };
         effect->SetFloatArray(h.vec2RayCloudOffset, offset, 2);
     }
-    effect->SetFloat(h.fRayCloudBrightness, rayClouds ? R.fVolumetricCloudsReflectionBrightness : 0.0f);
+    // The vehicle environment already includes these clouds. The SSR
+    // resolve must leave both colour and coverage of open sky untouched.
+    const bool carClouds = GtaIV::ExteriorHemisphere::HasVehicleClouds(
+        FrameHistory::Frame(), R.carCloudFrame, R.bInteriorScene, vehicleUnits);
+    const float brightness = rayClouds ? R.fVolumetricCloudsReflectionBrightness : 0.0f;
+    const float cloudBrightness[] = { brightness, carClouds ? 0.f : brightness };
+    effect->SetFloatArray(h.vec2RayCloudBrightness, cloudBrightness, 2);
+    if (rayClouds && SSRTrace::Active())
+        SSRTrace::Line("ssr clouds: scene %u, exterior %u, hemisphere %u, vehicle uses exterior %d",
+            FrameHistory::Frame(), R.carCloudFrame, R.nRayCloudFrame, int(carClouds));
     if (h.RayReflectionsTex2D)
         effect->SetTexture(h.RayReflectionsTex2D, rtOn ? R.RayWorldTexture() : nullptr);
     if (h.fUseRayReflections)

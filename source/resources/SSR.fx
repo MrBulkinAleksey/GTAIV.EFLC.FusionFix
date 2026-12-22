@@ -269,7 +269,7 @@ sampler2D RayCloudTex
     MagFilter = LINEAR;
     MipFilter = NONE;
 };
-uniform float fRayCloudBrightness;
+uniform float2 vec2RayCloudBrightness; // world, vehicle paint
 uniform float2 vec2RayCloudOffset;
 uniform float fFineReflections;
 
@@ -1438,7 +1438,7 @@ float4 SSRSpread_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 
 // Reprojects last frame's DXR reflection result (RayReflectionsTex: HDR rgb, linear view depth in .a)
 // with depth-aware 2x2 bilinear filtering and ring-search disocclusion fallback (ported from FEAR).
-float4 SampleRayReflections(float2 uv, float3 C, float gloss, float surfaceWeight)
+float4 SampleRayReflections(float2 uv, float3 C, float gloss, float surfaceWeight, float cloudBrightness)
 {
     float4 old = HistoryClip(C);
     if (old.w <= 0.01)
@@ -1528,7 +1528,7 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss, float surfaceWeigh
     // Only negative-depth taps saw open sky. Keep untraced pixels and the clear
     // fraction of each cloud transparent for the game's environment reflection.
     [branch]
-    if (fRayCloudBrightness > 0.0 && coveredWeight > hitWeight)
+    if (cloudBrightness > 0.0 && coveredWeight > hitWeight)
     {
         float3 dir = reflect(normalize(ViewToWorld(C)), GBufferNormalWorld(uv));
         float skyWeight = (coveredWeight - hitWeight) * saturate(dir.z * 5.0);
@@ -1553,7 +1553,7 @@ float4 SampleRayReflections(float2 uv, float3 C, float gloss, float surfaceWeigh
             // SSR_PS applies surfaceWeight, keeping RGB and opacity paired.
             skyWeight /= max(surfaceWeight, 1.0);
             // RGB already includes opacity. Alpha stores transmittance.
-            raySum += cloud.rgb * (skyWeight * fRayCloudBrightness);
+            raySum += cloud.rgb * (skyWeight * cloudBrightness);
             hitWeight += skyWeight * saturate(1.0 - cloud.a);
         }
     }
@@ -1586,6 +1586,16 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     if (wetReflectionScale.z > 0.0)
         mask = tex2Dlod(WetMaskTex, float4(uv, 0, 0)).rg;
 
+    // Share the material read with the vehicle radiance conversion. When
+    // paint already reflects the cloudy exterior map, keep the DXR sky
+    // transparent, including the clear fraction of translucent clouds.
+    bool vehicle = false;
+    [branch] if (fVehicleScale != 1.0 || vec2RayCloudBrightness.x != vec2RayCloudBrightness.y)
+    {
+        float id = floor(tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r * 255.0 + 0.5);
+        vehicle = frac(id * 0.125) == 0.25;
+    }
+
     // Match ReceiverMask in dxrflags.hlsli. Keep screen fill available
     // wherever the helper could not confirm a receiver.
     float4 dxr = 0.0;
@@ -1597,7 +1607,8 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         [branch]
         if (nearWeight > 0.0)
         {
-            dxr = SampleRayReflections(uv, C, gloss, surfaceWeight);
+            dxr = SampleRayReflections(uv, C, gloss, surfaceWeight,
+                vehicle ? vec2RayCloudBrightness.y : vec2RayCloudBrightness.x);
             dxr.a *= nearWeight;
         }
     }
@@ -1633,14 +1644,7 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     // Car bodies (material category 2: the ID less its 128 and 8 bits): deferred_lighting scales the reflection by
     // 10 x max(c39.w, c155.y), which SSR's scene light does not need. With Vehicle Paint's gloss SSR
     // shows in full on clean paint, and at night lamp-lit poles and walls turned roofs white.
-    [branch]
-    if (fVehicleScale != 1.0)
-    {
-        float id = floor(tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r * 255.0 + 0.5);
-        // Bits 3 and 7 disappear together when taking the low three bits.
-        if (frac(id * 0.125) == 0.25)
-            r.rgb *= fVehicleScale;
-    }
+    if (vehicle) r.rgb *= fVehicleScale;
     [branch]
     if (any(mask > 0.0))
     {

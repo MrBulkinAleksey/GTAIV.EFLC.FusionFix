@@ -32,6 +32,21 @@ TEST(physical_sky_reuses_only_tables_with_unchanged_inputs)
     CHECK(current.Plan(last,1,1.f,1,true) == Update::All);
 }
 
+TEST(vehicle_clouds_have_one_owner_across_half_rate_environment_updates)
+{
+    using Map = GtaIV::ExteriorHemisphere;
+    CHECK(!Map::HasVehicleClouds(1,0,false,true));
+    CHECK(Map::HasVehicleClouds(30,30,false,true));
+    CHECK(Map::HasVehicleClouds(31,30,false,true));
+    CHECK(Map::HasVehicleClouds(32,30,false,true));
+    CHECK(!Map::HasVehicleClouds(33,30,false,true));
+    CHECK(!Map::HasVehicleClouds(30,31,false,true));
+    CHECK(!Map::HasVehicleClouds(31,30,true,true));
+    CHECK(!Map::HasVehicleClouds(31,30,false,false));
+    // Replacing the map without a successful composite clears its stamp.
+    CHECK(!Map::HasVehicleClouds(31,0,false,true));
+}
+
 TEST(ray_clouds_cover_the_whole_dome_after_a_cut_and_update_each_tile_once)
 {
     using Update = GtaIV::RayCloudUpdate;
