@@ -125,6 +125,8 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
         unsigned nesting = 0, centreDepth = 0, blurTaps = 0;
         unsigned branches = 0, rotations = 0;
         bool neighbours = false, spread = false;
+        DWORD repeatCounts[16]{};
+        bool fillLoop = false;
         unsigned cmpRun = 0, longestRun = 0;
         size_t i = start + 1;
         for (;;)
@@ -171,6 +173,17 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
             if (op == D3DSIO_SINCOS) ++rotations;
             if (neighbours || spread)
             {
+                // FXC emits fixed REP counts for the rotating fill rings.
+                // The fallback shader also has unrelated 4 and 255 loops.
+                if ((op == D3DSIO_DEFI || op == D3DSIO_REP) && count &&
+                    RegisterType(words[i]) == D3DSPR_CONSTINT)
+                {
+                    const DWORD index = words[i] & D3DSP_REGNUM_MASK;
+                    if (index >= std::size(repeatCounts)) return false;
+                    if (op == D3DSIO_DEFI && count == 5) repeatCounts[index] = words[i + 1];
+                    if (op == D3DSIO_REP && count == 1)
+                        fillLoop |= repeatCounts[index] == (spread ? 8u : 12u);
+                }
                 cmpRun = op == D3DSIO_CMP ? cmpRun + 1 : 0;
                 if (cmpRun > longestRun) longestRun = cmpRun;
             }
@@ -197,6 +210,11 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
             // Indexing the old offset tables emitted 12 or 8 consecutive
             // comparisons inside each iteration of the corresponding ring.
             std::printf("%s %s longest CMP chain %u\n", name, spread ? "spread" : "neighbours", longestRun);
+            if (!fillLoop)
+            {
+                std::printf("%s missing %u-tap fill loop at byte %zu\n", name, spread ? 8u : 12u, start * sizeof(DWORD));
+                return false;
+            }
             if (longestRun >= (spread ? 8u : 12u)) return false;
             neighbourFill |= neighbours;
             spreadFill |= spread;
@@ -289,8 +307,8 @@ TEST(fxc_loop_guard_follows_the_signed_scalar_consumed_by_break_ge)
 
 // Read the SM3 resources used by the game. Count static texture instructions
 // per sampler, including those guarded by runtime branches.
-static bool PixelPass(HMODULE plugin, int id, std::initializer_list<DWORD> channels,
-    std::initializer_list<DWORD> reads, bool allowPower = true)
+static bool ShaderPass(HMODULE plugin, int id, DWORD version, std::initializer_list<DWORD> channels,
+    std::initializer_list<DWORD> reads, bool allowPower)
 {
     auto info = FindResourceW(plugin, MAKEINTRESOURCEW(id), RT_RCDATA);
     auto loaded = info ? LoadResource(plugin, info) : nullptr;
@@ -299,7 +317,7 @@ static bool PixelPass(HMODULE plugin, int id, std::initializer_list<DWORD> chann
     if (!size || size % sizeof(DWORD)) return false;
     std::vector<DWORD> shader(size / sizeof(DWORD));
     std::memcpy(shader.data(), bytes, size);
-    if (shader[0] != D3DPS_VERSION(3, 0)) return false;
+    if (shader[0] != version) return false;
 
     DWORD writes[4]{}, samples[16]{};
     if (channels.size() > 4 || reads.size() > 16) return false;
@@ -320,7 +338,7 @@ static bool PixelPass(HMODULE plugin, int id, std::initializer_list<DWORD> chann
             {
                 const DWORD expected = slot < reads.size() ? reads.begin()[slot] : 0;
                 if (samples[slot] == expected) continue;
-                std::printf("Pixel shader resource %d sampler s%zu expected %lu texture instructions, got %lu\n",
+                std::printf("Shader resource %d sampler s%zu expected %lu texture instructions, got %lu\n",
                     id, slot, expected, samples[slot]);
                 matched = false;
             }
@@ -346,6 +364,12 @@ static bool PixelPass(HMODULE plugin, int id, std::initializer_list<DWORD> chann
         i += count;
     }
     return false;
+}
+
+static bool PixelPass(HMODULE plugin, int id, std::initializer_list<DWORD> channels,
+    std::initializer_list<DWORD> reads, bool allowPower = true)
+{
+    return ShaderPass(plugin, id, D3DPS_VERSION(3, 0), channels, reads, allowPower);
 }
 
 TEST(packaged_effects_match_their_source_and_default_bytecode)
@@ -400,6 +424,10 @@ TEST(packaged_effects_match_their_source_and_default_bytecode)
     CHECK(PixelPass(plugin, IDR_CASMaskedSDR_PS_compiled, {rgb}, {0, 0, 9, 9, 9}, false));
     CHECK(PixelPass(plugin, IDR_CASRenderedSDR_PS_compiled, {rgb}, {0, 0, 9, 0, 9}, false));
     CHECK(PixelPass(plugin, IDR_CASUnmasked_PS_compiled, {rgb}, {0, 0, 9}));
+    // Both velocity shaders sample a previous pose from s0. An indexed
+    // rigid vertex needs one three-row matrix, a blended vertex needs four.
+    CHECK(ShaderPass(plugin, IDR_TEMPORAL_VS_SINGLE_BONE, D3DVS_VERSION(3, 0), {}, {3}, true));
+    CHECK(ShaderPass(plugin, IDR_TEMPORAL_VS_SKINNED, D3DVS_VERSION(3, 0), {}, {12}, true));
     CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_CAMERA, {rg, red}, {1}));
     CHECK(PixelPass(plugin, IDR_TEMPORAL_PS_CAMERA_DEPTH, {rg, red, red}, {1}));
     // HistoryReceiver reads s2 at the current pixel, then HistoryMotion can sample a foreground neighbour.
