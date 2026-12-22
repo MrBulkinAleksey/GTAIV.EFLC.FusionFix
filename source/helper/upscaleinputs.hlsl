@@ -37,21 +37,25 @@ float InputAlpha(int2 p)
     return isfinite(value) ? saturate(value) : 1.0;
 }
 
-float2 LightingSample(int2 p, float3 rgb, float z)
+float LightingDelta(int2 p, float3 rgb)
 {
     const float3 luma = float3(0.2126, 0.7152, 0.0722);
     const float3 base = max(scene[p].rgb, 0.0);
     const float delta = dot(rgb - base, luma) / (0.12 + dot(base, luma));
-    const float light = isfinite(delta) ? clamp(delta, -1.0, 4.0) : 0.0;
-    const float invZ = z < 1.0 ? (1.0-z)*inverseDepth.x + inverseDepth.y : 0.0;
-    return float2(light, invZ);
+    return isfinite(delta) ? clamp(delta, -1.0, 4.0) : 0.0;
+}
+
+float LightingInverseDepth(float z)
+{
+    return z < 1.0 ? (1.0-z)*inverseDepth.x + inverseDepth.y : 0.0;
 }
 
 float2 StoreShadowLighting(int2 p, float z)
 {
     // Sky has no valid reciprocal depth, even as a future history tap.
     float2 now = 0.0;
-    [branch] if (z < 1.0) now = LightingSample(p,max(litScene[p].rgb,0.0),z);
+    [branch] if (z < 1.0)
+        now = float2(LightingDelta(p,max(litScene[p].rgb,0.0)),LightingInverseDepth(z));
     currentLighting[p] = now;
     return now;
 }
@@ -196,10 +200,9 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     {
         // Compare the signed lighting contribution on the same receiver.
         // Reciprocal metres keep half precision independent of clip planes.
-        const float2 lighting = LightingSample(p,rgb,z);
-        const float light = lighting.x;
-        const float invZ = lighting.y;
-        currentLighting[p] = lighting;
+        const float light = LightingDelta(p,rgb);
+        const float invZ = LightingInverseDepth(z);
+        currentLighting[p] = float2(light,invZ);
         const float2 old = float2(LightingHistoryPixel(previousPx.x, previousScale.x, previousRasterOffset.x),
                                   LightingHistoryPixel(previousPx.y, previousScale.y, previousRasterOffset.y));
         [branch] if ((features & InputLightingHistory) && receiverInside && reactive < LightingMaskLimit &&
@@ -273,12 +276,17 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     const int2 tap = p + int2(round(shift * min(1.0,3.0 * rsqrt(pixelsSq))));
     if (any(tap < 0) || any(tap >= int2(renderSize))) return mv;
 #ifdef STORE_SHADOW_INPUTS
-    const float2 neighbour = LightingSample(tap,max(litScene[tap].rgb,0.0),depth[tap]);
+    // Reject a silhouette before reading both HDR colour buffers. This
+    // pass cannot read the neighbour's in-flight lighting UAV.
+    const float neighbourDepth = LightingInverseDepth(depth[tap]);
+    [branch] if (!(abs(neighbourDepth - now.y) <= limit)) return mv;
+    const float neighbourLight = LightingDelta(tap,max(litScene[tap].rgb,0.0));
 #else
     const float2 neighbour = currentLighting[tap];
-#endif
     if (!(abs(neighbour.y - now.y) <= limit)) return mv;
-    const float weight = ShadowEdgeWeight(now.x,neighbour.x,prior.x,match.x);
+    const float neighbourLight = neighbour.x;
+#endif
+    const float weight = ShadowEdgeWeight(now.x,neighbourLight,prior.x,match.x);
     return mv - shift * weight / float2(renderSize);
 }
 
