@@ -446,6 +446,20 @@ TEST(rendered_present_intervals_survive_interpolation_resets_and_report_boundari
     CHECK(intervals.samples == 4 && intervals.MeanMs() == 16.0);
 }
 
+TEST(rendered_intervals_ignore_visible_generated_flips_but_break_on_occlusion)
+{
+    RS::PresentationIntervals intervals;
+    intervals.Record(100,1000,1u,true);
+    intervals.Record(108,1000,1u,false);
+    intervals.Record(116,1000,1u,true);
+    CHECK(intervals.samples == 1 && intervals.MeanMs() == 16.0);
+    intervals.Record(0,1000,1u,false);
+    intervals.Record(132,1000,1u,true);
+    CHECK(intervals.samples == 1 && intervals.gaps == 1);
+    intervals.Record(148,1000,1u,true);
+    CHECK(intervals.samples == 2 && intervals.MeanMs() == 16.0);
+}
+
 TEST(helper_pacing_skips_an_occluded_or_expired_first_flip)
 {
     using RS::CanPaceAfterFlip;

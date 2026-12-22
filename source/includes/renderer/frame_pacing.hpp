@@ -148,8 +148,11 @@ namespace RenderScene
         uint32_t samples = 0, gaps = 0;
         double totalMs = 0.0, peakMs = 0.0;
 
-        void Record(int64_t now, int64_t frequency, uint32_t window)
+        void Record(int64_t now, int64_t frequency, uint32_t window, bool rendered = true)
         {
+            // A visible generated flip is between samples. A hidden one
+            // breaks continuity even if its rendered partner is visible.
+            if (!rendered && now) return;
             if (last)
             {
                 const double elapsed = window == visibility ? FrameIntervalMs(last,now,frequency) : 0.0;

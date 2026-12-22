@@ -1766,8 +1766,8 @@ namespace
             // A status such as DXGI_STATUS_OCCLUDED must break the
             // interval, including across two successful rendered calls.
             const auto presented = hr == S_OK ? start : 0;
-            if (source == presentTexture)
-                stats.intervals.Record(presented,Win32FrameClock::Frequency(),job.visibility);
+            stats.intervals.Record(presented,Win32FrameClock::Frequency(),job.visibility,source == presentTexture);
+            if (!presented && !amd) cadence = {};
             stats.presentMs += ms;
             stats.presentMax = std::max(stats.presentMax, ms);
             if (FAILED(hr) && !failed.exchange(true))
@@ -1878,7 +1878,10 @@ namespace
                 }
                 if (RetireIfStale(job)) return;
                 const auto rendered = Show(job, presentTexture, nullptr, 0, presentFence, job.presentValue);
-                if (RenderScene::FrameExpired(job.pairStart,rendered.presentStart,frequency)) cadence = {};
+                // A long block inside the second Present can also make
+                // the smoothed interval obsolete before the next job.
+                if (!RenderScene::CanPaceAfterFlip(job.pairStart,rendered.presentStart,rendered.presentEnd,frequency))
+                    cadence = {};
                 if (generated.presentStart && rendered.presentStart >= shownAt && shownAt >= generated.presentStart)
                 {
                     // Measure the whole interval between CPU Present calls,
