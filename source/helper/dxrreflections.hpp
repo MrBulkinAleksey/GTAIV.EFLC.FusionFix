@@ -1491,7 +1491,11 @@ namespace DxrReflections
                     cmd->SetPipelineState(psoResolve.Get());
                     cmd->Dispatch(gx, gy, 1);
                     mark(15);
-                    if (cb.flags & F::Fog) RenderScene::DX12::TransitionCompute(cmd, false, froxels.Get());
+                    litColor = nativeOutput ? nativeOutput : litComposite.Get();
+                    RenderScene::DX12::TransitionCompute(cmd, {
+                        {(cb.flags & F::Fog) ? froxels.Get() : nullptr,false},
+                        {nativeOutput ? nullptr : litColor,true}
+                    });
                     if (shadeSurface && previousLighting)
                     {
                         if (useShortHistory) fastLighting.Swap(oldFastLighting);
@@ -1509,8 +1513,6 @@ namespace DxrReflections
                         waterDelta.Swap(previousWater);
                         waterNormals.Swap(previousWaterNormals);
                     }
-                    litColor = nativeOutput ? nativeOutput : litComposite.Get();
-                    if (!nativeOutput) RenderScene::DX12::TransitionCompute(cmd, true, litColor);
                 }
                 const UINT asyncFlags = asyncFog && asyncFog->pending ? cb.flags & (F::Fog | F::Probes) : 0u;
                 if (queryHeap)

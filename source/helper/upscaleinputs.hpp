@@ -408,14 +408,14 @@ public:
             PreviousMotionWindow(frame.width,frame.height,scaleX,scaleY,prior.offsetX,prior.offsetY)};
         if (shadowReuse && track)
             shadowInputs = constants;
-        if (reflected) RenderScene::DX12::TransitionCompute(cmd, true, reflected);
-        if (current) RenderScene::DX12::TransitionCompute(cmd, false, current);
+        RenderScene::DX12::TransitionCompute(cmd, {{reflected,true}, {current,false}});
         Run(cmd, page, shadowOnly ? shadowMotion.Get() : prepare.Get(), constants, frame.width, frame.height);
         frame.motion = WritesPreparedMotion(shadowOnly,features) ? motion.Get() : nullptr;
         frame.mask = reactive.Get();
         frame.composition = composition.Get();
-        RenderScene::DX12::TransitionCompute(cmd, true, current, frame.motion, frame.mask, frame.composition);
-        if (reflected) RenderScene::DX12::TransitionCompute(cmd, false, reflected);
+        RenderScene::DX12::TransitionCompute(cmd, {
+            {current,true}, {frame.motion,true}, {frame.mask,true}, {frame.composition,true}, {reflected,false}
+        });
         return true;
     }
 

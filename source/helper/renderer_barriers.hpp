@@ -1,17 +1,24 @@
 #pragma once
 
 #include <d3d12.h>
-#include <initializer_list>
+#include <cstddef>
 
 namespace RenderScene::DX12
 {
-    // Batch transitions at a compute pass boundary. Optional outputs may be null.
-    template<class... Textures>
-    inline void TransitionCompute(ID3D12GraphicsCommandList* cmd, bool read, Textures... textures)
+    struct ComputeTransition
     {
-        D3D12_RESOURCE_BARRIER barriers[sizeof...(textures)]{};
+        ID3D12Resource* texture;
+        bool read;
+    };
+
+    // Inputs and outputs can change in opposite directions at a pass
+    // boundary. Record all transitions together, omitting unused resources.
+    template<std::size_t N>
+    inline void TransitionCompute(ID3D12GraphicsCommandList* cmd, const ComputeTransition (&changes)[N])
+    {
+        D3D12_RESOURCE_BARRIER barriers[N]{};
         UINT count = 0;
-        for (auto* texture : { textures... })
+        for (const auto& [texture,read] : changes)
         {
             if (!texture) continue;
             auto& barrier = barriers[count++];
@@ -22,5 +29,12 @@ namespace RenderScene::DX12
             barrier.Transition.StateAfter = read ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         }
         if (count) cmd->ResourceBarrier(count, barriers);
+    }
+
+    template<class... Textures>
+    inline void TransitionCompute(ID3D12GraphicsCommandList* cmd, bool read, Textures... textures)
+    {
+        const ComputeTransition changes[] = { ComputeTransition{textures,read}... };
+        TransitionCompute(cmd, changes);
     }
 }
