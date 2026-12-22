@@ -400,6 +400,14 @@ float3 SampleHistory(float2 uv)
 // from a different pixel in the previous one.
 static float2 gTraceSurfaceUV = 0.0;
 
+// Vehicle IDs round to 2 modulo 8. Shift [1.5, 2.5) to the start of
+// each eight-ID block before taking the fraction. This preserves the
+// quarter-step skin tag and avoids signed fmod in the glass tap loop.
+bool VehicleMaterial(float encoded)
+{
+    return frac(encoded * (255.0 / 8.0) - 1.5 / 8.0) < 1.0 / 8.0;
+}
+
 float3 SampleHistoryBlurred(float2 uv, float radiusPixels)
 {
     // The late lens replay carries the original HDR colour. Keep a bright
@@ -409,8 +417,8 @@ float3 SampleHistoryBlurred(float2 uv, float radiusPixels)
     [branch]
     if (max(centre.x, max(centre.y, centre.z)) > HISTORY_CLAMP)
     {
-        float material = floor(tex2Dlod(SkinIDTex, float4(gTraceSurfaceUV, 0, 0)).r * 255.0 + 0.5);
-        if (fmod(material, 8.0) == 2.0) return clamp(centre, 0.0, 32.0) * SSR_SCALE;
+        if (VehicleMaterial(tex2Dlod(SkinIDTex, float4(gTraceSurfaceUV, 0, 0)).r))
+            return clamp(centre, 0.0, 32.0) * SSR_SCALE;
     }
 
     // History has no mip chain. Explicit LOD keeps FXC from hoisting
@@ -1253,8 +1261,7 @@ float PaneDepth(float2 uv)
 // The receiver's motion approximates its own windscreen's displacement.
 float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
 {
-    float material = floor(tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r * 255.0 + 0.5);
-    if (fmod(material, 8.0) != 2.0) return 0.0;
+    if (!VehicleMaterial(tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r)) return 0.0;
     float rawDepth;
     if (!SSRReceiver(uv, rawDepth, false)) return 0.0;
     float3 C = ReconstructViewPos(vPos, DecodeDepth(rawDepth));
@@ -1279,8 +1286,7 @@ float4 VehicleGlass_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
             float2 at = uv + axis * vec2RayReflectionInvSize * (k % 2 == 0 ? 1.0 : -1.0);
             [branch] if (taps == 8)
             {
-                float category = floor(tex2Dlod(SkinIDTex,float4(at,0,0)).r * 255.0 + 0.5);
-                if (fmod(category,8.0) != 2.0) continue;
+                if (!VehicleMaterial(tex2Dlod(SkinIDTex, float4(at, 0, 0)).r)) continue;
             }
             float3 tap = GBufferNormalWorld(at);
             float d = dot(tap,centre);
@@ -1681,9 +1687,9 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     bool needVehicle = fVehicleScale != 1.0 || vec2RayCloudBrightness.x != vec2RayCloudBrightness.y;
     [branch] if (finishGloss > 0.0 || (surfaceWeight > 0.0 && needVehicle))
     {
-        float id = floor(tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r * 255.0 + 0.5);
-        vehicle = frac(id * 0.125) == 0.25;
-        if (finishGloss > 0.0 && id == 0.0)
+        float id = tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r;
+        vehicle = VehicleMaterial(id);
+        if (finishGloss > 0.0 && id < 0.5 / 255.0)
         {
             gloss = finishGloss;
             surfaceWeight = DryReflectionWeight(gloss);
