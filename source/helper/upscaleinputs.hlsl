@@ -23,6 +23,7 @@ Texture2D<float4> litScene : register(t4);
 Texture2D<float4> reflection : register(t5);
 Texture2D<float4> material : register(t6);
 Texture2D<float2> previousLighting : register(t7);
+Texture2D<float2> preparedLighting : register(t8);
 RWTexture2D<float2> motionOut : register(u0);
 RWTexture2D<float> reactiveOut : register(u1);
 RWTexture2D<float> compositionOut : register(u2);
@@ -279,7 +280,7 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
         if (InputAlpha(p) >= 0.1) return mv;
     const float neighbourLight = LightingDelta(tap,max(litScene[tap].rgb,0.0));
 #else
-    const float2 neighbour = currentLighting[tap];
+    const float2 neighbour = preparedLighting[tap];
     if (!(abs(neighbour.y - now.y) <= limit)) return mv;
     const float neighbourLight = neighbour.x;
 #endif
@@ -311,7 +312,7 @@ void ShadowMotion(uint3 id : SV_DispatchThreadID)
         corrected = ShadowVelocity(p,now,mv);
     motionOut[p] = all(isfinite(corrected)) ? clamp(corrected,-1.0,1.0) : 0.0;
 #else
-    const float2 now = currentLighting[p];
+    const float2 now = preparedLighting[p];
     // The upscaler already left a valid vector here. Avoid a typed UAV
     // load for distant receivers and sky when no correction is possible.
     [branch] if (!(now.y > ShadowMinInverseDepth)) return;

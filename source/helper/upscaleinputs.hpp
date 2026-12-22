@@ -15,7 +15,7 @@ class UpscaleInputs
     };
     static_assert(sizeof(Constants) == 32 * sizeof(UINT));
     static constexpr UINT SizeConstants = sizeof(Constants) / sizeof(UINT);
-    static constexpr UINT SrvCount = 8, Count = SrvCount + 5;
+    static constexpr UINT SrvCount = 9, Count = SrvCount + 5;
     UINT inputPages = 0; // the immutable fallback page follows the temporal ring
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> prepare, fallback, shadowMotion;
@@ -51,7 +51,8 @@ class UpscaleInputs
     {
         static constexpr DXGI_FORMAT formats[] = { DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
             DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM,
-            DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT,
+            DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
+            DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT,
             DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT };
         static_assert(std::size(formats) == Count);
         cpu.ptr += SIZE_T(i) * stride;
@@ -81,7 +82,7 @@ class UpscaleInputs
         auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
         ID3D12Resource* textures[] = {
             d.Texture(T::Color), d.Texture(T::Depth), d.Texture(T::Motion), d.Texture(T::Reactive),
-            nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr,
             motion.Get(), reactive.Get(), composition.Get(), d.Texture(T::Output), nullptr
         };
         static_assert(std::size(textures) == Count);
@@ -374,6 +375,9 @@ public:
         if (views.output != output || views.history != sampleHistory)
         {
             WriteView(dev,cpu,7,previous);
+            // Prepare writes u4. The later shared shadow pass reads the
+            // same field through t8 after the normal end-of-pass transition.
+            if (prepare && shadowMotion) WriteView(dev,cpu,8,current);
             WriteView(dev,cpu,SrvCount+4,current);
             views.output = output;
             views.history = sampleHistory;
@@ -433,10 +437,9 @@ public:
             return Dispatch(d, cmd, frame, nullptr, view);
         }
         if (reset || !frame.motion || !shadowInputs.width) return false;
-        auto* current = lighting[frame.frameId & 1].Get();
-        RenderScene::DX12::TransitionCompute(cmd, false, current, frame.motion);
+        RenderScene::DX12::TransitionCompute(cmd, false, frame.motion);
         Run(cmd, d.direct.frame, shadowMotion.Get(), shadowInputs, frame.width, frame.height);
-        RenderScene::DX12::TransitionCompute(cmd, true, current, frame.motion);
+        RenderScene::DX12::TransitionCompute(cmd, true, frame.motion);
         return true;
     }
 
