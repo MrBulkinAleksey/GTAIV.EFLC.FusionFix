@@ -254,6 +254,31 @@ namespace SceneSkin
         }
     };
 
+    // The untextured cylinder has no tread to track. Rotate its YZ plane
+    // so the same vertex stays lowest relative to the chassis throughout
+    // a revolution. Preserve the hub, axle, handedness and radial extent.
+    inline void AlignWheelProxy(float (&wheel)[3][4], const float (&chassis)[3][4])
+    {
+        float s = 0.f, c = 0.f;
+        for (int i = 0; i < 3; ++i)
+        {
+            s += wheel[i][1]*chassis[i][2];
+            c += wheel[i][2]*chassis[i][2];
+        }
+        const float length2 = s*s + c*c;
+        // A nearly vertical axle has no reliable contact direction.
+        if (!(length2 > 1e-8f) || !std::isfinite(length2)) return;
+        const float inv = 1.f/std::sqrt(length2);
+        c *= inv;
+        s *= inv;
+        for (auto& row : wheel)
+        {
+            const float y = row[1], z = row[2];
+            row[1] = c*y - s*z;
+            row[2] = s*y + c*z;
+        }
+    }
+
     // RAGE hides an optional vehicle component by collapsing all three
     // axes onto the chassis. The fourth column is padding in the live pose.
     inline bool CollapsedAtRoot(const WorldMatrix& world, const float (&root)[3])

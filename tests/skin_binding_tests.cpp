@@ -161,6 +161,37 @@ TEST(vehicle_wheels_follow_the_rendered_chassis_without_losing_local_motion)
     CHECK(!frame.Wheel(bone,1.f,1.f,wheel));
 }
 
+TEST(wheel_proxy_keeps_contact_at_every_spin_angle_on_a_banked_turn)
+{
+    const float chassis[3][4]{{1,0,0,0},{0,0.8f,-0.6f,0},{0,0.6f,0.8f,0}};
+    // Steer the axle in the banked chassis plane. Test both handednesses.
+    const float axle[]{0.8f,0.48f,0.36f}, forward[]{-0.6f,0.64f,0.48f};
+    for (float side : {-1.f,1.f})
+        for (int angle = 0; angle < 360; ++angle)
+        {
+            const float a = angle*0.01745329252f;
+            const float s = std::sin(a), c = std::cos(a);
+            float wheel[3][4];
+            for (int i = 0; i < 3; ++i)
+            {
+                wheel[i][0] = side*0.25f*axle[i];
+                wheel[i][1] = 0.3f*(c*forward[i]+s*chassis[i][2]);
+                wheel[i][2] = 0.3f*(c*chassis[i][2]-s*forward[i]);
+                wheel[i][3] = 10.f+i;
+            }
+            SceneSkin::AlignWheelProxy(wheel,chassis);
+            for (int i = 0; i < 3; ++i)
+            {
+                CHECK(wheel[i][0] == side*0.25f*axle[i] && wheel[i][3] == 10.f+i);
+                CHECK(std::abs(wheel[i][1]-0.3f*forward[i]) < 1e-6f);
+                CHECK(std::abs(wheel[i][2]-0.3f*chassis[i][2]) < 1e-6f);
+            }
+        }
+    float vertical[3][4]{{0,1,0,0},{-0.6f,0,0.8f,0},{0.8f,0,0.6f,0}};
+    SceneSkin::AlignWheelProxy(vertical,chassis);
+    CHECK(vertical[0][1] == 1.f && vertical[1][2] == 0.8f && vertical[2][2] == 0.6f);
+}
+
 TEST(skin_stale_world_matrices_cannot_stretch_vertices_to_origin)
 {
     const float root[]{ -211.f, 228.f, 15.f };

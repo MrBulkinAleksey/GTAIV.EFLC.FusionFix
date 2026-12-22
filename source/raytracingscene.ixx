@@ -3302,35 +3302,30 @@ namespace
         auto mesh = std::make_shared<Mesh>();
         constexpr uint32_t kSegs = 16;
         constexpr float kPi2 = 6.28318530718f;
-        mesh->positions.reserve(kSegs * 2 + 2);
+        mesh->positions.resize(kSegs * 2 + 2);
         // 0..kSegs-1: left rim (-0.5), kSegs..2*kSegs-1: right rim (+0.5), 2*kSegs: left center, 2*kSegs+1: right center
         for (uint32_t i = 0; i < kSegs; ++i)
         {
             const float a = kPi2 * float(i) / float(kSegs);
             const float c = std::cos(a), s = std::sin(a);
-            mesh->positions.push_back({ -0.5f, c, s });
-        }
-        for (uint32_t i = 0; i < kSegs; ++i)
-        {
-            const float a = kPi2 * float(i) / float(kSegs);
-            const float c = std::cos(a), s = std::sin(a);
-            mesh->positions.push_back({ 0.5f, c, s });
+            mesh->positions[i] = { -0.5f, c, s };
+            mesh->positions[kSegs+i] = { 0.5f, c, s };
         }
         const uint32_t leftCenter = kSegs * 2;
         const uint32_t rightCenter = kSegs * 2 + 1;
-        mesh->positions.push_back({ -0.5f, 0.0f, 0.0f });
-        mesh->positions.push_back({ 0.5f, 0.0f, 0.0f });
+        mesh->positions[leftCenter] = { -0.5f, 0.0f, 0.0f };
+        mesh->positions[rightCenter] = { 0.5f, 0.0f, 0.0f };
         mesh->indices.reserve(kSegs * 12);
         for (uint32_t i = 0; i < kSegs; ++i)
         {
             const uint32_t n = (i + 1) % kSegs;
-            // Tread quad (2 triangles)
+            // Tread quad, facing outward like the caps.
             mesh->indices.push_back(i);
+            mesh->indices.push_back(kSegs + n);
             mesh->indices.push_back(kSegs + i);
-            mesh->indices.push_back(kSegs + n);
             mesh->indices.push_back(i);
-            mesh->indices.push_back(kSegs + n);
             mesh->indices.push_back(n);
+            mesh->indices.push_back(kSegs + n);
             // Left cap (-X)
             mesh->indices.push_back(leftCenter);
             mesh->indices.push_back(n);
@@ -3742,7 +3737,9 @@ namespace
             // Rim, tyre and trim share one bone. Reject a collapsed basis
             // even when a detached wheel still has a plausible translation.
             Placement wheel;
-            if (!frame.Wheel(bm,w,r,wheel.rows) || !ValidPlacement(wheel)) continue;
+            if (!frame.Wheel(bm,w,r,wheel.rows)) continue;
+            if (!native) SceneSkin::AlignWheelProxy(wheel.rows,vehPlacement.rows);
+            if (!ValidPlacement(wheel)) continue;
             const auto append = [&](const std::shared_ptr<const Mesh>& wheelMesh)
             {
                 if (snapshot.instances.size() >= Protocol::MaxInstances) return;
