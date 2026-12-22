@@ -1,6 +1,6 @@
 bool HasFlashShadows()
 {
-    return flashWords != 0u && (flags & FlagLocalShadows) != 0u;
+    return (passOptions.w & HasFlashResolve) != 0u;
 }
 
 uint FlashWordMask(float3 relativePos, float distanceToEye, out uint cellBase)
@@ -172,151 +172,25 @@ float3 ResolveTint(int2 pixel, float3 source)
     return saturate((max(source, 0.0) + 0.04) / (max(RadiancePeak(source), 0.0) + 0.16));
 }
 
-[numthreads(8, 8, 1)]
-void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+struct LightingCorrection
 {
-    // A configured effect can have no work this frame. Keep flash-only
-    // pixels on the full-resolution path even without a local shadow pass.
-    const bool surface = (passOptions.w & HasSurfaceDispatch) != 0u;
-    const bool gi = FiltersLightingOutliers(flags,areaCount);
-    const bool emitters = EmissiveReceiver((flags & FlagEmissive) != 0u, (flags & FlagHasEmissive) != 0u, areaCount);
-    const float noiseFloor = ResolveNoiseFloor(emitters);
-    const bool tiled = surface && !(disabledOptimizations & DisableResolveTile);
-    // Only uniform constants control the barrier. Edge and water lanes
-    // must finish their loads before taking any per-pixel exit.
-    if (tiled)
-    {
-        if (lane == 0u) resolveActivity = 0u;
-        uint activity = 0u;
-        if (lane < 36u)
-        {
-            int2 origin = int2(id.xy >> 3u) * 4 - 1;
-            ResolveTap tap = LoadResolveTap(origin + int2(lane % 6u,lane / 6u));
-            resolveTile[lane] = tap;
-            if (tap.valid && (any(tap.delta != 0.0) || any(tap.occlusion != 0.0)))
-            {
-                const uint owners = ResolveOwners(lane % 6u,lane / 6u);
-                activity = owners;
-                // Allow for rounding at the minimum limit, including in the halo.
-                if (gi && RadiancePeak(tap.delta.rgb) >= noiseFloor - 0.001) activity |= owners << 16u;
-            }
-        }
-        uint combined = WaveActiveBitOr(activity);
-        GroupMemoryBarrierWithGroupSync();
-        if (WaveIsFirstLane() && combined) InterlockedOr(resolveActivity,combined);
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if (any(id.xy >= renderSize)) return;
-    const int2 pixel = int2(id.xy);
-    const float4 source = sceneColor[pixel];
-    const uint sprayMask = WaterSprayMask(id.xy);
-    if (waterFlags)
-    {
-        const float4 guide = waterGuide[pixel];
-        if (guide.z > 0.0 && all(isfinite(guide)))
-        {
-            const float3 litWater = max(0.0, source.rgb + ResolveWater(id.xy,guide));
-            float4 air = float4(0,0,0,1);
-            float4 spray = 0.0;
-            if ((flags & FlagFog) || sprayMask)
-            {
-                const float3 waterPos = WaterRelative(id.xy,guide.z);
-                const float reach = length(waterPos);
-                if (flags & FlagFog) air = FogAt(id.xy,reach);
-                if (sprayMask && reach > 0.0) spray = WaterSpray(id.xy,reach,sprayMask,waterPos/reach);
-            }
-            litComposite[id.xy] = float4(lerp(litWater * air.a + air.rgb,spray.rgb,spray.a), source.a);
-            return;
-        }
-    }
-    const uint2 home = id.xy / 2u;
-    const bool historyOwner = surface && gi && (flags & FlagLightingHistory) && all(id.xy == LightingPixel(home));
-    const uint activity = tiled ? ResolveOwnerActivity(resolveActivity,home.x,home.y) : (surface ? 0xffffffffu : 0u);
-    const bool mirrorTile = MirrorTile(id.xy);
-    const bool optics = mirrorTile || (passOptions.w & HasMedia);
-    // Empty neighbourhoods need no depth or world reconstruction unless
-    // an independent full-resolution effect can still modify this pixel.
-    [branch] if (!activity && !optics && !(flags & FlagFog) && !sprayMask &&
-        !(waterBounce.w > 0.0) && !HasFlashShadows())
-    {
-        if (historyOwner) previousLighting[home] = 0.0;
-        litComposite[id.xy] = source;
-        return;
-    }
-    bool valid;
-    const float3 relativePos = RelativeWorldAt(pixel, valid);
-    const float depth = dot(worldToClip[3].xyz, relativePos);
-    float reach = valid ? length(relativePos) : 96.0;
-    float3 front = source.rgb;
-    bool optical = false;
-    float4 spray = 0.0;
-    [branch] if (optics || sprayMask)
-    {
-        // Optics and spray share the primary ray. Only sky pixels or
-        // degenerate depths need a separate unprojection.
-        float opticalReach = valid ? reach : farClip;
-        const bool surfaceRay = valid && depth > 0.01;
-        const bool opticalCandidate = surfaceRay || (!valid && (passOptions.w & HasMedia));
-        float3 direction = 0.0;
-        bool rayValid = surfaceRay;
-        if (surfaceRay) direction = relativePos/max(0.01,reach);
-        else if (opticalCandidate || sprayMask)
-        {
-            float3 ray = ViewRay(UnjitteredUV(float2(pixel)+0.5),rayValid);
-            if (rayValid) direction = normalize(ray);
-        }
-        if (optics && opticalCandidate && rayValid)
-        {
-            float3 mirrorLight;
-            optical = OpticalPrimary(id.xy,mirrorTile,direction,opticalReach,mirrorLight);
-            if (optical)
-            {
-                RayDesc camera;
-                camera.Origin = EyePosition();
-                camera.Direction = direction;
-                camera.TMin = nearClip;
-                camera.TMax = opticalReach;
-                front = mirrorLight * PaneTransmission(camera,camera.TMax,PaneMask);
-                reach = opticalReach;
-                // This owner bypasses the GI history store. Never validate
-                // stale radiance against the newly shaded opaque surface.
-                if (historyOwner) lightingSurface[home] = 0.0;
-            }
-        }
-        if (sprayMask && rayValid)
-            spray = WaterSpray(id.xy,(valid || optical) ? reach : 50.0,sprayMask,direction);
-    }
-    float4 fog = float4(0,0,0,1);
-    if (flags & FlagFog) fog = FogAt(id.xy,reach);
-    const float rise = relativePos.z + waterBounce.z;
-    const bool nearWater = waterBounce.w > 0.0 && reach < 24.0 && rise > 0.025 && rise < 2.4;
-    if (optical || !valid || (!surface && !nearWater) || depth <= 0.01 || depth > 100.0)
-    {
-        litComposite[id.xy] = float4(lerp(front * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
-        return;
-    }
-    uint flashCell;
-    const uint flashes = FlashWordMask(relativePos,reach,flashCell);
-    // Flashes use full-resolution receivers even on empty half-res tiles.
-    const bool shade = surface && (activity || flashes);
-    if (!shade && historyOwner) previousLighting[home] = 0.0;
+    float4 delta;
+    float4 occlusion;
+    float3 emission;
+    float diffuse;
+};
 
-    // Use this frame's waves outside the opaque history, including when
-    // caustics are the only effect. Share the receiver normal and tint.
-    float3 n = 0.0;
-    if (shade || nearWater) n = FacingGBufferNormal(pixel,relativePos);
-    float3 bounce = 0.0;
-    [branch] if (nearWater) bounce = ReflectedWaterLight(relativePos,n,rise,reach);
-    if (!shade)
-    {
-        if (any(bounce > 0.0)) front += ResolveTint(pixel,source.rgb) * bounce;
-        litComposite[id.xy] = float4(lerp(front * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
-        return;
-    }
-    const bool checkOutliers = gi && (activity >> 16u);
-    const int2 localCell = int2((id.xy & 7u) >> 1u);
-    const int firstTap = localCell.y * 6 + localCell.x;
+// Only a dispatched surface pass has populated the half-resolution
+// receivers. A full-resolution flash can bypass this entire gather.
+LightingCorrection GatherLighting(uint2 id, float3 relativePos, float3 n, float depth, float3 source,
+    bool tiled, bool emitters, bool historyOwner, bool checkOutliers, inout float3 tint)
+{
+    const int2 pixel = int2(id);
+    const uint2 home = id >> 1u;
     const bool materials = (passOptions.w & HasReceiverMaterials) != 0u;
+    const float noiseFloor = ResolveNoiseFloor(emitters);
+    const int2 localCell = int2((id & 7u) >> 1u);
+    const int firstTap = localCell.y * 6 + localCell.x;
     float4 materialSum = 0.0;
     float3 emissionSum = 0.0;
     float4 occlusionSum = 0.0;
@@ -450,25 +324,178 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // one lane per cell writes here, including on odd-sized targets.
     // Early exits for missing receivers have an invalid lightingSurface.
     if (historyOwner) previousLighting[home] = centre;
-    // A thin receiver can miss every half-resolution tap and still cast or receive a flash shadow.
     // Thin trim can alternate between one marginal tap and no support
     // as the 2x2 lattice rotates. Fade weak support continuously.
     const float normalization = smoothstep(0.01,0.12,total) / max(total,0.05);
-    const float4 correction = sum * normalization;
-    const float4 occlusion = occlusionSum * normalization;
-    // Fall back to the HDR chromaticity on builds without a compatible diffuse buffer.
-    float3 tint = ResolveTint(pixel,source.rgb);
-    // Keep the bounce independent of the rotating half-resolution support.
-    front += tint * bounce;
     if (!(flags & FlagHasDiffuse) && baseWeight > 0.0)
         tint = lerp(tint,materialSum.rgb/baseWeight,smoothstep(0.05,0.5,baseWeight));
-    float diffuse = materials && total > 0.0 ? saturate(materialSum.w/total) : 1.0;
+    LightingCorrection result;
+    result.delta = sum * normalization;
+    result.occlusion = occlusionSum * normalization;
+    result.emission = emissionSum * normalization;
+    result.diffuse = materials && total > 0.0 ? saturate(materialSum.w/total) : 1.0;
+    return result;
+}
+
+[numthreads(8, 8, 1)]
+void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    // A configured effect can have no work this frame. Keep flash-only
+    // pixels on the full-resolution path even without a local shadow pass.
+    const bool surface = (passOptions.w & HasSurfaceDispatch) != 0u;
+    const bool gi = FiltersLightingOutliers(flags,areaCount);
+    const bool emitters = EmissiveReceiver((flags & FlagEmissive) != 0u, (flags & FlagHasEmissive) != 0u, areaCount);
+    const float noiseFloor = ResolveNoiseFloor(emitters);
+    const bool tiled = surface && !(disabledOptimizations & DisableResolveTile);
+    // Only uniform constants control the barrier. Edge and water lanes
+    // must finish their loads before taking any per-pixel exit.
+    if (tiled)
+    {
+        if (lane == 0u) resolveActivity = 0u;
+        uint activity = 0u;
+        if (lane < 36u)
+        {
+            int2 origin = int2(id.xy >> 3u) * 4 - 1;
+            ResolveTap tap = LoadResolveTap(origin + int2(lane % 6u,lane / 6u));
+            resolveTile[lane] = tap;
+            if (tap.valid && (any(tap.delta != 0.0) || any(tap.occlusion != 0.0)))
+            {
+                const uint owners = ResolveOwners(lane % 6u,lane / 6u);
+                activity = owners;
+                // Allow for rounding at the minimum limit, including in the halo.
+                if (gi && RadiancePeak(tap.delta.rgb) >= noiseFloor - 0.001) activity |= owners << 16u;
+            }
+        }
+        uint combined = WaveActiveBitOr(activity);
+        GroupMemoryBarrierWithGroupSync();
+        if (WaveIsFirstLane() && combined) InterlockedOr(resolveActivity,combined);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (any(id.xy >= renderSize)) return;
+    const int2 pixel = int2(id.xy);
+    const float4 source = sceneColor[pixel];
+    const uint sprayMask = WaterSprayMask(id.xy);
+    if (waterFlags)
+    {
+        const float4 guide = waterGuide[pixel];
+        if (guide.z > 0.0 && all(isfinite(guide)))
+        {
+            const float3 litWater = max(0.0, source.rgb + ResolveWater(id.xy,guide));
+            float4 air = float4(0,0,0,1);
+            float4 spray = 0.0;
+            if ((flags & FlagFog) || sprayMask)
+            {
+                const float3 waterPos = WaterRelative(id.xy,guide.z);
+                const float reach = length(waterPos);
+                if (flags & FlagFog) air = FogAt(id.xy,reach);
+                if (sprayMask && reach > 0.0) spray = WaterSpray(id.xy,reach,sprayMask,waterPos/reach);
+            }
+            litComposite[id.xy] = float4(lerp(litWater * air.a + air.rgb,spray.rgb,spray.a), source.a);
+            return;
+        }
+    }
+    const uint2 home = id.xy / 2u;
+    const bool historyOwner = surface && gi && (flags & FlagLightingHistory) && all(id.xy == LightingPixel(home));
+    const uint activity = tiled ? ResolveOwnerActivity(resolveActivity,home.x,home.y) : (surface ? 0xffffffffu : 0u);
+    const bool mirrorTile = MirrorTile(id.xy);
+    const bool optics = mirrorTile || (passOptions.w & HasMedia);
+    // Empty neighbourhoods need no depth or world reconstruction unless
+    // an independent full-resolution effect can still modify this pixel.
+    [branch] if (!activity && !optics && !(flags & FlagFog) && !sprayMask &&
+        !(waterBounce.w > 0.0) && !HasFlashShadows())
+    {
+        if (historyOwner) previousLighting[home] = 0.0;
+        litComposite[id.xy] = source;
+        return;
+    }
+    bool valid;
+    const float3 relativePos = RelativeWorldAt(pixel, valid);
+    const float depth = dot(worldToClip[3].xyz, relativePos);
+    float reach = valid ? length(relativePos) : 96.0;
+    float3 front = source.rgb;
+    bool optical = false;
+    float4 spray = 0.0;
+    [branch] if (optics || sprayMask)
+    {
+        // Optics and spray share the primary ray. Only sky pixels or
+        // degenerate depths need a separate unprojection.
+        float opticalReach = valid ? reach : farClip;
+        const bool surfaceRay = valid && depth > 0.01;
+        const bool opticalCandidate = surfaceRay || (!valid && (passOptions.w & HasMedia));
+        float3 direction = 0.0;
+        bool rayValid = surfaceRay;
+        if (surfaceRay) direction = relativePos/max(0.01,reach);
+        else if (opticalCandidate || sprayMask)
+        {
+            float3 ray = ViewRay(UnjitteredUV(float2(pixel)+0.5),rayValid);
+            if (rayValid) direction = normalize(ray);
+        }
+        if (optics && opticalCandidate && rayValid)
+        {
+            float3 mirrorLight;
+            optical = OpticalPrimary(id.xy,mirrorTile,direction,opticalReach,mirrorLight);
+            if (optical)
+            {
+                RayDesc camera;
+                camera.Origin = EyePosition();
+                camera.Direction = direction;
+                camera.TMin = nearClip;
+                camera.TMax = opticalReach;
+                front = mirrorLight * PaneTransmission(camera,camera.TMax,PaneMask);
+                reach = opticalReach;
+                // This owner bypasses the GI history store. Never validate
+                // stale radiance against the newly shaded opaque surface.
+                if (historyOwner) lightingSurface[home] = 0.0;
+            }
+        }
+        if (sprayMask && rayValid)
+            spray = WaterSpray(id.xy,(valid || optical) ? reach : 50.0,sprayMask,direction);
+    }
+    float4 fog = float4(0,0,0,1);
+    if (flags & FlagFog) fog = FogAt(id.xy,reach);
+    const float rise = relativePos.z + waterBounce.z;
+    const bool nearWater = waterBounce.w > 0.0 && reach < 24.0 && rise > 0.025 && rise < 2.4;
+    if (optical || !valid || (!surface && !nearWater && !HasFlashShadows()) || depth <= 0.01 || depth > 100.0)
+    {
+        litComposite[id.xy] = float4(lerp(front * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
+        return;
+    }
+    uint flashCell;
+    const uint flashes = FlashWordMask(relativePos,reach,flashCell);
+    // A thin receiver can miss every half-resolution tap and still receive a flash shadow.
+    const bool shade = activity || flashes;
+    if (!shade && historyOwner) previousLighting[home] = 0.0;
+
+    // Use this frame's waves outside the opaque history, including when
+    // caustics are the only effect. Share the receiver normal and tint.
+    float3 n = 0.0;
+    if (shade || nearWater) n = FacingGBufferNormal(pixel,relativePos);
+    float3 bounce = 0.0;
+    [branch] if (nearWater) bounce = ReflectedWaterLight(relativePos,n,rise,reach);
+    if (!shade)
+    {
+        if (any(bounce > 0.0)) front += ResolveTint(pixel,source.rgb) * bounce;
+        litComposite[id.xy] = float4(lerp(front * fog.a + fog.rgb,spray.rgb,spray.a), source.a);
+        return;
+    }
+    // Keep the bounce independent of the rotating half-resolution support.
+    float3 tint = ResolveTint(pixel,source.rgb);
+    front += tint * bounce;
+    LightingCorrection lighting = (LightingCorrection)0;
+    lighting.diffuse = 1.0;
+    [branch] if (surface)
+        lighting = GatherLighting(id.xy,relativePos,n,depth,source.rgb,tiled,emitters,
+            historyOwner,gi && (activity >> 16u),tint);
+    const float4 correction = lighting.delta;
+    const float4 occlusion = lighting.occlusion;
+    const float diffuse = lighting.diffuse;
+    const bool materials = (passOptions.w & HasReceiverMaterials) != 0u;
     // Bound the shadow correction by the direct-light headroom above the ambient estimate.
     float3 shadowable = source.rgb;
     float3 ambientLoss = 0.0;
     if (materials)
     {
-        float3 reflected = max(0.0,source.rgb - emissionSum*normalization);
+        float3 reflected = max(0.0,source.rgb - lighting.emission);
         float3 ambient = min(reflected,max(0.0,tint * ambientColor * (ambientScale*0.85*diffuse)));
         shadowable = reflected - ambient;
         float ao = occlusion.a;

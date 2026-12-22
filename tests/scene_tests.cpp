@@ -3801,8 +3801,11 @@ TEST(surface_history_stops_at_idle_frames_without_disabling_flash_shadows)
     CHECK(frame(0.f,0,0,0) == 0u);
     CHECK(frame(0.f,LocalShadowPass,0,0) == HasSurfaceDispatch);
     CHECK(frame(0.f,0,0,0) == 0u);
-    CHECK(frame(0.f,0,128,0) == HasSurfaceDispatch);
-    CHECK(frame(0.f,0,0,1) == (HasSurfaceDispatch | HasSurfaceHistory));
+    CHECK(frame(0.f,0,128,0) == HasFlashResolve);
+    CHECK(frame(0.f,0,0,1) == HasSurfaceDispatch);
+    CHECK(frame(0.f,LocalShadowPass,1,0) == (HasFlashResolve | HasSurfaceDispatch | HasSurfaceHistory));
+    CHECK(frame(0.f,0,1,0) == HasFlashResolve);
+    CHECK(frame(0.f,LocalShadowPass,1,0) == (HasFlashResolve | HasSurfaceDispatch));
     CHECK(SurfaceFrameOptions(F::SunShadows,0,0.f,0,128,true) == 0u);
     CHECK(SurfaceFrameOptions(F::DiffuseGI,0,0.f,0,0,false) == HasSurfaceDispatch);
 }
