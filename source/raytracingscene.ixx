@@ -3664,16 +3664,11 @@ namespace
         }
         // A streamed-out skeleton or teleport may leave an unrelated old root.
         if (distance2 > 4.f * 4.f) return;
+        const SceneSkin::ChassisTransform frame(root,chassis.rows);
         for (int r = 0; r < 3; ++r)
         {
-            placement.rows[r][3] = chassis.rows[r][3];
-            for (int c = 0; c < 3; ++c)
-            {
-                const float rotation = chassis.rows[r][0] * root[0][c] +
-                    chassis.rows[r][1] * root[1][c] + chassis.rows[r][2] * root[2][c];
-                placement.rows[r][c] = rotation;
-                placement.rows[r][3] += rotation * offset[c];
-            }
+            std::copy_n(frame.rotation[r],3,placement.rows[r]);
+            placement.rows[r][3] = frame.rendered[r] + frame.Rotate(r,offset);
         }
     }
 
@@ -3721,6 +3716,7 @@ namespace
                 if (!meshes.empty()) parts.push_back({*bone, std::move(meshes)});
             }
         }
+        const SceneSkin::ChassisTransform frame(root,vehPlacement.rows);
         for (const auto& wb : wheelInfo.bones)
         {
             if (wb.boneIndex >= boneCount || snapshot.instances.size() == Protocol::MaxInstances)
@@ -3743,32 +3739,10 @@ namespace
             const bool flat = (flats & (1u << ((wb.front ? 0u : 4u) + uint32_t(wb.right)))) != 0;
             const float r = radius * (flat ? 0.78f : 1.f) /
                 (native ? (part->bone.front ? wheelInfo.radiusFront : wheelInfo.radiusRear) : 1.f);
-            float b34[3][4];
-            for (int row = 0; row < 3; ++row)
-            {
-                for (int col = 0; col < 4; ++col)
-                {
-                    float local = 0.f;
-                    for (int k = 0; k < 3; ++k)
-                        local += (bm[col][k] - (col == 3 ? root[3][k] : 0.f)) * root[row][k];
-                    b34[row][col] = local * (col == 0 ? w : col == 3 ? 1.f : r);
-                }
-            }
-            // Reject collapsed/uninitialized wheel bones at origin
-            const float distance2 = b34[0][3]*b34[0][3] + b34[1][3]*b34[1][3] + b34[2][3]*b34[2][3];
-            if (distance2 < 0.04f || distance2 > 40.f * 40.f)
-                continue;
             // Rim, tyre and trim share one bone. Reject a collapsed basis
             // even when a detached wheel still has a plausible translation.
             Placement wheel;
-            for (int row = 0; row < 3; ++row)
-            {
-                const auto& axis = vehPlacement.rows[row];
-                for (int col = 0; col < 4; ++col)
-                    wheel.rows[row][col] = axis[0]*b34[0][col] + axis[1]*b34[1][col] + axis[2]*b34[2][col];
-                wheel.rows[row][3] += axis[3];
-            }
-            if (!ValidPlacement(wheel)) continue;
+            if (!frame.Wheel(bm,w,r,wheel.rows) || !ValidPlacement(wheel)) continue;
             const auto append = [&](const std::shared_ptr<const Mesh>& wheelMesh)
             {
                 if (snapshot.instances.size() >= Protocol::MaxInstances) return;

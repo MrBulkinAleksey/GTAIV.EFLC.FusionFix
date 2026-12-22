@@ -137,6 +137,30 @@ TEST(vehicle_chassis_accepts_both_pose_layouts_and_ignores_padding)
     CHECK(!SceneSkin::RigidChassis(compact));
 }
 
+TEST(vehicle_wheels_follow_the_rendered_chassis_without_losing_local_motion)
+{
+    // Sampled chassis yawed 90 degrees, rendered one rolled 90 degrees.
+    const SceneSkin::WorldMatrix root{{0,1,0},{-1,0,0},{0,0,1},{2048,-1024,64}};
+    const float placement[3][4]{{1,0,0,100},{0,0,-1,50},{0,1,0,8}};
+    const SceneSkin::ChassisTransform frame(root,placement);
+    SceneSkin::WorldMatrix bone{{0,1,0},{0,0,1},{1,0,0},{2049.5f,-1023.25f,63.75f}};
+    float wheel[3][4]{};
+    CHECK(frame.Wheel(bone,0.25f,0.375f,wheel));
+    CHECK(wheel[0][3] == 100.75f && wheel[1][3] == 50.25f && wheel[2][3] == 6.5f);
+    CHECK(wheel[0][0] == 0.25f && wheel[1][1] == -0.375f && wheel[2][2] == -0.375f);
+    // A mirrored axle on the other side has its own suspension and scale.
+    bone[0][1] = -1.f;
+    bone[3][1] = -1024.75f;
+    bone[3][2] += 0.125f;
+    CHECK(frame.Wheel(bone,1.f,1.f,wheel));
+    CHECK(wheel[0][0] == -1.f && wheel[0][3] == 99.25f && wheel[1][3] == 50.125f);
+    CHECK(!frame.Wheel(root,1.f,1.f,wheel));
+    bone[3][0] += 50.f;
+    CHECK(!frame.Wheel(bone,1.f,1.f,wheel));
+    bone[3][0] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!frame.Wheel(bone,1.f,1.f,wheel));
+}
+
 TEST(skin_stale_world_matrices_cannot_stretch_vertices_to_origin)
 {
     const float root[]{ -211.f, 228.f, 15.f };

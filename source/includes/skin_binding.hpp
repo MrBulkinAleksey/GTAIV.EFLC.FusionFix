@@ -213,6 +213,47 @@ namespace SceneSkin
         return true;
     }
 
+    // The skeleton and the rendered chassis may come from different frames.
+    // Compose their rotations once for every wheel on the vehicle. Subtract
+    // the sampled origin before rotating to retain small suspension offsets.
+    struct ChassisTransform
+    {
+        float rotation[3][3];
+        Float3 sampled, rendered;
+
+        ChassisTransform(const WorldMatrix& root, const float (&placement)[3][4])
+        {
+            for (int r = 0; r < 3; ++r)
+            {
+                sampled[r] = root[3][r];
+                rendered[r] = placement[r][3];
+                for (int k = 0; k < 3; ++k)
+                    rotation[r][k] = placement[r][0]*root[0][k] + placement[r][1]*root[1][k] + placement[r][2]*root[2][k];
+            }
+        }
+
+        float Rotate(int row, const float* v) const
+        {
+            const auto& axis = rotation[row];
+            return axis[0]*v[0] + axis[1]*v[1] + axis[2]*v[2];
+        }
+
+        bool Wheel(const WorldMatrix& bone, float width, float radius, float (&out)[3][4]) const
+        {
+            const float hub[]{bone[3][0]-sampled[0], bone[3][1]-sampled[1], bone[3][2]-sampled[2]};
+            const float distance2 = hub[0]*hub[0] + hub[1]*hub[1] + hub[2]*hub[2];
+            if (!(distance2 >= 0.04f && distance2 <= 40.f*40.f)) return false;
+            for (int r = 0; r < 3; ++r)
+            {
+                out[r][0] = Rotate(r,bone[0])*width;
+                out[r][1] = Rotate(r,bone[1])*radius;
+                out[r][2] = Rotate(r,bone[2])*radius;
+                out[r][3] = rendered[r] + Rotate(r,hub);
+            }
+            return true;
+        }
+    };
+
     // RAGE hides an optional vehicle component by collapsing all three
     // axes onto the chassis. The fourth column is padding in the live pose.
     inline bool CollapsedAtRoot(const WorldMatrix& world, const float (&root)[3])
