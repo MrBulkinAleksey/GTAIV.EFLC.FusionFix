@@ -2211,6 +2211,14 @@ float4 ContactShadows_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     return float4(saturate(occlusion * fade * fCSIntensity), 0.0, 0.0, 1.0);
 }
 
+bool LightingHistoryUV(float2 uv, float2 vPos, float rawDepth, out float2 prevUV)
+{
+    float4 clip = HistoryClip(ReconstructViewPos(vPos, DecodeDepth(rawDepth)));
+    bool checkDepth;
+    prevUV = TemporalHistoryUV(uv, clip, checkDepth);
+    return HistoryMatches(prevUV, clip.w, checkDepth, OutsideViewport(prevUV));
+}
+
 // Blends this frame's contact shadows (SSRResultTex, after smoothing) with last frame's
 // accumulation (SSRAccumTex), taken where the surface was last frame; a shadow lies on its
 // surface, so that is where it was. The history is clamped between the least and the most
@@ -2242,11 +2250,9 @@ float4 ContactTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     if (hi <= lo)
         return float4(current, 0.0, 0.0, 1.0);
 
-    float4 clip = HistoryClip(ReconstructViewPos(vPos, DecodeDepth(rawDepth)));
-    bool checkDepth;
-    float2 prevUV = TemporalHistoryUV(uv, clip, checkDepth);
+    float2 prevUV;
     [branch]
-    if (!HistoryMatches(prevUV, clip.w, checkDepth, OutsideViewport(prevUV)))
+    if (!LightingHistoryUV(uv, vPos, rawDepth, prevUV))
         return float4(current, 0.0, 0.0, 1.0);
 
     float history = clamp(tex2Dlod(SSRAccumTex, float4(prevUV, 0, 0)).r, lo, hi);
@@ -2654,6 +2660,13 @@ GIContactOutput GIContactTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
     if (fTemporalBlend <= 0.0 && fContactBlend <= 0.0)
         return o;
 
+    // Both histories follow the same surface. Reject newly exposed pixels
+    // before fetching eight neighbours from each of the two targets.
+    float2 prevUV;
+    [branch]
+    if (!LightingHistoryUV(uv, vPos, rawDepth, prevUV))
+        return o;
+
     // The 3x3 neighbourhoods: indirect light's mean and spread, contact shadows' least and most
     float4 m1 = gi, m2 = gi * gi;
     float lo = contact, hi = contact;
@@ -2684,14 +2697,6 @@ GIContactOutput GIContactTemporal_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
         return o;
     spread = max(spread, 0.25 * abs(m1));
     float4 giLo = m1 - 1.5 * spread, giHi = m1 + 1.5 * spread;
-
-    // Both take the history where the surface was, dropped off screen and where last frame's depth shows another
-    float4 clip = HistoryClip(ReconstructViewPos(vPos, DecodeDepth(rawDepth)));
-    bool checkDepth;
-    float2 prevUV = TemporalHistoryUV(uv, clip, checkDepth);
-    [branch]
-    if (!HistoryMatches(prevUV, clip.w, checkDepth, OutsideViewport(prevUV)))
-        return o;
 
     if (!giNow)
         o.gi = lerp(gi, clamp(tex2Dlod(SSRAccumTex, float4(prevUV, 0, 0)), giLo, giHi), fTemporalBlend);
