@@ -651,12 +651,23 @@ namespace PostFxPass
 
     // The full-size smoothing radius is measured in scene pixels.
     // Older effects still use the general kernel at every pass size.
-    export D3DXHANDLE BindSurfaceDenoise(ID3DXEffect* effect, bool halfSize, float reflectionMode)
+    export D3DXHANDLE BindSurfaceDenoise(ID3DXEffect* effect, bool halfSize, float reflectionMode,
+                                        IDirect3DTexture9* depth)
     {
         const auto& R = PostFxResources;
         const auto& h = R.SSREffectHandles;
         const float radius = halfSize ? R.fSSRDenoiseRadius * 0.5f : R.fSSRDenoiseRadius;
         if (FAILED(effect->SetFloat(h.fDenoiseSSROnly, reflectionMode))) return nullptr;
+        // The fallback G-buffer depth can outlive a render-scale change.
+        // Merge depth taps only on a matching full-resolution grid.
+        if (!halfSize && depth)
+        {
+            const auto full = radius == 1.f ? h.techSSRDenoiseFullUnit :
+                              radius == 2.f ? h.techSSRDenoiseFullTwo : nullptr;
+            D3DSURFACE_DESC desc{};
+            if (full && SUCCEEDED(depth->GetLevelDesc(0, &desc)) &&
+                desc.Width == R.sceneWidth && desc.Height == R.sceneHeight) return full;
+        }
         if (radius == 1.0f && h.techSSRDenoiseUnit) return h.techSSRDenoiseUnit;
         if (FAILED(effect->SetFloat(h.fDenoiseRadius, radius))) return nullptr;
         return h.techSSRDenoise;

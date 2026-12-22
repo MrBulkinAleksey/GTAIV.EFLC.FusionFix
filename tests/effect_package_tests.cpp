@@ -89,7 +89,7 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
     std::vector<DWORD> words(effect.size() / sizeof(DWORD));
     std::memcpy(words.data(), effect.data(), effect.size());
     unsigned checked = 0;
-    bool generalFilter = false, unitFilter = false;
+    bool generalFilter = false, unitFilter = false, fullUnitFilter = false, fullTwoFilter = false;
     for (size_t start = 0; start + 2 < words.size(); ++start)
     {
         // The CTAB comment contains a second copy of the shader version.
@@ -122,16 +122,19 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
         }
         if (denoise)
         {
-            // Sampler slots can vary. Both kernels retain thirteen depth
-            // reads, but only the general one needs thirteen colour reads.
-            unsigned full = 0, cross = 0;
+            // Sampler slots can vary. Matched grids need one depth read
+            // per distinct colour tap. Half-size colour keeps all depths.
+            unsigned full = 0, cross = 0, two = 0;
             for (DWORD reads : samples)
             {
                 full += reads == 13;
                 cross += reads == 5;
+                two += reads == 9;
             }
             generalFilter |= full == 2;
             unitFilter |= full == 1 && cross == 1;
+            fullUnitFilter |= cross == 2;
+            fullTwoFilter |= two == 2;
             std::printf("%s denoise reads per sampler", name);
             for (DWORD reads : samples)
                 if (reads) std::printf(" %lu", reads);
@@ -141,7 +144,8 @@ static bool CheckEffectShaders(const std::string& effect, const char* name)
         start = i - 1;
     }
     std::printf("%s checked %u compiled march limits\n", name, checked);
-    return checked != 0 && (std::strcmp(name, "SSR") != 0 || (generalFilter && unitFilter));
+    return checked != 0 && (std::strcmp(name, "SSR") != 0 ||
+        (generalFilter && unitFilter && fullUnitFilter && fullTwoFilter));
 }
 
 TEST(fxc_loop_guard_follows_the_signed_scalar_consumed_by_break_ge)

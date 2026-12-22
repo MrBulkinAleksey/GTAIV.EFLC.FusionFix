@@ -1926,18 +1926,26 @@ static const float2 DenoiseOffsets[12] =
     float2( 0.473, -0.480), float2(-0.473,  0.480)
 };
 
+float DenoiseDepthWeight(float2 tap, float centreZ)
+{
+    return saturate(1.0 - abs(LinearDepth(tap) - centreZ) / (centreZ * 0.02));
+}
+
+float DenoiseSpatialWeight(float2 offset)
+{
+    return exp(-dot(offset, offset) * 2.0);
+}
+
 float DenoiseWeight(float2 tap, float2 offset, float centreZ)
 {
-    float w = exp(-dot(offset, offset) * 2.0);
-    return w * saturate(1.0 - abs(LinearDepth(tap) - centreZ) / (centreZ * 0.02));
+    return DenoiseSpatialWeight(offset) * DenoiseDepthWeight(tap, centreZ);
 }
 
 // At radius one the point-sampled colour taps land on the centre and
-// these four neighbours. The full-size depth grid still needs all twelve
-// positions, including on odd grids. Share this kernel with GI and contacts.
+// these four neighbours. Half-size passes retain all twelve depth taps.
 static const float2 DenoiseAxis[4] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1) };
 
-float4 UnitCrossWeights(float2 uv, out float centreWeight)
+float4 UnitCrossWeights(float2 uv, out float centreWeight, bool fullGrid)
 {
     float centreZ = LinearDepth(uv);
     centreWeight = 1.0;
@@ -1946,13 +1954,35 @@ float4 UnitCrossWeights(float2 uv, out float centreWeight)
     for (int j = 0; j < 12; ++j)
     {
         float2 offset = DenoiseOffsets[j];
-        float w = DenoiseWeight(uv + offset * vec2InvViewportSize, offset, centreZ);
+        float w = DenoiseSpatialWeight(offset);
+        if (!fullGrid) w *= DenoiseDepthWeight(uv + offset * vec2InvViewportSize, centreZ);
         // Constant after unrolling. No offset rounds to a diagonal.
         float2 pixel = round(offset);
         if (all(pixel == 0.0)) centreWeight += w;
         else weights += w * saturate(float4(-pixel.x, pixel.x, -pixel.y, pixel.y));
     }
+    if (fullGrid)
+    {
+        // The centre always has depth weight one.
+        [unroll]
+        for (int k = 0; k < 4; ++k)
+            weights[k] *= DenoiseDepthWeight(uv + DenoiseAxis[k] * vec2InvViewportSize, centreZ);
+    }
     return weights;
+}
+
+// At two full-size texels the first eight offsets cover every distinct
+// point. Fold the last four spatial weights into those points at compile
+// time. Colour and depth have matching point samplers on this grid.
+float FullDenoiseWeight(float2 uv, float2 offset, float centreZ)
+{
+    float2 pixel = round(2.0 * offset);
+    float w = DenoiseSpatialWeight(offset);
+    [unroll]
+    for (int k = 8; k < 12; ++k)
+        if (all(round(2.0 * DenoiseOffsets[k]) == pixel))
+            w += DenoiseSpatialWeight(DenoiseOffsets[k]);
+    return w * DenoiseDepthWeight(uv + pixel * vec2InvViewportSize, centreZ);
 }
 
 // Each pixel decides on its own whether its ray hit and where, so neighbours on a car panel
@@ -1961,7 +1991,7 @@ float4 UnitCrossWeights(float2 uv, out float centreWeight)
 // weighted by depth so a bonnet does not pick up the road behind it. Contact shadows and
 // indirect light (fDenoiseSSROnly 0) are plain values, alpha included: indirect light keeps
 // the share of the ambient it replaces there.
-float4 DenoiseSurface(float2 uv, bool unitRadius)
+float4 DenoiseSurface(float2 uv, bool unitRadius, bool fullGrid)
 {
     // The point sampler holds the original trace for both SSR modes.
     // The non-receiver sentinel already encodes the depth, gloss and wetness test.
@@ -1988,8 +2018,8 @@ float4 DenoiseSurface(float2 uv, bool unitRadius)
     // Where every tap reads what the centre does, the blur gives the centre back, whatever the
     // weights: for contact shadows most of the screen, lit through. Telling that takes the
     // colour taps alone, not the depth of every tap, which is most of what the pass costs.
-    // The two entry points specialize the loop bounds at compile time.
-    const int count = unitRadius ? 4 : 12;
+    // The entry points specialize the loop bounds at compile time.
+    const int count = unitRadius ? 4 : fullGrid ? 8 : 12;
     float4 s[12];
     bool same = true;
     [unroll]
@@ -1997,6 +2027,7 @@ float4 DenoiseSurface(float2 uv, bool unitRadius)
     {
         // Keep even the unused arm in bounds when FXC unrolls twelve taps.
         float2 delta = unitRadius ? DenoiseAxis[min(i, 3)] * vec2InvViewportSize : DenoiseOffsets[i] * radius;
+        if (fullGrid && !unitRadius) delta = round(2.0 * DenoiseOffsets[i]) * vec2InvViewportSize;
         s[i] = tex2Dlod(SSRResultTex, float4(uv + delta, 0, 0));
         same = same && all(s[i] == centre);
     }
@@ -2006,7 +2037,7 @@ float4 DenoiseSurface(float2 uv, bool unitRadius)
 
     float centreZ = 0.0, weightSum = 1.0;
     float4 weights = 0.0;
-    if (unitRadius) weights = UnitCrossWeights(uv, weightSum);
+    if (unitRadius) weights = UnitCrossWeights(uv, weightSum, fullGrid);
     else centreZ = LinearDepth(uv);
     float colourWeight = weightSum * (fDenoiseSSROnly > 0.0 ? centre.a : 1.0);
     float4 sum = float4(centre.rgb * colourWeight, colourWeight);
@@ -2016,7 +2047,9 @@ float4 DenoiseSurface(float2 uv, bool unitRadius)
     for (int j = 0; j < count; ++j)
     {
         float w = weights[min(j, 3)];
-        if (!unitRadius)
+        if (fullGrid && !unitRadius)
+            w = FullDenoiseWeight(uv, DenoiseOffsets[j], centreZ);
+        else if (!unitRadius)
             w = DenoiseWeight(uv + DenoiseOffsets[j] * radius, DenoiseOffsets[j], centreZ);
         colourWeight = w * (fDenoiseSSROnly > 0.0 ? s[j].a : 1.0);
         sum += float4(s[j].rgb * colourWeight, colourWeight);
@@ -2031,12 +2064,22 @@ float4 DenoiseSurface(float2 uv, bool unitRadius)
 
 float4 SSRDenoise_PS(float2 uv : TEXCOORD0) : COLOR0
 {
-    return DenoiseSurface(uv, false);
+    return DenoiseSurface(uv, false, false);
 }
 
 float4 SSRDenoiseUnit_PS(float2 uv : TEXCOORD0) : COLOR0
 {
-    return DenoiseSurface(uv, true);
+    return DenoiseSurface(uv, true, false);
+}
+
+float4 SSRDenoiseFullUnit_PS(float2 uv : TEXCOORD0) : COLOR0
+{
+    return DenoiseSurface(uv, true, true);
+}
+
+float4 SSRDenoiseFullTwo_PS(float2 uv : TEXCOORD0) : COLOR0
+{
+    return DenoiseSurface(uv, false, true);
 }
 
 // Contact shadows: a short ray from each pixel towards the sun through the depth buffer. The
@@ -2472,7 +2515,7 @@ GIContactOutput DenoiseUnitCross(float2 uv, GIContactOutput centre)
         return centre;
 
     float centreWeight;
-    float4 weights = UnitCrossWeights(uv, centreWeight);
+    float4 weights = UnitCrossWeights(uv, centreWeight, false);
     float total = centreWeight + dot(weights, float4(1, 1, 1, 1));
     float4 sum = centre.gi * centreWeight;
     [unroll]
@@ -2933,6 +2976,24 @@ technique SSRDenoiseUnit
     {
         VertexShader = compile vs_3_0 FullscreenQuadVS();
         PixelShader = compile ps_3_0 SSRDenoiseUnit_PS();
+    }
+}
+
+technique SSRDenoiseFullUnit
+{
+    pass P0
+    {
+        VertexShader = compile vs_3_0 FullscreenQuadVS();
+        PixelShader = compile ps_3_0 SSRDenoiseFullUnit_PS();
+    }
+}
+
+technique SSRDenoiseFullTwo
+{
+    pass P0
+    {
+        VertexShader = compile vs_3_0 FullscreenQuadVS();
+        PixelShader = compile ps_3_0 SSRDenoiseFullTwo_PS();
     }
 }
 

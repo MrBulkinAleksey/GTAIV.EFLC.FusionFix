@@ -373,6 +373,7 @@ public:
         D3DXHANDLE fUseGBufferNormals;
         D3DXHANDLE PreWaterTex2D, PostWaterTex2D, PrevDepthTex2D, fUsePrevDepth, vec2PrevDepthRange;
         D3DXHANDLE fDenoiseRadius, fDenoiseSSROnly, techSSRDenoise, techSSRDenoiseUnit, fPassThinObjects, fStepJitter, fTowardCamera, fReflectionBlur, fDistanceFade, fFallback, fNeighbourFill, fFillMinDistance, fSpreadRadius, fVehicleScale;
+        D3DXHANDLE techSSRDenoiseFullUnit, techSSRDenoiseFullTwo;
         D3DXHANDLE vec4SunView, fCSLength, fCSThickness, fCSMaxViewDistance, fCSIntensity, fCSGrassGloss, techContactShadows;
         D3DXHANDLE techContactTemporal, vec2NoiseOffset, techContactUpsample;
         D3DXHANDLE vec2InvViewportSize, fNearPlane, fLogDepthRange, vec4ProjInfo;
@@ -1795,6 +1796,8 @@ public:
                 h.vec2NoiseOffset = SSREffect->GetParameterByName(nullptr, "vec2NoiseOffset");
                 h.techSSRDenoise = SSREffect->GetTechniqueByName("SSRDenoise");
                 h.techSSRDenoiseUnit = SSREffect->GetTechniqueByName("SSRDenoiseUnit");
+                h.techSSRDenoiseFullUnit = SSREffect->GetTechniqueByName("SSRDenoiseFullUnit");
+                h.techSSRDenoiseFullTwo = SSREffect->GetTechniqueByName("SSRDenoiseFullTwo");
                 h.techSSRDebug = SSREffect->GetTechniqueByName("SSRDebug");
                 h.techEnvironment = SSREffect->GetTechniqueByName("CaptureEnvironment");
                 h.EnvironmentColorTex2D = SSREffect->GetParameterByName(nullptr, "EnvironmentColorTex2D");

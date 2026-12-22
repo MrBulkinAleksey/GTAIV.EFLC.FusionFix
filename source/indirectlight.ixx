@@ -276,7 +276,7 @@ export void RenderIndirectLight(ScreenLightingPass& lighting)
     IDirect3DTexture9* gathered = gi.targets[source].texture;
     if (source == Layout::Raw && filter.surface && R.fSSRDenoiseRadius > 0.0f && h.techSSRDenoise)
     {
-        const auto denoise = BindSurfaceDenoise(effect, true, 0.0f);
+        const auto denoise = BindSurfaceDenoise(effect, true, 0.0f, depth);
         if (SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, gathered)) &&
             DrawEffectPass(pDevice, effect, denoise, filter.surface, width, height, kProfGIDenoise))
             gathered = filter.texture;

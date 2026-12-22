@@ -74,7 +74,7 @@ static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, L
     IDirect3DTexture9* result = work.targets[source].texture;
     if (source == Layout::Raw && filter.surface)
     {
-        const auto denoise = BindSurfaceDenoise(effect, half, 0.0f);
+        const auto denoise = BindSurfaceDenoise(effect, half, 0.0f, LightingDepth());
         if (SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, result)) &&
             DrawEffectPass(pDevice, effect, denoise, filter.surface, passWidth, passHeight, kProfContactDenoise))
             result = filter.texture;

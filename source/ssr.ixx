@@ -498,7 +498,7 @@ export void RenderScreenSpaceReflections()
     {
         const bool bound = SUCCEEDED(effect->SetTexture(h.SSRResultTex2D, ssrTex)) &&
                            SUCCEEDED(effect->SetTexture(h.SSRFallbackTex2D, trace));
-        const auto denoise = BindSurfaceDenoise(effect, half, rtOn ? 2.0f : 1.0f);
+        const auto denoise = BindSurfaceDenoise(effect, half, rtOn ? 2.0f : 1.0f, depth);
         SSRTrace::Contents(pDevice, "denoise input", ssrTex);
         denoised = bound && DrawEffectPass(pDevice, effect, denoise, filterSurface, passWidth, passHeight, kProfSSRDenoise);
         effect->SetTexture(h.SSRFallbackTex2D, nullptr);
