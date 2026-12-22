@@ -29,8 +29,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     // Ambient hemisphere from the environment inputs
     const float hemiDown = saturate(-normal.z * 0.5 + 0.5);
     float3 diffuse = albedo * ambientColor * lerp(1.0, 0.85, hemiDown) * ambientScale;
-    // Visibility modulates the ambient hemisphere only. Directional
-    // shadows, lamp visibility and indirect returns are traced separately.
+    // Apply linear visibility to the hemisphere. Direct lights may request
+    // their own response below. Sun and indirect returns stay independent.
     const bool nativeWorld = reflection && (hit.family & MetaVertexVisibility) && paintCurve.z > 0.0;
     if (nativeWorld) diffuse = albedo * max(0.0,paintAmbient + hemiDown * paintHemisphere);
     diffuse *= 1.0 - hit.ambientLoss;
@@ -157,7 +157,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         const float attenDist = RangeAttenuation(light, falloff);
         if (attenDist <= 0.0) continue;
 
-        const float atten = DirectAttenuation(light, normal, dir, attenDist);
+        const float atten = DirectAttenuation(light, normal, dir, attenDist) *
+            DirectVisibilityWeight(light.pad.x,hit.ambientLoss);
         if (atten <= 0.0) continue;
 #ifdef DXR_COMPACT_TRACE
         // Driver fallback. Keep direct lighting without the extra local shadow and sign rays.

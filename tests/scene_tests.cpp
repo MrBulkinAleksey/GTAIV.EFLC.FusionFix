@@ -3030,6 +3030,20 @@ TEST(ambient_visibility_retains_corner_weights_and_does_not_shift_ordinary_strea
     CHECK(MaterialAmbientLoss(1.f,1.f,1.f,1.f,1.f) == 0.f);
 }
 
+TEST(scene_direct_visibility_matches_deferred_lamp_weights)
+{
+    using DxrReflections::DirectVisibilityWeight;
+    CHECK(DirectVisibilityWeight(0.f,1.f) == 1.f);
+    CHECK(DirectVisibilityWeight(1234.f,1.f) == 1.f);
+    CHECK(DirectVisibilityWeight(-0.5f,0.f) == 1.f);
+    CHECK(DirectVisibilityWeight(-0.5f,1.f) == 0.5f);
+    // PS14 writes twice the visibility weight to the FP16 accumulation alpha.
+    const auto alpha = [](float z) { return 2.f * DirectVisibilityWeight(-0.5f,1.f-z); };
+    CHECK(std::abs(alpha(75.f/255.f) - 1.1719f) < 0.003f);
+    CHECK(std::abs(alpha(76.f/255.f) - 1.1758f) < 0.003f);
+    CHECK(std::abs(alpha(66.f/255.f) - 1.1328f) < 0.003f);
+}
+
 TEST(emitter_channel_requires_three_matching_valid_controls)
 {
     using namespace DxrReflections;
@@ -6500,6 +6514,10 @@ TEST(scene_light_cell_keys_track_shape_and_window_emission)
     CHECK(nearKey != farKey);
     lamp.Flags |= F::Volume(0.5f,1.f);
     lamp.Pad[1] = 3.f;
+    CHECK(LightCellKey(lamp) == farKey);
+    lamp.Pad[0] = -0.5f;
+    CHECK(LightCellKey(lamp) != farKey);
+    lamp.Pad[0] = 1234.f;
     CHECK(LightCellKey(lamp) == farKey);
     lamp.Flags = F::Window | F::Fill;
     lamp.Pad[0] = 0.1f;

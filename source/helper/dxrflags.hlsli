@@ -326,6 +326,13 @@ DXR_SHARED float MaterialAmbientLoss(float r, float g, float weightR, float weig
     return loss > 0.f ? (loss < 1.f ? loss : 1.f) : 0.f;
 }
 
+DXR_SHARED float DirectVisibilityWeight(float control, float ambientLoss)
+{
+    const float visibility = 1.f - ambientLoss;
+    const float weight = visibility * visibility - control;
+    return control < 0.f && weight < 1.f ? weight : 1.f;
+}
+
 // Vertex alpha encodes one of 15 controls. A mixed or invalid
 // triangle needs per-vertex gains and cannot share a history tag.
 DXR_SHARED DXR_UINT EmitterChannel(DXR_UINT a, DXR_UINT b, DXR_UINT c)

@@ -213,6 +213,8 @@ namespace DxrReflections
             mix(light.Pad[0]); // vertical half-height
             mix(light.Pad[1]); // associated pane, zero for shadow only
         }
+        else if (light.Pad[0] < 0.f)
+            mix(light.Pad[0]); // direct visibility response
         for (int j = 0; j < 3; ++j)
             key = key * 16777619u + QuantizeLighting(light.Position[j]) + QuantizeLighting(light.Color[j]) * 257u +
                 QuantizeLighting(light.Direction[j]) * 65537u;

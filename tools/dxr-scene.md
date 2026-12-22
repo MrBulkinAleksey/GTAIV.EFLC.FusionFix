@@ -229,7 +229,7 @@ Check short screen contacts near a car and along a shaded curb during a slow pan
 
 At the LOMBANK entrance near (-400, 1194, 15), look at the square pillar and pavement through the reflection in the right pane. Compare the shaded return of the pillar with the sunlit outer face. Check a slow pan until reflected paving crosses the bottom edge of the source image. Inspect the world reflection capture first. This pane may be drawn as opaque polished geometry even when the separate storefront buffer is empty.
 
-The GTA adapter reads the two exposure channels of opaque gta_default, gta_spec, gta_normal and gta_normal_spec surfaces. It combines VS constants c39.z, c40.z and c45.xy into frame weights. The optional visibility stream uses the standard RGBA upload and one packed GPU word per triangle. Only the ambient hemisphere receives this attenuation. Check that the direct sun and lamp shadows remain independent and that a zero-weight frame keeps full ambient visibility.
+The GTA adapter reads the two exposure channels of opaque gta_default, gta_spec, gta_normal and gta_normal_spec surfaces. It combines VS constants c39.z, c40.z and c45.xy into frame weights. The optional visibility stream uses the standard RGBA upload and one packed GPU word per triangle. The ambient hemisphere takes linear visibility. For non-projected map fixtures the adapter also requests the deferred PS6, PS8 and PS14 response `saturate(0.5 + visibility²)` before ranking direct lights. A tile with GBuffer2.z of 75/255 should receive about 59% of the fixture contribution before shadowing. Check that sun, fill and vehicle lights stay independent and that a zero-weight frame keeps full visibility.
 
 ## Vehicle lights
 

@@ -4341,11 +4341,17 @@ namespace
         constexpr auto exclude = rage::LF_VEHICLE | rage::LF_TRAFFIC | rage::LF_STATIC_SHADOW | rage::LF_DYNAMIC_SHADOW;
         if (light->mType == rage::LT_POINT && (light->mFlags & (required | exclude)) == required)
             entry.Flags |= Protocol::LightFlags::Window;
+        // Deferred PS6, PS8 and PS14 modulate direct light on world
+        // materials with saturate(0.5 + visibility^2). Projected lights
+        // have a separate set of techniques with different visibility rules.
+        constexpr auto fixtureMask = rage::LF_MAP | rage::LF_FILLER | rage::LF_TRAFFIC | rage::LF_VEHICLE;
+        const bool fixture = (light->mFlags & fixtureMask) == rage::LF_MAP;
+        if (fixture && !light->mProjTexHash)
+            entry.Pad[0] = -0.5f;
         // Tag native fixtures for selection and off-screen shadow casters.
         // Strip this hint before transport. The light origin can be metres
         // away from the luminous surface, especially in tunnels.
-        if (!(light->mFlags & (rage::LF_FILLER | rage::LF_TRAFFIC | rage::LF_VEHICLE)) &&
-            (light->mFlags & rage::LF_MAP) && (light->mType == rage::LT_SPOT || light->mCoronaTexHash))
+        if (fixture && (light->mType == rage::LT_SPOT || light->mCoronaTexHash))
             entry.Flags |= Protocol::LightFlags::Lamp;
         return true;
     }

@@ -522,6 +522,8 @@ namespace RenderScene
         // Window Pad[1] is the one-based published pane for a drawn fill, zero for shadow-only.
         // Moving spots use Pad[0] for an exactly representable owner reference
         // and beam channel. Zero means no verified owner (including older senders).
+        // A negative Pad[0] on a direct light opts into vertex visibility
+        // with weight saturate(visibility^2 + abs(Pad[0])).
         float Pad[2];
     };
 
