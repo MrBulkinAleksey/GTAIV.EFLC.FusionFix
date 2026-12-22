@@ -835,6 +835,8 @@ The adapter supplies `Packet::WaterMap.eyeHeight` in metres above the raster gui
 
 In an Evaluate capture, check the secondary colour at t10. A valid pre-fog capture supplies it. With that input missing, t10 and t2 refer to the same HDR scene. The storefront path still requires a genuine pre-fog capture and the late ticker still samples t2.
 
+Disable SSR, SSGI, RT GI and world reflections. With only water shadows, refraction or caustics enabled, check that the host skips the pre-fog history copy and ticker replay. The water mask and guide still update. Enabling water reflections at positive intensity should restore the copy even if water is drawn after fog. Check that zero reflection intensity disables this copy again and that RT GI can request it independently.
+
 With RT diffuse GI alone and SSR and SSGI off, inspect a parked car against the pavement, then drive past it. Check the paint outline for borrowed light and watch an on-screen bounce through fog. Toggle SSR and check that the bounce retains the same pre-fog source. In a capture, fog alone should need neither material IDs nor diffuse albedo. Water shadows, refraction and caustics without water reflections should not transfer the pre-fog scene to the helper.
 
 Switch from FSR or DLAA to local TAA with all RT effects off. Resume gameplay and check for one `Local rendering` release in each log and a helper memory report. The game should present locally, with no helper image left over it. Switch back to the upscaler and check that generation starts with a reset. Repeat with native RT enabled. In that case the helper should keep the scene and switch to Native DXR without generating frames. Pausing by itself should keep the active configuration.

@@ -462,7 +462,7 @@ private:
         {
             auto& R = PostFxResources;
             if (!R.bSSRHistoryThisFrame || R.nSSRHistoryFrame != FrameHistory::Frame()) return nullptr;
-            if (!R.SSREnabled() && (lens || (!R.RTReflectionsEnabled() && !R.RTWaterFlags()))) return nullptr;
+            if (!R.SSREnabled() && (lens || !R.RTReflectionHistoryEnabled())) return nullptr;
             return R.SSRHistorySurf;
         };
         Upscaler::RayTracingRequested = []()
@@ -962,9 +962,9 @@ private:
     static void CaptureFogHistory(IDirect3DDevice9* pDevice, IDirect3DBaseTexture9* scene, IDirect3DSurface9* hdr)
     {
         auto& R = PostFxResources;
-        // Screen hits in RT GI must also see the scene before fog when
-        // all screen-space effects and reflections are switched off.
-        if (R.SSRHistorySurf && (R.SSREnabled() || R.RTReflectionsEnabled() || R.RTWaterFlags() || R.SSGIEnabled() ||
+        // Match ScreenGuides::Required for pre-fog colour. Water can still
+        // draw after fog, so its current guide may not be available yet.
+        if (R.SSRHistorySurf && (R.SSREnabled() || R.RTReflectionHistoryEnabled() || R.SSGIEnabled() ||
             (R.RTDiffuseGIEnabled() && Upscaler::IsAvailable(Upscaler::Backend::Native))))
         {
             bool captured = false;

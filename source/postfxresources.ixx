@@ -1384,6 +1384,10 @@ public:
     float fRTReflectionsRadius = 300.0f;
     float fRTGlassRoughness = 0.12f;
     float fRTWaterIntensity = 1.0f;
+    bool RTReflectionHistoryEnabled() const
+    {
+        return RTReflectionsEnabled() || RayTracingSceneProtocol::WaterFlags::Reflects(RTWaterFlags(), fRTWaterIntensity);
+    }
     float fRTVolumeLightBoost = 2.0f;
     float fRTGlassBlend = 1.0f;
     // SSRWetGround: while it rains, SSR on ground facing up that is under the
