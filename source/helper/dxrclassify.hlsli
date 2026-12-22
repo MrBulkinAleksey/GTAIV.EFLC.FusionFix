@@ -9,7 +9,8 @@ bool IsSsrSkipped(uint2 coord)
     const int2 maxP = int2(min(uint2(ssrW, ssrH), max(renderSize / 2u, 1u))) - 1;
     const int2 p = min(int2(coord >> 1), maxP);
     // Raw SSRTrace_PS alpha is -1 for no surface, -0.25 for a pane replay
-    // awaiting DXR, zero for a miss and positive for SSR hit confidence.
+    // awaiting DXR, [-1/8,0) for a facade fallback, zero for a miss and
+    // positive for SSR hit confidence.
     // Keep a cardinal margin for motion. On odd grids a diagonal
     // resolve can also use this DXR pixel even with a static camera.
     if (ssrTrace[p].a < 0.85)

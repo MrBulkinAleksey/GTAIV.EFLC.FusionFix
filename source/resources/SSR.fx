@@ -898,10 +898,11 @@ float SSRSurfaceWeight(float2 uv, out float wetOnly, out float rawDepth, out flo
     if (min(spec.x, spec.z) < 0.5 / 255.0)
         return 0.0;
     gloss = spec.y;
-    // The trace, replay and diagnostic passes consume only the sign. Any
-    // finish or film can only raise it. Only the composite needs the ramps.
-    if (testOnly && gloss > fGlossCutoff) return 1.0;
-    float weight = testOnly ? 0.0 : DryReflectionWeight(gloss);
+    // The hybrid trace also needs the finish on already glossy surfaces
+    // to keep a DXR reflection out of the screen history filter.
+    bool dry = gloss > fGlossCutoff;
+    if (testOnly && dry && (!allowFinish || fUseRayReflections <= 0.5)) return 1.0;
+    float weight = testOnly ? (dry ? 1.0 : 0.0) : DryReflectionWeight(gloss);
 
     // Reject partial mask coverage below the cutoff before sampling either
     // normal or ID. Match FinishGlossBound in dxrflags.hlsli.
@@ -927,7 +928,7 @@ float SSRSurfaceWeight(float2 uv, out float wetOnly, out float rawDepth, out flo
             finishGloss = bound;
             return weight;
         }
-        if (testOnly) return maxWet > 0.0 && z > 0.75 ? 1.0 : 0.0;
+        if (testOnly) return dry || (maxWet > 0.0 && z > 0.75) ? 1.0 : 0.0;
         float wet = maxWet * smoothstep(0.75, 0.9, z);
         wetOnly = saturate(wet - weight);
         weight = max(weight, wet);
@@ -935,13 +936,22 @@ float SSRSurfaceWeight(float2 uv, out float wetOnly, out float rawDepth, out flo
     return weight;
 }
 
+bool SSRReceiver(float2 uv, out float rawDepth, bool allowFinish, out float finishGloss)
+{
+    float wetOnly, gloss;
+    float weight = SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss, true, allowFinish, finishGloss);
+    [branch] if (finishGloss > 0.0)
+    {
+        if (tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r < 0.5 / 255.0) return true;
+        finishGloss = 0.0;
+    }
+    return weight > 0.0;
+}
+
 bool SSRReceiver(float2 uv, out float rawDepth, bool allowFinish)
 {
-    float wetOnly, gloss, finishGloss;
-    if (SSRSurfaceWeight(uv, wetOnly, rawDepth, gloss, true, allowFinish, finishGloss) > 0.0) return true;
-    [branch] if (finishGloss > 0.0)
-        return tex2Dlod(SkinIDTex, float4(uv, 0, 0)).r < 0.5 / 255.0;
-    return false;
+    float finishGloss;
+    return SSRReceiver(uv, rawDepth, allowFinish, finishGloss);
 }
 
 bool SSRReceiver(float2 uv)
@@ -1341,6 +1351,9 @@ static const float4 kNoSurface = -1.0;
 // but leave the paint pixel available for a ray from the actual receiver.
 // The raw trace is point sampled. Only the helper's skip mask is resized.
 static const float kPaneFallback = -0.25;
+// A facade keeps the original screen confidence for disocclusions. The
+// negative range [-1/8,0) excludes both the pane and non-receiver tags.
+static const float kFacadeFallback = -0.125;
 
 bool NoSurface(float4 trace)
 {
@@ -1350,8 +1363,8 @@ bool NoSurface(float4 trace)
 TraceOutput SSRTrace_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
 {
     TraceOutput o = (TraceOutput)0;
-    float rawDepth;
-    if (!SSRReceiver(uv, rawDepth, true))
+    float rawDepth, finishGloss;
+    if (!SSRReceiver(uv, rawDepth, true, finishGloss))
     {
         o.colour = kNoSurface;
         o.distance = kNoSurface;
@@ -1389,6 +1402,13 @@ TraceOutput SSRTrace_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
         return o;
     }
     o.colour = HitColour(hit, fReflectionBlur);
+    // Only the plateau of SSR_PS's preference ramp is fully ray-owned.
+    // DenoiseSurface reads confidence and SSRTemporal_PS reads distance.
+    if (fUseRayReflections > 0.5 && finishGloss >= 0.85 && dot(C,C) <= 64.0 && ViewToWorld(C).z <= -0.5)
+    {
+        o.colour.a *= kFacadeFallback;
+        o.distance = 0.0;
+    }
     return o;
 }
 
@@ -1619,6 +1639,7 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
     if (surfaceWeight <= 0.0)
         return 0.0;
     float4 r = hit;
+    if (r.a < 0.0 && r.a >= kFacadeFallback) r.a /= kFacadeFallback;
     if (fDebugMode < -0.5) r.rgb = float3(0,0,1);
     float2 mask = 0.0;
     [branch]
