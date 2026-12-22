@@ -125,6 +125,8 @@ Check `DXR light grid` alongside the 300-frame GPU timing report. With a fixed c
 
 With the same lights and XY tile, move the eye vertically from 10.1 to 10.9 m. Both cluster resolutions stay centred at 10.5 m and can reuse the masks. Crossing 11 m must rebuild both levels. Check the same transition below zero and compare the edge of a paired beam on the fine grid with the grid disabled.
 
+The grid report counts each build once. `reset` covers an unavailable previous grid, history reset or tile change. `key` covers changed lamp membership inputs or grid settings. `height` counts crossings with an otherwise reusable grid. `reused across heights` is the subset of reused frames whose eye height differs from the last build.
+
 - Compare `DXR early exits per frame` with `DXR selective per frame` and the classify GPU duration. A material rejection skips unprojection for a pixel that previously could fail later. It does not imply a saved DXR traversal.
 - Compare first blockers against single emitter queries. Check dimmer-controlled lenses and layered signs in front of opaque walls. Keep exposure, budget and camera position consistent.
 - For periodic CPU spikes compare `DXR.Collect.Static` with `DXR.Static.Scan`, `DXR.Static.Rank`, `DXR.Static.LodMeshes` and `DXR.Static.Instances`. The latter four measure pool traversal, visibility and sorting, parent selection and model resolution, and placement assembly. These are nested timings. Use a capture long enough for several refreshes and compare p95 and p99 frame times.

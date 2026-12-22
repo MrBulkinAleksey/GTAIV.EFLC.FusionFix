@@ -5963,6 +5963,22 @@ TEST(scene_light_cluster_height_keeps_both_grids_stable_within_a_metre)
     }
 }
 
+TEST(scene_light_grid_reports_height_only_when_the_light_key_is_stable)
+{
+    using namespace DxrReflections;
+    CHECK(PlanLightGrid(false,5,5,1.f,1.f) == GridWork::Reset);
+    CHECK(PlanLightGrid(true,0,0,1.f,1.f) == GridWork::Reset);
+    CHECK(PlanLightGrid(true,5,4,1.f,2.f) == GridWork::Changed);
+    CHECK(PlanLightGrid(true,5,5,1.f,2.f) == GridWork::Height);
+    CHECK(PlanLightGrid(true,5,5,1.f,1.f) == GridWork::Reuse);
+    CHECK(PlanLightGrid(true,5,5,1.f,1.5f) == GridWork::ReuseBand);
+    LightGridStats stats{};
+    for (auto work : {GridWork::Off,GridWork::Reset,GridWork::Changed,GridWork::Height,
+                      GridWork::Reuse,GridWork::ReuseBand})
+        stats.Record(work);
+    CHECK(stats.Builds() == 3 && stats.reused == 2 && stats.band == 1);
+}
+
 TEST(scene_light_mask_bounds_preserve_spot_pairs_and_reject_unlit_corners)
 {
     using DxrReflections::LightBounds;

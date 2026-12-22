@@ -1248,7 +1248,7 @@ namespace DxrReflections
                 // Only the outer level owns the separate four-word sun hints.
                 const UINT lightGridSlices = (disabled & Protocol::PerfDisable::SparseLights) ? 64u :
                     (cb.lightCount >= 16u ? 16u : 8u);
-                bool skipLightGridDispatch = false;
+                GridWork gridWork = GridWork::Off;
                 uint64_t curLightGridHash = 0;
                 if (!gridFailed &&
                     (sunGrid || (cb.lightCount >= 8 && (reflections || (cb.flags & F::DiffuseGI)))) &&
@@ -1272,9 +1272,8 @@ namespace DxrReflections
                                 curLightGridHash = LightGridKey(cb.lights,cb.lightCount,cb.qualityFlags,disabled,useTree);
                                 // Hints tolerate vertical shifts across bands. Masks require
                                 // the exact height used by both cluster resolutions.
-                                if (retain && ClusterHeight(gridAnchor[2]) == ClusterHeight(cb.eyePosition[2]) &&
-                                    lastLightGridHash != 0 && curLightGridHash == lastLightGridHash)
-                                    skipLightGridDispatch = true;
+                                gridWork = PlanLightGrid(retain,lastLightGridHash,curLightGridHash,
+                                    gridAnchor[2],cb.eyePosition[2]);
                             }
                         }
                     }
@@ -1344,14 +1343,14 @@ namespace DxrReflections
                     gridReady = changes.gridState != 0;
                     if (!gridReady) return;
                     lastLightGridHash = curLightGridHash;
-                    if (skipLightGridDispatch) return;
+                    if (ReusesLightGrid(gridWork)) return;
                     gridAnchor[0] = cb.gridOrigin[0];
                     gridAnchor[1] = cb.gridOrigin[1];
                     gridAnchor[2] = cb.eyePosition[2];
                 };
                 auto dispatchGrid = [&]
                 {
-                    if (!changes.gridState || skipLightGridDispatch) return;
+                    if (!changes.gridState || ReusesLightGrid(gridWork)) return;
                     UavBarrier(cmd, lightGrid.Get());
                     cmd->SetPipelineState(psoBuildGrid.Get());
                     cmd->Dispatch(4, 4, lightGridSlices);
@@ -1560,8 +1559,7 @@ namespace DxrReflections
                     widthAtSubmit[slot] = width;
                     heightAtSubmit[slot] = height;
                     asyncAtSubmit[slot] = asyncFlags;
-                    gridAtSubmit[slot] = !changes.gridState ? GridWork::Off :
-                        skipLightGridDispatch ? GridWork::Reuse : GridWork::Build;
+                    gridAtSubmit[slot] = gridWork;
                 }
 
                 if (profile || detectWater)
@@ -1816,9 +1814,9 @@ namespace DxrReflections
         UINT minWidth = 0, minHeight = 0, maxWidth = 0, maxHeight = 0;
         uint32_t asyncProbes = 0, asyncVolumes = 0;
         double timingSumsMs[TimestampsPerFrame - 1]{};
-        enum class GridWork : uint8_t { Off, Build, Reuse };
         GridWork gridAtSubmit[FrameSlots]{};
-        uint32_t timingSamples = 0, gridBuilds = 0, gridReuses = 0;
+        LightGridStats gridStats{};
+        uint32_t timingSamples = 0;
 
         ComPtr<ID3D12Resource> reflectionGuide, reflectionMotion, lightingDelta, litComposite;
         ComPtr<ID3D12Resource> mirrorLayer;
@@ -2183,7 +2181,8 @@ namespace DxrReflections
             std::fill_n(waterProbeReady, FrameSlots, false);
             std::fill_n(timingSumsMs, TimestampsPerFrame - 1, 0.0);
             std::fill_n(events, EventCount, 0ull);
-            timingSamples = profiles = gridBuilds = gridReuses = 0;
+            timingSamples = profiles = 0;
+            gridStats = {};
             budgetWindow = {};
             budgetSamples = 0;
             budgetSum = 0;
@@ -2336,8 +2335,7 @@ namespace DxrReflections
             maxHeight = (std::max)(maxHeight, heightAtSubmit[slot]);
             asyncProbes += (asyncAtSubmit[slot] & Protocol::ReflectionFlags::Probes) != 0;
             asyncVolumes += (asyncAtSubmit[slot] & Protocol::ReflectionFlags::Fog) != 0;
-            gridBuilds += gridAtSubmit[slot] == GridWork::Build;
-            gridReuses += gridAtSubmit[slot] == GridWork::Reuse;
+            gridStats.Record(gridAtSubmit[slot]);
             budgetWindow.Record(total,targetAtSubmit[slot],pressureAtSubmit[slot]);
             gpuMs[timingSamples] = total;
             ++timingSamples;
@@ -2348,9 +2346,10 @@ namespace DxrReflections
                 const double tTrace = (timingSumsMs[0]+timingSumsMs[1]+timingSumsMs[2]) * inv;
                 log("DXR trace GPU avg ms: prepare %.3f, classify %.3f, reflections %.3f",
                     timingSumsMs[0]*inv, timingSumsMs[1]*inv, timingSumsMs[2]*inv);
-                if (gridBuilds || gridReuses)
-                    log("DXR light grid: %u builds, %u reused, %u inactive",
-                        gridBuilds, gridReuses, timingSamples - gridBuilds - gridReuses);
+                if (gridStats.Builds() || gridStats.reused)
+                    log("DXR light grid: %u builds, %u reused, %u inactive, builds by reset %u key %u height %u, reused across heights %u",
+                        gridStats.Builds(), gridStats.reused, timingSamples - gridStats.Builds() - gridStats.reused,
+                        gridStats.resets, gridStats.changed, gridStats.height, gridStats.band);
                 const double tFill = timingSumsMs[3] * inv;
                 const double tTemp = timingSumsMs[4] * inv;
                 const double tFilter = timingSumsMs[5] * inv;
@@ -2385,7 +2384,8 @@ namespace DxrReflections
                 budgetWindow = {};
                 for (auto& s : timingSumsMs)
                     s = 0.0;
-                timingSamples = gridBuilds = gridReuses = 0;
+                timingSamples = 0;
+                gridStats = {};
             }
             return gpuUs;
         }

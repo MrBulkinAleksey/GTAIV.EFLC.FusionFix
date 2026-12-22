@@ -242,6 +242,38 @@ namespace DxrReflections
         return key;
     }
 
+    enum class GridWork : uint8_t { Off, Reset, Changed, Height, Reuse, ReuseBand };
+
+    // Attribute a build to height only when all other inputs could be reused.
+    inline GridWork PlanLightGrid(bool retain, uint64_t previous, uint64_t current, float anchorZ, float eyeZ)
+    {
+        if (!retain || !previous) return GridWork::Reset;
+        if (previous != current) return GridWork::Changed;
+        if (anchorZ == eyeZ) return GridWork::Reuse;
+        return ClusterHeight(anchorZ) == ClusterHeight(eyeZ) ? GridWork::ReuseBand : GridWork::Height;
+    }
+
+    constexpr bool ReusesLightGrid(GridWork work)
+    {
+        return work == GridWork::Reuse || work == GridWork::ReuseBand;
+    }
+
+    struct LightGridStats
+    {
+        uint32_t resets{}, changed{}, height{}, reused{}, band{};
+
+        constexpr void Record(GridWork work)
+        {
+            resets += work == GridWork::Reset;
+            changed += work == GridWork::Changed;
+            height += work == GridWork::Height;
+            reused += ReusesLightGrid(work);
+            band += work == GridWork::ReuseBand;
+        }
+
+        constexpr uint32_t Builds() const { return resets + changed + height; }
+    };
+
     // A window can emit independently of any matching native fill. Include
     // its geometry, intensity and texture mapping only in the cells it covers.
     inline uint32_t WindowCellKey(const RenderScene::WindowEmitter& window)
