@@ -608,7 +608,20 @@ namespace DxrReflections
                 cb.wetness = frame->Wetness;
                 cb.nearClip = frame->NearClip;
                 cb.farClip = frame->FarClip;
+                cb.gridOrigin[2] = frame->CloudCover;
+                cb.gridOrigin[3] = frame->ScreenGIIntensity;
                 if (!lighting) cb.flags &= ~(F::Lighting | F::Reservoirs);
+                // Decide before requesting the pipeline and allocating the
+                // 3D integral and both incident-light histories. Either
+                // extinction or direct scattering can support a volume alone.
+                if (cb.flags & F::Fog)
+                {
+                    if (std::isfinite(frame->FogDensity) && frame->FogDensity > 0.f)
+                        cb.eyePosition[3] = frame->FogDensity;
+                    if (!frame->LegacyFog && std::isfinite(frame->FogLightDensity))
+                        cb.fogLightDensity = std::clamp(frame->FogLightDensity, 0.f, 0.02f);
+                    if (cb.eyePosition[3] == 0.f && cb.fogLightDensity == 0.f) cb.flags &= ~F::Fog;
+                }
                 // Keep individual optional passes independent on low-memory devices.
                 auto prepare = [&](uint32_t flag, auto create)
                 {
@@ -672,12 +685,6 @@ namespace DxrReflections
                     previousReservoirs = make();
                     reservoirs.Swap(first);
                 });
-                cb.eyePosition[3] = frame->FogDensity;
-                cb.gridOrigin[2] = frame->CloudCover;
-                cb.gridOrigin[3] = frame->ScreenGIIntensity;
-                if (!frame->LegacyFog && std::isfinite(frame->FogLightDensity))
-                    cb.fogLightDensity = std::clamp(frame->FogLightDensity, 0.f, 0.02f);
-                if (frame->FogDensity <= 0.0f && cb.fogLightDensity <= 0.0f) cb.flags &= ~F::Fog;
                 if (lighting && previousLighting) cb.flags |= 1u << 27; // FlagLightingHistory
                 // Texture refreshes invalidate cached radiance. Only a new
                 // scene or an explicit history cut also invalidates reprojection.
