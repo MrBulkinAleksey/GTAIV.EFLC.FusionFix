@@ -199,7 +199,8 @@ namespace Occlusion
         uint32_t outcomes[Outcomes]{};
         uint32_t props = 0, propsHidden = 0;
         uint32_t hiddenAtEdge = 0;      // hidden, though reaching out of the grid's screen
-        uint32_t boxes = 0, boxHidden = 0, boxSphereHidden = 0; // tested by the model's box, hidden so, and by the sphere
+        uint32_t boxes = 0, boxHidden = 0;
+        uint32_t sphereChecks = 0, boxSphereHidden = 0; // comparison in count-only mode
         uint32_t boxByMatrix = 0, boxByHeading = 0, boxByHeadingSwapped = 0, boxMismatch = 0; // how the box was placed
         uint32_t left = 0;              // left out (or would be, mode 2)
         uint32_t adds = 0, addsLeft = 0; // calls into the lists with the scene's phase, and of those left out
@@ -370,8 +371,6 @@ namespace Occlusion
     // A sphere, by its bounding box along the world's axes, grown by how far the camera moved; after Precheck
     Outcome Test(const Probe& p, const float centre[3], float radius, bool* atEdge = nullptr)
     {
-        if (radius < fMinRadius)
-            return Small;
         const Grid& g = *p.grid;
         const float r = radius + p.move * fMoveGrowth;
         const float* m = g.viewProjection;
@@ -393,10 +392,8 @@ namespace Occlusion
     // A box of the model (its corners boxMin, boxMax) placed by axes (right, forward, up, unit length) and origin,
     // grown on each side by how far the camera moved; after Precheck
     Outcome TestBox(const Probe& p, const float axes[3][3], const float origin[3], const float boxMin[3], const float boxMax[3],
-                    float radius, bool* atEdge = nullptr)
+                    bool* atEdge = nullptr)
     {
-        if (radius < fMinRadius)
-            return Small;
         const Grid& g = *p.grid;
         const float grow = p.move * fMoveGrowth;
         const float* m = g.viewProjection;
@@ -432,7 +429,7 @@ namespace Occlusion
 
     bool SphereHidden(const Probe& probe, const float centre[3], float radius)
     {
-        return Precheck(probe) == Visible && std::isfinite(radius) &&
+        return radius >= fMinRadius && std::isfinite(radius) && Precheck(probe) == Visible &&
                std::isfinite(centre[0] + centre[1] + centre[2]) && Test(probe, centre, radius) == Hidden;
     }
 
@@ -642,19 +639,24 @@ namespace Occlusion
                 const float radius = reinterpret_cast<float(__thiscall*)(uintptr_t)>(vtable[0x58 / 4])(entity);
                 if (!std::isfinite(radius) || !std::isfinite(centre[0] + centre[1] + centre[2]))
                     outcome = Visible;
+                else if (radius < fMinRadius)
+                    outcome = Small;
                 else
                 {
                     float axes[3][3], origin[3];
                     const float* model = bBoxes ? PlaceModelBox(entity, vtable, centre, axes, origin) : nullptr;
                     if (model)
                     {
-                        outcome = TestBox(frameProbe, axes, origin, model + 8, model + 12, radius, &atEdge);
+                        outcome = TestBox(frameProbe, axes, origin, model + 8, model + 12, &atEdge);
                         ++stats.boxes;
                         stats.boxHidden += outcome == Hidden;
-                        // What the sphere alone would have said, for the log: the box lies inside it, so only a hidden box
-                        // can have a hidden sphere
-                        if (outcome == Hidden)
+                        // The comparison is diagnostic. The box already
+                        // decided visibility for every scene bucket.
+                        if (outcome == Hidden && nMode == 2)
+                        {
+                            ++stats.sphereChecks;
                             stats.boxSphereHidden += Test(frameProbe, centre, radius) == Hidden;
+                        }
                     }
                     else
                         outcome = Test(frameProbe, centre, radius, &atEdge);
@@ -724,15 +726,18 @@ namespace Occlusion
             "%.1f render frames old when taken; grid texels: %.0f%% nothing in the way (cars, people, other materials), %.0f%% sky, "
             "%.0f%% world within 50 m; "
             "threads: lists %lu, game %lu, adds from other threads %u; %zu entities kept\n"
-            "by the model's box: %.0f tested, %.0f hidden (by their sphere %.0f); placed by matrix %.0f, by heading %.0f, by heading "
+            "by the model's box: %.0f tested, %.0f hidden; placed by matrix %.0f, by heading %.0f, by heading "
             "with sine and cosine swapped %.0f, not placed (the sphere instead) %.0f\n",
             nMode == 1 ? "left out" : "counted only", s.frames, s.entities * perFrame, outcomes.c_str(), s.hiddenAtEdge * perFrame, s.props * perFrame,
             s.propsHidden * perFrame, s.left * perFrame, nMode == 1 ? "left out" : "would be left out",
             s.entities ? 100.0 * s.left / s.entities : 0.0, s.addsLeft * perFrame, s.adds * perFrame, double(ticks) * msPerTick * perFrame,
             double(maxFrameTicks) * msPerTick, publishedCount.load(), s.grids ? double(s.ageFrames) / s.grids : 0.0,
             share(texelsNothing), share(texelsSky), share(texelsNear), hookThread, gameThread, otherThreads.exchange(0), tableUsed,
-            s.boxes * perFrame, s.boxHidden * perFrame, s.boxSphereHidden * perFrame, s.boxByMatrix * perFrame, s.boxByHeading * perFrame,
+            s.boxes * perFrame, s.boxHidden * perFrame, s.boxByMatrix * perFrame, s.boxByHeading * perFrame,
             s.boxByHeadingSwapped * perFrame, s.boxMismatch * perFrame);
+        if (s.sphereChecks)
+            FusionLog::Write("Occlusion", "Stats", "Count-only comparison over this window, spheres also hid %u of %u hidden boxes",
+                s.boxSphereHidden, s.sphereChecks);
         stats = {};
         ticks = maxFrameTicks = 0;
     }
