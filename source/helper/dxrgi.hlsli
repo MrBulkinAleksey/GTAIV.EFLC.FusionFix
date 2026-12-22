@@ -180,7 +180,7 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
             else
             {
                 tap += j == 1u ? offset : int2(-offset.y,offset.x);
-                if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
+                if (!InsideLightingGrid(tap)) continue;
             }
             int2 a = tap * int2(4,2);
             uint tag = oldGiReservoirs[a + int2(3,0)];
@@ -329,7 +329,8 @@ bool TryReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
     float2 motion = velocity * float2(renderSize);
     if (dot(motion,motion) > 1.25*1.25) return false;
     const float2 projected = ReceiverRaster(pixel,velocity);
-    if (any(PreviousCell(projected) != int2(cell))) return false;
+    int2 previousCell;
+    if (!PreviousCell(projected,previousCell) || any(previousCell != int2(cell))) return false;
     // Skipping all rays needs evidence that the receiver stayed in the world.
     const float4 prev = mul(relativeWorldToPreviousClip,float4(relative,1.0));
     const float depth = prev.w;

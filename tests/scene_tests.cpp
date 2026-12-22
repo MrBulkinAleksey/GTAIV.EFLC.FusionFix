@@ -2770,6 +2770,26 @@ TEST(lighting_history_matches_rotating_pixel_centres_and_odd_edges)
         }
 }
 
+TEST(water_visibility_only_needs_in_bounds_taps_with_positive_weight)
+{
+    using DxrReflections::LightingCoordinate;
+    // Test one axis at a time. Both factors must be positive for a
+    // bilinear corner to contribute to the reflected sunlight.
+    for (unsigned extent : {1u,2u,3u,4u,5u,533u,800u,853u,1280u,16384u})
+        for (unsigned phase : {0u,1u})
+            for (unsigned step = 0; step < 4u*extent; ++step)
+            {
+                const float grid = LightingCoordinate(float(step)*0.25f,extent,phase);
+                const unsigned cells = (extent+1u)/2u;
+                CHECK(grid >= 0.f && unsigned(grid+0.5f) < cells);
+                const unsigned base = unsigned(grid);
+                const float f = grid - float(base);
+                CHECK(base < cells);
+                if (f > 0.f) CHECK(base+1u < cells);
+                if (base+1u == cells) CHECK(f == 0.f);
+            }
+}
+
 TEST(lighting_history_visits_the_nearest_tap_first_without_changing_the_bilinear_footprint)
 {
     using DxrReflections::LightingCoordinate;

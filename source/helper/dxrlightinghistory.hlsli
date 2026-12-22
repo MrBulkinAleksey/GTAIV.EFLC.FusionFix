@@ -30,10 +30,19 @@ float2 LightingGrid(float2 projected, uint phase)
                   LightingCoordinate(projected.y,renderSize.y,(phase >> 1u) & 1u));
 }
 
-int2 PreviousCell(float2 projected)
+// Only offset neighbours need bounds checks. LightingCoordinate already
+// clamps the nearest cell, including the short last step on odd grids.
+bool InsideLightingGrid(int2 cell)
 {
-    if (!InsidePreviousRaster(projected)) return int2(-2,-2);
-    return int2(LightingGrid(projected,frame - 1u) + 0.5);
+    return all(uint2(cell) < ((renderSize + 1u) >> 1u));
+}
+
+bool PreviousCell(float2 projected, out int2 cell)
+{
+    cell = 0;
+    if (!InsidePreviousRaster(projected)) return false;
+    cell = int2(LightingGrid(projected,frame - 1u) + 0.5);
+    return true;
 }
 
 // Both lighting passes use the previous frame's rotating half-resolution grid.
@@ -62,8 +71,8 @@ bool ReuseBuildingShadow(uint2 pixel, float3 relativePos, float3 n)
     const float2 projected = PreviousRaster(prev);
     const float2 motion = HistoryMotion(projected,pixel);
     if (!(dot(motion,motion) <= 4.0) || !FollowsCamera(pixel,motion)) return false;
-    const int2 tap = PreviousCell(projected);
-    if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) return false;
+    int2 tap;
+    if (!PreviousCell(projected,tap)) return false;
     const float4 guide = previousSurface[tap];
     if (!(guide.w < 0.0 && isfinite(guide.w) && abs(guide.z - prev.w) < prev.w * 0.002 &&
         dot(UnpackOctNormal(guide.xy), n) > 0.99)) return false;

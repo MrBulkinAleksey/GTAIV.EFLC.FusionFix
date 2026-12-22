@@ -481,8 +481,8 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
         if (prev.w > 0.01 && receiverPrev.w > 0.01)
         {
             const float2 q = PreviousRaster(prev);
-            const int2 tap = PreviousCell(q);
-            if (all(tap >= 0) && all(tap * 2 < int2(renderSize)))
+            int2 tap;
+            if (PreviousCell(q,tap))
             {
                 const float4 old = previousWater[tap];
                 if (old.w > 0.0 && abs(old.w - receiverPrev.w) < max(0.08,0.025 * receiverPrev.w))
@@ -533,12 +533,15 @@ float WaterSunVisibility(float2 raster)
     for (int i = 0; i < 4; ++i)
     {
         const int2 corner = int2(i & 1, i >> 1);
+        // The clamped grid reaches beyond its last cell only through a
+        // zero-weight corner. Skip those reads at interior centres too.
+        const float2 weight = lerp(1.0 - f,f,float2(corner));
+        const float contribution = weight.x * weight.y;
+        [branch] if (!(contribution > 0.0)) continue;
         const int2 p = base + corner;
-        if (any(p < 0) || any(p * 2 >= int2(renderSize))) continue;
         [branch] if (!(waterDelta[p].w > 0.0)) continue;
         if (waterNormals[p] & (1u << 28u)) continue;
-        const float2 weight = lerp(1.0 - f,f,float2(corner));
-        lit += weight.x * weight.y;
+        lit += contribution;
     }
     return lit;
 }

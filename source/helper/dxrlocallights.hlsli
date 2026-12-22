@@ -223,7 +223,7 @@ float ResampleLocalShadow(uint2 cell, uint2 pixel, float3 relativePos, float3 po
         for (int j = -1; j <= 1; ++j)
         {
             const int2 tap = center + side * j;
-            if (any(tap < 0) || any(tap * 2 >= int2(renderSize))) continue;
+            if (!InsideLightingGrid(tap)) continue;
             // Every cell has a fresh count, even if it had no receiver
             // or only the two dominant lamps. Skip its surface in that case.
             const int2 address = int2(tap.x * 2,tap.y);
