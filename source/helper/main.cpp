@@ -2690,7 +2690,7 @@ namespace
             namespace F = RayTracingSceneProtocol::ReflectionFlags;
             auto* material = dxrFrame && shared.HasRtMaterial ? device.Texture(T::RtMaterial) : nullptr;
             auto* environment = dxrFrame && RenderScene::ScreenGuides::UseEnvironment(
-                rtFrame->Flags, material != nullptr, shared.Environment[3]) ? device.Texture(T::RtEnvironment) : nullptr;
+                rtFrame->Flags, shared.Environment[3]) ? device.Texture(T::RtEnvironment) : nullptr;
             const bool stageInputs = environment && device.compute.queue && !device.fog.failed &&
                 (rtFrame->Flags & F::Probes) && !(rtFrame->Fx.DisabledOptimizations & RenderScene::PerfDisable::AsyncFog);
             auto cmd = device.BeginFrame(Device::Work::Evaluate,shared.TimingFrameId,false,stageInputs);

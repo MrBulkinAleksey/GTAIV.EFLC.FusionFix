@@ -3387,14 +3387,13 @@ TEST(scene_raster_guides_follow_active_ray_consumers)
     const auto world = RS::ScreenGuides::Required(F::Reflections, 0);
     CHECK(world.material && !world.diffuse && world.preFog);
     constexpr auto probes = F::Reflections | F::Probes;
-    CHECK(RS::ScreenGuides::UseEnvironment(probes, true, 1.f));
-    CHECK(RS::ScreenGuides::UseEnvironment(probes, true, 3.f));
-    CHECK(RS::ScreenGuides::UseEnvironment(F::Reflections, true, 2.f));
-    CHECK(!RS::ScreenGuides::UseEnvironment(F::Probes, true, 1.f));
-    CHECK(!RS::ScreenGuides::UseEnvironment(probes, false, 1.f));
-    CHECK(!RS::ScreenGuides::UseEnvironment(probes, true, 0.f));
-    CHECK(!RS::ScreenGuides::UseEnvironment(probes, true, 4.f));
-    CHECK(!RS::ScreenGuides::UseEnvironment(probes, true, std::numeric_limits<float>::quiet_NaN()));
+    CHECK(RS::ScreenGuides::UseEnvironment(probes, 1.f));
+    CHECK(RS::ScreenGuides::UseEnvironment(probes, 3.f));
+    CHECK(RS::ScreenGuides::UseEnvironment(F::Reflections, 2.f));
+    CHECK(!RS::ScreenGuides::UseEnvironment(F::Probes, 1.f));
+    CHECK(!RS::ScreenGuides::UseEnvironment(probes, 0.f));
+    CHECK(!RS::ScreenGuides::UseEnvironment(probes, 4.f));
+    CHECK(!RS::ScreenGuides::UseEnvironment(probes, std::numeric_limits<float>::quiet_NaN()));
 }
 
 TEST(environment_sky_never_crosses_a_cut_on_either_half_rate_frame)
@@ -3419,19 +3418,24 @@ TEST(environment_hit_reuse_requires_history_and_nearby_capture)
     constexpr auto flags = F::Reflections | F::HistoryValid;
     const float eye[]{10.f,20.f,30.f};
     float capture[]{10.f,20.f,29.f,1.f};
-    CHECK(Guides::CanReuseEnvironmentHits(flags,0,eye,capture));
-    CHECK(Guides::CanReuseEnvironmentHits(flags,6,eye,capture));
-    CHECK(!Guides::CanReuseEnvironmentHits(flags,7,eye,capture));
-    CHECK(Guides::CanReuseEnvironmentHits(flags,8,eye,capture));
-    CHECK(!Guides::CanReuseEnvironmentHits(F::Reflections,0,eye,capture));
+    CHECK(Guides::UseEnvironment(flags, capture[3]));
+    CHECK(!Guides::CanReuseEnvironmentHits(flags,false,0,eye,capture));
+    CHECK(!Guides::CanReuseEnvironmentHits(F::HistoryValid,true,0,eye,capture));
+    CHECK(Guides::CanReuseEnvironmentHits(flags,true,0,eye,capture));
+    CHECK(Guides::CanReuseEnvironmentHits(flags,true,6,eye,capture));
+    CHECK(!Guides::CanReuseEnvironmentHits(flags,true,7,eye,capture));
+    CHECK(Guides::CanReuseEnvironmentHits(flags,true,8,eye,capture));
+    CHECK(!Guides::CanReuseEnvironmentHits(F::Reflections,true,0,eye,capture));
     capture[0] += 0.1f;
-    CHECK(!Guides::CanReuseEnvironmentHits(flags,0,eye,capture));
-    CHECK(Guides::UseEnvironment(flags,true,capture[3]));
+    CHECK(!Guides::CanReuseEnvironmentHits(flags,true,0,eye,capture));
+    CHECK(Guides::UseEnvironment(flags, capture[3]));
     capture[0] = std::numeric_limits<float>::quiet_NaN();
-    CHECK(!Guides::CanReuseEnvironmentHits(flags,0,eye,capture));
+    CHECK(!Guides::CanReuseEnvironmentHits(flags,true,0,eye,capture));
     capture[0] = eye[0];
+    capture[3] = 4.f;
+    CHECK(!Guides::CanReuseEnvironmentHits(flags,true,0,eye,capture));
     capture[3] = 0.f;
-    CHECK(!Guides::CanReuseEnvironmentHits(flags,0,eye,capture));
+    CHECK(!Guides::CanReuseEnvironmentHits(flags,true,0,eye,capture));
 }
 
 TEST(scene_lighting_drops_only_diffuse_gi_when_unavailable)

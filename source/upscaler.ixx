@@ -2693,7 +2693,7 @@ export namespace Upscaler
             if (helper.shared->TextureSizes[materialIndex])
                 inputs[materialIndex] = frame.RtMaterial;
             hasEnvironment = frame.RtEnvironment && helper.shared->TextureSizes[environmentIndex] &&
-                RenderScene::ScreenGuides::UseEnvironment(frame.RtFeatures, inputs[materialIndex] != nullptr, frame.EnvironmentView[3]);
+                RenderScene::ScreenGuides::UseEnvironment(frame.RtFeatures, frame.EnvironmentView[3]);
             if (hasEnvironment && !Protocol::ReuseEnvironment(uploadedEnvironmentFrame, frame.EnvironmentFrame,
                 frame.EnvironmentView[3], frame.Reset))
                 inputs[environmentIndex] = frame.RtEnvironment;

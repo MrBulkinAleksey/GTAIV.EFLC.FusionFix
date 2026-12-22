@@ -623,7 +623,7 @@ namespace DxrReflections
                 cb.renderSize[1] = height;
                 cb.frame = frame->FrameIndex;
                 if (inputs.environment && Protocol::ScreenGuides::UseEnvironment(
-                    frame->Flags, inputs.material != nullptr, inputs.environmentView[3]))
+                    frame->Flags, inputs.environmentView[3]))
                     std::memcpy(cb.environment, inputs.environmentView, sizeof(cb.environment));
                 if (frame->Tickers.Count) cb.tickers = frame->Tickers;
                 else cb.tickers.LensReplayMask = frame->Tickers.LensReplayMask;
@@ -1204,7 +1204,7 @@ namespace DxrReflections
                 }
                 if (shadowPasses & LocalShadowPass) PrepareStorefrontEmission(cb, log);
                 const bool reuseEnvironment = Protocol::ScreenGuides::CanReuseEnvironmentHits(
-                    cb.flags, frame->Fx.Debug, cb.eyePosition, cb.environment);
+                    cb.flags, inputs.material != nullptr, frame->Fx.Debug, cb.eyePosition, cb.environment);
                 const uint32_t options[4] = { reflections && mirrorLayer ? 1u : 0u,
                     useShortHistory ? 1u : 0u, useTree ? 1u : 0u,
                     (spray ? HasSpray : 0u) | (layers && layerHistory ? HasLayerHistory : 0u) |

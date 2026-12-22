@@ -621,19 +621,21 @@ namespace RenderScene
             return age + 1;
         }
 
-        static constexpr bool UseEnvironment(uint32_t flags, bool hasMaterial, float agePlusOne)
+        // Glass, mirrors and probes can validate an open sky direction from
+        // the capture's radial depths alone, even without receiver IDs.
+        static constexpr bool UseEnvironment(uint32_t flags, float agePlusOne)
         {
-            return (flags & ReflectionFlags::Reflections) && hasMaterial &&
+            return (flags & ReflectionFlags::Reflections) &&
                 agePlusOne > 0.f && agePlusOne <= float(MaxEnvironmentAge + 1u);
         }
 
-        // A sky lookup can still use the map when previous ray hits cannot.
-        // Only the latter need a moving-object height grid for foreground checks.
-        static constexpr bool CanReuseEnvironmentHits(uint32_t flags, uint32_t debugView,
+        // Replacing a trace also needs receiver IDs to distinguish vehicle
+        // paint, and a moving-object height grid for foreground checks.
+        static constexpr bool CanReuseEnvironmentHits(uint32_t flags, bool hasMaterial, uint32_t debugView,
             const float* eye, const float* environment)
         {
-            if (!(flags & ReflectionFlags::HistoryValid) || (debugView && debugView != 6u && debugView != 8u) ||
-                !(environment[3] > 0.f)) return false;
+            if (!hasMaterial || !(flags & ReflectionFlags::HistoryValid) ||
+                (debugView && debugView != 6u && debugView != 8u) || !UseEnvironment(flags, environment[3])) return false;
             const float x = eye[0] - environment[0], y = eye[1] - environment[1], z = eye[2] - environment[2];
             return x*x + y*y + z*z <= 1.f;
         }
