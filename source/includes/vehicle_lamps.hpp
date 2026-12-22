@@ -5,9 +5,33 @@
 #include <array>
 #include <cmath>
 #include <span>
+#include <vector>
 
 namespace RayTracingSceneProtocol
 {
+    // Shared by cars using the same resolved mesh list. A windscreen can
+    // use the glass effect without sharing an atlas with a lamp.
+    struct VehicleMeshInfo
+    {
+        std::vector<uintptr_t> lampTextures;
+        bool skinned = false, world = false;
+
+        void Add(uint32_t flags, uintptr_t texture, bool hasSkin, bool worldGeometry)
+        {
+            skinned |= hasSkin;
+            world |= worldGeometry;
+            if ((flags & InstanceFlags::VehicleLamp) && texture &&
+                std::ranges::find(lampTextures,texture) == lampTextures.end())
+                lampTextures.push_back(texture);
+        }
+
+        bool LensGlass(uint32_t flags, uintptr_t texture) const
+        {
+            return (flags & InstanceFlags::ThinGlass) && texture &&
+                std::ranges::find(lampTextures,texture) != lampTextures.end();
+        }
+    };
+
     struct VehicleLamps
     {
         struct Point { float x, y, z; };

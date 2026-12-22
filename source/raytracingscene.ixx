@@ -6051,11 +6051,16 @@ namespace
             uintptr_t info, drawable, fragment, group, skeleton, lod[4];
             bool operator==(const ModelIdentity&) const = default;
         };
+        struct ModelMeshes
+        {
+            MeshList meshes;
+            Protocol::VehicleMeshInfo vehicle;
+        };
         struct ModelBatch
         {
             ModelIdentity identity;
             uint64_t expires;
-            MeshList meshes;
+            ModelMeshes model;
             bool additive;
         };
         static std::unordered_map<uint32_t, ModelBatch> batches;
@@ -6066,10 +6071,10 @@ namespace
         // Keep consumed warmups and uncached drawables in the frame itself.
         struct FrameMeshes
         {
-            MeshList owned;
-            const MeshList* cached = nullptr;
+            ModelMeshes owned;
+            const ModelMeshes* cached = nullptr;
 
-            const MeshList& Get() const { return cached ? *cached : owned; }
+            const ModelMeshes& Get() const { return cached ? *cached : owned; }
         };
         std::unordered_map<uint32_t, FrameMeshes> byModel;
         if (refreshStatic)
@@ -6093,7 +6098,7 @@ namespace
         {
             return std::ranges::any_of(meshes, [](const auto& mesh) { return !mesh->storefront && !mesh->emissiveOnly; });
         };
-        auto resolveModelMeshes = [&](const Candidate& candidate) -> const MeshList&
+        auto resolveModelMeshes = [&](const Candidate& candidate) -> const ModelMeshes&
         {
             const auto modelIndex = candidate.model;
             const bool allowSkinned = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0;
@@ -6121,7 +6126,8 @@ namespace
             auto [entry, added] = byModel.try_emplace(key);
             if (added)
             {
-                auto& meshes = entry->second.owned;
+                auto& model = entry->second.owned;
+                auto& meshes = model.meshes;
                 const auto drawable = ReadDrawable(modelIndex);
                 if (!drawable) ++stats.unloaded;
                 const auto info = models[modelIndex].info;
@@ -6140,11 +6146,11 @@ namespace
                     {
                         if (building && refreshStatic)
                         {
-                            meshes = std::move(saved->second.meshes);
+                            model = std::move(saved->second.model);
                             batches.erase(saved);
                         }
-                        else entry->second.cached = &saved->second.meshes;
-                        stats.meshes[size_t(MeshStatus::Ready)] += uint32_t(entry->second.Get().size());
+                        else entry->second.cached = &saved->second.model;
+                        stats.meshes[size_t(MeshStatus::Ready)] += uint32_t(entry->second.Get().meshes.size());
                         return entry->second.Get();
                     }
                     batches.erase(key);
@@ -6204,14 +6210,19 @@ namespace
                         }
                     }
                 }
+                // Include any fragment children and the final LOD fallback.
+                if (allowSkinned)
+                    for (const auto& mesh : meshes)
+                        model.vehicle.Add(mesh->materialFlags,mesh->grcTexture,!mesh->skin.empty(),
+                            !mesh->storefront && !mesh->emissiveOnly);
                 if (cacheable && !(building && refreshStatic) && !meshes.empty() && !stats.incompleteModels.test(modelIndex) &&
                     before[size_t(MeshStatus::Buffers)] == stats.meshes[size_t(MeshStatus::Buffers)] &&
                     before[size_t(MeshStatus::Invalid)] == stats.meshes[size_t(MeshStatus::Invalid)])
                 {
                     const auto saved = batches.emplace(key,ModelBatch{identity,building ? staticCache.lastRefresh + Scan::RefreshMs + 60 :
                         now + 48u + (modelIndex*17u % 48u),
-                        std::move(meshes),additiveModels.contains(modelIndex)});
-                    entry->second.cached = &saved.first->second.meshes;
+                        std::move(model),additiveModels.contains(modelIndex)});
+                    entry->second.cached = &saved.first->second.model;
                 }
             }
             return entry->second.Get();
@@ -6359,7 +6370,7 @@ namespace
                     if (!group->useParent)
                     {
                         const auto& parent = *group->parent;
-                        const auto& meshes = resolveModelMeshes(parent);
+                        const auto& meshes = resolveModelMeshes(parent).meshes;
                         group->useParent = std::ranges::any_of(meshes,
                             [](const auto& mesh) { return !mesh->decal && !mesh->storefront; });
                         group->keepDetail = !group->useParent;
@@ -6367,7 +6378,7 @@ namespace
                     if (group->useParent && !group->transition)
                         continue;
                 }
-                const auto& meshes = resolveModelMeshes(candidate);
+                const auto& meshes = resolveModelMeshes(candidate).meshes;
                 item.meshes = &meshes;
                 if (!group) continue;
                 if (hasWorldGeometry(meshes))
@@ -6514,7 +6525,7 @@ namespace
         // preserves model references. Pedestrian offsets survive vector growth.
         struct ResolvedCandidate
         {
-            const MeshList* model = nullptr;
+            const ModelMeshes* model = nullptr;
             size_t first = 0, count = 0;
         };
         static std::vector<ResolvedCandidate> resolved;
@@ -6532,9 +6543,9 @@ namespace
                 resolved[i].count = pedParts.size() - resolved[i].first;
                 continue;
             }
-            const auto& meshes = resolveModelMeshes(candidate);
-            resolved[i].model = &meshes;
-            if (candidate.parent && hasWorldGeometry(meshes))
+            const auto& model = resolveModelMeshes(candidate);
+            resolved[i].model = &model;
+            if (candidate.parent && hasWorldGeometry(model.meshes))
                 lodParents.insert(candidate.parent);
         }
         modelsScope.reset();
@@ -6709,12 +6720,12 @@ namespace
                 markGroup(!skinThisPed && hasSkin);
                 continue;
             }
-            const auto& modelMeshes = *resolved[candidateIndex].model;
+            const auto& modelMeshes = resolved[candidateIndex].model->meshes;
+            const auto& vehicleInfo = resolved[candidateIndex].model->vehicle;
             BoneMask movingParts;
             VehiclePose vehiclePose;
             std::shared_ptr<const std::vector<SkinMatrix>> carBones;
-            if (isCar && candidate.distanceSquared < 35*35 && movingCars < 8 &&
-                std::ranges::any_of(modelMeshes, [](const auto& m) { return !m->skin.empty(); }) &&
+            if (isCar && candidate.distanceSquared < 35*35 && movingCars < 8 && vehicleInfo.skinned &&
                 ReadSkinMatrices(candidate.entity, xyz, skinMats, &movingParts, nullptr, models[candidate.model].info, &vehiclePose))
             {
                 ++movingCars;
@@ -6736,13 +6747,7 @@ namespace
                 instance.owner = candidate.entity;
                 instance.surfaceOverride = candidate.surface;
                 instance.colorRgb8 = isCar ? vehiclePaint.Resolve(*mesh) : 0u;
-                // The outer lens and the controlled bulbs share a diffuse
-                // atlas. Ordinary windshields use the same glass effect.
-                if (isCar && (mesh->materialFlags & Protocol::InstanceFlags::ThinGlass) && mesh->grcTexture)
-                    instance.lensGlass = std::ranges::any_of(modelMeshes, [&](const auto& other) {
-                        return (other->materialFlags & Protocol::InstanceFlags::VehicleLamp) &&
-                            other->grcTexture == mesh->grcTexture;
-                    });
+                instance.lensGlass = isCar && vehicleInfo.LensGlass(mesh->materialFlags,mesh->grcTexture);
                 instance.contact = contact;
                 instance.waterZ = waterZ;
                 if (isCar && !(mesh->materialFlags & Protocol::InstanceFlags::VehicleLamp))
@@ -6779,7 +6784,7 @@ namespace
                 if (posed && SceneSkin::RigidChassis(vehiclePose.root))
                     AddVehicleWheels(body.flats, vehiclePaint, candidate.entity, candidate.model, modelInfo,
                         candidate.placement, *snapshot, stats, now, candidate.distanceSquared, wheelModels, vehiclePose);
-                markGroup(!hasWorldGeometry(modelMeshes));
+                markGroup(!vehicleInfo.world);
             }
         }
         resolved.clear();

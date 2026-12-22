@@ -30,6 +30,24 @@ namespace
     }
 }
 
+TEST(vehicle_lens_glass_uses_only_lamp_atlases_from_the_same_mesh_list)
+{
+    namespace I = Adapter::InstanceFlags;
+    Adapter::VehicleMeshInfo model{};
+    model.Add(I::ThinGlass,11,false,false);
+    model.Add(I::VehicleLamp,0,false,false);
+    CHECK(!model.skinned && !model.world && !model.LensGlass(I::ThinGlass,0));
+    CHECK(!model.LensGlass(I::ThinGlass,11));
+    model.Add(I::VehicleLamp,11,true,false);
+    model.Add(I::VehicleLamp,11,false,false);
+    model.Add(I::VehicleLamp,17,false,true);
+    CHECK(model.skinned && model.world && model.lampTextures.size() == 2);
+    CHECK(model.LensGlass(I::ThinGlass,11) && model.LensGlass(I::ThinGlass,17));
+    CHECK(!model.LensGlass(I::ThinGlass,19) && !model.LensGlass(I::CarPaint,11));
+    model = {};
+    CHECK(!model.LensGlass(I::ThinGlass,11) && !model.skinned && !model.world);
+}
+
 TEST(map_light_volumes_never_create_a_reflected_sphere)
 {
     for (unsigned flags : {0u,Flags::Spot,Flags::Spot | Flags::DxrContact,Flags::FixedSource})
