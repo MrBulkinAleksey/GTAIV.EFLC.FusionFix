@@ -4,6 +4,34 @@
 RWTexture2D<uint> giReservoirs : register(u24);
 RWTexture2D<uint> oldGiReservoirs : register(u25);
 
+// Packed tail rows follow all hit records, even on an odd raster. The
+// active extent may shrink within a larger allocation. A resize seeds GI.
+uint2 GlossyGiAddress(uint2 cell)
+{
+    return uint2(4u*cell.x + (cell.y & 3u),GlossyGiRow(renderSize.y,cell.y));
+}
+
+void ClearGlossyGi(uint2 cell)
+{
+    if (passOptions.w & SeparateGlossyGi) giReservoirs[GlossyGiAddress(cell)] = 0u;
+}
+
+void StoreGlossyGi(uint2 cell, float3 incident, LightingProjection prior)
+{
+    float3 value = incident;
+    if (giMode == RasterGiReuse && prior.depth > 0.0 && prior.nearest.x > 0.94 &&
+        !(qualityFlags & DisableGlossyTransfer) && budgetPressure < 0.6)
+    {
+        uint word = oldGiReservoirs[GlossyGiAddress(uint2(prior.cell))];
+        // Retain a short, validated estimate through sparse hits. The
+        // diffuse history has its own much longer response and clamp.
+        const float trust = (1.0-prior.reactive) * smoothstep(0.94,0.995,prior.nearest.x);
+        const float keep = trust * lerp(0.72,0.12,smoothstep(0.5,8.0,prior.speed));
+        value = lerp(incident,UnpackCacheHdr10(word),keep);
+    }
+    giReservoirs[GlossyGiAddress(cell)] = RadiancePeak(value) > 0.0001 ? PackCacheHdr10(max(value,0.0)) : 0u;
+}
+
 struct GiPath
 {
     float3 position;
@@ -359,6 +387,14 @@ bool TryReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, floa
         if (shadow > 0.05 && shadow < 0.55) return false;
     }
 
+    // A view-sensitive path needs a fresh sample even on a stable wall.
+    if (passOptions.w & SeparateGlossyGi)
+    {
+        if (giMode != RasterGiReuse) return false;
+        if (oldGiReservoirs[GlossyGiAddress(cell)]) return false;
+        ClearGlossyGi(cell);
+    }
+
     // All four outputs belong to this cell. Reuse the values validated
     // above before ray sorting. Later passes skip this tag, including
     // the eager clear. Only a fresh sun query can certify a building.
@@ -564,6 +600,7 @@ bool ShadeDiffuseHit(uint2 cell, uint tag, RayDesc ray, bool coarse, inout HitIn
 
 void ClearLightingSample(uint2 cell)
 {
+    ClearGlossyGi(cell);
     lightingDelta[cell] = 0.0;
     StoreReceiverOcclusion(cell,0.0);
     if (passOptions.y) fastLighting[cell] = float4(0,0,0,MissingLightingSample);

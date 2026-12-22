@@ -342,10 +342,14 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 // Parallel receivers can have identical normals and ray lengths
                 // at different depths. Compare the old virtual image in view Z.
                 float depthPerMetre = 0.0;
+                float angularTrust = 1.0;
                 if (virtualImage)
                 {
                     const float3 oldRay = followed + (EyePosition() - historyEye);
-                    depthPerMetre = previous.w * rsqrt(dot(oldRay,oldRay));
+                    const float invLength = rsqrt(max(1e-8,dot(oldRay,oldRay)));
+                    depthPerMetre = previous.w * invLength;
+                    const float alignment = dot(normalize(relativePos),oldRay*invLength);
+                    angularTrust = ViewHistoryTrust(alignment,guide.w);
                 }
                 float total = 0.0, hitTotal = 0.0;
                 [unroll]
@@ -381,6 +385,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                     if (interpolated)
                         blend *= lerp(0.5, 0.85, motionFactor);
                     if (movingHit && (!virtualImage || objectMotion.w <= 0.0)) blend = max(blend, 0.88);
+                    blend = lerp(1.0,blend,angularTrust);
                     history /= total;
                     previousColor = history.rgb;
                     color.a = lerp(history.a, color.a, blend);

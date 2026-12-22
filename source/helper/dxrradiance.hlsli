@@ -63,8 +63,9 @@ void StoreRadiance(uint key, float3 color)
     PublishRadiance(at,ScreenRadianceTag(key,now),now,color);
 }
 
-bool ReadRadiance(uint key, out float3 color, uint lifetime)
+bool ReadRadiance(uint key, out float3 color, uint lifetime, out uint age)
 {
+    age = 0u;
     CountEvent(7);
     const uint2 at = RadianceTexel(key);
     const uint packed = radianceCache[at];
@@ -75,6 +76,7 @@ bool ReadRadiance(uint key, out float3 color, uint lifetime)
         return false;
     }
     CountEvent(6);
+    age = RadianceTime(frame) - (stored >> 14u);
     color = DecodeRadiance(packed);
     return true;
 }

@@ -308,7 +308,8 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
     if (resample)
         indirect = ResampleGi(id.xy,prior,origin,n,ray,hit,indirect,state);
 #endif
-    indirect += directEmission + glossy;
+    const bool separateGloss = (passOptions.w & SeparateGlossyGi) != 0u;
+    indirect += directEmission + (separateGloss ? 0.0 : glossy);
     if (areaCount && (flags & FlagEmissive))
         indirect += EditedLight(origin,n,state);
     if (flags & FlagProbes)
@@ -327,6 +328,11 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
     const float shadow = shop.shadow + (1.0 - shop.shadow) * min(sunShadow, 0.65);
     const float4 result = float4(indirect - windowAbsorption - shop.absorption, shadow) * fade;
     if (!all(isfinite(result)) || !all(isfinite(occlusion))) return false;
+    if (separateGloss)
+    {
+        if (!all(isfinite(glossy))) return false;
+        StoreGlossyGi(id.xy,glossy*fade,prior);
+    }
     float4 filtered = result;
     float4 fastSample = float4(0,0,0,MissingLightingSample);
     if (flags & FlagLightingHistory)

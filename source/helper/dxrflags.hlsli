@@ -241,6 +241,20 @@ DXR_SHARED float ProbeDepthExcess(float distanceToProbe, float mean)
     return distanceToProbe - mean - (margin < 0.35f ? margin : 0.35f);
 }
 
+// Blend visibility estimates only within the dominant-face seam.
+DXR_SHARED float ProbeFaceWeight(float axis, float major)
+{
+    const float t = (major-axis)*10.0f;
+    return t >= 1.0f ? 0.0f : 1.0f - t*t*(3.0f - 2.0f*t);
+}
+
+// Keep the normal hemisphere. A low mean blocker distance decreases
+// the directional weight, without darkening uniform incident light.
+DXR_SHARED float ProbeOpenness(float mean)
+{
+    return 0.65f + 0.35f * (mean >= ProbeSpacing ? 1.f : mean / ProbeSpacing);
+}
+
 DXR_SHARED DXR_UINT ProbeSampleIndex(DXR_UINT column, DXR_UINT row)
 {
     // Preserve the ray sequence from the former second atlas slice.
@@ -530,6 +544,11 @@ DXR_SHARED DiffuseQueueRange DiffuseOctantRange(DXR_UINT low, DXR_UINT high, DXR
     result.offset = ((exclusive >> ((bin & 3u) * 8u)) & 255u) + (bin < 4u ? 0u : first >> 24u);
     result.count = (first >> 24u) + (second >> 24u);
     return result;
+}
+
+DXR_SHARED DXR_UINT GlossyGiRow(DXR_UINT height, DXR_UINT cellY)
+{
+    return ((height + 1u) & ~1u) + (cellY >> 2u);
 }
 
 // A hit and a reservoir share a slot. Only a completed reservoir sets
@@ -880,6 +899,7 @@ static DXR_SHARED const DXR_UINT AdditiveSkyOutput = 262144u;
 static DXR_SHARED const DXR_UINT HasSurfaceHistory = 524288u;
 static DXR_SHARED const DXR_UINT HasFlashResolve = 1u << 20;
 static DXR_SHARED const DXR_UINT QuarticLights = 1u << 21;
+static DXR_SHARED const DXR_UINT SeparateGlossyGi = 1u << 22;
 
 // Guide Z is a positive hit distance, -1 for clear sky, or -2 for
 // transient glow over native sky. The latter never borrows lamp history.
@@ -1028,6 +1048,13 @@ DXR_SHARED bool ScreenLayerMatches(float lengthSquared, float w, float nearSquar
     return lengthSquared >= nearSquared * wSquared && lengthSquared <= farSquared * wSquared;
 }
 
+DXR_SHARED float ViewHistoryTrust(float cosine, float roughness)
+{
+    // Allow broader lobes to retain more history under parallax.
+    const float loss = (1.f - cosine) / (0.005f + 0.075f*roughness*roughness);
+    return loss >= 1.f ? 0.f : (loss > 0.f ? 1.f - loss : 1.f);
+}
+
 // Separate road cell sizes and the two screen HDR limiting rules.
 DXR_SHARED DXR_UINT ScreenLightSalt(bool road, bool world)
 {
@@ -1048,6 +1075,17 @@ static DXR_SHARED const DXR_UINT RadiancePeriod = 262143u;
 DXR_SHARED DXR_UINT RadianceTime(DXR_UINT frameId)
 {
     return frameId % RadiancePeriod + 1u;
+}
+
+// Directional highlights are unreliable in a cache keyed by position
+// and normal alone. Fade them early, retaining the matte lifetime.
+DXR_SHARED float ScreenCacheTrust(DXR_UINT age, DXR_UINT lifetime, float roughness)
+{
+    const float t = (roughness - 0.18f) * 2.5f;
+    const float matte = t <= 0.f ? 0.f : (t < 1.f ? t : 1.f);
+    const float limit = 5.f + (float(lifetime)-5.f)*matte;
+    const float fade = 3.f * (1.f - float(age)/limit);
+    return fade <= 0.f ? 0.f : (fade < 1.f ? fade : 1.f);
 }
 
 DXR_SHARED DXR_UINT ScreenRadianceTag(DXR_UINT key, DXR_UINT timeCode)

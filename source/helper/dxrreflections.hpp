@@ -1161,6 +1161,7 @@ namespace DxrReflections
                     (spray ? HasSpray : 0u) | (layers && layerHistory ? HasLayerHistory : 0u) |
                     (hasMedia ? HasMedia : 0u) | (hasMirrors ? HasMirrors : 0u) |
                     (scene.HasLodTransitions() ? HasLodTransitions : 0u) | (useMaterials ? HasReceiverMaterials : 0u) |
+                    (glossyRows && StoresGiReservoirs(cb.giMode) ? SeparateGlossyGi : 0u) |
                     (scene.HasCurrentMotion(cb.frame) ? HasCurrentSceneMotion : 0u) |
                     receiverGuides | (storefrontEmission ? HasStorefrontEmission : 0u) |
                     (reuseReservoirs ? HasLocalShadowHistory : 0u) | surfaceOptions |
@@ -1820,7 +1821,7 @@ namespace DxrReflections
         bool receiverFailed = false;
         ComPtr<ID3D12Resource> receiverMaterials;
         bool materialsFailed = false, lastReceiverMaterials = false;
-        bool giFailed = false, lastGi = false;
+        bool giFailed = false, lastGi = false, glossyRows = false;
         ScreenGiCoverage lastScreenGi{};
         bool lastSurface = false, lastShortHistory = false, lastLocalReservoirs = false;
         ComPtr<ID3D12Resource> probes, nextProbes, froxels, reservoirs, previousReservoirs;
@@ -2014,6 +2015,24 @@ namespace DxrReflections
                 const UINT count = GiBufferCount(w,h);
                 if (!count)
                     throw std::runtime_error("hit buffer exceeds 160 MiB or texture dimension limit");
+                const UINT rows = GiStorageRows(w,h);
+                if (rows > h * 2)
+                {
+                    try
+                    {
+                        auto first = CreateUavTexture(w * 4, rows, DXGI_FORMAT_R32_UINT);
+                        oldGiReservoirs = CreateUavTexture(w * 4, rows, DXGI_FORMAT_R32_UINT);
+                        giReservoirs.Swap(first);
+                        glossyRows = true;
+                        log("DXR GI reservoirs: %.1f MiB with separate glossy history", double(w) * rows * 32 / 1048576.0);
+                        return;
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        if (FAILED(device->GetDeviceRemovedReason())) throw;
+                        log("DXR retrying GI with combined history: %s",ex.what());
+                    }
+                }
                 giReservoirs = CreateUavTexture(w * 4, h * 2, DXGI_FORMAT_R32_UINT);
                 if (count == 1u)
                 {
@@ -2584,7 +2603,7 @@ namespace DxrReflections
             storefrontEmission.Reset();
             storefrontEmissionFailed = false;
             receiverFailed = false;
-            giFailed = lastGi = false;
+            giFailed = lastGi = glossyRows = false;
             lastSurface = lastShortHistory = lastLocalReservoirs = false;
             unavailable = 0;
             texWidth = texHeight = 0;

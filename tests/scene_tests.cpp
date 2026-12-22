@@ -3019,6 +3019,40 @@ TEST(deferred_diffuse_preserves_local_material_and_motion_inputs)
     CHECK(TopPlan::HitAttributes(true,0,0) == LocalHitPosition);
 }
 
+TEST(gi_glossy_history_rows_do_not_alias_hits_or_exceed_the_pair_budget)
+{
+    using namespace DxrReflections;
+    CHECK(GiStorageRows(640,400) == 900u);
+    CHECK(GiStorageRows(2048,1280) == 2560u);
+    CHECK(GiStorageRows(2048,1281) == 2562u);
+    CHECK(GiStorageRows(4097,1) == 0u);
+    CHECK(GiStorageRows(1,8192) == 16384u);
+    for (unsigned h : {1u,2u,7u,8u,9u,799u,800u,801u})
+    {
+        const auto cells = (h+1u)/2u;
+        CHECK(GlossyGiRow(h,0) == 2u*cells);
+        CHECK(GlossyGiRow(h,cells-1)+1u == GiStorageRows(640,cells));
+    }
+}
+
+TEST(scene_directional_light_weights_preserve_uniform_inputs_and_reject_stale_glints)
+{
+    using namespace DxrReflections;
+    CHECK(ProbeFaceWeight(0.7f,0.7f) == 1.f);
+    CHECK(ProbeFaceWeight(0.5f,0.7f) == 0.f);
+    CHECK(ProbeFaceWeight(0.65f,0.7f) > 0.49f && ProbeFaceWeight(0.65f,0.7f) < 0.51f);
+    CHECK(ProbeOpenness(0.f) > 0.f && ProbeOpenness(0.f) < ProbeOpenness(1.f));
+    CHECK(ProbeOpenness(ProbeSpacing) == 1.f);
+    CHECK(ViewHistoryTrust(1.f,0.f) == 1.f);
+    CHECK(ViewHistoryTrust(0.99f,0.f) == 0.f);
+    CHECK(ViewHistoryTrust(0.99f,0.6f) > 0.f);
+    CHECK(ScreenCacheTrust(0,12,0.f) == 1.f);
+    CHECK(ScreenCacheTrust(5,45,0.15f) == 0.f);
+    CHECK(ScreenCacheTrust(5,45,0.9f) == 1.f);
+    CHECK(ScreenCacheTrust(44,45,0.9f) > 0.f);
+    CHECK(ScreenCacheTrust(45,45,0.9f) == 0.f);
+}
+
 TEST(gi_keeps_deferred_hits_when_only_one_texture_fits)
 {
     using namespace DxrReflections;

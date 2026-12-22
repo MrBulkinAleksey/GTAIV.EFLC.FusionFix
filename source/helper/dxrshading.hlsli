@@ -288,12 +288,12 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         return screenLight;
     }
 
-    // A partial screen hit blends directly with local lighting. Skip all cache
-    // reads and writes, but share the inlined light and shadow traversal below.
+    // Use the same fallback on both sides of the raster edge. Only the
+    // uncovered fraction can borrow cached illumination. Never publish a blend.
     float3 cachedLight = onScreen ? screenLight : 0.0;
     float cacheBlend = onScreen ? confidence : 0.0;
     // All off-screen caches use the same local light state at this hit.
-    const bool screenCache = !onScreen && !hit.customPbr && !storefront && !hit.dynamic && screenCacheWeight > 0.0;
+    const bool screenCache = !hit.customPbr && !storefront && !hit.dynamic && screenCacheWeight > 0.0;
     const bool distantCache = !onScreen && !hit.dynamic && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
         hit.t > (storefront ? 35.0 : 20.0) && hit.roughness > 0.3;
     bool inGrid = false;
@@ -318,16 +318,24 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         {
             if (weights[i] == 0.0) continue;
             float3 cached;
-            if (ReadRadiance(Hash(keys[i]), cached, road ? 12u : 45u))
+            uint age;
+            const uint lifetime = road ? 12u : 45u;
+            if (ReadRadiance(Hash(keys[i]), cached, lifetime, age))
             {
-                cachedSum += cached * weights[i];
-                cachedWeight += weights[i];
+                const float weight = weights[i] * ScreenCacheTrust(age,lifetime,hit.roughness);
+                cachedSum += cached * weight;
+                cachedWeight += weight;
             }
         }
         if (cachedWeight > 0.0)
         {
-            cachedLight = RestoreCachedLight(cachedSum / cachedWeight,hit.albedo,world);
-            cacheBlend = screenCacheWeight * smoothstep(0.05, 0.50, cachedWeight);
+            const float3 restored = RestoreCachedLight(cachedSum / cachedWeight,hit.albedo,world);
+            const float share = (1.0-cacheBlend) * screenCacheWeight * smoothstep(0.05,0.50,cachedWeight);
+            if (share > 0.0)
+            {
+                cachedLight = lerp(cachedLight,restored,share/(cacheBlend+share));
+                cacheBlend += share;
+            }
             if (cacheBlend >= 1.0) return cachedLight;
         }
     }
@@ -339,7 +347,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     // Quantized view and normal bins limit changes in the weak specular term.
     // Both words carry the tag so competing writers cannot refresh a stale key.
 #ifndef DXR_COMPACT_TRACE
-    if (screenCache && !(qualityFlags & DisableTriangleCache) && hit.staticBuilding && !hit.foliage &&
+    if (!onScreen && screenCache && !(qualityFlags & DisableTriangleCache) && hit.staticBuilding && !hit.foliage &&
         !hit.ticker && hit.t > 2.0 &&
         hit.roughness >= 0.48 && hit.metallic < 0.05 && hit.specular <= 0.08 &&
         !areaCount && !debugView && screenCacheWeight >= 1.0 && cacheBlend < 0.05)
@@ -367,7 +375,8 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     {
         const uint key = RadianceKey(int3(round(hitPos * 2.0)), hit.slot ^ rebuiltStamp, hit.worldNormal, hit.frontFace);
         float3 cached;
-        if (ReadRadiance(key, cached, hit.t > 60.0 ? 6u : 3u))
+        uint age;
+        if (ReadRadiance(key, cached, hit.t > 60.0 ? 6u : 3u, age))
             return lerp(RestoreCachedLight(cached,hit.albedo,world),cachedLight,cacheBlend);
         writeMode = 1u;
         writeKey = key;

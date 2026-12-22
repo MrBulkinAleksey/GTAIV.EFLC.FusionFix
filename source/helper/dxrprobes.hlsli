@@ -161,7 +161,7 @@ float3 ProbeLight(float3 position, float3 normal)
         [branch] if (facing == 0.0) continue;
         const uint columnKey = (corner.x ? xKeys.y : xKeys.x) ^ (corner.y ? yKeys.y : yKeys.x);
         if (any(probeAtlas[base] != ProbeTag(cell,columnKey))) continue;
-        float visibility = ProbeVisibility(base,ProbeFace(dir),dist);
+        float visibility = DirectionalVisibility(base,dir,dist);
         const float w = facing * visibility;
         [branch] if (w == 0.0) continue;
         sum += w * ProbeRadiance(base,normal);

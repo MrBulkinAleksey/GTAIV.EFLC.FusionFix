@@ -883,19 +883,14 @@ float4 ProbeTag(int3 cell)
     return ProbeTag(cell,ProbeTagX(asuint(cell.x)) ^ ProbeTagY(asuint(cell.y)));
 }
 
-uint ProbeFace(float3 delta)
-{
-    const float3 a = abs(delta);
-    return a.x > max(a.y,a.z) ? (delta.x > 0 ? 2u : 1u) :
-        (a.y > a.z ? (delta.y > 0 ? 4u : 3u) : (delta.z > 0 ? 6u : 5u));
-}
-
 float3 ProbeRadiance(uint2 base, float3 n)
 {
-    const float3 w = n*n;
-    return w.x * probeAtlas[base + uint2(n.x < 0 ? 2 : 1,0)].rgb +
-           w.y * probeAtlas[base + uint2(n.y < 0 ? 4 : 3,0)].rgb +
-           w.z * probeAtlas[base + uint2(n.z < 0 ? 6 : 5,0)].rgb;
+    // The alpha channels already contain directional free paths.
+    const float4 x = probeAtlas[base + uint2(n.x < 0 ? 2 : 1,0)];
+    const float4 y = probeAtlas[base + uint2(n.y < 0 ? 4 : 3,0)];
+    const float4 z = probeAtlas[base + uint2(n.z < 0 ? 6 : 5,0)];
+    float3 w = n*n * float3(ProbeOpenness(x.w),ProbeOpenness(y.w),ProbeOpenness(z.w));
+    return (w.x*x.rgb + w.y*y.rgb + w.z*z.rgb) / max(0.001,w.x+w.y+w.z);
 }
 
 float ProbeVisibility(uint2 base, uint face, float d)
@@ -907,6 +902,27 @@ float ProbeVisibility(uint2 base, uint face, float d)
     float variance = max(0.01,m2-mean*mean);
     float p = variance/(variance+excess*excess);
     return p*p*p;
+}
+
+float DirectionalVisibility(uint2 base, float3 dir, float distanceToProbe)
+{
+    // Interpolate probabilities, not depths. Bias toward the blocked
+    // direction when a thin wall separates two otherwise open cells.
+    float3 axis = abs(dir);
+    float major = max(axis.x,max(axis.y,axis.z));
+    float total = 0.0, root = 0.0;
+    [unroll] for (uint j = 0u; j < 3u; ++j)
+    {
+        float w = ProbeFaceWeight(axis[j],major);
+        [branch] if (w > 0.0)
+        {
+            uint face = 2u*j + (dir[j] > 0.0 ? 2u : 1u);
+            root += w*sqrt(ProbeVisibility(base,face,distanceToProbe));
+            total += w;
+        }
+    }
+    float visibility = root / max(1.0,total);
+    return visibility*visibility;
 }
 
 // Match the terminal probe contribution on full and cached receivers.
@@ -928,7 +944,7 @@ float3 CachedBounce(float3 pos, float3 n)
     const float facing = saturate(0.65 + dot(n,delta) / d);
     [branch] if (facing == 0.0) return 0.0;
     if (any(probeAtlas[base] != ProbeTag(cell))) return 0.0;
-    float visibility = ProbeVisibility(base,ProbeFace(delta),d) * facing;
+    float visibility = DirectionalVisibility(base,delta/d,d) * facing;
     if (visibility <= 0.0) return 0.0;
     return (fade * visibility) * ProbeRadiance(base,n);
 }

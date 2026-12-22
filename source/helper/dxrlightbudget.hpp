@@ -82,6 +82,17 @@ namespace DxrReflections
         return bytes > budget ? 0u : (bytes * 2u > budget ? 1u : 2u);
     }
 
+    // Append one packed glossy sample per cell to each history texture.
+    // Keep the original reservoir pair if the extra rows exceed its budget.
+    constexpr uint32_t GiStorageRows(uint32_t columns, uint32_t rows)
+    {
+        const auto count = GiBufferCount(columns,rows);
+        if (!count) return 0u;
+        const auto height = rows*2u + (rows+3u)/4u;
+        return count == 2u && height <= 16384u && uint64_t(columns)*height*32u <= (160ull << 20)
+            ? height : rows*2u;
+    }
+
     constexpr uint32_t DiffuseHistoryMode(bool enabled, bool valid, uint32_t changed, bool havePair = true)
     {
         if (!enabled) return 0u;

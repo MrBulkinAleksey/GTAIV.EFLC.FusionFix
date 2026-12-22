@@ -131,6 +131,7 @@ struct ResolveTap
     float4 material; // fallback base or protected emission, diffuse response
     float4 occlusion; // coloured local visibility loss, ambient visibility loss
     uint identity;
+    uint glossy;
     uint state;
 };
 
@@ -169,6 +170,8 @@ ResolveTap LoadResolveTap(int2 cell)
         }
         sampleData.occlusion = UnpackRgba8(receiverMaterials[VisibilityIndex(uint2(cell),parity)]);
     }
+    if (passOptions.w & SeparateGlossyGi)
+        sampleData.glossy = giReservoirs[GlossyGiAddress(uint2(cell))];
     sampleData.state = ResolveReady;
     return sampleData;
 }
@@ -215,6 +218,7 @@ LightingCorrection GatherLighting(uint2 id, float3 relativePos, float3 n, float 
     const int firstTap = centreIndex - 7;
     float4 materialSum = 0.0;
     float3 emissionSum = 0.0;
+    float3 glossySum = 0.0;
     float4 occlusionSum = 0.0;
     float baseWeight = 0.0;
     // Only trust the centre's identity on the same plane. It belongs to
@@ -279,6 +283,7 @@ LightingCorrection GatherLighting(uint2 id, float3 relativePos, float3 n, float 
         const float4 sampleDelta = sampleData.delta;
         if (i == 4) centre = sampleDelta;
         sum += sampleDelta * w;
+        [branch] if (sampleData.glossy) glossySum += UnpackCacheHdr10(sampleData.glossy)*w;
         total += w;
         if (checkOutliers && w > 0.01)
         {
@@ -359,7 +364,8 @@ LightingCorrection GatherLighting(uint2 id, float3 relativePos, float3 n, float 
     if (!(flags & FlagHasDiffuse) && baseWeight > 0.0)
         tint = lerp(tint,materialSum.rgb/baseWeight,smoothstep(0.05,0.5,baseWeight));
     LightingCorrection result;
-    result.delta = sum * normalization;
+    // Keep view-dependent energy out of both diffuse history lengths.
+    result.delta = (sum + float4(glossySum,0.0)) * normalization;
     result.occlusion = occlusionSum * normalization;
     result.emission = emissionSum * normalization;
     result.diffuse = materials && total > 0.0 ? saturate(materialSum.w/total) : 1.0;
@@ -387,7 +393,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             int2 origin = int2(id.xy >> 3u) * 4 - 1;
             ResolveTap tap = LoadResolveTap(origin + int2(lane % 6u,lane / 6u));
             resolveTile[lane] = tap;
-            if (tap.state == ResolveReady && (any(tap.delta != 0.0) || any(tap.occlusion != 0.0)))
+            if (tap.state == ResolveReady && (tap.glossy || any(tap.delta != 0.0) || any(tap.occlusion != 0.0)))
             {
                 const uint owners = ResolveOwners(lane % 6u,lane / 6u);
                 activity = owners;
