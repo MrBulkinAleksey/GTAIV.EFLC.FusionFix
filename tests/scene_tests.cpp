@@ -4598,6 +4598,31 @@ TEST(scene_ambient_visibility_accounts_for_host_contacts_once)
     }
 }
 
+TEST(contact_horizon_preserves_both_sides_of_the_cosine_integral)
+{
+    using DxrReflections::ContactSliceLoss;
+    for (float facing : {0.03125f,0.2f,0.5f,0.75f,1.f})
+        for (float side : {-0.99f,-0.5f,-0.01f,0.f,0.01f,0.5f,0.99f})
+        {
+            const float length = std::sqrt(facing*facing + side*side);
+            if (length > 1.f) continue;
+            const float s = side / length;
+            CHECK(ContactSliceLoss(-s,s,facing,side,s) == 0.f);
+            const auto reference = [&](double h, double sign) {
+                if (h <= -sign*s) return 0.0;
+                const double arc = std::acos(-sign*s) - std::acos(h);
+                return (std::max)(0.0,0.5 * (facing*h*h + sign*side*(arc + h*std::sqrt(1.0-h*h))));
+            };
+            for (float left : {-s,0.f,0.35f,0.875f,1.f})
+                for (float right : {s,0.f,0.6f,1.f})
+                {
+                    const float loss = ContactSliceLoss(left,right,facing,side,s);
+                    CHECK(std::abs(loss - reference(left,1.0) - reference(right,-1.0)) < 1e-6);
+                    CHECK(std::abs(loss - ContactSliceLoss(right,left,facing,-side,-s)) < 1e-6f);
+                }
+        }
+}
+
 TEST(ambient_visibility_only_culls_rays_that_cannot_change_the_residual)
 {
     using namespace DxrReflections;

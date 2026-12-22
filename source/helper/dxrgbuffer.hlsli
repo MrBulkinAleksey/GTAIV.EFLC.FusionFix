@@ -372,17 +372,6 @@ uint ResolveVisibility(uint2 p, uint2 nominal, bool inside, bool sharedMask, boo
     return result;
 }
 
-// Integrate only the missing arc of a cosine-weighted GTAO slice. The
-// tangent is the open horizon, so a clear plane gives zero loss even
-// with a single azimuth and an oblique view.
-float HorizonLoss(float horizon, float cosN, float sinN)
-{
-    if (horizon <= -sinN) return 0.0;
-    float arc = acos(-sinN) - acos(horizon);
-    float sinH = sqrt(saturate(1.0-horizon*horizon));
-    return max(0.0,0.5*(cosN*horizon*horizon + sinN*(arc + horizon*sinH)));
-}
-
 // Two depths on either side of one rotating slice. Keep the world-space
 // reach short and fade the estimate out smoothly as pressure rises.
 float ContactHorizon(uint2 pixel, float3 relative, float3 n, float distanceToEye, float contactFade, float rayLoss)
@@ -413,7 +402,6 @@ float ContactHorizon(uint2 pixel, float3 relative, float3 n, float distanceToEye
     tangent *= rsqrt(max(1e-14,dot(tangent,tangent)));
     float side = dot(tangent,n);
     float projected = sqrt(facing*facing + side*side);
-    float cosN = saturate(facing/projected);
     float sinN = clamp(side/projected,-1.0,1.0);
     float2 low = float2(-sinN,sinN);
     float2 horizon = low;
@@ -436,7 +424,7 @@ float ContactHorizon(uint2 pixel, float3 relative, float3 n, float distanceToEye
         float sampleCos = clamp((along-0.002)*rsqrt(max(d2,1e-6)),-1.0,1.0);
         horizon[s] = max(horizon[s],lerp(low[s],sampleCos,weight));
     }
-    float blocked = projected * (HorizonLoss(horizon.x,cosN,sinN) + HorizonLoss(horizon.y,cosN,-sinN));
+    float blocked = ContactSliceLoss(min(horizon.x,1.0),min(horizon.y,1.0),facing,side,sinN);
     return limit * saturate(blocked);
 }
 

@@ -957,6 +957,39 @@ static DXR_SHARED const float AmbientRayReach = 1.8f;
 static DXR_SHARED const float AmbientRayLoss = 0.35f;
 static DXR_SHARED const float AmbientContactLoss = 0.14f;
 
+// The signed angle of the open horizon is shared by the two half slices.
+// acos(-s) - acos(h) = asin(s) + asin(h). Keep the projected normal in
+// the original basis so the integral needs no final length correction.
+#ifdef __cplusplus
+inline float ContactHalfLoss(float h, float facing, float side, float normalAngle)
+{
+    using std::asin;
+    using std::sqrt;
+#else
+float ContactHalfLoss(float h, float facing, float side, float normalAngle)
+{
+#endif
+    float arc = normalAngle + asin(h);
+    float loss = facing * h * h + side * (arc + h * sqrt(1.f - h * h));
+    return loss > 0.f ? 0.5f * loss : 0.f;
+}
+
+#ifdef __cplusplus
+inline float ContactSliceLoss(float left, float right, float facing, float side, float sinN)
+{
+    using std::asin;
+#else
+float ContactSliceLoss(float left, float right, float facing, float side, float sinN)
+{
+    [branch]
+#endif
+    if (left <= -sinN && right <= sinN) return 0.f;
+    float angle = asin(sinN);
+    float a = left > -sinN ? ContactHalfLoss(left,facing,side,angle) : 0.f;
+    float b = right > sinN ? ContactHalfLoss(right,facing,-side,-angle) : 0.f;
+    return a + b;
+}
+
 // The host may already have removed more ambient light than even
 // a face-on contact at zero distance. GI and emitters share longer rays.
 DXR_SHARED bool NeedsDiffuseRay(float reach, float visibility, float contactFade)
