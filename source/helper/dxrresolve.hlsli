@@ -7,7 +7,7 @@ uint FlashWordMask(float3 relativePos, float distanceToEye, out uint cellBase)
 {
     cellBase = ~0u;
     if (!HasFlashShadows() || distanceToEye >= LightingRange(budgetPressure)) return 0u;
-    const LightIterator grid = BeginLights(EyePosition() + relativePos);
+    const LightIterator grid = LocateLights(EyePosition() + relativePos);
     if (!grid.inGrid) return flashWords;
     cellBase = grid.cellBase;
     if (disabledOptimizations & DisableSparseLights) return flashWords;

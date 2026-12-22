@@ -242,7 +242,7 @@ uint SelectReceiver(uint2 p, bool sharedMask, bool lighting, out float3 relative
         {
             // No other consumer needs this camera ray. Flash correction
             // has its own full-resolution mask in ResolveLighting.
-            if (HasPrimaryLamp(BeginLights(EyePosition()+relative))) consumers |= LightSurface;
+            if (HasPrimaryLamp(LocateLights(EyePosition()+relative))) consumers |= LightSurface;
         }
     }
     return ReceiverRequest(consumers,uint(round(rough*255.0)));

@@ -145,7 +145,7 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
 
 uint LightingStamp(float3 position, out bool inGrid)
 {
-    const LightIterator grid = BeginLights(position);
+    const LightIterator grid = LocateLights(position);
     const uint i = grid.cellBase / 2u;
     inGrid = grid.inGrid;
     return cacheEpoch ^ (inGrid ? (cellKeys[i / 4u][i & 3u] & 0x7fffffffu) : 0u);

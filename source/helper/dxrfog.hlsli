@@ -17,7 +17,7 @@ bool FogShadow(float3 p, float3 dir, float limit, inout uint hint)
 
 LightIterator BeginFogLights(float3 p, out uint fogSlice)
 {
-    LightIterator it = BeginLights(p);
+    LightIterator it = LocateLights(p);
     // The async volume starts before BuildLightGrid. Only read immutable
     // constants here. Dense tree nodes retain their original visit order.
     fogSlice = 9u;
@@ -36,9 +36,10 @@ LightIterator BeginFogLights(float3 p, out uint fogSlice)
             uint slabs = windowMasks[cell >> 2u][cell & 3u] >> 24u;
             if (!(slabs & (1u << fogSlice))) it.pendingWords = 0u;
         }
+        return it;
     }
 #endif
-    return it;
+    return CoarseLights(it);
 }
 
 float3 FogAperturePower(LocalLight lamp, float3 delta)

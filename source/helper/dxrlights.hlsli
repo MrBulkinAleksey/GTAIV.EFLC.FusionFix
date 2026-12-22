@@ -378,7 +378,7 @@ bool HasPrimaryLamp(LightIterator iter)
     return (primaryShadowCells[cell >> 7u][(cell >> 5u) & 3u] & (1u << (cell & 31u))) != 0u;
 }
 
-LightIterator BeginLights(float3 worldPos)
+LightIterator LocateLights(float3 worldPos)
 {
     const int2 cell = int2(floor((worldPos.xy - gridOrigin.xy) / 24.0));
     LightIterator iter = (LightIterator)0;
@@ -391,13 +391,29 @@ LightIterator BeginLights(float3 worldPos)
     return iter;
 }
 
+// Probes can run before the shared grid is ready. The coarse masks and
+// their word lists are immutable for the whole submission on both queues.
+LightIterator CoarseLights(LightIterator iter)
+{
+    if (iter.inGrid && !iter.tree && !(disabledOptimizations & DisableSparseLights))
+        iter.pendingWords = CoarseLightWords(iter.cellBase >> 1u);
+    else
+        iter.pendingWords = AllLightWords(lightCount);
+    return iter;
+}
+
+LightIterator BeginLights(float3 worldPos)
+{
+    return CoarseLights(LocateLights(worldPos));
+}
+
 LightIterator BeginSurfaceLights(float3 pos, bool primary = false)
 {
-    LightIterator iter = BeginLights(pos);
+    LightIterator iter = LocateLights(pos);
     bool legacy = (disabledOptimizations & DisableSparseLights) != 0u;
-    if (!iter.inGrid || (legacy && (primary || iter.tree))) return iter;
+    if (!iter.inGrid || (legacy && (primary || iter.tree))) return CoarseLights(iter);
     uint offset = ClusterOffset(pos);
-    if (!offset) return iter;
+    if (!offset) return CoarseLights(iter);
     if (!legacy && lightCount >= 16u)
     {
         float3 relative = pos - FineClusterOrigin();
@@ -407,13 +423,13 @@ LightIterator BeginSurfaceLights(float3 pos, bool primary = false)
     }
     uint base = offset - 1u;
     if (legacy)
-        iter.pendingWords = (1u << ((lightCount+31u)/32u))-1u;
+        iter.pendingWords = AllLightWords(lightCount);
     else
     {
         uint header = sharedLightGrid[ClusterHeaders+base/10u];
         // Fall back to the original iterator if the two grid resolutions
         // rounded to different cell types at a boundary.
-        if (iter.tree != ((header & DenseCluster) != 0u)) return iter;
+        if (iter.tree != ((header & DenseCluster) != 0u)) return CoarseLights(iter);
         iter.pendingWords = ClusterWords(header,primary);
     }
     iter.cluster = offset;
@@ -461,31 +477,22 @@ bool NextLight(inout LightIterator iter, out uint index, float threshold = 0.0, 
     [loop]
     while (iter.remaining == 0u)
     {
-        if (fogSlice < 9u)
-        {
-            if (!iter.pendingWords) return false;
-            uint w = firstbitlow(iter.pendingWords);
-            iter.pendingWords &= iter.pendingWords-1u;
-            iter.word = w;
-            iter.remaining = lightMasks[iter.cellBase + (w >> 2u)][w & 3u] &
-                fogHeightMasks[2u*fogSlice + (w >> 2u)][w & 3u];
-        }
-        else if (iter.cluster)
-        {
-            if (!iter.pendingWords) return false;
-            iter.word = firstbitlow(iter.pendingWords);
-            iter.pendingWords &= iter.pendingWords-1u;
+        if (!iter.pendingWords) return false;
+        iter.word = firstbitlow(iter.pendingWords);
+        iter.pendingWords &= iter.pendingWords-1u;
+        if (iter.cluster)
             iter.remaining = sharedLightGrid[iter.cluster-1u+iter.word];
+        else if (iter.inGrid)
+        {
+            iter.remaining = lightMasks[iter.cellBase + (iter.word >> 2u)][iter.word & 3u];
+            if (fogSlice < 9u)
+                iter.remaining &= fogHeightMasks[2u*fogSlice + (iter.word >> 2u)][iter.word & 3u];
         }
         else
-        {
-            if (iter.word * 32u >= lightCount) return false;
-            iter.remaining = iter.inGrid ? lightMasks[iter.cellBase + (iter.word >> 2)][iter.word & 3u] : 0xffffffffu;
-        }
+            iter.remaining = 0xffffffffu;
         if (primary) iter.remaining &= ShadowMask(iter.word,iter.tree);
-        ++iter.word;
     }
-    index = (iter.word - 1u) * 32u + firstbitlow(iter.remaining);
+    index = iter.word * 32u + firstbitlow(iter.remaining);
     iter.remaining &= iter.remaining - 1u;
     if (iter.tree) index = lightOrder[index >> 2u][index & 3u];
     return index < lightCount;

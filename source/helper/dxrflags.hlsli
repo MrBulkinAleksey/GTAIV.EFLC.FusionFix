@@ -1363,6 +1363,11 @@ DXR_SHARED DXR_UINT ClusterWords(DXR_UINT header, bool primary)
 }
 
 // Each 24 m cell has up to eight words of 32 lamps in submission order.
+DXR_SHARED DXR_UINT AllLightWords(DXR_UINT count)
+{
+    return (1u << ((count + 31u) / 32u)) - 1u;
+}
+
 DXR_SHARED DXR_UINT UnpackLightWords(DXR_UINT packed, DXR_UINT cell)
 {
     return (packed >> (8u * (cell & 3u))) & 255u;

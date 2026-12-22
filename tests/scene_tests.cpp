@@ -7338,6 +7338,9 @@ TEST(scene_light_words_match_coarse_masks_and_fog_intersections)
     using namespace DxrReflections;
     for (unsigned count : {0u,1u,32u,33u,63u,64u,65u,255u,256u})
     {
+        const auto unbounded = AllLightWords(count);
+        for (unsigned w = 0; w <= 8; ++w)
+            CHECK(((unbounded >> w) & 1u) == unsigned(32u * w < count));
         LightCellWords all{}, fog{};
         uint32_t masks[256][8]{}, direct[8]{};
         for (unsigned i = 0; i < count; ++i)
