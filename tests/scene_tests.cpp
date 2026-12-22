@@ -2998,13 +2998,12 @@ TEST(taa_and_upscale_motion_dilation_require_support_at_the_nearest_depth)
     {
         ForegroundDepths depths{receiver,receiver};
         for (float tap : taps)
-            if (InputForeground(tap,receiver,InputDepthTolerance(receiver)))
-                depths = AddForegroundDepth(depths,tap);
+            depths = AddForegroundDepth(depths,InputDonorDepth(tap,receiver));
         return depths;
     };
     const auto single = gather(z,{0.f,0.f,0.94f,1.f});
     CHECK(single.closest < z && !ForegroundSupported(single,z));
-    CHECK(!ReflectionMotionCandidate(single.closest < z,false,true));
+    CHECK(!ReflectionMotionCandidate(InputForeground(single.closest,z,InputDepthTolerance(z)),false,true));
     // The pair of farther pixels cannot confirm the nearest isolated one.
     std::array<float,4> crossing{0.f,0.8f,0.94f,0.941f};
     do
@@ -3015,6 +3014,30 @@ TEST(taa_and_upscale_motion_dilation_require_support_at_the_nearest_depth)
     } while (std::next_permutation(crossing.begin(),crossing.end()));
     CHECK(ForegroundSupported(gather(z,{0.94f,0.941f,0.f,1.f}),z));
     CHECK(ForegroundSupported(gather(1.f,{0.f,0.f,0.999f,0.999f}),1.f));
+}
+
+TEST(standard_depth_can_test_foreground_after_selecting_the_nearest_two_samples)
+{
+    using namespace RasterHistory;
+    for (float z : {0.01f,0.5f,0.95f,0.99999f,1.f})
+    {
+        const float edge = InputDepthTolerance(z);
+        const float taps[] = {0.f, z - 2*edge, z - 1.5f*edge, z - edge, z - 0.5f*edge, z, 1.f};
+        for (float a : taps) for (float b : taps) for (float c : taps)
+        {
+            ForegroundDepths accepted{z,z}, allDepths{z,z};
+            for (float d : {a,b,c})
+            {
+                if (InputForeground(d,z,edge)) accepted = AddForegroundDepth(accepted,d);
+                allDepths = AddForegroundDepth(allDepths,InputDonorDepth(d,z));
+            }
+            CHECK(InputForeground(allDepths.closest,z,edge) == (accepted.closest < z));
+            const bool supported = accepted.second < z &&
+                accepted.second - accepted.closest <= InputDepthTolerance(accepted.closest);
+            CHECK(ForegroundSupported(allDepths,z) == supported);
+            if (supported) CHECK(allDepths.closest == accepted.closest);
+        }
+    }
 }
 
 TEST(history_neighbours_use_only_the_boundary_they_can_cross)

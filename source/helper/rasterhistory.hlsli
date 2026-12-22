@@ -149,6 +149,17 @@ bool InputForeground(float candidate, float depth, float tolerance)
     return candidate > 0.0f && candidate < depth-tolerance;
 }
 
+// Standard depth reserves zero. Sort all positive samples first, then
+// compare just the closest two with the receiver's foreground cutoff.
+// A sample outside the cutoff cannot displace one inside it.
+#ifdef __cplusplus
+inline constexpr
+#endif
+float InputDonorDepth(float sampleDepth, float receiver)
+{
+    return sampleDepth > 0.0f ? sampleDepth : receiver;
+}
+
 // The receiver is inside the image. An immediate neighbour can cross
 // only the boundary in the direction of its offset. The unrolled 3x3
 // gather can share the same four axis comparisons across all taps.
@@ -204,7 +215,8 @@ inline constexpr
 #endif
 bool ForegroundSupported(ForegroundDepths depths, float receiver)
 {
-    return depths.second < receiver && depths.second - depths.closest <= InputDepthTolerance(depths.closest);
+    return InputForeground(depths.second, receiver, InputDepthTolerance(receiver)) &&
+           depths.second - depths.closest <= InputDepthTolerance(depths.closest);
 }
 
 // On a logarithmic depth buffer a fixed difference represents a distance

@@ -403,9 +403,10 @@ float2 HistoryDonor(sampler2D depths, float2 uv, float2 texel, float centre,
         bool inside = HistoryNeighbourAxis(uv.x, texel.x, offset.x) &&
                       HistoryNeighbourAxis(uv.y, texel.y, offset.y);
         votes += HistoryDepthVote(inside, d, centre + edge);
-        // A clamped tap cannot confirm its own motion. Only standard
-        // depth reserves zero and filters non-donors before sorting.
-        if (!inside || (!logarithmic && !InputForeground(d, centre, edge))) d = centre;
+        // A clamped tap cannot confirm its own motion. Logarithmic depth
+        // needs the full range, including zero, for the depth clamp.
+        if (!logarithmic) d = InputDonorDepth(d, centre);
+        if (!inside) d = centre;
         if (d < layers.closest) nearest = offset;
         layers = AddForegroundDepth(layers, d);
         farthest = max(farthest, d);

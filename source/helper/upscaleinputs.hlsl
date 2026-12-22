@@ -99,11 +99,9 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const int2 offset = ForegroundOffsets[i];
         const int index = centre + offset.x + 10 * offset.y;
         const float candidate = tileDepth[index];
-        if (InputForeground(candidate,z,tolerance))
-        {
-            if (candidate < layers.closest) source = p + offset;
-            layers = AddForegroundDepth(layers,candidate);
-        }
+        const float donorDepth = InputDonorDepth(candidate,z);
+        if (donorDepth < layers.closest) source = p + offset;
+        layers = AddForegroundDepth(layers,donorDepth);
         if (candidate > z + tolerance) ++farCount;
         if (gatherAlpha) neighbourAlpha = max(neighbourAlpha, tileTransparency[index]);
     }
@@ -121,7 +119,7 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float reactive = validMotion ? alpha : 1.0;
     // Keep a wire's own motion even where a second silhouette crosses it.
     const bool thin = ThinForeground(farCount,id.x,id.y,renderSize.x,renderSize.y);
-    const bool hasForeground = layers.closest < z;
+    const bool hasForeground = InputForeground(layers.closest,z,tolerance);
     const bool dilate = ForegroundSupported(layers,z) && !thin && (receiverInside || !finiteMotion);
     const float edgeLimit = ForegroundMaskLimit(thin);
     const bool maskEdge = masks && hasForeground && reactive < edgeLimit;
