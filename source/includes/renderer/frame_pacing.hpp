@@ -87,16 +87,25 @@ namespace RenderScene
         }
     };
 
-    // When the swap chain has already missed its latency deadline, give
-    // the prepared allocator to the rendered frame. Never wait twice for
-    // the same pair on a stalled swap chain.
-    enum class PairAction { RenderOnly, Interpolate, Expired, LatencyTimeout };
+    // A cancelled job keeps an acquired slot for the next Present.
+    // A timeout can recover on the next job, a broken wait object can
+    // only be replaced when the swap chain is recreated.
+    enum class LatencySlot { Waiting, Acquired, Unavailable };
 
-    constexpr PairAction PlanPair(bool interpolate, bool timedOut, bool expired)
+    constexpr LatencySlot AfterLatencyWait(bool signalled, bool timeout)
+    {
+        return signalled ? LatencySlot::Acquired : timeout ? LatencySlot::Waiting : LatencySlot::Unavailable;
+    }
+
+    // If the latency wait did not signal, spend the prepared allocator
+    // on the rendered frame. Never wait twice for the same stalled pair.
+    enum class PairAction { RenderOnly, Interpolate, Expired, LatencyMiss };
+
+    constexpr PairAction PlanPair(bool interpolate, bool latencyMiss, bool expired)
     {
         if (!interpolate) return PairAction::RenderOnly;
         if (expired) return PairAction::Expired;
-        return timedOut ? PairAction::LatencyTimeout : PairAction::Interpolate;
+        return latencyMiss ? PairAction::LatencyMiss : PairAction::Interpolate;
     }
 
     // A status-only Present has no visible partner to space. A blocking

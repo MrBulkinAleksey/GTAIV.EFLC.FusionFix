@@ -504,11 +504,15 @@ TEST(presentation_balance_exposes_alternating_gaps_and_rejects_broken_triples)
     CHECK(balance.samples == 4);
 }
 
-TEST(helper_latency_timeout_spends_the_slot_on_rendered_output)
+TEST(helper_latency_miss_spends_the_slot_on_rendered_output)
 {
     using RS::PairAction;
+    using RS::LatencySlot;
+    CHECK(RS::AfterLatencyWait(true,false) == LatencySlot::Acquired);
+    CHECK(RS::AfterLatencyWait(false,true) == LatencySlot::Waiting);
+    CHECK(RS::AfterLatencyWait(false,false) == LatencySlot::Unavailable);
     CHECK(RS::PlanPair(true,false,false) == PairAction::Interpolate);
-    CHECK(RS::PlanPair(true,true,false) == PairAction::LatencyTimeout);
+    CHECK(RS::PlanPair(true,true,false) == PairAction::LatencyMiss);
     CHECK(RS::PlanPair(true,true,true) == PairAction::Expired);
     CHECK(RS::PlanPair(true,false,true) == PairAction::Expired);
     CHECK(RS::PlanPair(false,true,false) == PairAction::RenderOnly);

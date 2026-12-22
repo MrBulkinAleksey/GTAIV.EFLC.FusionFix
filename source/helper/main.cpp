@@ -1537,7 +1537,7 @@ namespace
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
         bool tearing = false;
         HANDLE latency = nullptr;
-        bool latencyReady = false;
+        RenderScene::LatencySlot latencySlot = RenderScene::LatencySlot::Waiting;
 
         // The present thread's queue (the swap chain's), command lists and fence
         ID3D12Device* device = nullptr;
@@ -1698,24 +1698,31 @@ namespace
         // stale interpolation can yield its slot to the rendered frame.
         bool AcquireSlot()
         {
-            bool timedOut = false;
+            using RenderScene::LatencySlot;
+            bool onTime = true;
             // Hide can cancel a job during either wait. Keep a successful
             // latency wait for the next Present on this swap chain.
-            if (latency && !latencyReady)
+            if (latency && latencySlot == LatencySlot::Waiting)
             {
                 const auto start = FrameQpc();
                 // This worker owns no window message loop. An alertable
                 // wakeup is not a swap-chain signal.
                 const auto result = WaitForSingleObject(latency, 100);
-                latencyReady = result == WAIT_OBJECT_0;
-                timedOut = result == WAIT_TIMEOUT;
-                stats.latencyTimeouts += timedOut;
-                stats.latencyFailures += result == WAIT_FAILED;
+                const DWORD error = result == WAIT_FAILED ? GetLastError() : ERROR_INVALID_DATA;
                 stats.latencyMs += Win32FrameClock::Milliseconds(FrameQpc() - start);
+                latencySlot = RenderScene::AfterLatencyWait(result == WAIT_OBJECT_0, result == WAIT_TIMEOUT);
+                onTime = latencySlot == LatencySlot::Acquired;
+                stats.latencyTimeouts += result == WAIT_TIMEOUT;
+                if (latencySlot == LatencySlot::Unavailable)
+                {
+                    if (error == ERROR_INVALID_HANDLE) latency = nullptr;
+                    ++stats.latencyFailures;
+                    Log("Present latency wait failed (error %lu), using clock pacing until swap chain recreation", error);
+                }
             }
             allocatorIndex = (allocatorIndex + 1) % Lists;
             WaitLocal(allocatorValues[allocatorIndex], 1000);
-            return !timedOut;
+            return onTime;
         }
 
         struct Flip
@@ -1766,7 +1773,7 @@ namespace
             auto copied = fenceValue;
 
             const auto start = FrameQpc();
-            latencyReady = false;
+            if (latencySlot == RenderScene::LatencySlot::Acquired) latencySlot = RenderScene::LatencySlot::Waiting;
             auto hr = swapChain->Present(job.syncInterval, job.syncInterval == 0 && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
             const auto returned = FrameQpc();
             if (signalFence && amd)
@@ -1859,7 +1866,7 @@ namespace
             if (action == RenderScene::PairAction::Expired || !onTime)
             {
                 stats.expired += action == RenderScene::PairAction::Expired;
-                stats.skippedForLatency += action == RenderScene::PairAction::LatencyTimeout;
+                stats.skippedForLatency += action == RenderScene::PairAction::LatencyMiss;
                 cadence = {};
             }
             if (action == RenderScene::PairAction::Interpolate)
@@ -2035,7 +2042,7 @@ namespace
             if (latency)
                 CloseHandle(latency);
             latency = nullptr;
-            latencyReady = false;
+            latencySlot = RenderScene::LatencySlot::Waiting;
             swapChain.Reset();
             if (amd)
                 amd->DestroySwapChain();
@@ -2134,8 +2141,11 @@ namespace
             if (!amd)
             {
                 // Two frames queued: the generated and the rendered one
-                swapChain->SetMaximumFrameLatency(2);
+                const HRESULT limit = swapChain->SetMaximumFrameLatency(2);
+                if (FAILED(limit))
+                    Log("Present latency limit unavailable (0x%08X), keeping swap chain default", static_cast<uint32_t>(limit));
                 latency = swapChain->GetFrameLatencyWaitableObject();
+                if (!latency) Log("Present latency wait unavailable, using clock pacing");
             }
             for (uint32_t i = 0; i < BufferCount; ++i)
             {
