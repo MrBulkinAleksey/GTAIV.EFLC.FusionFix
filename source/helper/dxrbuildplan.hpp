@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <memory>
 #include <vector>
 
 // CPU decisions shared by the live and offline DXR scene builders.
@@ -125,6 +126,83 @@ namespace DxrScene
             if (slot >= Slots || !bytes || bytes > SlotBytes-start) return {};
             used = start+bytes;
             return slot*SlotBytes+start;
+        }
+    };
+
+    // Keep an exact CPU witness, never a strong reference to GPU memory.
+    // Separate small maps from larger chains. Even a full cache retains
+    // at most 32 MiB of source pixels. The sampled key is only a bucket.
+    template<class Image>
+    class TextureContents
+    {
+        struct Entry
+        {
+            RenderScene::TextureRecord record{};
+            std::weak_ptr<Image> image;
+            std::vector<uint8_t> pixels;
+        };
+        std::vector<Entry> entries = std::vector<Entry>(1024 + 128);
+
+        Entry* Bucket(const RenderScene::TextureRecord& record, const uint8_t* src, uint32_t size)
+        {
+            if (size < 4 || size > 128*1024) return nullptr;
+            uint32_t hash = record.Width * 31u + record.Height * 131u + record.Flags;
+            for (unsigned i = 0; i < 8; ++i)
+            {
+                uint32_t word;
+                std::memcpy(&word,src + (size-4)*i/7,4);
+                hash = (hash ^ word)*16777619u;
+            }
+            hash ^= hash >> 16;
+            return &entries[size <= 16384 ? (hash & 1023u) : 1024u + (hash & 127u)];
+        }
+
+    public:
+        template<class Create>
+        std::shared_ptr<Image> Resolve(const RenderScene::TextureRecord& record, const uint8_t* src,
+            uint32_t size, Create create)
+        {
+            auto* entry = Bucket(record,src,size);
+            if (!entry) return create();
+            const auto& key = entry->record;
+            if (key.Width == record.Width && key.Height == record.Height && key.Flags == record.Flags &&
+                entry->pixels.size() == size)
+                if (auto match = entry->image.lock(); match && !std::memcmp(src,entry->pixels.data(),size))
+                    return match;
+            auto image = create();
+            if (image)
+            {
+                entry->pixels.assign(src,src+size);
+                entry->record = record;
+                entry->image = image;
+            }
+            return image;
+        }
+
+        void Clear() { for (auto& entry : entries) entry = {}; }
+    };
+
+    // Priority belongs to the underlying image. Touching any of its slots
+    // returns it to normal before the scene is submitted.
+    struct TextureAge
+    {
+        static constexpr uint32_t Idle = 600;
+        uint32_t seen = 0;
+        bool low = false;
+
+        bool Touch(uint32_t tick)
+        {
+            seen = tick;
+            if (!low) return false;
+            low = false;
+            return true;
+        }
+
+        bool Cool(uint32_t tick)
+        {
+            if (low || tick-seen < Idle) return false;
+            low = true;
+            return true;
         }
     };
 

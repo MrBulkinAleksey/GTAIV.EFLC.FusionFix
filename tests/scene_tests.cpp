@@ -4631,6 +4631,52 @@ TEST(scene_texture_uploads_validate_the_whole_chain_before_advancing)
     CHECK(RS::TextureUploadLevels(bc) == 1 && RS::TexturePayloadBytes(bc) == 32);
 }
 
+TEST(texture_cache_checks_every_byte_across_slots_and_never_owns_an_evicted_image)
+{
+    DxrScene::TextureContents<unsigned> cache;
+    RS::TextureRecord record{1,8,8,0};
+    std::array<uint8_t,256> pixels{};
+    unsigned created = 0;
+    auto get = [&] {
+        return cache.Resolve(record,pixels.data(),uint32_t(pixels.size()),
+            [&] { return std::make_shared<unsigned>(++created); });
+    };
+    auto first = get();
+    ++record.Slot;
+    CHECK(get() == first && created == 1);
+    // Not among the sampled words, so this reaches the full comparison.
+    pixels[9] = 1;
+    auto second = get();
+    CHECK(second != first && created == 2);
+    record.Flags = RS::TextureFlags::Srgb;
+    auto encoded = get();
+    CHECK(encoded != second);
+    record.Width = 4;
+    record.Height = 16;
+    auto reshaped = get();
+    CHECK(reshaped != encoded && created == 4);
+    std::weak_ptr<unsigned> expired = reshaped;
+    reshaped.reset();
+    CHECK(expired.expired());
+    auto fresh = get();
+    CHECK(*fresh == 5);
+    cache.Clear();
+    CHECK(get() != fresh && created == 6);
+}
+
+TEST(texture_priority_follows_the_last_user_across_tick_wrap)
+{
+    DxrScene::TextureAge age;
+    constexpr auto start = UINT32_MAX-50u;
+    CHECK(!age.Touch(start));
+    CHECK(!age.Cool(start+age.Idle-1));
+    CHECK(age.Cool(start+age.Idle));
+    CHECK(!age.Cool(start+age.Idle+1));
+    CHECK(age.Touch(start+age.Idle+1));
+    CHECK(!age.Touch(start+age.Idle+1));
+    CHECK(!age.Cool(start+2*age.Idle));
+}
+
 TEST(scene_texture_allocations_track_replacement_and_failed_queries)
 {
     DxrScene::TextureResidency textures;

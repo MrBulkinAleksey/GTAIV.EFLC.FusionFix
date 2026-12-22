@@ -23,6 +23,7 @@
 #include <iterator>
 #include <cstring>
 #include <stdexcept>
+#include <system_error>
 #include <string>
 #include <unordered_map>
 #include <optional>
@@ -96,6 +97,7 @@ namespace DxrScene
         {
             if (event)
             {
+                if (paging.value) D3D12Sync::WaitForFence(paging.fence.Get(),paging.value,event,2000);
                 if (fenceValue) D3D12Sync::WaitForFence(fence.Get(), fenceValue, event, 2000);
                 CloseHandle(event);
             }
@@ -250,6 +252,20 @@ namespace DxrScene
                     stages.meshes = built;
                     stages.refits = poseRefits;
                     slowest = stages;
+                }
+                if (shared->TextureBytes)
+                {
+                    const auto& t = stages.texture;
+                    ++textureBatches;
+                    workerBatches += t.background;
+                    streaming.created += t.created;
+                    streaming.hits += t.hits;
+                    streaming.paged += t.paged;
+                    streaming.fallback += t.fallback;
+                    streaming.prepare += t.prepare;
+                    streaming.join += t.join;
+                    streaming.copy += t.copy;
+                    streaming.create += t.create;
                 }
                 ++buildCount;
                 const auto now = GetTickCount64();
@@ -485,7 +501,7 @@ namespace DxrScene
             return shared ? shared->Billboards : nullptr;
         }
         bool HasTexture(uint32_t slot) const { return textures.Find(slot) != 0; }
-        ID3D12Resource* BindlessTexture(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessTextures[i].Get() : nullptr; }
+        ID3D12Resource* BindlessTexture(uint32_t i) const { return i < Protocol::MaxBindlessTextures && bindlessTextures[i] ? bindlessTextures[i]->resource.Get() : nullptr; }
         DXGI_FORMAT BindlessFormat(uint32_t i) const { return i < Protocol::MaxBindlessTextures ? bindlessFormats[i] : DXGI_FORMAT_R8G8B8A8_UNORM; }
         const TextureDescriptorVersions& BindlessVersions() const { return bindlessVersions; }
         uint32_t PlacedInstances() const { return placedInstances; }
@@ -1119,16 +1135,30 @@ namespace DxrScene
                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&compactInfoReadback));
         }
 
-        ComPtr<ID3D12Resource> bindlessTextures[Protocol::MaxBindlessTextures];
+        struct TextureImage
+        {
+            ComPtr<ID3D12Resource> resource;
+            D3D12_RESOURCE_DESC desc{};
+            DXGI_FORMAT format{};
+            TextureMeta header{};
+            TextureAge age;
+            uint64_t allocation = 0;
+            uint32_t slots = 0;
+            bool ready = false;
+        };
+        TextureContents<TextureImage> contents;
+        uint64_t sharedTextureBytes = 0;
+        std::shared_ptr<TextureImage> bindlessTextures[Protocol::MaxBindlessTextures];
         DXGI_FORMAT bindlessFormats[Protocol::MaxBindlessTextures]{};
         TextureDescriptorVersions bindlessVersions;
 
         // Keep committed resources on RDNA3 to avoid placed-heap aliasing.
         // Replaced textures retire against the next scene submission fence.
-        bool CreateBindlessTexture(const D3D12_RESOURCE_DESC& desc, ComPtr<ID3D12Resource>& out)
+        bool CreateBindlessTexture(const D3D12_RESOURCE_DESC& desc, ComPtr<ID3D12Resource>& out,
+            D3D12_HEAP_FLAGS flags = D3D12_HEAP_FLAG_NONE)
         {
             D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
-            const bool ok = SUCCEEDED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+            const bool ok = SUCCEEDED(device->CreateCommittedResource(&defaultHeap, flags, &desc,
                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&out)));
             if (ok && out) out->SetName(L"DxrBindlessTex");
             return ok;
@@ -1804,95 +1834,234 @@ namespace DxrScene
             list->ResourceBarrier(1,&last);
         }
 
-        void UploadTextures()
+        // One CPU job per submission. It reads only the validated packet,
+        // creates committed resources and computes immutable metadata. No
+        // command list, descriptor, or slot changes hands with the worker.
+        struct TextureStats
+        {
+            uint64_t prepare = 0, create = 0, join = 0, copy = 0, late = 0;
+            uint32_t created = 0, hits = 0, paged = 0, fallback = 0;
+            bool background = false;
+        };
+        struct TextureBatch
+        {
+            std::vector<std::shared_ptr<TextureImage>> images;
+            TextureStats stats;
+            uint64_t waitValue = 0;
+        };
+        // One paging operation can be outstanding. Keep its references even
+        // if recording fails before Execute or the host replaces its fences.
+        struct TexturePaging
+        {
+            ComPtr<ID3D12Fence> fence;
+            uint64_t value = 0;
+            bool disabled = false;
+            std::vector<ComPtr<ID3D12Resource>> pending;
+
+            void Retire()
+            {
+                if (!pending.empty() && fence->GetCompletedValue() >= value) pending.clear();
+            }
+
+            bool Available(ID3D12Device* device)
+            {
+                if (disabled || !pending.empty()) return false;
+                if (!fence && FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence))))
+                {
+                    disabled = true;
+                    return false;
+                }
+                return true;
+            }
+        } paging;
+
+        bool CreateTextureImage(TextureImage& image, bool page, TextureStats& stats)
+        {
+            LARGE_INTEGER start{}, end{};
+            QueryPerformanceCounter(&start);
+            if (page && !paging.disabled)
+            {
+                if (CreateBindlessTexture(image.desc,image.resource,D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT))
+                    paging.pending.push_back(image.resource);
+                else
+                {
+                    paging.disabled = true;
+                    ++stats.fallback;
+                }
+            }
+            if (!image.resource) CreateBindlessTexture(image.desc,image.resource);
+            QueryPerformanceCounter(&end);
+            stats.create += end.QuadPart-start.QuadPart;
+            stats.created += bool(image.resource);
+            return image.resource != nullptr;
+        }
+
+        bool SingleLevel(TextureImage& image, TextureStats& stats)
+        {
+            image.resource.Reset();
+            image.desc.MipLevels = 1;
+            image.desc.Format = image.format;
+            image.desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            return CreateTextureImage(image,false,stats);
+        }
+
+        void PrepareTextures(TextureBatch& batch, bool cache, bool mips)
+        {
+            LARGE_INTEGER start{}, end{};
+            QueryPerformanceCounter(&start);
+            auto& stats = batch.stats;
+            const bool page = stats.background && paging.Available(device.Get());
+            batch.images.reserve(textureUploads.size());
+            std::vector<TextureImage*> requests;
+            for (const auto& entry : textureUploads)
+            {
+                const auto& record = entry.record;
+                const auto* pixels = shared->TextureData + entry.offset;
+                const auto create = [&]() -> std::shared_ptr<TextureImage>
+                {
+                    auto image = std::make_shared<TextureImage>();
+                    auto& desc = image->desc;
+                    const uint32_t bc = record.Flags & Protocol::TextureFlags::FormatMask;
+                    const UINT copies = Protocol::TextureUploadLevels(record);
+                    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                    desc.Width = record.Width;
+                    desc.Height = record.Height;
+                    desc.DepthOrArraySize = 1;
+                    desc.MipLevels = UINT16(copies);
+                    const bool srgb = (record.Flags & Protocol::TextureFlags::Srgb) != 0;
+                    image->format = bc == Protocol::TextureFlags::Bc1 ?
+                        (srgb ? DXGI_FORMAT_BC1_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM) :
+                        bc == Protocol::TextureFlags::Bc2 ?
+                        (srgb ? DXGI_FORMAT_BC2_UNORM_SRGB : DXGI_FORMAT_BC2_UNORM) :
+                        bc == Protocol::TextureFlags::Bc3 ?
+                        (srgb ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC3_UNORM) :
+                        (srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM);
+                    desc.Format = image->format;
+                    desc.SampleDesc.Count = 1;
+                    const UINT levels = std::bit_width(std::max(record.Width,record.Height));
+                    if (!bc && mips && levels > 1)
+                    {
+                        desc.MipLevels = UINT16(levels);
+                        if (srgb) desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+                        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    }
+                    const auto before = paging.pending.size();
+                    if (!CreateTextureImage(*image,page,stats) &&
+                        (desc.MipLevels <= copies || !SingleLevel(*image,stats))) return {};
+                    if (paging.pending.size() > before) requests.push_back(image.get());
+                    image->allocation = device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
+                    image->header.scale = std::sqrt(float(record.Width * record.Height));
+                    BuildTextureOpacity(image->header.opacity,record,pixels,desc.MipLevels);
+                    return image;
+                };
+                batch.images.push_back(cache ? contents.Resolve(record,pixels,entry.bytes,create) : create());
+            }
+            if (!requests.empty())
+            {
+                std::vector<ID3D12Pageable*> resources;
+                for (auto* image : requests) resources.push_back(image->resource.Get());
+                const auto hr = device->EnqueueMakeResident(D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET,
+                    UINT(resources.size()),resources.data(),paging.fence.Get(),paging.value+1);
+                if (SUCCEEDED(hr))
+                {
+                    batch.waitValue = ++paging.value;
+                    stats.paged = uint32_t(requests.size());
+                }
+                else
+                {
+                    // Unsupported runtimes and budget denials must leave
+                    // no unresident image reachable by a shader or copy.
+                    paging.pending.clear();
+                    paging.disabled = true;
+                    for (auto* image : requests) image->resource.Reset();
+                    for (auto* image : requests)
+                    {
+                        CreateTextureImage(*image,false,stats);
+                        ++stats.fallback;
+                    }
+                }
+            }
+            QueryPerformanceCounter(&end);
+            stats.prepare = end.QuadPart-start.QuadPart;
+        }
+
+        void UploadTextures(TextureBatch& batch)
         {
             if (textureUploads.empty()) return;
-
+            if (batch.waitValue && paging.fence->GetCompletedValue() < batch.waitValue)
+                Check(queue->Wait(paging.fence.Get(),batch.waitValue),"could not order texture residency");
             EnsureSceneUploadRing();
             UINT mipCursor = 0;
             const auto headers = AllocateUpload<16>(TextureTableBytes,L"DxrTextureMetadata");
             if (!headers.data) throw std::runtime_error("could not map texture metadata upload");
 
             TextureUpdates updates;
+            size_t next = 0;
             for (const auto& entry : textureUploads)
             {
                 const auto& record = entry.record;
                 const auto* pixels = shared->TextureData + entry.offset;
                 const uint32_t index = record.Slot - 1;
-                const uint32_t bc = record.Flags & Protocol::TextureFlags::FormatMask;
                 const UINT copies = Protocol::TextureUploadLevels(record);
-                D3D12_RESOURCE_DESC desc{};
-                desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-                desc.Width = record.Width;
-                desc.Height = record.Height;
-                desc.DepthOrArraySize = 1;
-                desc.MipLevels = UINT16(copies);
-                // Let the SRV decode sRGB before filtering. Generated mips
-                // write encoded RGBA through a separate linear UAV.
-                const bool srgb = (record.Flags & Protocol::TextureFlags::Srgb) != 0;
-                const DXGI_FORMAT viewFormat = bc == Protocol::TextureFlags::Bc1 ?
-                    (srgb ? DXGI_FORMAT_BC1_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM) :
-                    bc == Protocol::TextureFlags::Bc2 ?
-                    (srgb ? DXGI_FORMAT_BC2_UNORM_SRGB : DXGI_FORMAT_BC2_UNORM) :
-                    bc == Protocol::TextureFlags::Bc3 ?
-                    (srgb ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC3_UNORM) :
-                    (srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM);
-                desc.Format = viewFormat;
-                desc.SampleDesc.Count = 1;
-                if (!bc)
+                auto& image = batch.images[next++];
+                if (image && image->ready) ++batch.stats.hits;
+                else if (image && image->resource)
                 {
-                    const UINT levels = std::bit_width(std::max(record.Width,record.Height));
-                    if (PrepareMips(mipCursor,levels))
+                    auto& desc = image->desc;
+                    if (desc.MipLevels > copies && !PrepareMips(mipCursor,desc.MipLevels))
                     {
-                        desc.MipLevels = UINT16(levels);
-                        if (srgb) desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
-                        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                        if (SingleLevel(*image,batch.stats))
+                        {
+                            image->allocation = device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
+                            BuildTextureOpacity(image->header.opacity,record,pixels,1);
+                        }
                     }
-                }
-                ComPtr<ID3D12Resource> tex;
-                if (!CreateBindlessTexture(desc,tex) && desc.MipLevels > copies)
-                {
-                    desc.MipLevels = 1;
-                    desc.Format = viewFormat;
-                    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                    CreateBindlessTexture(desc,tex);
-                }
-                if (tex)
-                {
                     const TextureFootprints layout(device.Get(),desc,copies);
-                    const auto upload = layout.Fits(entry.bytes) ?
+                    const auto upload = image->resource && layout.Fits(entry.bytes) ?
                         AllocateUpload<D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT>(layout.bytes,L"DxrTexFallbackUpload") : UploadSlice{};
                     if (upload.data)
                     {
                         layout.Write(upload.data,pixels);
                         upload.Finish();
-                        layout.Copy(list.Get(),tex.Get(),upload.buffer,upload.offset);
-                        if (desc.MipLevels > copies) GenerateMips(tex.Get(),desc,viewFormat,mipCursor);
-                        else Transition(tex.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        auto* tex = image->resource.Get();
+                        layout.Copy(list.Get(),tex,upload.buffer,upload.offset);
+                        if (desc.MipLevels > copies) GenerateMips(tex,desc,image->format,mipCursor);
+                        else Transition(tex,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        image->ready = true;
                     }
-                    else tex.Reset();
                 }
-
-                // Slot reuse can change the material completely. Publish a null
-                // descriptor and empty coverage on failure, never its old owner.
-                TextureMeta header{};
-                uint32_t bytes = 0;
-                if (tex)
+                if (!image || !image->ready)
                 {
-                    header.scale = std::sqrt(float(record.Width * record.Height));
-                    bytes = entry.bytes;
-                    for (UINT m = copies; m < desc.MipLevels; ++m)
-                        bytes += 4u*std::max(1u,record.Width>>m)*std::max(1u,record.Height>>m);
-                    BuildTextureOpacity(header.opacity,record,pixels,desc.MipLevels);
+                    image.reset();
+                    ++failedTextureUploads;
                 }
-                else ++failedTextureUploads;
+                auto& old = bindlessTextures[index];
+                if (old && old == image) continue;
                 staticTexturesChanged |= staticTextures[index];
                 const auto oldBytes = textures.slots[index].allocation;
-                RetireResource(std::move(bindlessTextures[index]),oldBytes ? oldBytes : UINT64_MAX);
-                bindlessFormats[index] = tex ? viewFormat : DXGI_FORMAT_UNKNOWN;
-                bindlessTextures[index] = std::move(tex);
+                if (old)
+                {
+                    if (--old->slots) sharedTextureBytes -= oldBytes;
+                    else RetireResource(old->resource,oldBytes ? oldBytes : UINT64_MAX);
+                }
+                old = image;
+                bindlessFormats[index] = image ? image->format : DXGI_FORMAT_UNKNOWN;
                 bindlessVersions.Mark(index);
-                textures.Set(index,bytes,bytes ? device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes : 0);
+                uint32_t bytes = 0;
+                if (image)
+                {
+                    bytes = entry.bytes;
+                    for (UINT m = copies; m < image->desc.MipLevels; ++m)
+                        bytes += 4u*std::max(1u,record.Width>>m)*std::max(1u,record.Height>>m);
+                }
+                textures.Set(index,bytes,image ? image->allocation : 0);
+                if (image)
+                {
+                    if (image->slots) sharedTextureBytes += textures.slots[index].allocation;
+                    ++image->slots;
+                    image->age.seen = buildTick;
+                }
+                const TextureMeta header = image ? image->header : TextureMeta{};
                 std::memcpy(coverage[index].words,header.opacity,sizeof(header.opacity));
                 ++coverage[index].version;
                 const uint64_t at = uint64_t(index) * sizeof(header);
@@ -1913,6 +2082,51 @@ namespace DxrScene
             });
             if (transitioned)
                 Transition(texturePool.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+
+        // Priority hints never evict a texture. Skip demotion on partial
+        // packets, whose unchanged static suffix may still use the image.
+        bool prioritySupported = true;
+        uint32_t priorityCursor = 0, lowered = 0, restored = 0;
+        std::vector<ID3D12Pageable*> priorityObjects;
+        std::vector<D3D12_RESIDENCY_PRIORITY> priorityValues;
+
+        void TouchTexture(uint32_t slot)
+        {
+            if (!slot || slot > Protocol::MaxTextureSlots || !prioritySupported) return;
+            const auto& image = bindlessTextures[slot-1];
+            if (image && image->age.Touch(buildTick))
+            {
+                priorityObjects.push_back(image->resource.Get());
+                priorityValues.push_back(D3D12_RESIDENCY_PRIORITY_NORMAL);
+                ++restored;
+            }
+        }
+
+        void UpdateTexturePriorities(bool full)
+        {
+            if (!prioritySupported) return;
+            for (const auto& w : shared->Frame.Windows)
+                TouchTexture(w.TextureSlot);
+            for (uint32_t i = 0; i < (std::min)(shared->BillboardCount,Protocol::MaxBillboards); ++i)
+                TouchTexture(shared->Billboards[i].TextureSlot);
+            if (full)
+            {
+                for (uint32_t n = 0; n < 128; ++n)
+                {
+                    const auto& image = bindlessTextures[priorityCursor];
+                    priorityCursor = (priorityCursor+1) % Protocol::MaxTextureSlots;
+                    if (!image || !image->age.Cool(buildTick)) continue;
+                    priorityObjects.push_back(image->resource.Get());
+                    priorityValues.push_back(D3D12_RESIDENCY_PRIORITY_LOW);
+                    ++lowered;
+                }
+            }
+            if (priorityObjects.empty()) return;
+            if (FAILED(device->SetResidencyPriority(UINT(priorityObjects.size()),priorityObjects.data(),priorityValues.data())))
+                prioritySupported = false;
+            priorityObjects.clear();
+            priorityValues.clear();
         }
 
         ComPtr<ID3D12RootSignature> skinRoot;
@@ -2569,12 +2783,14 @@ namespace DxrScene
         struct BuildStages
         {
             BlasAllocations allocations;
+            TextureStats texture;
             LARGE_INTEGER begin, packet, reclaimed, residency, textures, geometry, instances, end;
             uint64_t wait;
             uint32_t frame, textureBytes, meshes, refits, releases;
         } slowest{};
         uint64_t buildTicks = 0, maxBuildTicks = 0;
-        uint32_t buildCount = 0;
+        uint32_t buildCount = 0, textureBatches = 0, workerBatches = 0;
+        TextureStats streaming{};
 
         void FreeWords(uint32_t offset, uint32_t count)
         {
@@ -2759,7 +2975,7 @@ namespace DxrScene
                 uploads += bytes(p.instances) + bytes(p.metaUpload) + bytes(p.dynamicUpload) + bytes(p.normalPatchUpload);
                 for (const auto& r : p.staging) transient += bytes(r);
             }
-            const auto texMem = bytes(texturePool) + atlasBytes + textures.allocated;
+            const auto texMem = bytes(texturePool) + atlasBytes + (textures.allocated - sharedTextureBytes);
             if (backgroundBytes && !ReleaseBusy()) backgroundBytes = 0;
             const auto pending = pendingReleaseBytes + backgroundBytes;
             const auto total = residentBytes + texMem + normalCapacityBytes + scratch + tables + uploads + transient + pending;
@@ -2796,12 +3012,26 @@ namespace DxrScene
             {
                 const double ms = 1000.0 / hz.QuadPart;
                 const auto& s = slowest;
+                if (textureBatches)
+                    log("DXR texture streaming: %u batches (%u background), %u allocations, %u cache hits, %.2f MiB shared, "
+                        "%u async resident, %u fallbacks, %.3f ms/batch prep (%.3f allocation), %.3f main prep wait, %.3f record",
+                        textureBatches,workerBatches,streaming.created,streaming.hits,sharedTextureBytes/mib,
+                        streaming.paged,streaming.fallback,streaming.prepare*ms/textureBatches,streaming.create*ms/textureBatches,
+                        streaming.join*ms/textureBatches,streaming.copy*ms/textureBatches);
+                if (lowered || restored)
+                    log("DXR texture priority requests: %u low, %u normal, driver enabled %u",lowered,restored,unsigned(prioritySupported));
                 auto span = [ms](LARGE_INTEGER a, LARGE_INTEGER b) { return (b.QuadPart - a.QuadPart) * ms; };
                 log("DXR slowest scene CPU frame %u ms: packet %.3f (wait %.3f), release %.3f (%u resources), residency %.3f, textures %.3f (%u KiB), "
                     "geometry %.3f (%u new, %u refits), instances %.3f, TLAS and submit %.3f",
                     s.frame, span(s.begin,s.packet), s.wait*ms, span(s.packet,s.reclaimed), s.releases, span(s.reclaimed,s.residency),
-                    span(s.residency,s.textures), s.textureBytes/1024, span(s.textures,s.geometry), s.meshes,
+                    span(s.residency,s.textures)+s.texture.late*ms, s.textureBytes/1024,
+                    span(s.textures,s.geometry)-s.texture.late*ms, s.meshes,
                     s.refits, span(s.geometry,s.instances), span(s.instances,s.end));
+                if (s.textureBytes)
+                    log("DXR texture CPU frame %u: %s prepare %.3f ms (create %.3f), main wait or inline %.3f, "
+                        "record %.3f, created %u, reused %u, paged %u, fallback %u",s.frame,
+                        s.texture.background ? "worker" : "inline",s.texture.prepare*ms,s.texture.create*ms,
+                        s.texture.join*ms,s.texture.copy*ms,s.texture.created,s.texture.hits,s.texture.paged,s.texture.fallback);
                 if (s.meshes)
                     log("DXR BLAS results frame %u: %u buffers created in %.3f ms, %u allocations avoided by packing",
                         s.frame,s.allocations.created,s.allocations.ticks*ms,s.allocations.sharedRanges);
@@ -2864,6 +3094,8 @@ namespace DxrScene
             waitTicks = blasTicks = tlasTicks = 0;
             gpuSamples = rebuilt = updated = skipped = 0;
             buildTicks = maxBuildTicks = buildCount = 0;
+            streaming = {};
+            textureBatches = workerBatches = lowered = restored = 0;
             sampleStart = now;
             attributeUploads = repacks = evictions = 0;
         }
@@ -2881,7 +3113,7 @@ namespace DxrScene
         {
             if (!releaseJob) return false;
             if (textures.unknown || pendingUnknown) return false;
-            const auto bytes = residentBytes + textures.allocated + normalCapacityBytes + pendingReleaseBytes;
+            const auto bytes = residentBytes + (textures.allocated - sharedTextureBytes) + normalCapacityBytes + pendingReleaseBytes;
             if (!CanDeferSceneRelease(headroom,bytes,ReleaseBusy())) return false;
             try
             {
@@ -2891,7 +3123,7 @@ namespace DxrScene
                 old->uploads.swap(staging);
                 old->resources.swap(retired);
                 for (uint32_t i = 0; i < Protocol::MaxBindlessTextures; ++i)
-                    old->textures[i].Swap(bindlessTextures[i]);
+                    old->textures[i].swap(bindlessTextures[i]);
                 *releaseJob = std::async(std::launch::async, [old = std::move(old), log, epoch = sceneEpoch]() mutable
                 {
                     const auto start = GetTickCount64();
@@ -2950,7 +3182,7 @@ namespace DxrScene
             ++emitterRevision;
             drift = 0;
             log("DXR scene: discarding %zu meshes (%.1f MiB geometry) and %u texture slots (%.1f MiB allocated) from the previous scene",
-                bottoms.size(), residentBytes / 1048576.0, textures.count, textures.allocated / 1048576.0);
+                bottoms.size(), residentBytes / 1048576.0, textures.count, (textures.allocated - sharedTextureBytes) / 1048576.0);
             const auto detailStart = GetTickCount64();
             descriptorMeshes.BeginPacket(0);
             ResetDetail();
@@ -2969,7 +3201,7 @@ namespace DxrScene
                 // Deferred release has already moved the resources. The view
                 // format still identifies every slot that needs a null SRV.
                 if (bindlessFormats[bi] == DXGI_FORMAT_UNKNOWN) continue;
-                bindlessTextures[bi].Reset();
+                bindlessTextures[bi].reset();
                 bindlessFormats[bi] = DXGI_FORMAT_UNKNOWN;
                 bindlessVersions.Mark(bi);
             }
@@ -2981,6 +3213,8 @@ namespace DxrScene
             subsetCounts[0] = subsetCounts[1] = shadowCount = worldCount = shadowRefits = 0;
             gpuLists = false;
             textures.Clear();
+            sharedTextureBytes = 0;
+            contents.Clear();
             normalBuffer.Reset();
             holes.clear();
             normalWords = 0;
@@ -3066,6 +3300,7 @@ namespace DxrScene
             auto options = Protocol::AccelerationOptions::Read(shared->Frame);
             options.stableTop = options.stableTop && stableTopSupported;
             const bool sparse = !(disabled & Protocol::PerfDisable::SparseUploads);
+            paging.Retire();
             if (!sparse) BeginPacket();
             // Read only CPU mirrors until the upload packet is actually needed.
             // Decode once, before the allocator wait. Packet storage stays valid
@@ -3077,6 +3312,23 @@ namespace DxrScene
                 if (!Protocol::ReadTexture(*shared,blasBudgetMiB,pos,upload))
                     throw std::runtime_error("invalid DXR texture record");
                 textureUploads.push_back(upload);
+            }
+            // The future is destroyed before its borrowed batch, even when
+            // malformed geometry or a device error interrupts recording.
+            TextureBatch batchTextures;
+            std::future<void> preparing;
+            const bool cacheTextures = !(disabled & Protocol::PerfDisable::TextureLookups);
+            if (textureUploads.size() >= 4 && sparse)
+            {
+                try
+                {
+                    preparing = std::async(std::launch::async,[this,&batchTextures,cacheTextures,mips = !mipFailed]
+                    {
+                        batchTextures.stats.background = true;
+                        PrepareTextures(batchTextures,cacheTextures,mips);
+                    });
+                }
+                catch (const std::system_error&) {} // Submit inline if a worker is unavailable.
             }
             poses.Begin();
             meshUploads.clear();
@@ -3212,7 +3464,25 @@ namespace DxrScene
             // needs the copy and transition before a later packet samples it.
             const bool atlasUpload = UploadAtlas();
             staticTexturesChanged = false;
-            UploadTextures();
+            const auto finishTextures = [&]
+            {
+                if (textureUploads.empty()) return;
+                LARGE_INTEGER start{}, ready{}, done{};
+                QueryPerformanceCounter(&start);
+                if (preparing.valid()) preparing.get();
+                else PrepareTextures(batchTextures,cacheTextures,!mipFailed);
+                QueryPerformanceCounter(&ready);
+                UploadTextures(batchTextures);
+                QueryPerformanceCounter(&done);
+                stages.texture = batchTextures.stats;
+                stages.texture.join = ready.QuadPart-start.QuadPart;
+                stages.texture.copy = done.QuadPart-ready.QuadPart;
+            };
+            // Hardware opacity builds need the new coverage words. Other
+            // devices can record refits and BLAS while textures are prepared.
+            const bool lateTextures = preparing.valid() && !hardwareOpacity;
+            if (!lateTextures) finishTextures();
+            else EnsureSceneUploadRing();
             QueryPerformanceCounter(&stages.textures);
             opacitySlots.clear();
             if (hardwareOpacity && hasNewMeshes)
@@ -3308,6 +3578,11 @@ namespace DxrScene
             if (newBottoms || !updatedBottoms.empty())
                 Barrier(nullptr);
 
+            if (lateTextures)
+            {
+                finishTextures();
+                stages.texture.late = stages.texture.join + stages.texture.copy;
+            }
             const size_t baseAdded = added.size();
             PrepareDetail(added);
             const bool pageUpload = added.size()!=baseAdded;
@@ -3785,7 +4060,12 @@ namespace DxrScene
                         2u+uint32_t((std::min)(10.f,millimetres*2.f));
                     meta.poseDeltaOffset=0x80000000u|code;
                 }
-                auto resident = [this](uint32_t id) { return HasTexture(id); };
+                TouchTexture(texSlot);
+                auto resident = [this](uint32_t id) {
+                    if (!HasTexture(id)) return false;
+                    TouchTexture(id);
+                    return true;
+                };
                 // Emission flags and draw indices reuse both halves of MaterialSlots.
                 meta.materialSlots = emissive ? instance.MaterialSlots :
                     Protocol::FilterTexturePair(instance.MaterialSlots,resident);
@@ -3796,6 +4076,7 @@ namespace DxrScene
                 meta.tint = instance.Tint;
                 // Rigid owner and skinned damage share the same metadata word.
                 meta.damage = (instance.Flags & Protocol::InstanceFlags::DynamicRigid) ? instance.Owner : textures.Damage(instance.Damage);
+                if (!(instance.Flags & Protocol::InstanceFlags::DynamicRigid)) TouchTexture(meta.damage & 65535u);
                 // Articulation is consumed on the CPU. Reuse its bit for
                 // the cover in both material queries and the packed G-buffer.
                 constexpr uint32_t coverBit = 1u << 12;
@@ -3876,6 +4157,7 @@ namespace DxrScene
                 }
                 ++placed;
             }
+            UpdateTexturePriorities(!reuseStatic);
             if (!reuseStatic)
             {
                 signs.resize(signCount);
