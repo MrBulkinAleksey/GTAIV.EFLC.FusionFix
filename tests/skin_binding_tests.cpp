@@ -20,6 +20,22 @@ TEST(reflected_pose_requests_keep_the_first_eight_live_handles_and_expire)
     CHECK(poses.Find(100,999) == -1);
 }
 
+TEST(rigid_attachments_use_only_accepted_bones_from_the_current_sample)
+{
+    SceneSkin::AttachmentPose pose{};
+    CHECK(!pose.Anchor(0));
+    SceneSkin::WorldMatrix world[3]{};
+    pose.world = {world,3};
+    pose.rejected[1] = true;
+    CHECK(pose.Anchor(0) == &world[0]);
+    CHECK(!pose.Anchor(1));
+    CHECK(pose.Anchor(2) == &world[2]);
+    CHECK(!pose.Anchor(3));
+    CHECK(!pose.Anchor(UINT32_MAX));
+    pose.world = {world,1};
+    CHECK(!pose.Anchor(2));
+}
+
 TEST(draw_indices_preserve_faces_and_visit_only_used_vertices_once)
 {
     uint16_t ids[]{4,1,3,3,1,0};

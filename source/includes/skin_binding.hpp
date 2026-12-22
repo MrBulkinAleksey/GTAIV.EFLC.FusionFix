@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstring>
 #include <cmath>
 #include <cstddef>
@@ -37,6 +38,22 @@ namespace SceneSkin
     };
 
     using Float3 = std::array<float,3>;
+    using WorldMatrix = float[4][4];
+
+    // Borrowed from the current skeleton sample. A rigid prop has no
+    // skin weights to absorb a missing anchor, so omit it on that pose.
+    struct AttachmentPose
+    {
+        std::span<const WorldMatrix> world;
+        std::bitset<MaxBones> rejected;
+        float origin[3]{};
+
+        const WorldMatrix* Anchor(uint32_t bone) const
+        {
+            if (bone >= world.size() || bone >= MaxBones || rejected[bone]) return nullptr;
+            return &world[bone];
+        }
+    };
 
     // Expand the original triangle list in draw order. Reuse its input buffer
     // for the distinct vertex IDs needed by per-vertex validation and packing.

@@ -3616,11 +3616,10 @@ namespace
     {
         uintptr_t skeleton, worldMatrices;
         uint32_t boneCount;
-        using Matrix = float[4][4];
-        Matrix root;
+        SceneSkin::WorldMatrix root;
         // The palette scratch belongs to this candidate only. Do not retain
         // the view across the next ReadSkinMatrices or publish it to DXR.
-        const Matrix* sampled = nullptr;
+        const SceneSkin::WorldMatrix* sampled = nullptr;
     };
 
     bool ReadVehiclePose(uintptr_t vehicle, VehiclePose& pose)
@@ -3725,7 +3724,7 @@ namespace
         {
             if (wb.boneIndex >= boneCount || snapshot.instances.size() == Protocol::MaxInstances)
                 continue;
-            VehiclePose::Matrix live;
+            SceneSkin::WorldMatrix live;
             if (!sampled && !Copy(live, worldMatrices + size_t(wb.boneIndex) * sizeof(live), sizeof(live)))
                 continue;
             const auto& bm = sampled ? sampled[wb.boneIndex] : live;
@@ -3950,12 +3949,7 @@ namespace
 
     uintptr_t SceneCEBase();
 
-    struct PedPose
-    {
-        uintptr_t worldMatrices = 0;
-        uint32_t count = 0;
-        float origin[3]{};
-    };
+    using PedPose = SceneSkin::AttachmentPose;
 
     // CDrawPedPropsDC (CE 0x9e3194, 0xaba790) submits two rigid props
     // separately from the eleven skinned components, including on seated peds.
@@ -3965,7 +3959,7 @@ namespace
         const auto base = SceneCEBase();
         if (!base || !pDwdStoreGlobal) return;
         const auto data = Read<uintptr_t>(ped.entity + 0x21c);
-        if (!info || data <= 0x10000 || !pose.count) return;
+        if (!info || data <= 0x10000 || pose.world.empty()) return;
         struct Slot
         {
             uint32_t anchor, index, variation, drawable, texture, overrideAnchor, padding[2];
@@ -3993,9 +3987,10 @@ namespace
             const bool adjusted = slot.overrideAnchor != UINT32_MAX;
             const auto anchor = adjusted ? slot.overrideAnchor : slot.anchor;
             uint32_t bone{};
-            if (anchor >= 11 || !Copy(&bone, anchors + 4 * anchor, sizeof(bone)) || bone >= pose.count) continue;
-            float wm[4][4]{};
-            if (!Copy(wm, pose.worldMatrices + bone * 0x40, sizeof(wm))) continue;
+            if (anchor >= 11 || !Copy(&bone, anchors + 4 * anchor, sizeof(bone))) continue;
+            const auto* sampled = pose.Anchor(bone);
+            if (!sampled) continue;
+            const auto& wm = *sampled;
             // Keep the same origin and vehicle correction as the wearer's skin.
             Placement transform{};
             for (int r = 0; r < 3; ++r)
@@ -4052,8 +4047,8 @@ namespace
 
     struct SkeletonInputs
     {
-        float world[SceneSkin::MaxBones][4][4];
-        float inverse[SceneSkin::MaxBones][4][4];
+        SceneSkin::WorldMatrix world[SceneSkin::MaxBones];
+        SceneSkin::WorldMatrix inverse[SceneSkin::MaxBones];
         SceneSkin::Float3 bind[SceneSkin::MaxBones];
     };
 
@@ -4107,16 +4102,10 @@ namespace
         constexpr float maxRootOffsetSquared = 4.0f * 4.0f;
         const auto* poseOrigin = vehicle || rootDistanceSquared > maxRootOffsetSquared ? root : position;
 
-        if (pedPose)
-        {
-            pedPose->worldMatrices = worldMats;
-            pedPose->count = boneCount;
-            std::memcpy(pedPose->origin, poseOrigin, sizeof(pedPose->origin));
-        }
         // CE 0xA49B40 checks the translation of the live component matrix
         // (0x4D0353). The script native exposes only slots 30..33. The
         // model table also has the front and rear screens at 28 and 29.
-        BoneMask windows, collapsed;
+        BoneMask windows, unavailable;
         if (vehicle && vehicleModel && SceneCEBase())
         {
             const auto components = Read<uintptr_t>(vehicleModel + 0xCC);
@@ -4135,14 +4124,14 @@ namespace
             // also describes intact rigid parts. Never collapse the root.
             if (vehicle && b && wm[3][0] == 0.f && wm[3][1] == 0.f && wm[3][2] == 0.f)
             {
-                if (windows[b]) collapsed[b] = true;
+                if (windows[b]) unavailable[b] = true;
                 else
                 {
                     const auto name = Read<uintptr_t>(boneData + size_t(b)*0xE0);
                     char bone[24]{};
                     if (name && Copy(bone,name,sizeof(bone)-1))
                         for (const char* pane : {"windscreen","windscreen_r","window_lf","window_rf","window_lr","window_rr"})
-                            if (std::strcmp(bone,pane)==0) collapsed[b] = true;
+                            if (std::strcmp(bone,pane)==0) unavailable[b] = true;
                 }
             }
             // Preserve a hidden extra before applying the ordinary fallback
@@ -4150,12 +4139,13 @@ namespace
             if (!SceneSkin::UsableBone(wm, root, vehicle))
             {
                 if (!b) return false;
-                if (vehicle && !collapsed[b])
+                if (!vehicle) unavailable[b] = true;
+                else if (!unavailable[b])
                 {
                     const auto name = Read<uintptr_t>(boneData + size_t(b)*0xE0);
                     char bone[24]{};
                     if (name && Copy(bone,name,sizeof(bone)-1) && SceneSkin::HiddenVehicleExtra(bone,wm,root))
-                        collapsed[b] = true;
+                        unavailable[b] = true;
                 }
                 out[b] = out.front();
                 continue;
@@ -4204,8 +4194,8 @@ namespace
             // Send a pose even if the remaining bones are rigid. A zero
             // matrix leaves these triangles with no area for any ray.
             for (uint32_t b = 1; b < boneCount; ++b)
-                if (collapsed[b]) out[b] = {};
-            *movingParts |= collapsed;
+                if (unavailable[b]) out[b] = {};
+            *movingParts |= unavailable;
             if (vehiclePose)
             {
                 vehiclePose->skeleton = skeleton;
@@ -4214,6 +4204,13 @@ namespace
                 vehiclePose->sampled = inputs.world;
                 std::memcpy(vehiclePose->root, inputs.world[0], sizeof(vehiclePose->root));
             }
+        }
+        else if (pedPose)
+        {
+            // AddPedProps consumes this view before the next skeleton read.
+            pedPose->world = {inputs.world,boneCount};
+            pedPose->rejected = unavailable;
+            std::memcpy(pedPose->origin, poseOrigin, sizeof(pedPose->origin));
         }
         return true;
     }
