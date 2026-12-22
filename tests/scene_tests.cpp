@@ -3450,6 +3450,29 @@ TEST(fast_shadow_tracking_follows_a_penumbra_but_rejects_reversed_edges)
     }
 }
 
+TEST(long_shadow_sweeps_require_matching_light_on_both_sides_and_fade_before_cutoff)
+{
+    using namespace UpscaleInput;
+    for (bool entering : {false,true})
+    {
+        const float current = entering ? -0.2f : 0.f;
+        const float prior = entering ? 0.f : -0.2f;
+        CHECK(ShadowSweepWeight(64.f*64.f,current,current,prior,current) == 1.f);
+        CHECK(ShadowSweepWeight(65.f*65.f,current,current,prior,current) == 0.f);
+        CHECK(ShadowSweepWeight(80.f*80.f,current,prior,prior,current+0.02f) == 0.f);
+        CHECK(ShadowSweepWeight(80.f*80.f,current,prior-0.02f,prior,current) == 0.f);
+        float weight = 1.f;
+        for (int i = 65; i <= 128; ++i)
+        {
+            const float next = ShadowSweepWeight(float(i*i),current,prior,prior,current);
+            CHECK(i <= 96 ? next == 1.f : next < weight);
+            weight = next;
+        }
+        CHECK(weight == 0.f);
+    }
+    CHECK(ShadowSweepWeight(6400.f,-0.2f,0.2f,0.2f,-0.2f) == 0.f);
+}
+
 TEST(shadow_endpoint_returns_to_the_current_road_under_zoom_roll_and_perspective)
 {
     using UpscaleInput::ProjectShadowEndpoint;
@@ -3479,7 +3502,8 @@ TEST(shadow_endpoint_returns_to_the_current_road_under_zoom_roll_and_perspective
         }
     float zoom[3][4]{{0.5f},{0,0.5f},{}};
     CHECK(ProjectShadowEndpoint(zoom,100,100,32,0,1,1).depthRatio == 1.f);
-    CHECK(ProjectShadowEndpoint(zoom,100,100,33,0,1,1).depthRatio == 0.f);
+    CHECK(ProjectShadowEndpoint(zoom,100,100,48,0,1,1).dx == 96.f);
+    CHECK(ProjectShadowEndpoint(zoom,100,100,64,0,1,1).depthRatio == 0.f);
     CHECK(ProjectShadowEndpoint(zoom,100,100,10,0,1,-1).depthRatio == 0.f);
     zoom[0][0] = 0.f;
     CHECK(ProjectShadowEndpoint(zoom,100,100,10,0,1,1).depthRatio == 0.f);

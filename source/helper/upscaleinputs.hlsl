@@ -290,7 +290,7 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     const float2 tracked = ray.xy / ray.z;
     const float2 shift = old - tracked;
     const float pixelsSq = dot(shift,shift);
-    if (!(pixelsSq >= 2.25 && pixelsSq <= 4096.0) || !MotionVisible(tracked.x,tracked.y,motionWindow)) return mv;
+    if (!(pixelsSq >= 2.25 && pixelsSq < ShadowMaxRadiusSq) || !MotionVisible(tracked.x,tracked.y,motionWindow)) return mv;
     const float2 trackRaster = tracked * previousScale + previousRasterOffset;
     [branch] if (!InsideRaster(trackRaster.x,trackRaster.y,previousSize.x,previousSize.y)) return mv;
 
@@ -308,6 +308,7 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     float2 neighbour;
     if (!ShadowNeighbour(tap,now.y,limit,neighbour)) return mv;
     float weight = ShadowEdgeWeight(now.x,neighbour.x,prior.x,match.x,pixelsSq);
+    weight *= ShadowSweepWeight(pixelsSq,now.x,neighbour.x,prior.x,match.x);
     const bool search = weight < 1.0 && SearchShadowEndpoint(pixelsSq,now.x,neighbour.x,prior.x,match.x);
     if (!(weight > 0.0 || search)) return mv;
     [branch] if (!ShadowRoadTap(tap,neighbour.y)) return mv;
@@ -317,14 +318,16 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
         const ShadowEndpoint projected = ProjectShadowEndpoint(previousXYW,old.x,old.y,shift.x,shift.y,ray.z,camera.z);
         const float2 offset = round(float2(projected.dx,projected.dy));
         const int2 endpoint = p + int2(offset);
-        [branch] if (projected.depthRatio > 0.0 && dot(offset,offset) <= 4096.0 && any(endpoint != tap) && any(endpoint != p))
+        const float reachSq = max(pixelsSq,dot(offset,offset));
+        [branch] if (projected.depthRatio > 0.0 && reachSq < ShadowMaxRadiusSq && any(endpoint != tap) && any(endpoint != p))
         {
             float2 farSide;
             const bool valid = ShadowNeighbour(endpoint,now.y * projected.depthRatio,limit * projected.depthRatio,farSide);
             [branch] if (valid && ShadowMismatch(farSide.x,prior.x) < ShadowMinEvidence)
             {
                 [branch] if (ShadowRoadTap(endpoint,farSide.y))
-                    weight = max(weight,ShadowEdgeWeight(now.x,farSide.x,prior.x,match.x,pixelsSq));
+                    weight = max(weight,ShadowEdgeWeight(now.x,farSide.x,prior.x,match.x,pixelsSq) *
+                        ShadowSweepWeight(reachSq,now.x,farSide.x,prior.x,match.x));
             }
         }
     }

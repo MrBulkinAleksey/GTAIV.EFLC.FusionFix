@@ -188,6 +188,8 @@ INPUT_SHARED bool AllowReflectionMotion(bool foreground, bool silhouette, float 
 // The local edge can only lower this bound. Reject a bad tracked
 // sample before fetching another pixel of depth and lighting.
 static INPUT_SHARED const float ShadowMinEvidence = 0.035f;
+static INPUT_SHARED const float ShadowLocalRadiusSq = 64.f * 64.f;
+static INPUT_SHARED const float ShadowMaxRadiusSq = 128.f * 128.f;
 
 INPUT_SHARED float ShadowMismatch(float current, float tracked)
 {
@@ -198,6 +200,17 @@ INPUT_SHARED bool ShadowMatchPossible(float current, float prior, float tracked)
 {
     float contrast = prior > current ? prior - current : current - prior;
     return contrast - ShadowMismatch(current,tracked) > ShadowMinEvidence;
+}
+
+// For long sweeps a local gradient alone is ambiguous. Require both
+// lighting levels to agree and fade out before the history search ends.
+INPUT_SHARED float ShadowSweepWeight(float pixelsSquared, float current, float opposite, float prior, float tracked)
+{
+    if (pixelsSquared <= ShadowLocalRadiusSq) return 1.f;
+    if (!(pixelsSquared < ShadowMaxRadiusSq && current < ShadowMinEvidence && prior < ShadowMinEvidence &&
+        ShadowMismatch(current,tracked) < ShadowMinEvidence && ShadowMismatch(opposite,prior) < ShadowMinEvidence)) return 0.f;
+    const float fadeStart = 96.f * 96.f;
+    return pixelsSquared <= fadeStart ? 1.f : (ShadowMaxRadiusSq-pixelsSquared)/(ShadowMaxRadiusSq-fadeStart);
 }
 
 // A fast edge can move past the three-pixel neighbourhood in one frame.
@@ -238,9 +251,9 @@ ShadowEndpoint ProjectShadowEndpoint(float3x4 m,
     const float x = (d*shiftX - b*shiftY)*scale;
     const float y = (a*shiftY - c*shiftX)*scale;
     const float w = rayW + m[2][0]*x + m[2][1]*y;
-    // Apply the same 64-pixel search limit in both views. The two W
+    // Apply the same outer search limit in both views. The two W
     // ratios map the centre's reciprocal depth to the expected endpoint.
-    if (!(w > 0.f && x*x + y*y <= 4096.f)) return result;
+    if (!(w > 0.f && x*x + y*y < ShadowMaxRadiusSq)) return result;
     result.dx = x;
     result.dy = y;
     result.depthRatio = w / cameraW;
