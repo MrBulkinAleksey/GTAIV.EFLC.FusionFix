@@ -44,6 +44,22 @@ namespace DxrReflections
         }
     };
 
+    // Probes and light clusters use world cells. Fog uses an angular grid.
+    // Only the histories indexed by render pixels require equal extents.
+    struct LightingHistoryReuse
+    {
+        bool fixedGrids, pixels;
+    };
+
+    constexpr LightingHistoryReuse PlanLightingHistory(uint32_t flags, bool continuous,
+        bool sameRaster, uint32_t changedSampling)
+    {
+        namespace F = RenderScene::ReflectionFlags;
+        constexpr uint32_t coverage = F::ScreenAO | F::ScreenGI;
+        const bool valid = continuous && (flags & F::HistoryValid) && !(changedSampling & ~coverage);
+        return {valid, valid && sameRaster};
+    }
+
     // The host may cover a different share of the same visible paths
     // without changing the set of enabled effects.
     constexpr uint32_t ChangedCoverage(uint32_t current, uint32_t previous,

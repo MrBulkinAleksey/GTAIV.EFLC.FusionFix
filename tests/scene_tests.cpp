@@ -2854,6 +2854,29 @@ TEST(gi_coverage_counts_screen_entries_only_on_continuous_traced_frames)
     CHECK(stats.traced == 3 && stats.mixed == 2 && stats.entries == 2 && stats.firstEntry == 301);
 }
 
+TEST(dynamic_resolution_preserves_fixed_volume_history_and_reseeds_pixel_history)
+{
+    using namespace DxrReflections;
+    namespace F = RS::ReflectionFlags;
+    constexpr unsigned flags = F::HistoryValid | F::Probes | F::Fog;
+    for (unsigned changed : {0u, F::ScreenAO, F::ScreenGI, F::ScreenAO | F::ScreenGI})
+    {
+        const auto resized = PlanLightingHistory(flags,true,false,changed);
+        CHECK(resized.fixedGrids && !resized.pixels);
+        CHECK(DiffuseHistoryMode(true,resized.pixels,changed) == RasterGiSeed);
+        const auto stable = PlanLightingHistory(flags,true,true,changed);
+        CHECK(stable.fixedGrids && stable.pixels);
+    }
+    for (bool sameRaster : {false,true})
+    {
+        for (auto reset : {PlanLightingHistory(flags,false,sameRaster,0u),
+                           PlanLightingHistory(flags & ~F::HistoryValid,true,sameRaster,0u),
+                           PlanLightingHistory(flags,true,sameRaster,F::Fog | F::ScreenAO),
+                           PlanLightingHistory(flags,true,sameRaster,F::Probes)})
+            CHECK(!reset.fixedGrids && !reset.pixels);
+    }
+}
+
 TEST(gi_coverage_handover_reseeds_only_the_diffuse_reservoir)
 {
     using namespace DxrReflections;

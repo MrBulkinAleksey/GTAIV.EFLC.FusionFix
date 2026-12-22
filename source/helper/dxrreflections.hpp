@@ -335,8 +335,7 @@ namespace DxrReflections
                 const bool sceneChanged = sceneEpoch != frame->SceneEpoch;
                 const bool consecutive = lastFrame + 1u == frame->FrameIndex;
                 const bool keepWakes = hasHistory && !sceneChanged && consecutive && lastWater != 0;
-                if (width != activeWidth || height != activeHeight)
-                    hasHistory = false;
+                const bool sameRaster = width == activeWidth && height == activeHeight;
                 activeWidth = width;
                 activeHeight = height;
                 if (capacity.Width != texWidth || capacity.Height != texHeight)
@@ -362,7 +361,7 @@ namespace DxrReflections
                 const float requested = (frame->Flags & Protocol::ReflectionFlags::Budget) ? frame->TargetMs : 0.f;
                 // Diagnostic views change the shader workload. Keep their
                 // timings in the log, outside the quality controller.
-                pressure.BeginFrame(requested, sceneChanged, hasHistory && !frame->Fx.Debug && !lastDebugView);
+                pressure.BeginFrame(requested, sceneChanged, hasHistory && sameRaster && !frame->Fx.Debug && !lastDebugView);
                 ReadCounters(log);
                 const uint32_t gpuUs = ReadTimings(log);
 
@@ -777,11 +776,11 @@ namespace DxrReflections
                     F::HasDiffuse);
                 // A host fallback only changes the residual AO / GI contribution.
                 // Preserve unrelated reflection, fog and shadow histories.
-                constexpr uint32_t coverage = F::ScreenAO | F::ScreenGI;
                 const ScreenGiCoverage screenGi{cb.gridOrigin[3], cb.screenGIRange, cb.screenGIRayLength};
                 extras.changedCoverage = ChangedCoverage(sampling, lastSampling, screenGi, lastScreenGi);
-                if (!hasHistory || !consecutive || ((sampling ^ lastSampling) & ~coverage))
-                    cb.flags &= ~Protocol::ReflectionFlags::HistoryValid;
+                const auto reuseHistory = PlanLightingHistory(cb.flags, hasHistory && consecutive,
+                    sameRaster, sampling ^ lastSampling);
+                if (!reuseHistory.pixels) cb.flags &= ~F::HistoryValid;
                 // Each GI reservoir holds the residual after screen coverage.
                 // Rebuild it on handover without dropping unrelated histories.
                 cb.giMode = DiffuseHistoryMode(diffuseGi, lastGi && (cb.flags & F::HistoryValid),
@@ -931,7 +930,7 @@ namespace DxrReflections
                 }
                 // Mirror reprojection needs the previous eye even without fog.
                 std::memcpy(fog.previousEye, previousEye, sizeof(fog.previousEye));
-                if (fog.cache && (cb.flags & F::HistoryValid) && lastFogSlices > 0.f)
+                if (fog.cache && reuseHistory.fixedGrids && lastFogSlices > 0.f)
                     fog.previousSlices = lastFogSlices;
                 const auto finishFog = [&]
                 {
@@ -1064,7 +1063,7 @@ namespace DxrReflections
                 const bool trackLights = useReservoirs || fog.cache;
                 if (!trackLights || (!fog.previousSlices && !(cb.flags & F::HistoryValid))) lightHistory.Reset();
                 if (trackLights) lightHistory.Prepare(cb.lights, cb.lightCount, cb.previousToCurrent);
-                cb.probeHistory = lighting && probeReady && (cb.flags & F::Probes) && (cb.flags & F::HistoryValid) && !resetCache;
+                cb.probeHistory = lighting && probeReady && (cb.flags & F::Probes) && reuseHistory.fixedGrids && !resetCache;
                 auto* frameBytes=static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride;
                 std::memcpy(frameBytes,&cb,sizeof(cb));
                 const bool fullNeeUpload = (disabled & Protocol::PerfDisable::NeeUploads) != 0;
@@ -1205,8 +1204,7 @@ namespace DxrReflections
                             if (!lightGrid) lightGrid = MakeBuffer(32 * 32 * 8 * (2 * 11 + 4) * sizeof(uint32_t));
                             // State 1 clears the two hint words. State 2 keeps only
                             // triangle candidates, never a previous visibility result.
-                            const bool history = (cb.flags & F::HistoryValid) != 0;
-                            const bool retain = gridReady && !resetCache && history &&
+                            const bool retain = gridReady && !resetCache && reuseHistory.fixedGrids &&
                                 !(disabled & Protocol::PerfDisable::Blockers) &&
                                 gridAnchor[0] == cb.gridOrigin[0] && gridAnchor[1] == cb.gridOrigin[1] &&
                                 std::abs(gridAnchor[2] - cb.eyePosition[2]) < 4.f;
