@@ -1113,20 +1113,31 @@ public:
         const auto& draws = entity.Draws;
         auto matches = [&](const DrawRecord& d)
         {
-            return d.IndexBuffer == current.IndexBuffer && d.VertexBuffer == current.VertexBuffer &&
+            return d.PrimitiveCount == current.PrimitiveCount &&
+                d.IndexBuffer == current.IndexBuffer && d.VertexBuffer == current.VertexBuffer &&
                 d.Stream == current.Stream && d.StartIndex == current.StartIndex &&
-                d.PrimitiveCount == current.PrimitiveCount && d.NumVertices == current.NumVertices &&
+                d.NumVertices == current.NumVertices &&
                 (d.Bones >= 0) == (current.Bones >= 0) && (d.Wheel >= 0) == (current.Wheel >= 0);
         };
 
         if (draws.size() == 1 && current.Wheel < 0)
             return matches(draws.front()) ? &draws.front() : nullptr;
         if (!entity.Counts.Possible(current.PrimitiveCount)) return nullptr;
-        const DrawRecord* best = ordinal < draws.size() && matches(draws[ordinal]) ? &draws[ordinal] : nullptr;
-        // Only wheels need a travel check even after an unambiguous
-        // match. A reordered part still needs the ordinary mesh search.
-        if (best && current.Wheel < 0 && !entity.Counts.MayRepeat(current.PrimitiveCount))
-            return best;
+        // Resolve identity before fetching either pose. A reordered part
+        // can still be unique and a count collision may have no match.
+        auto next = draws.begin();
+        const DrawRecord* best;
+        if (ordinal < draws.size() && matches(draws[ordinal]))
+            best = &draws[ordinal];
+        else
+        {
+            next = std::find_if(next, draws.end(), matches);
+            if (next == draws.end()) return nullptr;
+            best = &*next;
+            ++next;
+        }
+        const bool competing = next != draws.end() && entity.Counts.MayRepeat(current.PrimitiveCount);
+        if (!competing && current.Wheel < 0) return best;
 
         float position[3];
         const float* bones = current.Bones >= 0 && static_cast<size_t>(current.Bones + BoneFloats) <= BonesCurrent.size() ? &BonesCurrent[current.Bones] : nullptr;
@@ -1140,15 +1151,15 @@ public:
             return (p[0] - position[0]) * (p[0] - position[0]) + (p[1] - position[1]) * (p[1] - position[1]) + (p[2] - position[2]) * (p[2] - position[2]);
         };
 
-        float bestDistance = best ? distance(*best) : 0.0f;
-        if (best && bestDistance == 0.0f)
-            return best;
-        for (auto& d : draws)
+        float bestDistance = distance(*best);
+        if (!competing || bestDistance == 0.0f) next = draws.end();
+        for (; next != draws.end(); ++next)
         {
+            const auto& d = *next;
             if (&d == best || !matches(d))
                 continue;
             const float dd = distance(d);
-            if (!best || dd < bestDistance)
+            if (dd < bestDistance)
             {
                 best = &d;
                 bestDistance = dd;
