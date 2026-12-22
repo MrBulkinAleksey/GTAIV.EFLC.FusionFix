@@ -468,6 +468,34 @@ TEST(interpolated_tire_limits_radial_shrinkage_and_rejects_unrelated_bases)
     }
 }
 
+TEST(interpolated_skinned_tires_correct_only_rolling_bones_in_the_previous_copy)
+{
+    // VS4 columns for a mirrored wheel with two different radial scales.
+    const float previous[36] = {
+        1,0,0,0, 0,1,0,0, 0,0,1,0,
+        -1,0,0,-0.75f, 0,2,0,1.5f, 0,0,3,-0.3f,
+        1,0,0,0.75f, 0,1,0,1.5f, 0,0,1,-0.3f
+    };
+    const float current[36] = {
+        1,0,0,0, 0,1,0,0, 0,0,1,0,
+        -1,0,0,-0.75f, 0,0,-3,1.5f, 0,2,0,-0.2f,
+        // A similar rotation about a different origin must be left alone.
+        1,0,0,0.75f, 0,0,-1,-1.5f, 0,1,0,-0.3f
+    };
+    float replay[36];
+    std::memcpy(replay,previous,sizeof(replay));
+    CHECK(!GtaIV::StabilizeTirePalette(replay,previous));
+    CHECK(GtaIV::StabilizeTirePalette(replay,current));
+    for (int i = 0; i < 36; ++i)
+    {
+        const float expected = i == 17 || i == 18 || i == 21 || i == 22 ? current[i] : previous[i];
+        CHECK(std::abs(replay[i]-expected) < 1e-5f);
+    }
+    CHECK(previous[17] == 2.f && previous[22] == 3.f);
+    CHECK(replay[23] == previous[23] && current[23] != previous[23]);
+    CHECK(!GtaIV::StabilizeTirePalette(replay,current));
+}
+
 TEST(wheel_history_rejects_collapsed_axes_at_a_stationary_hub_but_keeps_mirrored_wheels)
 {
     GtaIV::WheelPose pose;

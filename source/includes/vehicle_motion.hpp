@@ -3,6 +3,7 @@
 #include "renderer/acceleration.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -249,4 +250,34 @@ namespace GtaIV
             return false;
         }
     };
+
+    // VS2/VS4 multiply a position by three float4 columns. The palette
+    // can include unrelated or unused bones. Only change a rolling pair
+    // with a stable local origin, scale, axle and handedness. A large
+    // shift can mean the mesh spins about an offset bind-space pivot.
+    template<std::size_t N>
+    bool StabilizeTirePalette(float (&replay)[N], const float* current)
+    {
+        static_assert(N % 12 == 0);
+        bool changed = false;
+        for (std::size_t i = 0; i < N; i += 12)
+        {
+            if (!std::memcmp(replay+i,current+i,12*sizeof(float))) continue;
+            WheelPose old, now;
+            for (int k = 0; k < 3; ++k)
+                for (int row = 0; row < 4; ++row)
+                {
+                    old.data[4*row+k] = replay[i+4*k+row];
+                    now.data[4*row+k] = current[i+4*k+row];
+                }
+            if (!now.CompatibleHub(old) || !old.StabilizeSpin(now)) continue;
+            for (int k = 0; k < 3; ++k)
+            {
+                replay[i+4*k+1] = old.data[4+k];
+                replay[i+4*k+2] = old.data[8+k];
+            }
+            changed = true;
+        }
+        return changed;
+    }
 }

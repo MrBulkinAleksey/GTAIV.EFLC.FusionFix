@@ -924,6 +924,8 @@ public:
         bool Skinned = false;
         bool SingleBone = false;
         bool PlayerTire = false;
+        bool SkinnedTire = false;
+        bool AdjustedTirePalette = false;
         int32_t Bones = -1;             // current bones, offset in the current bone pool
         int32_t PrevBones = -1;         // previous bones, offset in the previous bone pool
         int32_t BoneRow = -1;
@@ -982,7 +984,7 @@ public:
             unsigned captured, unmatched, moving, replayed, adjusted;
         };
         PlayerDraws playerRigid, playerSkinned;
-        unsigned playerScenes;
+        unsigned playerScenes, playerTirePalettes;
         bool playerSeen;
         bool tracing;
 
@@ -1001,9 +1003,9 @@ public:
                     "Tyre draws over %u scenes, rigid %u, skinned %u, rigid unmatched %u, replayed %u, spin stabilized %u, tyre/rim layout overrides %u, hub matches across meshes %u",
                     frames, rigid, skinned, unmatched, replayed, stabilized, layoutOverrides, hubMatches);
                 FusionLog::Write("FrameGeneration", "Motion",
-                    "Player vehicle in %u scenes, tyre draws captured/unmatched/moving/replayed, rigid %u/%u/%u/%u (spin stabilized %u), skinned %u/%u/%u/%u (previous palette %u)",
+                    "Player vehicle in %u scenes, tyre draws captured/unmatched/moving/replayed, rigid %u/%u/%u/%u (spin stabilized %u), skinned %u/%u/%u/%u (previous palette %u, adjusted palette %u)",
                     playerScenes, playerRigid.captured, playerRigid.unmatched, playerRigid.moving, playerRigid.replayed, playerRigid.adjusted,
-                    playerSkinned.captured, playerSkinned.unmatched, playerSkinned.moving, playerSkinned.replayed, playerSkinned.adjusted);
+                    playerSkinned.captured, playerSkinned.unmatched, playerSkinned.moving, playerSkinned.replayed, playerSkinned.adjusted, playerTirePalettes);
                 *this = {};
             }
             playerSeen = false;
@@ -1020,6 +1022,7 @@ public:
         std::vector<Capture> draws;
         UINT streams;
         bool skinned, previousPose, wheels = false;
+        bool tirePalettes = false;
 
         CaptureBatch() : streams(0), skinned(false), previousPose(false) {}
 
@@ -1029,6 +1032,7 @@ public:
             streams = (std::max)(streams, capture.StreamCount);
             skinned |= capture.Skinned;
             wheels |= capture.Wheel >= 0;
+            tirePalettes |= capture.SkinnedTire && capture.PrevBones >= 0;
             previousPose |= capture.PrevBones >= 0;
         }
 
@@ -1037,7 +1041,7 @@ public:
             for (auto& capture : draws) capture.ReleaseBuffers();
             draws.clear();
             streams = 0;
-            skinned = previousPose = wheels = false;
+            skinned = previousPose = wheels = tirePalettes = false;
         }
     };
     static inline CaptureBatch Captures;
@@ -1317,9 +1321,9 @@ public:
         if (!id) return WheelRead::Failed;
         path = GtaIV::VehicleMotionPath(id, layout.Skinned, layout.HasWeights);
         if (path == GtaIV::MotionPath::MissingIndices) return WheelRead::Failed;
+        skinnedTire = GtaIV::SkinnedTireShader(id);
         if (TireStats.tracing)
         {
-            skinnedTire = GtaIV::SkinnedTireShader(id);
             TireStats.skinned += skinnedTire;
             TireStats.layoutOverrides += layout.Skinned &&
                 path != GtaIV::VehicleMotionPath(0, layout.Skinned, layout.HasWeights);
@@ -1454,6 +1458,7 @@ public:
         capture.Skinned = skinned;
         capture.SingleBone = draw.Stream.singleBone;
         capture.PlayerTire = playerTire;
+        capture.SkinnedTire = skinnedTire;
         capture.Bones = draw.Bones;
         std::memcpy(capture.World, draw.World, sizeof(capture.World));
 
@@ -1838,7 +1843,38 @@ public:
     // can still reuse a row after the texture fills up.
     static inline IDirect3DSurface9* BoneUpload = nullptr;
 
-    static bool UploadPreviousBones(IDirect3DDevice9* device, PoseSampler& sampler)
+    // Reserve all original rows first. A tyre may share its palette with
+    // the body, or split into different current poses after the last frame.
+    // Only the tyre may point at an adjusted copy in spare atlas space.
+    static void UploadTirePalettes(const D3DLOCKED_RECT& locked, int32_t& rows)
+    {
+        int32_t previous = -1, current = -1, adjusted = -1;
+        for (auto& capture : Captures.draws)
+        {
+            if (!capture.SkinnedTire || capture.BoneRow < 0) continue;
+            if (previous != capture.PrevBones || current != capture.Bones)
+            {
+                if (rows >= BoneRows) continue;
+                previous = capture.PrevBones;
+                current = capture.Bones;
+                adjusted = -1;
+                float replay[BoneFloats];
+                std::memcpy(replay, &BonesPrevious[previous], sizeof(replay));
+                if (GtaIV::StabilizeTirePalette(replay, &BonesCurrent[current]))
+                {
+                    adjusted = rows++;
+                    std::memcpy(static_cast<uint8_t*>(locked.pBits) + adjusted * locked.Pitch, replay, sizeof(replay));
+                }
+            }
+            if (adjusted >= 0)
+            {
+                capture.BoneRow = adjusted;
+                capture.AdjustedTirePalette = true;
+            }
+        }
+    }
+
+    static bool UploadPreviousBones(IDirect3DDevice9* device, PoseSampler& sampler, bool stabilizeTires)
     {
         if (!bVertexTextureSupported || BonesPrevious.empty())
             return false;
@@ -1868,6 +1904,7 @@ public:
             }
             capture.BoneRow = row;
         }
+        if (rows && stabilizeTires && Captures.tirePalettes) UploadTirePalettes(locked, rows);
         if (!rows || FAILED(BoneUpload->UnlockRect()))
             return false;
 
@@ -1917,13 +1954,13 @@ public:
             FAILED(device->SetVertexShaderConstantF(12, viewProjections, 8)))
             return false;
 
-        const bool previousReady = Captures.previousPose && bSkinnedMotionVectors && UploadPreviousBones(device, sampler);
+        const bool stabilizeTires = (Captures.wheels || Captures.tirePalettes) && FrameGeneration::UsesHudLess();
+        const bool previousReady = Captures.previousPose && bSkinnedMotionVectors && UploadPreviousBones(device, sampler, stabilizeTires);
         size_t drawn = 0;
         ReplayBindings boundGeometry;
         RenderScene::DrawBinding<DWORD> boundCull;
         RenderScene::DrawBinding<int32_t> boundRow, boundPose;
         int32_t boundWheel = -1, boundPrevWheel = -1;
-        const bool stabilizeTires = Captures.wheels && FrameGeneration::UsesHudLess();
         bool stabilized = false;
         // Only wheel draws write c21..c42. Tyre and rim submeshes can
         // share either endpoint, even across a rigid or skinned draw.
@@ -2021,6 +2058,7 @@ public:
                 {
                     ++TireStats.playerSkinned.replayed;
                     TireStats.playerSkinned.adjusted += capture.PrevBones >= 0;
+                    TireStats.playerTirePalettes += capture.AdjustedTirePalette;
                 }
             }
         }
