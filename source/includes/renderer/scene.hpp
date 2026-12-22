@@ -586,9 +586,15 @@ namespace RenderScene
         uint32_t frame = 0, serial = 0, flags = 0;
 
         constexpr uint32_t Select(uint32_t current, uint32_t submitted, uint32_t confirmed,
-            uint32_t requested, bool pending, uint32_t skipped = 0) const
+            uint32_t requested, bool pending, uint32_t skipped = 0, uint32_t localSerial = 0) const
         {
             if (!submitted) return 0;
+            // A screen submission can omit local lighting or dispatch it
+            // only for reservoirs. Require its separate shadow confirmation.
+            // Publish writes LocalShadowSerial first, so it can already be
+            // one packet ahead of the sampled ScreenSerial.
+            if (!localSerial || (localSerial != confirmed && localSerial != submitted))
+                requested &= ~ReflectionFlags::LocalShadows;
             if (confirmed == submitted) return requested & ~skipped;
             if (!pending || !serial || confirmed != serial || serial + 1u != submitted ||
                 frame + 1u != current || !(requested & ReflectionFlags::HistoryValid)) return 0;

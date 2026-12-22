@@ -6433,6 +6433,25 @@ TEST(scene_screen_handoff_bridges_only_one_unfinished_evaluation)
     CHECK(RS::ScreenHandoff{}.Select(101,1,0,requested,true) == 0);
 }
 
+TEST(outdoor_contacts_require_local_shadow_confirmation_even_during_screen_handoff)
+{
+    namespace F = RS::ReflectionFlags;
+    constexpr auto base = F::HistoryValid | F::DiffuseGI | F::Reservoirs;
+    constexpr auto flags = base | F::LocalShadows;
+    constexpr RS::ScreenHandoff last{100,50,flags};
+    CHECK(last.Select(101,51,51,flags,false,0,51) == flags);
+    CHECK(last.Select(101,51,51,flags,false,0,50) == base);
+    CHECK(last.Select(101,51,51,flags,false,0,0) == base);
+    CHECK(last.Select(101,51,50,flags,true,0,50) == flags);
+    CHECK(last.Select(101,51,50,flags,true,0,51) == flags);
+    CHECK(last.Select(101,51,50,flags,true,0,49) == base);
+    CHECK(last.Select(101,51,50,flags,false,0,50) == 0u);
+    CHECK(last.Select(101,51,50,base,true,0,50) == base);
+    CHECK(last.Select(102,52,50,flags,true,0,50) == 0u);
+    constexpr RS::ScreenHandoff reservoirsOnly{100,50,base};
+    CHECK(reservoirsOnly.Select(101,51,50,flags,true,0,50) == base);
+}
+
 TEST(log_depth_matches_the_original_decode_across_camera_ranges)
 {
     for (float nearClip : {0.01f, 0.15f, 1.f})

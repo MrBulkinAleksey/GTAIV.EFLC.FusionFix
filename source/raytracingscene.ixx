@@ -5227,15 +5227,14 @@ namespace
         *slot = sample;
     }
 
-    // The light draw precedes DXR. Only hand off stable exterior fills from
-    // the immediately preceding local lighting pass, within its unfaded range.
+    // Share the screen decision across the light list. Check the actual
+    // exterior fill in the preceding packet and stay in the unfaded range.
     bool CanTraceContact(const Protocol::Light& light, uint32_t frame)
     {
         namespace F = Protocol::LightFlags;
         auto* packet = link.shared;
-        if (!packet || !helperReady.load() || packet->Result != Protocol::Status::Ready ||
-            !packet->FrameSerial || std::atomic_ref(packet->LocalShadowSerial).load(std::memory_order_acquire) != packet->FrameSerial ||
-            packet->Frame.FrameIndex + 1 != frame)
+        if (!packet || !Upscaler::ConfirmedScreenEffects ||
+            !(Upscaler::ConfirmedScreenEffects(frame) & Protocol::ReflectionFlags::LocalShadows))
             return false;
         static auto local = FusionFixSettings.GetRef("PREF_RT_LOCAL_SHADOWS");
         static auto reservoirs = FusionFixSettings.GetRef("PREF_RT_RESTIR");
@@ -9011,15 +9010,17 @@ namespace
                     if (!packet || !helperReady.load() || packet->Result != Protocol::Status::Ready ||
                         packet->Frame.FrameIndex + 1u != frame || packet->Frame.Fx.Debug)
                         return 0;
-                    // AO and SSGI run at different points in the host frame.
-                    // A late acknowledgement must not split their decision.
+                    // A late acknowledgement must not split a light list
+                    // or change ownership between the AO and SSGI passes.
                     if (link.screenDecisionFrame != frame)
                     {
                         const bool pending = Upscaler::PendingScreenSubmission();
                         const auto confirmed = std::atomic_ref(packet->ScreenSerial).load(std::memory_order_acquire);
+                        const auto localSerial = (packet->Frame.Flags & Protocol::ReflectionFlags::LocalShadows)
+                            ? std::atomic_ref(packet->LocalShadowSerial).load(std::memory_order_acquire) : 0u;
                         const auto skipped = confirmed == packet->FrameSerial ? packet->SkippedScreenEffects : 0u;
                         link.screenDecision = link.completedScreen.Select(packet->Frame.FrameIndex,
-                            packet->FrameSerial, confirmed, packet->Frame.Flags, pending, skipped);
+                            packet->FrameSerial, confirmed, packet->Frame.Flags, pending, skipped, localSerial);
                         link.screenDecisionFrame = frame;
                     }
                     return link.screenDecision;
