@@ -4506,6 +4506,47 @@ TEST(scene_blas_prebuild_cache_requires_exact_counts_and_flags_even_on_collision
     CHECK(sizes.Get(3,3,0,1,query).update == 7);
 }
 
+TEST(scene_blas_scratch_reuses_only_after_wrap_and_resets_on_growth)
+{
+    DxrScene::BlasScratch scratch;
+    const auto a = scratch.Reserve(257,1024);
+    const auto b = scratch.Reserve(512,1024);
+    const auto c = scratch.Reserve(900,1024);
+    CHECK(a.offset == 0 && !a.barrier);
+    CHECK(b.offset == 512 && !b.barrier);
+    CHECK(c.offset == 0 && c.barrier);
+    scratch = {};
+    const auto d = scratch.Reserve(2048,2048);
+    CHECK(!d.offset && !d.barrier);
+}
+
+TEST(scene_mesh_pool_matches_private_buffer_kind_and_size_and_bounds_idle_memory)
+{
+    using Kind = DxrScene::MeshBuffer;
+    DxrScene::MeshBufferPool<std::unique_ptr<int>> pool;
+    const auto step = pool.Step;
+    auto item = std::make_unique<int>(17);
+    CHECK(!pool.Keep(Kind::None,step,item));
+    CHECK(!pool.Keep(Kind::Bind,step+1,item));
+    CHECK(!pool.Keep(Kind::Bind,0,item));
+    CHECK(pool.Keep(Kind::Bind,step,item));
+    CHECK(!item && pool.bytes == step);
+    CHECK(!pool.Take(Kind::Vertices,step));
+    CHECK(!pool.Take(Kind::Bind,2*step));
+    auto hit = pool.Take(Kind::Bind,step);
+    CHECK(hit && *hit == 17 && !pool.bytes);
+    CHECK(!pool.Take(Kind::Bind,step));
+    for (uint64_t i=0; i<pool.Limit/(16*step); ++i)
+    {
+        auto slot = std::make_unique<int>(42);
+        CHECK(pool.Keep(Kind::Result,16*step,slot));
+    }
+    CHECK(!pool.Keep(Kind::Bind,step,hit));
+    CHECK(hit && pool.bytes == pool.Limit);
+    pool.Clear();
+    CHECK(!pool.bytes && !pool.Take(Kind::Result,16*step));
+}
+
 TEST(scene_static_blas_packing_preserves_alignment_and_fills_gaps_without_reusing_live_ranges)
 {
     using Pages = DxrScene::StaticBlasPages;
@@ -7041,6 +7082,21 @@ TEST(scene_transmission_keeps_geometry_and_animates_control_channels)
         CHECK(gains[0] == 1.f && gains[1] == (i == 1 ? 0.f : 1.f));
         CHECK(gains[15] == 6.f);
     }
+}
+
+TEST(scene_upload_budget_spreads_new_poses_without_starving_reserved_lanes)
+{
+    RS::UploadBudget b{};
+    b.Begin(48);
+    CHECK(b.MeshCost(false,48) == 1);
+    for (unsigned i=0; i<9; ++i) CHECK(b.Admit(b.Actor,b.MeshCost(true,48)));
+    CHECK(!b.Admit(b.Actor,b.MeshCost(true,48)));
+    CHECK(b.Admit(b.World,3));
+    b.Begin(8);
+    b.remaining = {12,3,3};
+    CHECK(b.Admit(b.Actor,b.MeshCost(true,8)));
+    CHECK(b.Admit(b.Rigid,2));
+    CHECK(b.Admit(b.World,2));
 }
 
 TEST(scene_admission_reserves_busy_lanes_and_lends_idle_capacity)

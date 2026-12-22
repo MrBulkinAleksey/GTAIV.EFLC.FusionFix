@@ -865,8 +865,12 @@ namespace DxrScene
         {
             ComPtr<ID3D12Resource> resource;
             uint64_t readyFence, bytes;
+            MeshBuffer kind = MeshBuffer::None;
+            D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
         };
         std::vector<RetiredResource> retired;
+        MeshBufferPool<RetiredResource> meshPool;
+        uint32_t meshPoolHits = 0, meshPoolMisses = 0, scratchWraps = 0, scratchBuilds = 0;
         uint64_t pendingReleaseBytes = 0;
         uint32_t pendingUnknown = 0;
         uint64_t backgroundBytes = 0;
@@ -878,13 +882,14 @@ namespace DxrScene
                 releaseJob->wait_for(std::chrono::seconds(0)) != std::future_status::ready;
         }
 
-        void RetireResource(ComPtr<ID3D12Resource> res, uint64_t bytes)
+        void RetireResource(ComPtr<ID3D12Resource> res, uint64_t bytes,
+            MeshBuffer kind = MeshBuffer::None, D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON)
         {
             if (!res) return;
             // This submission follows the last direct frame (including its async
             // join), or waits for it on the compute queue. Its own fence survives
             // replacement of the host's shared fences during reconfiguration.
-            retired.push_back({ std::move(res), fenceValue + 1, bytes });
+            retired.push_back({ std::move(res), fenceValue + 1, bytes, kind, state });
             if (bytes == UINT64_MAX) ++pendingUnknown;
             else pendingReleaseBytes += bytes;
         }
@@ -894,8 +899,19 @@ namespace DxrScene
             // BeginPacket checked the fence, including device removal. Only
             // detach the completed prefix, never a later build's resources.
             const auto batch = RetiredBatch::Completed(retired,lastObservedCompletion);
+            if (pressure || (headroom && headroom < (256ull << 20))) meshPool.Clear();
             if (!batch.count) return 0;
             const auto end = retired.begin() + batch.count;
+            uint64_t kept = 0;
+            if (!pressure && headroom >= (256ull << 20))
+            {
+                for (auto it = retired.begin(); it != end; ++it)
+                {
+                    if (it->kind == MeshBuffer::None) continue;
+                    const auto size = it->resource->GetDesc().Width;
+                    if (meshPool.Keep(it->kind,size,*it)) kept += size;
+                }
+            }
             if (releaseJob && headroom && batch.CanDefer(headroom,ReleaseBusy()))
             {
                 try
@@ -908,7 +924,7 @@ namespace DxrScene
                     {
                         ready.clear();
                     });
-                    backgroundBytes = batch.bytes;
+                    backgroundBytes = batch.bytes - kept;
                     ++backgroundBatches;
                     backgroundResources += batch.count;
                 }
@@ -1526,6 +1542,12 @@ namespace DxrScene
                     name, desc.Width, unsigned(heap.Type), unsigned(state), unsigned(hr));
                 throw std::runtime_error(error);
             }
+            NameBuffer(result.Get(),name,owner,bytes);
+            return result;
+        }
+
+        void NameBuffer(ID3D12Resource* result, const wchar_t* name, const Protocol::Geometry* owner, UINT64 bytes)
+        {
             // DRED can report a recently freed allocation at the fault VA.
             // Include the logical range and build identity so adjacent pages
             // and repeated uses of the same mesh ID can be distinguished.
@@ -1535,7 +1557,22 @@ namespace DxrScene
                 static_cast<unsigned long long>(result->GetGPUVirtualAddress()), static_cast<unsigned long long>(bytes)) > 0)
                 name = label;
             result->SetName(name);
-            return result;
+        }
+
+        ComPtr<ID3D12Resource> DynamicBuffer(MeshBuffer kind, uint64_t size, D3D12_RESOURCE_STATES state,
+            const wchar_t* name, const Protocol::Geometry& mesh, bool& reused)
+        {
+            auto slot = meshPool.Take(kind,size);
+            reused = slot.resource != nullptr;
+            if (!reused)
+            {
+                ++meshPoolMisses;
+                return Buffer(size,false,state,kind != MeshBuffer::Bind,name,&mesh);
+            }
+            ++meshPoolHits;
+            NameBuffer(slot.resource.Get(),name,&mesh,size);
+            if (slot.state != state) Transition(slot.resource.Get(),slot.state,state);
+            return std::move(slot.resource);
         }
 
         bool Init(ID3D12Device* adapter, ID3D12CommandQueue* direct)
@@ -2292,6 +2329,7 @@ namespace DxrScene
         struct BlasBatch
         {
             StaticBlasPages pages;
+            BlasScratch scratch;
             ComPtr<ID3D12Resource> buffers[Protocol::MaxNewMeshes];
             BlasAllocations allocations;
         };
@@ -2562,8 +2600,11 @@ namespace DxrScene
             auto vertexState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             if (dynamic)
             {
-                persistentVb = Buffer(posedBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true, L"DxrDynVb", &mesh);
-                persistentIb = Buffer(bindBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, false, L"DxrDynBindIb", &mesh);
+                bool reused = false;
+                persistentVb = DynamicBuffer(MeshBuffer::Vertices,allocationBytes(posedBytes),
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"DxrDynVb",mesh,reused);
+                persistentIb = DynamicBuffer(MeshBuffer::Bind,allocationBytes(bindBytes),
+                    D3D12_RESOURCE_STATE_COPY_DEST,L"DxrDynBindIb",mesh,reused);
                 list->CopyBufferRegion(persistentIb.Get(), 0, upload.buffer, upload.offset, bindBytes);
                 Transition(persistentIb.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 inputs->VertexBuffer.StartAddress = persistentVb->GetGPUVirtualAddress();
@@ -2584,6 +2625,7 @@ namespace DxrScene
                 pageScratch = Buffer(sizes.ScratchDataSizeInBytes,false,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             else if (sizes.ScratchDataSizeInBytes > scratchCapacity)
             {
+                batch->scratch = {};
                 if (bottomScratch)
                     staging.push_back(std::move(bottomScratch));
                 bottomScratch = Buffer((std::max)(sizes.ScratchDataSizeInBytes, (std::max)(scratchCapacity * 2, uint64_t(8ull << 20))),
@@ -2604,10 +2646,12 @@ namespace DxrScene
             {
                 LARGE_INTEGER start{}, finish{};
                 if (batch) QueryPerformanceCounter(&start);
-                result = Buffer(range ? StaticBlasPages::Bytes : sizes.ResultDataMaxSizeInBytes, false,
-                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true,
-                    dynamic ? L"DxrBlasDynamic" : L"DxrBlasStatic", dynamic ? &mesh : nullptr);
-                if (batch)
+                bool reused = false;
+                result = dynamic ? DynamicBuffer(MeshBuffer::Result,allocationBytes(sizes.ResultDataMaxSizeInBytes),
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,L"DxrBlasDynamic",mesh,reused) :
+                    Buffer(range ? StaticBlasPages::Bytes : sizes.ResultDataMaxSizeInBytes,false,
+                        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,true,L"DxrBlasStatic");
+                if (batch && !reused)
                 {
                     QueryPerformanceCounter(&finish);
                     batch->allocations.ticks += finish.QuadPart - start.QuadPart;
@@ -2617,6 +2661,17 @@ namespace DxrScene
             }
             build.DestAccelerationStructureData = result->GetGPUVirtualAddress() + (range ? range->offset : 0);
             build.ScratchAccelerationStructureData = (detailPage ? pageScratch.Get() : bottomScratch.Get())->GetGPUVirtualAddress();
+            if (batch)
+            {
+                const auto rangeScratch = batch->scratch.Reserve(sizes.ScratchDataSizeInBytes,bottomScratch->GetDesc().Width);
+                if (rangeScratch.barrier)
+                {
+                    Barrier(bottomScratch.Get());
+                    ++scratchWraps;
+                }
+                ++scratchBuilds;
+                build.ScratchAccelerationStructureData += rangeScratch.offset;
+            }
             if (detailPage)
             {
                 detail.batch.list->BuildRaytracingAccelerationStructure(&build,0,nullptr);
@@ -2638,7 +2693,7 @@ namespace DxrScene
             }
             else
                 list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
-            if (!detailPage) Barrier(bottomScratch.Get());
+            // Build() orders the entire batch before TLAS construction.
             Bottom entry{};
             entry.sourceFlags = mesh.Flags;
             entry.result = std::move(result);
@@ -2978,10 +3033,14 @@ namespace DxrScene
             const auto texMem = bytes(texturePool) + atlasBytes + (textures.allocated - sharedTextureBytes);
             if (backgroundBytes && !ReleaseBusy()) backgroundBytes = 0;
             const auto pending = pendingReleaseBytes + backgroundBytes;
-            const auto total = residentBytes + texMem + normalCapacityBytes + scratch + tables + uploads + transient + pending;
+            const auto total = residentBytes + meshPool.bytes + texMem + normalCapacityBytes + scratch + tables + uploads + transient + pending;
             peakBytes = (std::max)(peakBytes, total);
             if (!sampleStart) sampleStart = now;
             if (now < nextLog) return;
+            if (scratchBuilds || meshPoolHits || meshPoolMisses)
+                log("DXR mesh pool: %u reused, %u created, %.2f MiB idle, %u scratch wraps for %u builds",
+                    meshPoolHits,meshPoolMisses,meshPool.bytes/1048576.,scratchWraps,scratchBuilds);
+            meshPoolHits = meshPoolMisses = scratchWraps = scratchBuilds = 0;
             if (backgroundBatches || releaseFallbacks)
                 log("DXR background retirements: %u batches, %u resources, %.1f MiB in flight, %u launch fallbacks",
                     backgroundBatches,backgroundResources,backgroundBytes/1048576.,releaseFallbacks);
@@ -3194,6 +3253,8 @@ namespace DxrScene
             opacitySlots.clear();
             staging.clear();
             retired.clear();
+            meshPool.Clear();
+            meshPoolHits = meshPoolMisses = scratchWraps = scratchBuilds = 0;
             pendingReleaseBytes = pendingUnknown = 0;
             const auto geometryDone = GetTickCount64();
             for (uint32_t bi = 0; bi < Protocol::MaxBindlessTextures; ++bi)
@@ -3438,11 +3499,13 @@ namespace DxrScene
                     // This build's fence follows earlier Evaluate calls on the direct queue. Count
                     // these allocations against admission for this batch while they are still alive.
                     // The BLAS estimate already includes both dynamic buffers.
-                    RetireResource(std::move(bottom.result),bottom.bytes);
+                    RetireResource(std::move(bottom.result),bottom.bytes,
+                        bottom.dynamic ? MeshBuffer::Result : MeshBuffer::None,
+                        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
                     if (bottom.dynamic)
                     {
-                        RetireResource(std::move(bottom.vertexBuffer),0);
-                        RetireResource(std::move(bottom.indexBuffer),0);
+                        RetireResource(std::move(bottom.vertexBuffer),0,MeshBuffer::Vertices,bottom.vertexState);
+                        RetireResource(std::move(bottom.indexBuffer),0,MeshBuffer::Bind,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     }
                     FreeWords(bottom.triangleOffset, bottom.Words());
                     ++evictions;

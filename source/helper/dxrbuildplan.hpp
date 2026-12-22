@@ -14,6 +14,7 @@
 #include <optional>
 #include <memory>
 #include <vector>
+#include <utility>
 
 // CPU decisions shared by the live and offline DXR scene builders.
 namespace DxrScene
@@ -107,6 +108,66 @@ namespace DxrScene
             const Range range{page,used[page]};
             used[page] += span;
             return range;
+        }
+    };
+
+    // A scratch range is live until a UAV barrier or the end of the batch.
+    // Replacing the buffer starts a fresh arena. The old one stays in staging.
+    struct BlasScratch
+    {
+        uint64_t cursor = 0;
+        struct Slice { uint64_t offset; bool barrier; };
+        Slice Reserve(uint64_t bytes, uint64_t capacity)
+        {
+            constexpr uint64_t mask = StaticBlasPages::Alignment - 1;
+            const auto aligned = (cursor + mask) & ~mask;
+            const bool wrap = aligned > capacity || bytes > capacity - aligned;
+            const auto at = wrap ? 0 : aligned;
+            cursor = at + bytes;
+            return {at,wrap};
+        }
+    };
+
+    // Only private, fence-complete dynamic resources can enter these bins.
+    // Separate UAV, bind-data and acceleration-structure resources even at
+    // identical sizes. Match the bytes already charged to BLAS admission.
+    enum class MeshBuffer : uint8_t { Result, Vertices, Bind, None };
+    template<class Item>
+    struct MeshBufferPool
+    {
+        static constexpr uint64_t Step = RenderScene::BlasAlignment;
+        static constexpr size_t Classes = 16;
+        static constexpr uint64_t Limit = 32ull << 20;
+        std::array<std::vector<Item>,Classes * size_t(MeshBuffer::None)> bins;
+        uint64_t bytes = 0;
+
+        static constexpr bool Eligible(MeshBuffer kind, uint64_t size)
+        {
+            return kind < MeshBuffer::None && size && size <= Step*Classes && size % Step == 0;
+        }
+        bool Keep(MeshBuffer kind, uint64_t size, Item& item)
+        {
+            if (!Eligible(kind,size) || bytes > Limit-size) return false;
+            auto& bin = bins[size_t(kind)*Classes + size/Step-1];
+            if (bin.size() >= 128) return false;
+            bin.push_back(std::move(item));
+            bytes += size;
+            return true;
+        }
+        Item Take(MeshBuffer kind, uint64_t size)
+        {
+            if (!Eligible(kind,size)) return {};
+            auto& bin = bins[size_t(kind)*Classes + size/Step-1];
+            if (bin.empty()) return {};
+            Item item = std::move(bin.back());
+            bin.pop_back();
+            bytes -= size;
+            return item;
+        }
+        void Clear()
+        {
+            for (auto& bin : bins) bin.clear();
+            bytes = 0;
         }
     };
 

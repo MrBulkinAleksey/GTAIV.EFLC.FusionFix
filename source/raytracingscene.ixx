@@ -8273,7 +8273,8 @@ namespace
         };
         const float pressure = std::clamp(shared.Frame.EffectPressure,0.f,1.f);
         Budget uploads{};
-        uploads.Begin(uint32_t(link.newMeshLimit*(1.f-pressure*0.75f)));
+        const auto capacity = uint32_t(link.newMeshLimit*(1.f-pressure*0.75f));
+        uploads.Begin(capacity);
         static const CpuScopes::Id admissionId("DXR.Publish.Admission"), packId("DXR.Publish.Pack"),
             commitId("DXR.Publish.Commit");
         std::optional<CpuScopes::Scope> publishPhase(std::in_place,admissionId);
@@ -8302,7 +8303,7 @@ namespace
                 if (!ready && cost.requested != nextGeneration)
                 {
                     cost.requested = nextGeneration;
-                    ++uploads.remaining[lane(inst)];
+                    uploads.remaining[lane(inst)] += Budget::MeshCost(posed,capacity);
                 }
                 auto& request = admissions.emplace_back(Admission{&cost,nullptr,posed});
                 if (inst.placementSet)
@@ -8393,7 +8394,7 @@ namespace
                     }
                     const auto byteLimit = size_t(Protocol::GeometryCapacity * (1.f - pressure * 0.75f));
                     if ((newMeshes && bytes + payload > byteLimit) ||
-                        payload + remainingPoses > Protocol::GeometryCapacity - bytes || !uploads.Admit(lane(instance),1))
+                        payload + remainingPoses > Protocol::GeometryCapacity - bytes || !uploads.Admit(lane(instance),Budget::MeshCost(isDynamic,capacity)))
                     {
                         reject(Reason::Upload);
                         ++counts.deferred;

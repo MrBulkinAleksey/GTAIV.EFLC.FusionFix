@@ -181,6 +181,14 @@ namespace RenderScene
         std::array<size_t,Count> remaining{}, allowance{};
         size_t free = 0;
 
+        // A new animated mesh needs a BLAS, a posed UAV, immutable bind
+        // data and skinning. Leave room for at least one such upload even
+        // under pressure when the other two lanes have reserved their share.
+        static constexpr size_t MeshCost(bool posed, size_t capacity)
+        {
+            return posed ? (std::min)(size_t(5),capacity-2*(capacity/4)) : 1;
+        }
+
         void Begin(size_t capacity)
         {
             free = capacity;
