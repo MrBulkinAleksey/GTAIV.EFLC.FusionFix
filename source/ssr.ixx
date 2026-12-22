@@ -140,6 +140,15 @@ export void RenderScreenSpaceReflections()
     R.bGlassFrameValid = false;
     R.vehicleGlassRequestFrame = 0;
     const bool enabled = R.SSREnabled() && R.fSSRIntensity > 0.0f;
+    // Keep the masks across cuts and dry views. Only an explicit switch
+    // off retires them, after the last helper read of the guide.
+    const bool dropMasks = R.WaterMaskTex[0] && !R.WaterSSREnabled();
+    if ((R.WaterGuide || dropMasks) && !R.RTWaterFlags() &&
+        Upscaler::TargetCopiesComplete(R.WaterGuide))
+    {
+        if (dropMasks) R.ReleaseWaterMask();
+        else R.ReleaseWaterGuide();
+    }
     if ((!enabled || !R.bGlassReflections) && (R.vehicleGlass.width || R.vehicleGlass.failedAt))
         R.ReleaseVehicleGlass();
     if (!enabled && work.layout.size[Layout::Trace].width)

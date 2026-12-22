@@ -359,10 +359,22 @@ public:
     }
     D3DSURFACE_DESC WaterMaskDesc = {};
     bool bWaterDoneThisFrame = false; // reset by the SSR pass, which runs before any water
-    void ReleaseWaterMask()
+    void ReleaseWaterGuide()
     {
         SAFE_RELEASE(WaterGuide);
         waterGuideFrame = 0;
+    }
+    void ReleaseWaterMask()
+    {
+        ReleaseWaterGuide();
+        if (SSREffect && (WaterMaskTex[0] || WaterMaskTex[1]))
+        {
+            // End leaves D3DX holding the two scene copies and the game's normal map.
+            const auto& h = SSREffectHandles;
+            if (h.PreWaterTex2D) SSREffect->SetTexture(h.PreWaterTex2D, nullptr);
+            if (h.PostWaterTex2D) SSREffect->SetTexture(h.PostWaterTex2D, nullptr);
+            if (h.SurfaceTex2D) SSREffect->SetTexture(h.SurfaceTex2D, nullptr);
+        }
         SAFE_RELEASE(WaterMaskTex[0]);
         SAFE_RELEASE(WaterMaskTex[1]);
         WaterMaskDesc = {};
@@ -1381,6 +1393,7 @@ public:
     // The film reflects at a third of the puddles' weight, less where its gloss is low (grass).
     float fSSRWetGround = 1.5f;
     float fSSRWaterIntensity = 1.0f;
+    bool WaterSSREnabled() const { return SSREnabled() && fSSRIntensity > 0.f && fSSRWaterIntensity > 0.f; }
     // Global water plane for views without a local water sample.
     const float* pWaterLevel = nullptr;
     float fSSRWaterLevelOffset = 0.0f;

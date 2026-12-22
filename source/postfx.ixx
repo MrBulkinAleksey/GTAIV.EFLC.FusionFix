@@ -1373,8 +1373,8 @@ private:
         // whole screen took 1-1.5 ms on an iGPU in a street with no water in sight.
         const bool rtWater = TemporalAA::UsesRayTracingBridge() && R.RTWaterFlags();
         const bool mainScene = !bDeviceLost &&
-                               ((R.SSREnabled() && R.fSSRWaterIntensity > 0.0f) || rtWater) && R.SSREffect &&
-                               !R.bWaterDoneThisFrame &&
+                               !R.bWaterDoneThisFrame && R.SSREffect && R.SSREffectHandles.techSSRWater &&
+                               (rtWater || WaterSSRReady()) &&
                                (rtWater ? RenderSkip::ShouldCaptureWater() : RenderSkip::WaterPixelsSeen() != 0);
         auto* beforeTarget = mainScene ? BeginWaterMask(pProfileDevice) : nullptr;
         ProfilerMark(pProfileDevice, kProfWaterGame, true);
@@ -3074,7 +3074,7 @@ public:
                     InstallPedSkinHooks();
                     CRenderPhaseDeferredLighting_LightsToScreen::OnBuildRenderList() += []()
                     {
-                        if (PostFxResources.SSREnabled() || PostFxResources.RTWaterFlags())
+                        if (PostFxResources.WaterSSREnabled() || PostFxResources.RTWaterFlags())
                             UpdateReflectionWaterLevel();
                         PostFxResources.bInteriorScene = Natives::IsInteriorScene();
                         PostFxResources.bPlayerInCar = CPlayer::findPlayerCar && CPlayer::findPlayerCar() != 0;

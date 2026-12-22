@@ -235,6 +235,13 @@ export void SetWaterRainRings()
         real->SetPixelShaderConstantF(178, c178.data(), 1);
 }
 
+export bool WaterSSRReady()
+{
+    const auto& R = PostFxResources;
+    return R.bSSRReprojValid && R.WaterSSREnabled() && R.SSRHistoryTex && R.SSRHistoryTex->mD3DTexture &&
+        (R.bSSRHistoryThisFrame || FrameHistory::CanReproject(R.nSSRHistoryFrame));
+}
+
 export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
 {
     auto& R = PostFxResources;
@@ -242,10 +249,8 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
     R.waterGuideFrame = 0;
     const auto waterFlags = R.RTWaterFlags();
     const bool capture = waterFlags && TemporalAA::UsesRayTracingBridge();
-    const bool history = R.bSSRHistoryThisFrame || FrameHistory::CanReproject(R.nSSRHistoryFrame);
     auto* depth = LightingDepth();
-    const bool wantSsr = history && R.SSREnabled() && R.bSSRReprojValid && R.fSSRWaterIntensity > 0.0f &&
-        R.SSRHistoryTex && R.SSRHistoryTex->mD3DTexture;
+    const bool wantSsr = WaterSSRReady();
     if ((!capture && !wantSsr) || !R.SSREffect || !R.SSREffectHandles.techSSRWater || !depth)
         return;
 
@@ -316,8 +321,8 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
         effect->SetFloat(h.fWaterBlur, R.fSSRWaterBlur);
     }
     effect->SetVector(h.vec4WaterPlane, &plane);
-    effect->SetTexture(h.PreWaterTex2D, R.WaterMaskTex[0]);
-    effect->SetTexture(h.PostWaterTex2D, R.WaterMaskTex[1]);
+    if (FAILED(effect->SetTexture(h.PreWaterTex2D, R.WaterMaskTex[0])) ||
+        FAILED(effect->SetTexture(h.PostWaterTex2D, R.WaterMaskTex[1]))) return;
 
     D3DXVECTOR4 toView[3];
     WorldToViewRows(vp, toView);
@@ -335,7 +340,7 @@ export void RenderWaterReflections(IDirect3DSurface9* beforeWater)
 
     // Take the water normal map from the actual game draw on s0.
     IDirect3DBaseTexture9* surface = state.OriginalTexture(0);
-    effect->SetTexture(h.SurfaceTex2D, surface);
+    if (FAILED(effect->SetTexture(h.SurfaceTex2D, surface))) return;
     effect->SetFloat(h.fWaterNormalStrength, surface ? R.fSSRWaterNormalStrength : 0.0f);
     // The rain's rings, as the game's water shader takes them (WaterRainRings): its reflection is
     // drawn over by this one, which hid them.
