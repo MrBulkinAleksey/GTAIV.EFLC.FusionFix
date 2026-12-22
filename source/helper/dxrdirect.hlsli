@@ -124,8 +124,6 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         Hash(asuint(worldPos.x) ^ Hash(asuint(worldPos.y) ^ Hash(asuint(worldPos.z) ^ (frame * 0x9e3779b9u))));
     const uint lastRank = 3u;
     float reservoirTotal = 0.0;
-    float chosenScore = 0.0;
-    float chosenAtten = 0.0;
     uint chosen = 0xffffffffu;
 #endif
 
@@ -189,9 +187,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
             const float oldAtten = bestAtten[lastRank];
             // Constant component writes avoid a dynamically indexed local array.
             // A tie keeps the earlier light ahead of the new arrival.
-            [unroll] for (uint k = 3u; k > 0u; --k)
+            [unroll] for (uint k = lastRank; k > 0u; --k)
             {
-                if (k > lastRank) continue;
                 if (score > bestScore[k-1u])
                 {
                     best[k] = best[k-1u]; bestScore[k] = bestScore[k-1u]; bestAtten[k] = bestAtten[k-1u];
@@ -215,13 +212,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
                 diffuse += albedo * rad;
                 continue;
             }
+            if (!RankedLampVisible(score)) continue;
             reservoirTotal += score;
             if (Random(state) * reservoirTotal < score)
-            {
                 chosen = idx;
-                chosenScore = score;
-                chosenAtten = aVal;
-            }
         }
 #endif
     }
@@ -235,7 +229,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         float unused;
         emitter = albedo * SampleEmitter(worldPos+lift,normal,0.0,state,unused,false);
     }
-    const bool tail = chosen != 0xffffffffu && chosenScore > 0.002 && reservoirTotal > 0.0;
+    const bool tail = chosen != 0xffffffffu;
     float secondShadow = 0.0;
     [branch] if (options.facadeWeight > 0.0)
         secondShadow = SecondFacadeShadow(options.facadeWeight,bestScore.y,bestScore.z,budgetPressure);
@@ -244,16 +238,12 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     {
         const bool sampled = rank == 4u;
         uint slot = min(rank,3u);
-        if (!sampled && bestScore[slot] <= 0.002)
-        {
-            if (!tail) break;
-            continue;
-        }
+        // A selected tail implies all four higher ranks passed the cutoff.
+        if (!RankedLampVisible(bestScore[slot])) break;
         const LocalLight light = lights[sampled ? chosen : best[slot]];
         const float3 toLight = light.position - worldPos;
         const float dist = length(toLight);
-        float3 rad = light.color * bestAtten[slot];
-        if (sampled) rad = light.color * (chosenAtten * reservoirTotal / chosenScore);
+        float3 rad = light.color * (sampled ? SampledLampScale(reservoirTotal,RadiancePeak(light.color)) : bestAtten[slot]);
         if ((rank == 0u && hit.t < 50.0) || (sampled && hit.t < 35.0) || (rank == 1u && secondShadow > 0.0))
         {
             float3 shadowOrigin = worldPos + lift;

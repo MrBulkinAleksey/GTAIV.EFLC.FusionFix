@@ -3363,6 +3363,34 @@ TEST(short_screen_contacts_cannot_replace_the_local_facade_blend)
     CHECK(FacadeLightingStrength(0.f,0.22f) == 0.f);
 }
 
+TEST(rebuilt_lamp_sampling_keeps_the_mean_without_blank_draws_from_weak_lamps)
+{
+    using namespace DxrReflections;
+    CHECK(!RankedLampVisible(0.002f));
+    CHECK(RankedLampVisible(0.0021f));
+    // Two eligible lamps of different colours and two clipped sources.
+    // Evaluate the distribution exactly, including a non-peak channel.
+    struct Lamp { float peak, red, attenuation; };
+    const Lamp lamps[] = {{2.f,0.3f,0.25f},{0.5f,0.5f,0.5f},{1.f,1.f,0.002f},{0.01f,0.f,0.1f}};
+    float total = 0.f;
+    for (auto lamp : lamps)
+    {
+        const float score = lamp.peak * lamp.attenuation;
+        if (RankedLampVisible(score)) total += score;
+    }
+    CHECK(total == 0.75f);
+    float mean = 0.f;
+    for (auto lamp : lamps)
+    {
+        const float score = lamp.peak * lamp.attenuation;
+        if (!RankedLampVisible(score)) continue;
+        const float scale = SampledLampScale(total,lamp.peak);
+        CHECK(lamp.peak * scale == total);
+        mean += score / total * lamp.red * scale;
+    }
+    CHECK(std::abs(mean - (0.3f * 0.25f + 0.5f * 0.5f)) < 1e-6f);
+}
+
 TEST(reflected_facade_second_shadow_follows_local_weight_and_fades_before_rank_changes)
 {
     using DxrReflections::SecondFacadeShadow;

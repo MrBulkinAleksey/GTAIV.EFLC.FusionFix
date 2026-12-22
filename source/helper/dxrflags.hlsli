@@ -355,12 +355,26 @@ DXR_SHARED float FacadeScreenWeight(float strength, float travel)
     return 1.f - strength * NearWorldWeight(travel);
 }
 
+// Apply the same cutoff before drawing a lamp from the remaining ranks.
+// A sample we would discard must not inflate the weight of the others.
+DXR_SHARED bool RankedLampVisible(float score)
+{
+    return score > 0.002f;
+}
+
+// Selection probability is peak * attenuation / total. The attenuation
+// cancels, leaving the selected colour scaled to the eligible total.
+DXR_SHARED float SampledLampScale(float total, float peak)
+{
+    return total / peak;
+}
+
 // When a nearby surface loses its screen lighting, two overlapping lamps
 // can exchange first place. Shadow both across that boundary. Fade out
 // the second test before another light can displace it at the next rank.
 DXR_SHARED float SecondFacadeShadow(float localWeight, float second, float third, float pressure)
 {
-    if (localWeight <= 0.f || second <= 0.002f || third >= second) return 0.f;
+    if (localWeight <= 0.f || !RankedLampVisible(second) || third >= second) return 0.f;
     return localWeight * FadeAtLimit(third,0.8f * second,second) * FadeAtLimit(pressure,0.25f,0.5f);
 }
 
