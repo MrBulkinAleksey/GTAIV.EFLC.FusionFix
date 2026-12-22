@@ -134,6 +134,8 @@ With counters off, reflection-only pixels covered by the shared SSR mask can ski
 
 Check `DXR light grid` alongside the 300-frame GPU timing report. With a fixed camera and fixed lamp order, change a lit lamp from red to blue. Its shading and lighting history must respond even when the shared grid can reuse its masks. Check a dense cell with at least 64 scene lights and switch the last lit source in a tree leaf off and back on. The dense mask must recover that leaf. Moving a lamp, changing its radius or steering a culled spotlight must still refresh coverage. For an outer cone wider than a hemisphere, the grid uses a sphere. Rotating that lamp should update shading while preserving grid membership. Compare with shared masks disabled using performance bit 512.
 
+Sparse clusters read a byte per 24 m cell to skip empty groups of 32 lamps. Fog keeps its own byte that excludes fills. With 33 or more lights, place a fill alone in one group and a spotlight alone in the last group. Verify the fill in reflections and the spotlight in fog, including above the eight height slabs. Dense clusters still use tree order.
+
 With the same lights and XY tile, move the eye vertically from 10.1 to 10.9 m. Both cluster resolutions stay centred at 10.5 m and can reuse the masks. Crossing 11 m must rebuild both levels. Check the same transition below zero and compare the edge of a paired beam on the fine grid with the grid disabled.
 
 The grid report counts each build once. `reset` covers an unavailable previous grid, history reset or tile change. `key` covers changed lamp membership inputs or grid settings. `height` counts crossings with an otherwise reusable grid. `reused across heights` is the subset of reused frames whose eye height differs from the last build.

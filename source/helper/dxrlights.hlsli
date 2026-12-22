@@ -169,6 +169,13 @@ uint ShadowMask(uint word, bool tree)
     return primaryShadowMasks[(tree ? 2u : 0u) + (word >> 2u)][word & 3u];
 }
 
+uint CoarseLightWords(uint cell)
+{
+    // A single mask is already cheaper than looking up its occupancy.
+    if (lightCount <= 32u) return lightCount ? 1u : 0u;
+    return UnpackLightWords(cellLightWords[cell >> 4u][(cell >> 2u) & 3u],cell);
+}
+
 uint ClusterLightMask(uint3 cell, uint word)
 {
     uint mask = 0u;
@@ -294,9 +301,12 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
         return;
     }
     uint words = 0u;
+    uint pending = CoarseLightWords(ClusterTile(id));
     [loop]
-    for (uint w = 0u; w*32u < lightCount; ++w)
+    while (pending)
     {
+        uint w = firstbitlow(pending);
+        pending &= pending - 1u;
         uint mask = ClusterLightMask(id,w);
         if (!mask) continue;
         words |= ClusterWordFlags(w,mask,ShadowMask(w,false));

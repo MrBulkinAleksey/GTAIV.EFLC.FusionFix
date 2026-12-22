@@ -378,6 +378,20 @@ namespace DxrReflections
         }
     };
 
+    // One byte per XY cell, packed four per shader scalar. Build these
+    // alongside the individual masks while each light's bounds are known.
+    struct LightCellWords
+    {
+        static_assert(RenderScene::MaxLights == 256);
+        uint32_t packed[64]{};
+
+        void Add(uint32_t cell, uint32_t light)
+        {
+            packed[cell >> 2u] |= 1u << (8u * (cell & 3u) + (light >> 5u));
+        }
+    };
+    static_assert(sizeof(LightCellWords) == 256);
+
     // Balanced tree over at most 256 lights. Keep the original indices
     // intact for history and lens tags. Each leaf holds up to four indices.
     struct LightTree

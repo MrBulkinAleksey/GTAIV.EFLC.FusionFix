@@ -141,6 +141,7 @@ cbuffer NeeGuides : register(b1)
     float4 verticalFinish; // min gloss, mask start, inverse mask width, peak gloss
     float4 sprayDrops[192]; // six offsets and opacities per source
     uint4 spriteTextures[64]; // resident slot, UNORM16x2 UV bounds, half2 cosine/sine
+    uint4 cellLightWords[16]; // nonempty submission words, one byte per XY cell
 };
 
 cbuffer Constants : register(b0)

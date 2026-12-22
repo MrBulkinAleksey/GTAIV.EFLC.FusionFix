@@ -26,7 +26,7 @@ LightIterator BeginFogLights(float3 p, out uint fogSlice)
     {
         uint cell = it.cellBase >> 1u;
         uint packed = fogWordMasks[cell >> 4u][(cell >> 2u) & 3u];
-        it.pendingWords = (packed >> (8u * (cell & 3u))) & 255u;
+        it.pendingWords = UnpackLightWords(packed,cell);
         int slab = int(floor((p.z - eyePosition.z + 48.0) / 12.0));
         fogSlice = slab >= 0 && slab < 8 ? uint(slab) : 8u;
         // The high byte is the union of occupied slabs for this XY cell.

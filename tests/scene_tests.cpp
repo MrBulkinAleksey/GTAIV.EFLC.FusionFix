@@ -7333,6 +7333,39 @@ TEST(scene_light_bounds_keep_wrapped_fills_and_separate_window_visibility)
     CHECK(!InApertureRange(0u, 0.f));
 }
 
+TEST(scene_light_words_match_coarse_masks_and_fog_intersections)
+{
+    using namespace DxrReflections;
+    for (unsigned count : {0u,1u,32u,33u,63u,64u,65u,255u,256u})
+    {
+        LightCellWords all{}, fog{};
+        uint32_t masks[256][8]{}, direct[8]{};
+        for (unsigned i = 0; i < count; ++i)
+        {
+            const bool fill = i % 3u == 0u;
+            const auto bit = 1u << (i % 32u);
+            if (!fill) direct[i / 32u] |= bit;
+            for (unsigned cell : {i, 255u, (i * 13u) & 255u})
+            {
+                masks[cell][i / 32u] |= bit;
+                all.Add(cell,i);
+                if (!fill) fog.Add(cell,i);
+            }
+        }
+        for (unsigned cell = 0; cell < 256; ++cell)
+        {
+            const auto scalar = 4u * (cell >> 4u) + ((cell >> 2u) & 3u);
+            const auto words = UnpackLightWords(all.packed[scalar],cell);
+            const auto fogWords = UnpackLightWords(fog.packed[scalar],cell);
+            for (unsigned w = 0; w < 8; ++w)
+            {
+                CHECK(((words >> w) & 1u) == unsigned(masks[cell][w] != 0));
+                CHECK(((fogWords >> w) & 1u) == unsigned((masks[cell][w] & direct[w]) != 0));
+            }
+        }
+    }
+}
+
 TEST(scene_primary_cells_follow_submission_order_and_drop_stale_coverage)
 {
     namespace F = RS::LightFlags;

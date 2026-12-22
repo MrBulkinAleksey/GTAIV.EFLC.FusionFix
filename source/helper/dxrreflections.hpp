@@ -935,13 +935,15 @@ namespace DxrReflections
                     if (fog.cache) fogCells.Swap(oldFogCells);
                     lastFogSlices = fog.cache ? 32.f - 4.f * std::nearbyint(4.f * std::clamp(cb.budgetPressure, 0.f, 1.f)) : 0.f;
                 };
+                LightCellWords cellWords{};
                 uint32_t lampCount = 0;
                 for (uint32_t i = 0; i < cb.lightCount; ++i)
                 {
                     const auto& l = frame->Lights[i];
                     const LightBounds bounds(l, !(cb.qualityFlags & DisableClusterCulling), inputs.quarticLights);
                     uint32_t fogSlabs = 0;
-                    if (fog.enabled && !(l.Flags & Protocol::LightFlags::Fill))
+                    const bool fogLamp = fog.enabled && !(l.Flags & Protocol::LightFlags::Fill);
+                    if (fogLamp)
                     {
                         fog.anyLamp = 1;
                         const auto bit = 1u << (i % 32);
@@ -983,6 +985,9 @@ namespace DxrReflections
                             if (!bounds.TouchesCell(cx - 24.f*x, cy - 24.f*y)) continue;
                             const int index = y * 16 + x;
                             cb.masks[index][i / 32] |= 1u << (i % 32);
+                            cellWords.Add(index,i);
+                            // Out-of-slab lamps still feed the ninth fog mask.
+                            if (fogLamp) fog.words.Add(index,i);
                             cb.windowMasks[index] |= fogSlabs;
                             if (l.Flags & Protocol::LightFlags::Emergency)
                                 cb.windowMasks[index] |= 1u << (16u + i / 32u);
@@ -1174,15 +1179,8 @@ namespace DxrReflections
                 }
                 else scene.FillVisibility(visibility, cb.eyePosition);
                 std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + VisibilityOffset, &visibility, DxrScene::Scene::VisibilityBytes);
-                if (fog.anyLamp)
-                    for (unsigned i = 0; i < 256; ++i)
-                    {
-                        unsigned words = 0;
-                        for (unsigned w = 0; w < 8; ++w)
-                            if (cb.masks[i][w] & fog.height[8][w]) words |= 1u << w;
-                        fog.words[i / 4] |= words << (8 * (i % 4));
-                    }
-                std::memcpy(static_cast<uint8_t*>(mappedConstants) + slot * ConstantStride + FogOffset, &fog, sizeof(fog));
+                std::memcpy(frameBytes + CellWordsOffset, &cellWords, sizeof(cellWords));
+                std::memcpy(frameBytes + FogOffset, &fog, sizeof(fog));
                 EmissionHistory changes{};
                 MapEmitters(cb, lampCount, changes);
                 const bool sunGrid = (shadowPasses & SunShadowPass) && blockers &&
@@ -1641,8 +1639,9 @@ namespace DxrReflections
         static_assert(SprayOffset - NeeOffset == 30960);
         static constexpr UINT64 SpriteTextureOffset = SprayOffset + sizeof(Ripples::SprayTable);
         static_assert(SpriteTextureOffset - NeeOffset == 34032);
-        static constexpr UINT64 GuideEnd = SpriteTextureOffset + Protocol::ReflectionSprites::MaxLocal * sizeof(SpriteTexture);
-        static_assert(GuideEnd - NeeOffset == 35056);
+        static constexpr UINT64 CellWordsOffset = SpriteTextureOffset + Protocol::ReflectionSprites::MaxLocal * sizeof(SpriteTexture);
+        static_assert(CellWordsOffset - NeeOffset == 35056);
+        static constexpr UINT64 GuideEnd = CellWordsOffset + sizeof(LightCellWords);
         static constexpr UINT64 EffectsOffset = (GuideEnd + 255) & ~UINT64(255);
         static_assert(SpriteGroupsOffset - NeeOffset == 30336);
         static_assert(ReflectorOffset - NeeOffset == 30528);
@@ -1667,7 +1666,8 @@ namespace DxrReflections
         // Shared by both queues. The ninth height mask covers samples outside the slab.
         struct FogGuides
         {
-            uint32_t height[9][8], words[64];
+            uint32_t height[9][8];
+            LightCellWords words;
             uint32_t instances, enabled, anyLamp, cache;
             float previousEye[3], previousSlices;
             Protocol::FogCloudTile cloud;
