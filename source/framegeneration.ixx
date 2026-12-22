@@ -323,6 +323,7 @@ namespace
         bool hadGenerated = false;
         bool hadPresent = false;
         bool latePresent = false;
+        uint32_t presentedDraw = 0;
         double gapTargetMs = 0.0;
         bool issued = false;                        // the frame is over, its results are awaited
     };
@@ -340,7 +341,8 @@ namespace
         uint32_t frames = 0, presents = 0, exchanges = 0;
         RenderScene::GpuPresentationGaps gaps;
         double exchangeMs = 0.0;
-        double frameMs = 0.0, at = 0.0, atMin = 1e9, atMax = 0.0, target = 0.0;
+        double frameMs = 0.0, at = 0.0, atMin = 1e9, atMax = 0.0;
+        double actualDraw = 0.0, targetDraw = 0.0, totalDraws = 0.0;
     } GpuStats;
 
     void ResetPacingTargets()
@@ -451,7 +453,6 @@ namespace
             auto& g = GpuStats;
             ++g.frames;
             g.frameMs += total * 1000.0 / static_cast<double>(frequency);
-            g.target += draws[1];
             if (exchange)
             {
                 ++g.exchanges;
@@ -462,6 +463,12 @@ namespace
             {
                 double at = static_cast<double>(presented - times.front()) / total;
                 ++g.presents;
+                // Compare the actual hook, GPU target and frame length over
+                // the same measured presents. The live draw EMA can already
+                // belong to a different workload when the queries return.
+                g.actualDraw += f.presentedDraw;
+                g.targetDraw += draws[1];
+                g.totalDraws += f.draws[f.count - 1];
                 g.at += at;
                 g.atMin = std::min(g.atMin, at);
                 g.atMax = std::max(g.atMax, at);
@@ -471,9 +478,10 @@ namespace
             }
             if (g.frames >= 300)
             {
-                Log("GPU pacing (FrameGenerationPacing %d) over %u frames: %.2f ms of GPU work a frame, rendered frame presented at %.2f of it (%.2f..%.2f, aimed at %.2f, %u measured), draw call %.0f of %.0f",
+                Log("GPU pacing (FrameGenerationPacing %d) over %u frames: %.2f ms of GPU work a frame, rendered frame presented at %.2f of it (%.2f..%.2f, aimed at %.2f, %u measured), draw call %.0f of %.0f (target %.0f)",
                     nPacing, g.frames, g.frameMs / g.frames, g.presents ? g.at / g.presents : 0.0, g.presents ? g.atMin : 0.0, g.presents ? g.atMax : 0.0,
-                    Aim(1), g.presents, g.target / g.frames, DrawsEma);
+                    Aim(1), g.presents, g.presents ? g.actualDraw / g.presents : 0.0, g.presents ? g.totalDraws / g.presents : 0.0,
+                    g.presents ? g.targetDraw / g.presents : 0.0);
                 const auto& gaps = g.gaps;
                 if (gaps.samples)
                     Log("GPU generated to rendered Present: %.2f ms (%.2f..%.2f, %u measured, %u late), aimed at %.2f ms, absolute error %.2f ms (peak %.2f)",
@@ -502,12 +510,14 @@ namespace
         if (bGpuRecording)
         {
             auto& f = GpuFrames[GpuSlot];
+            // ReadGpuFrames polls the disjoint query and final timestamp
+            // first. Queue the optional frequency before both markers.
+            if (!f.discard && f.diagnostics && FAILED(f.frequency->Issue(D3DISSUE_END))) f.diagnostics = false;
             const bool last = f.discard || Checkpoint(device, DrawsThisFrame);
             const bool ended = SUCCEEDED(f.disjoint->Issue(D3DISSUE_END));
             bGpuRecording = false;
             if (!last || !ended) return SuspendGpuTiming();
             f.issued = !f.discard;
-            if (f.issued && f.diagnostics && FAILED(f.frequency->Issue(D3DISSUE_END))) f.diagnostics = false;
         }
         if (!ReadGpuFrames()) return SuspendGpuTiming();
 
@@ -859,6 +869,7 @@ namespace
                 else if (GeneratedAt.QuadPart)
                 {
                     f.hadPresent = SUCCEEDED(f.presented->Issue(D3DISSUE_END));
+                    f.presentedDraw = DrawsThisFrame;
                     f.latePresent = late;
                     if (f.hadGenerated) f.gapTargetMs = ScheduledGapMs();
                 }
