@@ -813,6 +813,23 @@ TEST(frame_pacing_uses_the_edges_of_a_long_draw_free_exchange)
     CHECK(!gap.CanSplitPair(0.2,0.5));
 }
 
+TEST(frame_pacing_does_not_force_the_real_frame_at_an_early_exchange_exit)
+{
+    RS::DrawFreeInterval early;
+    CHECK(early.Observe(0,5,50,100));
+    CHECK(early.CanSplitPair(0.2,0.5));
+    CHECK(!early.ReachesRenderedWindow(0.2,0.5));
+    RS::DrawFreeInterval aligned;
+    CHECK(aligned.Observe(0,15,65,100));
+    CHECK(aligned.CanSplitPair(0.2,0.5));
+    CHECK(aligned.ReachesRenderedWindow(0.2,0.5));
+    // The clipped draw predictor must not shorten the presentation window.
+    RS::DrawFreeInterval late;
+    CHECK(late.Observe(0,65,99,100));
+    CHECK(late.CanSplitPair(0.75,0.4));
+    CHECK(!late.ReachesRenderedWindow(0.75,0.4));
+}
+
 TEST(frame_pacing_keeps_the_requested_gap_when_the_rendered_draw_is_clipped)
 {
     RS::DrawFreeInterval gap;

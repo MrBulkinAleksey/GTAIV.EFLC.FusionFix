@@ -77,6 +77,14 @@ namespace RenderScene
             return delay > 0.0 && generated <= middle && middle <= generated + delay &&
                 end - begin >= delay * 0.8;
         }
+
+        // The near edge can be the last chance to show the generated
+        // image even when the far edge is too early for the real one.
+        // Leave the ordinary clock and draw checks active in that case.
+        bool ReachesRenderedWindow(double generated, double delay) const
+        {
+            return end >= generated + delay * 0.8;
+        }
     };
 
     // The latency slot for the rendered frame can take most of the gap

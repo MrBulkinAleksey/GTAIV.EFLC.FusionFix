@@ -1683,7 +1683,8 @@ export namespace FrameGeneration
         if (!bGpuRecording || f.discard || DeviceUnavailable()) return;
         f.evaluate = f.count;
         if (!Checkpoint(device, DrawsThisFrame)) return SuspendGpuTiming();
-        f.presentAfterEvaluate = split && Pending && !Pending.Generated() && GeneratedAt.QuadPart && !bRetryAtEnd;
+        f.presentAfterEvaluate = split && EvaluateInterval.ReachesRenderedWindow(fShowGeneratedAt, fDelay) &&
+            Pending && !Pending.Generated() && GeneratedAt.QuadPart && !bRetryAtEnd;
     }
 
     void AfterEvaluate(bool success)
