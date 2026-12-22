@@ -146,8 +146,10 @@ export IndirectPass PrepareIndirectLight(IDirect3DDevice9* device)
     return fuse ? IndirectPass::Fused : IndirectPass::Separate;
 }
 
-export void RenderIndirectLight(IDirect3DDevice9* pDevice, Layout::Pending& pending)
+export void RenderIndirectLight(ScreenLightingPass& lighting)
 {
+    auto* pDevice = lighting.device;
+    auto& pending = lighting.pending;
     auto& R = PostFxResources;
     auto& gi = R.giWork;
     IDirect3DTexture9* prevGI = FrameHistory::CanReproject(R.nGIResultFrame) ? R.GIResult : nullptr;
@@ -244,14 +246,7 @@ export void RenderIndirectLight(IDirect3DDevice9* pDevice, Layout::Pending& pend
     effect->SetFloat(h.fGIRespectAO, specular ? 1.0f : 0.0f);
     effect->SetFloat(h.fGIFeedback, feedback ? 1.0f - 1.0f / R.fGIIntensity : 0.0f);
 
-    ScreenSpacePass pass(pDevice, kSSRRenderStates);
-    if (!pass)
-    {
-        gi.historyFrame = 0;
-        return;
-    }
-
-    if (!DrawEffectPass(pDevice, effect, h.techSSGI, raw.surface, width, height, kProfGIMarch))
+    if (!lighting.Begin() || !DrawEffectPass(pDevice, effect, h.techSSGI, raw.surface, width, height, kProfGIMarch))
     {
         gi.historyFrame = 0;
         return;

@@ -10,6 +10,7 @@ module;
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <regex>
 #include <array>
@@ -199,6 +200,29 @@ namespace PostFxPass
 
         explicit operator bool() const { return ready; }
         IDirect3DBaseTexture9* OriginalTexture(DWORD slot) const { return samplers.textures[slot]; }
+    };
+
+    // Contact shadows and SSGI use the same fullscreen state and effect.
+    // Snapshot once, after reading the game's light constants, and restore
+    // before deferred lighting. Frames with no screen draws need no snapshot.
+    export class ScreenLightingPass
+    {
+        std::optional<ScreenSpacePass<std::size(kSSRRenderStates)>> state;
+
+    public:
+        IDirect3DDevice9* const device;
+        PostFxResource::LightingLayout::Pending pending;
+
+        explicit ScreenLightingPass(IDirect3DDevice9* device) : device(device) {}
+
+        bool Begin()
+        {
+            if (state) return true;
+            if (!device) return false;
+            if (state.emplace(device, kSSRRenderStates)) return true;
+            state.reset();
+            return false;
+        }
     };
 
     export void MatrixMultiply(D3DXMATRIX& out, const D3DXMATRIX& a, const D3DXMATRIX& b)

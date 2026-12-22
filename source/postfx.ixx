@@ -2017,6 +2017,26 @@ private:
         return result;
     }
 
+    static void RenderScreenLighting(IDirect3DDevice9* device)
+    {
+        const auto indirect = PrepareIndirectLight(device);
+        ScreenLightingPass lighting(device);
+        {
+            ProfilerScope contact(device, kProfContact);
+            RenderContactShadows(lighting, indirect == IndirectPass::Fused);
+        }
+        if (indirect != IndirectPass::Skip)
+        {
+            ProfilerScope gi(device, kProfGI);
+            RenderIndirectLight(lighting);
+        }
+        if (lighting.pending)
+        {
+            ProfilerScope contact(device, kProfContact);
+            FinishContactShadows(lighting);
+        }
+    }
+
     static inline SafetyHookInline RenderPedAndVehicleFakeShadowsInlineHook;
     static DWORD __cdecl RenderPedAndVehicleFakeShadows(DWORD a1)
     {
@@ -2043,24 +2063,7 @@ private:
         ProfilerMark(pDevice, kProfSSR, true);
         RenderScreenSpaceReflections();
         ProfilerMark(pDevice, kProfSSR, false);
-        const auto indirect = PrepareIndirectLight(pDevice);
-        ProfilerMark(pDevice, kProfContact, true);
-        PostFxResource::LightingLayout::Pending pending;
-        RenderContactShadows(indirect == IndirectPass::Fused, pending);
-        ProfilerMark(pDevice, kProfContact, false);
-        if (indirect != IndirectPass::Skip)
-        {
-            ProfilerMark(pDevice, kProfGI, true);
-            RenderIndirectLight(pDevice, pending);
-            ProfilerMark(pDevice, kProfGI, false);
-        }
-        if (pending)
-        {
-            // Complete contacts separately after a failed fused draw.
-            ProfilerMark(pDevice, kProfContact, true);
-            FinishContactShadows(pending);
-            ProfilerMark(pDevice, kProfContact, false);
-        }
+        RenderScreenLighting(pDevice);
         // deferred_lighting draws after this; BindSSRTexture bound last frame's results.
         if (pDevice)
         {

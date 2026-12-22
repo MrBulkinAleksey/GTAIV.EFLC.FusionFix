@@ -130,7 +130,7 @@ static void ContactPostChain(IDirect3DDevice9* pDevice, rage::grcViewport* vp, L
 }
 
 // Local light constants are needed even when DXR owns the sun shadows.
-export void RenderContactShadows(bool fuse, Layout::Pending& pending)
+export void RenderContactShadows(ScreenLightingPass& lighting, bool fuse)
 {
     auto& R = PostFxResources;
     R.bContactValid = false;
@@ -162,7 +162,7 @@ export void RenderContactShadows(bool fuse, Layout::Pending& pending)
         memcpy(R.LocalContactShadowConsts, consts, sizeof(consts));
     }
 
-    IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
+    auto* pDevice = lighting.device;
     auto& h = R.SSREffectHandles;
     ID3DXEffect* effect = R.SSREffect;
     if (!enabled || R.fContactShadowIntensity <= 0.0f || !effect || !h.techContactShadows)
@@ -239,8 +239,7 @@ export void RenderContactShadows(bool fuse, Layout::Pending& pending)
     effect->SetTexture(h.SpecularTex2D, grassMark ? R.mSpecularRT->mD3DTexture : nullptr);
     effect->SetFloat(h.fCSGrassGloss, grassMark ? 221.0f : 0.0f);
 
-    ScreenSpacePass pass(pDevice, kSSRRenderStates);
-    if (!pass) return;
+    if (!lighting.Begin()) return;
 
     const auto& target = work.targets[Layout::Raw];
     if (!DrawEffectPass(pDevice, effect, h.techContactShadows, target.surface, passWidth, passHeight, kProfContactMarch))
@@ -250,17 +249,18 @@ export void RenderContactShadows(bool fuse, Layout::Pending& pending)
     // or for FinishContactShadows when those do not run
     if (fuse && half && temporal && work.targets[Layout::Filter].surface && work.targets[Layout::Full].surface)
     {
-        pending = {Layout::Pending::Marched, accumWasValid};
+        lighting.pending = {Layout::Pending::Marched, accumWasValid};
         return;
     }
     ContactPostChain(pDevice, vp, {Layout::Pending::Separate, accumWasValid}, half);
 }
 
 // Complete the remaining contact stages after a failed GI or paired draw.
-export void FinishContactShadows(Layout::Pending pending)
+export void FinishContactShadows(ScreenLightingPass& lighting)
 {
     auto& R = PostFxResources;
-    IDirect3DDevice9* pDevice = rage::grcDevice::GetD3DDevice();
+    auto* pDevice = lighting.device;
+    const auto pending = lighting.pending;
     rage::grcViewport* vp = rage::GetCurrentViewport();
     ID3DXEffect* effect = R.SSREffect;
     if (!pending || !pDevice || !effect || !MatchesSceneGrid(vp)) return;
@@ -274,7 +274,6 @@ export void FinishContactShadows(Layout::Pending pending)
     if (pending.stage != Layout::Pending::Accumulated &&
         !SetTargetSize(effect, h, proj, float(grid.width), float(grid.height))) return;
 
-    ScreenSpacePass pass(pDevice, kSSRRenderStates);
-    if (!pass) return;
+    // A pending contact march already owns the fullscreen state.
     ContactPostChain(pDevice, vp, pending, true);
 }
