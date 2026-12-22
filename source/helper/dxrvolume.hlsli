@@ -83,7 +83,10 @@ void IntegrateFog(uint3 id : SV_DispatchThreadID)
 
 float4 FogAt(uint2 pixel, float distanceToEye)
 {
-    const float2 xy = clamp((float2(pixel) + 0.5) * float2(160,90) / float2(renderSize) - 0.5, 0.0, float2(159,89));
+    // IntegrateFog builds an unjittered view grid. Look up the same ray
+    // that supplied the receiver depth, including the raster origin.
+    const float2 uv = UnjitteredUV(float2(pixel) + 0.5);
+    const float2 xy = clamp(uv * float2(160,90) - 0.5, 0.0, float2(159,89));
     const uint slices = 32u - 4u * uint(round(4.0 * saturate(budgetPressure)));
     const float z = sqrt(saturate(distanceToEye / 96.0)) * float(slices);
     [branch]

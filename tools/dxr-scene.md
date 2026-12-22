@@ -582,6 +582,8 @@ Check overlapping headlights and a flashing emergency vehicle passing a coloured
 
 With a traffic light in mist, watch a red-to-green transition directly and in a reflection. The old colour should disappear even when both lamps have the same peak intensity. Move past another steady light to change its rank and check for flicker. Repeat near an illuminated sign after the last vehicle leaves.
 
+With temporal upscaling enabled, hold the camera still at a sharp sun shaft. Check that the beam stays aligned with its occluder across the jitter sequence and a render scale change. Compare the hardware and manual volume filters with bit 32768 of `RayTracingPerfDisable`.
+
 ## Comparing light, glass and water
 
 Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in `[DEBUG]` and reload with **Ctrl+Shift+F10**. Start at zero and add values to disable individual changes. A change discards history. Let the camera settle before comparing. Use 127 to disable the first seven additions. Use 262016 to disable the next eleven, or 262143 for both groups. Use 1835008 for the three scene and lighting changes below, or 2097151 for all three groups. Use 266338304 for the seven optimizations after `d3828603`, 1879048192 for their three visual extensions, or 2145386496 for both. The whole mask is 2147483647. Some variants share storage, dispatch geometry and compiled shader code. Use the actual `d3828603` package for a build comparison.
