@@ -45,17 +45,12 @@ float LightingDelta(int2 p, float3 rgb)
     return isfinite(delta) ? clamp(delta, -1.0, 4.0) : 0.0;
 }
 
-float LightingInverseDepth(float z)
-{
-    return z < 1.0 ? (1.0-z)*inverseDepth.x + inverseDepth.y : 0.0;
-}
-
 float2 StoreShadowLighting(int2 p, float z)
 {
-    // Sky has no valid reciprocal depth, even as a future history tap.
-    float2 now = 0.0;
-    [branch] if (z < 1.0)
-        now = float2(LightingDelta(p,max(litScene[p].rgb,0.0)),LightingInverseDepth(z));
+    // Only surfaces can contribute to a shadow match, even in a later frame.
+    float2 now = float2(0.0, LightingInverseDepth(z,inverseDepth.x,inverseDepth.y));
+    [branch] if (now.y > 0.0)
+        now.x = LightingDelta(p,max(litScene[p].rgb,0.0));
     currentLighting[p] = now;
     return now;
 }
@@ -206,11 +201,11 @@ void PrepareInputs(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         // Compare the signed lighting contribution on the same receiver.
         // Reciprocal metres keep half precision independent of clip planes.
         const float light = LightingDelta(p,rgb);
-        const float invZ = LightingInverseDepth(z);
+        const float invZ = LightingInverseDepth(z,inverseDepth.x,inverseDepth.y);
         currentLighting[p] = float2(light,invZ);
         const float2 old = float2(LightingHistoryPixel(previousPx.x, previousScale.x, previousRasterOffset.x),
                                   LightingHistoryPixel(previousPx.y, previousScale.y, previousRasterOffset.y));
-        [branch] if ((features & InputLightingHistory) && receiverInside && reactive < LightingMaskLimit &&
+        [branch] if ((features & InputLightingHistory) && invZ >= 0.0 && receiverInside && reactive < LightingMaskLimit &&
             InsideRaster(old.x, old.y, previousSize.x, previousSize.y))
         {
             const float2 prior = previousLighting[int2(old)];
@@ -278,7 +273,7 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
 #ifdef STORE_SHADOW_INPUTS
     // Reject a silhouette before reading both HDR colour buffers. This
     // pass cannot read the neighbour's in-flight lighting UAV.
-    const float neighbourDepth = LightingInverseDepth(depth[tap]);
+    const float neighbourDepth = LightingInverseDepth(depth[tap],inverseDepth.x,inverseDepth.y);
     [branch] if (!(abs(neighbourDepth - now.y) <= limit)) return mv;
     [branch] if (features & InputTransparency)
         if (InputAlpha(p) >= 0.1) return mv;

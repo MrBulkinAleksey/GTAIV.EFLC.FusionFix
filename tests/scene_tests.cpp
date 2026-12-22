@@ -2884,6 +2884,26 @@ TEST(shadow_projection_reuses_the_rotation_ray_for_inverse_depth)
     }
 }
 
+TEST(upscale_lighting_separates_reserved_depth_from_sky_and_surfaces)
+{
+    using namespace UpscaleInput;
+    constexpr float limit = 0.01f;
+    const float sky = LightingInverseDepth(1.f,7.5f,0.5f);
+    CHECK(sky == 0.f);
+    CHECK(LightingInverseDepth(0.5f,7.5f,0.5f) == 4.25f);
+    CHECK(LightingInverseDepth(0.999999f,7.5f,0.5f) > 0.5f);
+    for (float z : {-1.f,0.f,1.01f,std::numeric_limits<float>::infinity(),std::numeric_limits<float>::quiet_NaN()})
+    {
+        const float invalid = LightingInverseDepth(z,7.5f,0.5f);
+        CHECK(invalid < 0.f);
+        for (float other : {invalid,sky,8.f})
+        {
+            CHECK(LightingDepthError(invalid,other,1.f,0.f,0.f,limit) >= 2.f*limit);
+            CHECK(LightingDepthError(other,invalid,1.f,0.f,0.f,limit) >= 2.f*limit);
+        }
+    }
+}
+
 TEST(upscale_lighting_distinguishes_object_motion_sky_and_invalid_projection)
 {
     using UpscaleInput::LightingDepthError;

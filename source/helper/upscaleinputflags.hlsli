@@ -50,6 +50,14 @@ INPUT_SHARED float LightingHistoryPixel(float position, float previousScale, flo
     return position * previousScale + previousOffset;
 }
 
+// Standard depth reserves zero. Keep invalid samples distinct from sky
+// in the signed half-float history, including when both frames are invalid.
+INPUT_SHARED float LightingInverseDepth(float z, float inverseRange, float inverseFar)
+{
+    if (!(z > 0.f && z <= 1.f)) return -1.f;
+    return z == 1.f ? 0.f : (1.f - z) * inverseRange + inverseFar;
+}
+
 // Compare reciprocal depths in the current camera. Multiplying the
 // previous sample by the clip W ratio avoids a per-pixel division.
 // Zero denotes sky. A mismatched sky or behind-eye sample has no history.
