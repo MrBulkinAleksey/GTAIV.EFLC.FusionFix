@@ -50,6 +50,7 @@ namespace RenderScene::DX12
         bool HasStorefronts() const { return Ready() && scene->HasStorefronts(); }
         const FrameData* Frame() const { return scene ? scene->Frame() : nullptr; }
         void InvalidateHistory() { pass.InvalidateHistory(); }
+        void DiscardRecording(UINT slot) { pass.DiscardRecording(slot); }
         void TrimTargets(UINT width, UINT height, bool reflections) { pass.TrimTargets(width, height, reflections); }
         // Drain in-flight work first. RT-only changes keep temporal SDK
         // contexts alive, including a frame prepared for presentation.

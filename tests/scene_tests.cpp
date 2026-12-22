@@ -876,6 +876,27 @@ TEST(gpu_stage_queries_preserve_sparse_intervals_and_ignore_stale_tail)
     CHECK(sums[0] == 1.5 && sums[1] == 0 && sums[2] == 0 && sums[3] == 2.0);
 }
 
+TEST(async_gpu_timings_use_their_own_clock_and_active_sample_counts)
+{
+    RS::GpuStageAverages<2> window{};
+    RS::GpuStageQueries<2> queries{};
+    queries.Append(0);
+    queries.Append(1);
+    constexpr uint64_t both[] = {1000, 1002, 1010};
+    window.Record(queries,both,4.0);
+    constexpr uint64_t invalid[] = {1000, 1005, 1003};
+    window.Record(queries,invalid,4.0);
+    queries.count = 0;
+    queries.Append(1);
+    constexpr uint64_t fog[] = {9, 15};
+    window.Record(queries,fog,0.0);
+    window.Record(queries,fog,2.0);
+    CHECK(window.samples[0] == 1 && window.Mean(0) == 0.5);
+    CHECK(window.samples[1] == 2 && window.Mean(1) == 2.5);
+    window = {};
+    CHECK(window.samples[1] == 0 && window.Mean(1) == 0.0);
+}
+
 TEST(frame_pacing_matches_linear_interpolation_with_sparse_queries)
 {
     constexpr size_t count = 128;

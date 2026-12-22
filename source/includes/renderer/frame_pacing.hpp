@@ -391,6 +391,23 @@ namespace RenderScene
         }
     };
 
+    // A second queue may have a different clock and run only a subset
+    // of the stages. Keep its samples separate from the frame budget.
+    template<size_t Stages>
+    struct GpuStageAverages
+    {
+        double sums[Stages]{};
+        uint32_t samples[Stages]{};
+
+        void Record(const GpuStageQueries<Stages>& queries, const uint64_t* ticks, double ticksPerMs)
+        {
+            if (!(ticksPerMs > 0.0) || !queries.Accumulate(ticks, 1.0 / ticksPerMs, sums)) return;
+            for (uint32_t i = 0; i < queries.count; ++i) ++samples[queries.stages[i]];
+        }
+
+        double Mean(size_t stage) const { return samples[stage] ? sums[stage] / samples[stage] : 0.0; }
+    };
+
     // A moving budget belongs to the submitted frame, even when it
     // changes before the GPU readback completes.
     struct GpuBudgetWindow

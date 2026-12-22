@@ -563,6 +563,7 @@ namespace
                 Log("No compute queue: the frame generation runs on the direct queue");
                 compute = {};
             }
+            fog.ticksPerMs = compute.ticksPerMs;
 
             if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&localFence))) ||
                 FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&generatedFence))))
@@ -2743,6 +2744,7 @@ namespace
             const bool stageInputs = environment && device.compute.queue && !device.fog.failed &&
                 (rtFrame->Flags & F::Probes) && !(rtFrame->Fx.DisabledOptimizations & RenderScene::PerfDisable::AsyncFog);
             auto cmd = device.BeginFrame(Device::Work::Evaluate,shared.TimingFrameId,false,stageInputs);
+            const UINT evaluateSlot = device.direct.frame;
             device.Stamp(cmd);
             shared.Progress = Protocol::EvaluateStage::Lighting;
             const auto reflectionsStart = GetTickCount64();
@@ -2796,7 +2798,7 @@ namespace
                 };
                 transition(true);
                 if (device.stagedInputs) cmd = device.OpenFrameList();
-                rendered = renderer.Render(cmd,device.direct.frame,targets,Log,
+                rendered = renderer.Render(cmd,evaluateSlot,targets,Log,
                     screen,device.compute.queue ? &device.fog : nullptr,&screenSubmission);
                 frame.litColor = rendered.color;
                 if (frame.litColor)
@@ -2862,7 +2864,6 @@ namespace
             bool copyScene = native && !frame.litColor && !sideOutputs;
             if (!evaluated)
             {
-                renderer.InvalidateHistory();
                 device.DiscardFrame(cmd, "discard evaluate");
                 cmd = nullptr;
                 frame.litColor = nullptr;
@@ -2907,6 +2908,8 @@ namespace
             // An SDK fallback can submit a fresh list without any of the
             // recorded DXR work. Only the original list owns screen effects.
             if (evaluated) screenSubmission.Publish();
+            else if (dxrFrame) renderer.DiscardRecording(evaluateSlot);
+            else renderer.InvalidateHistory();
             // A cleared reflection while PSOs compile is a successful upscale,
             // but the first actual dispatch still needs the startup watchdog.
             // During this handshake the game has not queued its output wait.

@@ -185,6 +185,17 @@ namespace DxrReflections
             previousGlass = false;
         }
 
+        // The SDK can reject the command list after DXR recorded its
+        // clears and resolves. The slot still contains older GPU data.
+        void DiscardRecording(UINT index)
+        {
+            InvalidateHistory();
+            cacheCleared = false;
+            if (index >= FrameSlots) return;
+            timingQueries[index].count = volumeQueries[index].count = 0;
+            counterReady[index] = lensReady[index] = waterProbeReady[index] = false;
+        }
+
         // Configure has drained both queues. Free obsolete targets before
         // allocating the next shared textures, without discarding pipelines.
         void TrimTargets(UINT width, UINT height, bool reflections)
@@ -1295,15 +1306,35 @@ namespace DxrReflections
                     UavBarrier(target, froxels.Get());
                     if (fog.cache) UavBarrier(target, fogCells.Get());
                 };
+                auto& volume = volumeQueries[slot];
+                volume.count = 0;
                 auto startAsync = [&](auto prepareVolume)
                 {
                     if (!asyncFog || profile || (disabled & Protocol::PerfDisable::AsyncFog) ||
                         !asyncFog->Prepare(device, slot)) return false;
                     auto* target = asyncFog->integrate.Get();
                     bind(target);
+                    // Sample across the rotating update phases. Resolve on
+                    // the owning queue before the existing completion signal.
+                    const bool measure = queryHeap && asyncFog->ticksPerMs > 0.0 && cb.frame % 13u == 0;
+                    const UINT base = VolumeQueryBase(slot);
+                    const auto stamp = [&](UINT index)
+                    {
+                        target->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + index);
+                    };
+                    if (measure) stamp(0);
                     prepareVolume(target);
+                    if (measure && (cb.flags & F::Probes)) stamp(volume.Append(0));
                     integrate(target);
+                    if (measure)
+                    {
+                        if (cb.flags & F::Fog) stamp(volume.Append(1));
+                        target->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base, volume.count + 1,
+                            queryReadback.Get(), uint64_t(base) * sizeof(uint64_t));
+                        volumeTicksPerMs[slot] = asyncFog->ticksPerMs;
+                    }
                     if (SUCCEEDED(target->Close())) return true;
+                    volume.count = 0;
                     asyncFog->tail->Close();
                     asyncFog->failed = true;
                     return false;
@@ -1576,6 +1607,7 @@ namespace DxrReflections
         DxrScene::TextureDescriptorVersions uploadedBindless[FrameSlots];
         bool bindlessInitialized[FrameSlots]{};
         static constexpr UINT TimestampsPerFrame = 18;
+        static constexpr UINT VolumeQueryBase(UINT index) { return TimestampsPerFrame * FrameSlots + 3u * index; }
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
         static constexpr UINT64 RippleOffset = NeeOffset + sizeof(NeeCache::Data);
         static constexpr UINT64 OptionsOffset = RippleOffset + sizeof(Ripples::Data);
@@ -1740,6 +1772,9 @@ namespace DxrReflections
         uint32_t budgetGeneration[FrameSlots]{};
         UINT widthAtSubmit[FrameSlots]{}, heightAtSubmit[FrameSlots]{};
         RenderScene::GpuStageQueries<TimestampsPerFrame - 1> timingQueries[FrameSlots]{};
+        RenderScene::GpuStageQueries<2> volumeQueries[FrameSlots]{};
+        double volumeTicksPerMs[FrameSlots]{};
+        RenderScene::GpuStageAverages<2> volumeTimes{};
         UINT asyncAtSubmit[FrameSlots]{};
         UINT minWidth = 0, minHeight = 0, maxWidth = 0, maxHeight = 0;
         uint32_t asyncProbes = 0, asyncVolumes = 0;
@@ -2106,6 +2141,7 @@ namespace DxrReflections
             // Forget unconsumed results as well as partial windows. A
             // performance mask can change with older slots still in flight.
             for (auto& queries : timingQueries) queries.count = 0;
+            for (auto& queries : volumeQueries) queries.count = 0;
             std::fill_n(counterReady, FrameSlots, false);
             std::fill_n(lensReady, FrameSlots, false);
             std::fill_n(waterProbeReady, FrameSlots, false);
@@ -2243,7 +2279,10 @@ namespace DxrReflections
                 minWidth = maxWidth = widthAtSubmit[slot];
                 minHeight = maxHeight = heightAtSubmit[slot];
                 asyncProbes = asyncVolumes = 0;
+                volumeTimes = {};
             }
+            if (volumeQueries[slot].count && asyncAtSubmit[slot])
+                volumeTimes.Record(volumeQueries[slot], mappedTicks + VolumeQueryBase(slot), volumeTicksPerMs[slot]);
             minWidth = (std::min)(minWidth, widthAtSubmit[slot]);
             minHeight = (std::min)(minHeight, heightAtSubmit[slot]);
             maxWidth = (std::max)(maxWidth, widthAtSubmit[slot]);
@@ -2290,6 +2329,9 @@ namespace DxrReflections
                 const double median = (gpuMs[(timingSamples - 1) / 2] + gpuMs[timingSamples / 2]) * 0.5;
                 log("DXR GPU window: median %.2f ms, width %u-%u, height %u-%u, async probes %u frames, async fog %u frames",
                     median, minWidth, maxWidth, minHeight, maxHeight, asyncProbes, asyncVolumes);
+                if (volumeTimes.samples[0] || volumeTimes.samples[1])
+                    log("DXR compute GPU avg ms: probes %.3f (%u samples), fog %.3f (%u samples)",
+                        volumeTimes.Mean(0), volumeTimes.samples[0], volumeTimes.Mean(1), volumeTimes.samples[1]);
                 log("DXR GPU p95 %.2f ms p99 %.2f ms, target %.2f ms, pressure %.3f",
                     percentile(95), percentile(99), pressure.targetMs, pressure.value);
                 if (budgetWindow.samples)
@@ -2440,7 +2482,7 @@ namespace DxrReflections
             {
                 D3D12_QUERY_HEAP_DESC qhDesc{};
                 qhDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-                qhDesc.Count = TimestampsPerFrame * FrameSlots;
+                qhDesc.Count = VolumeQueryBase(FrameSlots);
                 if (SUCCEEDED(device->CreateQueryHeap(&qhDesc, IID_PPV_ARGS(&queryHeap))))
                 {
                     const D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
