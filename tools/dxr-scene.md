@@ -831,7 +831,9 @@ If the process exits with code 3 while creating `TraceSorted`, `Trace` or `Direc
 
 ### Scene reset and RT toggles
 
-Switch the diagnostic view, edit a light on a stationary camera and trigger a building swap. If the scene publisher revokes history, the current upscaler and frame generation preparation should restart together. Local TAA must drop its old colour too. These changes do not require a scene drain. Streaming a texture that clears only the radiance cache should preserve temporal history.
+Switch the diagnostic view, edit a light on a stationary camera and trigger a building swap. If the scene publisher revokes history, the current upscaler and frame generation preparation should restart together. Local TAA must drop its old colour too. These changes do not require a scene drain.
+
+Stream a replacement texture with both `ResetCache` and `HistoryValid` set. Check that the radiance table clears while unaffected probes keep their indirect light. Light clusters can retain compatible masks and recheck triangle hints. The packed radiance timestamp wrapping should clear only the radiance table.
 
 Load a second world after driving through a dense area. Compare `DXR scene reset` with the matching `Slow Evaluate` frame. A reset with `deferred 1` transfers old geometry and textures to a background job after the queues drain. `DXR scene background release` reports its separate duration. Geometry and texture times in the reset line then measure only work left on the frame thread. With asynchronous builds enabled, `retained spares` counts the additional command allocators and fixed upload pairs kept after the scene fence drains. Variable-size uploads and descriptor revisions expire. Check the first three packets after a reset with both full and compact TLAS lists. Disabling asynchronous builds should release the spares.
 

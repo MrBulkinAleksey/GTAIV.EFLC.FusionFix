@@ -2869,8 +2869,11 @@ TEST(dynamic_resolution_preserves_fixed_volume_history_and_reseeds_pixel_history
     }
     for (bool sameRaster : {false,true})
     {
+        const auto streaming = PlanLightingHistory(flags | F::ResetCache,true,sameRaster,0u);
+        CHECK(streaming.fixedGrids && streaming.pixels == sameRaster);
         for (auto reset : {PlanLightingHistory(flags,false,sameRaster,0u),
                            PlanLightingHistory(flags & ~F::HistoryValid,true,sameRaster,0u),
+                           PlanLightingHistory((flags & ~F::HistoryValid) | F::ResetCache,true,sameRaster,0u),
                            PlanLightingHistory(flags,true,sameRaster,F::Fog | F::ScreenAO),
                            PlanLightingHistory(flags,true,sameRaster,F::Probes)})
             CHECK(!reset.fixedGrids && !reset.pixels);

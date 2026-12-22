@@ -547,9 +547,9 @@ namespace DxrReflections
                 // previous view, including the alternating storefront samples.
                 if (sceneChanged || frame->Fx.Debug != lastDebugView)
                     hasHistory = false;
-                const bool resetCache = sceneChanged || !cacheCleared ||
-                    lastFrame / RadiancePeriod != frame->FrameIndex / RadiancePeriod || (frame->Flags & Protocol::ReflectionFlags::ResetCache) != 0;
-                if (resetCache)
+                const bool resetCache = sceneChanged || !cacheCleared || (frame->Flags & Protocol::ReflectionFlags::ResetCache);
+                // Only the radiance table uses the wrapping frame stamp.
+                if (resetCache || lastFrame / RadiancePeriod != frame->FrameIndex / RadiancePeriod)
                 {
                     const UINT zeros[4] = { 0, 0, 0, 0 };
                     const auto gpuHandle = GpuHandle(RadianceCacheSlot); // u6 = radianceCache
@@ -1063,7 +1063,9 @@ namespace DxrReflections
                 const bool trackLights = useReservoirs || fog.cache;
                 if (!trackLights || (!fog.previousSlices && !(cb.flags & F::HistoryValid))) lightHistory.Reset();
                 if (trackLights) lightHistory.Prepare(cb.lights, cb.lightCount, cb.previousToCurrent);
-                cb.probeHistory = lighting && probeReady && (cb.flags & F::Probes) && reuseHistory.fixedGrids && !resetCache;
+                // A texture refresh can flush radiance while leaving history valid.
+                // ProbeTag rejects affected cells in both the readers and the update.
+                cb.probeHistory = lighting && probeReady && (cb.flags & F::Probes) && reuseHistory.fixedGrids;
                 auto* frameBytes=static_cast<uint8_t*>(mappedConstants)+slot*ConstantStride;
                 std::memcpy(frameBytes,&cb,sizeof(cb));
                 const bool fullNeeUpload = (disabled & Protocol::PerfDisable::NeeUploads) != 0;
@@ -1204,7 +1206,7 @@ namespace DxrReflections
                             if (!lightGrid) lightGrid = MakeBuffer(32 * 32 * 8 * (2 * 11 + 4) * sizeof(uint32_t));
                             // State 1 clears the two hint words. State 2 keeps only
                             // triangle candidates, never a previous visibility result.
-                            const bool retain = gridReady && !resetCache && reuseHistory.fixedGrids &&
+                            const bool retain = gridReady && reuseHistory.fixedGrids &&
                                 !(disabled & Protocol::PerfDisable::Blockers) &&
                                 gridAnchor[0] == cb.gridOrigin[0] && gridAnchor[1] == cb.gridOrigin[1] &&
                                 std::abs(gridAnchor[2] - cb.eyePosition[2]) < 4.f;
