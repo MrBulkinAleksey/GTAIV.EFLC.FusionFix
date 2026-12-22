@@ -226,6 +226,13 @@ DXR_SHARED float ReceiverProbeGain(bool diffuse, float screenWeight)
 DXR_SHARED DXR_UINT ProbeColumn(DXR_UINT x) { return (x & 15u) * 9u; }
 DXR_SHARED DXR_UINT ProbeRow(DXR_UINT y, DXR_UINT z) { return (y & 15u) + (z & 7u) * 16u; }
 
+DXR_SHARED DXR_UINT ProbeTagX(DXR_UINT x) { return Hash(x); }
+DXR_SHARED DXR_UINT ProbeTagY(DXR_UINT y) { return Hash(y * 31u); }
+DXR_SHARED DXR_UINT ProbeTagKey(DXR_UINT salt, DXR_UINT columnKey, DXR_UINT z)
+{
+    return Hash(salt ^ columnKey ^ z) & 2047u;
+}
+
 // In front of the mean blocker distance the variance bound is one,
 // independently of the second moment stored in a separate texel.
 DXR_SHARED float ProbeDepthExcess(float distanceToProbe, float mean)

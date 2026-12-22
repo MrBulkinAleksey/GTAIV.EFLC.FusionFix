@@ -868,14 +868,19 @@ uint2 ProbeAddress(int3 cell)
     return uint2(ProbeColumn(p.x), ProbeRow(p.y,p.z));
 }
 
-float4 ProbeTag(int3 cell)
+float4 ProbeTag(int3 cell, uint columnKey)
 {
     int2 tile = int2(floor((float2(cell.xy)*ProbeSpacing-gridOrigin.xy-ProbeGeometryInset)/ProbeGeometryStep));
     uint i = uint(clamp(tile.y,0,15)*16 + clamp(tile.x,0,15));
     uint salt = probeGeometry[i>>2u][i&3u];
     // All four integers are exactly representable even far from the origin.
-    uint key = Hash(salt ^ Hash(asuint(cell.x)) ^ Hash(asuint(cell.y)*31u) ^ asuint(cell.z));
-    return float4(float3(uint3(cell)&2047u),float(key&2047u));
+    uint key = ProbeTagKey(salt,columnKey,asuint(cell.z));
+    return float4(float3(uint3(cell)&2047u),float(key));
+}
+
+float4 ProbeTag(int3 cell)
+{
+    return ProbeTag(cell,ProbeTagX(asuint(cell.x)) ^ ProbeTagY(asuint(cell.y)));
 }
 
 uint ProbeFace(float3 delta)

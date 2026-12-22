@@ -4802,6 +4802,25 @@ TEST(compact_probe_atlas_preserves_wrapping_and_ray_sequence)
             }
 }
 
+TEST(probe_corner_tags_match_single_cell_reads_across_zero_and_wrapped_columns)
+{
+    using namespace DxrReflections;
+    for (int low : {-2049,-17,-1,0,15,2047})
+    {
+        const unsigned x = unsigned(low), y = unsigned(-low-2);
+        const unsigned xKeys[] = {ProbeTagX(x),ProbeTagX(x+1u)};
+        const unsigned yKeys[] = {ProbeTagY(y),ProbeTagY(y+1u)};
+        for (unsigned k = 0; k < 8; ++k)
+        {
+            const unsigned i = k & 1u, j = (k>>1u) & 1u, z = x + (k>>2u);
+            const auto key = xKeys[i] ^ yKeys[j];
+            const unsigned salt = 0x713fe5a9u + i + 2u*j;
+            const unsigned expected = Hash(salt ^ Hash(x+i) ^ Hash((y+j)*31u) ^ z) & 2047u;
+            CHECK(ProbeTagKey(salt,key,z) == expected);
+        }
+    }
+}
+
 TEST(probe_fade_follows_the_completed_atlas_continuously_across_grid_scrolls)
 {
     using namespace DxrReflections;

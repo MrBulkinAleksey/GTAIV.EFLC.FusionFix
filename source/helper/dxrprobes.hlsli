@@ -139,6 +139,10 @@ float3 ProbeLight(float3 position, float3 normal)
     if (fade <= 0.0) return 0.0;
     const int3 low = int3(floor(coord));
     const float3 fraction = frac(coord);
+    // Both Z layers share the same four columns. Hash each axis endpoint
+    // once while retaining the original corner order and facing rejection.
+    const uint2 xKeys = uint2(ProbeTagX(asuint(low.x)),ProbeTagX(asuint(low.x)+1u));
+    const uint2 yKeys = uint2(ProbeTagY(asuint(low.y)),ProbeTagY(asuint(low.y)+1u));
     float3 sum = 0.0;
     float weights = 0.0;
     [loop]
@@ -155,7 +159,8 @@ float3 ProbeLight(float3 position, float3 normal)
         // Reject only exact zero weights before fetching the directional lobes.
         const float facing = probeWeight * saturate(0.35 + dot(dir,normal));
         [branch] if (facing == 0.0) continue;
-        if (any(probeAtlas[base] != ProbeTag(cell))) continue;
+        const uint columnKey = (corner.x ? xKeys.y : xKeys.x) ^ (corner.y ? yKeys.y : yKeys.x);
+        if (any(probeAtlas[base] != ProbeTag(cell,columnKey))) continue;
         float visibility = ProbeVisibility(base,ProbeFace(dir),dist);
         const float w = facing * visibility;
         [branch] if (w == 0.0) continue;
