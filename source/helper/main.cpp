@@ -301,6 +301,8 @@ namespace
             {
                 uint64_t id{};
                 bool beforeWait = false, reset = false, splitInputs = false;
+                const char* shadowPass = nullptr;
+                bool sunPresent = false, shadowEligible = false, partialMotion = false;
             };
             std::array<Trace,Frames> trace{};
             std::array<ComPtr<ID3D12GraphicsCommandList>,Frames> markers;
@@ -341,7 +343,7 @@ namespace
         // GPU time of the helper's own work, a few timestamps a command list, read back once its allocator is reused
         // and logged every 300 frames: what the upscaler and the frame generation cost without the copies and the
         // waits on the game's side
-        // Tracing can split DXR from input refinement. Reserve two more
+        // Tracing can split input refinement and shadow motion. Reserve two more
         // slots for the command list end and the pre-fence timestamp.
         static constexpr uint32_t MaxStages = RenderScene::EvaluateStages::MaxStamps;
         static constexpr uint32_t WaitMarker = MaxStages + 1;
@@ -454,7 +456,7 @@ namespace
                 return;
             const auto* t = queryData + r.stampBase + slot * StampsPerFrame;
             const auto& trace = r.trace[slot];
-            const auto stages = RenderScene::EvaluateStages::Decode(count,trace.splitInputs);
+            const auto stages = RenderScene::EvaluateStages::Decode(count,trace.splitInputs,trace.shadowPass != nullptr);
             if (work == Work::Evaluate && !stages.inputsReady) return;
             if (!RenderScene::OrderedGpuTimestamps(t, count + (trace.id ? 1u : 0u))) return;
             auto ms = [&](uint32_t from, uint32_t to) { return static_cast<double>(t[to] - t[from]) / r.ticksPerMs; };
@@ -473,11 +475,16 @@ namespace
                         trace.id, slot, unsigned(&r == &compute), unsigned(trace.reset), t[0], t[count], waitTick, waitSpan,
                         ms(0,1), ms(1,count), gpu, qpc, b-a, r.ticksPerMs);
                 else if (work == Work::Evaluate)
-                    Log("DX12 gpu_id=%llu slot=%u start_tick=%llu end_tick=%llu wait_tick=%llu wait_span_ms=%.6f inputs_ms=%.6f upscale_ms=%.6f prepare_ms=%.6f evaluate_ms=%.6f gpu_ref=%llu qpc_ref=%llu calibration_ticks=%lld ticks_ms=%.6f scene_ms=%.6f refine_ms=%.6f tail_ms=%.6f",
+                    Log("DX12 gpu_id=%llu slot=%u start_tick=%llu end_tick=%llu wait_tick=%llu wait_span_ms=%.6f inputs_ms=%.6f upscale_ms=%.6f prepare_ms=%.6f evaluate_ms=%.6f gpu_ref=%llu qpc_ref=%llu calibration_ticks=%lld ticks_ms=%.6f scene_ms=%.6f refine_ms=%.6f tail_ms=%.6f"
+                        " shadow_pass=%s shadow_ms=%.6f sdk_prepare_ms=%.6f sun_present=%u shadow_eligible=%u partial_motion=%u",
                         trace.id, slot, t[0], t[count], waitTick, waitSpan,
                         ms(0,stages.inputsReady), ms(stages.inputsReady,stages.upscaled),
                         stages.prepared ? ms(stages.upscaled,count-1) : -1., ms(0,count), gpu, qpc, b-a, r.ticksPerMs,
-                        ms(0,1), trace.splitInputs ? ms(1,stages.inputsReady) : -1., ms(count-1,count));
+                        ms(0,1), trace.splitInputs ? ms(1,stages.inputsReady) : -1., ms(count-1,count),
+                        trace.shadowPass ? trace.shadowPass : "none",
+                        trace.shadowPass ? ms(stages.upscaled,stages.prepareStart) : -1.,
+                        stages.prepared ? ms(stages.prepareStart,count-1) : -1.,
+                        unsigned(trace.sunPresent), unsigned(trace.shadowEligible), unsigned(trace.partialMotion));
             }
             if (work == Work::Evaluate)
             {
@@ -2772,7 +2779,19 @@ namespace
                 generationStats.prepareGaps += preparation.frameId != 0 &&
                     !RenderScene::ConsecutiveFrames(preparation.frameId, frame.frameId);
                 preparation.Begin(frame.frameId, frame.reset || shared.GenerateReset != 0 || PairExpired(pairStart));
-                inputs.RefineShadowMotion(device, cmd, frame, dxrFrame ? rtFrame : nullptr, preparation.reset);
+                const bool refined = inputs.RefineShadowMotion(device, cmd, frame, dxrFrame ? rtFrame : nullptr, preparation.reset);
+                auto& trace = device.current->trace[device.current->frame];
+                if (trace.id)
+                {
+                    trace.sunPresent = frame.sunShadow.present;
+                    trace.shadowEligible = frame.sunShadow.moving;
+                    trace.partialMotion = frame.partialMotion;
+                    if (refined)
+                    {
+                        trace.shadowPass = enhance ? "shared" : frame.motion ? "dedicated" : "seed";
+                        device.Stamp(cmd);
+                    }
+                }
                 preparation.ready = fsr.PrepareFrame(cmd, device, frame.ForGeneration(device, shared, preparation.reset));
                 device.Stamp(cmd);
                 ++generationStats.prepares;

@@ -350,19 +350,21 @@ namespace RenderScene
     };
 
     // Evaluate timestamps end after upscale or optional generation Prepare.
-    // The diagnostic end marker is outside this count. Four stamps can
-    // mean either a split input pass or an unsplit pass with Prepare.
+    // The diagnostic end marker is outside this count. The two optional
+    // markers split input refinement and shadow motion independently.
     struct EvaluateStages
     {
-        static constexpr uint32_t MaxStamps = 5;
-        uint32_t inputsReady = 0, upscaled = 0;
+        static constexpr uint32_t MaxStamps = 6;
+        uint32_t inputsReady = 0, upscaled = 0, prepareStart = 0;
         bool prepared = false;
 
-        static constexpr EvaluateStages Decode(uint32_t count, bool splitInputs)
+        static constexpr EvaluateStages Decode(uint32_t count, bool splitInputs, bool splitShadow = false)
         {
             const uint32_t ready = splitInputs ? 2u : 1u;
-            if (count != ready + 2 && count != ready + 3) return {};
-            return {ready,ready + 1,count == ready + 3};
+            const uint32_t prepare = ready + 1 + uint32_t(splitShadow);
+            const bool prepared = count == prepare + 2;
+            if (!prepared && (splitShadow || count != ready + 2)) return {};
+            return {ready,ready + 1,prepare,prepared};
         }
     };
 

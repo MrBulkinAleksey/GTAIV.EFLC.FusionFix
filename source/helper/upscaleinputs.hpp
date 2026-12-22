@@ -288,7 +288,7 @@ public:
 
     void DiscardHistory() { lastFrame = 0; }
 
-    void Dispatch(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame, ID3D12Resource* reflected,
+    bool Dispatch(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame, ID3D12Resource* reflected,
         bool spatial, const RenderScene::FrameData* view = nullptr, bool generating = false)
     {
         using T = Protocol::Texture;
@@ -319,7 +319,7 @@ public:
             if (shadowOnly)
             {
                 DiscardHistory();
-                return;
+                return false;
             }
         }
         // The motion window also applies to DLSS and motion-only FSR.
@@ -400,6 +400,7 @@ public:
             frame.composition = composition.Get();
             RenderScene::DX12::TransitionCompute(cmd, true, current, frame.motion, frame.mask, frame.composition);
         }
+        return true;
     }
 
     void SkipShadowMotion()
@@ -411,26 +412,27 @@ public:
         RetireLighting();
     }
 
-    void RefineShadowMotion(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame,
+    // True for any recorded dispatch, including a history-only seed.
+    bool RefineShadowMotion(Device& d, ID3D12GraphicsCommandList* cmd, FrameParams& frame,
         const RenderScene::FrameData* view, bool reset)
     {
-        if (!shadowMotion) return;
+        if (!shadowMotion) return false;
         if (!prepare)
         {
             if (!frame.litColor || !view || !frame.sunShadow.moving)
             {
                 SkipShadowMotion();
-                return;
+                return false;
             }
             if (reset) DiscardHistory();
-            Dispatch(d, cmd, frame, nullptr, false, view);
-            return;
+            return Dispatch(d, cmd, frame, nullptr, false, view);
         }
-        if (reset || !frame.motion || !shadowInputs.width) return;
+        if (reset || !frame.motion || !shadowInputs.width) return false;
         auto* current = lighting[frame.frameId & 1].Get();
         RenderScene::DX12::TransitionCompute(cmd, false, current, frame.motion);
         Run(cmd, d.direct.frame, shadowMotion.Get(), shadowInputs, frame.width, frame.height);
         RenderScene::DX12::TransitionCompute(cmd, true, current, frame.motion);
+        return true;
     }
 
 private:

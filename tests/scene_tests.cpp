@@ -677,8 +677,20 @@ TEST(evaluate_timestamps_keep_input_refinement_separate_from_sdk_prepare)
             CHECK(count <= EvaluateStages::MaxStamps);
             CHECK(stages.inputsReady == (split ? 2u : 1u));
             CHECK(stages.upscaled == stages.inputsReady + 1u);
+            CHECK(stages.prepareStart == stages.upscaled);
             CHECK(stages.prepared == prepare);
             CHECK(stages.upscaled + unsigned(prepare) == count-1u);
+            if (prepare)
+            {
+                const auto shadow = EvaluateStages::Decode(count+1,split,true);
+                CHECK(count+1 <= EvaluateStages::MaxStamps);
+                CHECK(shadow.inputsReady == stages.inputsReady);
+                CHECK(shadow.upscaled == stages.upscaled);
+                CHECK(shadow.prepareStart == shadow.upscaled + 1u);
+                CHECK(shadow.prepared && shadow.prepareStart + 1u == count);
+                CHECK(!EvaluateStages::Decode(count,split,true).inputsReady);
+                CHECK(!EvaluateStages::Decode(count+2,split,true).inputsReady);
+            }
         }
     CHECK(!EvaluateStages::Decode(2,false).inputsReady);
     CHECK(!EvaluateStages::Decode(3,true).inputsReady);
