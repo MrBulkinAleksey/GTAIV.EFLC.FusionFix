@@ -215,6 +215,19 @@ bool ShadeTicker(HitInfo hit, float3 hitPos, float3 viewDir, out float3 colour)
     return true;
 }
 
+float3 CacheAlbedo(float3 albedo)
+{
+    return max(albedo,0.12);
+}
+
+float3 RestoreCachedLight(float3 irradiance, float3 albedo, bool world)
+{
+    // A brighter texel in the same cell can amplify a bounded sample.
+    // Restore the world limit before blending with another estimate.
+    const float3 light = irradiance * CacheAlbedo(albedo);
+    return world ? min(light,ScreenRadianceLimit) : light;
+}
+
 float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront, out float confidence, float screenCacheWeight = 1.0, bool reflection = false)
 {
 #ifndef DXR_COMPACT_TRACE
@@ -256,7 +269,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         if (!storefront && !hit.dynamic && screenCacheWeight > 0.0)
         {
             const int3 cell = int3(round(gridPos));
-            StoreRadiance(RadianceKey(cell, surfaceSlot ^ LightingStamp(hitPos), hit.worldNormal, hit.frontFace), screenLight / max(hit.albedo, 0.12));
+            StoreRadiance(RadianceKey(cell, surfaceSlot ^ LightingStamp(hitPos), hit.worldNormal, hit.frontFace), screenLight / CacheAlbedo(hit.albedo));
         }
         return screenLight;
     }
@@ -299,7 +312,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         }
         if (cachedWeight > 0.0)
         {
-            cachedLight = cachedSum / cachedWeight * max(hit.albedo, 0.12);
+            cachedLight = RestoreCachedLight(cachedSum / cachedWeight,hit.albedo,world);
             cacheBlend = screenCacheWeight * smoothstep(0.05, 0.50, cachedWeight);
             if (cacheBlend >= 1.0) return cachedLight;
         }
@@ -328,7 +341,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         if ((flags & FlagHistoryValid) && ValidRadiance(packed,stamp,tag,RadianceTime(frame),road ? 3u : 10u))
         {
             CountEvent(54);
-            return lerp(DecodeRadiance(packed)*max(hit.albedo,0.12),cachedLight,cacheBlend);
+            return lerp(RestoreCachedLight(DecodeRadiance(packed),hit.albedo,world),cachedLight,cacheBlend);
         }
         writeMode = 2u;
         writeKey = key;
@@ -341,7 +354,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         const uint key = RadianceKey(int3(round(hitPos * 2.0)), hit.slot ^ rebuiltStamp, hit.worldNormal, hit.frontFace);
         float3 cached;
         if (ReadRadiance(key, cached, hit.t > 60.0 ? 6u : 3u))
-            return lerp(cached * max(hit.albedo,0.12),cachedLight,cacheBlend);
+            return lerp(RestoreCachedLight(cached,hit.albedo,world),cachedLight,cacheBlend);
         writeMode = 1u;
         writeKey = key;
     }
@@ -353,7 +366,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     // publish the independent local estimate to avoid feeding it back.
     const float3 result = lerp(rebuilt,cachedLight,cacheBlend);
     if (!writeMode) return result;
-    float3 irradiance = rebuilt / max(hit.albedo,0.12);
+    float3 irradiance = rebuilt / CacheAlbedo(hit.albedo);
     if (writeMode == 1u) StoreRadiance(writeKey,irradiance);
 #ifndef DXR_COMPACT_TRACE
     else

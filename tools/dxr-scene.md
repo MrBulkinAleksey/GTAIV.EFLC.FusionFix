@@ -568,6 +568,8 @@ With Physical Sky active, check the horizon, sunset tint, cloud highlights and f
 
 Pan across the edge of a reflected matte facade at 20–35 m and beyond 35 m. Partial coverage in the screen irradiance cache keeps the same weight when a triangle or distant lighting entry becomes available or expires. The cached local estimate excludes the screen contribution.
 
+Check a bright and dark patch sharing a world reflection cell. For decoded irradiance 20 and local albedo 0.8 the restored channel should reach the world limit of 8. At half weight with a second channel estimate of 2 the blend should yield 5. Check the screen, triangle and distant caches before adding foreground emission. Diffuse bounces retain their own hue-preserving limit.
+
 Hold sunlight and ambient colour constant while changing only the horizon or zenith colour, then vary the interior blend. Inspect distant glass beyond 42 m for alternating old and new colours. A change of quantized lighting state should refresh both halves of the glass, invalidate cached radiance and raise probe update priority. Repeat when the pre-fog colour input becomes unavailable.
 
 With a fixed camera, change a lamp radius from 40 to 80 m. Cells covered by both radii must refresh even if the light list stays identical. Changing only volumetric scattering leaves the surface key intact. Repeat with a window fill and an unpaired emissive window. Changes to pane height, emission strength or UV mapping must refresh affected cells.
