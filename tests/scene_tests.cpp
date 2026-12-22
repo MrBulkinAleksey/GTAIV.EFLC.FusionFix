@@ -396,6 +396,14 @@ TEST(rendered_present_intervals_survive_interpolation_resets_and_report_boundari
     CHECK(intervals.gaps == 2 && intervals.samples == 2);
     intervals.Record(last + 3140000,frequency,4u);
     CHECK(intervals.samples == 3 && intervals.MeanMs() == 16.0);
+    // Occluded presents have no visible timestamp. Do not span them
+    // even if the same window becomes visible within 250 ms.
+    intervals.Record(0,frequency,4u);
+    intervals.Record(0,frequency,4u);
+    intervals.Record(last + 3700000,frequency,4u);
+    CHECK(intervals.samples == 3 && intervals.gaps == 3);
+    intervals.Record(last + 3860000,frequency,4u);
+    CHECK(intervals.samples == 4 && intervals.MeanMs() == 16.0);
 }
 
 TEST(helper_pacing_includes_the_second_latency_wait_and_limits_old_pairs)

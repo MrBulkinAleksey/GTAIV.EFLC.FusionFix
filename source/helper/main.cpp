@@ -1597,7 +1597,9 @@ namespace
             RenderScene::PresentationIntervals intervals;
             uint32_t frames = 0, generated = 0, expired = 0, cut = 0, amdRequested = 0;
             uint32_t calls = 0;
-            double presentMs = 0.0, presentMax = 0.0, latencyMs = 0.0, gapMs = 0.0, aimMs = 0.0;
+            double presentMs = 0.0, presentMax = 0.0, latencyMs = 0.0;
+            double gapMs = 0.0, beforePacingMs = 0.0;
+            RenderScene::PresentationError error;
             double AveragePresentMs() const { return calls ? presentMs / calls : 0.0; }
 
             void NextReport() { *this = Stats{intervals.NextReport()}; }
@@ -1706,10 +1708,16 @@ namespace
             WaitLocal(allocatorValues[allocatorIndex], 1000);
         }
 
+        struct Flip
+        {
+            uint64_t copied;
+            int64_t presentStart;
+        };
+
         // source into the next back buffer once waitFence reaches waitValue, then presented; signalFence reaches
         // signalValue after the copy. A null waitFence means the preceding
         // copy on this queue already waited for the same frame.
-        uint64_t Show(const Job& job, ID3D12Resource* source, ID3D12Fence* waitFence, uint64_t waitValue,
+        Flip Show(const Job& job, ID3D12Resource* source, ID3D12Fence* waitFence, uint64_t waitValue,
             ID3D12Fence* signalFence, uint64_t signalValue)
         {
             RequireGpu(SUCCEEDED(allocators[allocatorIndex]->Reset()) &&
@@ -1755,8 +1763,11 @@ namespace
                 RequireGpu(SUCCEEDED(q->Signal(signalFence, signalValue)), "queue submission");
             const double ms = Win32FrameClock::Milliseconds(elapsed);
             ++stats.calls;
-            if (SUCCEEDED(hr) && source == presentTexture)
-                stats.intervals.Record(start,Win32FrameClock::Frequency(),job.visibility);
+            // A status such as DXGI_STATUS_OCCLUDED must break the
+            // interval, including across two successful rendered calls.
+            const auto presented = hr == S_OK ? start : 0;
+            if (source == presentTexture)
+                stats.intervals.Record(presented,Win32FrameClock::Frequency(),job.visibility);
             stats.presentMs += ms;
             stats.presentMax = std::max(stats.presentMax, ms);
             if (FAILED(hr) && !failed.exchange(true))
@@ -1774,7 +1785,9 @@ namespace
                     showRequested = false;
                 }
             }
-            return copied;
+            // The first Present can block on a queue or a vblank. Keep its
+            // entry time separate from the later point used to pace the pair.
+            return {copied, presented};
         }
 
         // A cancelled job still owns its inputs. Once the generated copy
@@ -1814,13 +1827,13 @@ namespace
             }
             if (interpolate && !expired)
             {
-                const auto copied = Show(job, generatedTexture, readyFence, readyValue, nullptr, 0);
+                const auto generated = Show(job, generatedTexture, readyFence, readyValue, nullptr, 0);
                 if (RetireIfStale(job)) return;
                 const auto aim = std::clamp(frameMs * job.delay, 0.0, 50.0);
                 bool cut = aim > 0.0 && interruptPacing.load(std::memory_order_relaxed);
                 if (!cut && aim > 0.0)
                 {
-                    WaitLocal(copied, 2000);
+                    WaitLocal(generated.copied, 2000);
                     cut = interruptPacing.load(std::memory_order_relaxed);
                 }
                 const auto shownAt = FrameQpc();
@@ -1848,13 +1861,19 @@ namespace
                     cut = interruptPacing.load(std::memory_order_relaxed);
                 }
                 if (RetireIfStale(job)) return;
-                const auto submit = FrameQpc();
-                if (RenderScene::FrameExpired(job.pairStart,submit,frequency)) cadence = {};
-                ++stats.generated;
-                stats.cut += cut;
-                stats.gapMs += Win32FrameClock::Milliseconds(submit - shownAt);
-                stats.aimMs += aim;
-                Show(job, presentTexture, nullptr, 0, presentFence, job.presentValue);
+                const auto rendered = Show(job, presentTexture, nullptr, 0, presentFence, job.presentValue);
+                if (RenderScene::FrameExpired(job.pairStart,rendered.presentStart,frequency)) cadence = {};
+                if (generated.presentStart && rendered.presentStart >= shownAt && shownAt >= generated.presentStart)
+                {
+                    // Measure the whole interval between CPU Present calls,
+                    // including the generated flip and its copy fence wait.
+                    const double gap = Win32FrameClock::Milliseconds(rendered.presentStart - generated.presentStart);
+                    ++stats.generated;
+                    stats.cut += cut;
+                    stats.gapMs += gap;
+                    stats.beforePacingMs += Win32FrameClock::Milliseconds(shownAt - generated.presentStart);
+                    stats.error.Record(gap,aim);
+                }
             }
             else
                 Show(job, presentTexture, readyFence, readyValue, presentFence, job.presentValue);
@@ -1863,11 +1882,13 @@ namespace
             {
                 auto& s = stats;
                 Log("Present over %u frames (rendered interval %.2f ms mean, %.2f ms peak, %u samples, %u gaps, sync interval %u): "
-                    "%u generated frames shown (%u expired), CPU gap to rendered frame %.2f ms "
-                    "(aimed at %.2f, %u cut short by the next frame); Present %.3f ms of the CPU on average (%.3f at most), "
+                    "%u pairs measured (%u expired), CPU Present gap %.2f ms "
+                    "(%.2f before pacing, aimed at %.2f, absolute error %.2f ms, peak %.2f, %u waits interrupted), "
+                    "Present %.3f ms of the CPU on average (%.3f at most), "
                     "the latency wait %.3f ms", s.frames, s.intervals.MeanMs(), s.intervals.peakMs, s.intervals.samples,
                     s.intervals.gaps, job.syncInterval, s.generated, s.expired, s.generated ? s.gapMs / s.generated : 0.0,
-                    s.generated ? s.aimMs / s.generated : 0.0, s.cut, s.AveragePresentMs(), s.presentMax,
+                    s.generated ? s.beforePacingMs / s.generated : 0.0, s.generated ? s.error.targetMs / s.generated : 0.0,
+                    s.generated ? s.error.absoluteMs / s.generated : 0.0, s.error.peakMs, s.cut, s.AveragePresentMs(), s.presentMax,
                     s.calls ? s.latencyMs / s.calls : 0.0);
                 s.NextReport();
             }
