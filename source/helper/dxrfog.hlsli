@@ -429,9 +429,7 @@ float3 SampleFogLights(float3 p, inout uint seed, inout uint hint,
 float3 FogSign(float3 p, inout uint seed)
 {
     if (!(flags & FlagEmissive) || !(flags & FlagHasEmissive)) return 0.0;
-    int2 cell = int2(floor((p.xy - gridOrigin.xy - 64.0) / 8.0));
-    if (any(cell < 0) || any(cell >= 32)) return 0.0;
-    uint4 ids = neeCells[cell.y * 32 + cell.x];
+    uint4 ids = EmitterProposals(p.xy);
     if (!any(ids)) return 0.0;
     float best = 0.0, solidAngle = 0.0;
     float3 delta = 0.0;
@@ -440,11 +438,10 @@ float3 FogSign(float3 p, inout uint seed)
     {
         if (!ids[j]) continue;
         NeeTriangle tri = neeTriangles[max(1u,ids[j])-1u];
-        bool rect = tri.radius < 0.0;
-        float3 d = tri.p - p + (tri.u + tri.v) * (rect ? 0.5 : 1.0/3.0);
+        float3 d = EmitterOffset(tri,p);
         float d2 = dot(d,d);
-        if (d2 < 0.04 || d2 > 256.0) continue;
-        float projected = (rect ? 1.0 : 0.5) * abs(dot(cross(tri.u,tri.v),d)) * rsqrt(d2);
+        if (d2 < 0.04 || d2 > EmitterReach * EmitterReach) continue;
+        float projected = ProjectedEmitterArea(tri,d,rsqrt(d2));
         float angle = projected / (d2 + tri.area);
         if (angle * tri.gain > best)
         {

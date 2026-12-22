@@ -100,6 +100,26 @@ struct NeeTriangle
 
 StructuredBuffer<NeeTriangle> neeTriangles : register(t32);
 
+// Surface and volume sampling use the same grid and proposal geometry.
+// Each pass applies its own distance and receiver-facing tests.
+uint4 EmitterProposals(float2 position)
+{
+    int2 cell = int2(floor((position - gridOrigin.xy - 64.0) / 8.0));
+    if (any(cell < 0) || any(cell >= 32)) return 0u;
+    return neeCells[cell.y * 32 + cell.x];
+}
+
+float3 EmitterOffset(NeeTriangle tri, float3 origin)
+{
+    return tri.p - origin + (tri.u + tri.v) * (tri.radius < 0.0 ? 0.5 : 1.0/3.0);
+}
+
+float ProjectedEmitterArea(NeeTriangle tri, float3 delta, float inverseDistance)
+{
+    const float fraction = tri.radius < 0.0 ? 1.0 : 0.5;
+    return fraction * abs(dot(cross(tri.u,tri.v),delta)) * inverseDistance;
+}
+
 // Eight lamp words and two opaque triangle hints per cluster. RebuiltLight
 // is shared by reflections and diffuse hits. Never cache view-dependent RGB.
 RWStructuredBuffer<uint> sharedLightGrid : register(u31);
@@ -653,21 +673,19 @@ float3 SampleEmitter(float3 origin, float3 n, float3 diffuseDir, inout uint stat
     bool needWeight, uint tile = GuideTiles)
 {
     diffuseWeight = 1.0;
-    int2 cell = int2(floor((origin.xy - gridOrigin.xy - 64.0) / 8.0));
-    uint4 ids = 0;
-    if (all(cell >= 0) && all(cell < 32)) ids = neeCells[cell.y * 32 + cell.x];
+    uint4 ids = EmitterProposals(origin.xy);
     float4 weights = 0.0;
     [unroll] for (uint i = 0; i < 4; ++i)
     {
         if (!ids[i]) continue;
         NeeTriangle tri = neeTriangles[max(1u, ids[i]) - 1u];
-        bool rect = tri.radius < 0.0;
-        float3 d = tri.p - origin + (tri.u + tri.v) * (rect ? 0.5 : 1.0/3.0);
+        float3 d = EmitterOffset(tri,origin);
         float d2 = dot(d,d);
         float reach = EmitterReach + abs(tri.radius);
         if (d2 < 0.0001 || d2 > reach * reach) continue;
-        float projected = (rect ? 1.0 : 0.5) * abs(dot(cross(tri.u,tri.v), d)) * rsqrt(d2);
-        float facing = saturate((dot(n,d) + abs(tri.radius)) * rsqrt(d2));
+        float inverseDistance = rsqrt(d2);
+        float projected = ProjectedEmitterArea(tri,d,inverseDistance);
+        float facing = saturate((dot(n,d) + abs(tri.radius)) * inverseDistance);
         weights[i] = tri.gain * projected * facing / (d2 + tri.area);
     }
     float total = dot(weights, float4(1,1,1,1));
