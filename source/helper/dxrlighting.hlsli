@@ -191,7 +191,6 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
     }
 
     float3 indirect = 0.0;
-    float giReuse = 0.0;
     float3 glossy = 0.0, directEmission = 0.0;
     RayDesc ray = (RayDesc)0;
     HitInfo hit = (HitInfo)0;
@@ -301,7 +300,7 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
     // Only the diffuse bounce participates. Emissive sampling and native
     // storefront corrections stay current even when the bounce is reused.
     if (resample)
-        indirect = ResampleGi(id.xy,prior,origin,n,ray,hit,indirect,state,giReuse);
+        indirect = ResampleGi(id.xy,prior,origin,n,ray,hit,indirect,state);
 #endif
     indirect += directEmission + glossy;
     if (areaCount && (flags & FlagEmissive))
@@ -309,10 +308,8 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
     if (flags & FlagProbes)
     {
         const float3 probes = ProbeLight(eye + relativePos, n);
-        // Keep short-range path detail when the per-pixel integrator is also enabled.
         const float screenWeight = (flags & FlagScreenGI) ? saturate(gridOrigin.w) : 0.0;
-        const float gain = (flags & FlagDiffuseGI) ? 0.08 : lerp(0.24, 0.08, screenWeight);
-        indirect += probes * gain * (1.0 - giReuse);
+        indirect += probes * ReceiverProbeGain((flags & FlagDiffuseGI) != 0u,screenWeight);
     }
     if (passOptions.w & HasReceiverMaterials)
     {

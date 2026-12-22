@@ -4282,6 +4282,16 @@ TEST(compact_probe_atlas_preserves_wrapping_and_ray_sequence)
             }
 }
 
+TEST(receiver_probe_gain_depends_only_on_the_active_diffuse_paths)
+{
+    using DxrReflections::ReceiverProbeGain;
+    for (float coverage : {0.f,0.25f,0.5f,0.75f,1.f})
+    {
+        CHECK(ReceiverProbeGain(true,coverage) == 0.08f);
+        CHECK(std::abs(ReceiverProbeGain(false,coverage) - (0.24f - 0.16f * coverage)) < 1e-6f);
+    }
+}
+
 TEST(probe_visibility_needs_variance_only_beyond_the_mean_and_margin)
 {
     using namespace DxrReflections;

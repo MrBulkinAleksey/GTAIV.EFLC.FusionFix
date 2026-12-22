@@ -126,10 +126,9 @@ void ExtendGi(inout GiPath path, HitInfo hit, uint seed, inout uint tailStamp)
 }
 
 float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
-    RayDesc ray, HitInfo hit, float3 fresh, inout uint state, out float reuseFraction)
+    RayDesc ray, HitInfo hit, float3 fresh, inout uint state)
 {
     CountEvent(24);
-    reuseFraction = 0.0;
     if (hit.dynamic || hit.t < 0.15 || hit.roughness < 0.24) return fresh;
     if (prior.reactive > 0.2) return fresh;
     GiPath chosen;
@@ -264,7 +263,6 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
     // path has a complete stamp that was validated during selection.
     [branch] if (!chosen.age) chosenStamp ^= LightingStamp(chosen.position);
     giReservoirs[dest + uint2(3,1)] = chosenStamp;
-    reuseFraction = 1.0 - 1.0 / samples;
     return chosen.radiance * normalization;
 }
 

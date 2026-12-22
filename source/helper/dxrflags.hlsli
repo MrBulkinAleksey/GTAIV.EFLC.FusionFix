@@ -197,6 +197,14 @@ static DXR_SHARED const DXR_UINT ProbeAtlasWidth = 16u * 9u;
 static DXR_SHARED const DXR_UINT ProbeAtlasHeight = 16u * 8u;
 static DXR_SHARED const float ProbeSpacing = 4.0f;
 
+// The reservoir normalizes only the traced bounce. Dividing the separate
+// receiver probe by its sample count makes a static wall brighten whenever
+// paths expire or fail reconnection. Keep the same gain as a fresh ray.
+DXR_SHARED float ReceiverProbeGain(bool diffuse, float screenWeight)
+{
+    return diffuse ? 0.08f : 0.08f + 0.16f * (1.0f - screenWeight);
+}
+
 DXR_SHARED DXR_UINT ProbeColumn(DXR_UINT x) { return (x & 15u) * 9u; }
 DXR_SHARED DXR_UINT ProbeRow(DXR_UINT y, DXR_UINT z) { return (y & 15u) + (z & 7u) * 16u; }
 
