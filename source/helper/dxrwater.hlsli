@@ -576,6 +576,9 @@ float3 ReflectedWaterLight(float3 relativePos, float3 n, float rise, float reach
 
 float3 ResolveWater(uint2 pixel, float4 guide)
 {
+    // Only the correction vanishes here. ResolveLighting still composites
+    // fog and spray over the original water colour at the horizon.
+    [branch] if (!WaterResolvePossible(guide.z,WaterReach())) return 0.0;
     float3 sum = 0.0;
     float weights = 0.0;
     // Bracket the pixel on each axis. A traced coordinate needs no
@@ -591,11 +594,11 @@ float3 ResolveWater(uint2 pixel, float4 guide)
         const int2 cell = home + corner * direction;
         if (any(cell < 0) || any(cell * 2 >= int2(renderSize))) continue;
         const float4 value = waterDelta[cell];
-        if (value.w <= 0.0) continue;
+        const float depthWeight = saturate(1.0 - abs(value.w-guide.z) / WaterDepthBand(guide.z));
+        [branch] if (value.w <= 0.0 || depthWeight <= 0.0) continue;
         const float4 other = waterGuide[LightingPixel(uint2(cell))];
         const float2 slope = other.xy - guide.xy;
-        const float w = exp2(-95.0 * dot(slope,slope)) *
-            saturate(1.0 - abs(value.w-guide.z) / max(0.12,0.05 * guide.z)) *
+        const float w = exp2(-95.0 * dot(slope,slope)) * depthWeight *
             saturate(1.0 - abs(other.w-guide.w) * 3.0);
         sum += value.rgb * w;
         weights += w;

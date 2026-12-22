@@ -116,6 +116,20 @@ DXR_SHARED float WaterFresnel(float cosine)
     return 0.0204f + 0.9796f * square * square * grazing;
 }
 
+DXR_SHARED float WaterDepthBand(float depth)
+{
+    const float relative = 0.05f * depth;
+    return relative > 0.12f ? relative : 0.12f;
+}
+
+// The guide and the stored correction use the same half-float depth.
+// No traced neighbour can lie beyond reach. Retain the full filter
+// overlap for pixels at the far boundary.
+DXR_SHARED bool WaterResolvePossible(float depth, float reach)
+{
+    return depth <= reach + WaterDepthBand(depth);
+}
+
 // At most one unit of support remains per unvisited opposing pair.
 // The six-axis caustic estimate is zero at or below two units.
 DXR_SHARED bool WaterFocusPossible(float support, DXR_UINT remaining)

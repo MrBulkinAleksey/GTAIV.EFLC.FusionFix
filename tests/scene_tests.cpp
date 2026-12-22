@@ -1869,6 +1869,22 @@ TEST(water_fresnel_and_caustic_support_keep_the_physical_endpoints)
     CHECK(WaterFocusPossible(2.01f,0u));
 }
 
+TEST(water_resolve_keeps_all_depth_supported_neighbours_at_the_trace_limit)
+{
+    using DxrReflections::WaterResolvePossible;
+    CHECK(WaterResolvePossible(1.1f,1.f));
+    CHECK(!WaterResolvePossible(1.13f,1.f));
+    CHECK(WaterResolvePossible(168.f,160.f));
+    CHECK(!WaterResolvePossible(169.f,160.f));
+    for (float reach : {1.f,13.75f,25.f,88.f,160.f})
+        for (int i = 0; i <= 256; ++i)
+        {
+            const float z = reach * (1.f + float(i) / 2048.f);
+            const float band = (std::max)(0.12f,0.05f * z);
+            if (z - reach < band) CHECK(WaterResolvePossible(z,reach));
+        }
+}
+
 TEST(water_focus_only_adds_light_for_compressed_footprints)
 {
     using DxrReflections::WaterConcentration;
