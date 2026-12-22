@@ -164,12 +164,17 @@ float WaterFocus(float3 relativePos, float drop)
         // Opposite donors share one projected offset before perspective division.
         const float4 offset = mul(worldToClip,float4(axis * radius,0.0,0.0));
         const float3 plus = WaterSunSlope(centre + offset,false);
-        const float3 minus = WaterSunSlope(centre - offset,false);
-        const float w = min(plus.z,minus.z);
-        const float2 change = (plus.xy - minus.xy) * w;
-        dx += axis.x * change;
-        dy += axis.y * change;
-        support += w;
+        // A missing donor gives the pair zero weight. Still count the
+        // axis as visited when testing the remaining support below.
+        [branch] if (plus.z > 0.0)
+        {
+            const float3 minus = WaterSunSlope(centre - offset,false);
+            const float w = min(plus.z,minus.z);
+            const float2 change = (plus.xy - minus.xy) * w;
+            dx += axis.x * change;
+            dy += axis.y * change;
+            support += w;
+        }
         if (!WaterFocusPossible(support,5u - uint(i))) return 0.0;
     }
     const float scale = drop / (6.0 * radius);
@@ -553,10 +558,13 @@ float3 ReflectedWaterLight(float3 relativePos, float3 n, float rise, float reach
     // World-space offsets keep the ripple scale independent of resolution.
     const float radius = 0.10 + 0.06 * saturate(rise);
     const float4 x = mul(worldToClip,float4(radius,0,0,0));
-    const float4 y = mul(worldToClip,float4(0,radius,0,0));
     const float3 right = WaterSunSlope(clip + x,true), left = WaterSunSlope(clip - x,true);
+    // Both axes are required. Skip eight guide taps at broken shorelines.
+    const float horizontal = min(right.z,left.z);
+    [branch] if (horizontal <= 0.0) return 0.0;
+    const float4 y = mul(worldToClip,float4(0,radius,0,0));
     const float3 top = WaterSunSlope(clip + y,true), bottom = WaterSunSlope(clip - y,true);
-    const float support = min(min(right.z,left.z),min(top.z,bottom.z));
+    const float support = min(horizontal,min(top.z,bottom.z));
     const float scale = rise / (2.0 * radius);
     const float2 a = float2(1,0) + (right.xy - left.xy) * scale;
     const float2 b = float2(0,1) + (top.xy - bottom.xy) * scale;
