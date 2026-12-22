@@ -115,6 +115,14 @@ float ReflectionMotionConfidence(float roughness)
 #ifdef __cplusplus
 inline constexpr
 #endif
+bool ExportsHitMotion(float travel, float roughness, bool emission)
+{
+    return !emission && travel > 0.0f && roughness < ReflectionMotionRange;
+}
+
+#ifdef __cplusplus
+inline constexpr
+#endif
 float ReflectionMotionGloss(float baseGloss, float confidence)
 {
     // Keep the host gloss for mirrors, whose traced roughness has a floor.

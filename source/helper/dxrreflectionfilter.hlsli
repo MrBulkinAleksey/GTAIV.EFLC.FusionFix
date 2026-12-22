@@ -251,12 +251,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         const bool interpolated = objectMotion.w < 0.0;
         const float3 receiverNormal = CurrentNormal(guide.xy,centreIndex);
         [branch] if (interpolated && NeedsFilledMotion(guide.w,movingHit,transientHit))
-        {
             objectMotion = currentReflectionGeometry[coord];
-            // Rougher receivers reproject the surface here. Filter still
-            // needs the object's displacement for its separate projection.
-            if (!virtualImage) reflectionMotion[coord] = objectMotion;
-        }
         // A negative hit distance stores the source tag instead of depth.
         // Mixed layers, checker fills and debug colours have no unique source.
         float expectedTag = 0.0;
@@ -294,17 +289,32 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         {
             bool valid;
             const float3 relativePos = RelativeWorldAt(int2(coord), valid);
-            const float3 followed = valid && virtualImage ?
+            const bool exportHit = (flags & FlagEnhancedInputs) && ExportsHitMotion(guide.z,guide.w,transientHit);
+            const float3 mirrored = valid && (virtualImage || exportHit) ?
                 PreviousMirrorPoint(relativePos,guide.z,receiverNormal,objectMotion) : relativePos;
+            const float3 followed = virtualImage ? mirrored : relativePos;
             const float4 previous = mul(relativeWorldToPreviousClip, float4(followed, 1.0));
             const float2 oldUv = PreviousUV(previous);
-            // Fill has finished reading all donors. Reuse this projection
-            // for both static and rigid hits, including reconstructed pixels.
-            [branch] if ((flags & FlagEnhancedInputs) && virtualImage)
+            // Glossy hits outside the mirror range follow the receiver for
+            // history, but export virtual motion. Reuse the reconstructed
+            // position and displacement before either leaves this pass.
+            [branch] if (exportHit)
             {
                 const float2 nowUv = UnjitteredUV(float2(coord) + 0.5);
-                reflectionMotion[coord] = valid && previous.w > 0.01 && (!movingHit || objectMotion.w > 0.0) ?
-                    ProjectedReflectionMotion(nowUv,oldUv,guide.w) : 0.0;
+                float4 motion = 0.0;
+                [branch] if (valid && (!movingHit || objectMotion.w > 0.0))
+                {
+                    float2 motionUv = oldUv;
+                    float motionDepth = previous.w;
+                    [branch] if (!virtualImage)
+                    {
+                        const float4 clip = mul(relativeWorldToPreviousClip,float4(mirrored,1.0));
+                        motionUv = PreviousUV(clip);
+                        motionDepth = clip.w;
+                    }
+                    if (motionDepth > 0.01) motion = ProjectedReflectionMotion(nowUv,motionUv,guide.w);
+                }
+                reflectionMotion[coord] = motion;
             }
             // Only a surface lookup follows receiver motion. A mirror
             // already follows the virtual hit and its rigid displacement.
@@ -498,21 +508,14 @@ float3 FilterNormal(float2 xy, int index)
     return float3(xy,tileDepthNormalZ[index].y);
 }
 
-// Project sky directions without translation. A finite hit follows the
-// virtual point behind its receiver, including any rigid displacement.
-float4 UpscalerReflectionMotion(uint2 coord, float travel, float roughness, float3 normal, float4 displacement)
+// Sky rays skip the temporal hit path and project without translation.
+float4 SkyReflectionMotion(uint2 coord, float roughness)
 {
     const float2 nowUv = UnjitteredUV(float2(coord) + 0.5);
-    const bool sky = travel < 0.0;
     bool valid;
-    float3 relative;
-    [branch] if (sky)
-        relative = ViewRay(nowUv,valid);
-    else
-        relative = RelativeWorldAt(int2(coord),valid);
+    const float3 relative = ViewRay(nowUv,valid);
     if (!valid) return 0.0;
-    if (!sky) relative = PreviousMirrorPoint(relative,travel,normal,displacement);
-    const float4 clip = mul(relativeWorldToPreviousClip, float4(relative, sky ? 0.0 : 1.0));
+    const float4 clip = mul(relativeWorldToPreviousClip, float4(relative,0.0));
     if (!(clip.w > 0.01)) return 0.0;
     return ProjectedReflectionMotion(nowUv,PreviousUV(clip),roughness);
 }
@@ -563,21 +566,17 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const bool movingHit = guide.w < 0.0;
     const bool overlay = guide.w < -1.0;
     guide.w = GuideRoughness(guide.w);
-    const float3 normal = FilterNormal(guide.xy,centreIndex);
     const bool miss = !(centre.a > 0.08);
-    const bool exported = !miss && (flags & FlagHistoryValid) && ProjectsMirrorImage(guide.z,guide.w,overlay);
-    const bool project = enhanced && !exported && (flags & FlagHistoryValid) && guide.w < ReflectionMotionRange &&
-        (miss ? guide.z == -1.0 : guide.z > 0.0);
-    // Temporal has consumed the displacement. Read it only for surface
-    // motion, lens radiance or inspection, then export one final value.
+    const bool exported = !miss && (flags & FlagHistoryValid) && ExportsHitMotion(guide.z,guide.w,overlay);
+    // Only lens radiance and diagnostic views still need the metadata.
     float4 displacement = 0.0;
-    [branch] if ((!miss && (project || overlay)) || debugView == 6u || debugView == 7u || debugView == 8u)
+    [branch] if ((!miss && overlay) || debugView == 6u || debugView == 7u || debugView == 8u)
         displacement = reflectionMotion[coord];
     if (enhanced && !exported)
     {
         float4 motion = 0.0;
-        [branch] if (project && (miss || !movingHit || displacement.w > 0.0))
-            motion = UpscalerReflectionMotion(coord, guide.z, guide.w, normal, displacement);
+        [branch] if (miss && guide.z == -1.0 && guide.w < ReflectionMotionRange && (flags & FlagHistoryValid))
+            motion = SkyReflectionMotion(coord, guide.w);
         reflectionMotion[coord] = motion;
     }
     if (debugView == 7u || debugView == 8u)
@@ -610,6 +609,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     [branch]
     if (!movingHit && guide.w >= 0.25)
     {
+        const float3 normal = FilterNormal(guide.xy,centreIndex);
         bool smallKernel = false;
         if ((flags & FlagFilter) && (flags & FlagHistoryValid) && centre.a > 0.96)
         {

@@ -1876,6 +1876,7 @@ TEST(sharp_layer_eligibility_survives_signed_half_guide_encoding)
 TEST(temporal_motion_reuses_rigid_mirror_projections_but_not_emitter_tags)
 {
     using DxrReflections::ProjectsMirrorImage;
+    using RasterHistory::ExportsHitMotion;
     for (unsigned code = 1; code < 255; ++code)
     {
         const float rough = float(code) / 255.f;
@@ -1884,6 +1885,11 @@ TEST(temporal_motion_reuses_rigid_mirror_projections_but_not_emitter_tags)
             const float stored = RS::DecodeHalf(RS::PackHalfUV(tag));
             const float decoded = std::abs(stored) - std::floor(std::abs(stored));
             CHECK((decoded < RasterHistory::ReflectionMotionRange) == (code < 64));
+            // Roughness codes 51..63 use the surface for history but still
+            // need the mirror projection for the upscaler and FG.
+            CHECK(ExportsHitMotion(5.f,decoded,stored < -1.f) == (tag > -1.f && code < 64));
+            CHECK(!ExportsHitMotion(-1.f,decoded,stored < -1.f));
+            CHECK(!ExportsHitMotion(0.f,decoded,stored < -1.f));
             CHECK(ProjectsMirrorImage(5.f,decoded,stored < -1.f) == (tag > -1.f && code < 51));
             CHECK(!ProjectsMirrorImage(-1.f,decoded,stored < -1.f));
             CHECK(!ProjectsMirrorImage(0.f,decoded,stored < -1.f));
