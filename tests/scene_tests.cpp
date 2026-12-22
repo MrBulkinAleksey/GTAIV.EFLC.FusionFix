@@ -5812,6 +5812,41 @@ TEST(scene_timing_window_rejects_isolated_stalls_in_any_position)
     CHECK(sustained.Trimmed() == 24);
 }
 
+TEST(ray_pressure_trims_load_against_each_submitted_target)
+{
+    RS::RayPressure pressure;
+    pressure.value = 0.5f;
+    CHECK(!pressure.Record(0, 10.f));
+    CHECK(!pressure.Record(150, 10.f));
+    CHECK(!pressure.Record(5, 0.f));
+    CHECK(!pressure.Record(5, std::numeric_limits<float>::infinity()));
+    CHECK(pressure.load.samples == 0);
+
+    // Neither anomalous ratio is the lowest or highest absolute time.
+    // Trimming milliseconds or comparing against the latest target would
+    // still push a perfectly on-budget scene into a lower quality tier.
+    CHECK(pressure.Record(14, 2.f));
+    CHECK(pressure.Record(3, 12.f));
+    for (unsigned i = 0; i < 28; ++i)
+    {
+        const float target = i % 2 ? 2.f : 16.f;
+        CHECK(pressure.Record(target, target));
+    }
+    CHECK(pressure.load.samples == 0 && pressure.value == 0.5f);
+
+    // A real overload still reduces quality after exactly one window.
+    for (unsigned i = 0; i < 29; ++i) CHECK(pressure.Record(11, 10.f));
+    CHECK(pressure.value == 0.5f);
+    CHECK(pressure.Record(11, 10.f));
+    CHECK(pressure.value == 0.625f);
+    for (unsigned i = 0; i < 30; ++i) CHECK(pressure.Record(9, 10.f));
+    CHECK(pressure.value == 0.5625f);
+    for (unsigned i = 0; i < 30; ++i) CHECK(pressure.Record(7, 10.f));
+    CHECK(pressure.value == 0.4375f);
+    for (unsigned i = 0; i < 30; ++i) CHECK(pressure.Record(50, 0.25f));
+    CHECK(pressure.value == 0.5625f);
+}
+
 TEST(dynamic_inputs_follow_the_live_render_targets_during_mode_changes)
 {
     using Budget = RS::ResolutionBudget;

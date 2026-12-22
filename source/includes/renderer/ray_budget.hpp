@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 
 namespace RenderScene
 {
@@ -11,18 +12,43 @@ namespace RenderScene
         double sum{}, fastest{}, slowest{};
         unsigned samples{};
 
-        void Add(double ms)
+        // Validate the timestamp span before normalizing. A sub-millisecond
+        // budget can legitimately produce a load ratio above 150.
+        bool Add(double ms, float targetMs = 1.f)
         {
-            if (!(ms > 0 && ms < 150)) return;
-            if (!samples || ms < fastest) fastest = ms;
-            if (!samples || ms > slowest) slowest = ms;
-            sum += ms;
+            if (!(ms > 0 && ms < 150 && targetMs > 0.f && std::isfinite(targetMs))) return false;
+            const double value = ms / targetMs;
+            if (!samples || value < fastest) fastest = value;
+            if (!samples || value > slowest) slowest = value;
+            sum += value;
             ++samples;
+            return true;
         }
 
         double Trimmed() const
         {
             return samples > 2 ? (sum - fastest - slowest) / (samples - 2) : 0;
+        }
+    };
+
+    // Helper-side quality control. The host can adjust its target while
+    // earlier submissions are still in flight, so trim the per-frame ratios.
+    struct RayPressure
+    {
+        TimingWindow load{};
+        float value = 0.f;
+
+        bool Record(double ms, float submittedTargetMs)
+        {
+            if (!load.Add(ms, submittedTargetMs)) return false;
+            if (load.samples == 30)
+            {
+                const double ratio = load.Trimmed();
+                const float step = ratio > 1.08 ? 0.125f : ratio < 0.78 ? -0.125f : ratio < 0.92 ? -0.0625f : 0.f;
+                value = std::clamp(value + step, 0.f, 1.f);
+                load = {};
+            }
+            return true;
         }
     };
 

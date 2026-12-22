@@ -15,6 +15,7 @@
 #include "dxrscene.hpp"
 #include "renderer/reflector.hpp"
 #include "renderer/frame_pacing.hpp"
+#include "renderer/ray_budget.hpp"
 #include "renderer_barriers.hpp"
 #include "renderer_screen.hpp"
 #include "dxrflags.hlsli"
@@ -218,7 +219,8 @@ namespace DxrReflections
             counters.Reset();
             ResetMeasurements();
             lensSample = 0;
-            pressure = target = 0;
+            pressure = {};
+            target = 0;
             activeWidth = activeHeight = 0;
             previousGlass = lastFeedback = false;
             psoTrace.Reset();
@@ -324,11 +326,7 @@ namespace DxrReflections
                 const bool consecutive = lastFrame + 1u == frame->FrameIndex;
                 const bool keepWakes = hasHistory && !sceneChanged && consecutive && lastWater != 0;
                 if (width != activeWidth || height != activeHeight)
-                {
                     hasHistory = false;
-                    budgetSum = 0;
-                    budgetSamples = 0;
-                }
                 activeWidth = width;
                 activeHeight = height;
                 if (capacity.Width != texWidth || capacity.Height != texHeight)
@@ -354,9 +352,8 @@ namespace DxrReflections
                 const float requested = (frame->Flags & Protocol::ReflectionFlags::Budget) ? frame->TargetMs : 0.f;
                 if ((requested > 0) != (target > 0) || sceneChanged || !hasHistory)
                 {
-                    if (requested != target || frame->SceneEpoch != sceneEpoch) pressure = 0;
-                    budgetSum = 0;
-                    budgetSamples = 0;
+                    if (requested != target || sceneChanged) pressure.value = 0;
+                    pressure.load = {};
                 }
                 target = requested;
                 ReadCounters(log);
@@ -696,7 +693,7 @@ namespace DxrReflections
                     lastEnvironment = cb.environment[3] > 0.f;
                 }
                 const float sharedPressure = frame->EffectPressure;
-                cb.budgetPressure = (std::max)(pressure, sharedPressure);
+                cb.budgetPressure = (std::max)(pressure.value, sharedPressure);
                 // Classify stamps every tiled frame, even at zero pressure.
                 // Starting age tracking no longer invalidates all histories.
                 const bool reuse = (cb.flags & Protocol::ReflectionFlags::Adaptive) || cb.budgetPressure > 0;
@@ -1672,9 +1669,9 @@ namespace DxrReflections
         uint32_t lensFrames[FrameSlots]{};
         uint64_t events[EventCount]{};
         uint32_t profiles = 0, lastDisabled = ~0u;
-        double gpuMs[300]{}, budgetSum = 0;
-        unsigned budgetSamples = 0;
-        float pressure = 0, target = 0;
+        double gpuMs[300]{};
+        RenderScene::RayPressure pressure{};
+        float target = 0;
         float previousLightingPressure = 1.f;
         bool lastFeedback = false;
         ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass, psoResolve;
@@ -2122,8 +2119,7 @@ namespace DxrReflections
             timingSamples = profiles = 0;
             gridStats = {};
             budgetWindow = {};
-            budgetSamples = 0;
-            budgetSum = 0;
+            pressure.load = {};
         }
 
         void ReadCounters(LogFunction log)
@@ -2245,22 +2241,9 @@ namespace DxrReflections
             // Measure actual DXR submissions, never generated frames or presentation waits.
             // Normalize each sample by its submitted budget so moving targets cannot starve this window.
             uint32_t gpuUs = 0;
-            if (epochAtSubmit[slot] == epoch && target > 0 && targetAtSubmit[slot] > 0 && widthAtSubmit[slot] == activeWidth &&
-                heightAtSubmit[slot] == activeHeight && total > 0 && total < 150)
-            {
+            if (epochAtSubmit[slot] == epoch && target > 0 && widthAtSubmit[slot] == activeWidth &&
+                heightAtSubmit[slot] == activeHeight && pressure.Record(total, targetAtSubmit[slot]))
                 gpuUs = uint32_t(total * 1000.0 + 0.5);
-                budgetSum += total / targetAtSubmit[slot];
-                if (++budgetSamples >= 30)
-                {
-                    const double ratio = budgetSum / budgetSamples;
-                    // Ease back into higher quality near the target. Large
-                    // headroom still releases a full step each window.
-                    const float step = ratio > 1.08 ? 0.125f : ratio < 0.78 ? -0.125f : ratio < 0.92 ? -0.0625f : 0.f;
-                    pressure = std::clamp(pressure + step, 0.f, 1.f);
-                    budgetSum = 0;
-                    budgetSamples = 0;
-                }
-            }
             if (!timingSamples)
             {
                 minWidth = maxWidth = widthAtSubmit[slot];
@@ -2314,7 +2297,7 @@ namespace DxrReflections
                 log("DXR GPU window: median %.2f ms, width %u-%u, height %u-%u, async probes %u frames, async fog %u frames",
                     median, minWidth, maxWidth, minHeight, maxHeight, asyncProbes, asyncVolumes);
                 log("DXR GPU p95 %.2f ms p99 %.2f ms, target %.2f ms, pressure %.3f",
-                    percentile(95), percentile(99), target, pressure);
+                    percentile(95), percentile(99), target, pressure.value);
                 if (budgetWindow.samples)
                     log("DXR submitted budget: %u/%u frames over target, average %.2f ms (%.2f to %.2f), average effective pressure %.3f",
                         budgetWindow.over, budgetWindow.samples, budgetWindow.MeanTarget(),

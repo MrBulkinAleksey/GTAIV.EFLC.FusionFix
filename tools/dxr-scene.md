@@ -894,6 +894,8 @@ Reconfiguring the helper starts fresh GPU timing windows for DXR screen passes, 
 
 The target and pressure on the p95 line describe the controller at report time. Use `DXR submitted budget` to count misses against each frame's own target. The denominator excludes frames with the budget disabled. Effective pressure includes the host's shared pressure. A change in the target during the window can make a comparison between p95 and the final target misleading.
 
+The helper adjusts ray pressure every 30 valid GPU samples. It divides each duration by the target in effect at submission and removes the highest and lowest ratios before averaging. A single stall still appears in the raw statistics. Sustained load above 108% raises pressure by 0.125. Below 92% pressure falls by 0.0625, or by 0.125 below 78%.
+
 Check the logged mask first. Allow at least one full 300-frame window after warmup. Compare average GPU time, p95, budget pressure and game frame time. The traversal timer is included in surface time. Scene build costs are logged separately. Repeat with `RayTracingRayCounters = 1` to investigate query counts. Keep counters off for timing runs. Restore the mask to 0 afterwards.
 
 Look across the hood at a sloping windscreen with a bright façade reflected in the glass. Pan slowly up and down and watch for horizontal steps that stick to screen rows. Repeat with DXR adaptive sampling under load, then with SSR alone. Compare the pane against the roof pillars and check that the rear window heater lines stay attached to the glass.
