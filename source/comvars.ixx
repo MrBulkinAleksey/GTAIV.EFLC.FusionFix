@@ -732,14 +732,20 @@ CPool<void*>* CheckedPool(CPool<void*>** global, int32_t minStride, int32_t maxS
     return pool;
 }
 
-// Calls visit(entity) for every occupied slot; false where the pool is not usable.
+// Callers that need a native handle can take a second argument to avoid
+// recovering the slot index from the address after collection.
 template <typename Visit>
 bool ForEachInPool(CPool<void*>* pool, Visit&& visit)
 {
     if (!pool) return false;
     for (int32_t i = 0; i < pool->m_nSize; ++i)
         if (const auto entity = reinterpret_cast<uintptr_t>(pool->GetSlot(i)))
-            visit(entity);
+        {
+            if constexpr (requires { visit(entity); })
+                visit(entity);
+            else
+                visit(entity, (i << 8) | pool->GetReference(i));
+        }
     return true;
 }
 
@@ -818,11 +824,16 @@ namespace CPed
         return *pPedPool;
     }
 
+    export CPool<void*>* GetCheckedPedPool()
+    {
+        return CheckedPool(pPedPool, 0x24);
+    }
+
     // Calls visit(ped) for every ped in the pool; false where the pool is not usable.
     export template <typename Visit>
     bool ForEachPed(Visit&& visit)
     {
-        return ForEachInPool(CheckedPool(pPedPool, 0x24), visit);
+        return ForEachInPool(GetCheckedPedPool(), visit);
     }
 
     export template <typename... Args, typename = std::enable_if_t<(std::is_convertible_v<Args, TaskID> && ...)>>

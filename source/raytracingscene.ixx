@@ -1621,7 +1621,7 @@ namespace
         bool requiresPose = false;
         bool recentlyVisible = false;
         uint8_t nativeAlpha = 255;
-        int32_t animatedHandle = -1;
+        int32_t poolHandle = -1; // animated building, pedestrian or vehicle
     };
 
     // Conservative bounds of scaled entities and long map sections whose origin is outside the collection radius.
@@ -3636,16 +3636,12 @@ namespace
             Copy(pose.root, pose.worldMatrices, sizeof(pose.root));
     }
 
-    uintptr_t SeatedVehicle(uintptr_t entity)
+    uintptr_t SeatedVehicle(Ped ped)
     {
-        auto* peds = CPed::GetPedPool();
-        if (!peds) return 0;
-        const Ped ped = peds->GetIndex(reinterpret_cast<void*>(entity));
-        if (!ped || !Natives::IsCharSittingInAnyCar(ped)) return 0;
+        if (ped <= 0 || !Natives::IsCharSittingInAnyCar(ped)) return 0;
         Vehicle car = 0;
         Natives::GetCarCharIsUsing(ped, &car);
-        auto* vehicles = CVehicle::GetCheckedVehiclePool();
-        return car && vehicles ? reinterpret_cast<uintptr_t>(vehicles->GetAt(car)) : 0;
+        return car > 0 ? GtaIV::LivePoolEntity(CVehicle::GetCheckedVehiclePool(),car) : 0;
     }
 
     // The ped and the seat bone share the sampled chassis frame, which can
@@ -3842,8 +3838,7 @@ namespace
     bool BuildingPartPlacement(const BuildingPart& part, CPool<void*>* pool, Placement& out)
     {
         const auto& inst = part.instance;
-        if (!pool || part.handle < 0 || (part.handle >> 8) >= pool->m_nSize ||
-            reinterpret_cast<uintptr_t>(pool->GetAt(part.handle)) != inst.owner ||
+        if (!inst.owner || GtaIV::LivePoolEntity(pool,part.handle) != inst.owner ||
             Read<uint16_t>(inst.owner + 0x2e) != inst.modelIndex)
             return false;
         const auto bone = inst.mesh->buildingBone;
@@ -4216,9 +4211,7 @@ namespace
 
     VehicleState ReadVehicleState(const Candidate& c, const Model& model, uint64_t now, unsigned& budget)
     {
-        const auto pool = CVehicle::GetCheckedVehiclePool();
-        if (!pool) return {};
-        const auto car = pool->GetIndex(reinterpret_cast<void*>(c.entity));
+        const auto car = c.poolHandle;
         auto& current = vehicleStates[car];
         if (now - current.sampled < 250 || !budget || !Natives::DoesVehicleExist(car)) return current;
         --budget;
@@ -4382,9 +4375,7 @@ namespace
         if (!snapshot || !snapshot->reflectedPoses.count) return false;
         const int32_t handle = snapshot->reflectedPoses.Find(entity, GetTickCount64());
         if (handle < 0) return false;
-        const auto pool = CPed::GetPedPool();
-        return pool && pool->m_aFlags && pool->m_aStorage && (handle >> 8) < pool->m_nSize &&
-            pool->GetAt(handle) == reinterpret_cast<void*>(entity);
+        return entity && GtaIV::LivePoolEntity(CPed::GetCheckedPedPool(),handle) == entity;
     }
 
     // CE tests camera visibility before setting the animation weight in two
@@ -5631,21 +5622,6 @@ namespace
             const float fade = Natives::IsScreenFadedOut() ? 1.0f
                 : std::clamp(float(Natives::GetScreenFadeAlpha()) / 255.0f, 0.0f, 1.0f);
             screenFadeAlpha.store(fade, std::memory_order_relaxed);
-            float vig = 0.0f;
-            if (CPlayer::getLocalPlayerPed)
-            {
-                if (const auto ped = CPlayer::getLocalPlayerPed(); ped > 0x10000)
-                {
-                    if (auto* pool = CPed::GetPedPool())
-                    {
-                        uint32_t hp = 200;
-                        Natives::GetCharHealth(pool->GetIndex(reinterpret_cast<void*>(ped)), &hp);
-                        if (hp > 100 && hp < 140)
-                            vig = std::clamp(float(140 - hp) / 40.0f, 0.0f, 1.0f) * 0.45f;
-                    }
-                }
-            }
-            damageVignette.store(vig, std::memory_order_relaxed);
         }
         const float radius = activeRadius.load();
         const bool includeBuildings = traceBuildings.load(std::memory_order_relaxed);
@@ -5792,7 +5768,7 @@ namespace
             return model;
         };
         enum class Collection { Dynamic, Static, MovingRoot };
-        auto visit = [&](uintptr_t entity, uint32_t flags, Collection collection = Collection::Dynamic, int32_t animatedHandle = -1)
+        auto visit = [&](uintptr_t entity, uint32_t flags, Collection collection = Collection::Dynamic, int32_t poolHandle = -1)
         {
             uint16_t index;
             if (!Copy(&index, entity + 0x2e, sizeof(index)) || index >= ModelCount)
@@ -5800,7 +5776,7 @@ namespace
             const auto& model = modelFor(index,true);
             const bool movingRoot = collection == Collection::MovingRoot;
             if (movingRoot && !model.movingRoot) return;
-            if (collection == Collection::Static && (flags & Protocol::InstanceFlags::Building) && animatedHandle < 0 && model.movingRoot)
+            if (collection == Collection::Static && (flags & Protocol::InstanceFlags::Building) && poolHandle < 0 && model.movingRoot)
             {
                 // Remember even distant roots. A cached world-space copy in either the
                 // static TLAS would survive at an obsolete position.
@@ -5857,7 +5833,7 @@ namespace
                 const float future = bounds.DistanceSquared(predicted);
                 if (future < limitSquared)
                     prefetch.emplace_back(Candidate{placement,entity,0,index,flags,distanceSquared,bounds,future})
-                        .animatedHandle = animatedHandle;
+                        .poolHandle = poolHandle;
             }
             if (distanceSquared <= limitSquared)
             {
@@ -5893,7 +5869,7 @@ namespace
                 auto& candidate = outCandidates.emplace_back(Candidate{placement, entity, parent, index, flags,
                     distanceSquared, bounds, 0.f, surface, requiresPose});
                 candidate.nativeAlpha = alpha;
-                candidate.animatedHandle = animatedHandle;
+                candidate.poolHandle = poolHandle;
                 if (flags & Protocol::InstanceFlags::Building)
                     ++stats.buildings;
                 else if (flags & Protocol::InstanceFlags::Vehicle)
@@ -5918,8 +5894,21 @@ namespace
                 activeDummyObjects.insert(dummy);
             visit(entity, Protocol::InstanceFlags::Object);
         });
-        const bool vehicles = CVehicle::ForEachVehicle([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Vehicle); });
-        CPed::ForEachPed([&](uintptr_t entity) { visit(entity, Protocol::InstanceFlags::Ped); });
+        const bool vehicles = CVehicle::ForEachVehicle([&](uintptr_t entity, Vehicle handle)
+        {
+            visit(entity, Protocol::InstanceFlags::Vehicle, Collection::Dynamic, handle);
+        });
+        const auto localPed = CPlayer::getLocalPlayerPed ? CPlayer::getLocalPlayerPed() : 0;
+        Ped localHandle = -1, playerHandle = -1;
+        CPed::ForEachPed([&](uintptr_t entity, Ped handle)
+        {
+            if (entity == localPed) localHandle = handle;
+            if (entity == playerPed) playerHandle = handle;
+            visit(entity, Protocol::InstanceFlags::Ped, Collection::Dynamic, handle);
+        });
+        uint32_t hp = 200;
+        if (localHandle >= 0) Natives::GetCharHealth(localHandle, &hp);
+        damageVignette.store(hp > 100 && hp < 140 ? float(140 - hp) / 40.0f * 0.45f : 0.f, std::memory_order_relaxed);
         if (staged && !refreshStatic && ageMs >= Scan::StartMs)
         {
             static const CpuScopes::Id prepareId("DXR.Static.Prefilter");
@@ -6109,7 +6098,7 @@ namespace
                     bounds.min[2] <= centre[2] + 8.0f;
                 selection = groundCandidate ? DrawableMeshes::GroundAndStorefronts : DrawableMeshes::Storefronts;
             }
-            const bool animated = candidate.animatedHandle >= 0;
+            const bool animated = (candidate.flags & Protocol::InstanceFlags::Building) && candidate.poolHandle >= 0;
             const bool distantVehicle = allowSkinned && candidate.distanceSquared > nonBuildingRadiusSquared;
             const bool building = stageLod && !animated && (candidate.flags & Protocol::InstanceFlags::Building);
             const uint32_t key = (building ? buildingKey : 0u) | (distantVehicle ? (1u << 23) : 0u) |
@@ -6435,10 +6424,10 @@ namespace
                     instance.detailedTexture = candidate.distanceSquared <= DetailedTextureRadiusSquared;
                     instance.closeTexture = candidate.distanceSquared <= CloseTextureRadiusSquared;
                     std::memcpy(instance.objectToWorld, candidate.placement.rows, sizeof(instance.objectToWorld));
-                    if (mesh->buildingBone && candidate.animatedHandle >= 0)
+                    if (mesh->buildingBone && candidate.poolHandle >= 0)
                     {
                         instance.owner = candidate.entity;
-                        staticCache.movingParts.push_back({std::move(instance), candidate.animatedHandle});
+                        staticCache.movingParts.push_back({std::move(instance), candidate.poolHandle});
                         instances.pop_back();
                     }
                     else if (!mesh->storefront && (mesh->window || mesh->facade))
@@ -6473,16 +6462,18 @@ namespace
         {
             for (const int32_t handle : staticCache.movingRoots)
             {
-                if (handle < 0 || (handle >> 8) >= buildingPool->m_nSize) continue;
-                if (auto* slot = buildingPool->GetAt(handle))
-                    visit(reinterpret_cast<uintptr_t>(slot), Protocol::InstanceFlags::Building, Collection::MovingRoot);
+                if (const auto slot = GtaIV::LivePoolEntity(buildingPool,handle))
+                    visit(slot, Protocol::InstanceFlags::Building, Collection::MovingRoot);
             }
         }
 
         auto snapshot = std::make_shared<Snapshot>();
         snapshot->swapRevision = staticCache.swaps.revision;
         snapshot->hidePlayerHead = FirstPersonHidesHead();
-        const auto driverCar = FirstPersonInVehicle() && playerPed ? SeatedVehicle(playerPed) : 0;
+        const auto pedPool = CPed::GetCheckedPedPool();
+        const auto vehiclePool = CVehicle::GetCheckedVehiclePool();
+        const bool checkDriver = FirstPersonInVehicle() && GtaIV::LivePoolEntity(pedPool,playerHandle) == playerPed;
+        const auto driverCar = checkDriver ? SeatedVehicle(playerHandle) : 0;
         snapshot->sceneEpoch = sceneEpoch;
         snapshot->signUV.resize(staticCache.signTracks.size());
         for (size_t j = 0; j < staticCache.signTracks.size(); ++j)
@@ -6512,6 +6503,7 @@ namespace
             const auto& candidate = candidates[i];
             if (candidate.flags & Protocol::InstanceFlags::Ped)
             {
+                if (GtaIV::LivePoolEntity(pedPool,candidate.poolHandle) != candidate.entity) continue;
                 resolved[i].first = pedParts.size();
                 if (candidate.distanceSquared <= nonBuildingRadiusSquared)
                     AppendPedMeshes(pedParts,candidate.entity,candidate.entity == playerPed,
@@ -6546,6 +6538,9 @@ namespace
             }
             const bool isPed = (candidate.flags & Protocol::InstanceFlags::Ped) != 0;
             const bool isCar = (candidate.flags & Protocol::InstanceFlags::Vehicle) != 0;
+            const auto handle = candidate.poolHandle;
+            if ((isCar || isPed) && GtaIV::LivePoolEntity(isCar ? vehiclePool : pedPool,handle) != candidate.entity)
+                continue;
             const auto body = isCar ? ReadVehicleState(candidate, models[candidate.model], now, vehicleBudget) : VehicleState{};
             const auto& rows = candidate.placement.rows;
             const float xyz[] = {rows[0][3], rows[1][3], rows[2][3]};
@@ -6577,21 +6572,24 @@ namespace
                                 contact = W::HullShape(uint32_t((std::min)(255.f,halfWidth*100.f+0.5f)),
                                     uint32_t(aft*10.f+0.5f),uint32_t(bow*10.f+0.5f));
                         }
-                        if (isPed && contact != W::Airborne)
-                            if (auto* pool = CPed::GetPedPool(); pool && Natives::IsCharSwimming(pool->GetIndex(reinterpret_cast<void*>(candidate.entity))))
-                                contact = W::Swim;
+                        if (isPed && contact != W::Airborne && Natives::IsCharSwimming(handle))
+                            contact = W::Swim;
                     }
                 }
             }
             const auto groupStart = snapshot->instances.size();
+            std::optional<uintptr_t> seat;
+            const auto seatVehicle = [&]()
+            {
+                if (!seat) seat = checkDriver && handle == playerHandle ? driverCar : SeatedVehicle(handle);
+                return *seat;
+            };
             const auto markGroup = [&](bool incomplete)
             {
-                auto* pool = isCar ? CVehicle::GetCheckedVehiclePool() : CPed::GetPedPool();
-                const auto handle = pool ? uint32_t(pool->GetIndex(reinterpret_cast<void*>(candidate.entity))) : uint32_t(candidate.entity);
                 const auto kind = isCar ? Protocol::InstanceFlags::Vehicle : Protocol::InstanceFlags::Ped;
-                const uint64_t key = (uint64_t(kind)<<48) | (uint64_t(candidate.model)<<32) | handle;
+                const uint64_t key = (uint64_t(kind)<<48) | (uint64_t(candidate.model)<<32) | uint32_t(handle);
                 if (groupStart == snapshot->instances.size() && !candidate.requiresPose &&
-                    (isCar || !SeatedVehicle(candidate.entity)))
+                    (isCar || !seatVehicle()))
                     snapshot->missingOwners.push_back({key,{xyz[0],xyz[1],xyz[2]}});
                 for (auto k=groupStart; k<snapshot->instances.size(); ++k)
                 {
@@ -6631,7 +6629,7 @@ namespace
                     else ++stats.invalidPoses;
                 }
                 Placement posed{{{1.f, 0.f, 0.f, xyz[0]}, {0.f, 1.f, 0.f, xyz[1]}, {0.f, 0.f, 1.f, xyz[2]}}};
-                const auto car = skinThisPed ? SeatedVehicle(candidate.entity) : 0;
+                const auto car = skinThisPed ? seatVehicle() : 0;
                 if (car)
                 {
                     const auto host = std::ranges::find(vehicleBounds, car, &VehicleBounds::entity);
@@ -6683,8 +6681,7 @@ namespace
                       Dot(toEye,toEye) <= poseCadence.nearDistance * poseCadence.nearDistance &&
                       !candidate.bounds.Intersects(camera.frustum))))
                 {
-                    if (auto* pool = CPed::GetPedPool())
-                        snapshot->reflectedPoses.Add(candidate.entity, pool->GetIndex(reinterpret_cast<void*>(candidate.entity)));
+                    snapshot->reflectedPoses.Add(candidate.entity, handle);
                 }
                 if (skinThisPed)
                     AddPedProps(candidate, models[candidate.model].info, pedPose, posed, *snapshot, stats, now, contact, waterZ);

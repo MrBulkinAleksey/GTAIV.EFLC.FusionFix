@@ -8,6 +8,19 @@
 
 namespace GtaIV
 {
+    // The game indexes the flag array without bounds checks in GetAt.
+    // A cached handle must still name the same occupied generation.
+    template<class Pool>
+    uintptr_t LivePoolEntity(Pool* pool, int32_t handle)
+    {
+        if (!pool || handle < 0 || (handle & 0x80) || (handle >> 8) >= pool->m_nSize ||
+            !pool->m_aFlags || !pool->m_aStorage || pool->m_nStorageSize <= 0)
+            return 0;
+        const auto slot = handle >> 8;
+        if (pool->m_aFlags[slot] != (handle & 0xff)) return 0;
+        return reinterpret_cast<uintptr_t>(pool->GetSlot(slot));
+    }
+
     // Queue only model IDs. Native pointers, placement and LOD decisions
     // are always read again when the next scan commits.
     struct LodWarmup

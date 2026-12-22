@@ -4706,6 +4706,25 @@ namespace
     };
 }
 
+TEST(scene_pool_handles_require_an_occupied_slot_of_the_same_generation)
+{
+    using GtaIV::LivePoolEntity;
+    ScanPool pool{};
+    const int32_t handle = (18 << 8) | 7;
+    pool.flags[18] = 7;
+    CHECK(LivePoolEntity(&pool,handle) == reinterpret_cast<uintptr_t>(&pool.data[18]));
+    CHECK(LivePoolEntity(&pool,-1) == 0);
+    CHECK(LivePoolEntity(&pool,19 << 8) == 0);
+    pool.flags[18] = 0x87;
+    CHECK(LivePoolEntity(&pool,handle) == 0);
+    CHECK(LivePoolEntity(&pool,handle | 0x80) == 0);
+    pool.flags[18] = 8;
+    CHECK(LivePoolEntity(&pool,handle) == 0);
+    CHECK(LivePoolEntity(&pool,handle+1) == reinterpret_cast<uintptr_t>(&pool.data[18]));
+    pool.m_aFlags = nullptr;
+    CHECK(LivePoolEntity(&pool,handle+1) == 0);
+}
+
 TEST(scene_lod_warmup_bounds_work_and_discards_the_old_view)
 {
     GtaIV::LodWarmup queue;
