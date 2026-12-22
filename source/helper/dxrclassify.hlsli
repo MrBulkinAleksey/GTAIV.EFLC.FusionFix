@@ -69,7 +69,7 @@ void ResetTiles(uint index : SV_GroupIndex)
 uint AgeAddress(uint2 tile)
 {
     const uint2 grid = (renderSize + 7u) / 8u;
-    return WORK_LIST_HEADER + grid.x * grid.y + tile.y * grid.x + tile.x;
+    return ReflectionTileBase + grid.x * grid.y + tile.y * grid.x + tile.x;
 }
 
 groupshared uint occupied, priorTileState;
@@ -193,7 +193,7 @@ void Classify(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
         {
             uint offset;
             InterlockedAdd(workList[0], 1u, offset);
-            workList[WORK_LIST_HEADER + offset] = group.x | (group.y << 16);
+            workList[ReflectionTileBase + offset] = group.x | (group.y << 16);
         }
     }
     else if (inside)
@@ -234,7 +234,7 @@ bool RemapTile(inout uint3 id)
     if ((flags & FlagTiles) == 0u) return true;
     const uint index = TileListIndex(id.x >> 3, id.y >> 3);
     if (index >= workList[0]) return false;
-    const uint tile = workList[WORK_LIST_HEADER + index];
+    const uint tile = workList[ReflectionTileBase + index];
     id.xy = uint2(tile & 65535u, tile >> 16) * 8u + (id.xy & 7u);
     return true;
 }

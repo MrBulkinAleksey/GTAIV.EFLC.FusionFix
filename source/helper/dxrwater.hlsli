@@ -254,13 +254,6 @@ float ShoreFoam(float3 relativePos, float2 slope, float dist, out float2 breaker
     return 0.78 * band * smoothstep(0.16,0.72,bubbles + band * 0.24) * fade;
 }
 
-// Water tiles follow the two full-resolution reflection lists.
-uint WaterTileBase()
-{
-    const uint2 grid = (renderSize + 7u) / 8u;
-    return WORK_LIST_HEADER + 2u * grid.x * grid.y;
-}
-
 float WaterReach()
 {
     return min(maxRayDistance, 160.0) * (1.0 - 0.45 * budgetPressure);
@@ -274,24 +267,35 @@ bool WaterSample(float4 g)
 [numthreads(8,8,1)]
 void ClassifyWater(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    if (lane == 0u) occupied = 0u;
+    const uint stateIndex = WaterTileStateBase(renderSize.x,renderSize.y) +
+        group.y * ((renderSize.x + 15u) / 16u) + group.x;
+    if (lane == 0u)
+    {
+        occupied = 0u;
+        priorTileState = 0u;
+        [branch] if (waterHistory & 1u)
+            priorTileState = PreviousTileState(workList[stateIndex],frame);
+    }
     GroupMemoryBarrierWithGroupSync();
     const bool inside = all(id.xy * 2u < renderSize);
     const bool wet = inside && WaterSample(waterGuide[LightingPixel(id.xy)]);
     if (WaveActiveAnyTrue(wet) && WaveIsFirstLane()) InterlockedOr(occupied, 1u);
     GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u && waterFlags)
+        workList[stateIndex] = NextTileState(priorTileState,frame,occupied,false,false);
     if (occupied)
     {
         if (lane == 0u)
         {
             uint index;
             InterlockedAdd(workList[WaterTileCountIndex], 1u, index);
-            workList[WaterTileBase() + index] = group.x | (group.y << 16);
+            workList[WaterTileBase(renderSize.x,renderSize.y) + index] = group.x | (group.y << 16);
         }
     }
-    else if (inside && waterFlags)
+    else if (inside && waterFlags && ClearedTileHistories(priorTileState) < 2u)
     {
-        // Resolve and the next history lookup both reject zero depth.
+        // Both alternating delta textures must report zero depth before
+        // a dry tile can skip stores. Old normal tags are then unreachable.
         waterDelta[id.xy] = 0.0;
     }
 }
@@ -505,7 +509,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
     {
         const uint index = TileListIndex(id.x >> 3, id.y >> 3);
         if (index >= workList[WaterTileCountIndex]) return;
-        const uint tile = workList[WaterTileBase() + index];
+        const uint tile = workList[WaterTileBase(renderSize.x,renderSize.y) + index];
         id.xy = uint2(tile & 65535u, tile >> 16) * 8u + (id.xy & 7u);
     }
     if (any(id.xy * 2u >= renderSize)) return;

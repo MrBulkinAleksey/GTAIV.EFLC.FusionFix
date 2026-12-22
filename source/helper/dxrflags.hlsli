@@ -472,6 +472,30 @@ static DXR_SHARED const DXR_UINT LensWords = 19u;
 static DXR_SHARED const DXR_UINT HeaderWords = EventCount + 64u * LensWords;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
 
+// Each grid has a compact dispatch list and an equally sized bank of
+// per-tile state. The shader uses the active grid, the host its capacity.
+static DXR_SHARED const DXR_UINT ReflectionTileBase = HeaderWords + 2u * GuideTiles;
+
+DXR_SHARED DXR_UINT WaterTileBase(DXR_UINT width, DXR_UINT height)
+{
+    return ReflectionTileBase + 2u * ((width + 7u) / 8u) * ((height + 7u) / 8u);
+}
+
+DXR_SHARED DXR_UINT WaterTileCapacity(DXR_UINT width, DXR_UINT height)
+{
+    return ((width + 15u) / 16u) * ((height + 15u) / 16u);
+}
+
+DXR_SHARED DXR_UINT WaterTileStateBase(DXR_UINT width, DXR_UINT height)
+{
+    return WaterTileBase(width,height) + WaterTileCapacity(width,height);
+}
+
+DXR_SHARED DXR_UINT WorkListWords(DXR_UINT width, DXR_UINT height)
+{
+    return WaterTileStateBase(width,height) + WaterTileCapacity(width,height);
+}
+
 static DXR_SHARED const float SpatialRoughness = 0.25f;
 static DXR_SHARED const float SpatialRoughnessTolerance = 0.12f;
 

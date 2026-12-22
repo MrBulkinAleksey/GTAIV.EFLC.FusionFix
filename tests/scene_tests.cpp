@@ -2059,6 +2059,44 @@ TEST(adaptive_reflection_contrast_uses_a_distinct_neighbour_at_the_border)
         }
 }
 
+TEST(water_tile_state_is_disjoint_from_both_indirect_lists_at_dynamic_resolutions)
+{
+    using namespace DxrReflections;
+    for (unsigned w : {1u,8u,16u,17u,853u,1280u,1920u})
+        for (unsigned h : {1u,8u,16u,17u,533u,800u,1080u})
+        {
+            const unsigned reflection = (1u + (w-1u)/8u) * (1u + (h-1u)/8u);
+            const unsigned water = (1u + (w-1u)/16u) * (1u + (h-1u)/16u);
+            CHECK(WaterTileBase(w,h) == HeaderWords + 2u * GuideTiles + 2u * reflection);
+            CHECK(WaterTileStateBase(w,h) == WaterTileBase(w,h) + water);
+            CHECK(WorkListWords(w,h) == WaterTileStateBase(w,h) + water);
+            CHECK(WorkListWords(w,h) <= WorkListWords(1920u,1080u));
+        }
+}
+
+TEST(dry_water_tiles_clear_each_destination_after_wet_frames_or_a_history_reset)
+{
+    using namespace DxrReflections;
+    unsigned word = 0u, clears = 0u;
+    bool wet[2]{true,true};
+    for (unsigned frame = 1u; frame <= 14u; ++frame)
+    {
+        const bool occupied = frame == 5u || frame == 6u;
+        const bool reset = frame == 1u || frame == 11u;
+        if (reset) wet[0] = wet[1] = true;
+        const unsigned prior = reset ? 0u : PreviousTileState(word,frame);
+        word = NextTileState(prior,frame,occupied ? 1u : 0u,false,false);
+        if (occupied) wet[frame & 1u] = true;
+        else if (ClearedTileHistories(prior) < 2u)
+        {
+            ++clears;
+            wet[frame & 1u] = false;
+        }
+        CHECK(wet[frame & 1u] == occupied);
+    }
+    CHECK(clears == 6u);
+}
+
 TEST(inactive_reflection_tiles_clear_both_histories_before_skipping_stores)
 {
     using namespace DxrReflections;

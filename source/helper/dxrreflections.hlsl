@@ -296,7 +296,6 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 // GPU-only banks, separate from the CPU counter and lens readback.
 #define GUIDE_AGES HeaderWords
 #define GUIDE_OBSERVATIONS (GUIDE_AGES + GuideTiles)
-#define WORK_LIST_HEADER (GUIDE_OBSERVATIONS + GuideTiles)
 RWStructuredBuffer<uint> workList : register(u11);
 RWStructuredBuffer<uint> dispatchArgs : register(u12);
 

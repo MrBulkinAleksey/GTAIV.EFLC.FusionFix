@@ -807,6 +807,7 @@ namespace DxrReflections
                 {
                     const auto update = wakeClock.Advance(frame->WaterTimeMs,keepWakes && travel < 64.f);
                     if (previousWater && !update.reset && (cb.flags & F::HistoryValid) && alignment > 0.8f &&
+                        lastTiledWater == tiledWater &&
                         lastWater == cb.waterFlags && lastWaterIntensity == cb.waterIntensity)
                         cb.waterHistory |= 1u;
                     cb.rippleCount = ripples.Prepare(scene, cb.eyePosition, cb.gridOrigin, frame->WaterTimeMs,
@@ -1568,6 +1569,7 @@ namespace DxrReflections
                 lastShortHistory = shadeSurface && useShortHistory;
                 lastLocalReservoirs = useReservoirs;
                 lastWater = cb.waterFlags;
+                lastTiledWater = tiledWater;
                 lastWaterIntensity = cb.waterIntensity;
                 std::memcpy(previousEye, cb.eyePosition, sizeof(previousEye));
                 std::memcpy(previousForward, cb.worldToClip[3], sizeof(previousForward));
@@ -1829,7 +1831,7 @@ namespace DxrReflections
         bool waterProbeReady[FrameSlots]{};
         bool waterTilesFailed = false, waterDetected = false;
         ComPtr<ID3D12Resource> waterDelta, previousWater, waterNormals, previousWaterNormals;
-        bool waterFailed = false;
+        bool waterFailed = false, lastTiledWater = false;
         uint32_t lastWater = 0;
         float lastWaterIntensity = 0.f;
         float previousEye[3]{}, previousForward[3]{};
@@ -2559,6 +2561,7 @@ namespace DxrReflections
             previousWaterNormals.Reset();
             waterFailed = false;
             lastWater = 0;
+            lastTiledWater = false;
             reservoirs.Reset();
             previousReservoirs.Reset();
             giReservoirs.Reset();
@@ -2638,8 +2641,7 @@ namespace DxrReflections
             {
                 try
                 {
-                    const UINT waterTiles = ((w + 15) / 16) * ((h + 15) / 16);
-                    workList = MakeBuffer(4 * (HeaderWords + 2 * GuideTiles + 2 * ((w + 7) / 8) * ((h + 7) / 8) + waterTiles));
+                    workList = MakeBuffer(4 * WorkListWords(w,h));
                     dispatchArgs = MakeBuffer(2 * sizeof(D3D12_DISPATCH_ARGUMENTS));
                 }
                 catch (const std::exception&)
