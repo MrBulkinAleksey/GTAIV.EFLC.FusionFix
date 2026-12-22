@@ -230,7 +230,7 @@ float3 RestoreCachedLight(float3 irradiance, float3 albedo, bool world)
 }
 
 float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, float spread, bool storefront,
-    out float confidence, float screenCacheWeight = 1.0, bool reflection = false, float floorStrength = 0.0)
+    out float confidence, float screenCacheWeight = 1.0, bool reflection = false, float facadeStrength = 0.0)
 {
 #ifndef DXR_COMPACT_TRACE
     float3 tickerColour;
@@ -254,8 +254,8 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     // a corner. Only the side facing the camera can use its screen light.
     float facing = 1.0;
     float screenWeight = 1.0;
-    const bool floorCandidate = floorStrength > 0.0 && !hit.dynamic && !hit.foliage && (world || hit.staticBuilding);
-    if (world || floorCandidate)
+    const bool facadeCandidate = facadeStrength > 0.0 && !hit.dynamic && !hit.foliage && (world || hit.staticBuilding);
+    if (world || facadeCandidate)
     {
         const float3 face = RayFace(hit);
         if (world)
@@ -263,7 +263,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
             facing = dot(face,eye-hitPos);
             screenCacheWeight = min(screenCacheWeight,ReflectedWorldCacheWeight(hit.t,facing));
         }
-        if (floorCandidate) screenWeight = FloorScreenWeight(floorStrength,hit.t,face.z);
+        if (facadeCandidate) screenWeight = FacadeScreenWeight(facadeStrength,hit.t,face.z);
     }
     screenCacheWeight = min(screenCacheWeight,screenWeight);
     if (!hit.customPbr && facing > 0.0 && screenWeight > 0.0)
@@ -371,7 +371,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     }
     LightEvalOptions options = SurfaceLightOptions(reflection, storefront);
     // A reduced screen weight already excludes both local cache writes.
-    options.floorWeight = 1.0 - screenWeight;
+    options.facadeWeight = 1.0 - screenWeight;
     float3 rebuilt = RebuiltLight(hit, hitPos, viewDir, options);
     // Limit both endpoints before blending. Clipping after interpolation
     // makes the brighter estimate take over near the projection boundary.

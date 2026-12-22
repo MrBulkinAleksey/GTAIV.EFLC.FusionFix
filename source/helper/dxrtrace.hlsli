@@ -579,10 +579,10 @@ void GatherReflection(uint3 id, out ReflectionJob job)
             (mainSearch || budgetPressure < 0.75))
         {
             float reach = mainSearch ? lerp(6.0,3.0,budgetPressure) : 2.0;
-            // A screen-only contact cannot blend in local floor lighting.
+            // A screen-only contact cannot blend in local wall or floor lighting.
             const bool contactHit = StaticScreenContact(relativeOrigin,reflDir,min(ray.TMax,reach),8u,0.1,screen);
             if (contactHit && (vehicle ||
-                FloorScreenWeight(FloorLightingStrength(shading.z,rough),screen.travel,screen.normalZ) >= 1.0))
+                FacadeScreenWeight(FacadeLightingStrength(shading.z,rough),screen.travel,screen.normalZ) >= 1.0))
             {
                 mapped = secondaryColor[screen.pixel].rgb;
                 mappedHit = all(isfinite(mapped));
@@ -681,7 +681,7 @@ void FinishReflection(ReflectionJob job)
             if ((hit.family & MetaPavement) && hit.t < 6.0 && vehicle)
                 screenCacheWeight = smoothstep(3.0, 6.0, hit.t);
             radiance = ShadeHit(hit, hitPos, eye, -reflDir, rough * rough * 0.07 * 0.3, false, confidence,
-                screenCacheWeight, true, vehicle ? 0.0 : FloorLightingStrength(shading.z,rough));
+                screenCacheWeight, true, vehicle ? 0.0 : FacadeLightingStrength(shading.z,rough));
             movingHit = hit.dynamic;
             radiance = InspectHit(hit, radiance);
         }

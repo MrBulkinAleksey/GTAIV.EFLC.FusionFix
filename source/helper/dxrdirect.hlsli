@@ -3,7 +3,7 @@ struct LightEvalOptions
     bool reflection;
     bool storefront;
     bool probePass;
-    float floorWeight;
+    float facadeWeight;
 };
 
 LightEvalOptions SurfaceLightOptions(bool reflection = false, bool storefront = false)
@@ -240,8 +240,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     }
     const bool tail = chosen != 0xffffffffu && chosenScore > 0.002 && reservoirTotal > 0.0;
     float secondShadow = 0.0;
-    [branch] if (options.floorWeight > 0.0)
-        secondShadow = SecondFloorShadow(options.floorWeight,bestScore.y,bestScore.z,budgetPressure);
+    [branch] if (options.facadeWeight > 0.0)
+        secondShadow = SecondFacadeShadow(options.facadeWeight,bestScore.y,bestScore.z,budgetPressure);
     [loop]
     for (uint rank = 0; rank < (tail ? 5u : 4u); ++rank)
     {

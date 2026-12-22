@@ -3076,43 +3076,63 @@ TEST(reflected_world_rejects_borrowed_shadows_on_hidden_and_nearby_faces)
 
 TEST(polished_vertical_reflections_light_nearby_floor_independently_of_camera_occlusion)
 {
-    using DxrReflections::FloorLightingStrength;
-    using DxrReflections::FloorScreenWeight;
-    const float pane = FloorLightingStrength(-0.01f,31.f / 255.f);
+    using DxrReflections::FacadeLightingStrength;
+    using DxrReflections::FacadeScreenWeight;
+    const float pane = FacadeLightingStrength(-0.01f,31.f / 255.f);
     CHECK(pane == 1.f);
     // Both sides of a vertical storefront with default glass roughness.
     for (float normalZ : {-0.1f,0.1f})
     {
-        const float storefront = FloorLightingStrength(normalZ,0.12f);
+        const float storefront = FacadeLightingStrength(normalZ,0.12f);
         CHECK(storefront == pane);
-        CHECK(FloorScreenWeight(storefront,3.f,1.f) == 0.f);
-        CHECK(FloorScreenWeight(storefront,3.f,0.f) == 1.f);
+        CHECK(FacadeScreenWeight(storefront,3.f,1.f) == 0.f);
     }
-    CHECK(FloorScreenWeight(pane,1.5f,1.f) == 0.f);
-    CHECK(FloorScreenWeight(pane,4.f,0.9f) == 0.f);
-    CHECK(FloorScreenWeight(pane,6.f,1.f) == 0.5f);
-    CHECK(FloorScreenWeight(pane,8.f,1.f) == 1.f);
-    CHECK(FloorScreenWeight(pane,2.f,0.f) == 1.f);
-    CHECK(FloorScreenWeight(pane,2.f,-1.f) == 1.f);
-    CHECK(FloorScreenWeight(0.f,2.f,1.f) == 1.f);
-    CHECK(FloorLightingStrength(0.25f,0.1f) == 0.f);
-    CHECK(FloorLightingStrength(0.f,0.22f) == 0.f);
-    CHECK(FloorLightingStrength(0.2f,0.12f) == FloorLightingStrength(-0.2f,0.12f));
-    const float slope = FloorScreenWeight(pane,2.f,0.8f);
+    CHECK(FacadeScreenWeight(pane,1.5f,1.f) == 0.f);
+    CHECK(FacadeScreenWeight(pane,4.f,0.9f) == 0.f);
+    CHECK(FacadeScreenWeight(pane,6.f,1.f) == 0.5f);
+    CHECK(FacadeScreenWeight(pane,8.f,1.f) == 1.f);
+    CHECK(FacadeScreenWeight(pane,2.f,-1.f) == 1.f);
+    CHECK(FacadeScreenWeight(0.f,2.f,1.f) == 1.f);
+    CHECK(FacadeLightingStrength(0.25f,0.1f) == 0.f);
+    CHECK(FacadeLightingStrength(0.f,0.22f) == 0.f);
+    CHECK(FacadeLightingStrength(0.2f,0.12f) == FacadeLightingStrength(-0.2f,0.12f));
+    const float slope = FacadeScreenWeight(pane,2.f,0.8f);
     CHECK(slope > 0.f && slope < 1.f);
 }
 
-TEST(reflected_floor_second_shadow_follows_local_weight_and_fades_before_rank_changes)
+TEST(reflected_walls_keep_the_same_light_on_both_sides_of_a_camera_occluder)
 {
-    using DxrReflections::SecondFloorShadow;
-    CHECK(SecondFloorShadow(0.f,1.f,0.f,0.f) == 0.f);
-    CHECK(SecondFloorShadow(1.f,0.002f,0.f,0.f) == 0.f);
-    CHECK(SecondFloorShadow(1.f,1.f,0.8f,0.f) == 1.f);
-    CHECK(SecondFloorShadow(0.5f,1.f,0.f,0.25f) == 0.5f);
-    CHECK(SecondFloorShadow(1.f,1.f,0.f,0.375f) == 0.5f);
-    CHECK(SecondFloorShadow(1.f,1.f,0.f,0.5f) == 0.f);
-    CHECK(std::abs(SecondFloorShadow(1.f,1.f,0.9f,0.f) - 0.5f) < 1e-5f);
-    CHECK(SecondFloorShadow(1.f,1.f,1.f,0.f) == 0.f);
+    using DxrReflections::FacadeLightingStrength;
+    using DxrReflections::FacadeScreenWeight;
+    for (float roughness : {0.12f,31.f / 255.f})
+    {
+        const float strength = FacadeLightingStrength(0.f,roughness);
+        for (float normalZ : {-0.15f,0.f,0.15f})
+        {
+            CHECK(FacadeScreenWeight(strength,2.f,normalZ) == 0.f);
+            CHECK(FacadeScreenWeight(strength,4.f,normalZ) == 0.f);
+            CHECK(FacadeScreenWeight(strength,6.f,normalZ) == 0.5f);
+            CHECK(FacadeScreenWeight(strength,8.f,normalZ) == 1.f);
+        }
+        const float slope = FacadeScreenWeight(strength,2.f,0.2f);
+        CHECK(slope > 0.f && slope < 1.f);
+        CHECK(FacadeScreenWeight(strength,2.f,-0.2f) == slope);
+        CHECK(FacadeScreenWeight(strength,2.f,0.25f) == 1.f);
+    }
+    CHECK(FacadeScreenWeight(0.f,2.f,0.f) == 1.f);
+}
+
+TEST(reflected_facade_second_shadow_follows_local_weight_and_fades_before_rank_changes)
+{
+    using DxrReflections::SecondFacadeShadow;
+    CHECK(SecondFacadeShadow(0.f,1.f,0.f,0.f) == 0.f);
+    CHECK(SecondFacadeShadow(1.f,0.002f,0.f,0.f) == 0.f);
+    CHECK(SecondFacadeShadow(1.f,1.f,0.8f,0.f) == 1.f);
+    CHECK(SecondFacadeShadow(0.5f,1.f,0.f,0.25f) == 0.5f);
+    CHECK(SecondFacadeShadow(1.f,1.f,0.f,0.375f) == 0.5f);
+    CHECK(SecondFacadeShadow(1.f,1.f,0.f,0.5f) == 0.f);
+    CHECK(std::abs(SecondFacadeShadow(1.f,1.f,0.9f,0.f) - 0.5f) < 1e-5f);
+    CHECK(SecondFacadeShadow(1.f,1.f,1.f,0.f) == 0.f);
 }
 
 TEST(ambient_visibility_retains_corner_weights_and_does_not_shift_ordinary_streams)
@@ -7366,12 +7386,11 @@ TEST(scene_vertical_finish_preserves_the_facade_mask_and_existing_materials)
     CHECK(finish(0.5f, base, 0.f, 138) == base);
     CHECK(FinishGlossBound(base, 0.5f, 0.f, 0.f, 0.f, 0.f) == base);
     CHECK(MayNeedFacadeRay(base,bright));
-    CHECK(NeedsFacadeRay(base,bright,-1.f,5.f));
-    CHECK(NeedsFacadeRay(base,0.79f,-0.01f,11.9f));
-    CHECK(!NeedsFacadeRay(base,bright,0.f,5.f));
-    CHECK(!NeedsFacadeRay(base,bright,-1.f,12.f));
-    CHECK(!NeedsFacadeRay(base,0.78f,-1.f,5.f));
-    CHECK(!NeedsFacadeRay(base,finish(0.5f,base,0.f,2),-1.f,5.f));
+    CHECK(NeedsFacadeRay(base,bright,5.f));
+    CHECK(NeedsFacadeRay(base,0.79f,11.9f));
+    CHECK(!NeedsFacadeRay(base,bright,12.f));
+    CHECK(!NeedsFacadeRay(base,0.78f,5.f));
+    CHECK(!NeedsFacadeRay(base,finish(0.5f,base,0.f,2),5.f));
     CHECK(!MayNeedFacadeRay(0.95f,0.95f));
 }
 

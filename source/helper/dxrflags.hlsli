@@ -318,24 +318,30 @@ DXR_SHARED float ReflectedWorldCacheWeight(float travel, float facing)
     return facing <= 0.f ? 0.f : 1.f - NearWorldWeight(travel);
 }
 
-// A railing between the camera and the floor cuts its silhouette into
-// reprojected light. Use one lighting model across the nearby reflected
-// floor, including the parts the camera could see directly.
-DXR_SHARED float FloorLightingStrength(float receiverZ, float roughness)
+DXR_SHARED float VerticalSurfaceWeight(float normalZ)
 {
-    const float vertical = FadeAtLimit(receiverZ < 0.f ? -receiverZ : receiverZ,0.15f,0.25f);
-    return vertical * FadeAtLimit(roughness,0.15f,0.22f);
+    return FadeAtLimit(normalZ < 0.f ? -normalZ : normalZ,0.15f,0.25f);
 }
 
-DXR_SHARED float FloorScreenWeight(float strength, float travel, float floorZ)
+// A foreground object hides part of a reflected wall or floor from the
+// camera. Rebuild both sides of that silhouette with the same lighting.
+DXR_SHARED float FacadeLightingStrength(float receiverZ, float roughness)
 {
-    return 1.f - strength * FadeAtLimit(-floorZ,-0.9f,-0.7f) * NearWorldWeight(travel);
+    return VerticalSurfaceWeight(receiverZ) * FadeAtLimit(roughness,0.15f,0.22f);
 }
 
-// When a nearby floor loses its screen lighting, two overlapping lamps
+DXR_SHARED float FacadeScreenWeight(float strength, float travel, float hitZ)
+{
+    // The two ramps have disjoint support. Keep ceilings and steep slopes
+    // eligible for the ordinary screen path.
+    const float surface = VerticalSurfaceWeight(hitZ) + FadeAtLimit(-hitZ,-0.9f,-0.7f);
+    return 1.f - strength * surface * NearWorldWeight(travel);
+}
+
+// When a nearby surface loses its screen lighting, two overlapping lamps
 // can exchange first place. Shadow both across that boundary. Fade out
 // the second test before another light can displace it at the next rank.
-DXR_SHARED float SecondFloorShadow(float localWeight, float second, float third, float pressure)
+DXR_SHARED float SecondFacadeShadow(float localWeight, float second, float third, float pressure)
 {
     if (localWeight <= 0.f || second <= 0.002f || third >= second) return 0.f;
     return localWeight * FadeAtLimit(third,0.8f * second,second) * FadeAtLimit(pressure,0.25f,0.5f);
@@ -1508,16 +1514,16 @@ DXR_SHARED bool VerticalFinishApplies(float normalZ, float material)
     return normalZ > -0.15f && normalZ < 0.15f && material < (0.5f / 255.f);
 }
 
-// SSR_PS can prefer a ray below eye level on a nearby polished facade.
+// SSR_PS can prefer a ray across the full height of a polished facade.
 // Include the entire transition even if the screen trace reports a hit.
 DXR_SHARED bool MayNeedFacadeRay(float gloss, float finished)
 {
     return finished > gloss && finished > 0.78f;
 }
 
-DXR_SHARED bool NeedsFacadeRay(float gloss, float finished, float relativeZ, float distanceToEye)
+DXR_SHARED bool NeedsFacadeRay(float gloss, float finished, float distanceToEye)
 {
-    return MayNeedFacadeRay(gloss,finished) && relativeZ < 0.f && distanceToEye < 12.f;
+    return MayNeedFacadeRay(gloss,finished) && distanceToEye < 12.f;
 }
 
 // Wet and vertical surfaces still need a normal test after this cheap upper bound.

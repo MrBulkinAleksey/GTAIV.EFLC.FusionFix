@@ -1404,7 +1404,7 @@ TraceOutput SSRTrace_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS)
     o.colour = HitColour(hit, fReflectionBlur);
     // Only the plateau of SSR_PS's preference ramp is fully ray-owned.
     // DenoiseSurface reads confidence and SSRTemporal_PS reads distance.
-    if (fUseRayReflections > 0.5 && finishGloss >= 0.85 && dot(C,C) <= 64.0 && ViewToWorld(C).z <= -0.5)
+    if (fUseRayReflections > 0.5 && finishGloss >= 0.85 && dot(C,C) <= 64.0)
     {
         o.colour.a *= kFacadeFallback;
         o.distance = 0.0;
@@ -1656,10 +1656,9 @@ float4 SSR_PS(float2 uv : TEXCOORD0, float2 vPos : VPOS) : COLOR0
         float3 C = ReconstructViewPos(vPos, DecodeDepth(rawDepth));
         float distanceToEye = length(C);
         float nearWeight = 1.0 - smoothstep(35.0, 45.0, distanceToEye);
-        // Match NeedsFacadeRay. Reprojected floor light otherwise reveals
-        // camera occluders wherever the SSR march switches to a miss.
-        preferRay = facade * smoothstep(0.0, 0.5, -ViewToWorld(C).z) *
-            (1.0 - smoothstep(8.0, 12.0, distanceToEye));
+        // Match NeedsFacadeRay. A reflected wall can cross eye level
+        // without changing its lighting source.
+        preferRay = facade * (1.0 - smoothstep(8.0, 12.0, distanceToEye));
         [branch]
         if (nearWeight > 0.0 && (r.a < 0.85 || preferRay > 0.0))
         {

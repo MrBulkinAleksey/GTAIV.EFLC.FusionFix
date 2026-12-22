@@ -225,7 +225,7 @@ uint SelectReceiver(uint2 p, bool sharedMask, bool lighting, out float3 relative
         {
             CountEvent(9);
             bool covered = false;
-            if (!earlySsr && !NeedsFacadeRay(spec.g,gloss,relative.z,distanceToEye))
+            if (!earlySsr && !NeedsFacadeRay(spec.g,gloss,distanceToEye))
             {
                 if (sharedMask) covered = SharedSsrSkip(p);
                 else covered = IsSsrSkipped(p);
