@@ -273,7 +273,7 @@ void ClassifyWater(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uin
     {
         occupied = 0u;
         priorTileState = 0u;
-        [branch] if (waterHistory & 1u)
+        [branch] if ((waterHistory & ReuseWaterHistory) && !(disabledOptimizations & DisableLightingStores))
             priorTileState = PreviousTileState(workList[stateIndex],frame);
     }
     GroupMemoryBarrierWithGroupSync();
@@ -472,7 +472,7 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
     const uint visibility = waterBounce.w > 0.0 && (!sunlit || blocked) ? 1u : 0u;
     stamp = xy.x | (xy.y << 10u) | (uint(round(saturate(g.w)*255.0)) << 20u) |
         WaterHistoryFlags(kind | visibility,rejectHistory,dynamicReflection);
-    if ((waterHistory & 1u) && (flags & FlagHistoryValid) && !rejectHistory)
+    if ((waterHistory & ReuseWaterHistory) && (flags & FlagHistoryValid) && !rejectHistory)
     {
         // Project the virtual object for reflection-dominated pixels. Keep
         // receiver depth for validation, as the target stores water depth.
@@ -505,7 +505,7 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
 [numthreads(8,8,1)]
 void TraceWater(uint3 id : SV_DispatchThreadID)
 {
-    if (waterHistory & 2u)
+    if (waterHistory & WaterTileDispatch)
     {
         const uint index = TileListIndex(id.x >> 3, id.y >> 3);
         if (index >= workList[WaterTileCountIndex]) return;

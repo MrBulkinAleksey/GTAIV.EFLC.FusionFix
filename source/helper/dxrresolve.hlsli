@@ -428,10 +428,15 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const uint activity = tiled ? ResolveOwnerActivity(resolveActivity,home.x,home.y) : (surface ? 0xffffffffu : 0u);
     const bool mirrorTile = MirrorTile(id.xy);
     const bool optics = mirrorTile || (passOptions.w & HasMedia);
+    // The full-resolution water and spray path above still covers the
+    // horizon. Hull caustics require at least one traced water cell.
+    bool mayBounce = waterBounce.w > 0.0;
+    [branch] if (mayBounce && (waterHistory & WaterTileDispatch))
+        mayBounce = workList[WaterTileCountIndex] != 0u;
     // Empty neighbourhoods need no depth or world reconstruction unless
     // an independent full-resolution effect can still modify this pixel.
     [branch] if (!activity && !optics && !(flags & FlagFog) && !sprayMask &&
-        !(waterBounce.w > 0.0) && !HasFlashShadows())
+        !mayBounce && !HasFlashShadows())
     {
         if (historyOwner && tiled) StoreDarkHistory(home);
         litComposite[id.xy] = source;
@@ -483,7 +488,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     float4 fog = float4(0,0,0,1);
     if (flags & FlagFog) fog = FogAt(id.xy,reach);
     const float rise = relativePos.z + waterBounce.z;
-    const bool nearWater = waterBounce.w > 0.0 && reach < 24.0 && rise > 0.025 && rise < 2.4;
+    const bool nearWater = mayBounce && reach < 24.0 && rise > 0.025 && rise < 2.4;
     if (optical || !valid || (!surface && !nearWater && !HasFlashShadows()) || depth <= 0.01 || depth > 100.0)
     {
         litComposite[id.xy] = float4(lerp(front * fog.a + fog.rgb,spray.rgb,spray.a), source.a);

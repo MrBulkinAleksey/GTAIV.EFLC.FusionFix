@@ -582,7 +582,7 @@ namespace DxrReflections
                     alignment += cb.worldToClip[3][k] * previousForward[k];
                 }
                 const bool tiledWater = cb.waterFlags && waterTiles;
-                if (tiledWater) cb.waterHistory |= 2u;
+                if (tiledWater) cb.waterHistory |= WaterTileDispatch;
                 cb.waterIntensity = frame->WaterIntensity;
                 cb.waterTime = float(frame->WaterTimeMs % 1000000u) * 0.001f;
                 cb.parity = parity;
@@ -809,7 +809,7 @@ namespace DxrReflections
                     if (previousWater && !update.reset && (cb.flags & F::HistoryValid) && alignment > 0.8f &&
                         lastTiledWater == tiledWater &&
                         lastWater == cb.waterFlags && lastWaterIntensity == cb.waterIntensity)
-                        cb.waterHistory |= 1u;
+                        cb.waterHistory |= ReuseWaterHistory;
                     cb.rippleCount = ripples.Prepare(scene, cb.eyePosition, cb.gridOrigin, frame->WaterTimeMs,
                         update, frame->Fx);
                 }

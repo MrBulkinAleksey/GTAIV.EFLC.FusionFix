@@ -707,6 +707,8 @@ For timing, turn off `RayTracingRayCounters` and the lens inspection view. Check
 
 `DXR water dispatch` separates zero-tile indirect submissions from those with visible water. Compare dry and wet times and check sample counts before attributing the full water interval to ray tracing. The helper copies the existing tile count every 13th scene frame after the last timestamp, or uses the full counter readback when profiling. The wet mean counts 16 × 16 screen tiles with at least one candidate. Discovery and direct dispatches have no paired count and are excluded.
 
+Pan from the water to a dry wall for at least three frames and back. After both alternating water textures have been cleared, dry tiles skip further clears. Compare the **prepare** interval with `RayTracingPerfDisable` at 0 and 67108864. Repeat across a resolution change and check the waterline for stale highlights. With caustics on and zero occupied tiles, the opaque resolve skips reflected sunlight from water. Distant water still receives fog and spray.
+
 ## Checking DXR world startup
 
 With RayTracedReflectionsBlasBudget set to 0, compare the helper’s startup adapter line with RayTracing.Budget when the scene first connects. Both should report the same local memory budget to within one MiB, even with multiple GPUs. Later usage reports can change during play. The chosen BLAS budget stays fixed for this helper. The automatic limits are 512, 768, 1024 and 1536 MiB, with steps at 6500, 10000 and 14000 MiB of local budget. A missing query uses 1024 MiB. Check a manual override after restarting and verify the same value in the scene log.
