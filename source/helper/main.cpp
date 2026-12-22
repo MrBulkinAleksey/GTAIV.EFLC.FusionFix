@@ -1217,7 +1217,7 @@ namespace
                 if (!ConfigureGeneration(true, frame.frameId, hud)) return false;
             }
 
-            auto prepare = RenderScene::DX12::MakeFrameGenPrepare(cmd, frame);
+            auto prepare = RenderScene::DX12::MakeFrameGenPrepare(cmd, frame, amdSwapChain);
             auto result = runtime.api.Dispatch(&frameGeneration, &prepare.header);
             if (result != FFX_API_RETURN_OK)
             {
@@ -1257,23 +1257,16 @@ namespace
         // again before its Present, which generates the frame from the last configuration (another frame's resets it)
         bool ConfigureGeneration(bool enabled, uint64_t frameId, ID3D12Resource* hudLess, bool async = false)
         {
-            ffxConfigureDescFrameGeneration configure{};
-            configure.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-            configure.swapChain = amdSwapChain;
-            configure.frameGenerationEnabled = enabled;
+            auto configure = RenderScene::DX12::MakeFrameGenConfig(frameId, displayWidth, displayHeight, hudLess,
+                amdSwapChain, enabled);
             // AMD Present owns its callback on the direct queue. Manual generation may
             // overlap the next Prepare only with SDK resources indexed by frameID.
             configure.allowAsyncWorkloads = async && !amdSwapChain;
-            configure.flags = amdSwapChain ? 0u : static_cast<uint32_t>(FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY);
             if (amdSwapChain)
             {
                 configure.frameGenerationCallback = GenerateCallback;
                 configure.frameGenerationCallbackUserContext = this;
             }
-            configure.generationRect = { 0, 0, static_cast<int32_t>(displayWidth), static_cast<int32_t>(displayHeight) };
-            configure.frameID = frameId;
-            if (hudLess)
-                configure.HUDLessColor = ffxApiGetResourceDX12(hudLess, FFX_API_RESOURCE_STATE_COMPUTE_READ);
             auto result = runtime.api.Configure(&frameGeneration, &configure.header);
             if (result != FFX_API_RETURN_OK)
             {
@@ -1427,11 +1420,8 @@ namespace
             bool detached = true;
             if (frameGeneration)
             {
-                ffxConfigureDescFrameGeneration configure{};
-                configure.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-                configure.swapChain = amdSwapChain;
-                configure.frameGenerationEnabled = false;
-                configure.generationRect = { 0, 0, static_cast<int32_t>(displayWidth), static_cast<int32_t>(displayHeight) };
+                auto configure = RenderScene::DX12::MakeFrameGenConfig(0, displayWidth, displayHeight, nullptr,
+                    amdSwapChain, false);
                 const auto result = runtime.api.Configure(&frameGeneration, &configure.header);
                 detached = result == FFX_API_RETURN_OK;
                 if (!detached) Log("AMD swap chain callback detach failed (%u), discarding the chain", result);

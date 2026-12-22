@@ -8,6 +8,7 @@
 #endif
 #include <windows.h>
 #include <d3d12.h>
+#include <dxgi.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -309,12 +310,35 @@ namespace RenderScene::DX12
         return dispatch;
     }
 
-    inline ffxDispatchDescFrameGenerationPrepareV2 MakeFrameGenPrepare(ID3D12GraphicsCommandList* cmd, const FrameGenInputs& in)
+    // Both Configure and PrepareV2 describe the same presentation path.
+    // Only manual interpolation bypasses the SDK swap chain.
+    constexpr uint32_t FrameGenDispatchFlags(IDXGISwapChain* sdkSwapChain)
+    {
+        return sdkSwapChain ? 0u : static_cast<uint32_t>(FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY);
+    }
+
+    inline ffxConfigureDescFrameGeneration MakeFrameGenConfig(uint64_t frameId, uint32_t width, uint32_t height,
+        ID3D12Resource* hudLess, IDXGISwapChain* swapChain = nullptr, bool enabled = true)
+    {
+        ffxConfigureDescFrameGeneration cfg{};
+        cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+        cfg.swapChain = swapChain;
+        cfg.frameGenerationEnabled = enabled;
+        cfg.flags = FrameGenDispatchFlags(swapChain);
+        cfg.generationRect = { 0, 0, int32_t(width), int32_t(height) };
+        cfg.frameID = frameId;
+        if (hudLess)
+            cfg.HUDLessColor = ffxApiGetResourceDX12(hudLess, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        return cfg;
+    }
+
+    inline ffxDispatchDescFrameGenerationPrepareV2 MakeFrameGenPrepare(ID3D12GraphicsCommandList* cmd,
+        const FrameGenInputs& in, IDXGISwapChain* sdkSwapChain = nullptr)
     {
         ffxDispatchDescFrameGenerationPrepareV2 prepare{};
         prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
         prepare.frameID = in.frameId;
-        prepare.flags = FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY;
+        prepare.flags = FrameGenDispatchFlags(sdkSwapChain);
         prepare.commandList = cmd;
         prepare.renderSize = { in.renderWidth, in.renderHeight };
         prepare.jitterOffset = { in.jitterX, in.jitterY };
@@ -650,15 +674,7 @@ namespace RenderScene::DX12
                 !maxGenerationInput.Contains(in.renderWidth, in.renderHeight))
                 return false;
 
-            ffxConfigureDescFrameGeneration cfg{};
-            cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-            cfg.frameGenerationEnabled = true;
-            cfg.allowAsyncWorkloads = false;
-            cfg.flags = static_cast<uint32_t>(FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY);
-            cfg.generationRect = { 0, 0, int32_t(generationOutput.width), int32_t(generationOutput.height) };
-            cfg.frameID = in.frameId;
-            if (in.hudLess)
-                cfg.HUDLessColor = ffxApiGetResourceDX12(in.hudLess, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            auto cfg = MakeFrameGenConfig(in.frameId, generationOutput.width, generationOutput.height, in.hudLess);
             if (runtime.api.Configure(&fgContext, &cfg.header) != FFX_API_RETURN_OK)
                 return false;
 
