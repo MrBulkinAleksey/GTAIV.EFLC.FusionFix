@@ -2,6 +2,7 @@
 
 #define IDR_TEMPORAL_VS_RIGID           3001
 #define IDR_TEMPORAL_VS_WHEEL           3019
+#define IDR_TEMPORAL_VS_SINGLE_BONE     3020
 #define IDR_TEMPORAL_VS_SKINNED         3002
 #define IDR_TEMPORAL_PS_VELOCITY        3003
 #define IDR_TEMPORAL_PS_CAMERA          3006

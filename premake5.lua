@@ -182,6 +182,7 @@ project "GTAIV.EFLC.FusionFix"
       -- Temporal anti-aliasing
       compileShader("temporal/Temporal.hlsl", "vs_3_0", "VS_VelocityRigid", "temporal/VelocityRigid.vso"),
       compileShader("temporal/Temporal.hlsl", "vs_3_0", "VS_VelocityWheel", "temporal/VelocityWheel.vso"),
+      compileShader("temporal/Temporal.hlsl", "vs_3_0", "VS_VelocitySingleBone", "temporal/VelocitySingleBone.vso"),
       compileShader("temporal/Temporal.hlsl", "vs_3_0", "VS_VelocitySkinned", "temporal/VelocitySkinned.vso"),
       compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_Velocity", "temporal/Velocity.pso"),
       compileShader("temporal/Temporal.hlsl", "ps_3_0", "PS_CameraMotion", "temporal/CameraMotion.pso"),

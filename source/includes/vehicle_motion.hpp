@@ -23,11 +23,12 @@ namespace GtaIV
         int64_t origin;
         uint32_t stride;
         uint8_t topology, positionType;
+        bool singleBone;
 
         static constexpr MotionStream From(uint32_t offset, uint32_t stride, int32_t baseVertex,
-            uint16_t elementOffset, uint8_t topology, uint8_t positionType)
+            uint16_t elementOffset, uint8_t topology, uint8_t positionType, bool singleBone = false)
         {
-            return { int64_t(baseVertex) * stride + offset + elementOffset, stride, topology, positionType };
+            return { int64_t(baseVertex) * stride + offset + elementOffset, stride, topology, positionType, singleBone };
         }
 
         constexpr bool operator==(const MotionStream&) const = default;

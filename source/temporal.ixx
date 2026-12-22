@@ -409,6 +409,7 @@ public:
 
     static inline IDirect3DVertexShader9* VelocityRigidVS = nullptr;
     static inline IDirect3DVertexShader9* VelocityWheelVS = nullptr;
+    static inline IDirect3DVertexShader9* VelocitySingleBoneVS = nullptr;
     static inline IDirect3DVertexShader9* VelocitySkinnedVS = nullptr;
     static inline IDirect3DPixelShader9* VelocityPS = nullptr;
     static inline IDirect3DPixelShader9* CameraMotionPS = nullptr;
@@ -453,6 +454,7 @@ public:
 
         loadCompiledShader(IDR_TEMPORAL_VS_RIGID, VelocityRigidVS);
         loadCompiledShader(IDR_TEMPORAL_VS_WHEEL, VelocityWheelVS);
+        loadCompiledShader(IDR_TEMPORAL_VS_SINGLE_BONE, VelocitySingleBoneVS);
         loadCompiledShader(IDR_TEMPORAL_VS_SKINNED, VelocitySkinnedVS);
         loadCompiledShader(IDR_TEMPORAL_PS_VELOCITY, VelocityPS);
         loadCompiledShader(IDR_TEMPORAL_PS_CAMERA, CameraMotionPS);
@@ -834,6 +836,7 @@ public:
         uint16_t PositionStream = 0, PositionOffset = 0;
         uint8_t PositionType = D3DDECLTYPE_UNUSED;
         bool Skinned = false;
+        bool HasWeights = false;
     };
 
     struct DrawRecord
@@ -888,6 +891,7 @@ public:
         float PrevWorld[16]{};
         float WorldViewProj[16]{};
         bool Skinned = false;
+        bool SingleBone = false;
         int32_t Bones = -1;             // current bones, offset in the current bone pool
         int32_t PrevBones = -1;         // previous bones, offset in the previous bone pool
         int32_t BoneRow = -1;
@@ -1081,6 +1085,8 @@ public:
                 }
                 if (elements[i].Usage == D3DDECLUSAGE_BLENDINDICES)
                     info.Skinned = true;
+                if (elements[i].Usage == D3DDECLUSAGE_BLENDWEIGHT && elements[i].UsageIndex == 0)
+                    info.HasWeights = true;
             }
             DeclCache.emplace_back(decl, info);
             decl->AddRef();
@@ -1265,7 +1271,8 @@ public:
             draw.IndexBuffer = indices;
             draw.VertexBuffer = positionBuffer;
             draw.Stream = GtaIV::MotionStream::From(positionOffset, positionStride, baseVertex,
-                declInfo.PositionOffset, static_cast<uint8_t>(type), declInfo.PositionType);
+                declInfo.PositionOffset, static_cast<uint8_t>(type), declInfo.PositionType,
+                scope.vehicle && declInfo.Skinned && !declInfo.HasWeights);
             draw.StartIndex = startIndex;
             draw.PrimitiveCount = primitiveCount;
             draw.NumVertices = numVertices;
@@ -1303,6 +1310,7 @@ public:
         capture.PrimitiveCount = primitiveCount;
         capture.StreamCount = declInfo.Streams;
         capture.Skinned = declInfo.Skinned;
+        capture.SingleBone = draw.Stream.singleBone;
         capture.Bones = draw.Bones;
         std::memcpy(capture.World, draw.World, sizeof(capture.World));
 
@@ -1817,9 +1825,10 @@ public:
                     previousReady && capture.BoneRow >= 0 ? 1.0f : 0.0f,
                     0.0f,
                 };
-                if (FAILED(device->SetVertexShaderConstantF(20, boneParams, 1)) ||
+                auto* shader = capture.SingleBone ? VelocitySingleBoneVS : VelocitySkinnedVS;
+                if (!shader || FAILED(device->SetVertexShaderConstantF(20, boneParams, 1)) ||
                     !BindBonePalette(device, BonesCurrent, capture.Bones, boundPose) ||
-                    FAILED(device->SetVertexShader(VelocitySkinnedVS))) continue;
+                    FAILED(device->SetVertexShader(shader))) continue;
             }
             else if (FAILED(device->SetVertexShader(VelocityRigidVS))) continue;
 

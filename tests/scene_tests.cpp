@@ -216,6 +216,8 @@ TEST(object_motion_matches_the_addressed_positions_and_topology)
     CHECK(mesh != Stream::From(64, 32, 0, 8, 4, 2));
     CHECK(mesh != Stream::From(64, 32, 0, 4, 5, 2));
     CHECK(mesh != Stream::From(64, 32, 0, 4, 4, 3));
+    CHECK(mesh != Stream::From(64, 32, 0, 4, 4, 2, true));
+    CHECK(Stream::From(64, 32, 0, 4, 4, 2, true) == Stream::From(0, 32, 2, 4, 4, 2, true));
     CHECK(Stream::From(0, 32, -1, 0, 4, 2).origin == -32);
     CHECK(Stream::From(0, 32, 1 << 27, 0, 4, 2).origin == (int64_t(1) << 32));
 }

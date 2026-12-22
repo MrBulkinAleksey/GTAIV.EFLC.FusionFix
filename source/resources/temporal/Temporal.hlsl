@@ -118,6 +118,21 @@ float4 PrevBone(float index, float row)
     return tex2Dlod(PrevBoneTex, float4(u, gBoneParams.x, 0.0, 0.0));
 }
 
+// Vehicle parts such as gta_vehicle_tire and gta_vehicle_rims1 VS2/VS4
+// select one matrix per vertex. Their declarations can omit BLENDWEIGHT.
+VelocityOut VS_VelocitySingleBone(float4 position : POSITION, float4 indices : BLENDINDICES)
+{
+    float index = indices.x * 765.005859;
+    float4 p = float4(position.xyz, 1.0);
+    float3 current = float3(dot(p, gBoneMtx[index]), dot(p, gBoneMtx[index + 1]), dot(p, gBoneMtx[index + 2]));
+    float3 previous = current;
+    if (gBoneParams.z > 0.0)
+    {
+        previous = float3(dot(p, PrevBone(index, 0.0)), dot(p, PrevBone(index, 1.0)), dot(p, PrevBone(index, 2.0)));
+    }
+    return MakeVelocityOut(current, previous);
+}
+
 float3 SkinPosition(float4 p, float4 weights, float4 idx)
 {
     // Blend order matches the game shaders: y, x, z, w
