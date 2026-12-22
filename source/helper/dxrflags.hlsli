@@ -38,6 +38,13 @@ DXR_SHARED float FadeAtLimit(float value, float start, float limit)
     return 1.0f - t*t*(3.0f-2.0f*t);
 }
 
+// Fade in the first ring of distinct texels instead of switching on
+// four full taps at once when a pane's projected blur reaches 0.75 px.
+DXR_SHARED float PaneNeighbourWeight(float radius)
+{
+    return FadeAtLimit(-radius,-1.0f,-0.75f);
+}
+
 // Only fade the correction, preserving the underlying lighting. The
 // same limits gate the extra queries before the falloff is evaluated.
 static DXR_SHARED const float GlossyTransferLimit = 5.0f;

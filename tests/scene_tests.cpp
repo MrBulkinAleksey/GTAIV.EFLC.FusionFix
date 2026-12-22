@@ -3894,6 +3894,26 @@ TEST(local_shadow_work_keeps_flashes_separate_and_only_samples_the_tail)
     CHECK(PlanLocalShadows(F::Reservoirs, lights, 7).reservoirs);
 }
 
+TEST(storefront_blur_brings_in_the_first_ring_without_a_brightness_step)
+{
+    using DxrReflections::PaneNeighbourWeight;
+    CHECK(PaneNeighbourWeight(0.f) == 0.f);
+    CHECK(PaneNeighbourWeight(0.75f) == 0.f);
+    CHECK(PaneNeighbourWeight(0.875f) == 0.5f);
+    CHECK(PaneNeighbourWeight(1.f) == 1.f);
+    CHECK(PaneNeighbourWeight(8.f) == 1.f);
+    // One bright neighbour against a dark centre and three dark taps.
+    float previous = 0.f;
+    for (unsigned i = 0; i <= 256; ++i)
+    {
+        const float w = PaneNeighbourWeight(0.75f + float(i)/1024.f);
+        const float filtered = 6.f*w/(2.f + 4.f*w);
+        CHECK(filtered >= previous && filtered-previous < 0.02f);
+        previous = filtered;
+    }
+    CHECK(previous == 1.f);
+}
+
 TEST(storefront_reflection_matches_clear_sheet_transmission)
 {
     using DxrReflections::PaneFresnel;

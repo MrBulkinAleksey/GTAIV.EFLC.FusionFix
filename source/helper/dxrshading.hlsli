@@ -100,10 +100,14 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
         if (filterMode == ScreenFilterWorld) light = min(light,ScreenRadianceLimit);
         return true;
     }
-    const float radius = clamp(spread * length(worldToClip[1].xyz) * float(renderSize.y) / clip.w, storefront ? 0.0 : 1.0, 8.0);
+    const float projectedRadius = spread * length(worldToClip[1].xyz) * float(renderSize.y) / clip.w;
+    const float neighbourWeight = storefront ? PaneNeighbourWeight(projectedRadius) : 1.0;
     [branch]
-    if (radius >= 0.75)
+    if (neighbourWeight > 0.0)
     {
+        // Offsets smaller than one pixel can fetch the centre again.
+        // Keep its weight fixed as the first ring comes into focus.
+        const float radius = clamp(projectedRadius,1.0,8.0);
         float3 sum = light * 2.0;
         float weight = 2.0;
         const float centreSq = dot(light,light);
@@ -119,7 +123,7 @@ bool ScreenLightAt(float3 worldPos, float3 eye, float spread, bool storefront, b
             bool tapValid;
             const float3 tapSeen = RelativeWorldAt(tap, tapValid);
             if (!tapValid) continue;
-            float w = saturate(1.0 - abs(length(tapSeen) - expected) / depthTolerance);
+            float w = neighbourWeight * saturate(1.0 - abs(length(tapSeen) - expected) / depthTolerance);
             if (w <= 0.0) continue;
             // A thin coloured source and its backing can share the same
             // depth. Use the existing HDR taps to keep their bounces distinct.
