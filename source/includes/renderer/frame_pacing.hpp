@@ -313,13 +313,22 @@ namespace RenderScene
     // acquiring the generated texture, including after a refused draw.
     class PendingPresentation
     {
-        enum class Image { None, Generated, Rendered };
+        enum class Image { None, Generated, AtGamePresent, Rendered };
         Image next = Image::None;
 
     public:
-        void Begin(bool deferred) { next = deferred ? Image::Generated : Image::Rendered; }
+        void Begin(bool deferred) { next = deferred ? Image::Generated : Image::AtGamePresent; }
         explicit operator bool() const { return next != Image::None; }
         bool Generated() const { return next == Image::Generated; }
+
+        // In immediate mode the generated image is already in the back
+        // buffer. Device Present can also invoke the swap chain hook.
+        bool ObserveGamePresent()
+        {
+            if (next != Image::AtGamePresent) return false;
+            next = Image::Rendered;
+            return true;
+        }
 
         bool SkipGenerated()
         {
@@ -333,7 +342,9 @@ namespace RenderScene
             // After a refused draw the generated transfer has already
             // been consumed. Its target can now preserve the HUD mask.
             if (outcome == PresentOutcome::RetryAtEnd)
-                SkipGenerated();
+            {
+                if (next != Image::None) next = Image::Rendered;
+            }
             else
                 next = outcome == PresentOutcome::Shown && Generated() ? Image::Rendered : Image::None;
         }

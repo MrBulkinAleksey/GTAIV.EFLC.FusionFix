@@ -297,6 +297,32 @@ TEST(wheel_upload_ignores_transform_padding_and_keeps_each_raster_endpoint)
     CHECK(!rim.Valid());
 }
 
+TEST(immediate_presentation_starts_its_clock_once_at_the_game_flip)
+{
+    using Outcome = RS::PresentOutcome;
+    RS::PendingPresentation pending;
+    CHECK(!pending.ObserveGamePresent());
+    pending.Begin(false);
+    CHECK(pending.ObserveGamePresent());
+    CHECK(!pending.ObserveGamePresent()); // nested swap chain hook
+    CHECK(pending && !pending.Generated());
+    pending.Finish(Outcome::Shown);
+    CHECK(!pending);
+
+    pending.Begin(false); // a proxy bypassed both hooks
+    pending.Finish(Outcome::RetryAtEnd);
+    CHECK(!pending.ObserveGamePresent());
+    pending.Finish(Outcome::Shown);
+    CHECK(!pending);
+
+    pending.Begin(true);
+    CHECK(!pending.ObserveGamePresent() && pending.Generated());
+    pending.Finish(Outcome::Shown);
+    CHECK(!pending.ObserveGamePresent() && pending);
+    pending.Finish(Outcome::Shown);
+    CHECK(!pending);
+}
+
 TEST(deferred_presentation_has_one_slot_at_frame_end)
 {
     using Outcome = RS::PresentOutcome;

@@ -199,6 +199,12 @@ namespace
         PendingWindow.Schedule(from.QuadPart, static_cast<int64_t>(ms * static_cast<double>(Win32FrameClock::Frequency()) / 1000.0));
     }
 
+    void ScheduleRenderedFrame(LARGE_INTEGER generated)
+    {
+        GeneratedAt = generated;
+        SchedulePresent(generated, fDelay);
+    }
+
     double ScheduledGapMs()
     {
         return Win32FrameClock::Milliseconds(PendingWindow.target - GeneratedAt.QuadPart);
@@ -947,10 +953,7 @@ namespace
             return WaitingFailure(generated, late, endScene, hr, beginScene);
 
         if (generated)
-        {
-            GeneratedAt = presentedAt;
-            SchedulePresent(presentedAt, fDelay);
-        }
+            ScheduleRenderedFrame(presentedAt);
         else if (nDebug & Debug::PacingLog)
             Stats.Add(presentedAt, late);
         return PresentOutcome::Shown;
@@ -1116,7 +1119,10 @@ namespace
         int64_t start{};
         CameraPresent()
         {
-            if (!bInPresent) id=Upscaler::TakeCameraPresent();
+            if (bInPresent) return;
+            if (GetCurrentThreadId() == RenderThread && Pending.ObserveGamePresent())
+                ScheduleRenderedFrame(Now());
+            id=Upscaler::TakeCameraPresent();
             if (id) start=Upscaler::TimingStart();
         }
         ~CameraPresent()
@@ -1675,8 +1681,9 @@ namespace
                 }
                 else
                 {
-                    GeneratedAt = Now();
-                    SchedulePresent(GeneratedAt, fDelay);
+                    // Retain a fallback for proxies bypassing both hooks.
+                    // The first observed Present starts the actual interval.
+                    ScheduleRenderedFrame(Now());
                 }
             }
             Profile(device, Upscaler::ProfilePart::FrameGenerationShow, false);
