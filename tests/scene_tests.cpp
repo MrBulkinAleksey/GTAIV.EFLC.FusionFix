@@ -7244,6 +7244,32 @@ TEST(scene_fog_depth_masks_cover_paired_cones_and_partial_light_words)
             }
 }
 
+TEST(texture_backlog_reserves_for_approach_then_age_and_expires_unseen_requests)
+{
+    RS::TextureBacklog<unsigned,std::hash<unsigned>> q;
+    q.Begin(1,12);
+    CHECK(q.Available(1,12) == 12);
+    q.Defer(1,0);
+    q.Defer(2,q.Priority(100.f,-1.f));
+    q.Defer(3,q.Priority(100.f,1.f));
+    q.Begin(2,12);
+    CHECK(q.Available(3,2) == 2);
+    CHECK(q.Available(2,2) == 0);
+    CHECK(q.Available(1,12) == 10);
+    q.Complete(3);
+    CHECK(q.Available(2,2) == 2 && q.served == 1 && q.longest == 1);
+    for (unsigned frame=3; frame<=10; ++frame)
+    {
+        q.Defer(1,0);
+        q.Defer(frame+10,6);
+        q.Begin(frame,12);
+    }
+    CHECK(!q.waiting.contains(2));
+    CHECK(q.Available(1,2) == 2 && q.Available(20,2) == 0);
+    q.Begin(11,12);
+    CHECK(q.waiting.empty() && q.reserved == 0);
+}
+
 TEST(scene_upload_budget_spreads_new_poses_without_starving_reserved_lanes)
 {
     RS::UploadBudget b{};

@@ -664,6 +664,8 @@ namespace
         static constexpr size_t LookupCount = 4096;
         std::array<TextureLookup, LookupCount> textureLookups{};
         uint64_t lookupHits = 0, lookupRequests = 0;
+        using Backlog = RenderScene::TextureBacklog<TextureKey,TextureKeyHash>;
+        Backlog textureBacklog[2];
         uint64_t textureDeltas = 0, deltaBytes = 0;
         struct Refresh { TextureKey key; Protocol::TextureTier level; };
         std::vector<Refresh> refresh;
@@ -713,6 +715,7 @@ namespace
             TextureWrites::Reset();
             for (auto& tier : textures) tier = {};
             failedTextures.clear();
+            for (auto& queue : textureBacklog) queue = {};
             textureBytes = 0;
             displayUploads = lastDisplayUpload = 0;
             nextTextureRetry = 0;
@@ -1104,6 +1107,8 @@ namespace
         uint32_t regular = 20; // frame-paced streaming budget to prevent CreateCommittedResource hitches
         uint32_t close = 12;
         bool largeDecoded = false;
+        const Instance* receiver = nullptr;
+        float travelX = 0, travelY = 0;
     };
 
     using TextureSlotIterator = Connection::TextureTier::SlotMap::iterator;
@@ -1156,9 +1161,27 @@ namespace
             link.failedTextures.erase(failed);
         }
 
+        const bool closeLane = level == Protocol::TextureTier::Close;
+        auto& pendingQueue = link.textureBacklog[unsigned(closeLane)];
+        const bool ranked = !refreshOnly && budget.receiver && !key.display && key.texture;
+        auto& remaining = closeLane ? budget.close : budget.regular;
+        const auto available = ranked ? pendingQueue.Available(key,remaining) : remaining;
+        const auto postpone = [&]() {
+            if (!refreshOnly) link.moreToSend = true;
+            if (ranked)
+            {
+                const auto& m = budget.receiver->objectToWorld;
+                const auto* eye = link.shared->Frame.EyePosition;
+                const float x = m[0][3]-eye[0], y = m[1][3]-eye[1], z = m[2][3]-eye[2];
+                pendingQueue.Defer(key,Connection::Backlog::Priority(x*x+y*y+z*z,x*budget.travelX+y*budget.travelY));
+            }
+            return previousSlot;
+        };
+
         // A refresh never removes a slot or changes full-packet membership.
         // In particular, keep the age iterator and write observer alive.
         const auto commit = [&](size_t size, bool fullRes) {
+            if (ranked) pendingQueue.Complete(key);
             const uint32_t dimensions = header.Dimensions();
             if (updating)
             {
@@ -1199,27 +1222,18 @@ namespace
             (width & 3u) == 0u && (height & 3u) == 0u;
         if (canBindlessBc && sizeof(Protocol::TextureRecord) < Protocol::TextureCapacity - bytes)
         {
-            auto& bcBudget = level == Protocol::TextureTier::Close ? budget.close : budget.regular;
-            if (!bcBudget)
-            {
-                if (!refreshOnly) link.moreToSend = true;
-                return previousSlot;
-            }
+            if (!available) return postpone();
             auto* dst = link.shared->TextureData + bytes;
             auto* payload = dst + sizeof(Protocol::TextureRecord);
             const size_t avail = Protocol::TextureCapacity - bytes - sizeof(Protocol::TextureRecord);
             Protocol::TextureRecord record{ 0u, width, height, bcFlag };
             RenderScene::CompressedUploadPlan plan{};
             const auto result = TryCopyCompressedD3DMips(reinterpret_cast<IDirect3DTexture9*>(key.d3d),
-                format, record, payload, avail, bcBudget, plan);
-            if (result == CompressedCopy::Deferred)
-            {
-                if (!refreshOnly) link.moreToSend = true;
-                return previousSlot;
-            }
+                format, record, payload, avail, available, plan);
+            if (result == CompressedCopy::Deferred) return postpone();
             if (result == CompressedCopy::Copied)
             {
-                bcBudget -= plan.cost;
+                remaining -= plan.cost;
                 const auto copiedBytes = static_cast<size_t>(plan.bytes);
                 record.Slot = commit(copiedBytes,true);
                 record.Flags |= plan.levels << Protocol::TextureFlags::MipShift;
@@ -1234,15 +1248,11 @@ namespace
         const size_t needed = sizeof(Protocol::TextureRecord) + pixelBytes;
         constexpr uint32_t unit = 64 * 64 * 4;
         const uint32_t decodeCost = static_cast<uint32_t>((pixelBytes + unit - 1) / unit);
-        auto& remaining = level == Protocol::TextureTier::Close ? budget.close : budget.regular;
         // A 512-square RGBA map costs 64 units, more than even the burst
         // allowance. Admit one oversized close map per packet.
         const bool large = level == Protocol::TextureTier::Close && decodeCost > remaining && !budget.largeDecoded;
-        if ((!large && decodeCost > remaining) || needed > Protocol::TextureCapacity - bytes)
-        {
-            if (!refreshOnly) link.moreToSend = true;
-            return previousSlot;
-        }
+        if ((!large && decodeCost > available) || (large && available < remaining) ||
+            needed > Protocol::TextureCapacity - bytes) return postpone();
         auto* dst = link.shared->TextureData + bytes;
         auto* rgba = dst + sizeof(Protocol::TextureRecord);
         bool decoded = false, deferred = false;
@@ -8106,6 +8116,13 @@ namespace
                 FusionLog::Write("RayTracing", "Transfers", "texture slots reused in packet %llu/%llu\n",
                     link.lookupHits, link.lookupRequests);
             link.lookupHits = link.lookupRequests = 0;
+            for (auto& queue : link.textureBacklog)
+            {
+                if (debugSceneLog && (queue.served || !queue.waiting.empty()))
+                    FusionLog::Write("RayTracing","Transfers","%s textures queued %zu, served %u, longest wait %u full packets\n",
+                        &queue == &link.textureBacklog[0] ? "regular" : "close",queue.waiting.size(),queue.served,queue.longest);
+                queue.served = queue.longest = 0;
+            }
             if (debugSceneLog && link.textureDeltas)
                 FusionLog::Write("RayTracing","Transfers","texture deltas %llu, %llu KiB\n",link.textureDeltas,link.deltaBytes/1024);
             if (debugSceneLog && (TargetReads::submitted || TargetReads::consumed || TargetReads::fallback))
@@ -8211,11 +8228,17 @@ namespace
                 const float dz = eye[2] - link.lastEyePos[2];
                 if (dx * dx + dy * dy + dz * dz > 25.0f * 25.0f)
                     teleported = true;
+                else if (dx*dx + dy*dy > 0.0025f)
+                {
+                    decodeBudget.travelX = dx;
+                    decodeBudget.travelY = dy;
+                }
             }
             std::copy_n(eye, 3, link.lastEyePos);
             link.hasLastEyePos = true;
             if (teleported)
             {
+                for (auto& queue : link.textureBacklog) queue = {};
                 link.burstFrames = 14;
                 link.newMeshLimit = 48u;
             }
@@ -8229,6 +8252,8 @@ namespace
         // Motion packets retain the last full membership. Within this build
         // the next generation marks only meshes that passed every budget.
         const auto nextGeneration = link.fullGeneration + 1;
+        link.textureBacklog[0].Begin(nextGeneration,decodeBudget.regular);
+        link.textureBacklog[1].Begin(nextGeneration,decodeBudget.close);
         size_t bytes = 0;
         size_t texBytes = 0;
         uint32_t instances = 0;
@@ -8453,6 +8478,7 @@ namespace
                     cost.lastPoseFrame = shared.Frame.FrameIndex;
                 }
                 uint32_t diffuseSlot = 0;
+                decodeBudget.receiver = &instance;
                 uintptr_t diffuse = mesh.grcTexture;
                 SignKey sign{};
                 if (mesh.emissive && mesh.grcTexture && !mesh.IsSignal() && (index >= snapshot->instances.size() || mesh.buildingBone) &&
@@ -8699,6 +8725,7 @@ namespace
                 if (std::memcmp(&destination,&out,sizeof(out))) destination = out;
                 recordOptics(instances-1);
             }
+        decodeBudget.receiver = nullptr;
         admissions.clear();
         publishPhase.emplace(commitId);
         // Old geometry stays pinned until the entire replacement is resident.

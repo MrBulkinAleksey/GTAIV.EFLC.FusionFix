@@ -173,6 +173,84 @@ namespace RenderScene
         return {first,end};
     }
 
+    // A small reservation for requests that lost the last packet's budget.
+    // Keys are opaque and never dereferenced. Only a fresh request can spend
+    // a reservation. Unseen keys expire after one full packet.
+    template<class Key, class Hash>
+    struct TextureBacklog
+    {
+        struct Request { uint64_t first, seen; unsigned boost; bool selected; };
+        std::unordered_map<Key,Request,Hash> waiting;
+        std::vector<Request*> order;
+        uint64_t generation = 0;
+        uint32_t reserved = 0, served = 0, longest = 0;
+
+        void Begin(uint64_t next, uint32_t capacity)
+        {
+            order.clear();
+            for (auto it = waiting.begin(); it != waiting.end(); )
+            {
+                auto& r = it->second;
+                if (r.seen != generation) { it = waiting.erase(it); continue; }
+                r.selected = false;
+                order.push_back(&r);
+                ++it;
+            }
+            generation = next;
+            // The common compressed path costs one or two units.
+            const auto selected = (std::min)(capacity/8,uint32_t(order.size()));
+            reserved = selected*2;
+            if (!reserved) return;
+            // Each packet of age eventually outweighs even the closest
+            // approaching surface. Equal ranks prefer the older request.
+            const auto before = [next](const Request* a, const Request* b) {
+                const auto x = next-a->first+a->boost, y = next-b->first+b->boost;
+                return x != y ? x > y : a->first < b->first;
+            };
+            std::partial_sort(order.begin(),order.begin()+selected,order.end(),before);
+            for (uint32_t i=0; i<selected; ++i) order[i]->selected = true;
+            order.clear();
+        }
+
+        static unsigned Priority(float distanceSq, float approach)
+        {
+            return (distanceSq < 225.f ? 4u : distanceSq < 2025.f ? 2u : 0u) +
+                (approach > 0.f ? 2u : 0u);
+        }
+
+        uint32_t Available(const Key& key, uint32_t left) const
+        {
+            if (!reserved) return left;
+            auto it = waiting.find(key);
+            if (it != waiting.end() && it->second.selected) return left;
+            return left - (std::min)(reserved,left);
+        }
+
+        void Defer(const Key& key, unsigned boost)
+        {
+            auto it = waiting.find(key);
+            if (it == waiting.end())
+            {
+                if (waiting.size() < 2048) waiting.emplace(key,Request{generation,generation,boost,false});
+                return;
+            }
+            auto& r = it->second;
+            r.boost = r.seen == generation ? (std::max)(r.boost,boost) : boost;
+            r.seen = generation;
+        }
+
+        void Complete(const Key& key)
+        {
+            if (waiting.empty()) return;
+            const auto it = waiting.find(key);
+            if (it == waiting.end()) return;
+            if (it->second.selected) reserved -= 2;
+            longest = (std::max)(longest,uint32_t(generation-it->second.first));
+            ++served;
+            waiting.erase(it);
+        }
+    };
+
     // Weighted lanes reserve work for later producers only while they have
     // demand. Unused capacity is available to the remaining lanes.
     struct UploadBudget
