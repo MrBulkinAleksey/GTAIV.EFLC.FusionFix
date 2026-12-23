@@ -555,16 +555,20 @@ float4 ReuseWater(float4 value, WaterProjection projection, uint stamp, float3 v
 }
 
 [numthreads(8,8,1)]
-void TraceWater(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+void TraceWater(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
+    bool dispatched = true;
     if (waterHistory & WaterTileDispatch)
     {
-        const uint index = TileListIndex(id.x >> 3, id.y >> 3);
-        if (index >= workList[WaterTileCountIndex]) return;
-        const uint tile = workList[WaterTileBase(renderSize.x,renderSize.y) + index];
-        id.xy = uint2(tile & 65535u, tile >> 16) * 8u + (id.xy & 7u);
+        const uint index = TileListIndex(group.x,group.y);
+        dispatched = index < workList[WaterTileCountIndex];
+        if (dispatched)
+        {
+            const uint tile = workList[WaterTileBase(renderSize.x,renderSize.y) + index];
+            id.xy = uint2(tile & 65535u, tile >> 16) * 8u + (id.xy & 7u);
+        }
     }
-    const bool inside = all(id.xy * 2u < renderSize);
+    const bool inside = dispatched && all(id.xy * 2u < renderSize);
     uint stamp = 0u;
     WaterProjection projection = (WaterProjection)0;
     float4 value = 0.0;
