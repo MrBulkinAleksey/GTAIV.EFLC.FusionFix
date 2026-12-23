@@ -1166,14 +1166,14 @@ namespace
         const bool ranked = !refreshOnly && budget.receiver && !key.display && key.texture;
         auto& remaining = closeLane ? budget.close : budget.regular;
         const auto available = ranked ? pendingQueue.Available(key,remaining) : remaining;
-        const auto postpone = [&]() {
+        const auto postpone = [&](uint32_t cost = 2u) {
             if (!refreshOnly) link.moreToSend = true;
             if (ranked)
             {
                 const auto& m = budget.receiver->objectToWorld;
                 const auto* eye = link.shared->Frame.EyePosition;
                 const float x = m[0][3]-eye[0], y = m[1][3]-eye[1], z = m[2][3]-eye[2];
-                pendingQueue.Defer(key,Connection::Backlog::Priority(x*x+y*y+z*z,x*budget.travelX+y*budget.travelY));
+                pendingQueue.Defer(key,Connection::Backlog::Priority(x*x+y*y+z*z,x*budget.travelX+y*budget.travelY),cost);
             }
             return previousSlot;
         };
@@ -1252,7 +1252,7 @@ namespace
         // allowance. Admit one oversized close map per packet.
         const bool large = level == Protocol::TextureTier::Close && decodeCost > remaining && !budget.largeDecoded;
         if ((!large && decodeCost > available) || (large && available < remaining) ||
-            needed > Protocol::TextureCapacity - bytes) return postpone();
+            needed > Protocol::TextureCapacity - bytes) return postpone(decodeCost);
         auto* dst = link.shared->TextureData + bytes;
         auto* rgba = dst + sizeof(Protocol::TextureRecord);
         bool decoded = false, deferred = false;

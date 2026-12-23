@@ -179,7 +179,7 @@ namespace RenderScene
     template<class Key, class Hash>
     struct TextureBacklog
     {
-        struct Request { uint64_t first, seen; unsigned boost; bool selected; };
+        struct Request { uint64_t first, seen; unsigned boost, cost, allowance; };
         std::unordered_map<Key,Request,Hash> waiting;
         std::vector<Request*> order;
         uint64_t generation = 0;
@@ -192,15 +192,15 @@ namespace RenderScene
             {
                 auto& r = it->second;
                 if (r.seen != generation) { it = waiting.erase(it); continue; }
-                r.selected = false;
+                r.allowance = 0;
                 order.push_back(&r);
                 ++it;
             }
             generation = next;
             // The common compressed path costs one or two units.
             const auto selected = (std::min)(capacity/8,uint32_t(order.size()));
-            reserved = selected*2;
-            if (!reserved) return;
+            reserved = 0;
+            if (!selected) return;
             // Each packet of age eventually outweighs even the closest
             // approaching surface. Equal ranks prefer the older request.
             const auto before = [next](const Request* a, const Request* b) {
@@ -208,7 +208,17 @@ namespace RenderScene
                 return x != y ? x > y : a->first < b->first;
             };
             std::partial_sort(order.begin(),order.begin()+selected,order.end(),before);
-            for (uint32_t i=0; i<selected; ++i) order[i]->selected = true;
+            for (uint32_t i=0; i<selected; ++i)
+            {
+                auto& r = *order[i];
+                // An uncompressed Detailed map can need 16 of 20 units.
+                // Give an aged head request one chance at its full cost
+                // before earlier, cheaper draws consume the entire packet.
+                const bool aged = !i && next-r.first >= 6;
+                r.allowance = aged ? (std::min)(capacity,(std::max)(2u,r.cost)) : 2u;
+                reserved += r.allowance;
+                if (reserved+2 > capacity/4) break;
+            }
             order.clear();
         }
 
@@ -222,20 +232,21 @@ namespace RenderScene
         {
             if (!reserved) return left;
             auto it = waiting.find(key);
-            if (it != waiting.end() && it->second.selected) return left;
-            return left - (std::min)(reserved,left);
+            const auto own = it == waiting.end() ? 0u : it->second.allowance;
+            return left - (std::min)(reserved-own,left);
         }
 
-        void Defer(const Key& key, unsigned boost)
+        void Defer(const Key& key, unsigned boost, unsigned cost = 2)
         {
             auto it = waiting.find(key);
             if (it == waiting.end())
             {
-                if (waiting.size() < 2048) waiting.emplace(key,Request{generation,generation,boost,false});
+                if (waiting.size() < 2048) waiting.emplace(key,Request{generation,generation,boost,cost,0u});
                 return;
             }
             auto& r = it->second;
             r.boost = r.seen == generation ? (std::max)(r.boost,boost) : boost;
+            r.cost = (std::max)(cost,r.cost);
             r.seen = generation;
         }
 
@@ -244,7 +255,7 @@ namespace RenderScene
             if (waiting.empty()) return;
             const auto it = waiting.find(key);
             if (it == waiting.end()) return;
-            if (it->second.selected) reserved -= 2;
+            reserved -= it->second.allowance;
             longest = (std::max)(longest,uint32_t(generation-it->second.first));
             ++served;
             waiting.erase(it);

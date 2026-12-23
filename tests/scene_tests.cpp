@@ -7271,6 +7271,23 @@ TEST(texture_backlog_reserves_for_approach_then_age_and_expires_unseen_requests)
     CHECK(q.waiting.empty() && q.reserved == 0);
 }
 
+TEST(texture_backlog_protects_large_aged_decodes_without_increasing_capacity)
+{
+    RS::TextureBacklog<unsigned,std::hash<unsigned>> q;
+    q.Begin(1,20);
+    for (unsigned frame = 2; frame <= 7; ++frame)
+    {
+        q.Defer(1,6,16);
+        q.Defer(2,0);
+        q.Begin(frame,20);
+    }
+    CHECK(q.Available(2,20) == 4);
+    CHECK(q.Available(1,16) == 16);
+    CHECK(q.Available(2,3) == 0);
+    q.Complete(1);
+    CHECK(q.Available(2,4) == 4);
+}
+
 TEST(scene_upload_budget_spreads_new_poses_without_starving_reserved_lanes)
 {
     RS::UploadBudget b{};
