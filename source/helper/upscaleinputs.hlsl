@@ -31,6 +31,7 @@ RWTexture2D<float> reactiveOut : register(u1);
 RWTexture2D<float> compositionOut : register(u2);
 RWTexture2D<float4> colorOut : register(u3);
 RWTexture2D<float2> currentLighting : register(u4);
+RWBuffer<uint> casterBins : register(u5);
 
 float Peak(float3 c) { return max(c.x, max(c.y, c.z)); }
 
@@ -296,54 +297,92 @@ bool ShadowRoadTap(int2 tap, float inverseZ)
     return true;
 }
 
-float2 ShadowVelocity(int2 p, float2 now, float2 mv)
+bool CasterHistoryTap(float2 position, float w, float inverseZ, out float value)
 {
+    value = 0.0;
+    const float2 raster = position * previousScale + previousRasterOffset;
+    if (!(w > 0.0) || !InsideRaster(raster.x,raster.y,previousSize.x,previousSize.y)) return false;
+    const float2 tap = previousLighting[int2(raster)];
+    if (!(tap.x <= -2.0 && abs(tap.y*w-inverseZ) <= 0.04*inverseZ)) return false;
+    value = CasterBrightness(f32tof16(tap.x));
+    return true;
+}
+
+// A forward test pairs a changed receiver with the opposite colour in
+// this frame. On the unchanged side, invert the projection to find the
+// changed pixel. Check its actual road motion after rounding to a texel.
+float2 CasterVelocity(int2 p, float2 now, float2 mv, float2 old, float3 camera,
+    float3 follow, float2 tracked, float2 shift, out uint reason)
+{
+    reason = 2u;
+    float matched;
+    if (!CasterHistoryTap(tracked,follow.z,now.y,matched)) return mv;
+    const float light = CasterBrightness(f32tof16(now.x));
+    float prior;
+    const bool valid = CasterHistoryTap(old,camera.z,now.y,prior);
+    const bool reverse = CasterReverseSweep(valid,light,prior,matched);
+    const float2 target = reverse ? tracked : old;
+    const float2 offset = reverse ? -shift : shift;
+    const ShadowEndpoint sweep = ProjectShadowEndpoint(previousXYW,target.x,target.y,offset.x,offset.y,
+        reverse ? camera.z : follow.z,reverse ? follow.z : camera.z);
+    const int2 other = p + int2(round(float2(sweep.dx,sweep.dy)));
+    if (!(sweep.depthRatio > 0.0) || all(other == p)) return mv;
+    const float expected = now.y*sweep.depthRatio;
+    float2 side;
+    if (!ShadowNeighbour(other,expected,0.04*expected,side) || !(side.x <= -2.0)) return mv;
+    reason = 3u;
+    const float opposite = CasterBrightness(f32tof16(side.x));
+    // Reject flat neighbourhoods before doing a third history lookup.
+    if (abs(opposite-light) <= 0.0375) return mv;
+    float weight;
+    [branch] if (reverse)
+    {
+        const float3 otherCamera = mul(previousXYW,float4(float2(other)+sampleOffset,side.y,1.0));
+        const float3 otherFollow = otherCamera + casterDisplacement.xyz*side.y;
+        if (!(otherCamera.z > 0.0 && otherFollow.z > 0.0)) return mv;
+        float oldRoad, oldSide;
+        if (!CasterHistoryTap(otherCamera.xy/otherCamera.z,otherCamera.z,side.y,oldRoad)) return mv;
+        if (!CasterHistoryTap(otherFollow.xy/otherFollow.z,otherFollow.z,side.y,oldSide)) return mv;
+        weight = CasterReverseWeight(light,opposite,matched,oldRoad,oldSide);
+    }
+    else weight = CasterEdgeWeight(light,opposite,prior,matched);
+    if (!(weight > 0.0)) return mv;
+    if (!ShadowRoadTap(other,side.y)) return mv;
+    reason = reverse ? 5u : 4u;
+    return mv - shift * weight / float2(renderSize);
+}
+
+float2 ShadowVelocity(int2 p, float2 now, float2 mv, out uint reason)
+{
+    reason = 0u;
     const bool caster = now.x <= -2.0;
     if (!(features & (caster ? InputCasterHistory : InputSunMotion))) return mv;
     const float2 centre = float2(p) + sampleOffset;
     const float2 old = centre + mv * float2(renderSize);
     if (!MotionWithinViewport(mv.x,mv.y) || !MotionVisible(old.x,old.y,motionWindow)) return mv;
-    const float2 oldRaster = old * previousScale + previousRasterOffset;
-    if (!InsideRaster(oldRaster.x,oldRaster.y,previousSize.x,previousSize.y)) return mv;
-    const float2 prior = previousLighting[int2(oldRaster)];
-    if (!(prior.y > 0.0) || caster != (prior.x <= -2.0)) return mv;
-    float currentLight = now.x, oldLight = prior.x;
-    [branch] if (caster)
+    float2 prior = 0.0;
+    [branch] if (!caster)
     {
-        currentLight = CasterBrightness(f32tof16(now.x));
-        oldLight = CasterBrightness(f32tof16(prior.x));
-        if (abs(currentLight-oldLight) <= 0.075) return mv;
+        const float2 oldRaster = old * previousScale + previousRasterOffset;
+        if (!InsideRaster(oldRaster.x,oldRaster.y,previousSize.x,previousSize.y)) return mv;
+        prior = previousLighting[int2(oldRaster)];
+        if (!(prior.y > 0.0) || prior.x <= -2.0 || min(now.x,prior.x) >= -0.06 ||
+            abs(now.x - prior.x) <= ShadowMinEvidence) return mv;
     }
-    else if (min(now.x,prior.x) >= -0.06 ||
-        abs(now.x - prior.x) <= ShadowMinEvidence) return mv;
-
-    // Reject disocclusions and motion inconsistent with a static receiver.
-    // Project the direction once. The receiver adds the translation
-    // column scaled by its reciprocal view depth.
     const float3 ray = mul(previousXYW,float4(centre,0.0,1.0));
     const float3 translation = float3(previousXYW[0].z,previousXYW[1].z,previousXYW[2].z);
     const float3 camera = ray + translation * now.y;
     const float limit = 0.04 * now.y;
     if (!StaticShadowReceiver(old.x,old.y,camera.x,camera.y,camera.z) ||
-        !(abs(prior.y * camera.z - now.y) <= limit)) return mv;
+        (!caster && !(abs(prior.y * camera.z - now.y) <= limit))) return mv;
 
-    // Translate the receiver by the actual previous-minus-current caster
-    // displacement. Outside that volume keep the chase-camera hypothesis.
+    reason = 1u;
     const float3 follow = caster ? camera + casterDisplacement.xyz*now.y : ray;
     if (!(follow.z > 0.0)) return mv;
     const float2 tracked = follow.xy / follow.z;
     const float2 shift = old - tracked;
     const float pixelsSq = dot(shift,shift);
     if (!(pixelsSq >= 2.25 && pixelsSq < ShadowMaxRadiusSq) || !MotionVisible(tracked.x,tracked.y,motionWindow)) return mv;
-    const float2 trackRaster = tracked * previousScale + previousRasterOffset;
-    [branch] if (!InsideRaster(trackRaster.x,trackRaster.y,previousSize.x,previousSize.y)) return mv;
-
-    // First confirm the moving edge in lighting history. Ordinary
-    // shading changes need no host motion or transparency lookup.
-    const float2 match = previousLighting[int2(trackRaster)];
-    [branch] if (!(abs(match.y * follow.z - now.y) <= limit) || caster != (match.x <= -2.0)) return mv;
-    const float matchLight = caster ? CasterBrightness(f32tof16(match.x)) : match.x;
-    if (!ShadowMatchPossible(currentLight,oldLight,matchLight)) return mv;
 #ifndef STORE_SHADOW_INPUTS
     // Keep reflected motion and repaired inputs intact.
     [branch] if (any(velocity[p] != mv)) return mv;
@@ -351,18 +390,13 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv)
     [branch] if (features & InputTransparency)
         if (InputAlpha(p) >= 0.1) return mv;
     [branch] if (caster)
-    {
-        // Check the opposite end at the translated road position. A line
-        // painted on the road follows the receiver and fails this pairing.
-        const ShadowEndpoint sweep = ProjectShadowEndpoint(previousXYW,old.x,old.y,shift.x,shift.y,follow.z,camera.z);
-        const int2 other = p + int2(round(float2(sweep.dx,sweep.dy)));
-        if (!(sweep.depthRatio > 0.0) || all(other == p)) return mv;
-        float2 side;
-        if (!ShadowNeighbour(other,now.y*sweep.depthRatio,limit*sweep.depthRatio,side) || !(side.x <= -2.0)) return mv;
-        const float weight = CasterEdgeWeight(currentLight,CasterBrightness(f32tof16(side.x)),oldLight,matchLight);
-        if (!(weight > 0.0) || !ShadowRoadTap(other,side.y)) return mv;
-        return mv - shift * weight / float2(renderSize);
-    }
+        return CasterVelocity(p,now,mv,old,camera,follow,tracked,shift,reason);
+
+    const float2 trackRaster = tracked * previousScale + previousRasterOffset;
+    [branch] if (!InsideRaster(trackRaster.x,trackRaster.y,previousSize.x,previousSize.y)) return mv;
+    const float2 match = previousLighting[int2(trackRaster)];
+    [branch] if (!(abs(match.y * ray.z - now.y) <= limit) || match.x <= -2.0 ||
+        !ShadowMatchPossible(now.x,prior.x,match.x)) return mv;
     const int2 tap = p + int2(round(shift * min(1.0,3.0 * rsqrt(pixelsSq))));
     float2 neighbour;
     if (!ShadowNeighbour(tap,now.y,limit,neighbour) || neighbour.x <= -2.0) return mv;
@@ -399,6 +433,7 @@ void ShadowMotion(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= renderSize)) return;
     const int2 p = int2(id.xy);
+    uint reason = 0u;
 #ifdef STORE_SHADOW_INPUTS
     const float z = depth[p];
     const float2 now = StoreShadowLighting(p,z);
@@ -406,7 +441,7 @@ void ShadowMotion(uint3 id : SV_DispatchThreadID)
     const float2 mv = velocity[p];
     float2 corrected = mv;
     [branch] if (now.y > ShadowMinInverseDepth)
-        corrected = ShadowVelocity(p,now,mv);
+        corrected = ShadowVelocity(p,now,mv,reason);
     motionOut[p] = all(isfinite(corrected)) ? clamp(corrected,-1.0,1.0) : 0.0;
 #else
     const float2 now = preparedLighting[p];
@@ -414,9 +449,16 @@ void ShadowMotion(uint3 id : SV_DispatchThreadID)
     // load for distant receivers and sky when no correction is possible.
     [branch] if (!(now.y > ShadowMinInverseDepth)) return;
     const float2 mv = motionOut[p];
-    const float2 corrected = ShadowVelocity(p,now,mv);
+    const float2 corrected = ShadowVelocity(p,now,mv,reason);
     if (any(corrected != mv)) motionOut[p] = corrected;
 #endif
+    [branch] if ((features & ProfileCaster) && now.x <= -2.0 && now.y > ShadowMinInverseDepth)
+    {
+        // Count only changes that survive storage in the FG motion texture.
+        if (reason >= 4u && all(f32tof16(corrected) == f32tof16(mv))) reason = 3u;
+        const uint stripe = (id.x + id.y*17u) & (CasterStripes-1u);
+        InterlockedAdd(casterBins[reason*CasterStripes+stripe],1u);
+    }
 }
 
 // Only a failed SDK frame with different render and display sizes needs scaling.

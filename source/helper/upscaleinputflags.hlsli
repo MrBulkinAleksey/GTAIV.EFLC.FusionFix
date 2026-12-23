@@ -30,6 +30,9 @@ static INPUT_SHARED const INPUT_UINT InputInterpolation = 1u << 6;
 static INPUT_SHARED const INPUT_UINT InputCaster = 1u << 7;
 static INPUT_SHARED const INPUT_UINT InputCasterHistory = 1u << 8;
 static INPUT_SHARED const INPUT_UINT InputSunMotion = 1u << 9;
+static INPUT_SHARED const INPUT_UINT ProfileCaster = 1u << 10;
+static INPUT_SHARED const INPUT_UINT CasterBins = 6u;
+static INPUT_SHARED const INPUT_UINT CasterStripes = 64u;
 
 // FSR frame interpolation pairs the nearest depth in a 3x3 block with
 // motion at that coordinate. Pre-dilation would give the next row of
@@ -220,6 +223,14 @@ INPUT_SHARED float CasterBrightness(INPUT_UINT bits)
     return float(bits & 127u)/127.f;
 }
 
+// A pixel on the retained side can still donate its road velocity
+// during nearest-depth dilation. Find the swept strip on the other side.
+INPUT_SHARED bool CasterReverseSweep(bool priorValid, float current, float prior, float tracked)
+{
+    const float contrast = prior > current ? prior-current : current-prior;
+    return !priorValid || contrast-ShadowMismatch(current,tracked) <= 0.075f;
+}
+
 // The same road point must change appreciably. The translated samples
 // must match both sides of that change, even on a wide sweep.
 INPUT_SHARED float CasterEdgeWeight(float current, float opposite, float prior, float tracked)
@@ -232,6 +243,16 @@ INPUT_SHARED float CasterEdgeWeight(float current, float opposite, float prior, 
     const float evidence = contrast - (a > b ? a : b);
     if (!(evidence > 0.075f)) return 0.f;
     return evidence >= 0.16f ? 1.f : (evidence-0.075f)/0.085f;
+}
+
+// In the reverse direction it is the other receiver that must have
+// changed. Its old road sample and our tracked sample may land in
+// different texels on sloping ground. Both must support the same edge.
+INPUT_SHARED float CasterReverseWeight(float current, float opposite, float tracked, float oldRoad, float oldSide)
+{
+    const float road = CasterEdgeWeight(opposite,current,oldRoad,oldSide);
+    const float moving = CasterEdgeWeight(opposite,current,tracked,oldSide);
+    return road < moving ? road : moving;
 }
 
 INPUT_SHARED bool ShadowMatchPossible(float current, float prior, float tracked)

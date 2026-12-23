@@ -16,12 +16,95 @@ class UpscaleInputs
     };
     static_assert(sizeof(Constants) == 40 * sizeof(UINT));
     static constexpr UINT SizeConstants = sizeof(Constants) / sizeof(UINT);
-    static constexpr UINT SrvCount = 9, Count = SrvCount + 5;
+    static constexpr UINT SrvCount = 9, ProfileSlot = SrvCount + 5, Count = ProfileSlot + 1;
     UINT inputPages = 0; // the immutable fallback page follows the temporal ring
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> prepare, fallback, shadowMotion, storeShadowMotion;
     Constants shadowInputs{};
     bool reportedShadowMotion = false;
+
+    // Sample one dispatch per 60 moving frames. Read it only on reuse of
+    // the same fenced direct allocator, without waiting on the CPU here.
+    struct ShadowProfile
+    {
+        static constexpr UINT Words = UpscaleInput::CasterBins * UpscaleInput::CasterStripes;
+        static constexpr UINT Bytes = Words*sizeof(UINT);
+        ComPtr<ID3D12Resource> counters, results;
+        ComPtr<ID3D12DescriptorHeap> clearHeap;
+        bool pending[Device::Frames]{};
+        UINT sequence = 0;
+
+        void Init(ID3D12Device* dev)
+        {
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Width = Bytes;
+            desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT,D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                D3D12_MEMORY_POOL_UNKNOWN,1,1};
+            D3D12_DESCRIPTOR_HEAP_DESC hd{};
+            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            hd.NumDescriptors = 1;
+            if (FAILED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&clearHeap))) ||
+                FAILED(dev->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&counters)))) return;
+            desc.Width *= Device::Frames;
+            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            props.Type = D3D12_HEAP_TYPE_READBACK;
+            if (FAILED(dev->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&results)))) return;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+            view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            view.Format = DXGI_FORMAT_R32_UINT;
+            view.Buffer.NumElements = Words;
+            dev->CreateUnorderedAccessView(counters.Get(),nullptr,&view,clearHeap->GetCPUDescriptorHandleForHeapStart());
+        }
+
+        bool Begin(ID3D12GraphicsCommandList* cmd, UINT page, D3D12_GPU_DESCRIPTOR_HANDLE gpu, bool eligible)
+        {
+            if (!results) return false;
+            if (pending[page])
+            {
+                pending[page] = false;
+                const D3D12_RANGE read{page*Bytes,(page+1)*Bytes};
+                void* data = nullptr;
+                if (SUCCEEDED(results->Map(0,&read,&data)))
+                {
+                    const auto* words = static_cast<const UINT*>(data) + page*Words;
+                    UINT bins[UpscaleInput::CasterBins]{};
+                    static_assert(UpscaleInput::CasterBins == 6);
+                    for (UINT i=0; i<Words; ++i) bins[i/UpscaleInput::CasterStripes] += words[i];
+                    const D3D12_RANGE none{};
+                    results->Unmap(0,&none);
+                    Log("FG caster pixels: rejected receiver %u, motion %u, depth/history %u, edge %u, corrected forward %u, reverse %u",
+                        bins[0],bins[1],bins[2],bins[3],bins[4],bins[5]);
+                }
+            }
+            if (!eligible || (sequence++ % 60u)) return false;
+            const UINT zeros[4]{};
+            cmd->ClearUnorderedAccessViewUint(gpu,clearHeap->GetCPUDescriptorHandleForHeapStart(),
+                counters.Get(),zeros,0,nullptr);
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            barrier.UAV.pResource = counters.Get();
+            cmd->ResourceBarrier(1,&barrier);
+            return true;
+        }
+
+        void End(ID3D12GraphicsCommandList* cmd, UINT page)
+        {
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition = {counters.Get(),0,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE};
+            cmd->ResourceBarrier(1,&barrier);
+            cmd->CopyBufferRegion(results.Get(),page*Bytes,counters.Get(),0,Bytes);
+            std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
+            cmd->ResourceBarrier(1,&barrier);
+            pending[page] = true;
+        }
+    } profile;
     ComPtr<ID3D12DescriptorHeap> heap;
     ComPtr<ID3D12Resource> motion, reactive, composition;
     ComPtr<ID3D12Resource> lighting[2];
@@ -56,7 +139,7 @@ class UpscaleInputs
             DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM,
             DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
             DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT,
-            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT };
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_UINT };
         static_assert(std::size(formats) == Count);
         cpu.ptr += SIZE_T(i) * stride;
         if (i < SrvCount)
@@ -71,7 +154,8 @@ class UpscaleInputs
         else
         {
             D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
-            view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            view.ViewDimension = i == ProfileSlot ? D3D12_UAV_DIMENSION_BUFFER : D3D12_UAV_DIMENSION_TEXTURE2D;
+            if (i == ProfileSlot) view.Buffer.NumElements = ShadowProfile::Words;
             view.Format = formats[i];
             dev->CreateUnorderedAccessView(texture, nullptr, &view, cpu);
         }
@@ -86,7 +170,7 @@ class UpscaleInputs
         ID3D12Resource* textures[] = {
             d.Texture(T::Color), d.Texture(T::Depth), d.Texture(T::Motion), d.Texture(T::Reactive),
             nullptr, nullptr, nullptr, nullptr, nullptr,
-            motion.Get(), reactive.Get(), composition.Get(), d.Texture(T::Output), nullptr
+            motion.Get(), reactive.Get(), composition.Get(), d.Texture(T::Output), nullptr, profile.counters.Get()
         };
         static_assert(std::size(textures) == Count);
         for (UINT slot = 0; slot < inputPages; ++slot)
@@ -280,6 +364,7 @@ public:
             if (FAILED(dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&storeShadowMotion))))
                 Log("Dedicated shadow motion unavailable");
         }
+        if (shadowMotion || storeShadowMotion) profile.Init(dev);
         InitViews(d);
         return true;
     }
@@ -515,7 +600,17 @@ private:
         ID3D12DescriptorHeap* heaps[] = { heap.Get() };
         cmd->SetDescriptorHeaps(1, heaps);
         cmd->SetComputeRootSignature(root.Get());
-        cmd->SetComputeRoot32BitConstants(0, SizeConstants, &constants, 0);
+        auto settings = constants;
+        bool sample = false;
+        if (pipeline == shadowMotion.Get() || pipeline == storeShadowMotion.Get())
+        {
+            auto slot = gpu;
+            slot.ptr += UINT64(ProfileSlot)*stride;
+            sample = profile.Begin(cmd,page,slot,(settings.features & UpscaleInput::InputCasterHistory) &&
+                (settings.features & UpscaleInput::InputLightingHistory));
+            if (sample) settings.features |= UpscaleInput::ProfileCaster;
+        }
+        cmd->SetComputeRoot32BitConstants(0, SizeConstants, &settings, 0);
         cmd->SetComputeRootDescriptorTable(1, gpu);
         if (!reportedShadowMotion && (pipeline == shadowMotion.Get() || pipeline == storeShadowMotion.Get()) &&
             (constants.features & UpscaleInput::InputLightingHistory))
@@ -526,5 +621,6 @@ private:
         }
         cmd->SetPipelineState(pipeline);
         cmd->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+        if (sample) profile.End(cmd,page);
     }
 };

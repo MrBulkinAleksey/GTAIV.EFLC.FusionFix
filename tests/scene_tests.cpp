@@ -3502,6 +3502,47 @@ TEST(caster_field_preserves_finite_half_values_and_rejects_stationary_edges)
     CHECK(CasterEdgeWeight(0.2f,0.7f,0.7f,0.6f) == 0.f);
 }
 
+TEST(caster_sweep_corrects_both_sides_of_the_same_edge_in_either_direction)
+{
+    using namespace UpscaleInput;
+    // In a chase camera the shadow edge remains at pixel 100. The
+    // road moves under it. A one-sided test corrects half the interval.
+    const float projection[3][4]{{1.f,0.f},{0.f,1.f},{}};
+    for (int travel : {-24,-4,4,24})
+    for (bool entering : {false,true})
+    {
+        const auto light = [entering](int px) { return (px < 100) == entering ? 0.2f : 0.7f; };
+        const int distance = std::abs(travel);
+        int forward = 0, reverse = 0;
+        for (int p = 100-2*distance; p < 100+2*distance; ++p)
+        {
+            const int old = p+travel;
+            const bool back = CasterReverseSweep(true,light(p),light(old),light(p));
+            const auto endpoint = ProjectShadowEndpoint(projection,float(back ? p : old),0.f,
+                float(back ? -travel : travel),0.f,1.f,1.f);
+            const int q = p+int(endpoint.dx);
+            const float weight = back
+                ? CasterReverseWeight(light(p),light(q),light(p),light(q+travel),light(q))
+                : CasterEdgeWeight(light(p),light(q),light(old),light(p));
+            const bool nearEdge = p >= 100-distance && p < 100+distance;
+            CHECK(weight == (nearEdge ? 1.f : 0.f));
+            if (weight > 0.f) ++(back ? reverse : forward);
+        }
+        CHECK(forward == distance && reverse == distance);
+    }
+}
+
+TEST(caster_reverse_sweep_rejects_road_markings_and_mismatched_history)
+{
+    using namespace UpscaleInput;
+    CHECK(CasterReverseSweep(false,0.2f,0.7f,0.2f));
+    CHECK(CasterReverseWeight(0.2f,0.7f,0.2f,0.2f,0.7f) == 1.f);
+    CHECK(CasterReverseWeight(0.2f,0.7f,0.2f,0.7f,0.7f) == 0.f);
+    CHECK(CasterReverseWeight(0.2f,0.7f,0.7f,0.2f,0.7f) == 0.f);
+    CHECK(CasterReverseWeight(0.2f,0.7f,0.2f,0.2f,0.2f) == 0.f);
+    CHECK(CasterReverseWeight(0.2f,0.25f,0.2f,0.2f,0.25f) == 0.f);
+}
+
 TEST(shadow_motion_requires_two_sunlit_fields_and_continuous_dxr_history)
 {
     namespace F = RS::ReflectionFlags;
