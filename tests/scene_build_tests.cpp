@@ -225,6 +225,21 @@ TEST(scene_attribute_growth_copies_only_the_old_prefix_and_preserves_offsets)
     CHECK(compact.capacity == initial.capacity && !compact.copyBytes && compact.repack);
 }
 
+TEST(scene_scatter_preserves_partial_groups_and_rejects_unaddressable_ranges)
+{
+    using Job = DxrScene::ScatterJob;
+    CHECK(Job::Groups(4,12,4) == 1);
+    CHECK(Job::Groups(0,0,Job::Chunk) == 1);
+    CHECK(Job::Groups(0,0,Job::Chunk+4) == 2);
+    CHECK(Job::Groups(0,0,0) == 0);
+    CHECK(Job::Groups(2,0,4) == 0);
+    CHECK(Job::Groups(0,2,4) == 0);
+    CHECK(Job::Groups(0,0,15) == 0);
+    CHECK(Job::Groups(UINT32_MAX-3,0,8) == 0);
+    CHECK(Job::Groups(0,UINT32_MAX-3,8) == 0);
+    CHECK(Job::Groups(0,0,1ull<<32) == 0);
+}
+
 TEST(scene_fragmented_attributes_allow_one_bounded_gpu_migration)
 {
     using Plan = DxrScene::AttributePlan;

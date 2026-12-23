@@ -3,6 +3,7 @@
 #include <d3d12.h>
 #include "d3d12_fence.hpp"
 #include "dxr_Skin.h"
+#include "dxr_Scatter.h"
 #include "dxr_ReduceTexture.h"
 #include "dxr_GatherInstances.h"
 #include "dxr_Faces.h"
@@ -1437,6 +1438,8 @@ namespace DxrScene
             if (!spare[0].allocator && !spare[1].allocator) packetIndex = 0;
             packetDone = 0;
             uploadCursor = {};
+            scatterCursor = 0;
+            patches.clear();
             staging.clear();
         }
         bool pressure = false;
@@ -1648,7 +1651,7 @@ namespace DxrScene
             }
             instances = Buffer(InstanceBytes, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrInstancesUpload");
             metaUpload = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrMetaUpload");
-            metaBuffer = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+            metaBuffer = Buffer(Protocol::MaxInstances * sizeof(InstanceMeta), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             billboardBuffer = Buffer(Protocol::MaxBillboards * sizeof(Protocol::Billboard), false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
             blasBudgetMiB = std::clamp(shared->Frame.BlasBudgetMiB, Protocol::MinBlasBudgetMiB, Protocol::MaxBlasBudgetMiB);
             // Material SRVs use the slot index directly. The table stores
@@ -1658,7 +1661,7 @@ namespace DxrScene
 #endif
             atlasTexture.Reset();
             atlasBytes = 0;
-            texturePool = Buffer(TextureTableBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+            texturePool = Buffer(TextureTableBytes, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             return true;
         }
 
@@ -2031,6 +2034,147 @@ namespace DxrScene
             stats.prepare = end.QuadPart-start.QuadPart;
         }
 
+        struct Patch
+        {
+            ID3D12Resource* source;
+            uint64_t from, to, bytes;
+            D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_GENERIC_READ;
+        };
+        std::vector<Patch> patches;
+        static constexpr UINT ScatterSlots = 1024;
+        ComPtr<ID3D12RootSignature> scatterRoot;
+        ComPtr<ID3D12PipelineState> scatterPipeline;
+        ComPtr<ID3D12DescriptorHeap> scatterHeaps[SceneUploadCursor::Slots];
+        bool scatterFailed = false;
+        UINT scatterCursor = 0, scatterBatches = 0, scatterCopies = 0, directCopies = 0;
+
+        bool PrepareScatter()
+        {
+            if (scatterFailed) return false;
+            scatterFailed = true;
+            if (!scatterPipeline)
+            {
+                D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,UINT_MAX,1,0,0};
+                D3D12_ROOT_PARAMETER params[3]{};
+                params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+                params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                params[1].DescriptorTable = {1,&range};
+                params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+                D3D12_ROOT_SIGNATURE_DESC layout{};
+                layout.NumParameters = 3;
+                layout.pParameters = params;
+                ComPtr<ID3DBlob> blob;
+                if (FAILED(D3D12SerializeRootSignature(&layout,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr)) ||
+                    FAILED(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&scatterRoot))))
+                    return false;
+                D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+                pso.pRootSignature = scatterRoot.Get();
+                pso.CS = {DxrScatterShader,sizeof(DxrScatterShader)};
+                if (FAILED(device->CreateComputePipelineState(&pso,IID_PPV_ARGS(&scatterPipeline)))) return false;
+            }
+            auto& heap = scatterHeaps[packetIndex];
+            if (!heap)
+            {
+                D3D12_DESCRIPTOR_HEAP_DESC desc{};
+                desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                desc.NumDescriptors = ScatterSlots;
+                desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+                if (FAILED(device->CreateDescriptorHeap(&desc,IID_PPV_ARGS(&heap)))) return false;
+            }
+            scatterFailed = false;
+            return true;
+        }
+
+        bool ScatterPatches(ID3D12Resource* target)
+        {
+            if (patches.size() < ScatterJob::Minimum || !sceneUploadRingMapped || scatterFailed ||
+                (shared->Frame.Fx.DisabledOptimizations & Protocol::PerfDisable::PoseCopies)) return false;
+            UINT groups = 0, views = 0;
+            ID3D12Resource* last = nullptr;
+            for (const auto& patch : patches)
+            {
+                const auto n = ScatterJob::Groups(patch.from,patch.to,patch.bytes);
+                if (!n || n > ScatterJob::MaxGroups-groups ||
+                    !(patch.state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) return false;
+                groups += n;
+                if (patch.source != last)
+                {
+                    if (++views > ScatterSlots-scatterCursor || patch.source->GetDesc().Width > UINT32_MAX) return false;
+                    last = patch.source;
+                }
+            }
+            if (!PrepareScatter()) return false;
+            // Descriptor ranges and jobs share the packet allocator's fence.
+            auto offset = uploadCursor.Reserve<16>(packetIndex,uint64_t(groups)*sizeof(ScatterJob));
+            if (!offset) return false;
+            auto* dst = sceneUploadRingMapped + *offset;
+            auto* heap = scatterHeaps[packetIndex].Get();
+            const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+            auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
+            cpu.ptr += scatterCursor*stride;
+            gpu.ptr += scatterCursor*stride;
+            last = nullptr;
+            UINT index = 0;
+            for (const auto& patch : patches)
+            {
+                if (last != patch.source)
+                {
+                    last = patch.source;
+                    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+                    view.Format = DXGI_FORMAT_R32_TYPELESS;
+                    view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    view.Buffer.NumElements = UINT(last->GetDesc().Width/4);
+                    view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                    device->CreateShaderResourceView(last,&view,cpu);
+                    cpu.ptr += stride;
+                    ++index;
+                }
+                for (uint64_t at=0; at<patch.bytes; at+=ScatterJob::Chunk)
+                {
+                    const ScatterJob job{index-1,UINT(patch.from+at),UINT(patch.to+at),
+                        UINT((std::min)(patch.bytes-at,uint64_t(ScatterJob::Chunk)))};
+                    std::memcpy(dst,&job,sizeof(job));
+                    dst += sizeof(job);
+                }
+            }
+            scatterCursor += views;
+            Transition(target,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->SetDescriptorHeaps(1,&heap);
+            list->SetComputeRootSignature(scatterRoot.Get());
+            list->SetPipelineState(scatterPipeline.Get());
+            list->SetComputeRootShaderResourceView(0,sceneUploadRing->GetGPUVirtualAddress()+*offset);
+            list->SetComputeRootDescriptorTable(1,gpu);
+            list->SetComputeRootUnorderedAccessView(2,target->GetGPUVirtualAddress());
+            list->Dispatch(groups,1,1);
+            Transition(target,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            ++scatterBatches;
+            scatterCopies += UINT(patches.size());
+            return true;
+        }
+
+        // Callers supply disjoint destination ranges and retain each source
+        // until the packet completes. Small or unsupported batches stay copies.
+        void FlushPatches(ID3D12Resource* target)
+        {
+            if (patches.empty()) return;
+            if (!ScatterPatches(target))
+            {
+                Transition(target,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
+                for (const auto& p : patches)
+                {
+                    const bool ready = (p.state & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0;
+                    if (!ready) Transition(p.source,p.state,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    list->CopyBufferRegion(target,p.to,p.source,p.from,p.bytes);
+                    if (!ready) Transition(p.source,D3D12_RESOURCE_STATE_COPY_SOURCE,p.state);
+                }
+                Transition(target,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                directCopies += UINT(patches.size());
+            }
+            patches.clear();
+        }
+
         void UploadTextures(TextureBatch& batch)
         {
             if (textureUploads.empty()) return;
@@ -2115,19 +2259,12 @@ namespace DxrScene
                 updates.Mark(index);
             }
             headers.Finish();
-            bool transitioned = false;
             updates.ForEachSpan([&](uint32_t first, uint32_t count)
             {
-                if (!transitioned)
-                {
-                    Transition(texturePool.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                    transitioned = true;
-                }
                 const uint64_t at = uint64_t(first) * sizeof(TextureMeta);
-                list->CopyBufferRegion(texturePool.Get(),at,headers.buffer,headers.offset+at,uint64_t(count)*sizeof(TextureMeta));
+                patches.push_back({headers.buffer,headers.offset+at,at,uint64_t(count)*sizeof(TextureMeta)});
             });
-            if (transitioned)
-                Transition(texturePool.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            FlushPatches(texturePool.Get());
         }
 
         // Priority hints never evict a texture. Skip demotion on partial
@@ -2929,7 +3066,7 @@ namespace DxrScene
                 const AttributePlan migration(normalCapacityBytes,previousWords,normalWords,0);
                 try
                 {
-                    nextBuffer = Buffer(migration.capacity,false,readState,false,L"DxrNormalBuffer");
+                    nextBuffer = Buffer(migration.capacity,false,readState,true,L"DxrNormalBuffer");
                     plan = migration;
                 }
                 catch (const std::runtime_error&)
@@ -2958,7 +3095,7 @@ namespace DxrScene
             else if (grow)
             {
                 if (!nextBuffer)
-                    nextBuffer = Buffer(plan.capacity,false,readState,false,L"DxrNormalBuffer");
+                    nextBuffer = Buffer(plan.capacity,false,readState,true,L"DxrNormalBuffer");
                 if (plan.copyBytes)
                 {
                     Transition(normalBuffer.Get(),readState,D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -3001,7 +3138,6 @@ namespace DxrScene
                 const D3D12_RANGE noRead{ 0, 0 };
                 Check(normalPatchUpload->Map(0, &noRead, &mapped), "could not map scene attributes");
             }
-            Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
             uint64_t cursor = 0;
             auto write = [&](const Bottom& mesh, bool full)
             {
@@ -3011,11 +3147,8 @@ namespace DxrScene
                 if (mesh.dynamic)
                 {
                     auto* vb = mesh.vertexBuffer.Get();
-                    const bool readable = (mesh.vertexState & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0;
-                    if (!readable) Transition(vb, mesh.vertexState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                    list->CopyBufferRegion(normalBuffer.Get(), offset, vb, UINT64(mesh.vertices) * 12, normalBytes);
-                    if (!readable) Transition(vb, D3D12_RESOURCE_STATE_COPY_SOURCE, mesh.vertexState);
-                    else skippedTransitions += 2;
+                    patches.push_back({vb,UINT64(mesh.vertices)*12,offset,normalBytes,mesh.vertexState});
+                    if (mesh.vertexState & D3D12_RESOURCE_STATE_COPY_SOURCE) skippedTransitions += 2;
                     if (!packed) cursor += normalBytes;
                     else
                     {
@@ -3029,20 +3162,19 @@ namespace DxrScene
                 auto* dst = static_cast<uint8_t*>(mapped) + cursor;
                 if (cpuNormals) std::memcpy(dst, mesh.normals.data(), cpuNormals);
                 if (uvBytes) std::memcpy(dst + cpuNormals, mesh.uvs.data(), uvBytes);
-                list->CopyBufferRegion(normalBuffer.Get(), offset + (mesh.dynamic ? normalBytes : 0),
-                    normalPatchUpload.Get(), cursor, upload);
+                patches.push_back({normalPatchUpload.Get(),cursor,offset + (mesh.dynamic ? normalBytes : 0),upload});
                 cursor += upload;
             };
             for (auto* mesh : added) write(*mesh, true);
             if (!repack)
                 for (auto* mesh : updated) write(*mesh, false);
             if (mapped) normalPatchUpload->Unmap(0, nullptr);
+            FlushPatches(normalBuffer.Get());
             if (normalPatchCapacity > (8u << 20))
             {
                 staging.push_back(std::move(normalPatchUpload));
                 normalPatchCapacity = 0;
             }
-            Transition(normalBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             LARGE_INTEGER end{};
             QueryPerformanceCounter(&end);
             const auto elapsed = uint64_t(end.QuadPart - begin.QuadPart);
@@ -3083,6 +3215,10 @@ namespace DxrScene
             backgroundBatches = backgroundResources = releaseFallbacks = 0;
             if (textures.unknown || pendingUnknown)
                 log("DXR texture allocation size missing for %u textures, scene estimate incomplete",textures.unknown+pendingUnknown);
+            if (scatterBatches || directCopies)
+                log("DXR scatter: %u patches in %u dispatches, %u direct copies, pipeline unavailable %u",
+                    scatterCopies,scatterBatches,directCopies,unsigned(scatterFailed));
+            scatterBatches = scatterCopies = directCopies = 0;
             if (ringGeometryUploads || stagedGeometryUploads)
                 log("DXR BLAS uploads: %u in scene ring, %u temporary buffers",ringGeometryUploads,stagedGeometryUploads);
             ringGeometryUploads = stagedGeometryUploads = 0;
@@ -4369,14 +4505,12 @@ namespace DxrScene
             }
             if (dirtyBytes)
             {
-                Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
                 for (const auto& [start,end] : updates)
                 {
                     const uint64_t offsetBytes = uint64_t(start)*sizeof(InstanceMeta);
-                    list->CopyBufferRegion(metaBuffer.Get(), offsetBytes, metaUpload.Get(), offsetBytes,
-                        uint64_t(end-start)*sizeof(InstanceMeta));
+                    patches.push_back({metaUpload.Get(),offsetBytes,offsetBytes,uint64_t(end-start)*sizeof(InstanceMeta)});
                 }
-                Transition(metaBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                FlushPatches(metaBuffer.Get());
             }
             if (frameCompactCount > 0 && compactInfoGpu && compactInfoReadback)
             {

@@ -49,6 +49,7 @@ $shaders = @(
     @("cs_6_5", "ReduceTexture",       "-O3",                          "DxrReduceTextureShader",      "dxr_ReduceTexture.h",       "dxrmips.hlsl"),
     @("cs_6_5", "Skin",                "-O3",                          "DxrSkinShader",               "dxr_Skin.h",                "dxrskin.hlsl"),
     @("cs_6_5", "Faces",               "-O3",                          "DxrFacesShader",              "dxr_Faces.h",               "dxrskin.hlsl"),
+    @("cs_6_5", "Scatter",             "-O3",                          "DxrScatterShader",            "dxr_Scatter.h",             "dxrscatter.hlsl"),
     @("cs_6_5", "GatherInstances",     "-O3",                          "DxrGatherInstancesShader",    "dxr_GatherInstances.h",     "dxrskin.hlsl"),
     @("cs_6_5", "ResetTiles",          "-O3",                          "DxrResetTilesShader",         "dxr_ResetTiles.h",          "dxrreflections.hlsl"),
     @("cs_6_5", "Classify",            "-O3",                          "DxrClassifyShader",           "dxr_Classify.h",            "dxrreflections.hlsl"),

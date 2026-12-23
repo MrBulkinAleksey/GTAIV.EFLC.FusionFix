@@ -203,6 +203,21 @@ namespace DxrScene
         }
     };
 
+    // A group copies up to 16 words per lane. Never round a patch out
+    // into the next mesh or across untouched rows of a sparse table.
+    struct ScatterJob
+    {
+        uint32_t source, from, to, bytes;
+        static constexpr uint32_t Chunk = 4096, Minimum = 16, MaxGroups = 65535;
+        static constexpr uint32_t Groups(uint64_t from, uint64_t to, uint64_t size)
+        {
+            if (!size || ((from|to|size)&3) || size > UINT32_MAX ||
+                from > UINT32_MAX-size || to > UINT32_MAX-size) return 0;
+            return uint32_t((size+Chunk-1)/Chunk);
+        }
+    };
+    static_assert(sizeof(ScatterJob) == 16);
+
     // Keep an exact CPU witness, never a strong reference to GPU memory.
     // Separate small maps from larger chains. Even a full cache retains
     // at most 32 MiB of source pixels. The sampled key is only a bucket.
