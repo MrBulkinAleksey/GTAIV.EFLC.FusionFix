@@ -2231,8 +2231,13 @@ namespace DxrReflections
                 log("DXR water detected in %u tiles", words[WaterTileCountIndex]);
             }
             if (profile)
-                for (UINT i = 0; i < EventCount; ++i) events[i] += words[i];
+            {
+                for (UINT i = 0; i < ReflectionWave; ++i) events[i] += words[i];
+                for (UINT i = ReflectionWave; i < EventCount; ++i) events[i] |= words[i];
+            }
             if (!profile || ++profiles < 300) return;
+            log("DXR wave widths (bitwise OR, 0 idle) reflection=%llu diffuse=%llu lighting=%llu probes=%llu",
+                events[ReflectionWave],events[DiffuseWave],events[LightingWave],events[ProbeWave]);
             log("DXR continuity over %u frames: %llu history resets, %llu host AO changes, %llu host GI changes, %llu guide feedback frames",
                 profiles, events[72], events[73], events[74], events[75]);
             log("DXR early exits per frame: %llu pixels before unprojection, %llu single emitter queries, %llu black guides, %llu first blockers",

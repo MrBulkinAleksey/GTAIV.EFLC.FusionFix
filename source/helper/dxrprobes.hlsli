@@ -7,6 +7,7 @@ groupshared float probeMoments[384];
 [numthreads(8,8,1)]
 void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
+    RecordWave(id,ProbeWave);
     if (lane == 0u) probeCount = 0u;
     GroupMemoryBarrierWithGroupSync();
     const float spacing = ProbeSpacing;

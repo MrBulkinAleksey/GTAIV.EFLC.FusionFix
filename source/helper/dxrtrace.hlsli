@@ -863,6 +863,7 @@ void FinishReflection(ReflectionJob job)
 [numthreads(8,8,1)]
 void Trace(uint3 id : SV_DispatchThreadID)
 {
+    RecordWave(id,ReflectionWave);
     ReflectionJob job;
     GatherReflection(id,job);
     if (job.viewDepth > 0.0) FinishReflection(job);
@@ -883,18 +884,18 @@ uint MaterialRank(uint bin, bool active, out uint count)
     uint vote = active ? (1u << (bin * 8u)) : 0u;
     uint votes = WaveActiveSum(vote);
     uint base = 0u;
-    if (WaveIsFirstLane()) InterlockedAdd(materialCounts,votes,base);
+    if (votes && WaveIsFirstLane()) InterlockedAdd(materialCounts,votes,base);
     uint rank = ((WaveReadLaneFirst(base) + WavePrefixSum(vote)) >> (bin*8u)) & 255u;
     GroupMemoryBarrierWithGroupSync();
-    uint4 counts = (uint4(materialCounts,materialCounts,materialCounts,materialCounts) >> uint4(0,8,16,24)) & 255u;
-    uint first = (bin > 0u ? counts.x : 0u) + (bin > 1u ? counts.y : 0u) + (bin > 2u ? counts.z : 0u);
-    count = counts.x+counts.y+counts.z+counts.w;
-    return first+rank;
+    const DiffuseQueueRange queue = DiffuseOctantRange(materialCounts,0u,bin);
+    count = queue.count;
+    return queue.offset + rank;
 }
 
 [numthreads(8,8,1)]
 void TraceSorted(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
+    RecordWave(id,ReflectionWave);
     if (!lane) materialCounts = 0u;
     GroupMemoryBarrierWithGroupSync();
     ReflectionJob job;

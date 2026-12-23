@@ -9473,3 +9473,49 @@ TEST(virtual_depth_rejects_misses_and_silhouettes_and_favours_near_hits)
     CHECK(nearWeight > farWeight && farWeight > 0.f);
     CHECK(std::abs(nearWeight * 14.75f - farWeight * 15.25f) < 0.00001f);
 }
+
+// Model prefix sums and independent atomic reservations in both wave
+// arrival orders. The shared range function is used by both HLSL queues.
+TEST(material_queue_ranks_cover_partial_tiles_on_wave32_and_wave64)
+{
+    for (unsigned width : {32u,64u})
+    for (unsigned rows = 1; rows <= 8; ++rows)
+    for (unsigned cols = 1; cols <= 8; ++cols)
+    for (bool reverse : {false,true})
+    for (unsigned pattern = 0; pattern < 3; ++pattern)
+    {
+        unsigned counts = 0, expected = 0;
+        unsigned bin[64]{}, prefix[64]{};
+        bool live[64]{}, taken[64]{};
+        for (unsigned wave = 0; wave < 64/width; ++wave)
+        {
+            const unsigned start = reverse ? 64-(wave+1)*width : wave*width;
+            unsigned votes = 0;
+            for (unsigned lane = start; lane < start+width; ++lane)
+            {
+                live[lane] = lane%8 < cols && lane/8 < rows && (pattern != 2 || lane%3 == 1);
+                if (!live[lane]) continue;
+                bin[lane] = pattern ? (lane ^ (lane/8)) & 3u : 3u;
+                const unsigned shift = bin[lane]*8;
+                prefix[lane] = ((counts + votes) >> shift) & 255u;
+                votes += 1u << shift;
+                ++expected;
+            }
+            counts += votes;
+        }
+        for (unsigned i = 0; i < 64; ++i)
+        {
+            const auto range = DxrReflections::DiffuseOctantRange(counts,0u,bin[i]);
+            CHECK(range.count == expected);
+            if (!live[i]) continue;
+            const unsigned rank = range.offset + prefix[i];
+            CHECK(rank < expected);
+            if (rank < 64)
+            {
+                CHECK(!taken[rank]);
+                taken[rank] = true;
+            }
+        }
+        for (unsigned i = 0; i < 64; ++i) CHECK(taken[i] == (i < expected));
+    }
+}

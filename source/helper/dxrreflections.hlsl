@@ -304,6 +304,13 @@ RWTexture2D<float4> reflectionMotion : register(u8);
 RWStructuredBuffer<uint> workList : register(u11);
 RWStructuredBuffer<uint> dispatchArgs : register(u12);
 
+// One sample per dispatch before tile remapping or lane rejection.
+void RecordWave(uint3 id, uint index)
+{
+    if ((flags & FlagProfile) && all(id == 0u))
+        workList[index] = WaveGetLaneCount();
+}
+
 void CountEvent(uint index)
 {
     if (flags & FlagProfile)

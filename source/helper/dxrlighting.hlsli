@@ -348,6 +348,7 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
 [numthreads(8, 8, 1)]
 void ShadeLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
+    RecordWave(id,LightingWave);
     uint tag = 0u;
 #ifdef DEFERRED_DIFFUSE
     // Keep miss and inactive lanes together. Move the tag with its owner

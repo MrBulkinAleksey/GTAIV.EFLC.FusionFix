@@ -494,6 +494,7 @@ groupshared uint diffuseOwners[128];
 [numthreads(16, 8, 1)]
 void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
+    RecordWave(uint3(group.x,group.y,lane),DiffuseWave);
     // Consecutive sets of 64 lanes own neighbouring 8x8 tiles. A shared
     // octant queue packs their sparse rays into the same active waves.
     const uint2 first = group.xy * uint2(16,8);
@@ -523,8 +524,8 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
             uint2 base = 0u;
             if (WaveIsFirstLane())
             {
-                InterlockedAdd(diffuseBins[baseBin],votes.x,base.x);
-                InterlockedAdd(diffuseBins[baseBin+1u],votes.y,base.y);
+                if (votes.x) InterlockedAdd(diffuseBins[baseBin],votes.x,base.x);
+                if (votes.y) InterlockedAdd(diffuseBins[baseBin+1u],votes.y,base.y);
             }
             uint2 prefix = WaveReadLaneFirst(base) + WavePrefixSum(vote);
             before = prefix[bin >> 2u];

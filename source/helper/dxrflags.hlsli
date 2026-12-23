@@ -623,7 +623,13 @@ static DXR_SHARED const DXR_UINT MirrorSlots = 262144u;
 static DXR_SHARED const DXR_UINT WaterTileCountIndex = 52u;
 static DXR_SHARED const DXR_UINT ReuseWaterHistory = 1u;
 static DXR_SHARED const DXR_UINT WaterTileDispatch = 2u;
-static DXR_SHARED const DXR_UINT EventCount = 96u;
+// Actual shader wave widths, ORed across a profile window. A pass that
+// did not dispatch contributes zero. Widths are powers of two.
+static DXR_SHARED const DXR_UINT ReflectionWave = 96u;
+static DXR_SHARED const DXR_UINT DiffuseWave = 97u;
+static DXR_SHARED const DXR_UINT LightingWave = 98u;
+static DXR_SHARED const DXR_UINT ProbeWave = 99u;
+static DXR_SHARED const DXR_UINT EventCount = ProbeWave + 1u;
 static DXR_SHARED const DXR_UINT LensWords = 19u;
 static DXR_SHARED const DXR_UINT HeaderWords = EventCount + 64u * LensWords;
 static DXR_SHARED const DXR_UINT GuideTiles = 256u;
