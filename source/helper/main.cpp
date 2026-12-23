@@ -1412,6 +1412,11 @@ namespace
             return swapChain;
         }
 
+        void FinishSwapChainFrame(int64_t acquire, int64_t acquired, int64_t present, int64_t returned)
+        {
+            swapCadence.FinishPair(acquire,acquired,present,returned);
+        }
+
         const char* PacingMode() const
         {
             return tuningUnavailable ? "provider controlled" : variablePacing ? "adaptive variance 0.2" : "default variance";
@@ -1615,6 +1620,8 @@ namespace
         struct Stats
         {
             RenderScene::PresentationIntervals intervals;
+            int64_t lastReturn = 0;
+            RenderScene::DisplayBreakdown displayTimes;
             uint32_t frames = 0, generated = 0, expired = 0, cut = 0, amdRequested = 0;
             uint32_t calls = 0, latencyTimeouts = 0, skippedForLatency = 0, latencyFailures = 0;
             double presentMs = 0.0, presentMax = 0.0, latencyMs = 0.0;
@@ -1633,7 +1640,7 @@ namespace
                         tail.p95,tail.p99,intervals.over50,intervals.over100,
                         intervals.pairs ? intervals.differences/intervals.pairs : 0.0,intervals.jumps,intervals.pairs);
                 }
-                *this = Stats{intervals.NextReport()};
+                *this = Stats{intervals.NextReport(),lastReturn};
             }
         } stats;
 
@@ -1758,7 +1765,7 @@ namespace
         struct Flip
         {
             uint64_t copied;
-            int64_t presentStart;
+            int64_t presentStart, returned;
         };
 
         // source into the next back buffer once waitFence reaches waitValue, then presented; signalFence reaches
@@ -1835,7 +1842,7 @@ namespace
             }
             // The first Present can block on a queue or a vblank. Keep its
             // entry time separate from the later point used to pace the pair.
-            return {copied, presented};
+            return {copied, presented, returned};
         }
 
         // A cancelled job still owns its inputs. Once the generated copy
@@ -1993,14 +2000,28 @@ namespace
             job.visibility = visibility.load();
             FollowParent();
             untilShow.Record("Prepare to AMD display processing", job.preparedAt);
+            const auto prior = stats.intervals.visibility == job.visibility ? stats.intervals.last : 0;
+            const auto acquire = FrameQpc();
             AcquireSlot();
-            Show(job, presentTexture, inputFence, job.inputValue, presentFence, job.presentValue);
+            const auto acquired = FrameQpc();
+            const auto flip = Show(job, presentTexture, inputFence, job.inputValue, presentFence, job.presentValue);
+            amd->FinishSwapChainFrame(acquire,acquired,generated ? flip.presentStart : 0,flip.returned);
+            if (generated && !job.reset)
+                stats.displayTimes.Record(prior,stats.lastReturn,job.pairStart,job.preparedAt,
+                    acquire,acquired,flip.presentStart,Win32FrameClock::Frequency());
+            stats.lastReturn = flip.returned;
             stats.amdRequested += generated;
             if (++stats.frames >= 300)
             {
                 auto& s = stats;
                 const auto calls = amd->TakeCallbackCounts();
                 Log("AMD swap chain pacing: %s",amd->PacingMode());
+                const auto& d = s.displayTimes;
+                if (d.samples)
+                    Log("AMD visible CPU intervals: %u/%u >=50 ms, longest by stage (previous Present %u, "
+                        "before Evaluate %u, to Prepare %u, submission %u, slot %u), peak %.2f ms "
+                        "(%.2f + %.2f + %.2f + %.2f + %.2f)",d.slow,d.samples,d.longest[0],d.longest[1],
+                        d.longest[2],d.longest[3],d.longest[4],d.peakMs,d.peak[0],d.peak[1],d.peak[2],d.peak[3],d.peak[4]);
                 Log("Present over %u frames through AMD's swap chain (rendered interval %.2f ms mean, %.2f ms peak, "
                     "%u samples, %u gaps, sync interval %u): %u generation requests accepted, SDK dispatches %u successful, "
                     "%u reset, %u failed, Present %.3f ms of the CPU on average (%.3f at most), "

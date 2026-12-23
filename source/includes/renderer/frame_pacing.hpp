@@ -206,6 +206,17 @@ namespace RenderScene
         double previous = 0.0;
         uint32_t samples = 0, jumps = 0, quiet = 0;
         bool variable = false;
+        int64_t displayTicks = 0;
+        double previousWork = 0.0;
+
+        // Both waits happen on the Evaluate thread on this path. Charge
+        // them to the interval that ends at the *next* Evaluate arrival.
+        void FinishPair(int64_t acquire, int64_t acquired, int64_t present, int64_t returned)
+        {
+            if (last > 0 && last <= acquire && acquire <= acquired && acquired <= present && present <= returned)
+                displayTicks = (acquired-acquire) + (returned-present);
+            else *this = {};
+        }
 
         bool Advance(int64_t start, int64_t frequency, bool reset)
         {
@@ -216,12 +227,19 @@ namespace RenderScene
                 last = start;
                 return false;
             }
+            const double work = displayTicks < start-last ?
+                elapsed - double(displayTicks)*1000.0/double(frequency) : elapsed;
+            displayTicks = 0;
             last = start;
             if (previous > 0.0)
             {
                 const double shorter = previous < elapsed ? previous : elapsed;
                 const double longer = previous > elapsed ? previous : elapsed;
-                if (longer-shorter > 2.0 && longer > 1.25*shorter) ++jumps;
+                // Don't amplify the provider's own back-pressure. Only
+                // count changes also visible outside the display waits.
+                const double drift = work > previousWork ? work-previousWork : previousWork-work;
+                if (longer-shorter > 2.0 && longer > 1.25*shorter && drift > 2.0 &&
+                    drift >= 0.5*(longer-shorter)) ++jumps;
                 if (++samples == 12)
                 {
                     if (jumps >= 4) variable = true;
@@ -231,7 +249,35 @@ namespace RenderScene
                 }
             }
             previous = elapsed;
+            previousWork = work;
             return variable;
+        }
+    };
+
+    // Partition a visible Present-to-Present interval on the synchronous
+    // provider path. These CPU boundaries never imply scan-out timestamps.
+    struct DisplayBreakdown
+    {
+        uint32_t samples = 0, slow = 0;
+        std::array<uint32_t,5> longest{};
+        std::array<double,5> peak{};
+        double peakMs = 0.0;
+
+        void Record(int64_t previous, int64_t returned, int64_t evaluate, int64_t prepared,
+            int64_t acquire, int64_t acquired, int64_t present, int64_t frequency)
+        {
+            const double ms = FrameIntervalMs(previous,present,frequency);
+            if (!ms || returned < previous || evaluate < returned || prepared < evaluate ||
+                acquire < prepared || acquired < acquire || present < acquired) return;
+            ++samples;
+            if (ms < 50.0) return;
+            ++slow;
+            const std::array<int64_t,5> ticks{returned-previous, evaluate-returned, prepared-evaluate,
+                acquire-prepared + (present-acquired), acquired-acquire};
+            ++longest[std::max_element(ticks.begin(),ticks.end()) - ticks.begin()];
+            if (ms <= peakMs) return;
+            peakMs = ms;
+            for (size_t i=0; i<ticks.size(); ++i) peak[i] = double(ticks[i])*1000.0/double(frequency);
         }
     };
 

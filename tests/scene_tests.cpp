@@ -925,6 +925,28 @@ TEST(provider_pacing_uses_repeated_jumps_and_releases_after_two_quiet_windows)
     CHECK(!cadence.Advance(0,1000,false));
 }
 
+TEST(provider_cadence_ignores_its_own_wait_variation)
+{
+    RS::SwapChainCadence cadence;
+    int64_t now = 100;
+    for (unsigned i=0;i<30;++i)
+    {
+        CHECK(!cadence.Advance(now,1000,false));
+        const int wait = i%2 ? 18 : 0;
+        cadence.FinishPair(now+5,now+7,now+10,now+10+wait);
+        now += 16+wait;
+    }
+    cadence.FinishPair(now,now,0,now);
+    CHECK(!cadence.last && !cadence.displayTicks);
+    RS::DisplayBreakdown d;
+    d.Record(100,115,146,150,152,158,160,1000);
+    CHECK(d.slow == 1 && d.longest[1] == 1 && d.peakMs == 60.0);
+    CHECK(d.peak[0] == 15 && d.peak[1] == 31 && d.peak[2] == 4 && d.peak[3] == 4 && d.peak[4] == 6);
+    d.Record(100,115,0,150,152,158,160,1000);
+    d.Record(100,115,146,150,152,158,350,1000);
+    CHECK(d.samples == 1);
+}
+
 TEST(presentation_tail_keeps_report_boundaries_but_excludes_hitches_across_pauses)
 {
     RS::PresentationIntervals intervals;
