@@ -371,7 +371,11 @@ bool ResolveMaterial(RayDesc ray, bool coarse, inout HitInfo info, uint instance
         float4 mapValue = 0.0;
         if (specSlot && (pbrMaps || !coarse))
         {
-            mapValue = SampleProjectedMap(specSlot,uv,footprint,gradients,0.0);
+            // Broaden glossy highlights in the distance without blurring albedo.
+            const uint roughCode = (surface.x & 16384u) ? meta.w & 255u : 0u;
+            const float baseRough = roughCode ? float(roughCode-1u)/254.0 : info.roughness;
+            const float filterScale = 1.0 + 0.4 * (1.0-saturate(baseRough)) * smoothstep(8.0,45.0,info.t);
+            mapValue = SampleProjectedMap(specSlot,uv,footprint*filterScale,gradients*filterScale,0.0);
         }
         if (pbrMaps && specSlot)
             roughMetal = mapValue.gb;

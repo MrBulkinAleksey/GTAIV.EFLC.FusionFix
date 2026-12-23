@@ -4,6 +4,7 @@
 #include "vehicle_plates.hpp"
 #include "vehicle_motion.hpp"
 #include "shader_identity.hpp"
+#include "material_filter.hpp"
 #include "script_display.hpp"
 #include "building_swaps.hpp"
 #include "static_pool_scan.hpp"
@@ -9447,4 +9448,14 @@ TEST(scene_selective_lighting_limits_plane_reuse_and_sampling_weights)
     CHECK(GuideMissAge(8u,3u) == 0u);
     CHECK(GuideMissAge(7u,2u) == 0u);
     CHECK(GuideMissAge(5u,0u) == 4u);
+}
+
+TEST(world_map_bias_preserves_colour_slots)
+{
+    using GtaIV::MaterialBias;
+    CHECK(MaterialBias(125,-2.f)[0] == 0.f && MaterialBias(125,-2.f)[1] == -2.f);
+    CHECK(MaterialBias(413,-2.f)[0] == 0.f && MaterialBias(413,-2.f)[1] == -0.5f);
+    CHECK(MaterialBias(588,-0.5f)[0] == -0.25f && MaterialBias(588,-0.5f)[1] == -0.5f);
+    for (unsigned id : {0u,601u,~0u})
+        CHECK(MaterialBias(id,-2.f)[0] == -2.f && MaterialBias(id,-2.f)[1] == -2.f);
 }

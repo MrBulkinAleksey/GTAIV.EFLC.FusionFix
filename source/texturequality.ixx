@@ -3,6 +3,7 @@ module;
 #include <common.hxx>
 #include <atomic>
 #include "FusionLog.hpp"
+#include "material_filter.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -880,6 +881,20 @@ private:
         return shaderKinds.emplace(shader, info).first->second;
     }
 
+    static inline float colourBias{};
+    static inline std::array<float,2> currentBias{};
+    static inline DWORD savedDetailBias{};
+    static inline bool restoreDetailBias{};
+
+    static void SetMaterialBias(IDirect3DDevice9* device, IDirect3DPixelShader9* shader)
+    {
+        const auto bias = GtaIV::MaterialBias(shader ? DrawCapture::ShaderNumber(shader,true) : 0u, colourBias);
+        for (DWORD i = 0; i < bias.size(); ++i)
+            if (bias[i] != currentBias[i] &&
+                SUCCEEDED(device->SetSamplerState(i+1, D3DSAMP_MIPMAPLODBIAS, std::bit_cast<DWORD>(bias[i]))))
+                currentBias[i] = bias[i];
+    }
+
     static HRESULT WINAPI SetPixelShaderHook(IDirect3DDevice9* pDevice, IDirect3DPixelShader9* shader)
     {
         if (bInGBuffer && GroundDebug() && shader)
@@ -888,7 +903,10 @@ private:
             ++info.binds;
             ++groundBinds[info.kind];
         }
-        return shSetPixelShader.unsafe_stdcall<HRESULT>(pDevice, shader);
+        const HRESULT result = shSetPixelShader.unsafe_stdcall<HRESULT>(pDevice, shader);
+        if (bInGBuffer && bLodBiasSet && SUCCEEDED(result))
+            SetMaterialBias(pDevice, shader);
+        return result;
     }
 
     static void BindGround(bool ground)
@@ -951,10 +969,9 @@ private:
         }
     }
 
-    // Every G-buffer pass: what GroundSurfacesDebug counts.
-    static void TickGroundDebug(IDirect3DDevice9* pDevice)
+    static void BeginShaderTracking(IDirect3DDevice9* pDevice, bool filterMaps)
     {
-        if (GroundDebug() && !bPixelShaderHookTried)
+        if ((filterMaps || GroundDebug()) && !bPixelShaderHookTried)
         {
             bPixelShaderHookTried = true;
             auto vtbl = *reinterpret_cast<void***>(pDevice);
@@ -975,7 +992,6 @@ private:
         auto pDevice = rage::grcDevice::GetD3DDevice();
         if (!pDevice)
             return;
-        TickGroundDebug(pDevice);
 
         static auto lodBiasPref = FusionFixSettings.GetRef("PREF_TEXTURE_LOD_BIAS");
         static auto anisoPref = FusionFixSettings.GetRef("PREF_ANISO_ALL_MAPS");
@@ -1009,6 +1025,7 @@ private:
         pDevice->SetPixelShaderConstantF(180, windowParallax, 1);
         SetWindowFilter(pDevice, 1.0f);
         windowGradientScale = 1.0f;
+        BeginShaderTracking(pDevice, bias < 0.0f);
         if (bias < 0.0f)
         {
             for (DWORD i = 0; i < kMaterialStages; ++i)
@@ -1021,7 +1038,15 @@ private:
             const float previous = std::bit_cast<float>(savedLodBias[0]);
             if (fWindowSharpness > 0.0f && std::isfinite(previous))
                 windowGradientScale = std::exp2(std::clamp(bias - previous, -2.0f, 0.0f));
+            colourBias = bias;
+            currentBias.fill(bias);
             bLodBiasSet = true;
+            IDirect3DPixelShader9* bound = nullptr;
+            if (shSetPixelShader && SUCCEEDED(pDevice->GetPixelShader(&bound)) && bound)
+            {
+                SetMaterialBias(pDevice, bound);
+                bound->Release();
+            }
         }
 
         if (detail || ground)
@@ -1033,8 +1058,10 @@ private:
             pDevice->SetSamplerState(kDetailStage, D3DSAMP_MINFILTER, D3DTEXF_ANISOTROPIC);
             pDevice->SetSamplerState(kDetailStage, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
             pDevice->SetSamplerState(kDetailStage, D3DSAMP_MAXANISOTROPY, 4);
-            // Its mips fade to grey, so below the screen size it would fade out nearer without the render scale's bias
-            pDevice->SetSamplerState(kDetailStage, D3DSAMP_MIPMAPLODBIAS, std::bit_cast<DWORD>(scaleBias));
+            // Let the authored mip fade suppress subpixel grain even under upscaling.
+            restoreDetailBias = SUCCEEDED(pDevice->GetSamplerState(kDetailStage, D3DSAMP_MIPMAPLODBIAS, &savedDetailBias));
+            if (restoreDetailBias)
+                pDevice->SetSamplerState(kDetailStage, D3DSAMP_MIPMAPLODBIAS, std::bit_cast<DWORD>(std::max(-0.25f, scaleBias)));
         }
 
         if (detail)
@@ -1169,6 +1196,11 @@ private:
                 bRaisedMinFilter[i] = false;
             }
         }
+        if (restoreDetailBias)
+        {
+            pDevice->SetSamplerState(kDetailStage, D3DSAMP_MIPMAPLODBIAS, savedDetailBias);
+            restoreDetailBias = false;
+        }
         RageDirect3DDevice9::SetTextureBoth(pDevice, kDetailStage, nullptr);
         const BOOL flags[4] = {};
         pDevice->SetPixelShaderConstantB(12, flags, 4);
@@ -1211,6 +1243,7 @@ public:
             // The textures and states are the device's own again after a reset.
             bInGBuffer = false;
             bLodBiasSet = false;
+            restoreDetailBias = false;
             memset(bRaisedMinFilter, 0, sizeof(bRaisedMinFilter));
             memset(lastDiffuseSize, 0, sizeof(lastDiffuseSize));
             lastDiffuseTexture = lastTileTexture = nullptr;
