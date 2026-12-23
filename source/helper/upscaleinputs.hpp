@@ -12,8 +12,9 @@ class UpscaleInputs
         UINT previousWidth, previousHeight;
         RenderScene::LightingDepthProjection depth;
         UpscaleInput::MotionWindow motionWindow;
+        RenderScene::CasterHint caster;
     };
-    static_assert(sizeof(Constants) == 32 * sizeof(UINT));
+    static_assert(sizeof(Constants) == 40 * sizeof(UINT));
     static constexpr UINT SizeConstants = sizeof(Constants) / sizeof(UINT);
     static constexpr UINT SrvCount = 9, Count = SrvCount + 5;
     UINT inputPages = 0; // the immutable fallback page follows the temporal ring
@@ -337,7 +338,9 @@ public:
         const bool directMotion = CanSkipInputDispatch(baseFeatures,frame.partialMotion);
         const auto pass = SelectShadowPass(shadowOnly || directMotion, shadowMotion != nullptr, storeShadowMotion != nullptr);
         // Give pending FSR mask allocations priority over optional lighting.
-        const bool track = generating && pass != ShadowPass::None && frame.sunShadow.moving && (reactive || maskRetry.disabled);
+        const bool track = generating && pass != ShadowPass::None && frame.TracksShadow() &&
+            (shadowOnly || reactive || maskRetry.disabled);
+        const bool caster = track && frame.caster.hint.Active();
         const bool lit = (reactive || shadowOnly || track) && frame.litColor;
         // The dedicated shadow path acquires its motion and history as a
         // unit. Otherwise reserve motion before any optional lighting pair.
@@ -347,8 +350,14 @@ public:
             return;
         }
         using Projection = RenderScene::LightingDepthProjection;
-        const auto depth = lit && view ?
+        auto depth = lit && view ?
             Projection::From(*view,frame.width,frame.height,Projection::DepthAxis::InverseViewDepth) : Projection{};
+        if (caster && !lit && frame.cameraNear > 0.f && frame.cameraFar > frame.cameraNear)
+        {
+            depth.inverseFar = 1.f/frame.cameraFar;
+            depth.inverseRange = 1.f/frame.cameraNear - depth.inverseFar;
+            std::memcpy(depth.previous,frame.caster.previous,sizeof(depth.previous));
+        }
         const bool store = depth.inverseRange > 0.f && EnsureLighting(d);
         if (!store)
         {
@@ -361,18 +370,25 @@ public:
         }
         // The motion window also applies to DLSS and motion-only FSR.
         const auto prior = history.Previous(frame.frameId,frame.reset);
-        const bool reuse = prior.lighting && store && view && (view->Flags & RenderScene::ReflectionFlags::HistoryValid);
-        // FSR masks can compare any two lit frames. A shadow match also
-        // needs sunlight in both fields and continuous DXR history.
-        const bool shadowReuse = reuse && frame.sunShadow.CanReuse(prior.sun);
-        const bool sampleHistory = reactive ? reuse : shadowReuse;
-        const UINT lightingFeatures = UpscaleInput::LightingFeatures(lit, reactive && frame.reactive, store, sampleHistory);
-        const bool bindLit = (lightingFeatures & UpscaleInput::InputLighting) != 0;
+        // A raster-only pair has its own projection and no DXR validity bit.
+        // Never compare two different sources across a lighting mode change.
+        const bool paired = store && prior.lighting && prior.litScene == lit;
+        const bool reuse = paired && lit && view && (view->Flags & RenderScene::ReflectionFlags::HistoryValid);
+        const bool casterReuse = caster && store && prior.ReuseCaster(lit,reuse);
+        const bool sunReuse = reuse && frame.sunShadow.CanReuse(prior.sun);
+        const bool shadowReuse = sunReuse || casterReuse;
+        const bool sampleHistory = (reactive && reuse) || shadowReuse;
+        UINT lightingFeatures = LightingFeatures(lit, reactive && frame.reactive, store, sampleHistory);
+        if (caster && store)
+            lightingFeatures |= InputCaster | OutputLighting |
+                (casterReuse ? InputLightingHistory | InputCasterHistory : 0u);
+        if (sunReuse && track) lightingFeatures |= InputSunMotion;
+        const bool bindLit = (lightingFeatures & InputLighting) != 0;
         const UINT features = lightingFeatures | baseFeatures;
         // Even a direct read of the host texture advances the raster grid
         // and breaks the lighting chain. No stale shadow pass may follow.
         history = {frame.frameId,frame.width,frame.height,frame.rasterOffsetX,frame.rasterOffsetY,
-                   store,store && frame.sunShadow.present};
+                   store,store && frame.sunShadow.present,store && caster,store && lit};
         if (directMotion && !lightingFeatures)
         {
             if (maskRetry.disabled && motion && ++directMotionFrames >= IdleLimit) RetireMotion();
@@ -424,7 +440,7 @@ public:
         const Constants constants{frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u,
             {0.5f - frame.rasterOffsetX,0.5f - frame.rasterOffsetY},
             {prior.offsetX,prior.offsetY},{scaleX,scaleY},prior.width,prior.height,depth,
-            PreviousMotionWindow(frame.width,frame.height,scaleX,scaleY,prior.offsetX,prior.offsetY)};
+            PreviousMotionWindow(frame.width,frame.height,scaleX,scaleY,prior.offsetX,prior.offsetY),frame.caster.hint};
         if (pass == ShadowPass::Dedicated)
         {
             // Leave motion and the lighting field untouched until the SDK
@@ -461,13 +477,13 @@ public:
         if (!prepare)
         {
             if (!storeShadowMotion) return false;
-            if (!frame.litColor || !view || !frame.sunShadow.moving)
+            if (!frame.caster.hint.Active() && (!frame.litColor || !view || !frame.sunShadow.moving))
             {
                 SkipShadowMotion();
                 return false;
             }
             if (reset) DiscardHistory();
-            Dispatch(d, cmd, frame, nullptr, view);
+            Dispatch(d, cmd, frame, nullptr, view, true);
         }
         if (!shadowInputs.width) return false;
         if (!frame.motion)

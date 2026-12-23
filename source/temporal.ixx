@@ -9,6 +9,7 @@ module;
 #include "renderer/draw_binding.hpp"
 #include "renderer/temporal_filter.hpp"
 #include "renderer/frame_pacing.hpp"
+#include "renderer/caster_motion.hpp"
 #include "frame_clock.hpp"
 #include "resources/temporal/TemporalIds.h"
 #include "FusionLog.hpp"
@@ -699,7 +700,14 @@ public:
     static inline bool bBuildingSceneList = false;
     // Identify the car on the list builder. The render thread only receives
     // the marker, even when the player leaves the car before replay.
-    static inline std::atomic<bool> TracePlayerTires = false;
+    struct BodyMotion
+    {
+        UINT primitives;
+        bool skinned;
+        float centre[3], previous[3];
+    };
+    static inline BodyMotion playerBody{};
+    static inline std::atomic<bool> markPlayerVehicle = false;
     static inline uintptr_t BuildingPlayerCar = 0;
 
     static void Append(CTemporalDC::Type type, void* entity = nullptr)
@@ -991,7 +999,7 @@ public:
         void Begin()
         {
             const bool enabled = FrameGeneration::TraceObjectMotion();
-            if (enabled != tracing) TracePlayerTires.store(enabled,std::memory_order_relaxed);
+            markPlayerVehicle.store(enabled || FrameGeneration::IsEnabled(),std::memory_order_relaxed);
             if (!enabled)
             {
                 if (tracing) *this = {};
@@ -1088,6 +1096,7 @@ public:
         ClearPlayerShadowCaptures();
         PartialMotion = false;
         TireStats.Begin();
+        playerBody = {};
         const bool reset = bSceneReset.exchange(false);
         if (reset)
         {
@@ -1311,7 +1320,7 @@ public:
     // before reading c64, which doubles as the start of the bone palette.
     enum class WheelRead { Ready, Hidden, Failed };
     static WheelRead ReadWheel(IDirect3DDevice9* device, DrawRecord& draw, const DeclInfo& layout,
-        GtaIV::MotionPath& path, bool& skinnedTire)
+        GtaIV::MotionPath& path, bool& skinnedTire, bool& rim)
     {
         IDirect3DVertexShader9* shader = nullptr;
         if (FAILED(device->GetVertexShader(&shader)) || !shader)
@@ -1322,6 +1331,7 @@ public:
         path = GtaIV::VehicleMotionPath(id, layout.Skinned, layout.HasWeights);
         if (path == GtaIV::MotionPath::MissingIndices) return WheelRead::Failed;
         skinnedTire = GtaIV::SkinnedTireShader(id);
+        rim = GtaIV::RimShader(id);
         if (TireStats.tracing)
         {
             TireStats.skinned += skinnedTire;
@@ -1374,9 +1384,9 @@ public:
             SUCCEEDED(device->GetStreamSource(slot, &positionBuffer, &positionOffset, &positionStride)) && positionBuffer &&
             SUCCEEDED(device->GetVertexShaderConstantF(0, draw.World, 4));
         auto path = declInfo.Skinned ? GtaIV::MotionPath::Weighted : GtaIV::MotionPath::Rigid;
-        bool skinnedTire = false;
+        bool skinnedTire = false, rim = false;
         const auto wheel = readable && bCapturing && scope.vehicle ?
-            ReadWheel(device, draw, declInfo, path, skinnedTire) : WheelRead::Ready;
+            ReadWheel(device, draw, declInfo, path, skinnedTire, rim) : WheelRead::Ready;
         const bool skinned = path == GtaIV::MotionPath::Weighted || path == GtaIV::MotionPath::SingleBone;
         if (!readable || wheel != WheelRead::Ready || (skinned && !ReadBonePalette(device, draw.Bones)))
         {
@@ -1422,6 +1432,17 @@ public:
 
         const bool worldMoved = previous && std::memcmp(previous->World, draw.World, sizeof(draw.World)) != 0;
         const float* prior = previous && skinned ? PreviousBones(*previous) : nullptr;
+        // Use the largest matched body draw. Wheel hubs move independently
+        // of the chassis, and their spin must never move its shadow.
+        if (scope.playerVehicle && bReprojectObjects && previous && !skinnedTire && !rim &&
+            draw.Wheel < 0 && previous->Wheel < 0 && (skinned ? prior != nullptr : previous->Bones < 0) &&
+            (skinned != playerBody.skinned ? skinned : primitiveCount > playerBody.primitives))
+        {
+            GtaIV::ChassisOrigin(draw.World,skinned ? &BonesCurrent[draw.Bones] : nullptr,playerBody.centre);
+            GtaIV::ChassisOrigin(previous->World,prior,playerBody.previous);
+            playerBody.primitives = primitiveCount;
+            playerBody.skinned = skinned;
+        }
         const bool poseMoved = prior && PoseComparison.NeedsReplay(draw.Bones, previous->Bones,
             bSkinnedMotionVectors && bVertexTextureSupported, PartialMotion, [&]
             {
@@ -2611,6 +2632,16 @@ public:
         const auto mode = GetMode();
         if (mode != previousMode) frame.Reset = true;
         previousMode = mode;
+        if (frame.HudLess && !frame.Reset && !PartialMotion && ObjectCaptureFrame == SceneFrame && playerBody.primitives)
+        {
+            const auto& previous = MotionCamera().ViewProjectionNoJitter;
+            const auto& projection = CurrentCamera.ProjectionNoJitter;
+            auto ray = CurrentCamera.InverseView * previous;
+            RenderScene::PrepareCameraReprojection(ray.m,projection.m,1.0);
+            frame.Caster = RenderScene::ProjectCaster(ray.m,CurrentCamera.ViewProjectionNoJitter.m,previous.m,
+                playerBody.centre,playerBody.previous,frame.Width,frame.Height,
+                std::abs(projection.m[1][1]) * 0.5 * frame.Height,7.5f);
+        }
         if (wantRt)
         {
             RayTracingSceneProtocol::FrameData rtInput{};
@@ -3165,7 +3196,7 @@ public:
                 bBuildingSceneList = IsCameraScene();
                 if (bBuildingSceneList)
                 {
-                    BuildingPlayerCar = TracePlayerTires.load(std::memory_order_relaxed) && CPlayer::findPlayerCar ?
+                    BuildingPlayerCar = markPlayerVehicle.load(std::memory_order_relaxed) && CPlayer::findPlayerCar ?
                         CPlayer::findPlayerCar() : 0;
                     Append(CTemporalDC::Type::SceneBegin);
                 }

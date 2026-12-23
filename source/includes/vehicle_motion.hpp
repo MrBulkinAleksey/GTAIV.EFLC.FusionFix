@@ -9,6 +9,16 @@
 
 namespace GtaIV
 {
+    // A skinned chassis has the body translation split between the
+    // world matrix and the first three columns of the root bone.
+    inline void ChassisOrigin(const float* world, const float* root, float (&position)[3])
+    {
+        const bool rows = std::abs(world[12])+std::abs(world[13])+std::abs(world[14]) >=
+            std::abs(world[3])+std::abs(world[7])+std::abs(world[11]);
+        for (int i=0; i<3; ++i)
+            position[i] = world[rows ? 12+i : i*4+3] + (root ? root[i*4+3] : 0.f);
+    }
+
     // gta_vehicle_tire VS1 (draw) and VS3 (deferred_draw). The skinned
     // variants use a bone palette and the world-depth variants do not
     // produce the scene G-buffer.
@@ -22,6 +32,16 @@ namespace GtaIV
         return shader == 2761 || shader == 2763;
     }
 
+    constexpr bool RigidRimShader(uint32_t shader)
+    {
+        return shader == 2728 || shader == 2730 || shader == 2737 || shader == 2739;
+    }
+
+    constexpr bool RimShader(uint32_t shader)
+    {
+        return RigidRimShader(shader) || shader == 2729 || shader == 2731 || shader == 2738 || shader == 2740;
+    }
+
     // A vertex declaration can expose channels the active shader ignores.
     // Both rims families and the tyre VS2/VS4 read only BLENDINDICES0.x.
     enum class MotionPath { Rigid, Tire, SingleBone, Weighted, MissingIndices };
@@ -29,9 +49,9 @@ namespace GtaIV
     constexpr MotionPath VehicleMotionPath(uint32_t shader, bool indices, bool weights)
     {
         if (RigidTireShader(shader)) return MotionPath::Tire;
-        if (shader == 2728 || shader == 2730 || shader == 2737 || shader == 2739)
+        if (RigidRimShader(shader))
             return MotionPath::Rigid;
-        if (SkinnedTireShader(shader) || shader == 2729 || shader == 2731 || shader == 2738 || shader == 2740)
+        if (SkinnedTireShader(shader) || RimShader(shader))
             return indices ? MotionPath::SingleBone : MotionPath::MissingIndices;
         if (!indices) return MotionPath::Rigid;
         return weights ? MotionPath::Weighted : MotionPath::SingleBone;

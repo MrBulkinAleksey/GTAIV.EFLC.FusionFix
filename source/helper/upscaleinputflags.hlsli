@@ -27,6 +27,9 @@ static INPUT_SHARED const INPUT_UINT OutputMasks = 1u << 3;
 static INPUT_SHARED const INPUT_UINT InputLightingHistory = 1u << 4;
 static INPUT_SHARED const INPUT_UINT OutputLighting = 1u << 5;
 static INPUT_SHARED const INPUT_UINT InputInterpolation = 1u << 6;
+static INPUT_SHARED const INPUT_UINT InputCaster = 1u << 7;
+static INPUT_SHARED const INPUT_UINT InputCasterHistory = 1u << 8;
+static INPUT_SHARED const INPUT_UINT InputSunMotion = 1u << 9;
 
 // FSR frame interpolation pairs the nearest depth in a 3x3 block with
 // motion at that coordinate. Pre-dilation would give the next row of
@@ -194,6 +197,41 @@ static INPUT_SHARED const float ShadowMaxRadiusSq = 128.f * 128.f;
 INPUT_SHARED float ShadowMismatch(float current, float tracked)
 {
     return 2.f * (tracked > current ? tracked - current : current - tracked);
+}
+
+// Only negative half-float encodings from -2 through the largest finite
+// magnitude are available. Reserve 120 codes for the signed lighting delta
+// used by the upscaler and seven bits for the compressed scene brightness.
+INPUT_SHARED INPUT_UINT PackCasterLight(float delta, float brightness)
+{
+    const float d = delta > 1.f ? 96.f + (delta-1.f)*(23.f/3.f) : (delta+1.f)*48.f;
+    const INPUT_UINT level = INPUT_UINT(d+0.5f);
+    return 0xc000u | (level << 7u) | INPUT_UINT(brightness*127.f+0.5f);
+}
+
+INPUT_SHARED float UnpackLightingDelta(INPUT_UINT bits)
+{
+    const float level = float((bits >> 7u) & 127u);
+    return level > 96.f ? 1.f + (level-96.f)*(3.f/23.f) : level/48.f - 1.f;
+}
+
+INPUT_SHARED float CasterBrightness(INPUT_UINT bits)
+{
+    return float(bits & 127u)/127.f;
+}
+
+// The same road point must change appreciably. The translated samples
+// must match both sides of that change, even on a wide sweep.
+INPUT_SHARED float CasterEdgeWeight(float current, float opposite, float prior, float tracked)
+{
+    const float change = prior-current;
+    if (!((opposite-current)*change > 0.f)) return 0.f;
+    const float contrast = change > 0.f ? change : -change;
+    const float a = ShadowMismatch(current,tracked);
+    const float b = ShadowMismatch(prior,opposite);
+    const float evidence = contrast - (a > b ? a : b);
+    if (!(evidence > 0.075f)) return 0.f;
+    return evidence >= 0.16f ? 1.f : (evidence-0.075f)/0.085f;
 }
 
 INPUT_SHARED bool ShadowMatchPossible(float current, float prior, float tracked)

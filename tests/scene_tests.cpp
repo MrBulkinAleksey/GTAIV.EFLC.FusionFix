@@ -22,6 +22,7 @@
 #include "renderer/shadow_cascade.hpp"
 #include "renderer/frame_comparison.hpp"
 #include "renderer/frame_pacing.hpp"
+#include "renderer/caster_motion.hpp"
 #include "renderer/gpu_profile.hpp"
 #include "renderer/display_transfer.hpp"
 #include "renderer/draw_binding.hpp"
@@ -3421,6 +3422,84 @@ TEST(shadow_interpolation_requires_complete_motion_and_camera_translation)
     frame.SunIntensity = 1.f;
     frame.Flags = 0;
     CHECK(!RS::CanTrackSunShadow(frame,false));
+}
+
+TEST(chassis_origin_adds_the_root_offset_to_both_world_layouts)
+{
+    float world[16]{}, root[12]{}, p[3]{};
+    world[12] = 100.f;
+    world[13] = -50.f;
+    root[3] = 0.5f;
+    root[7] = -1.f;
+    root[11] = 2.f;
+    GtaIV::ChassisOrigin(world,root,p);
+    CHECK(p[0] == 100.5f && p[1] == -51.f && p[2] == 2.f);
+    world[12] = world[13] = 0.f;
+    world[3] = -500.f;
+    world[11] = 4.f;
+    GtaIV::ChassisOrigin(world,root,p);
+    CHECK(p[0] == -499.5f && p[1] == -1.f && p[2] == 6.f);
+    GtaIV::ChassisOrigin(world,nullptr,p);
+    CHECK(p[0] == -500.f && p[1] == 0.f && p[2] == 4.f);
+    CHECK(GtaIV::RimShader(2728) && GtaIV::RimShader(2740) && !GtaIV::RimShader(2735));
+}
+
+TEST(raster_shadow_tracks_body_displacement_independently_of_the_camera)
+{
+    double view[4][4]{};
+    view[0][0] = view[1][1] = view[2][3] = 1.;
+    double previous[4][4]{};
+    previous[0][0] = previous[1][1] = previous[2][3] = 1.;
+    previous[3][0] = 0.5;
+    float centre[3]{0.f,0.f,10.f}, old[3]{-0.25f,0.f,10.f};
+    const auto project = [&] { return RS::ProjectCaster(previous,view,previous,centre,old,1280,800,400.,7.5f); };
+    const auto caster = project();
+    CHECK(caster.hint.Active());
+    CHECK(caster.hint.centre[0] == 640.f && caster.hint.centre[1] == 400.f && caster.hint.centre[2] == 10.f);
+    const auto& m = caster.previous;
+    const float roadX = m[0][0]*640.f + m[0][1]*400.f + m[0][2]/10.f + m[0][3];
+    CHECK(roadX == 672.f);
+    CHECK(roadX + caster.hint.displacement[0]/10.f == 656.f);
+    old[0] = -0.5f;
+    CHECK(roadX + project().hint.displacement[0]/10.f == 640.f);
+    old[0] = 0.f;
+    CHECK(!project().hint.Active());
+    old[0] = -15.f;
+    CHECK(!project().hint.Active());
+    old[0] = 0.25f;
+    centre[2] = old[2] = -10.f;
+    CHECK(!project().hint.Active());
+}
+
+TEST(caster_history_resets_on_cuts_gaps_and_lighting_source_changes)
+{
+    RS::DX12::InputHistory h{14,1280,800,0,0,true,false,true,false};
+    CHECK(h.Previous(15,false).ReuseCaster(false,false));
+    CHECK(!h.Previous(15,true).ReuseCaster(false,false));
+    CHECK(!h.Previous(16,false).ReuseCaster(false,false));
+    CHECK(!h.ReuseCaster(true,true));
+    h.litScene = true;
+    CHECK(h.ReuseCaster(true,true));
+    CHECK(!h.ReuseCaster(true,false));
+    CHECK(!h.ReuseCaster(false,true));
+}
+
+TEST(caster_field_preserves_finite_half_values_and_rejects_stationary_edges)
+{
+    using namespace UpscaleInput;
+    for (float delta : {-1.f,-0.05f,0.f,0.2f,1.f,2.f,4.f})
+        for (float y : {0.f,0.25f,0.75f,1.f})
+        {
+            const unsigned bits = PackCasterLight(delta,y);
+            CHECK(bits >= 0xc000u && bits < 0xfc00u);
+            CHECK(std::abs(UnpackLightingDelta(bits)-delta) < (delta <= 1.f ? 0.011f : 0.066f));
+            CHECK(std::abs(CasterBrightness(bits)-y) < 0.004f);
+        }
+    CHECK(CasterEdgeWeight(0.2f,0.7f,0.7f,0.2f) == 1.f);
+    CHECK(CasterEdgeWeight(0.7f,0.2f,0.2f,0.7f) == 1.f);
+    CHECK(CasterEdgeWeight(0.2f,0.7f,0.2f,0.7f) == 0.f);
+    CHECK(CasterEdgeWeight(0.2f,0.2f,0.7f,0.2f) == 0.f);
+    CHECK(CasterEdgeWeight(0.2f,0.7f,0.7f,0.6f) == 0.f);
 }
 
 TEST(shadow_motion_requires_two_sunlit_fields_and_continuous_dxr_history)

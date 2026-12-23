@@ -16,11 +16,16 @@ namespace RenderScene::DX12
         uint64_t frameId = 0;
         uint32_t width = 0, height = 0;
         float offsetX = 0.f, offsetY = 0.f;
-        bool lighting = false, sun = false;
+        bool lighting = false, sun = false, caster = false, litScene = false;
 
         constexpr InputHistory Previous(uint64_t current, bool reset) const
         {
             return !reset && width && height && ConsecutiveFrames(frameId,current) ? *this : InputHistory{};
+        }
+
+        constexpr bool ReuseCaster(bool currentLit, bool validLighting) const
+        {
+            return lighting && caster && litScene == currentLit && (!currentLit || validLighting);
         }
 
         static constexpr float Scale(uint32_t previous, uint32_t current)

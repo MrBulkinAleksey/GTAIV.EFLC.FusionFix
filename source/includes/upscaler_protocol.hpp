@@ -39,12 +39,13 @@
 #include <cstdint>
 #include <cstddef>
 #include "renderer/frame_pacing.hpp"
+#include "renderer/caster_motion.hpp"
 #include "renderer/trace_startup.hpp"
 #include "renderer/scene.hpp"
 
 namespace UpscalerProtocol
 {
-    constexpr uint32_t Version = 40;
+    constexpr uint32_t Version = 41;
 
     // Serial zero belongs to the implicit startup request. Events only
     // wake the reader, the serial publishes all fields in the packet.
@@ -394,6 +395,7 @@ namespace UpscalerProtocol
         RenderScene::TraceStartup Trace;
         // Startup response for the adapter opened by LUID. Zero if unavailable.
         uint64_t LocalBudgetBytes;
+        RenderScene::CasterMotion Caster; // Evaluate, independent of the DXR scene
 
         void PublishRequest(Command command, uint32_t serial)
         {
@@ -437,7 +439,8 @@ namespace UpscalerProtocol
     static_assert(offsetof(Shared, TimingFrameId) == 4248);
     static_assert(offsetof(Shared, Trace) == 4256);
     static_assert(offsetof(Shared, LocalBudgetBytes) == 4264);
-    static_assert(sizeof(Shared) == 4272, "The layout must be identical in the x86 and x64 builds");
+    static_assert(offsetof(Shared, Caster) == 4272);
+    static_assert(sizeof(Shared) == 4352, "The layout must be identical in the x86 and x64 builds");
 
     inline const wchar_t* MappingSuffix = L".Mapping";
     inline const wchar_t* RequestSuffix = L".Request";

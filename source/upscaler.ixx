@@ -2437,6 +2437,7 @@ export namespace Upscaler
         float CameraUp[3]{};
         float CameraRight[3]{};
         float CameraForward[3]{};
+        RenderScene::CasterMotion Caster{};
     };
 
     // Check this before querying the swap chain. The Wine bridge shares
@@ -2780,6 +2781,7 @@ export namespace Upscaler
             shared.CameraRight[i] = frame.CameraRight[i];
             shared.CameraForward[i] = frame.CameraForward[i];
         }
+        shared.Caster = frame.Caster;
         shared.FrameId = ++frameId;
         if (generationFailed && GetTickCount64() >= generationRetryAt)
             generationFailed = false;

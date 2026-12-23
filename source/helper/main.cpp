@@ -22,6 +22,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdarg>
+#include <cstring>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -1000,6 +1001,8 @@ namespace
         bool reactive = false;
         bool partialMotion = false;
         RenderScene::SunShadowInput sunShadow{};
+        RenderScene::CasterMotion caster{};
+        bool TracksShadow() const { return sunShadow.moving || caster.hint.Active(); }
         uint64_t frameId = 0;
 
         // Both SDK passes use the same grid. The motion scratch can be
@@ -2625,7 +2628,7 @@ namespace
                 dynamicResolution) == Protocol::EvaluationFallback::Scale;
             if (!inputs.Init(device, maxWidth, maxHeight, !native && (flags & Protocol::ConfigureFlags::EnhancedInputs) != 0,
                 shared.ConfigureBackend == Protocol::Backend::FSR, needSpatialFallback,
-                fsr.HasFrameGeneration() && (flags & Protocol::ConfigureFlags::RayTracingReflections)))
+                fsr.HasFrameGeneration()))
             {
                 connection.Message("Could not create the upscaler input or fallback pipeline");
                 return false;
@@ -2885,6 +2888,8 @@ namespace
                 transition(false);
             }
             const bool generationRequested = fsr.HasFrameGeneration() && shared.HudLess;
+            if (generationRequested && !frame.partialMotion && !frame.reset)
+                frame.caster = shared.Caster;
             if (enhance)
                 inputs.Dispatch(device, cmd, frame, rendered.reflectionMotion, rtFrame, generationRequested);
             device.Stamp(cmd);
@@ -2913,14 +2918,16 @@ namespace
                 // A dedicated dispatch with no output motion only seeded history.
                 generationStats.sunFrames += frame.sunShadow.present;
                 generationStats.partialSun += frame.sunShadow.present && frame.partialMotion;
-                generationStats.shadowEligible += frame.sunShadow.moving;
+                generationStats.shadowEligible += frame.TracksShadow();
+                generationStats.casterFrames += frame.caster.hint.Active();
+                generationStats.rasterSearches += refined && frame.motion && !frame.sunShadow.present;
                 generationStats.shadowSearches += refined && frame.motion;
                 generationStats.shadowSeeds += refined && !frame.motion;
                 auto& trace = device.current->trace[device.current->frame];
                 if (trace.id)
                 {
                     trace.sunPresent = frame.sunShadow.present;
-                    trace.shadowEligible = frame.sunShadow.moving;
+                    trace.shadowEligible = frame.TracksShadow();
                     trace.partialMotion = frame.partialMotion;
                     if (refined)
                     {
@@ -3080,6 +3087,7 @@ namespace
         {
             uint32_t prepares = 0, prepareFailed = 0, prepareResets = 0, prepareGaps = 0;
             uint32_t generates = 0, unprepared = 0, resets = 0, failed = 0, gaps = 0;
+            uint32_t casterFrames = 0, rasterSearches = 0;
             uint32_t sunFrames = 0, partialSun = 0, shadowEligible = 0, shadowSearches = 0, shadowSeeds = 0;
             uint64_t lastId = 0;
         } generationStats;
@@ -3108,8 +3116,9 @@ namespace
                     g.generates, request, g.unprepared, g.resets, g.failed, g.gaps, g.prepares,
                     g.prepareFailed, g.prepareResets, g.prepareGaps);
             if (g.prepares)
-                Log("Frame generation shadow motion over %u prepares, RT sun %u, partial sun motion %u, eligible %u, searches %u, seed-only dispatches %u",
-                    g.prepares, g.sunFrames, g.partialSun, g.shadowEligible, g.shadowSearches, g.shadowSeeds);
+                Log("Frame generation shadow motion over %u prepares, RT sun %u, partial sun motion %u, eligible %u, searches %u, seed-only dispatches %u, moving caster %u, raster searches %u",
+                    g.prepares, g.sunFrames, g.partialSun, g.shadowEligible, g.shadowSearches, g.shadowSeeds,
+                    g.casterFrames, g.rasterSearches);
             g = {};
             g.lastId = shared.FrameId;
         }
