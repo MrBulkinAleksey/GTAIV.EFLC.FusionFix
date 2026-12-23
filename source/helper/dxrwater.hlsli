@@ -300,8 +300,20 @@ void ClassifyWater(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uin
     }
 }
 
-float4 EvaluateWater(uint2 pixel, out uint stamp)
+struct WaterProjection
 {
+    float3 relativePos;
+    float3 virtualHit;
+    float2 normalXY;
+    float ssr;
+    float travel;
+    bool remote;
+    bool reuse;
+};
+
+float4 EvaluateWater(uint2 pixel, out uint stamp, out WaterProjection projection)
+{
+    projection = (WaterProjection)0;
     stamp = 0u;
     const float4 g = waterGuide[pixel];
     if (!WaterSample(g)) return 0.0;
@@ -381,6 +393,7 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
                     radiance = ShadeHit(hit,ray.Origin + hit.t * ray.Direction + hit.paneOffset,
                         EyePosition(),-ray.Direction,rough,false,confidence,1.0,true);
                     virtualWaterHit = VirtualReflectionPoint(relativePos,view,hit.t,n,hit.paneOffset + hit.motion.xyz);
+                    if (!hit.dynamic && !any(hit.paneOffset != 0.0)) projection.travel = hit.t;
                     dynamicReflection = hit.dynamic;
                     rejectHistory = rejectHistory || (hit.dynamic && !(hit.motion.w > 0.0)) || hit.ticker || hit.emissionChanged;
                 }
@@ -472,38 +485,77 @@ float4 EvaluateWater(uint2 pixel, out uint stamp)
     const uint visibility = waterBounce.w > 0.0 && (!sunlit || blocked) ? 1u : 0u;
     stamp = xy.x | (xy.y << 10u) | (uint(round(saturate(g.w)*255.0)) << 20u) |
         WaterHistoryFlags(kind | visibility,rejectHistory,dynamicReflection);
-    if ((waterHistory & ReuseWaterHistory) && (flags & FlagHistoryValid) && !rejectHistory)
-    {
-        // Project the virtual object for reflection-dominated pixels. Keep
-        // receiver depth for validation, as the target stores water depth.
-        const float4 receiverPrev = mul(relativeWorldToPreviousClip,float4(relativePos,1.0));
-        const float4 prev = remote ? mul(relativeWorldToPreviousClip,float4(virtualWaterHit,1.0)) : receiverPrev;
-        if (prev.w > 0.01 && receiverPrev.w > 0.01)
-        {
-            const float2 q = PreviousRaster(prev);
-            int2 tap;
-            if (PreviousCell(q,tap))
-            {
-                const float4 old = previousWater[tap];
-                if (old.w > 0.0 && abs(old.w - receiverPrev.w) < max(0.08,0.025 * receiverPrev.w))
-                {
-                    const uint tag = previousWaterNormals[tap];
-                    if (!WaterHistoryMatches(tag,stamp,(waterFlags & WaterShadow) != 0u)) return float4(delta, g.z);
-                    const float2 oldXY = float2(tag & 1023u,(tag >> 10u) & 1023u) * (2.0 / 1023.0) - 1.0;
-                    const float oldSSR = float((tag >> 20u) & 255u) / 255.0;
-                    const float keep = (1.0 - smoothstep(0.005,0.08,length(oldXY-n.xy))) *
-                        (1.0 - smoothstep(0.03,0.3,abs(oldSSR-g.w)));
-                    const float3 limit = 0.035 + 0.45 * abs(delta);
-                    delta = lerp(delta,clamp(old.rgb,delta-limit,delta+limit),0.7 * keep);
-                }
-            }
-        }
-    }
+    projection.relativePos = relativePos;
+    projection.virtualHit = virtualWaterHit;
+    projection.normalXY = n.xy;
+    projection.ssr = g.w;
+    projection.remote = remote;
+    projection.reuse = !rejectHistory;
     return float4(delta, g.z);
 }
 
+// One entry per cell. Dry cells, emitters, moving geometry and mixed
+// reflection/refraction paths cannot donate a virtual distance.
+groupshared float4 waterTravel[64];
+groupshared uint waterTravelTag[64];
+
+float3 FilterWaterProjection(WaterProjection projection, uint lane, uint stamp, float depth)
+{
+    const float travel = projection.travel;
+    const float dist = length(projection.relativePos);
+    const int2 cell = int2(lane & 7u,lane >> 3u);
+    float sum = 0.0, weight = 4.0;
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        const int2 p = cell + VirtualNeighbours[i];
+        if (any(p < 0) || any(p >= 8)) continue;
+        const int k = p.y * 8 + p.x;
+        const float4 tap = waterTravel[k];
+        const float2 dn = tap.zw - projection.normalXY;
+        if (!WaterHistoryMatches(waterTravelTag[k],stamp,true) || abs(tap.y-depth) > 0.015*depth ||
+            dot(dn,dn) > 0.0016) continue;
+        const float w = VirtualTravelWeight(dist,travel,tap.x);
+        sum += w * (tap.x - travel);
+        weight += w;
+    }
+    return projection.virtualHit + projection.relativePos * (sum / (weight * dist));
+}
+
+float4 ReuseWater(float4 value, WaterProjection projection, uint stamp, float3 virtualWaterHit)
+{
+    float3 delta = value.rgb;
+    const bool remote = projection.remote;
+    const float3 relativePos = projection.relativePos;
+    // Project the virtual object for reflection-dominated pixels. Keep
+    // receiver depth for validation, as the target stores water depth.
+    const float4 receiverPrev = mul(relativeWorldToPreviousClip,float4(relativePos,1.0));
+    const float4 prev = remote ? mul(relativeWorldToPreviousClip,float4(virtualWaterHit,1.0)) : receiverPrev;
+    if (prev.w > 0.01 && receiverPrev.w > 0.01)
+    {
+        const float2 q = PreviousRaster(prev);
+        int2 tap;
+        if (PreviousCell(q,tap))
+        {
+            const float4 old = previousWater[tap];
+            if (old.w > 0.0 && abs(old.w - receiverPrev.w) < max(0.08,0.025 * receiverPrev.w))
+            {
+                const uint tag = previousWaterNormals[tap];
+                if (!WaterHistoryMatches(tag,stamp,(waterFlags & WaterShadow) != 0u)) return float4(delta, value.w);
+                const float2 oldXY = float2(tag & 1023u,(tag >> 10u) & 1023u) * (2.0 / 1023.0) - 1.0;
+                const float oldSSR = float((tag >> 20u) & 255u) / 255.0;
+                const float keep = (1.0 - smoothstep(0.005,0.08,length(oldXY-projection.normalXY))) *
+                    (1.0 - smoothstep(0.03,0.3,abs(oldSSR-projection.ssr)));
+                const float3 limit = 0.035 + 0.45 * abs(delta);
+                delta = lerp(delta,clamp(old.rgb,delta-limit,delta+limit),0.7 * keep);
+            }
+        }
+    }
+    return float4(delta, value.w);
+}
+
 [numthreads(8,8,1)]
-void TraceWater(uint3 id : SV_DispatchThreadID)
+void TraceWater(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     if (waterHistory & WaterTileDispatch)
     {
@@ -512,9 +564,26 @@ void TraceWater(uint3 id : SV_DispatchThreadID)
         const uint tile = workList[WaterTileBase(renderSize.x,renderSize.y) + index];
         id.xy = uint2(tile & 65535u, tile >> 16) * 8u + (id.xy & 7u);
     }
-    if (any(id.xy * 2u >= renderSize)) return;
-    uint stamp;
-    const float4 value = EvaluateWater(LightingPixel(id.xy),stamp);
+    const bool inside = all(id.xy * 2u < renderSize);
+    uint stamp = 0u;
+    WaterProjection projection = (WaterProjection)0;
+    float4 value = 0.0;
+    if (inside) value = EvaluateWater(LightingPixel(id.xy),stamp,projection);
+    if ((waterHistory & ReuseWaterHistory) && (flags & FlagHistoryValid))
+    {
+        float3 virtualHit = projection.virtualHit;
+        if ((waterFlags & WaterReflection) && !(disabledOptimizations & DisableTemporalTile))
+        {
+            const bool donor = projection.reuse && projection.remote && projection.travel > 0.0;
+            waterTravel[lane] = donor ? float4(projection.travel,value.w,projection.normalXY) : 0.0;
+            waterTravelTag[lane] = stamp;
+            // Padded cells in the final tile participate in this barrier too.
+            GroupMemoryBarrierWithGroupSync();
+            if (donor) virtualHit = FilterWaterProjection(projection,lane,stamp,value.w);
+        }
+        if (projection.reuse) value = ReuseWater(value,projection,stamp,virtualHit);
+    }
+    if (!inside) return;
     waterDelta[id.xy] = value;
     // As in ClassifyWater, zero depth invalidates any previous normal tag.
     if (value.w > 0.0) waterNormals[id.xy] = stamp;

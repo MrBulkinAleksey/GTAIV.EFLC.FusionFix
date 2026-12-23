@@ -9459,3 +9459,17 @@ TEST(world_map_bias_preserves_colour_slots)
     for (unsigned id : {0u,601u,~0u})
         CHECK(MaterialBias(id,-2.f)[0] == -2.f && MaterialBias(id,-2.f)[1] == -2.f);
 }
+
+TEST(virtual_depth_rejects_misses_and_silhouettes_and_favours_near_hits)
+{
+    using DxrReflections::VirtualTravelWeight;
+    CHECK(VirtualTravelWeight(10.f,5.f,5.f) == 1.f);
+    CHECK(VirtualTravelWeight(10.f,5.f,0.f) == 0.f);
+    CHECK(VirtualTravelWeight(10.f,-1.f,1.f) == 0.f);
+    CHECK(VirtualTravelWeight(10.f,5.f,4.5f) == 0.f);
+    CHECK(VirtualTravelWeight(10.f,5.f,6.f) == 0.f);
+    const float nearWeight = VirtualTravelWeight(10.f,5.f,4.75f);
+    const float farWeight = VirtualTravelWeight(10.f,5.f,5.25f);
+    CHECK(nearWeight > farWeight && farWeight > 0.f);
+    CHECK(std::abs(nearWeight * 14.75f - farWeight * 15.25f) < 0.00001f);
+}

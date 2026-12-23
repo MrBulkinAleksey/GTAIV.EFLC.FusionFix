@@ -174,6 +174,30 @@ float3 CurrentNormal(float2 xy, int index)
     return float3(xy,temporalNormalZ[index]);
 }
 
+static const int2 VirtualNeighbours[4] = {int2(-1,0),int2(1,0),int2(0,-1),int2(0,1)};
+
+// Only use the existing shared tile, including its one-pixel apron.
+float FilterVirtualTravel(int2 coord, int centre, float eyeRange, float depth, float4 guide, float3 normal)
+{
+    float sum = 4.0 * guide.z, weight = 4.0;
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        const int2 stepXY = VirtualNeighbours[i];
+        const int2 p = coord + stepXY;
+        if (any(p < 0) || any(p >= int2(renderSize))) continue;
+        const int slot = centre + stepXY.y * 10 + stepXY.x;
+        const float4 tap = temporalGuide[slot];
+        const float z = temporalColor[slot].a;
+        if (tap.w < 0.0 || abs(tap.w-guide.w) > 0.08 || !(z > 0.0) ||
+            abs(z-depth) > 0.015*depth || dot(normal,float3(tap.xy,temporalNormalZ[slot])) < 0.97) continue;
+        const float w = VirtualTravelWeight(eyeRange,guide.z,tap.z);
+        if (w > 0.0) sum += tap.z * w;
+        weight += w;
+    }
+    return sum / weight;
+}
+
 // Temporal and the upscaler must follow the same virtual point. A zero
 // motion tag may carry an emission identifier in xyz, never a translation.
 float3 PreviousMirrorPoint(float3 relative, float travel, float3 normal, float4 displacement)
@@ -290,8 +314,11 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             bool valid;
             const float3 relativePos = RelativeWorldAt(int2(coord), valid);
             const bool exportHit = (flags & FlagEnhancedInputs) && ExportsHitMotion(guide.z,guide.w,transientHit);
+            float travel = guide.z;
+            [branch] if (tiled && valid && !movingHit && (virtualImage || exportHit))
+                travel = FilterVirtualTravel(int2(coord),centreIndex,length(relativePos),current.a,guide,receiverNormal);
             const float3 mirrored = valid && (virtualImage || exportHit) ?
-                PreviousMirrorPoint(relativePos,guide.z,receiverNormal,objectMotion) : relativePos;
+                PreviousMirrorPoint(relativePos,travel,receiverNormal,objectMotion) : relativePos;
             const float3 followed = virtualImage ? mirrored : relativePos;
             const float4 previous = mul(relativeWorldToPreviousClip, float4(followed, 1.0));
             const float2 oldUv = PreviousUV(previous);

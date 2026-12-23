@@ -704,6 +704,19 @@ DXR_SHARED bool ProjectsMirrorImage(float travel, float roughness, bool emission
     return !emission && travel > 0.0f && SupportsSharpLayer(roughness);
 }
 
+// Average reciprocal virtual depth along the centre view ray. Relative
+// weights keep the mean in travel units without subtracting two large ranges.
+// Reject misses and fade neighbours out at reflected depth discontinuities.
+DXR_SHARED float VirtualTravelWeight(float eyeRange, float travel, float other)
+{
+    if (!(eyeRange > 0.f && travel > 0.f && other > 0.f)) return 0.f;
+    const float limit = 0.1f + 0.08f * travel;
+    const float delta = other - travel;
+    if (!(delta > -limit && delta < limit)) return 0.f;
+    const float fraction = delta / limit;
+    return (1.f - fraction * fraction) * (eyeRange + travel) / (eyeRange + other);
+}
+
 // The guide stores receiver view depth and distance along the reflected
 // ray. For a virtual image, project that distance onto the old view axis.
 // Surface reprojection uses a zero scale, including for emission tags.
