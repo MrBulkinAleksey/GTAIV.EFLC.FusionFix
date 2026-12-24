@@ -247,6 +247,8 @@ namespace UpscalerProtocol
         constexpr uint32_t OmitMaterial = 1u << 16;
         // Older v40 hosts require a reactive handle even for DLSS without DXR.
         constexpr uint32_t OptionalReactive = 1u << 17;
+        // Frame generation uses the helper's own interpolation library beside it; cleared if unavailable.
+        constexpr uint32_t OwnInterpolation = 1u << 18;
         constexpr uint32_t RayTracingScene = RayTracingSceneDebug | RayTracingReflections;
         constexpr uint32_t RayTargets = RayTracingReflections | RayTracingDiffuse | RayTracingWater |
             OmitWorldReflections | OmitPreFog | OmitMaterial;

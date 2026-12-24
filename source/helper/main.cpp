@@ -49,6 +49,7 @@
 #include <dx12/ffx_api_framegeneration_dx12.h>
 
 #include "upscaler_protocol.hpp"
+#include "own_frameinterpolation.hpp"
 #include "frame_clock.hpp"
 #include "upscaler_copy.hpp"
 #include "d3d12_fence.hpp"
@@ -274,6 +275,9 @@ namespace
         ComPtr<ID3D12Fence> presentFence;   // presentation: signalled by the present thread once Present and HudLess are free
         HANDLE presentFenceHandle = nullptr;
         ComPtr<ID3D12Fence> generatedFence; // presentation: Generate done, for the present thread; this process only
+        ComPtr<ID3D12Fence> ownFence;       // own interpolation: serializes history reuse across queues
+        uint64_t ownValue = 0;
+        bool ownRecording = false;
         uint64_t generatedValue = 0;
         ComPtr<ID3D12Fence> localFence;
         uint64_t localValue = 0;
@@ -567,7 +571,8 @@ namespace
             fog.ticksPerMs = compute.ticksPerMs;
 
             if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&localFence))) ||
-                FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&generatedFence))))
+                FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&generatedFence))) ||
+                FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ownFence))))
                 return false;
 
             CreateTimestamps();
@@ -598,11 +603,20 @@ namespace
             return WaitFence(localFence.Get(), localValue, 10000);
         }
 
+        void MarkOwnRecording() { ownRecording = true; }
+
+        bool RetireOwnWork()
+        {
+            if (!ownValue) return true;
+            return ownFence && WaitFence(ownFence.Get(), ownValue, 2000);
+        }
+
         // Command list of one frame
         ID3D12GraphicsCommandList* BeginFrame(Work work, uint64_t timingFrameId = 0, bool reset = false,
             bool stageInputs = false)
         {
             fog.pending = false;
+            ownRecording = false;
             current = work == Work::Generate && asyncGeneration && compute.queue ? &compute : &direct;
             auto& r = *current;
             r.frame = (r.frame + 1) % Frames;
@@ -652,12 +666,19 @@ namespace
 
         void ExecuteFrameLists(Ring& r)
         {
+            if (ownRecording && ownValue)
+                RequireGpu(SUCCEEDED(r.queue->Wait(ownFence.Get(), ownValue)), "own interpolation wait");
             ID3D12CommandList* prefix[] = { inputBarriers.Get(), r.list.Get() };
             if (!fog.pending)
             {
                 // A pipeline may still be warming up. Keep a single submission.
                 if (stagedInputs) r.queue->ExecuteCommandLists(2, prefix);
                 else r.queue->ExecuteCommandLists(1, prefix + 1);
+                if (ownRecording)
+                {
+                    RequireGpu(SUCCEEDED(r.queue->Signal(ownFence.Get(), ++ownValue)), "own interpolation signal");
+                    ownRecording = false;
+                }
                 return;
             }
 
@@ -674,6 +695,11 @@ namespace
             RequireGpu(SUCCEEDED(r.queue->Wait(fog.done.Get(), serial)), "fog resolve wait");
             ID3D12CommandList* tail[] = { fog.tail.Get() };
             r.queue->ExecuteCommandLists(1, tail);
+            if (ownRecording)
+            {
+                RequireGpu(SUCCEEDED(r.queue->Signal(ownFence.Get(), ++ownValue)), "own interpolation signal");
+                ownRecording = false;
+            }
             fog.pending = false;
         }
 
@@ -685,6 +711,7 @@ namespace
             current->stampCounts[current->frame] = 0;
             fog.pending = false;
             stagedInputs = false;
+            ownRecording = false;
         }
 
         // Wine: runs the frame and waits for it, the game copies the output once Evaluate is answered
@@ -1069,6 +1096,8 @@ namespace
         bool providerPathSet = false;
         ffxContext context = nullptr;
         ffxContext frameGeneration = nullptr;
+        OwnFrameInterpolation ownInterpolation;
+        bool ownFailure = false;
         ID3D12Device* device = nullptr;
         uint32_t displayWidth = 0;
         uint32_t displayHeight = 0;
@@ -1094,6 +1123,9 @@ namespace
     public:
         bool available = false;
         bool frameGenerationAvailable = false;
+        bool LastGenerationHadFrame = true;
+        bool IsOwnInterpolation() const { return bool(ownInterpolation); }
+        bool OwnFailed() const { return ownFailure; }
 
         bool Init(ID3D12Device* d3d, const std::vector<std::wstring>& searchPaths, std::string& message)
         {
@@ -1200,15 +1232,78 @@ namespace
             return true;
         }
 
+        bool CreateOwnInterpolation(uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight, bool hdr, bool eightBit)
+        {
+            ReleaseFrameGeneration();
+            if (ownFailure)
+                return false;
+            OwnFiCreateDescription create{};
+            create.device = device;
+            create.maxRenderSize = { width, height };
+            create.displaySize = { outputWidth, outputHeight };
+            create.backBufferFormat = eightBit ? FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM : FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+            create.historyFormat = create.backBufferFormat;
+            create.flags = hdr ? (1u << 3) : 0u;
+            const auto result = ownInterpolation.Create(create);
+            if (result != OwnFiOk)
+            {
+                ownFailure = true;
+                Log("Own interpolation creation failed (%d): falling back to stock frame generation", result);
+                return false;
+            }
+            generationHdr = hdr;
+            displayWidth = outputWidth;
+            displayHeight = outputHeight;
+            Log("Own interpolation ready at %ux%u -> %ux%u", width, height, outputWidth, outputHeight);
+            return true;
+        }
+
         bool HasFrameGeneration() const
         {
-            return frameGeneration != nullptr;
+            return frameGeneration != nullptr || bool(ownInterpolation);
         }
 
         // The configuration and the preparation of one frame, with its depth and motion vectors. Must come before
         // GenerateFrame of the same frame.
         bool PrepareFrame(ID3D12GraphicsCommandList* cmd, Device& d, const RenderScene::DX12::FrameGenInputs& frame)
         {
+            if (ownInterpolation)
+            {
+                if (ownFailure || !d.RetireOwnWork())
+                {
+                    ownFailure = true;
+                    return false;
+                }
+                d.MarkOwnRecording();
+                OwnFiPrepareDescription prepare{};
+                prepare.frameID = frame.frameId;
+                prepare.renderSize = { frame.renderWidth, frame.renderHeight };
+                prepare.jitter = { frame.jitterX, frame.jitterY };
+                prepare.motionVectorScale = { frame.motionScaleX, frame.motionScaleY };
+                const auto timing = RenderScene::DX12::ResolveTemporalTiming(frame.frameTimeMs, frame.reset);
+                prepare.frameTimeDelta = timing.milliseconds;
+                prepare.cameraNear = frame.cameraNear;
+                prepare.cameraFar = frame.cameraFar;
+                prepare.cameraFovAngleVertical = frame.cameraFovY;
+                prepare.viewSpaceToMetersFactor = 1.0f;
+                for (int i = 0; i < 3; ++i)
+                {
+                    prepare.cameraPosition[i] = frame.cameraPosition[i];
+                    prepare.cameraUp[i] = frame.cameraUp[i];
+                    prepare.cameraRight[i] = frame.cameraRight[i];
+                    prepare.cameraForward[i] = frame.cameraForward[i];
+                }
+                prepare.depth = ffxApiGetResourceDX12(frame.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                prepare.motionVectors = ffxApiGetResourceDX12(frame.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                const auto result = ownInterpolation.Prepare(cmd, prepare);
+                if (result != OwnFiOk)
+                {
+                    ownFailure = true;
+                    Log("Own interpolation prepare failed (%d)", result);
+                    return false;
+                }
+                return true;
+            }
             if (!frameGeneration)
                 return false;
 
@@ -1240,6 +1335,34 @@ namespace
         // The frame between the previous Present and this one into Generated
         bool GenerateFrame(ID3D12GraphicsCommandList* cmd, Device& d, uint64_t frameId, bool reset, float maxLuminance)
         {
+            if (ownInterpolation)
+            {
+                if (ownFailure)
+                    return false;
+                d.MarkOwnRecording();
+                OwnFiGenerateDescription gen{};
+                gen.frameID = frameId;
+                gen.color = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Present), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                if (auto* hud = d.Texture(Protocol::Texture::HudLess))
+                    gen.hudless = ffxApiGetResourceDX12(hud, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                gen.output = ffxApiGetResourceDX12(d.Texture(Protocol::Texture::Generated), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+                gen.interpolationRect = { 0, 0, int32_t(displayWidth), int32_t(displayHeight) };
+                gen.transferFunction = generationHdr ?
+                    FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+                gen.minMaxLuminance[0] = 0.0f;
+                gen.minMaxLuminance[1] = RenderScene::DX12::GenerationPeakNits(generationHdr, maxLuminance);
+                gen.reset = reset ? 1u : 0u;
+                const auto result = ownInterpolation.Generate(cmd, gen);
+                LastGenerationHadFrame = (result == OwnFiOk);
+                if (result < 0)
+                {
+                    ownFailure = true;
+                    Log("Own interpolation generate failed (%d)", result);
+                    return false;
+                }
+                return true;
+            }
+            LastGenerationHadFrame = true;
             if (!frameGeneration)
                 return false;
 
@@ -1498,6 +1621,7 @@ namespace
         // context that failed during setup was never used by Present.
         void ReleaseFrameGeneration()
         {
+            ownInterpolation.Destroy();
             if (frameGeneration)
                 runtime.api.DestroyContext(&frameGeneration, nullptr);
             frameGeneration = nullptr;
@@ -2598,13 +2722,26 @@ namespace
                 }
                 auto format = eightBit ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
                 bool async = (flags & Protocol::ConfigureFlags::AsyncGeneration) != 0;
-                bool createdFG = fsr.CreateFrameGeneration(maxWidth, maxHeight, outputWidth, outputHeight, hdr, eightBit, async);
-                if (!createdFG && async)
+                bool createdFG = false;
+                if ((flags & Protocol::ConfigureFlags::OwnInterpolation) && !(flags & Protocol::ConfigureFlags::AmdPacing))
                 {
-                    Log("Retrying frame generation on the direct queue");
-                    flags &= ~Protocol::ConfigureFlags::AsyncGeneration;
-                    shared.Flags = flags;
-                    createdFG = fsr.CreateFrameGeneration(maxWidth, maxHeight, outputWidth, outputHeight, hdr, eightBit, false);
+                    createdFG = fsr.CreateOwnInterpolation(maxWidth, maxHeight, outputWidth, outputHeight, hdr, eightBit);
+                    if (!createdFG)
+                    {
+                        flags &= ~Protocol::ConfigureFlags::OwnInterpolation;
+                        shared.Flags = flags;
+                    }
+                }
+                if (!createdFG)
+                {
+                    createdFG = fsr.CreateFrameGeneration(maxWidth, maxHeight, outputWidth, outputHeight, hdr, eightBit, async);
+                    if (!createdFG && async)
+                    {
+                        Log("Retrying frame generation on the direct queue");
+                        flags &= ~Protocol::ConfigureFlags::AsyncGeneration;
+                        shared.Flags = flags;
+                        createdFG = fsr.CreateFrameGeneration(maxWidth, maxHeight, outputWidth, outputHeight, hdr, eightBit, false);
+                    }
                 }
                 bool generation = createdFG &&
                     device.CreateTexture(T::Present, outputWidth, outputHeight, format, false) &&
@@ -2617,7 +2754,8 @@ namespace
                     device.ReleaseTexture(T::Present);
                     device.ReleaseTexture(T::Generated);
                     device.ReleaseTexture(T::HudLess);
-                    flags &= ~(Protocol::ConfigureFlags::FrameGeneration | Protocol::ConfigureFlags::EightBitFrames | Protocol::ConfigureFlags::AsyncGeneration);
+                    flags &= ~(Protocol::ConfigureFlags::FrameGeneration | Protocol::ConfigureFlags::EightBitFrames |
+                        Protocol::ConfigureFlags::AsyncGeneration | Protocol::ConfigureFlags::OwnInterpolation);
                     shared.Flags = flags;
                 }
             }
@@ -2644,7 +2782,7 @@ namespace
                 bool eightBit = generation ? (flags & Protocol::ConfigureFlags::EightBitFrames) != 0 : !hdr;
                 auto format = eightBit ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
                 // AMD's swap chain only with its frame generation; ours where it can't be made
-                bool amd = generation && (flags & Protocol::ConfigureFlags::AmdPacing);
+                bool amd = generation && (flags & Protocol::ConfigureFlags::AmdPacing) && !fsr.IsOwnInterpolation();
                 auto window = reinterpret_cast<HWND>(shared.PresentWindow);
                 bool presenting = !device.wine && (hdr || eightBit) &&
                     (generation || device.CreateTexture(T::Present, outputWidth, outputHeight, format, false)) &&
@@ -2936,6 +3074,7 @@ namespace
                     }
                 }
                 preparation.ready = fsr.PrepareFrame(cmd, device, frame.ForGeneration(device, shared, preparation.reset));
+                if (fsr.IsOwnInterpolation() && fsr.OwnFailed()) evaluated = false;
                 device.Stamp(cmd);
                 ++generationStats.prepares;
                 generationStats.prepareFailed += !preparation.ready;
@@ -3154,7 +3293,9 @@ namespace
             // Even a rejected request must advance the shared output fence.
             auto cmd = device.BeginFrame(Device::Work::Generate, shared.TimingFrameId, preparation.reset);
             const bool generated = prepared && RecordGenerationCommands(cmd);
-            if (generated && device.wine && Protocol::NeedsGeneratedOutput(shared.GenerateOutput, preparation.reset))
+            if (generated && fsr.IsOwnInterpolation() && !fsr.LastGenerationHadFrame)
+                shared.GenerateReset = 1;
+            if (generated && device.wine && Protocol::NeedsGeneratedOutput(shared.GenerateOutput, preparation.reset || shared.GenerateReset != 0))
                 device.CopyFromUav(cmd, Protocol::Texture::Generated);
             bool accepted = generated;
             if (!device.cpuSync)
@@ -3219,7 +3360,7 @@ namespace
                     job.reset = preparation.reset;
                     shared.GenerationAccepted = ok;
                     job.generatedValue = device.SubmitGenerated(shared.WaitValue, ok);
-                    job.showGenerated = ok && !job.reset;
+                    job.showGenerated = ok && (!fsr.IsOwnInterpolation() || fsr.LastGenerationHadFrame) && !job.reset;
                 }
                 RecordGeneration("Present", prepared, prepared && ok);
             }

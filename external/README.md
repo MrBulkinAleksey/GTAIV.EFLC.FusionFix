@@ -1,7 +1,7 @@
 # Vendored SDK subsets
 
 Only the files needed to build `GTAIV.EFLC.FusionFix.exe` (the 64-bit DLSS/FSR helper) are kept here,
-copied from the official repositories with only trailing whitespace normalized. The full repositories are 250 MB (FidelityFX SDK)
+copied unmodified from the official repositories. The full repositories are 250 MB (FidelityFX SDK)
 and 1.4 GB (DLSS SDK) per checkout, almost entirely prebuilt libraries for other platforms.
 
 | Folder | Source | Version | Commit |
@@ -11,12 +11,20 @@ and 1.4 GB (DLSS SDK) per checkout, almost entirely prebuilt libraries for other
 
 - `dlss`: the NGX headers used for D3D12 and `lib/Windows_x86_64/x64/nvsdk_ngx_s.lib`, NVIDIA's static
   loader for the NGX runtime installed with the driver. License: `dlss/LICENSE.txt`.
-- `fidelityfx`: the FidelityFX API headers for D3D12, the upscaler and the frame generation. License: `fidelityfx/license.md` (upstream `docs/license.md`).
+- `fidelityfx`: the FidelityFX API headers for D3D12 and Vulkan, the upscaler and the frame generation. License: `fidelityfx/license.md`.
 
 The runtimes are not kept here. `before_packaging.bat` downloads them into `data`, the game folder next to
 `vulkan.dll` in the release package, from the same versions: `nvngx_dlss.dll` (DLSS `lib/Windows_x86_64/rel`)
 and `amd_fidelityfx_loader_dx12.dll` with `amd_fidelityfx_upscaler_dx12.dll` and
-`amd_fidelityfx_framegeneration_dx12.dll` (FidelityFX `Kits/FidelityFX/signedbin`). The helper loads them from the game folder, else from the plugins folder. When
+`amd_fidelityfx_framegeneration_dx12.dll`, the same three `_vk` ones for FSR on Vulkan (FidelityFX `Kits/FidelityFX/signedbin`). The helper loads them from the game folder, else from the plugins folder. When
 the headers here are updated, update the versions in `before_packaging.bat` as well.
 
 The Vulkan headers are the `Vulkan-Headers` submodule.
+
+`fidelityfx-src` is the separately pinned AMD SDK 2.3.0 source subset used by
+the optional own frame-interpolation DLL. Its original license, third-party
+notice and source hashes are included with the game package. Shader bytecode is
+built from HLSL with the pinned DXC rather than imported as precompiled blobs.
+See `tools/own-frameinterpolation/README.md` for provenance, reproducible builds,
+the local fusion changes and validation limits. This target leaves the signed
+AMD upscaler and stock frame-generation runtimes available.

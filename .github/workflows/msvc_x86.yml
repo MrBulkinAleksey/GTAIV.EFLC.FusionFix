@@ -220,11 +220,17 @@ jobs:
         incrementPerCommit: false
         github_token: ${{ secrets.GITHUB_TOKEN }}
 
+    - name: Verify own interpolation sources and fetch pinned shader compiler
+      run: |
+        python tools/own-frameinterpolation/verify_sources.py
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        ./tools/own-frameinterpolation/fetch-dxc.ps1
+
     - name: Configure build
       shell: bash
       run: |
         need_premake=1
-        if [ -f build/.cache-sha ] && [ -f build/GTAIV.EFLC.FusionFix.Helper.slnx ]; then
+        if [ -f build/.cache-sha ] && [ -f build/GTAIV.EFLC.FusionFix.Helper.slnx ] && [ -f build/GTAIV.EFLC.FusionFix.FrameInterpolation.slnx ]; then
           old=$(cat build/.cache-sha)
           if git cat-file -e "$old^{commit}" 2>/dev/null; then
             if ! git diff --name-only "$old" HEAD | grep -qx 'premake5.lua' &&
@@ -260,6 +266,8 @@ jobs:
     - name: Build x64 DX12 helper
       run: |
         msbuild -m build/GTAIV.EFLC.FusionFix.Helper.slnx /property:Configuration=Release /property:Platform=x64
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        msbuild -m build/GTAIV.EFLC.FusionFix.FrameInterpolation.slnx /property:Configuration=Release /property:Platform=x64
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         git rev-parse HEAD | Out-File -Encoding ascii -NoNewline build/.cache-sha
 
@@ -325,6 +333,12 @@ jobs:
         call tools\EmbedPDB\EmbedPDB.exe bin\d3d9.dll
         copy /Y bin\GTAIV.EFLC.FusionFix.asi data\plugins\GTAIV.EFLC.FusionFix.asi
         copy /Y bin\GTAIV.EFLC.FusionFix.exe data\plugins\GTAIV.EFLC.FusionFix.exe
+        copy /Y bin\GTAIV.EFLC.FusionFix.FrameInterpolation.dll data\plugins\GTAIV.EFLC.FusionFix.FrameInterpolation.dll || exit /b 1
+        if not exist data\OwnFrameInterpolation mkdir data\OwnFrameInterpolation
+        copy /Y external\fidelityfx-src\LICENSE-AMD-FidelityFX-SDK.txt data\OwnFrameInterpolation\LICENSE-AMD-FidelityFX-SDK.txt || exit /b 1
+        copy /Y external\fidelityfx-src\LICENSE-Microsoft-D3DX12.txt data\OwnFrameInterpolation\LICENSE-Microsoft-D3DX12.txt || exit /b 1
+        copy /Y external\fidelityfx-src\3rdpartynotice.md data\OwnFrameInterpolation\3rdpartynotice.md || exit /b 1
+        copy /Y external\fidelityfx-src\provenance.json data\OwnFrameInterpolation\provenance.json || exit /b 1
         copy /Y bin\FusionFix.NRD.* data\plugins\ || exit /b 1
         copy /Y bin\d3d9.dll data\d3d9.dll
         call buildimg.bat

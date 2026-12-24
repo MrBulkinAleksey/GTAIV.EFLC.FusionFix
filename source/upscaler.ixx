@@ -2327,6 +2327,8 @@ namespace
             Log("Synchronization: %s", bridge->gameFence ? "the game's semaphore, on the GPU" : "on the CPU");
         if ((flags & Protocol::ConfigureFlags::FrameGeneration) && !(shared.Flags & Protocol::ConfigureFlags::FrameGeneration))
             Log("Frame generation could not be set up, the upscaler works without it");
+        else if ((flags & Protocol::ConfigureFlags::OwnInterpolation) && !(shared.Flags & Protocol::ConfigureFlags::OwnInterpolation))
+            Log("Own interpolation unavailable, using stock frame generation");
         if ((flags & Protocol::ConfigureFlags::HelperPresent) && !(shared.Flags & Protocol::ConfigureFlags::HelperPresent))
             Log("The helper could not set up its presentation, the game presents");
         else if ((flags & Protocol::ConfigureFlags::AmdPacing) && !(shared.Flags & Protocol::ConfigureFlags::AmdPacing))
@@ -2644,7 +2646,8 @@ export namespace Upscaler
         if (frame.FrameGeneration && frameGenerationAvailable)
             flags |= Protocol::ConfigureFlags::FrameGeneration |
                 (frame.HighDynamicRange ? Protocol::ConfigureFlags::HighDynamicRange : Protocol::ConfigureFlags::EightBitFrames) |
-                (frame.AsyncGeneration ? Protocol::ConfigureFlags::AsyncGeneration : 0u);
+                (frame.AsyncGeneration ? Protocol::ConfigureFlags::AsyncGeneration : 0u) |
+                (!frame.AmdPacing ? Protocol::ConfigureFlags::OwnInterpolation : 0u);
         if (frame.PresentWindow && SupportsHelperPresentation())
             flags |= Protocol::ConfigureFlags::HelperPresent | (frame.HighDynamicRange ? Protocol::ConfigureFlags::HighDynamicRange : 0u) |
                 (frame.AmdPacing && (flags & Protocol::ConfigureFlags::FrameGeneration) ? Protocol::ConfigureFlags::AmdPacing : 0u);
