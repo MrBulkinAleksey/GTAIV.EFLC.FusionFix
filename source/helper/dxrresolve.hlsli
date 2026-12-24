@@ -550,8 +550,11 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         if (rtRefl.a > 0.0 && all(isfinite(rtRefl.rgb)))
         {
             const float4 spec = gbufferSpecular[pixel];
+            float gloss = spec.g;
+            const float bound = FinishGlossBound(gloss, spec.r, verticalFinish.x, verticalFinish.y, verticalFinish.z, verticalFinish.w);
+            if (bound > gloss && VerticalFinishApplies(n.z, materialId[pixel])) gloss = bound;
             const float ndv = saturate(dot(n, -relativePos / max(reach, 0.01)));
-            reflectionFloor = max(0.0, rtRefl.rgb) * ReflectionShadowFloorWeight(spec.r, spec.g, ndv);
+            reflectionFloor = max(0.0, rtRefl.rgb) * ReflectionShadowFloorWeight(max(spec.r, spec.b), gloss, ndv);
         }
         const uint2 glassSize = max(renderSize >> 1u, uint2(1u, 1u));
         const float4 glassRefl = outputGlassReflection[min(id.xy >> 1u, glassSize - 1u)];
