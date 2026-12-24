@@ -325,6 +325,7 @@ project "GTAIV.EFLC.FusionFix.Helper"
    links { "d3d12", "dxgi", "shell32", "nvsdk_ngx_s" }
 
    prebuildcommands {
+      "powershell -NoProfile -ExecutionPolicy Bypass -File \"../source/helper/prepare_nrd.ps1\"",
       "powershell -NoProfile -ExecutionPolicy Bypass -File \"../source/helper/compile_shaders.ps1\" -SdkDir \"$(WindowsSdkDir)\"",
    }
 
@@ -334,6 +335,7 @@ project "GTAIV.EFLC.FusionFix.Helper"
       -- Deployed next to an installed plugin, like the plugin itself
       postbuildcommands {
          "if exist \"" .. plugins .. "\\GTAIV.EFLC.FusionFix.asi\" copy /y \"$(TargetPath)\" \"" .. plugins .. "\\\"",
+         "if exist \"" .. plugins .. "\\GTAIV.EFLC.FusionFix.asi\" copy /y \"$(TargetDir)FusionFix.NRD.*\" \"" .. plugins .. "\\\"",
       }
    end
 

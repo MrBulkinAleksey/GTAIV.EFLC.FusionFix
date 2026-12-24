@@ -415,6 +415,9 @@ Lokale Schatten mit ReSTIR DI
 [RTDiffuseGI]
 Globale Beleuchtung
 
+[RTNrdDiffuse]
+GI Denoising (NRD)
+
 [RTEmissive]
 RT Emissive Lighting
 

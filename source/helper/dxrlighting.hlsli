@@ -165,6 +165,43 @@ void TraceLocalShadows(uint3 id : SV_DispatchThreadID)
     [branch] if (shop.covered) storefrontEmission[index] = radiance;
 }
 
+// Same half-resolution lattice as ShadeLighting. Motion is a private copy:
+// REBLUR stabilization can write it. Never bind the host velocity as a UAV.
+RWTexture2D<float> nrdDepth : register(u42);
+RWTexture2D<float4> nrdNormal : register(u43);
+RWTexture2D<float4> nrdVelocity : register(u44);
+RWTexture2D<float4> nrdIncident : register(u45);
+RWTexture2D<float4> nrdFiltered : register(u46);
+
+void ClearNrdDiffuse(uint2 cell)
+{
+    // Adjacent valid tiles can still gather these texels. Keep every
+    // input finite and tag the depth beyond the NRD denoising range.
+    nrdDepth[cell] = 65504.0;
+    nrdNormal[cell] = float4(0.5,0.5,1.0,1.0);
+    nrdVelocity[cell] = 0.0;
+    nrdIncident[cell] = 0.0;
+}
+
+void StoreNrdDiffuse(uint2 cell, LightingReceiver r, float3 rgb, float distanceToHit)
+{
+    float2 velocity;
+    if (!ReadReceiverVelocity(r.pixel,velocity))
+    {
+        float4 clip = mul(relativeWorldToPreviousClip,float4(r.relative,1.0));
+        velocity = clip.w > 0.01 ? PreviousUV(clip) - UnjitteredUV(float2(r.pixel)+0.5) : 1.0;
+    }
+    const float z = dot(worldToClip[3].xyz,r.relative);
+    nrdDepth[cell] = z;
+    nrdNormal[cell] = float4(r.n * 0.5 + 0.5,1.0);
+    nrdVelocity[cell] = float4(clamp(velocity,-1.0,1.0),0.0,0.0);
+    // REBLUR_DIFFUSE accepts demodulated YCoCg and normalized hit distance.
+    // Default A=3, B=0.1, diffuse roughness=1. A miss has full distance.
+    float y = dot(rgb,float3(0.25,0.5,0.25));
+    float d = saturate(distanceToHit / (3.0 + 0.1 * z));
+    nrdIncident[cell] = float4(y,(rgb.r-rgb.b)*0.5,rgb.g-y,d);
+}
+
 bool WriteLightingSample(uint3 id, LightingReceiver r)
 {
 #ifdef DEFERRED_DIFFUSE
@@ -198,6 +235,7 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
     }
 
     float3 indirect = 0.0;
+    float bounceDistance = 65504.0;
     float3 glossy = 0.0, directEmission = 0.0;
     RayDesc ray = (RayDesc)0;
     HitInfo hit = (HitInfo)0;
@@ -245,6 +283,7 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
 #ifdef DEFERRED_DIFFUSE
         if (solid && (flags & FlagDiffuseGI))
         {
+            bounceDistance = hit.t;
             const float3 at = origin + ray.Direction * hit.t;
             float confidence = 1.0;
             float3 bounce;
@@ -307,7 +346,13 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
     // Only the diffuse bounce participates. Emissive sampling and native
     // storefront corrections stay current even when the bounce is reused.
     if (resample)
-        indirect = ResampleGi(id.xy,prior,origin,n,ray,hit,indirect,state);
+        indirect = ResampleGi(id.xy,prior,origin,n,ray,hit,indirect,state,bounceDistance);
+    [branch] if (passOptions.w & DenoiseDiffuseGi)
+    {
+        if (!all(isfinite(indirect)) || !isfinite(bounceDistance)) return false;
+        StoreNrdDiffuse(id.xy,r,max(indirect,0.0)*fade,bounceDistance);
+        indirect = 0.0;
+    }
 #endif
     const bool separateGloss = (passOptions.w & SeparateGlossyGi) != 0u;
     indirect += directEmission + (separateGloss ? 0.0 : glossy);
@@ -391,6 +436,7 @@ void ShadeLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     LightingReceiver r;
     if (!LoadLightingReceiver(id.xy,tag,r))
     {
+        if (passOptions.w & DenoiseDiffuseGi) ClearNrdDiffuse(id.xy);
         if (r.tag == ReusedDiffuseTag) return;
         // Resolve tests LightSurface first. Future history reads validate
         // the surface depth before using colour, variance or visibility.
@@ -405,5 +451,9 @@ void ShadeLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // The direct passes initialize their own reservoirs and blocker keys.
     if (eager) ClearLightingSample(id.xy);
     const bool written = WriteLightingSample(id,r);
-    if (!written && !eager) ClearLightingSample(id.xy);
+    if (!written)
+    {
+        if (passOptions.w & DenoiseDiffuseGi) ClearNrdDiffuse(id.xy);
+        if (!eager) ClearLightingSample(id.xy);
+    }
 }

@@ -149,7 +149,7 @@ void ExtendGi(inout GiPath path, HitInfo hit, float3 axis, uint seed, inout uint
 }
 
 float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
-    RayDesc ray, HitInfo hit, float3 fresh, inout uint state)
+    RayDesc ray, HitInfo hit, float3 fresh, inout uint state, inout float bounceDistance)
 {
     CountEvent(24);
     if (hit.dynamic || hit.t < 0.15 || hit.roughness < 0.24) return fresh;
@@ -184,7 +184,7 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
         // Spend reconnection tests on noisy receivers. Uninitialised history,
         // disocclusions and large movements keep the pressure-based policy.
         [branch] if ((canReduce || noisyCount > candidates) && !(qualityFlags & DisableAdaptiveGI) &&
-            HasShortLightingHistory() && (flags & FlagAdaptive) &&
+            !(passOptions.w & DenoiseDiffuseGi) && HasShortLightingHistory() && (flags & FlagAdaptive) &&
             UseGiVariance(all(center == int2(cell)),prior.speed,prior.nearest.x))
         {
             uint originalCandidates = candidates;
@@ -285,6 +285,7 @@ float3 ResampleGi(uint2 cell, LightingProjection prior, float3 origin, float3 n,
                 abs(lengthNow-float(chosen.tail >> 8u)/32.0) > 0.02) return fresh;
             CountEvent(58);
         }
+        bounceDistance = distanceToHit;
         CountEvent(26);
     }
     // Store the same energy that can reach the receiver. Otherwise a
@@ -335,6 +336,8 @@ RayDesc DiffuseRay(uint2 cell, float3 origin, float3 n)
 // phases force a fresh trace after every reused sample, even as pressure changes.
 bool TryReuseLighting(uint2 cell, uint2 pixel, float3 relative, float dist, float3 n)
 {
+    // A reused signed correction has no diffuse sample for REBLUR.
+    if (passOptions.w & DenoiseDiffuseGi) return false;
     const uint required = FlagDiffuseGI | 0x80000000u;
     if (changedCoverage || (flags & required) != required || !(passOptions.w & HasSurfaceHistory) ||
         !HasShortLightingHistory() || (qualityFlags & DisableLightingReuse) ||

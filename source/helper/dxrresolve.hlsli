@@ -172,6 +172,15 @@ ResolveTap LoadResolveTap(int2 cell)
     }
     if (passOptions.w & SeparateGlossyGi)
         sampleData.glossy = giReservoirs[GlossyGiAddress(uint2(cell))];
+    // Reuse the independent radiance channel so neither the outlier
+    // rejection nor the signed history sees an already denoised bounce.
+    [branch] if (passOptions.w & DenoiseDiffuseGi)
+    {
+        float3 yc = nrdDepth[cell] < 1000.0 ? nrdFiltered[cell].xyz : 0.0;
+        float3 bounce = float3(yc.x-yc.z+yc.y,yc.x+yc.z,yc.x-yc.z-yc.y);
+        if (all(isfinite(bounce)) && any(bounce > 0.0))
+            sampleData.glossy = PackCacheHdr10(UnpackCacheHdr10(sampleData.glossy) + max(bounce,0.0));
+    }
     sampleData.state = ResolveReady;
     return sampleData;
 }
@@ -352,7 +361,8 @@ LightingCorrection GatherLighting(uint2 id, float3 relativePos, float3 n, float 
                     fastLighting[home] = recent;
                 }
             }
-            RejectGiOutlier(home, limit);
+            // With NRD, a spike in the remaining corrections says nothing about the GI reservoir.
+            if (!(passOptions.w & DenoiseDiffuseGi)) RejectGiOutlier(home, limit);
         }
     }
     // Surface shading has finished all reads of the old history.

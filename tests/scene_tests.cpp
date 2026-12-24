@@ -35,6 +35,7 @@
 #include "renderer/irradiance_grid.hpp"
 #include "renderer/water_wake.hpp"
 #include "helper/effectstudy.hpp"
+#include "helper/nrdcamera.hpp"
 #include "helper/renderer_screen.hpp"
 #include "helper/renderer_temporal_inputs.hpp"
 #include "helper/lightingstudy.hpp"
@@ -3287,6 +3288,50 @@ TEST(lighting_history_visits_the_nearest_tap_first_without_changing_the_bilinear
                     }
                     CHECK(visited == 15u && total == 1.f);
                 }
+}
+
+TEST(nrd_camera_keeps_unjittered_world_projection_and_half_resolution_sample_centres)
+{
+    RS::FrameData frame{};
+    RS::ViewSequence camera;
+    RS::NrdCamera nrd;
+    CHECK(!nrd.Read(frame,1280,800));
+    CHECK(camera.Perspective(frame,65,1.6f,0.12f,800,15,-8,3,28,-14));
+    CHECK(!nrd.Read(frame,0,800));
+    for (unsigned w : {1280u,853u})
+    {
+        const unsigned h = w == 1280 ? 800 : 533;
+        for (frame.FrameIndex = 0; frame.FrameIndex < 4; ++frame.FrameIndex)
+        {
+            const float jitter[2] = {0.375f,-0.25f};
+            RayTracingSceneProtocol::SetRasterOffsets(frame,jitter,jitter);
+            CHECK(nrd.Read(frame,w,h));
+            for (int axis = 0; axis < 2; ++axis)
+            {
+                const float extent = float(axis ? h : w);
+                const float grid = std::ceil(extent * 0.5f);
+                const float phase = float((frame.FrameIndex >> axis) & 1);
+                const float uv = (100.f + phase + 0.5f - frame.Jitter[axis]) / extent;
+                CHECK(std::abs(nrd.jitter[axis]) <= 0.5f);
+                CHECK(std::abs((uv*nrd.uvScale[axis]+nrd.uvBias[axis])*grid -
+                    (50.5f+nrd.jitter[axis])) < 0.0001f);
+            }
+            // Recompose P*V in column-major order and compare to the
+            // producer's rows, including the padded last row and column.
+            for (int row = 0; row < 4; ++row)
+            for (int col = 0; col < 4; ++col)
+            {
+                float value = 0;
+                for (int k = 0; k < 4; ++k)
+                    value += nrd.projection[4*k+row] * nrd.view[4*col+k];
+                float expected = frame.WorldToClip[row][col];
+                if (row < 2)
+                    expected = expected * nrd.uvScale[row] + (row ? -1.f : 1.f) *
+                        (nrd.uvScale[row]-1.f+2.f*nrd.uvBias[row]) * frame.WorldToClip[3][col];
+                CHECK(std::abs(value - expected) < 0.0001f);
+            }
+        }
+    }
 }
 
 TEST(upscale_lighting_reprojects_depth_and_pixels_across_camera_and_clip_changes)

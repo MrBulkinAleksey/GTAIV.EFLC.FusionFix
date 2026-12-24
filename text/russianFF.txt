@@ -415,6 +415,9 @@ RT Каустика воды
 [RTDiffuseGI]
 Глобальное освещение
 
+[RTNrdDiffuse]
+Шумоподавление GI (NRD)
+
 [RTEmissive]
 RT Свет от окон и вывесок
 

@@ -2193,6 +2193,7 @@ public:
             { 0, "PREF_RT_QUALITY", "REFLECTIONS", "RayTracingQuality", "MENU_DISPLAY_RT_QUALITY", 2, nullptr, 0, 3 },
             { 0, "PREF_RT_GEOMETRY", "REFLECTIONS", "RayTracingGeometryDetail", "", 1, nullptr, 0, 1 },
             { 0, "PREF_RT_RECEIVERS", "REFLECTIONS", "RayTracedReceiverMaterials", "", 1, nullptr, 0, 1 },
+            { 0, "PREF_RT_NRD", "REFLECTIONS", "RayTracedNrdDiffuse", "", 0, nullptr, 0, 1 },
         };
 
         for (auto& setting : arr)
@@ -2219,7 +2220,7 @@ public:
             "PREF_SUNSHAFTS", "PREF_SUN_FLARE", "PREF_AERIAL_PERSPECTIVE", "PREF_VOLUMETRICFOG",
             "PREF_VEHICLE_BOX_SHADOWS", "PREF_PLAYER_MESH_SHADOWS", "PREF_HEADLIGHT_REACH", "PREF_LAMP_REACH",
             "PREF_RT_TILES", "PREF_RT_GLASSCULL", "PREF_RT_ASYNCBUILD", "PREF_RT_BUDGET", "PREF_RT_FILTER",
-            "PREF_RT_ADAPTIVE", "PREF_RT_ROUGH_RAYS" })
+            "PREF_RT_ADAPTIVE", "PREF_RT_ROUGH_RAYS", "PREF_RT_NRD" })
         {
             auto& pref = mFusionPrefs.at(*GetPrefIDByName(name));
             const auto value = graphicsOverride(pref);
@@ -2525,6 +2526,7 @@ public:
             AddRow(category, "RTSunShadows", "PREF_RT_SUN_SHADOWS", 2, toggle);
             AddRow(category, "RTLocalShadows", "PREF_RT_LOCAL", 2, toggle);
             AddRow(category, "RTDiffuseGI", "PREF_RT_GI", 2, toggle);
+            AddRow(category, "RTNrdDiffuse", "PREF_RT_NRD", 2, toggle);
             AddRow(category, "RTAO", "PREF_RT_AO", 2, toggle);
             AddRow(category, "RTMaterials", "PREF_RT_RECEIVERS", 2, toggle);
             AddRow(category, "RTWater", "PREF_RT_WATER_FX", 2, toggle);

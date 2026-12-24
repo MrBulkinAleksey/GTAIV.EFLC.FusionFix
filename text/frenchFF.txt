@@ -415,6 +415,9 @@ Ombres locales ReSTIR DI
 [RTDiffuseGI]
 Éclairage global
 
+[RTNrdDiffuse]
+GI Denoising (NRD)
+
 [RTEmissive]
 RT Emissive Lighting
 

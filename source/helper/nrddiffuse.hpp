@@ -1,0 +1,378 @@
+#pragma once
+
+#include <d3d12.h>
+#include <wrl/client.h>
+#include <array>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+#include "nrd/NRD.h"
+#include "nrdcamera.hpp"
+
+namespace RenderScene::DX12
+{
+    // One instance per renderer. All fallible setup (including PSO creation)
+    // happens before ShadeLighting decides whether to split the diffuse term.
+    template<UINT FrameSlots>
+    class NrdDiffuse
+    {
+        using Log = void (*)(const char*, ...);
+        template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
+        using Type = nrd::ResourceType;
+        static constexpr nrd::Identifier Id = 1;
+        static constexpr std::array Types{ Type::IN_VIEWZ, Type::IN_NORMAL_ROUGHNESS, Type::IN_MV,
+            Type::IN_DIFF_RADIANCE_HITDIST, Type::OUT_DIFF_RADIANCE_HITDIST };
+        static constexpr std::array Formats{ DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT };
+
+        static void Require(bool ok, const char* message)
+        {
+            if (!ok) throw std::runtime_error(message);
+        }
+
+        static DXGI_FORMAT Format(nrd::Format format)
+        {
+            using F = nrd::Format;
+            switch (format)
+            {
+            case F::R8_UNORM: return DXGI_FORMAT_R8_UNORM;
+            case F::R8_UINT: return DXGI_FORMAT_R8_UINT;
+            case F::R16_UINT: return DXGI_FORMAT_R16_UINT;
+            case F::R16_SFLOAT: return DXGI_FORMAT_R16_FLOAT;
+            case F::R32_SFLOAT: return DXGI_FORMAT_R32_FLOAT;
+            case F::RGBA8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM;
+            case F::RGBA16_SFLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+            default: throw std::runtime_error("unsupported REBLUR pool format");
+            }
+        }
+
+        struct Runtime
+        {
+            HMODULE module = nullptr;
+            nrd::Instance* instance = nullptr;
+            decltype(&nrd::DestroyInstance) destroy = nullptr;
+            decltype(&nrd::SetCommonSettings) settings = nullptr;
+            decltype(&nrd::GetComputeDispatches) dispatches = nullptr;
+            const nrd::InstanceDesc* desc = nullptr;
+            Ptr<ID3D12RootSignature> root;
+            Ptr<ID3D12DescriptorHeap> heap;
+            Ptr<ID3D12Resource> constants;
+            uint8_t* mapped = nullptr;
+            UINT step = 0, stride = 0, bindings = 0, srvCount = 0;
+            uint16_t width = 0, height = 0;
+            struct Texture
+            {
+                Ptr<ID3D12Resource> resource;
+                D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                bool written = false;
+            };
+            std::vector<Texture> textures;
+            std::vector<D3D12_RESOURCE_BARRIER> barriers;
+            std::vector<Ptr<ID3D12PipelineState>> pipelines;
+            const nrd::DispatchDesc* jobs = nullptr;
+            uint32_t count = 0;
+            NrdCamera previous{};
+
+            ~Runtime()
+            {
+                if (mapped) constants->Unmap(0,nullptr);
+                if (instance) destroy(*instance);
+                if (module) FreeLibrary(module);
+            }
+
+            template<class T>
+            T Symbol(const char* name)
+            {
+                auto p = GetProcAddress(module,name);
+                Require(p != nullptr,name);
+                return reinterpret_cast<T>(p);
+            }
+
+            void Load()
+            {
+                module = LoadLibraryExW(L"FusionFix.NRD.dll",nullptr,
+                    LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+                Require(module != nullptr,"cannot load FusionFix.NRD.dll");
+                const auto* lib = Symbol<decltype(&nrd::GetLibraryDesc)>("GetLibraryDesc")();
+                Require(lib && lib->versionMajor == NRD_VERSION_MAJOR && lib->versionMinor == NRD_VERSION_MINOR &&
+                    lib->versionBuild == NRD_VERSION_BUILD && lib->normalEncoding == nrd::NormalEncoding::RGBA8_UNORM &&
+                    lib->roughnessEncoding == nrd::RoughnessEncoding::LINEAR,"incompatible NRD runtime");
+                destroy = Symbol<decltype(destroy)>("DestroyInstance");
+                settings = Symbol<decltype(settings)>("SetCommonSettings");
+                dispatches = Symbol<decltype(dispatches)>("GetComputeDispatches");
+                const nrd::DenoiserDesc denoiser{Id,nrd::Denoiser::REBLUR_DIFFUSE};
+                const nrd::InstanceCreationDesc create{{},&denoiser,1};
+                Require(Symbol<decltype(&nrd::CreateInstance)>("CreateInstance")(create,instance) == nrd::Result::SUCCESS,
+                    "cannot create REBLUR_DIFFUSE");
+                desc = Symbol<decltype(&nrd::GetInstanceDesc)>("GetInstanceDesc")(*instance);
+            }
+
+            void Layout(ID3D12Device* device)
+            {
+                const auto& d = *desc;
+                const auto& pool = d.descriptorPoolDesc;
+                srvCount = pool.perSetTexturesMaxNum;
+                bindings = srvCount + pool.perSetStorageTexturesMaxNum;
+                stride = (d.constantBufferMaxDataSize + 255u) & ~255u;
+                step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                D3D12_DESCRIPTOR_RANGE ranges[] = {
+                    {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,srvCount,d.resourcesBaseRegisterIndex,d.resourcesSpaceIndex,0},
+                    {D3D12_DESCRIPTOR_RANGE_TYPE_UAV,pool.perSetStorageTexturesMaxNum,d.resourcesBaseRegisterIndex,d.resourcesSpaceIndex,srvCount}
+                };
+                D3D12_ROOT_PARAMETER params[2]{};
+                params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+                params[0].Descriptor = {d.constantBufferRegisterIndex,d.constantBufferAndSamplersSpaceIndex};
+                params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                params[1].DescriptorTable = {2,ranges};
+                D3D12_STATIC_SAMPLER_DESC samplers[2]{};
+                Require(d.samplersNum == 2,"unsupported NRD samplers");
+                for (UINT i = 0; i < 2; ++i)
+                {
+                    auto& s = samplers[i];
+                    s.Filter = d.samplers[i] == nrd::Sampler::LINEAR_CLAMP ?
+                        D3D12_FILTER_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_POINT;
+                    s.AddressU = s.AddressV = s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                    s.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+                    s.MaxAnisotropy = 1;
+                    s.MaxLOD = D3D12_FLOAT32_MAX;
+                    s.ShaderRegister = d.samplersBaseRegisterIndex + i;
+                    s.RegisterSpace = d.constantBufferAndSamplersSpaceIndex;
+                }
+                D3D12_ROOT_SIGNATURE_DESC layout{2,params,2,samplers,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+                Ptr<ID3DBlob> blob;
+                Require(SUCCEEDED(D3D12SerializeRootSignature(&layout,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr)) &&
+                    SUCCEEDED(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root))),
+                    "cannot create NRD root signature");
+                const UINT pages = pool.setsMaxNum * FrameSlots;
+                D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,pages * bindings,
+                    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+                Require(SUCCEEDED(device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&heap))),"NRD descriptor allocation failed");
+                D3D12_HEAP_PROPERTIES upload{D3D12_HEAP_TYPE_UPLOAD};
+                D3D12_RESOURCE_DESC buffer{};
+                buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                buffer.Width = UINT64(pages) * stride;
+                buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = buffer.SampleDesc.Count = 1;
+                buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                D3D12_RANGE noRead{};
+                Require(SUCCEEDED(device->CreateCommittedResource(&upload,D3D12_HEAP_FLAG_NONE,&buffer,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&constants))) &&
+                    SUCCEEDED(constants->Map(0,&noRead,reinterpret_cast<void**>(&mapped))),"NRD upload allocation failed");
+                pipelines.resize(d.pipelinesNum);
+            }
+
+            template<class Create>
+            void Init(ID3D12Device* device, UINT w, UINT h, Create create, Log log)
+            {
+                Load();
+                Layout(device);
+                width = uint16_t((w + 1) / 2);
+                height = uint16_t((h + 1) / 2);
+                UINT64 bytes = 0;
+                auto add = [&](DXGI_FORMAT format, UINT scale)
+                {
+                    textures.push_back({create((width + scale - 1) / scale,(height + scale - 1) / scale,format)});
+                    const auto info = textures.back().resource->GetDesc();
+                    bytes += device->GetResourceAllocationInfo(0,1,&info).SizeInBytes;
+                };
+                for (auto format : Formats) add(format,1);
+                for (UINT i = 0; i < desc->permanentPoolSize; ++i)
+                    add(Format(desc->permanentPool[i].format),desc->permanentPool[i].downsampleFactor);
+                for (UINT i = 0; i < desc->transientPoolSize; ++i)
+                    add(Format(desc->transientPool[i].format),desc->transientPool[i].downsampleFactor);
+                barriers.resize(textures.size()+1);
+                log("DXR NRD REBLUR_DIFFUSE %ux%u: %.2f MiB textures",unsigned(width),unsigned(height),double(bytes)/1048576.0);
+            }
+
+            Texture* Resource(const nrd::ResourceDesc& r)
+            {
+                size_t index = Types.size() + r.indexInPool;
+                if (r.type == Type::TRANSIENT_POOL) index += desc->permanentPoolSize;
+                else if (r.type != Type::PERMANENT_POOL)
+                {
+                    for (size_t i = 0; i < Types.size(); ++i)
+                        if (r.type == Types[i]) return &textures[i];
+                    return nullptr;
+                }
+                return index < textures.size() ? &textures[index] : nullptr;
+            }
+
+            void Prepare(ID3D12Device* device, UINT slot, const FrameData& frame, UINT w, UINT h, bool reset)
+            {
+                NrdCamera camera;
+                Require(camera.Read(frame,w,h),"invalid camera");
+                if (reset) previous = camera;
+                nrd::CommonSettings common{};
+                common.frameIndex = frame.FrameIndex;
+                common.denoisingRange = 1000.f;
+                if (reset) common.accumulationMode = nrd::AccumulationMode::CLEAR_AND_RESTART;
+                std::memcpy(common.worldToViewMatrix,camera.view,sizeof(camera.view));
+                std::memcpy(common.viewToClipMatrix,camera.projection,sizeof(camera.projection));
+                std::memcpy(common.worldToViewMatrixPrev,previous.view,sizeof(previous.view));
+                std::memcpy(common.viewToClipMatrixPrev,previous.projection,sizeof(previous.projection));
+                for (int i = 0; i < 2; ++i)
+                {
+                    common.resourceSize[i] = common.resourceSizePrev[i] = i ? height : width;
+                    common.rectSize[i] = common.rectSizePrev[i] = uint16_t(((i ? h : w) + 1) / 2);
+                    common.motionVectorScale[i] = camera.uvScale[i];
+                    common.motionVectorBias[i] = previous.uvBias[i] - camera.uvBias[i];
+                    common.cameraJitter[i] = camera.jitter[i];
+                    common.cameraJitterPrev[i] = previous.jitter[i];
+                }
+                Require(settings(*instance,common) == nrd::Result::SUCCESS &&
+                    dispatches(*instance,&Id,1,jobs,count) == nrd::Result::SUCCESS && count &&
+                    count <= desc->descriptorPoolDesc.setsMaxNum,"invalid REBLUR dispatch plan");
+                previous = camera;
+                for (UINT i = 0; i < count; ++i)
+                {
+                    const auto& job = jobs[i];
+                    auto& pso = pipelines.at(job.pipelineIndex);
+                    if (!pso)
+                    {
+                        const auto& dxil = desc->pipelines[job.pipelineIndex].computeShaderDXIL;
+                        D3D12_COMPUTE_PIPELINE_STATE_DESC cs{};
+                        cs.pRootSignature = root.Get();
+                        cs.CS = {dxil.bytecode,SIZE_T(dxil.size)};
+                        Require(dxil.bytecode && SUCCEEDED(device->CreateComputePipelineState(&cs,IID_PPV_ARGS(&pso))),
+                            "cannot create NRD compute pipeline");
+                    }
+                    const UINT page = slot * desc->descriptorPoolDesc.setsMaxNum + i;
+                    Require(job.constantBufferDataSize <= stride,"NRD constants overflow");
+                    if (job.constantBufferDataSize)
+                        std::memcpy(mapped + page * stride,job.constantBufferData,job.constantBufferDataSize);
+                    UINT nextSrv = 0, nextUav = srvCount;
+                    for (UINT j = 0; j < job.resourcesNum; ++j)
+                    {
+                        const auto& r = job.resources[j];
+                        auto* texture = Resource(r);
+                        const bool write = r.descriptorType == nrd::DescriptorType::STORAGE_TEXTURE;
+                        const UINT offset = write ? nextUav++ : nextSrv++;
+                        Require(texture && offset < (write ? bindings : srvCount),"invalid NRD binding");
+                        auto handle = heap->GetCPUDescriptorHandleForHeapStart();
+                        handle.ptr += SIZE_T(page * bindings + offset) * step;
+                        if (write) device->CreateUnorderedAccessView(texture->resource.Get(),nullptr,nullptr,handle);
+                        else device->CreateShaderResourceView(texture->resource.Get(),nullptr,handle);
+                    }
+                }
+            }
+
+            // Always start and end in UAV state, including the private pools.
+            // A discarded command list then needs only a history reset.
+            void Record(ID3D12GraphicsCommandList* cmd, UINT slot)
+            {
+                ID3D12DescriptorHeap* heaps[] = {heap.Get()};
+                cmd->SetDescriptorHeaps(1,heaps);
+                cmd->SetComputeRootSignature(root.Get());
+                for (UINT i = 0; i < count; ++i)
+                {
+                    const auto& job = jobs[i];
+                    const UINT page = slot * desc->descriptorPoolDesc.setsMaxNum + i;
+                    auto table = heap->GetGPUDescriptorHandleForHeapStart();
+                    table.ptr += UINT64(page * bindings) * step;
+                    cmd->SetPipelineState(pipelines[job.pipelineIndex].Get());
+                    cmd->SetComputeRootDescriptorTable(1,table);
+                    cmd->SetComputeRootConstantBufferView(0,constants->GetGPUVirtualAddress() + UINT64(page) * stride);
+
+                    // Keep the guides in SRV state across passes. Inputs can
+                    // alias (unused confidence slots also point at IN_VIEWZ).
+                    UINT n = 0;
+                    for (UINT j = 0; j < job.resourcesNum; ++j)
+                    {
+                        const auto& r = job.resources[j];
+                        auto& t = *Resource(r);
+                        const bool write = r.descriptorType == nrd::DescriptorType::STORAGE_TEXTURE;
+                        const auto next = write ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS :
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                        if (t.state != next)
+                        {
+                            auto& barrier = barriers[n++];
+                            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            barrier.Transition = {t.resource.Get(),0,t.state,next};
+                            t.state = next;
+                        }
+                        else if (t.written)
+                        {
+                            auto& barrier = barriers[n++];
+                            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                            barrier.UAV.pResource = t.resource.Get();
+                        }
+                        t.written = write;
+                    }
+                    if (n) cmd->ResourceBarrier(n,barriers.data());
+                    cmd->Dispatch(job.gridWidth,job.gridHeight,1);
+                }
+                UINT n = 0;
+                for (auto& t : textures)
+                {
+                    if (t.state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                    {
+                        auto& barrier = barriers[n++];
+                        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        barrier.Transition = {t.resource.Get(),0,t.state,D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                        t.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    }
+                    t.written = false;
+                }
+                barriers[n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                barriers[n].UAV.pResource = nullptr;
+                cmd->ResourceBarrier(n + 1,barriers.data());
+            }
+        };
+
+        std::unique_ptr<Runtime> runtime;
+        bool failed = false, active = false;
+        std::array<bool,FrameSlots> inFlight{};
+    public:
+        void Release()
+        {
+            runtime.reset();
+            failed = active = false;
+            inFlight.fill(false);
+        }
+
+        template<class Create>
+        bool Prepare(bool enabled, ID3D12Device* device, UINT slot, const FrameData& frame,
+            UINT w, UINT h, UINT capacityW, UINT capacityH, bool reset, Create create, Log log)
+        {
+            // This descriptor slice has passed its fence. Other slices
+            // can still reference the textures when the user toggles GI.
+            inFlight[slot] = false;
+            if (enabled && !failed)
+            {
+                try
+                {
+                    if (!runtime)
+                    {
+                        auto next = std::make_unique<Runtime>();
+                        next->Init(device,capacityW,capacityH,create,log);
+                        runtime = std::move(next);
+                    }
+                    runtime->Prepare(device,slot,frame,w,h,reset || !active);
+                    if (!active) log("DXR NRD REBLUR_DIFFUSE enabled");
+                    inFlight[slot] = active = true;
+                    return true;
+                }
+                catch (const std::exception& e)
+                {
+                    // Previous frame slots may still reference the instance.
+                    failed = true;
+                    log("DXR NRD unavailable, using built-in GI filter: %s",e.what());
+                }
+            }
+            if (active && !enabled) log("DXR NRD REBLUR_DIFFUSE disabled");
+            active = false;
+            if (runtime && std::none_of(inFlight.begin(),inFlight.end(),[](bool used) { return used; }))
+                runtime.reset();
+            return false;
+        }
+
+        template<class Bind>
+        void BindTextures(Bind bind) const
+        {
+            for (UINT i = 0; i < Types.size(); ++i)
+                bind(i,active ? runtime->textures[i].resource.Get() : nullptr,Formats[i]);
+        }
+
+        void Record(ID3D12GraphicsCommandList* cmd, UINT slot) { runtime->Record(cmd,slot); }
+    };
+}

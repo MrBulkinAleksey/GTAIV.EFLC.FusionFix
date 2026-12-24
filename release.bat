@@ -5,6 +5,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "sign.ps1" -SearchPaths ".\b
 
 copy bin\GTAIV.EFLC.FusionFix.asi data\plugins\GTAIV.EFLC.FusionFix.asi
 copy bin\GTAIV.EFLC.FusionFix.exe data\plugins\GTAIV.EFLC.FusionFix.exe
+copy /Y bin\FusionFix.NRD.* data\plugins\ || exit /b 1
 copy bin\d3d9.dll data\d3d9.dll
 
 call buildimg.bat

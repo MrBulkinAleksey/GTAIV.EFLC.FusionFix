@@ -25,6 +25,7 @@
 #include "dxrspritegroups.hpp"
 #include "dxrneecache.hpp"
 #include "dxrripples.hpp"
+#include "nrddiffuse.hpp"
 
 // Compiled from dxrreflections.hlsl (cs_6_5) by premake5 prebuildcommands into build/
 #include "dxr_ResetTiles.h"
@@ -203,8 +204,12 @@ namespace DxrReflections
             // Even unchanged extents may switch the presentation path.
             ResetMeasurements();
             if (width != texWidth || height != texHeight) ReleaseSizeDependent();
-            else if (!reflections) ReleaseReflectionTargets();
-            else lightingGbuffer.Reset();
+            else
+            {
+                nrdDiffuse.Release();
+                if (!reflections) ReleaseReflectionTargets();
+                else lightingGbuffer.Reset();
+            }
         }
 
         bool ReflectionWritten() const { return wroteReflection; }
@@ -1045,9 +1050,16 @@ namespace DxrReflections
                 if (cb.lightCount)
                     std::memcpy(cb.lights, frame->Lights, cb.lightCount * sizeof(Protocol::Light));
                 const auto plannedShadows = SurfaceShadowPasses(cb.flags, cb.sunIntensity, localWork.dispatch);
-                const auto surfaceOptions = surfaceLighting ? SurfaceFrameOptions(cb.flags, frame->Fx.Areas,
+                auto surfaceOptions = surfaceLighting ? SurfaceFrameOptions(cb.flags, frame->Fx.Areas,
                     cb.sunIntensity, plannedShadows, cb.flashWords, lastSurface && (cb.flags & F::HistoryValid)) : 0u;
                 const bool shadeSurface = (surfaceOptions & HasSurfaceDispatch) != 0u;
+                const bool denoiseGi = nrdDiffuse.Prepare(diffuseGi && shadeSurface && (frame->Flags & F::NrdDiffuse),
+                    device,slot,*frame,width,height,texWidth,texHeight,
+                    resetCache || !sameRaster || !(cb.flags & F::HistoryValid) || (extras.changedCoverage & F::ScreenGI),
+                    [&](UINT w, UINT h, DXGI_FORMAT fmt) { return CreateUavTexture(w,h,fmt); },log);
+                // The built-in histories exclude the bounce while NRD is active.
+                if (denoiseGi != lastNrd) surfaceOptions &= ~HasSurfaceHistory;
+                if (denoiseGi) surfaceOptions |= DenoiseDiffuseGi;
                 const auto shadowPasses = shadeSurface ? plannedShadows : 0u;
                 if (shadowPasses && !(disabled & Protocol::PerfDisable::Blockers) && !blockers && !blockersFailed)
                 {
@@ -1473,6 +1485,12 @@ namespace DxrReflections
                     blockersValid = changes.blockerCount != 0;
                     if (shadeSurface) dispatchSurface(surfacePipeline);
                     mark(12, shadeSurface);
+                    if (denoiseGi)
+                    {
+                        nrdDiffuse.Record(cmd,slot);
+                        bind(cmd);
+                        mark(NrdStage);
+                    }
                     if (traceWater)
                     {
                         cmd->SetPipelineState(psoWater.Get());
@@ -1571,6 +1589,7 @@ namespace DxrReflections
                 parity ^= 1u;
                 hasHistory = true;
                 lastGi = StoresGiReservoirs(cb.giMode);
+                lastNrd = denoiseGi;
                 lastSurface = shadeSurface && previousLighting;
                 lastShortHistory = shadeSurface && useShortHistory;
                 lastLocalReservoirs = useReservoirs;
@@ -1609,19 +1628,22 @@ namespace DxrReflections
         }
 
     private:
-        static constexpr uint32_t ReuseGlass = 1u << 23; // helper-only, matching FlagReuseGlass
+        // Consume the transport bit before reusing its position as FlagReuseGlass.
+        static constexpr uint32_t ReuseGlass = Protocol::ReflectionFlags::NrdDiffuse;
+        static_assert(ReuseGlass == (1u << 23));
         static constexpr UINT RadianceWidth = 2048;
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
         static constexpr UINT SrvCount = 33;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 42;
+        static constexpr UINT UavCount = 47;
         static constexpr UINT BindlessBase = UavBase + UavCount;
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;
         static constexpr UINT DescriptorCount = SrvCount + UavCount + BindlessCount;
         DxrScene::TextureDescriptorVersions uploadedBindless[FrameSlots];
         bool bindlessInitialized[FrameSlots]{};
-        static constexpr UINT TimestampsPerFrame = 18;
+        static constexpr UINT NrdStage = 17;
+        static constexpr UINT TimestampsPerFrame = NrdStage + 2;
         static constexpr UINT VolumeQueryBase(UINT index) { return TimestampsPerFrame * FrameSlots + 3u * index; }
         static constexpr UINT64 NeeOffset = (sizeof(Constants) + 255) & ~UINT64(255);
         static constexpr UINT64 RippleOffset = NeeOffset + sizeof(NeeCache::Data);
@@ -1828,6 +1850,9 @@ namespace DxrReflections
         bool materialsFailed = false, lastReceiverMaterials = false;
         bool giFailed = false, lastGi = false, glossyRows = false;
         ScreenGiCoverage lastScreenGi{};
+        RenderScene::DX12::NrdDiffuse<FrameSlots> nrdDiffuse;
+        bool lastNrd = false;
+        UINT nrdSamples = 0;
         bool lastSurface = false, lastShortHistory = false, lastLocalReservoirs = false;
         ComPtr<ID3D12Resource> probes, nextProbes, froxels, reservoirs, previousReservoirs;
         bool probeReady = false;
@@ -2188,6 +2213,7 @@ namespace DxrReflections
             std::fill_n(waterProbeReady, FrameSlots, false);
             std::fill_n(timingSumsMs, TimestampsPerFrame - 1, 0.0);
             std::fill_n(events, EventCount, 0ull);
+            nrdSamples = 0;
             timingSamples = profiles = 0;
             gridStats = {};
             budgetWindow = {};
@@ -2319,6 +2345,8 @@ namespace DxrReflections
             const UINT last = queries.count;
             const double beforeWater = timingSumsMs[13];
             const bool valid = queries.Accumulate(ticks, toMs, timingSumsMs);
+            if (valid && std::find(queries.stages,queries.stages + last,NrdStage) != queries.stages + last)
+                ++nrdSamples;
             queries.count = 0;
             if (!valid) return 0;
             const double total = double(ticks[last] - ticks[0]) * toMs;
@@ -2370,7 +2398,7 @@ namespace DxrReflections
                 const double tFilter = timingSumsMs[5] * inv;
                 const double tGlass = timingSumsMs[6] * inv;
                 // Keep the aggregate surface and resolve times for existing log parsers.
-                const double tSurface = (timingSumsMs[9] + timingSumsMs[10] + timingSumsMs[11] + timingSumsMs[12]) * inv;
+                const double tSurface = (timingSumsMs[9] + timingSumsMs[10] + timingSumsMs[11] + timingSumsMs[12] + timingSumsMs[NrdStage]) * inv;
                 const double tResolve = (timingSumsMs[14] + timingSumsMs[15] + timingSumsMs[16]) * inv;
                 const double tLighting = (timingSumsMs[7] + timingSumsMs[8] + timingSumsMs[13]) * inv + tSurface + tResolve;
                 log("DXR GPU (%u frames avg): total %.2f ms (trace %.2f, fill %.2f, temporal %.2f, filter %.2f, glass %.2f, lighting %.2f)",
@@ -2385,6 +2413,9 @@ namespace DxrReflections
                 if (tSurface > 0)
                     log("DXR surface GPU avg ms: diffuse hits %.3f, sun %.3f, local %.3f, shading and history %.3f",
                         timingSumsMs[9]*inv, timingSumsMs[10]*inv, timingSumsMs[11]*inv, timingSumsMs[12]*inv);
+                if (nrdSamples)
+                    log("DXR NRD REBLUR_DIFFUSE GPU avg %.3f ms (%u frames)",timingSumsMs[NrdStage]/nrdSamples,nrdSamples);
+                nrdSamples = 0;
                 if (tResolve > 0)
                     log("DXR resolve GPU avg ms: join and setup %.3f, dispatch %.3f, output %.3f",
                         timingSumsMs[14]*inv, timingSumsMs[15]*inv, timingSumsMs[16]*inv);
@@ -2576,6 +2607,8 @@ namespace DxrReflections
 
         void ReleaseSizeDependent()
         {
+            nrdDiffuse.Release();
+            lastNrd = false;
             lightingGbuffer.Reset();
             receiverMaterials.Reset();
             materialsFailed = lastReceiverMaterials = false;
@@ -2791,6 +2824,9 @@ namespace DxrReflections
                 desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 device->CreateUnorderedAccessView(res, nullptr, &desc, CpuHandle(slot));
             };
+            nrdDiffuse.BindTextures([&](UINT i, ID3D12Resource* resource, DXGI_FORMAT fmt) {
+                makeTexUav(UavBase + 42 + i,resource,fmt);
+            });
             makeTexUav(UavBase + 0, targets.reflection, DXGI_FORMAT_R16G16B16A16_FLOAT);
             makeTexUav(UavBase + 1, reflectionGuide.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             // Resolve parity once for this descriptor page. Classify and

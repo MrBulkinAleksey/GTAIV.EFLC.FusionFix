@@ -1163,6 +1163,8 @@ public:
         if (fog && fog->get()) result |= F::Fog;
         if (reservoirs && reservoirs->get()) result |= F::Reservoirs | F::LocalShadows;
         if (RTDiffuseGIEnabled()) result |= F::DiffuseGI;
+        static auto nrdDiffuse = FusionFixSettings.GetRef("PREF_RT_NRD");
+        if ((result & F::DiffuseGI) && nrdDiffuse && nrdDiffuse->get()) result |= F::NrdDiffuse;
         if (pEmissive && pEmissive->get()) result |= RayTracingSceneProtocol::ReflectionFlags::Emissive;
         static auto pTiles = FusionFixSettings.GetRef("PREF_RT_TILES");
         if (pTiles && pTiles->get()) result |= RayTracingSceneProtocol::ReflectionFlags::Tiles;

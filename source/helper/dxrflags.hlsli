@@ -919,6 +919,7 @@ static DXR_SHARED const DXR_UINT HasSurfaceHistory = 524288u;
 static DXR_SHARED const DXR_UINT HasFlashResolve = 1u << 20;
 static DXR_SHARED const DXR_UINT QuarticLights = 1u << 21;
 static DXR_SHARED const DXR_UINT SeparateGlossyGi = 1u << 22;
+static DXR_SHARED const DXR_UINT DenoiseDiffuseGi = 1u << 23;
 
 // Guide Z is a positive hit distance, -1 for clear sky, or -2 for
 // transient glow over native sky. The latter never borrows lamp history.

@@ -325,6 +325,7 @@ jobs:
         call tools\EmbedPDB\EmbedPDB.exe bin\d3d9.dll
         copy /Y bin\GTAIV.EFLC.FusionFix.asi data\plugins\GTAIV.EFLC.FusionFix.asi
         copy /Y bin\GTAIV.EFLC.FusionFix.exe data\plugins\GTAIV.EFLC.FusionFix.exe
+        copy /Y bin\FusionFix.NRD.* data\plugins\ || exit /b 1
         copy /Y bin\d3d9.dll data\d3d9.dll
         call buildimg.bat
         call buildwtd.bat

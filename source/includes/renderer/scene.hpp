@@ -554,6 +554,7 @@ namespace RenderScene
         constexpr uint32_t Budget = 1u << 20;
         constexpr uint32_t Filter = 1u << 21;
         constexpr uint32_t Profile = 1u << 22;
+        constexpr uint32_t NrdDiffuse = 1u << 23; // transport only, consumed before helper flags are assigned
         constexpr uint32_t Reflections = 1u << 24;
         constexpr uint32_t ScreenAO = 1u << 25;
         constexpr uint32_t ScreenGI = 1u << 26;
