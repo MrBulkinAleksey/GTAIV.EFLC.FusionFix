@@ -341,24 +341,49 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
         }
         if ((flags & FlagEmissive) && (flags & FlagHasEmissive))
         {
-            float t, diffuseWeight;
-            const float4 emission = TraceLightingEmission(ray,solid ? hit.t : ray.TMax,t,false);
-            const bool needWeight = (disabledOptimizations & DisableSignWeights) || t >= 0.0;
-            float3 guided = SampleSign(pixel, origin, n, ray.Direction, state, diffuseWeight, needWeight);
-            if (t >= 0.0)
-            {
-                indirect *= emission.a;
-                glossy *= emission.a;
-                guided += emission.rgb * diffuseWeight;
-            }
-            // The same pane may already have contributed through either ray.
-            // Use the area estimate as a floor instead of summing it twice.
-            // The local pass writes both terms only for a matched pane.
-            // Never read stale radiance after a light moves or disappears.
             StorefrontEmission radiance = (StorefrontEmission)0;
             [branch] if (shop.covered) radiance = storefrontEmission[index];
-            const float3 direct = radiance.area + WindowLight(origin, n, state, shop.covered);
-            directEmission = max(guided, direct) - radiance.nativeFill;
+            if (passOptions.w & DenoiseDiffuseGi)
+            {
+                // Keep exact storefront area/native-fill subtraction in lightingDelta.
+                // Route non-negative sign and uncovered window emission into NRD so
+                // checkerboard skips its extra ray traces on half the cells.
+                directEmission = radiance.area - radiance.nativeFill;
+                if (!skippedDiffuse)
+                {
+                    float t, diffuseWeight;
+                    const float4 emission = TraceLightingEmission(ray,solid ? hit.t : ray.TMax,t,false);
+                    const bool needWeight = (disabledOptimizations & DisableSignWeights) || t >= 0.0;
+                    float3 guided = SampleSign(pixel, origin, n, ray.Direction, state, diffuseWeight, needWeight);
+                    if (t >= 0.0)
+                    {
+                        indirect *= emission.a;
+                        glossy *= emission.a;
+                        guided += emission.rgb * diffuseWeight;
+                    }
+                    const float3 direct = radiance.area + WindowLight(origin, n, state, shop.covered);
+                    indirect += max(max(guided, direct) - radiance.area, 0.0);
+                }
+            }
+            else
+            {
+                float t, diffuseWeight;
+                const float4 emission = TraceLightingEmission(ray,solid ? hit.t : ray.TMax,t,false);
+                const bool needWeight = (disabledOptimizations & DisableSignWeights) || t >= 0.0;
+                float3 guided = SampleSign(pixel, origin, n, ray.Direction, state, diffuseWeight, needWeight);
+                if (t >= 0.0)
+                {
+                    indirect *= emission.a;
+                    glossy *= emission.a;
+                    guided += emission.rgb * diffuseWeight;
+                }
+                // The same pane may already have contributed through either ray.
+                // Use the area estimate as a floor instead of summing it twice.
+                // The local pass writes both terms only for a matched pane.
+                // Never read stale radiance after a light moves or disappears.
+                const float3 direct = radiance.area + WindowLight(origin, n, state, shop.covered);
+                directEmission = max(guided, direct) - radiance.nativeFill;
+            }
         }
 #ifdef DEFERRED_DIFFUSE
         resample = StoresGiReservoirs(giMode) && solid && !screenHit;

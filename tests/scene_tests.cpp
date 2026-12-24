@@ -9653,6 +9653,11 @@ TEST(scene_selective_lighting_limits_plane_reuse_and_sampling_weights)
     CHECK(!SameReceiverPlane(0.98f,0.f,0.f));
     CHECK(!SameReceiverPlane(1.f,0.02f,0.f));
     CHECK(!SameReceiverPlane(1.f,0.f,0.09f));
+    CHECK(SameReceiverPlaneAt(0.95f,0.01f,0.04f,4.f));
+    CHECK(!SameReceiverPlaneAt(0.90f,0.f,0.f,4.f));
+    CHECK(!SameReceiverPlaneAt(1.f,0.02f,0.f,4.f));
+    CHECK(SameReceiverPlaneAt(0.95f,0.03f,0.36f,30.f));
+    CHECK(!SameReceiverPlaneAt(0.95f,0.06f,0.36f,30.f));
     CHECK(GuideSurvival(0.f,0.f) == 1.f);
     CHECK(GuideSurvival(0.1f,1.f) == 1.f);
     CHECK(GuideSurvival(0.f,1.f) == 0.25f);

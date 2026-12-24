@@ -282,7 +282,8 @@ uint ConfirmReceiver(uint request, float3 relative, float3 host, float distanceT
     if (!(dot(n,host) > 0.45)) return 0u;
     CountEvent(65);
     uint2 oct = uint2(round(saturate(PackOctNormal(n)*0.5+0.5)*2047.0));
-    if (witness && dot(face,n) > 0.999 && dot(face,host) > 0.992 && abs(surface.t-distanceToEye) < 0.012)
+    const float witnessSep = distanceToEye > 12.0 ? 0.012 + (distanceToEye - 12.0) * 0.0015 : 0.012;
+    if (witness && dot(face,n) > 0.995 && dot(face,host) > 0.94 && abs(surface.t-distanceToEye) < witnessSep)
         planar = (instanceMeta.Load(address + MetaBlockerInfo) & 1u) != 0u;
     [branch] if (capture)
     {
@@ -300,7 +301,7 @@ groupshared float3 patchPosition[16];
 groupshared uint patchNormal[16], patchMaterial[16];
 groupshared uint2 patchFinish[16];
 
-uint PatchReceiver(uint2 p, uint patchIndex, float3 relative, float3 host)
+uint PatchReceiver(uint2 p, uint patchIndex, float3 relative, float3 host, float distanceToEye)
 {
     uint witness = patchNormal[patchIndex];
     [branch] if (!witness) return 0u;
@@ -309,7 +310,7 @@ uint PatchReceiver(uint2 p, uint patchIndex, float3 relative, float3 host)
     if (material != patchMaterial[patchIndex] || (material & 7u) == 2u) return 0u;
     float3 delta = relative - patchPosition[patchIndex];
     float3 planeNormal = UnpackOctNormal(float2(witness & 2047u,(witness >> 11u) & 2047u)*(2.0/2047.0)-1.0);
-    if (!SameReceiverPlane(dot(planeNormal,host),abs(dot(planeNormal,delta)),dot(delta,delta))) return 0u;
+    if (!SameReceiverPlaneAt(dot(planeNormal,host),abs(dot(planeNormal,delta)),dot(delta,delta),distanceToEye)) return 0u;
     CountEvent(68);
     return LightSurface | (witness & 0x3fffffu);
 }
@@ -340,7 +341,7 @@ uint ResolveVisibility(uint2 p, uint2 nominal, bool inside, bool sharedMask, boo
             GroupMemoryBarrierWithGroupSync();
             if (pending)
             {
-                result = PatchReceiver(p,patchIndex,relative,host);
+                result = PatchReceiver(p,patchIndex,relative,host,distanceToEye);
                 if (capture && result) material = patchFinish[patchIndex];
             }
             trace = pending && !result;

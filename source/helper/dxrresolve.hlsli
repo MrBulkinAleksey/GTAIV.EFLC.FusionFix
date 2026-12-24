@@ -535,7 +535,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     lighting.diffuse = 1.0;
     [branch] if (surface)
         lighting = GatherLighting(id.xy,relativePos,n,depth,source.rgb,tiled,emitters,
-            historyOwner,gi && (activity >> 16u),tint);
+            historyOwner,!(passOptions.w & DenoiseDiffuseGi) && gi && (activity >> 16u),tint);
     const float4 correction = lighting.delta;
     const float4 occlusion = lighting.occlusion;
     const float diffuse = lighting.diffuse;

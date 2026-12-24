@@ -1888,6 +1888,14 @@ DXR_SHARED bool SameReceiverPlane(float alignment, float separation, float radiu
     return alignment > 0.992f && separation < 0.012f && radiusSquared < 0.0625f;
 }
 
+// Distance-scaled planar sharing for normal-mapped static roads and walls.
+DXR_SHARED bool SameReceiverPlaneAt(float alignment, float separation, float radiusSquared, float distanceToEye)
+{
+    const float maxSeparation = distanceToEye > 12.0f ? 0.012f + (distanceToEye - 12.0f) * 0.0015f : 0.012f;
+    const float maxRadius = distanceToEye > 6.0f ? 0.25f + (distanceToEye - 6.0f) * 0.025f : 0.25f;
+    return alignment > 0.94f && separation < maxSeparation && radiusSquared < maxRadius * maxRadius;
+}
+
 // One sampled attempt marks bit 0, any visible guide marks bit 1. Age
 // only on observed misses. Idle tiles recover instead of going stale.
 DXR_SHARED DXR_UINT GuideMissAge(DXR_UINT age, DXR_UINT observations)
