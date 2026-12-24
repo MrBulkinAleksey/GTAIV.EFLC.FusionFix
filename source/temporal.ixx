@@ -707,6 +707,8 @@ public:
         float centre[3], previous[3];
     };
     static inline BodyMotion playerBody{};
+    static inline BodyMotion playerPed{};
+    static inline void* PlayerPedEntity = nullptr;
     static inline std::atomic<bool> markPlayerVehicle = false;
     static inline uintptr_t BuildingPlayerCar = 0;
 
@@ -1100,6 +1102,7 @@ public:
         PartialMotion = false;
         TireStats.Begin();
         playerBody = {};
+        playerPed = {};
         const bool reset = bSceneReset.exchange(false);
         if (reset)
         {
@@ -1127,6 +1130,8 @@ public:
         // camera path. Still collect this frame as the next reference.
         bReprojectObjects = bCapturing && TemporalAA::CanReproject(ObjectCaptureFrame);
         bCapturingPlayerShadow = TemporalAA::bWantPlayerShadowCaptures.load(std::memory_order_relaxed);
+        PlayerPedEntity = (bCapturing && CPlayer::getLocalPlayerPed)
+            ? reinterpret_cast<void*>(CPlayer::getLocalPlayerPed()) : nullptr;
         PlayerShadowEntity = (bCapturingPlayerShadow && CPlayer::getLocalPlayerPed)
             ? reinterpret_cast<void*>(CPlayer::getLocalPlayerPed()) : nullptr;
         if (!PlayerShadowEntity)
@@ -1445,6 +1450,15 @@ public:
             GtaIV::ChassisOrigin(previous->World,prior,playerBody.previous);
             playerBody.primitives = primitiveCount;
             playerBody.skinned = skinned;
+        }
+        else if (PlayerPedEntity && scope.entity == PlayerPedEntity && !scope.vehicle &&
+            bReprojectObjects && previous && (skinned ? prior != nullptr : previous->Bones < 0) &&
+            (skinned != playerPed.skinned ? skinned : primitiveCount > playerPed.primitives))
+        {
+            GtaIV::ChassisOrigin(draw.World,skinned ? &BonesCurrent[draw.Bones] : nullptr,playerPed.centre);
+            GtaIV::ChassisOrigin(previous->World,prior,playerPed.previous);
+            playerPed.primitives = primitiveCount;
+            playerPed.skinned = skinned;
         }
         const bool poseMoved = prior && PoseComparison.NeedsReplay(draw.Bones, previous->Bones,
             bSkinnedMotionVectors && bVertexTextureSupported, PartialMotion, [&]
@@ -2644,15 +2658,17 @@ public:
         const auto mode = GetMode();
         if (mode != previousMode) frame.Reset = true;
         previousMode = mode;
-        if (frame.HudLess && !frame.Reset && ObjectCaptureFrame == SceneFrame && playerBody.primitives)
+        const BodyMotion* activeCaster = playerBody.primitives ? &playerBody : (playerPed.primitives ? &playerPed : nullptr);
+        if (frame.HudLess && !frame.Reset && ObjectCaptureFrame == SceneFrame && activeCaster)
         {
             const auto& previous = MotionCamera().ViewProjectionNoJitter;
             const auto& projection = CurrentCamera.ProjectionNoJitter;
             auto ray = CurrentCamera.InverseView * previous;
             RenderScene::PrepareCameraReprojection(ray.m,projection.m,1.0);
+            const float casterRadius = activeCaster == &playerBody ? 11.0f : 6.5f;
             frame.Caster = RenderScene::ProjectCaster(ray.m,CurrentCamera.ViewProjectionNoJitter.m,previous.m,
-                playerBody.centre,playerBody.previous,frame.Width,frame.Height,
-                std::abs(projection.m[1][1]) * 0.5 * frame.Height,11.0f);
+                activeCaster->centre,activeCaster->previous,frame.Width,frame.Height,
+                std::abs(projection.m[1][1]) * 0.5 * frame.Height,casterRadius);
         }
         if (wantRt)
         {
