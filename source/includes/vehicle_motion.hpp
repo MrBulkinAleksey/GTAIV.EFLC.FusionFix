@@ -261,8 +261,9 @@ namespace GtaIV
             const float s = Dot3(old[2],now[1]) - Dot3(old[1],now[2]);
             const float norm = std::sqrt(c*c+s*s);
             if (!(norm > 1e-6f) || c >= 0.98f*norm) return false;
-            // Leave slow tread motion intact. Fade out the twist by 45 degrees.
-            const float t = (std::min)(1.f,(0.98f-c/norm)/(0.98f-0.70710678f));
+            // Leave slow tread motion intact. Fade out the twist by 22 degrees
+            // so normal driving speeds keep a steady silhouette during FG.
+            const float t = (std::min)(1.f,(0.98f-c/norm)/(0.98f-0.92718385f));
             const float blend = t*t*(3.f-2.f*t);
             const float x = norm + blend*(c-norm), y = blend*s;
             const float inv = 1.f / std::sqrt(x*x+y*y);

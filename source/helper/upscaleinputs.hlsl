@@ -333,7 +333,7 @@ float2 CasterVelocity(int2 p, float2 now, float2 mv, float2 old, float3 camera,
     reason = 3u;
     const float opposite = CasterBrightness(f32tof16(side.x));
     // Reject flat neighbourhoods before doing a third history lookup.
-    if (abs(opposite-light) <= 0.0375) return mv;
+    if (abs(opposite-light) <= 0.025) return mv;
     float weight;
     [branch] if (reverse)
     {

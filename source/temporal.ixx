@@ -933,6 +933,7 @@ public:
         bool SingleBone = false;
         bool PlayerTire = false;
         bool SkinnedTire = false;
+        bool RigidRim = false;
         bool AdjustedTirePalette = false;
         int32_t Bones = -1;             // current bones, offset in the current bone pool
         int32_t PrevBones = -1;         // previous bones, offset in the previous bone pool
@@ -1030,6 +1031,7 @@ public:
         std::vector<Capture> draws;
         UINT streams;
         bool skinned, previousPose, wheels = false;
+        bool rigidRims = false;
         bool tirePalettes = false;
 
         CaptureBatch() : streams(0), skinned(false), previousPose(false) {}
@@ -1040,6 +1042,7 @@ public:
             streams = (std::max)(streams, capture.StreamCount);
             skinned |= capture.Skinned;
             wheels |= capture.Wheel >= 0;
+            rigidRims |= capture.RigidRim;
             tirePalettes |= capture.SkinnedTire && capture.PrevBones >= 0;
             previousPose |= capture.PrevBones >= 0;
         }
@@ -1049,7 +1052,7 @@ public:
             for (auto& capture : draws) capture.ReleaseBuffers();
             draws.clear();
             streams = 0;
-            skinned = previousPose = wheels = tirePalettes = false;
+            skinned = previousPose = wheels = rigidRims = tirePalettes = false;
         }
     };
     static inline CaptureBatch Captures;
@@ -1479,7 +1482,8 @@ public:
         capture.Skinned = skinned;
         capture.SingleBone = draw.Stream.singleBone;
         capture.PlayerTire = playerTire;
-        capture.SkinnedTire = skinnedTire;
+        capture.SkinnedTire = skinnedTire || (skinned && rim);
+        capture.RigidRim = !skinned && rim;
         capture.Bones = draw.Bones;
         std::memcpy(capture.World, draw.World, sizeof(capture.World));
 
@@ -1960,7 +1964,7 @@ public:
             FAILED(device->SetVertexShaderConstantF(12, viewProjections, 8)))
             return false;
 
-        const bool stabilizeTires = (Captures.wheels || Captures.tirePalettes) && FrameGeneration::UsesHudLess();
+        const bool stabilizeTires = (Captures.wheels || Captures.rigidRims || Captures.tirePalettes) && FrameGeneration::UsesHudLess();
         const bool previousReady = Captures.previousPose && bSkinnedMotionVectors && UploadPreviousBones(device, sampler, stabilizeTires);
         size_t drawn = 0;
         ReplayBindings boundGeometry;
@@ -2032,6 +2036,14 @@ public:
             float poses[48];
             std::memcpy(poses, capture.World, sizeof(capture.World));
             std::memcpy(poses + 16, capture.PrevWorld, sizeof(capture.PrevWorld));
+            if (stabilizeTires && capture.RigidRim)
+            {
+                GtaIV::WheelPose currentRim, previousRim;
+                std::memcpy(currentRim.data, capture.World, sizeof(capture.World));
+                std::memcpy(previousRim.data, capture.PrevWorld, sizeof(capture.PrevWorld));
+                if (previousRim.StabilizeSpin(currentRim))
+                    std::memcpy(poses + 16, previousRim.data, sizeof(capture.PrevWorld));
+            }
             for (int axis = 0; axis < 3; ++axis)
             {
                 poses[12 + axis] -= eye[axis];
@@ -2632,7 +2644,7 @@ public:
         const auto mode = GetMode();
         if (mode != previousMode) frame.Reset = true;
         previousMode = mode;
-        if (frame.HudLess && !frame.Reset && !PartialMotion && ObjectCaptureFrame == SceneFrame && playerBody.primitives)
+        if (frame.HudLess && !frame.Reset && ObjectCaptureFrame == SceneFrame && playerBody.primitives)
         {
             const auto& previous = MotionCamera().ViewProjectionNoJitter;
             const auto& projection = CurrentCamera.ProjectionNoJitter;
@@ -2640,7 +2652,7 @@ public:
             RenderScene::PrepareCameraReprojection(ray.m,projection.m,1.0);
             frame.Caster = RenderScene::ProjectCaster(ray.m,CurrentCamera.ViewProjectionNoJitter.m,previous.m,
                 playerBody.centre,playerBody.previous,frame.Width,frame.Height,
-                std::abs(projection.m[1][1]) * 0.5 * frame.Height,7.5f);
+                std::abs(projection.m[1][1]) * 0.5 * frame.Height,11.0f);
         }
         if (wantRt)
         {

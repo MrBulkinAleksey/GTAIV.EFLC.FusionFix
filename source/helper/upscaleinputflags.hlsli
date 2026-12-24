@@ -228,7 +228,7 @@ INPUT_SHARED float CasterBrightness(INPUT_UINT bits)
 INPUT_SHARED bool CasterReverseSweep(bool priorValid, float current, float prior, float tracked)
 {
     const float contrast = prior > current ? prior-current : current-prior;
-    return !priorValid || contrast-ShadowMismatch(current,tracked) <= 0.075f;
+    return !priorValid || contrast-ShadowMismatch(current,tracked) <= 0.045f;
 }
 
 // The same road point must change appreciably. The translated samples
@@ -241,8 +241,8 @@ INPUT_SHARED float CasterEdgeWeight(float current, float opposite, float prior, 
     const float a = ShadowMismatch(current,tracked);
     const float b = ShadowMismatch(prior,opposite);
     const float evidence = contrast - (a > b ? a : b);
-    if (!(evidence > 0.075f)) return 0.f;
-    return evidence >= 0.16f ? 1.f : (evidence-0.075f)/0.085f;
+    if (!(evidence > 0.045f)) return 0.f;
+    return evidence >= 0.11f ? 1.f : (evidence-0.045f)/0.065f;
 }
 
 // In the reverse direction it is the other receiver that must have
