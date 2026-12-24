@@ -2659,13 +2659,13 @@ public:
         if (mode != previousMode) frame.Reset = true;
         previousMode = mode;
         const BodyMotion* activeCaster = playerBody.primitives ? &playerBody : (playerPed.primitives ? &playerPed : nullptr);
-        if (frame.HudLess && !frame.Reset && ObjectCaptureFrame == SceneFrame && activeCaster)
+        if (frame.HudLess && !frame.Reset && !PartialMotion && ObjectCaptureFrame == SceneFrame && activeCaster)
         {
             const auto& previous = MotionCamera().ViewProjectionNoJitter;
             const auto& projection = CurrentCamera.ProjectionNoJitter;
             auto ray = CurrentCamera.InverseView * previous;
             RenderScene::PrepareCameraReprojection(ray.m,projection.m,1.0);
-            const float casterRadius = activeCaster == &playerBody ? 11.0f : 6.5f;
+            const float casterRadius = activeCaster == &playerBody ? 7.5f : 5.5f;
             frame.Caster = RenderScene::ProjectCaster(ray.m,CurrentCamera.ViewProjectionNoJitter.m,previous.m,
                 activeCaster->centre,activeCaster->previous,frame.Width,frame.Height,
                 std::abs(projection.m[1][1]) * 0.5 * frame.Height,casterRadius);
