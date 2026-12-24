@@ -540,12 +540,24 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const float4 occlusion = lighting.occlusion;
     const float diffuse = lighting.diffuse;
     const bool materials = (passOptions.w & HasReceiverMaterials) != 0u;
-    // Bound the shadow correction by the direct-light headroom above the ambient estimate.
-    float3 shadowable = source.rgb;
+    // Bound the shadow correction by the direct-light headroom above ambient
+    // light, emission and any DXR reflection already composited into sceneColor.
+    float3 reflectionFloor = 0.0;
+    if (flags & FlagReflections)
+    {
+        const float4 rtRefl = outputReflection[id.xy];
+        if (rtRefl.a > 0.0 && all(isfinite(rtRefl.rgb)))
+        {
+            const float4 spec = gbufferSpecular[pixel];
+            const float ndv = saturate(dot(n, -relativePos / max(reach, 0.01)));
+            reflectionFloor = max(0.0, rtRefl.rgb) * ReflectionShadowFloorWeight(spec.r, spec.g, ndv);
+        }
+    }
+    float3 shadowable = max(0.0, source.rgb - reflectionFloor);
     float3 ambientLoss = 0.0;
     if (materials)
     {
-        float3 reflected = max(0.0,source.rgb - lighting.emission);
+        float3 reflected = max(0.0, source.rgb - lighting.emission - reflectionFloor);
         float3 ambient = min(reflected,max(0.0,tint * ambientColor * (ambientScale*0.85*diffuse)));
         shadowable = reflected - ambient;
         float ao = occlusion.a;
@@ -554,7 +566,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         ambientLoss = ambient * ao;
     }
     else if ((flags & FlagHasDiffuse) && (flags & (FlagSunShadows | FlagLocalShadows)))
-        shadowable = max(0.0, source.rgb - tint * ambientColor * ambientScale * 0.85);
+        shadowable = max(0.0, shadowable - tint * ambientColor * ambientScale * 0.85);
     float3 flashShadow = 0.0;
     if (flashes)
         flashShadow = FlashShadow(relativePos, reach, n, tint, source.rgb, max(0.0, shadowable), flashes, flashCell);

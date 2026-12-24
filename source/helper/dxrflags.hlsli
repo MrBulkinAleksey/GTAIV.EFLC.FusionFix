@@ -937,6 +937,20 @@ DXR_SHARED DXR_UINT NrdIncidentX(DXR_UINT x, bool checkerboard)
     return checkerboard ? (x >> 1u) : x;
 }
 
+// Conservative share of a DXR reflection already composited into sceneColor
+// that direct surface shadows (sun, local, flash) must not darken.
+DXR_SHARED float ReflectionShadowFloorWeight(float specIntensity, float gloss, float ndv)
+{
+    const float spec = specIntensity < 0.0f ? 0.0f : (specIntensity > 1.0f ? 1.0f : specIntensity);
+    const float g = gloss < 0.0f ? 0.0f : (gloss > 1.0f ? 1.0f : gloss);
+    const float c = ndv < 0.0f ? 0.0f : (ndv > 1.0f ? 1.0f : ndv);
+    const float grazing = 1.0f - c;
+    const float g2 = grazing * grazing;
+    const float fresnel = g2 * g2 * grazing;
+    const float lobe = g > fresnel ? g : fresnel;
+    return spec * (0.20f + 0.80f * lobe);
+}
+
 // Guide Z is a positive hit distance, -1 for clear sky, or -2 for
 // transient glow over native sky. The latter never borrows lamp history.
 static DXR_SHARED const float SkyGlow = -2.f;

@@ -3361,6 +3361,10 @@ TEST(nrd_checkerboard_packs_one_active_diffuse_cell_per_horizontal_pair_and_comp
     CHECK(!NrdDiffuseActiveCell(1,0,0));
     CHECK(!NrdDiffuseActiveCell(0,1,0));
     CHECK(NrdDiffuseActiveCell(1,1,0));
+    // Matte surfaces keep full shadow headroom; glossy/grazing mirrors protect reflections.
+    CHECK(ReflectionShadowFloorWeight(0.0f,1.0f,0.0f) == 0.0f);
+    CHECK(ReflectionShadowFloorWeight(1.0f,0.8f,1.0f) > 0.8f);
+    CHECK(ReflectionShadowFloorWeight(0.8f,0.1f,0.0f) > ReflectionShadowFloorWeight(0.8f,0.1f,1.0f));
 }
 
 TEST(upscale_lighting_reprojects_depth_and_pixels_across_camera_and_clip_changes)
