@@ -55,6 +55,7 @@ export namespace RenderSkip
     bool bReflectionsHalfRate = true;
     bool bWaterReflectionWhenSeen = true;
     bool bFarCascadesHalfRate = true;
+    std::atomic<bool> bRtSunShadowsActive{ false };
     bool bMidCascadeHalfRate = false;
     bool bCascadesIntoAtlas = false;
     bool bTrace = false;
@@ -551,7 +552,7 @@ namespace RenderSkip
     // The main thread records the sun's constants in the draw list before
     // this pass. Editing the setter afterwards only moved the lamps. Compare
     // both actual projections, including changes in the window and depth.
-    bool ReuseCascade(int index, uint32_t frame, const float* cascadeCopy)
+    bool ReuseCascade(int index, uint32_t frame, const float* cascadeCopy, bool rtSunShadows)
     {
         auto& c = farCascades[index - 1];
         if (!cascadeCopy)
@@ -562,8 +563,13 @@ namespace RenderSkip
         }
         const auto current = RenderScene::ShadowProjection::Read(cascadeCopy, index);
         const uint32_t divisor = pendingIntoAtlas[index] ? DivisorFor(index) : 1;
-        const bool turn = (frame & 1) == (index == 3 ? 1u : 0u);
-        if (turn && c.drawn && c.drawn + 1 == frame && c.side == cascadeSide && c.divisor == divisor)
+        // When RT sun shadows are active, far cascades (2, 3) can reuse up to
+        // 3 frames while projections fit, staggering their refresh across 4 frames.
+        const uint32_t maxAge = rtSunShadows && index >= 2 ? 3u : 1u;
+        const bool turn = rtSunShadows && index >= 2
+            ? ((frame & 3u) != (index == 3 ? 2u : 0u))
+            : ((frame & 1u) == (index == 3 ? 1u : 0u));
+        if (turn && c.drawn && frame > c.drawn && (frame - c.drawn) <= maxAge && c.side == cascadeSide && c.divisor == divisor)
         {
             // The depth origin belongs to this render copy, even if the main camera has advanced.
             float texels, metres;
@@ -608,11 +614,12 @@ namespace RenderSkip
         if (index >= 4) return Drop::Nothing;
         lastCascade = int(index);
         const float* cascadeCopy = pRenderIndex && renderCopies ? reinterpret_cast<const float*>(renderCopies + *pRenderIndex * 0x270) : nullptr;
-        const bool enabled = index == 1 ? bMidCascadeHalfRate : index >= 2 && bFarCascadesHalfRate;
+        const bool rtSun = bRtSunShadowsActive.load(std::memory_order_relaxed);
+        const bool enabled = index == 1 ? (bMidCascadeHalfRate || rtSun) : index >= 2 && (bFarCascadesHalfRate || rtSun);
         if (frame && enabled)
         {
             auto& c = farCascades[index - 1];
-            bAtlasLeftOut = skippedInPass[index] = ReuseCascade(lastCascade, frame, cascadeCopy);
+            bAtlasLeftOut = skippedInPass[index] = ReuseCascade(lastCascade, frame, cascadeCopy, rtSun);
             if (bAtlasLeftOut) ++c.skipped;
             else ++c.kept;
         }

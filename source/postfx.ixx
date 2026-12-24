@@ -649,6 +649,9 @@ private:
                     PostFxResources.nRTReflectionFrame = frame;
                 PostFxResources.nRTGlassReflectionFrame = evaluated && Upscaler::HasGlassReflectionCopy() ? frame : 0;
                 PostFxResources.nRTEvaluationFrame = evaluated ? frame : 0;
+                RenderSkip::bRtSunShadowsActive.store(
+                    evaluated && (PostFxResources.RTFeatureFlags() & RayTracingSceneProtocol::ReflectionFlags::SunShadows) != 0,
+                    std::memory_order_relaxed);
             };
         TemporalAA::OnGBufferBeforeMotion = [](IDirect3DDevice9* device)
         {

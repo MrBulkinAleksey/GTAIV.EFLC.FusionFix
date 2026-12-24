@@ -1439,9 +1439,11 @@ namespace DxrReflections
                 dispatch(psoTemporal.Get());
                 mark(4, reflections);
 
-                // Lighting also reads reflection guides. With glass the glass
-                // dispatch supplies the global barrier before lighting.
-                dispatch(psoFilter.Get(), lighting && !traceGlass ? nullptr : output);
+                // Lighting also reads reflection guides. Emit targeted UAV barriers
+                // rather than a global flush so independent passes can overlap.
+                dispatch(psoFilter.Get(), output);
+                if (reflections && lighting)
+                    UavBarriers(cmd, { reflectionGuide.Get(), reflectionMotion.Get(), radianceCache.Get(), lightGrid.Get() });
                 if (tiled && !tiledWater) BufferUse(cmd, dispatchArgs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, true);
                 mark(5, reflections);
 
@@ -1449,7 +1451,7 @@ namespace DxrReflections
                 {
                     cmd->SetPipelineState(psoGlass.Get());
                     cmd->Dispatch(((std::max)(width / 2, 1u) + 7) / 8, ((std::max)(height / 2, 1u) + 7) / 8, 1);
-                    UavBarrier(cmd, nullptr);
+                    UavBarriers(cmd, { targets.glass, glassHitDistance.Get(), radianceCache.Get(), lightGrid.Get() });
                 }
                 mark(6, traceGlass);
                 if (lighting)
@@ -1472,25 +1474,31 @@ namespace DxrReflections
                     {
                         cmd->SetPipelineState(psoDiffuseHits.Get());
                         cmd->Dispatch((width + 31) / 32, (height + 15) / 16, 1);
-                        UavBarrier(cmd, giReservoirs.Get());
-                        if (!(cb.qualityFlags & DisablePreparedReceivers)) UavBarrier(cmd, receivers.Get());
+                        UavBarriers(cmd, { giReservoirs.Get(),
+                            !(cb.qualityFlags & DisablePreparedReceivers) ? receivers.Get() : nullptr });
                     }
                     mark(9, diffuseGi);
                     // The local pass consumes the sun sampler state and preserves
                     // the sun bits in the shared blocker word. The last pass reads
                     // both results before updating the temporal history.
-                    const auto dispatchSurface = [&](ID3D12PipelineState* pipeline)
+                    const auto dispatchSurface = [&](ID3D12PipelineState* pipeline,
+                        std::initializer_list<ID3D12Resource*> outputs)
                     {
                         cmd->SetPipelineState(pipeline);
                         cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
-                        UavBarrier(cmd, nullptr);
+                        UavBarriers(cmd, outputs);
                     };
-                    if (shadowPasses & SunShadowPass) dispatchSurface(psoSunShadows.Get());
+                    if (shadowPasses & SunShadowPass)
+                        dispatchSurface(psoSunShadows.Get(), { sunLighting.Get(), blockers.Get(), lightGrid.Get() });
                     mark(10, (shadowPasses & SunShadowPass) != 0);
-                    if (shadowPasses & LocalShadowPass) dispatchSurface(psoLocalShadows.Get());
+                    if (shadowPasses & LocalShadowPass)
+                        dispatchSurface(psoLocalShadows.Get(),
+                            { localLighting.Get(), storefrontEmission.Get(), blockers.Get(), lightGrid.Get(), reservoirs.Get() });
                     mark(11, (shadowPasses & LocalShadowPass) != 0);
                     blockersValid = changes.blockerCount != 0;
-                    if (shadeSurface) dispatchSurface(surfacePipeline);
+                    if (shadeSurface)
+                        dispatchSurface(surfacePipeline,
+                            { lightingDelta.Get(), lightingSurface.Get(), fastLighting.Get(), reservoirs.Get(), giReservoirs.Get() });
                     mark(12, shadeSurface);
                     if (denoiseGi)
                     {
@@ -1507,7 +1515,7 @@ namespace DxrReflections
                             BufferUse(cmd, dispatchArgs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, true);
                         }
                         else cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
-                        UavBarrier(cmd, nullptr);
+                        UavBarriers(cmd, { waterDelta.Get(), waterNormals.Get() });
                     }
                     mark(13, traceWater);
                     if (overlap) joinAsync();
@@ -1929,6 +1937,20 @@ namespace DxrReflections
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
             b.UAV.pResource = resource;
             cmd->ResourceBarrier(1, &b);
+        }
+
+        static void UavBarriers(ID3D12GraphicsCommandList* cmd, std::initializer_list<ID3D12Resource*> resources)
+        {
+            D3D12_RESOURCE_BARRIER list[8]{};
+            UINT count = 0;
+            for (ID3D12Resource* resource : resources)
+            {
+                if (!resource || count >= 8) continue;
+                list[count].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                list[count].UAV.pResource = resource;
+                ++count;
+            }
+            if (count) cmd->ResourceBarrier(count, list);
         }
 
         ComPtr<ID3D12Resource> CreateUavTexture(UINT w, UINT h, DXGI_FORMAT fmt, UINT16 depth = 1)

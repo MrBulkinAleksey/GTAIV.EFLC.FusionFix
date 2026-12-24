@@ -832,46 +832,55 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         if (rayClouds && EnsureRayCloudMap(pDevice) && R.nRayCloudFrame != FrameHistory::Frame())
         {
             const bool tile = R.nRayCloudFrame && FrameHistory::CanReproject(R.nRayCloudFrame);
-            update = GtaIV::RayCloudUpdate::Plan(R.rayCloudSize, R.RayCloudTileSize(), FrameHistory::Frame(),
-                tile, clouds.width, clouds.height);
-            const float extent = float(update.extent);
-            auto drawHemisphere = [&]
+            // Clouds drift slowly; once the hemisphere is seeded, refresh tiles
+            // on alternating frames while keeping the hemisphere frame valid.
+            if (tile && R.rayCloudFullUpdates > 0 && (FrameHistory::Frame() & 1u))
             {
-                if (!update.width || !update.height) return false;
-                ProfilerScope timedRay(pDevice, kProfCloudsDXR);
-                if (!R.fineReflections)
-                    return drawPass(handles.techRayClouds, R.RayCloudSurf, extent, extent, false, -1);
+                R.nRayCloudFrame = FrameHistory::Frame();
+            }
+            else
+            {
+                update = GtaIV::RayCloudUpdate::Plan(R.rayCloudSize, R.RayCloudTileSize(),
+                    tile ? R.rayCloudTileUpdates : FrameHistory::Frame(), tile, clouds.width, clouds.height);
+                const float extent = float(update.extent);
+                auto drawHemisphere = [&]
+                {
+                    if (!update.width || !update.height) return false;
+                    ProfilerScope timedRay(pDevice, kProfCloudsDXR);
+                    if (!R.fineReflections)
+                        return drawPass(handles.techRayClouds, R.RayCloudSurf, extent, extent, false, -1);
 
-                // Scene history lives in previousClouds. The scene march below
-                // overwrites both scratch targets before reading them again.
-                rayU = update.MapAxis(update.x, update.width, R.rayCloudSize);
-                rayV = update.MapAxis(update.y, update.height, R.rayCloudSize);
-                const D3DXVECTOR4 rect(rayU.origin, rayV.origin, rayU.span, rayV.span);
-                const D3DXVECTOR4 scratch(update.width / halfWidth, update.height / halfHeight,
-                    0.5f / halfWidth, 0.5f / halfHeight);
-                if (FAILED(effect->SetVector(handles.vec4RayRect, &rect)) ||
-                    FAILED(effect->SetVector(handles.vec4RaySums, &scratch)))
-                    return false;
-                const bool marched = drawPass(handles.techRayCloudMarch, sums.surface, float(update.width), float(update.height),
-                    false, -1);
-                if (FAILED(real->SetRenderTarget(1, nullptr)) || !marched) return false;
-                auto filter = [&](D3DTEXTUREFILTERTYPE mode) {
-                    return !update.Upscale() || (SetDataSamplerStates(pDevice, 8, mode) &&
-                        SetDataSamplerStates(pDevice, 9, mode));
+                    // Scene history lives in previousClouds. The scene march below
+                    // overwrites both scratch targets before reading them again.
+                    rayU = update.MapAxis(update.x, update.width, R.rayCloudSize);
+                    rayV = update.MapAxis(update.y, update.height, R.rayCloudSize);
+                    const D3DXVECTOR4 rect(rayU.origin, rayV.origin, rayU.span, rayV.span);
+                    const D3DXVECTOR4 scratch(update.width / halfWidth, update.height / halfHeight,
+                        0.5f / halfWidth, 0.5f / halfHeight);
+                    if (FAILED(effect->SetVector(handles.vec4RayRect, &rect)) ||
+                        FAILED(effect->SetVector(handles.vec4RaySums, &scratch)))
+                        return false;
+                    const bool marched = drawPass(handles.techRayCloudMarch, sums.surface, float(update.width), float(update.height),
+                        false, -1);
+                    if (FAILED(real->SetRenderTarget(1, nullptr)) || !marched) return false;
+                    auto filter = [&](D3DTEXTUREFILTERTYPE mode) {
+                        return !update.Upscale() || (SetDataSamplerStates(pDevice, 8, mode) &&
+                            SetDataSamplerStates(pDevice, 9, mode));
+                    };
+                    const bool drawn = filter(D3DTEXF_LINEAR) &&
+                        drawPass(handles.techRayCloudLight, R.RayCloudSurf, extent, extent, false, -1);
+                    const bool unbound = SetTextureBoth(pDevice, 8, nullptr) && SetTextureBoth(pDevice, 9, nullptr);
+                    return filter(D3DTEXF_POINT) && unbound && drawn;
                 };
-                const bool drawn = filter(D3DTEXF_LINEAR) &&
-                    drawPass(handles.techRayCloudLight, R.RayCloudSurf, extent, extent, false, -1);
-                const bool unbound = SetTextureBoth(pDevice, 8, nullptr) && SetTextureBoth(pDevice, 9, nullptr);
-                return filter(D3DTEXF_POINT) && unbound && drawn;
-            };
-            R.nRayCloudFrame = drawHemisphere() ? FrameHistory::Frame() : 0;
-            if (R.nRayCloudFrame)
-            {
-                R.rayCloudEye[0] = worldX.w;
-                R.rayCloudEye[1] = worldY.w;
-                R.rayCloudEye[2] = worldZ.w;
-                if (tile) ++R.rayCloudTileUpdates;
-                else ++R.rayCloudFullUpdates;
+                R.nRayCloudFrame = drawHemisphere() ? FrameHistory::Frame() : 0;
+                if (R.nRayCloudFrame)
+                {
+                    R.rayCloudEye[0] = worldX.w;
+                    R.rayCloudEye[1] = worldY.w;
+                    R.rayCloudEye[2] = worldZ.w;
+                    if (tile) ++R.rayCloudTileUpdates;
+                    else ++R.rayCloudFullUpdates;
+                }
             }
         }
         // The march into its two targets, then its light into the half size clouds.
