@@ -1280,7 +1280,7 @@ namespace
                 prepare.renderSize = { frame.renderWidth, frame.renderHeight };
                 prepare.jitter = { frame.jitterX, frame.jitterY };
                 prepare.motionVectorScale = { frame.motionScaleX, frame.motionScaleY };
-                const auto timing = RenderScene::DX12::ResolveTemporalTiming(frame.frameTimeMs, frame.reset);
+                const auto timing = RenderScene::ResolveTemporalTiming(frame.frameTimeMs, frame.reset);
                 prepare.frameTimeDelta = timing.milliseconds;
                 prepare.cameraNear = frame.cameraNear;
                 prepare.cameraFar = frame.cameraFar;
@@ -1350,7 +1350,7 @@ namespace
                 gen.transferFunction = generationHdr ?
                     FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
                 gen.minMaxLuminance[0] = 0.0f;
-                gen.minMaxLuminance[1] = RenderScene::DX12::GenerationPeakNits(generationHdr, maxLuminance);
+                gen.minMaxLuminance[1] = RenderScene::GenerationPeakNits(generationHdr, maxLuminance);
                 gen.reset = reset ? 1u : 0u;
                 const auto result = ownInterpolation.Generate(cmd, gen);
                 LastGenerationHadFrame = (result == OwnFiOk);
