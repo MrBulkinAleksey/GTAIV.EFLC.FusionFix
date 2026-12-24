@@ -180,10 +180,12 @@ void ClearNrdDiffuse(uint2 cell)
     nrdDepth[cell] = 65504.0;
     nrdNormal[cell] = float4(0.5,0.5,1.0,0.0);
     nrdVelocity[cell] = 0.0;
-    nrdIncident[cell] = 0.0;
+    const bool checkerboard = (passOptions.w & NrdCheckerboard) != 0u;
+    if (!checkerboard || NrdDiffuseActiveCell(cell.x, cell.y, frame))
+        nrdIncident[uint2(NrdIncidentX(cell.x, checkerboard), cell.y)] = 0.0;
 }
 
-void StoreNrdDiffuse(uint2 cell, LightingReceiver r, float3 rgb, float distanceToHit)
+void StoreNrdDiffuse(uint2 cell, LightingReceiver r, float3 rgb, float distanceToHit, bool writeIncident)
 {
     float2 velocity;
     if (!ReadReceiverVelocity(r.pixel,velocity))
@@ -199,11 +201,13 @@ void StoreNrdDiffuse(uint2 cell, LightingReceiver r, float3 rgb, float distanceT
     float2 encoded = 0.5 + 0.5 * float2(xy.x + xy.y,xy.y - xy.x);
     nrdNormal[cell] = float4(encoded,step(0.0,r.n.z),0.0);
     nrdVelocity[cell] = float4(clamp(velocity,-1.0,1.0),0.0,0.0);
+    if (!writeIncident) return;
     // REBLUR_DIFFUSE accepts demodulated YCoCg and normalized hit distance.
     // Default A=3, B=0.1, diffuse roughness=1. A miss has full distance.
     float y = dot(rgb,float3(0.25,0.5,0.25));
     float d = saturate(distanceToHit / (3.0 + 0.1 * z));
-    nrdIncident[cell] = float4(y,(rgb.r-rgb.b)*0.5,rgb.g-y,d);
+    const bool checkerboard = (passOptions.w & NrdCheckerboard) != 0u;
+    nrdIncident[uint2(NrdIncidentX(cell.x, checkerboard), cell.y)] = float4(y,(rgb.r-rgb.b)*0.5,rgb.g-y,d);
 }
 
 bool WriteLightingSample(uint3 id, LightingReceiver r)
@@ -249,6 +253,11 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
     const float contactFade = ao && !(qualityFlags & DisableContactGI) ?
         1.0 - smoothstep(12.0,18.0,distanceToEye) : 0.0;
     const float visibility = ao && (flags & FlagScreenAO) ? saturate(gbufferSpecular[pixel].b) : 1.0;
+#ifdef DEFERRED_DIFFUSE
+    const bool skippedDiffuse = tag == CheckerboardDiffuseTag;
+#else
+    const bool skippedDiffuse = false;
+#endif
     [branch] if (NeedsDiffuseRay(DiffuseRayReach(),visibility,contactFade))
     {
 #ifdef DEFERRED_DIFFUSE
@@ -257,69 +266,79 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
         else
 #endif
             ray = DiffuseRay(id.xy,origin,n);
-        CountEvent(4);
-        bool solid = true;
+        bool solid = false;
+        bool screenHit = false;
         ScreenHit screen = (ScreenHit)0;
+        if (!skippedDiffuse)
+        {
+            CountEvent(4);
+            solid = true;
 #ifdef DEFERRED_DIFFUSE
-        bool screenHit = tag == ScreenDiffuseTag;
-        if (screenHit) screen = LoadScreenDiffuse(id.xy * uint2(4,2));
-        else solid = ShadeDiffuseHit(id.xy, tag, ray, budgetPressure > 0.0 || (flags & FlagAdaptive), hit);
+            screenHit = tag == ScreenDiffuseTag;
+            if (screenHit) screen = LoadScreenDiffuse(id.xy * uint2(4,2));
+            else solid = ShadeDiffuseHit(id.xy, tag, ray, budgetPressure > 0.0 || (flags & FlagAdaptive), hit);
 #else
-        bool screenHit = ScreenDiffuse(r.relativeOrigin,ray.Direction,ray.TMax,screen);
-        if (!screenHit) solid = TraceDistance(ray, hit.t);
+            screenHit = ScreenDiffuse(r.relativeOrigin,ray.Direction,ray.TMax,screen);
+            if (!screenHit) solid = TraceDistance(ray, hit.t);
 #endif
-        if (screenHit) hit.t = screen.travel;
-        const float hitFacing = screenHit ? screen.facing : saturate(-dot(ray.Direction,hit.worldNormal));
-        if (ao)
-        {
-            float obscured = solid ? AmbientRayLoss * saturate(1.0 - hit.t / AmbientRayReach) : 0.0;
-            if (solid && hit.t < 0.45 && contactFade > 0.0)
+            if (screenHit) hit.t = screen.travel;
+            const float hitFacing = screenHit ? screen.facing : saturate(-dot(ray.Direction,hit.worldNormal));
+            if (ao)
             {
-                // Short rays closing against the receiver have stronger
-                // contact. Keep grazing rays and native AO from doubling it.
-                float facing = (flags & FlagDiffuseGI) ? hitFacing : 1.0;
-                float close = (1.0-smoothstep(0.06,0.45,hit.t)) * contactFade;
-                obscured += AmbientContactLoss * facing * close * saturate(dot(n,ray.Direction));
+                float obscured = solid ? AmbientRayLoss * saturate(1.0 - hit.t / AmbientRayReach) : 0.0;
+                if (solid && hit.t < 0.45 && contactFade > 0.0)
+                {
+                    // Short rays closing against the receiver have stronger
+                    // contact. Keep grazing rays and native AO from doubling it.
+                    float facing = (flags & FlagDiffuseGI) ? hitFacing : 1.0;
+                    float close = (1.0-smoothstep(0.06,0.45,hit.t)) * contactFade;
+                    obscured += AmbientContactLoss * facing * close * saturate(dot(n,ray.Direction));
+                }
+                float contact = ContactHorizon(pixel,relativePos,n,distanceToEye,contactFade,obscured);
+                occlusion.a = ResidualOcclusion(obscured,contact,visibility);
             }
-            float contact = ContactHorizon(pixel,relativePos,n,distanceToEye,contactFade,obscured);
-            occlusion.a = ResidualOcclusion(obscured,contact,visibility);
-        }
 #ifdef DEFERRED_DIFFUSE
-        if (solid && (flags & FlagDiffuseGI))
-        {
-            bounceDistance = hit.t;
-            const float3 at = origin + ray.Direction * hit.t;
-            float confidence = 1.0;
-            float3 bounce;
-            if (screenHit)
+            if (solid && (flags & FlagDiffuseGI))
             {
-                bounce = secondaryColor[screen.pixel].rgb;
-                bounce = all(isfinite(bounce)) ? max(bounce,0.0) : 0.0;
+                bounceDistance = hit.t;
+                const float3 at = origin + ray.Direction * hit.t;
+                float confidence = 1.0;
+                float3 bounce;
+                if (screenHit)
+                {
+                    bounce = secondaryColor[screen.pixel].rgb;
+                    bounce = all(isfinite(bounce)) ? max(bounce,0.0) : 0.0;
+                }
+                else bounce = ShadeHit(hit, at, eye, -ray.Direction, 0.08, false, confidence);
+                // Apply the host share after limiting the full bounce. Scaling a
+                // bright hit first can leave both estimates at the same ceiling.
+                float residual = 1.0;
+                if (flags & FlagScreenGI)
+                {
+                    const float range = saturate(hit.t / max(0.1, screenGIRayLength));
+                    const float coverage = 1.0 - smoothstep(0.75 * screenGIRange, screenGIRange, dot(worldToClip[3].xyz, relativePos));
+                    residual = GiResidual(range,coverage,saturate(gridOrigin.w),confidence);
+                }
+                float attenuation = GiBounceGain / (1.0 + 0.08 * hit.t * hit.t);
+                // Short diffuse connections preserve local colour at seams.
+                if (!(qualityFlags & DisableGlossyTransfer) && hit.t < 1.2 && !hit.foliage)
+                {
+                    float contact = (1.0-smoothstep(0.12,1.2,hit.t))*hitFacing;
+                    attenuation *= 1.0 + 0.22*contact;
+                }
+                const float gain = GiRadianceGain(bounce,attenuation,GiFreshLimit(attenuation));
+                indirect = bounce * (gain * residual);
+                // The glossy path subtracts light already present at the hit.
+                // Keep the original incident colour for that comparison.
+                if (!screenHit) glossy = GlossyTransfer(hit,at,ray.Direction,hitFacing,bounce)*attenuation;
             }
-            else bounce = ShadeHit(hit, at, eye, -ray.Direction, 0.08, false, confidence);
-            // Apply the host share after limiting the full bounce. Scaling a
-            // bright hit first can leave both estimates at the same ceiling.
-            float residual = 1.0;
-            if (flags & FlagScreenGI)
-            {
-                const float range = saturate(hit.t / max(0.1, screenGIRayLength));
-                const float coverage = 1.0 - smoothstep(0.75 * screenGIRange, screenGIRange, dot(worldToClip[3].xyz, relativePos));
-                residual = GiResidual(range,coverage,saturate(gridOrigin.w),confidence);
-            }
-            float attenuation = GiBounceGain / (1.0 + 0.08 * hit.t * hit.t);
-            // Short diffuse connections preserve local colour at seams.
-            if (!(qualityFlags & DisableGlossyTransfer) && hit.t < 1.2 && !hit.foliage)
-            {
-                float contact = (1.0-smoothstep(0.12,1.2,hit.t))*hitFacing;
-                attenuation *= 1.0 + 0.22*contact;
-            }
-            const float gain = GiRadianceGain(bounce,attenuation,GiFreshLimit(attenuation));
-            indirect = bounce * (gain * residual);
-            // The glossy path subtracts light already present at the hit.
-            // Keep the original incident colour for that comparison.
-            if (!screenHit) glossy = GlossyTransfer(hit,at,ray.Direction,hitFacing,bounce)*attenuation;
-        }
 #endif
+        }
+        else if (ao)
+        {
+            float contact = ContactHorizon(pixel,relativePos,n,distanceToEye,contactFade,0.0);
+            occlusion.a = ResidualOcclusion(0.0,contact,visibility);
+        }
         if ((flags & FlagEmissive) && (flags & FlagHasEmissive))
         {
             float t, diffuseWeight;
@@ -354,7 +373,9 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
     [branch] if (passOptions.w & DenoiseDiffuseGi)
     {
         if (!all(isfinite(indirect)) || !isfinite(bounceDistance)) return false;
-        StoreNrdDiffuse(id.xy,r,max(indirect,0.0)*fade,bounceDistance);
+        const bool checkerboard = (passOptions.w & NrdCheckerboard) != 0u;
+        StoreNrdDiffuse(id.xy,r,max(indirect,0.0)*fade,bounceDistance,
+            !checkerboard || NrdDiffuseActiveCell(id.x,id.y,frame));
         indirect = 0.0;
     }
 #endif

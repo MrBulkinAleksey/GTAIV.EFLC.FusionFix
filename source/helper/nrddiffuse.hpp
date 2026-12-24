@@ -53,6 +53,7 @@ namespace RenderScene::DX12
             nrd::Instance* instance = nullptr;
             decltype(&nrd::DestroyInstance) destroy = nullptr;
             decltype(&nrd::SetCommonSettings) settings = nullptr;
+            decltype(&nrd::SetDenoiserSettings) denoiserSettings = nullptr;
             decltype(&nrd::GetComputeDispatches) dispatches = nullptr;
             const nrd::InstanceDesc* desc = nullptr;
             Ptr<ID3D12RootSignature> root;
@@ -72,6 +73,7 @@ namespace RenderScene::DX12
             std::vector<Ptr<ID3D12PipelineState>> pipelines;
             const nrd::DispatchDesc* jobs = nullptr;
             uint32_t count = 0;
+            bool lastCheckerboard = false;
             NrdCamera previous{};
 
             ~Runtime()
@@ -100,6 +102,7 @@ namespace RenderScene::DX12
                     lib->roughnessEncoding == nrd::RoughnessEncoding::LINEAR,"incompatible NRD runtime");
                 destroy = Symbol<decltype(destroy)>("DestroyInstance");
                 settings = Symbol<decltype(settings)>("SetCommonSettings");
+                denoiserSettings = Symbol<decltype(denoiserSettings)>("SetDenoiserSettings");
                 dispatches = Symbol<decltype(dispatches)>("GetComputeDispatches");
                 const nrd::DenoiserDesc denoiser{Id,nrd::Denoiser::REBLUR_DIFFUSE};
                 const nrd::InstanceCreationDesc create{{},&denoiser,1};
@@ -201,10 +204,12 @@ namespace RenderScene::DX12
                 return index < textures.size() ? &textures[index] : nullptr;
             }
 
-            void Prepare(ID3D12Device* device, UINT slot, const FrameData& frame, UINT w, UINT h, bool reset)
+            void Prepare(ID3D12Device* device, UINT slot, const FrameData& frame, UINT w, UINT h, bool reset,
+                bool checkerboard)
             {
                 NrdCamera camera;
                 Require(camera.Read(frame,w,h),"invalid camera");
+                if (checkerboard != lastCheckerboard) reset = true;
                 if (reset) previous = camera;
                 nrd::CommonSettings common{};
                 common.frameIndex = frame.FrameIndex;
@@ -223,9 +228,13 @@ namespace RenderScene::DX12
                     common.cameraJitter[i] = camera.jitter[i];
                     common.cameraJitterPrev[i] = previous.jitter[i];
                 }
+                nrd::ReblurSettings reblur{};
+                reblur.checkerboardMode = checkerboard ? nrd::CheckerboardMode::BLACK : nrd::CheckerboardMode::OFF;
                 Require(settings(*instance,common) == nrd::Result::SUCCESS &&
+                    denoiserSettings(*instance,Id,&reblur) == nrd::Result::SUCCESS &&
                     dispatches(*instance,&Id,1,jobs,count) == nrd::Result::SUCCESS && count &&
                     count <= desc->descriptorPoolDesc.setsMaxNum,"invalid REBLUR dispatch plan");
+                lastCheckerboard = checkerboard;
                 previous = camera;
                 for (UINT i = 0; i < count; ++i)
                 {
@@ -335,7 +344,7 @@ namespace RenderScene::DX12
         }
 
         template<class Create>
-        bool Prepare(bool enabled, ID3D12Device* device, UINT slot, const FrameData& frame,
+        bool Prepare(bool enabled, bool checkerboard, ID3D12Device* device, UINT slot, const FrameData& frame,
             UINT w, UINT h, UINT capacityW, UINT capacityH, bool reset, Create create, Log log)
         {
             // This descriptor slice has passed its fence. Other slices
@@ -351,8 +360,10 @@ namespace RenderScene::DX12
                         next->Init(device,capacityW,capacityH,create,log);
                         runtime = std::move(next);
                     }
-                    runtime->Prepare(device,slot,frame,w,h,reset || !active);
-                    if (!active) log("DXR NRD REBLUR_DIFFUSE enabled");
+                    const bool changedMode = active && runtime->lastCheckerboard != checkerboard;
+                    runtime->Prepare(device,slot,frame,w,h,reset || !active,checkerboard);
+                    if (!active) log("DXR NRD REBLUR_DIFFUSE enabled (checkerboard %u)",unsigned(checkerboard));
+                    else if (changedMode) log("DXR NRD REBLUR_DIFFUSE checkerboard %u",unsigned(checkerboard));
                     inFlight[slot] = active = true;
                     return true;
                 }

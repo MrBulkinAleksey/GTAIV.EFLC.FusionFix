@@ -3334,6 +3334,35 @@ TEST(nrd_camera_keeps_unjittered_world_projection_and_half_resolution_sample_cen
     }
 }
 
+TEST(nrd_checkerboard_packs_one_active_diffuse_cell_per_horizontal_pair_and_compacts_skipped_lanes)
+{
+    using namespace DxrReflections;
+    CHECK(CheckerboardDiffuseTag < (1u << GiCountShift));
+    CHECK(!InactiveDiffuseHit(CheckerboardDiffuseTag));
+    CHECK(DiffuseShadeBin(CheckerboardDiffuseTag) == 0u);
+    CHECK(!StoresGiReservoirs(RasterGiHitsOnly));
+    for (unsigned frame = 0; frame < 4; ++frame)
+        for (unsigned y = 0; y < 4; ++y)
+            for (unsigned pair = 0; pair < 5; ++pair)
+            {
+                const unsigned left = pair * 2u;
+                const unsigned right = left + 1u;
+                const bool leftActive = NrdDiffuseActiveCell(left,y,frame);
+                const bool rightActive = NrdDiffuseActiveCell(right,y,frame);
+                CHECK(leftActive != rightActive);
+                CHECK(NrdDiffuseActiveCell(left,y,frame) != NrdDiffuseActiveCell(left,y,frame + 1u));
+                CHECK(NrdIncidentX(left,true) == pair);
+                CHECK(NrdIncidentX(right,true) == pair);
+                CHECK(NrdIncidentX(left,false) == left);
+                CHECK(NrdIncidentX(right,false) == right);
+            }
+    // Even frame matches NRD CheckerboardMode::BLACK (B W / W B).
+    CHECK(NrdDiffuseActiveCell(0,0,0));
+    CHECK(!NrdDiffuseActiveCell(1,0,0));
+    CHECK(!NrdDiffuseActiveCell(0,1,0));
+    CHECK(NrdDiffuseActiveCell(1,1,0));
+}
+
 TEST(upscale_lighting_reprojects_depth_and_pixels_across_camera_and_clip_changes)
 {
     using namespace UpscaleInput;

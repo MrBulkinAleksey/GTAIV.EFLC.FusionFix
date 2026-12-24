@@ -483,6 +483,11 @@ bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
         receiver.direction = ray.Direction;
         preparedReceivers[ReceiverIndex(cell)] = receiver;
     }
+    if ((passOptions.w & NrdCheckerboard) && !NrdDiffuseActiveCell(cell.x, cell.y, frame))
+    {
+        inactiveTag = CheckerboardDiffuseTag;
+        return false;
+    }
     return true;
 }
 

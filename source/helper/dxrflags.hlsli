@@ -560,6 +560,9 @@ static DXR_SHARED const DXR_UINT DiffuseLocalPosition = 1u << 20;
 // No LightSurface bit in rasterSurfaces. Unlike a failed reconstruction,
 // this cell cannot be sampled by the current spatial resolve.
 static DXR_SHARED const DXR_UINT NoLightingReceiverTag = 1u << 21;
+// Active receiver whose diffuse bounce is reconstructed by NRD checkerboard.
+// Direct shadows, guides and screen-space contact AO still run on this cell.
+static DXR_SHARED const DXR_UINT CheckerboardDiffuseTag = 1u << 22;
 static DXR_SHARED const DXR_UINT GiNormalMask = (1u << 20u) - 1u;
 static DXR_SHARED const DXR_UINT GiCountShift = 24u;
 
@@ -572,7 +575,7 @@ DXR_SHARED bool InactiveDiffuseHit(DXR_UINT tag)
 // materials needing object coordinates. It costs no extra metadata load.
 DXR_SHARED DXR_UINT DiffuseShadeBin(DXR_UINT tag)
 {
-    if (!tag || InactiveDiffuseHit(tag)) return 0u;
+    if (!tag || tag == CheckerboardDiffuseTag || InactiveDiffuseHit(tag)) return 0u;
     if (tag == ScreenDiffuseTag) return 1u;
     return (tag & DiffuseLocalPosition) ? 3u : 2u;
 }
@@ -920,6 +923,19 @@ static DXR_SHARED const DXR_UINT HasFlashResolve = 1u << 20;
 static DXR_SHARED const DXR_UINT QuarticLights = 1u << 21;
 static DXR_SHARED const DXR_UINT SeparateGlossyGi = 1u << 22;
 static DXR_SHARED const DXR_UINT DenoiseDiffuseGi = 1u << 23;
+static DXR_SHARED const DXR_UINT NrdCheckerboard = 1u << 24;
+
+// Matches NRD CheckerboardMode::BLACK: valid cells on even frames satisfy
+// (x + y) % 2 == 0, flipping each frame. Noisy inputs pack into the left half.
+DXR_SHARED bool NrdDiffuseActiveCell(DXR_UINT x, DXR_UINT y, DXR_UINT frameIndex)
+{
+    return ((x + y + frameIndex) & 1u) == 0u;
+}
+
+DXR_SHARED DXR_UINT NrdIncidentX(DXR_UINT x, bool checkerboard)
+{
+    return checkerboard ? (x >> 1u) : x;
+}
 
 // Guide Z is a positive hit distance, -1 for clear sky, or -2 for
 // transient glow over native sky. The latter never borrows lamp history.

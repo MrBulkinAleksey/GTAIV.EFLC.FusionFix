@@ -1053,13 +1053,20 @@ namespace DxrReflections
                 auto surfaceOptions = surfaceLighting ? SurfaceFrameOptions(cb.flags, frame->Fx.Areas,
                     cb.sunIntensity, plannedShadows, cb.flashWords, lastSurface && (cb.flags & F::HistoryValid)) : 0u;
                 const bool shadeSurface = (surfaceOptions & HasSurfaceDispatch) != 0u;
+                const bool nrdCheckerboard = (cb.flags & F::FastChecker) != 0u;
                 const bool denoiseGi = nrdDiffuse.Prepare(diffuseGi && shadeSurface && (frame->Flags & F::NrdDiffuse),
-                    device,slot,*frame,width,height,texWidth,texHeight,
+                    nrdCheckerboard,device,slot,*frame,width,height,texWidth,texHeight,
                     resetCache || !sameRaster || !(cb.flags & F::HistoryValid) || (extras.changedCoverage & F::ScreenGI),
                     [&](UINT w, UINT h, DXGI_FORMAT fmt) { return CreateUavTexture(w,h,fmt); },log);
                 // The built-in histories exclude the bounce while NRD is active.
                 if (denoiseGi != lastNrd) surfaceOptions &= ~HasSurfaceHistory;
-                if (denoiseGi) surfaceOptions |= DenoiseDiffuseGi;
+                if (denoiseGi)
+                {
+                    surfaceOptions |= DenoiseDiffuseGi | (nrdCheckerboard ? NrdCheckerboard : 0u);
+                    // REBLUR handles diffuse GI spatiotemporal accumulation; skip ReSTIR GI
+                    // reservoir resampling, validation rays and history buffer swaps.
+                    cb.giMode = RasterGiHitsOnly;
+                }
                 const auto shadowPasses = shadeSurface ? plannedShadows : 0u;
                 if (shadowPasses && !(disabled & Protocol::PerfDisable::Blockers) && !blockers && !blockersFailed)
                 {
