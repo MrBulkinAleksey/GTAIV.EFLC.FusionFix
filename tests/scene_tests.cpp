@@ -9658,6 +9658,12 @@ TEST(scene_selective_lighting_limits_plane_reuse_and_sampling_weights)
     CHECK(!SameReceiverPlaneAt(1.f,0.02f,0.f,4.f));
     CHECK(SameReceiverPlaneAt(0.95f,0.03f,0.36f,30.f));
     CHECK(!SameReceiverPlaneAt(0.95f,0.06f,0.36f,30.f));
+    CHECK(WaterShoreMaterial(0u));
+    CHECK(!WaterShoreMaterial(1u));
+    CHECK(!WaterShoreMaterial(2u));
+    CHECK(!WaterShoreMaterial(3u));
+    CHECK(WaterShoreMaterial(4u));
+    CHECK(!WaterShoreMaterial(129u));
     CHECK(GuideSurvival(0.f,0.f) == 1.f);
     CHECK(GuideSurvival(0.1f,1.f) == 1.f);
     CHECK(GuideSurvival(0.f,1.f) == 0.25f);

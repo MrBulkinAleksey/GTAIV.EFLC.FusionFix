@@ -201,7 +201,7 @@ float FoamNoise(float2 p)
 }
 
 // Look across the water plane in metres. Only accept a break in the mask
-// with nearby solid geometry, so screen edges and distant silhouettes stay clear.
+// with nearby static solid geometry, so screen edges, swimmers and boats stay clear.
 float WaterContact(float3 relativePos, float4 clip)
 {
     if (clip.w <= 0.01) return 0.0;
@@ -209,6 +209,7 @@ float WaterContact(float3 relativePos, float4 clip)
     const int2 tap = int2(floor(uv * float2(renderSize) + jitter));
     if (any(tap < 0) || any(tap >= int2(renderSize))) return 0.0;
     if (waterGuide[tap].z > 0.0) return 0.0;
+    if (!WaterShoreMaterial(LightingMaterialClass(uint2(tap))) || ReceiverReactivity(uint2(tap)) > 0.02) return 0.0;
     bool valid;
     const float3 hit = RelativeWorldAt(tap,valid) - relativePos;
     if (!valid || hit.z < -0.06) return 0.0;

@@ -1896,6 +1896,14 @@ DXR_SHARED bool SameReceiverPlaneAt(float alignment, float separation, float rad
     return alignment > 0.94f && separation < maxSeparation && radiusSquared < maxRadius * maxRadius;
 }
 
+// Screen-space shoreline foam only belongs on static terrain and structures,
+// not peds (1), vehicles (2) or foliage (3).
+DXR_SHARED bool WaterShoreMaterial(DXR_UINT category)
+{
+    const DXR_UINT id = category & 7u;
+    return id != 1u && id != 2u && id != 3u;
+}
+
 // One sampled attempt marks bit 0, any visible guide marks bit 1. Age
 // only on observed misses. Idle tiles recover instead of going stale.
 DXR_SHARED DXR_UINT GuideMissAge(DXR_UINT age, DXR_UINT observations)
