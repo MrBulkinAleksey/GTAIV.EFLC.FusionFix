@@ -334,16 +334,20 @@ namespace SceneSkin
     }
 
     // RAGE hides an optional vehicle component by collapsing all three
-    // axes onto the chassis. The fourth column is padding in the live pose.
+    // axes onto the chassis (or onto the part's local mount within the vehicle).
+    // The fourth column is padding in the live pose.
     inline bool CollapsedAtRoot(const WorldMatrix& world, const float (&root)[3])
     {
+        float distance2 = 0.f;
         for (int i = 0; i < 3; ++i)
         {
-            if (!(std::abs(world[3][i]-root[i]) <= 0.002f)) return false;
+            const float delta = world[3][i] - root[i];
+            if (!std::isfinite(delta)) return false;
+            distance2 += delta * delta;
             for (int j = 0; j < 3; ++j)
                 if (world[i][j] != 0.f) return false;
         }
-        return true;
+        return distance2 <= 16.f;
     }
 
     // Test the live translation before removing the chassis origin. Local

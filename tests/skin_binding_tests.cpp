@@ -307,6 +307,9 @@ TEST(skin_vehicle_extras_preserve_the_host_visibility_state)
     CHECK(!SceneSkin::UsableBone(world,root,true));
     CHECK(hidden("extra_5"));
     CHECK(hidden("extra_10"));
+    world[3][2] = root[2] + 0.85f;
+    CHECK(hidden("extra_2"));
+    world[3][2] = root[2];
     CHECK(!hidden("chassis"));
     CHECK(!hidden("extra_"));
     CHECK(!hidden("extra_5_mount"));
