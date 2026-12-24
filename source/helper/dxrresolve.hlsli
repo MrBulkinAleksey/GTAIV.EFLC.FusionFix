@@ -541,7 +541,8 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const float diffuse = lighting.diffuse;
     const bool materials = (passOptions.w & HasReceiverMaterials) != 0u;
     // Bound the shadow correction by the direct-light headroom above ambient
-    // light, emission and any DXR reflection already composited into sceneColor.
+    // light, emission and any DXR reflection already composited into sceneColor
+    // (both opaque SSR/DXR reflections and forward storefront glass panes).
     float3 reflectionFloor = 0.0;
     if (flags & FlagReflections)
     {
@@ -552,6 +553,10 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             const float ndv = saturate(dot(n, -relativePos / max(reach, 0.01)));
             reflectionFloor = max(0.0, rtRefl.rgb) * ReflectionShadowFloorWeight(spec.r, spec.g, ndv);
         }
+        const uint2 glassSize = max(renderSize >> 1u, uint2(1u, 1u));
+        const float4 glassRefl = outputGlassReflection[min(id.xy >> 1u, glassSize - 1u)];
+        if (glassRefl.a > 0.0 && glassRefl.a < depth + 0.05 && all(isfinite(glassRefl.rgb)))
+            reflectionFloor += max(0.0, glassRefl.rgb);
     }
     float3 shadowable = max(0.0, source.rgb - reflectionFloor);
     float3 ambientLoss = 0.0;
