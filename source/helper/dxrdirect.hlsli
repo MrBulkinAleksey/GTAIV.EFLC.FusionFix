@@ -60,7 +60,8 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     if (sunIntensity > 0.0)
     {
         const float nl = dot(normal, sunDirection);
-        float3 sunOrigin = worldPos + lift;
+        const float3 sunOrigin = worldPos + RayFace(hit) * max(shadowOffset, 0.02);
+        const float sunMinT = max(shadowMin, ShadowRayMin);
         // Front lighting and transmission are exclusive. Keep their distinct
         // origin biases and share the inlined alpha-tested shadow query.
         bool skin = (hit.family & 1u) && nl <= 0.0 && nl > -0.35;
@@ -68,7 +69,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         bool visible = false;
         [branch] if (nl > 0.0 || backlit)
             visible = !SecondaryShadow(backlit ? worldPos-normal*0.04 : sunOrigin, sunDirection,
-                min(maxRayDistance,120.0),0u,probePass,backlit ? 0.04 : shadowMin);
+                min(maxRayDistance,120.0),0u,probePass,backlit ? 0.04 : sunMinT);
         if (visible && !backlit)
         {
             float3 sunLight = sunColor * sunIntensity * TerminatorWeight(hit,sunDirection);

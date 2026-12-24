@@ -290,7 +290,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     float3 cachedLight = onScreen ? screenLight : 0.0;
     float cacheBlend = onScreen ? confidence : 0.0;
     // All off-screen caches use the same local light state at this hit.
-    const bool screenCache = !hit.customPbr && !storefront && !hit.dynamic && screenCacheWeight > 0.0;
+    const bool screenCache = !hit.customPbr && !hit.dynamic && screenCacheWeight > 0.0;
     const bool distantCache = !onScreen && !hit.dynamic && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
         hit.t > (storefront ? 35.0 : 20.0) && hit.roughness > 0.3;
     bool inGrid = false;
