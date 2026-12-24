@@ -258,16 +258,13 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     bool onScreen = false;
     const bool world = reflection && WorldReflectionSurface(hit.family,hit.staticBuilding,hit.dynamic,hit.customPbr);
     const uint surfaceSlot = hit.slot ^ ScreenLightSalt(road,world);
-    // Opposite faces of a pillar can pass the same depth tolerance near
-    // a corner. Only the side facing the camera can use its screen light.
-    float facing = 1.0;
+    // Opposite faces of a pillar, vehicle or character can pass the same depth
+    // tolerance. Only a surface facing the camera can borrow its screen light.
+    const float facing = dot(RayFace(hit), eye - hitPos);
     const bool building = reflection && ReflectedBuilding(world,hit.staticBuilding,hit.dynamic,hit.foliage,hit.customPbr);
     const float screenWeight = building && facadeStrength > 0.0 ? FacadeScreenWeight(facadeStrength,hit.t) : 1.0;
     if ((world || building) && screenWeight > 0.0)
-    {
-        facing = dot(RayFace(hit),eye-hitPos);
         screenCacheWeight = min(screenCacheWeight,ReflectedWorldCacheWeight(hit.t,facing,world));
-    }
     screenCacheWeight = min(screenCacheWeight,screenWeight);
     if (!hit.customPbr && facing > 0.0 && screenWeight > 0.0)
     {
