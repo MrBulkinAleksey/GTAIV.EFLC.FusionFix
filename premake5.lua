@@ -326,6 +326,7 @@ project "GTAIV.EFLC.FusionFix.Helper"
 
    prebuildcommands {
       "powershell -NoProfile -ExecutionPolicy Bypass -File \"../source/helper/prepare_nrd.ps1\"",
+      "if errorlevel 1 exit /b 1",
       "powershell -NoProfile -ExecutionPolicy Bypass -File \"../source/helper/compile_shaders.ps1\" -SdkDir \"$(WindowsSdkDir)\"",
    }
 
