@@ -178,7 +178,7 @@ void ClearNrdDiffuse(uint2 cell)
     // Adjacent valid tiles can still gather these texels. Keep every
     // input finite and tag the depth beyond the NRD denoising range.
     nrdDepth[cell] = 65504.0;
-    nrdNormal[cell] = float4(0.5,0.5,1.0,1.0);
+    nrdNormal[cell] = float4(0.5,0.5,1.0,0.0);
     nrdVelocity[cell] = 0.0;
     nrdIncident[cell] = 0.0;
 }
@@ -193,7 +193,11 @@ void StoreNrdDiffuse(uint2 cell, LightingReceiver r, float3 rgb, float distanceT
     }
     const float z = dot(worldToClip[3].xyz,r.relative);
     nrdDepth[cell] = z;
-    nrdNormal[cell] = float4(r.n * 0.5 + 0.5,1.0);
+    // NRD R10G10B10A2 stores a rotated octahedral projection, signed
+    // roughness (one for diffuse) and an optional two-bit material ID.
+    float2 xy = r.n.xy / max(dot(abs(r.n),1.0),1e-6);
+    float2 encoded = 0.5 + 0.5 * float2(xy.x + xy.y,xy.y - xy.x);
+    nrdNormal[cell] = float4(encoded,step(0.0,r.n.z),0.0);
     nrdVelocity[cell] = float4(clamp(velocity,-1.0,1.0),0.0,0.0);
     // REBLUR_DIFFUSE accepts demodulated YCoCg and normalized hit distance.
     // Default A=3, B=0.1, diffuse roughness=1. A miss has full distance.

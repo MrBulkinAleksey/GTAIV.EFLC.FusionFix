@@ -23,7 +23,7 @@ namespace RenderScene::DX12
         static constexpr nrd::Identifier Id = 1;
         static constexpr std::array Types{ Type::IN_VIEWZ, Type::IN_NORMAL_ROUGHNESS, Type::IN_MV,
             Type::IN_DIFF_RADIANCE_HITDIST, Type::OUT_DIFF_RADIANCE_HITDIST };
-        static constexpr std::array Formats{ DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+        static constexpr std::array Formats{ DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R10G10B10A2_UNORM,
             DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT };
 
         static void Require(bool ok, const char* message)
@@ -41,7 +41,7 @@ namespace RenderScene::DX12
             case F::R16_UINT: return DXGI_FORMAT_R16_UINT;
             case F::R16_SFLOAT: return DXGI_FORMAT_R16_FLOAT;
             case F::R32_SFLOAT: return DXGI_FORMAT_R32_FLOAT;
-            case F::RGBA8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM;
+            case F::R10_G10_B10_A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
             case F::RGBA16_SFLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
             default: throw std::runtime_error("unsupported REBLUR pool format");
             }
@@ -96,7 +96,7 @@ namespace RenderScene::DX12
                 Require(module != nullptr,"cannot load FusionFix.NRD.dll");
                 const auto* lib = Symbol<decltype(&nrd::GetLibraryDesc)>("GetLibraryDesc")();
                 Require(lib && lib->versionMajor == NRD_VERSION_MAJOR && lib->versionMinor == NRD_VERSION_MINOR &&
-                    lib->versionBuild == NRD_VERSION_BUILD && lib->normalEncoding == nrd::NormalEncoding::RGBA8_UNORM &&
+                    lib->versionBuild == NRD_VERSION_BUILD && lib->normalEncoding == nrd::NormalEncoding::R10_G10_B10_A2_UNORM &&
                     lib->roughnessEncoding == nrd::RoughnessEncoding::LINEAR,"incompatible NRD runtime");
                 destroy = Symbol<decltype(destroy)>("DestroyInstance");
                 settings = Symbol<decltype(settings)>("SetCommonSettings");
@@ -164,6 +164,10 @@ namespace RenderScene::DX12
             template<class Create>
             void Init(ID3D12Device* device, UINT w, UINT h, Create create, Log log)
             {
+                D3D12_FEATURE_DATA_FORMAT_SUPPORT support{DXGI_FORMAT_R10G10B10A2_UNORM};
+                Require(SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,&support,sizeof(support))) &&
+                    (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
+                    (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE),"NRD normal UAV unsupported");
                 Load();
                 Layout(device);
                 width = uint16_t((w + 1) / 2);
@@ -370,7 +374,8 @@ namespace RenderScene::DX12
         void BindTextures(Bind bind) const
         {
             for (UINT i = 0; i < Types.size(); ++i)
-                bind(i,active ? runtime->textures[i].resource.Get() : nullptr,Formats[i]);
+                bind(i,active ? runtime->textures[i].resource.Get() : nullptr,
+                    !active && Types[i] == Type::IN_NORMAL_ROUGHNESS ? DXGI_FORMAT_R16G16B16A16_FLOAT : Formats[i]);
         }
 
         void Record(ID3D12GraphicsCommandList* cmd, UINT slot) { runtime->Record(cmd,slot); }

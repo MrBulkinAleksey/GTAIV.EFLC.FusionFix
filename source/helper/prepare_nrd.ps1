@@ -30,7 +30,9 @@ if (!(Test-Path "$dest\stamp") -or (Get-Content "$dest\stamp" -Raw) -ne $key -or
         tar -xzf $archive -C $work
         if ($LASTEXITCODE) { throw 'Could not extract NRD' }
         $src = "$work\NRD-$version"
-        cmake -S $src -B "$work\obj" -A x64 -DNRD_NORMAL_ENCODING=0 -DNRD_EMBEDS_SPIRV_SHADERS=OFF -DNRD_EMBEDS_DXBC_SHADERS=OFF -DNRD_SUPPORTS_QUAD_INTRINSICS=OFF
+        # Keep the SDK's R10G10B10A2 encoding. In 4.18 other encodings
+        # reduce RELAX's vector material comparisons to a scalar.
+        cmake -S $src -B "$work\obj" -A x64 -DNRD_NORMAL_ENCODING=2 -DNRD_EMBEDS_SPIRV_SHADERS=OFF -DNRD_EMBEDS_DXBC_SHADERS=OFF -DNRD_SUPPORTS_QUAD_INTRINSICS=OFF
         if ($LASTEXITCODE) { throw 'Could not configure NRD' }
         cmake --build "$work\obj" --config Release --target NRD --parallel
         if ($LASTEXITCODE) { throw 'Could not build NRD' }
