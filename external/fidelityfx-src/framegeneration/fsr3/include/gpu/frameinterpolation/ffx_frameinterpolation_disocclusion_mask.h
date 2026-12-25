@@ -63,7 +63,7 @@ FfxFloat32 LoadEstimatedDepth(FfxUInt32 estimatedIndex, FfxInt32x2 iSamplePos)
     return 0;
 }
 
-FfxFloat32 ComputeDepthClip(FfxUInt32 estimatedIndex, FfxFloat32x2 fUvSample, FfxFloat32 fCurrentDepthSample)
+FfxFloat32 ComputeDepthClip(FfxUInt32 estimatedIndex, FfxFloat32x2 fUvSample, FfxFloat32 fCurrentDepthSample, FfxFloat32x2 fFullMotionUv)
 {
     FfxFloat32 fCurrentDepthViewSpace = ConvertFromDeviceDepthToViewSpace(fCurrentDepthSample);
     BilinearSamplingData bilinearInfo = GetBilinearSamplingData(fUvSample, RenderSize());
@@ -106,7 +106,21 @@ FfxFloat32 ComputeDepthClip(FfxUInt32 estimatedIndex, FfxFloat32x2 fUvSample, Ff
                     const FfxFloat32 fResolutionFactor = ffxSaturate(length(FfxFloat32x2(RenderSize())) / length(FfxFloat32x2(1920.0f, 1080.0f)));
                     const FfxFloat32 fPower = ffxLerp(1.0f, 3.0f, fResolutionFactor);
 
-                    fDepth += FfxFloat32((fRequiredDepthSeparation / fDepthDiff) >= 1.0f) * fWeight;
+                    FfxFloat32 fNotSeparated = FfxFloat32((fRequiredDepthSeparation / fDepthDiff) >= 1.0f);
+                    if (fNotSeparated > 0.0f && estimatedIndex == 0u)
+                    {
+                        // Separate foreground contact (e.g. rolling tyres on the road) where depth
+                        // alone is within tolerance but the motion vector at the tap disagrees.
+                        const FfxFloat32x2 fSize = FfxFloat32x2(RenderSize());
+                        const FfxFloat32x2 fDiffPx = (fFullMotionUv - LoadDilatedMotionVector(iSamplePos)) * fSize;
+                        const FfxFloat32x2 fHerePx = fFullMotionUv * fSize;
+                        const FfxFloat32 fLimitSq = ffxMax(64.0f, 0.25f * dot(fHerePx, fHerePx));
+                        if (dot(fDiffPx, fDiffPx) > fLimitSq)
+                        {
+                            fNotSeparated = 0.0f;
+                        }
+                    }
+                    fDepth += fNotSeparated * fWeight;
                     fWeightSum += fWeight;
                 }
             }
@@ -126,14 +140,14 @@ void computeDisocclusionMask(FfxInt32x2 iPxPos)
     VectorFieldEntry gameMv;
     LoadInpaintedGameFieldMv(fDepthUv, gameMv);
 
-    const FfxFloat32 fDepthClipInterpolatedToPrevious   = 1.0f - ComputeDepthClip(0, fDepthUv + gameMv.fMotionVector, fDilatedDepth);
-    const FfxFloat32 fDepthClipInterpolatedToCurrent    = 1.0f - ComputeDepthClip(1, fDepthUv - gameMv.fMotionVector, fDilatedDepth);
+    const FfxFloat32x2 fSrcMotionVector = gameMv.fMotionVector * 2.0f;
+    const FfxFloat32 fDepthClipInterpolatedToPrevious   = 1.0f - ComputeDepthClip(0, fDepthUv + gameMv.fMotionVector, fDilatedDepth, fSrcMotionVector);
+    const FfxFloat32 fDepthClipInterpolatedToCurrent    = 1.0f - ComputeDepthClip(1, fDepthUv - gameMv.fMotionVector, fDilatedDepth, fSrcMotionVector);
     FfxFloat32x2 fDisocclusionMask = FfxFloat32x2(fDepthClipInterpolatedToPrevious, fDepthClipInterpolatedToCurrent);
 
     fDisocclusionMask = FfxFloat32x2(FFX_GREATER_THAN_EQUAL(fDisocclusionMask, ffxBroadcast2(FFX_FRAMEINTERPOLATION_EPSILON)));
 
     // Avoid false disocclusion if primary game vector pointer outside screen area
-    const FfxFloat32x2 fSrcMotionVector   = gameMv.fMotionVector * 2.0f;
     const FfxInt32x2   iSamplePosPrevious = FfxInt32x2((fDepthUv + fSrcMotionVector) * RenderSize());
     fDisocclusionMask.x = ffxSaturate(fDisocclusionMask.x + FfxFloat32(!IsOnScreen(iSamplePosPrevious, RenderSize())));
 

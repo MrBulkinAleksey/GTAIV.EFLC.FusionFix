@@ -80,6 +80,47 @@ void updateInPaintingWeight(inout FfxFloat32 fInPaintingWeight, FfxFloat32 fFact
     fInPaintingWeight = ffxSaturate(ffxMax(fInPaintingWeight, fFactor));
 }
 
+FfxFloat32x3 LinearToRawRGB(FfxFloat32x3 fLinearRgb)
+{
+    const FfxFloat32x3 c = ffxMax(fLinearRgb, FfxFloat32x3(0.0f, 0.0f, 0.0f));
+    switch (BackBufferTransferFunction())
+    {
+    case 0:
+    {
+        const FfxFloat32x3 lo = c * 12.92f;
+        const FfxFloat32x3 hi = 1.055f * ffxPow(c, FfxFloat32x3(1.0f / 2.4f, 1.0f / 2.4f, 1.0f / 2.4f)) - 0.055f;
+        return FfxFloat32x3(
+            c.r <= 0.0031308f ? lo.r : hi.r,
+            c.g <= 0.0031308f ? lo.g : hi.g,
+            c.b <= 0.0031308f ? lo.b : hi.b);
+    }
+    case 1:
+        return ffxApproximateLinearToPQ(c * (MaxLuminance() / 10000.0f));
+    case 2:
+        return c * ffxBroadcast3((MaxLuminance() - MinLuminance()) / 80.0f) + ffxBroadcast3(MinLuminance() / 80.0f);
+    }
+    return c;
+}
+
+// Re-expose a warped sample toward the agreed screen-space lighting level when
+// both real frames share the same shadow/shade at this pixel (e.g. a moving
+// vehicle's shadow staying stationary in chase view over streaming asphalt).
+void MatchScreenPlaceLighting(inout InterpolationSourceColor sampleColor, FfxFloat32 fLogTarget, FfxFloat32 fAgree)
+{
+    if (sampleColor.fBilinearWeightSum <= 0.0f || fAgree <= 0.0f)
+        return;
+    const FfxFloat32 fLuma = RawRGBToLuminance(sampleColor.fRaw);
+    const FfxFloat32 fLogSample = log(ffxMax(fLuma, 1.0e-4f));
+    const FfxFloat32 fDelta = fLogTarget - fLogSample;
+    const FfxFloat32 fMismatch = ffxSaturate((abs(fDelta) - 0.30f) / 0.45f) * fAgree;
+    if (fMismatch <= 0.0f)
+        return;
+    // Allow darkening down to 1/128 (sunlit road entering vehicle shade) and brightening up to 16x.
+    const FfxFloat32 fGain = exp(clamp(fDelta, -4.852f, 2.773f) * fMismatch);
+    sampleColor.fLinear *= fGain;
+    sampleColor.fRaw = LinearToRawRGB(sampleColor.fLinear);
+}
+
 void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolatedColor, inout FfxFloat32 fInPaintingWeight)
 {
     const FfxFloat32x2 fUvInUpscalerOutputSpace = (FfxFloat32x2(iPxPos - ColorRectBase()) + 0.5f) / ColorRectSize();
@@ -102,6 +143,25 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
 
     InterpolationSourceColor fPrevColorGame = SampleTextureBilinear(false, fUvInScreenSpace, +gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get in previous frame buffer, the color of interpolated pixel
     InterpolationSourceColor fCurrColorGame = SampleTextureBilinear(true, fUvInScreenSpace, -gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get color in current framebuffer, of color of interpolated pixel
+
+    // Stabilize moving-caster shadows over streaming surfaces using screen-place luminance agreement.
+    const FfxFloat32x2 fGameMvPx = gameMv.fMotionVector * FfxFloat32x2(DisplaySize());
+    const FfxFloat32 fPlaceAgree = (dot(fGameMvPx, fGameMvPx) > 4.0f) ? 1.0f : 0.0f;
+    if (fPlaceAgree > 0.0f)
+    {
+        const FfxFloat32x3 fPlacePrevRaw = LoadPreviousBackbuffer(FfxInt32x2(iPxPos)).rgb;
+        const FfxFloat32x3 fPlaceCurrRaw = LoadCurrentBackbuffer(FfxInt32x2(iPxPos)).rgb;
+        const FfxFloat32 fLogPrev = log(ffxMax(RawRGBToLuminance(fPlacePrevRaw), 1.0e-4f));
+        const FfxFloat32 fLogCurr = log(ffxMax(RawRGBToLuminance(fPlaceCurrRaw), 1.0e-4f));
+        const FfxFloat32 fPlaceDiff = abs(fLogPrev - fLogCurr);
+        const FfxFloat32 fAgreeWeight = ffxSaturate((0.35f - fPlaceDiff) / 0.25f);
+        if (fAgreeWeight > 0.0f)
+        {
+            const FfxFloat32 fLogPlaceTarget = 0.5f * (fLogPrev + fLogCurr);
+            MatchScreenPlaceLighting(fPrevColorGame, fLogPlaceTarget, fAgreeWeight);
+            MatchScreenPlaceLighting(fCurrColorGame, fLogPlaceTarget, fAgreeWeight);
+        }
+    }
 
     // Where optical flow's vector IS the game's, component for component, the two reads along it are the two reads
     // along the game's: the same function of the same arguments (the position, the vector times the same scale, the
