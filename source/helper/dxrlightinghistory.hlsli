@@ -210,7 +210,9 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
             if (separate) occlusion = FilterReceiverOcclusion(fresh,lastOcclusion,keep);
         }
     }
-    if (!UsesIndirectLighting(flags,areaCount)) return result;
+    const bool nrdOnlyDiffuse = (passOptions.w & DenoiseDiffuseGi) != 0u &&
+        !(flags & (FlagEmissive | FlagProbes)) && !areaCount && all(sampleValue.rgb == 0.0);
+    if (!UsesIndirectLighting(flags,areaCount) || (nrdOnlyDiffuse && !(flags & FlagLocalShadows))) return result;
 
     // Measure both axes from the nearest tap already used for shadows.
     // Flipping an axis selects its other neighbour and its distance weight.
