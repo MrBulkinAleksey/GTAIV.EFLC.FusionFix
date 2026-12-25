@@ -949,21 +949,6 @@ void TraceGlass(uint3 id : SV_DispatchThreadID)
     if (passOptions.w & StoreGlassDistance) glassHitDistance[id.xy] = remoteDepth;
 }
 
-#if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 1
-#include "dxrclassify.hlsli"
-#endif
-
-#if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 2
-#include "dxrtrace.hlsli"
-#endif
-
-#if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 3
-#include "dxrreflectionfilter.hlsli"
-#endif
-
-#if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 4
-#include "dxrlightinghistory.hlsli"
-
 #include "dxrshadow.hlsli"
 
 float3 DiffuseDirection(float3 n, float2 sampleUV)
@@ -981,6 +966,17 @@ RWTexture2D<uint> reservoirs : register(u18);
 RWTexture2D<uint> oldReservoirs : register(u19);
 
 #include "dxrprobes.hlsli"
+
+#if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 1
+#include "dxrclassify.hlsli"
+#endif
+
+#if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 2
+#include "dxrtrace.hlsli"
+#endif
+
+#if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 3
+#include "dxrreflectionfilter.hlsli"
 #endif
 
 #if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 5
@@ -988,6 +984,8 @@ RWTexture2D<uint> oldReservoirs : register(u19);
 #endif
 
 #if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 6
+#include "dxrlightinghistory.hlsli"
+
 #include "dxrlocallights.hlsli"
 
 #include "dxrgi.hlsli"

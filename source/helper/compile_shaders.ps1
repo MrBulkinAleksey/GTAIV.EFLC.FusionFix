@@ -67,15 +67,15 @@ $shaders = @(
     @("cs_6_0", "ShadowMotion",        "-O3",                                                                   "ShadowMotionShader",          "ShadowMotion.h",            "upscaleinputs.hlsl"),
     @("cs_6_0", "ShadowMotion",        "-O3 -D STORE_SHADOW_INPUTS=1",                                          "StoreShadowMotionShader",     "StoreShadowMotion.h",       "upscaleinputs.hlsl"),
     @("cs_6_0", "SpatialFallback",     "-O3",                                                                   "SpatialFallbackShader",       "SpatialFallback.h",         "upscaleinputs.hlsl"),
-    @("cs_6_5", "UpdateProbes",        "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=4",                          "DxrUpdateProbesShader",       "dxr_UpdateProbes.h",        "dxrreflections.hlsl"),
+    @("cs_6_5", "UpdateProbes",        "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=0",                          "DxrUpdateProbesShader",       "dxr_UpdateProbes.h",        "dxrreflections.hlsl"),
     @("cs_6_5", "IntegrateFog",        "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=5",                          "DxrIntegrateFogShader",       "dxr_IntegrateFog.h",        "dxrreflections.hlsl"),
     @("cs_6_5", "ClassifyWater",       "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=7",                          "DxrClassifyWaterShader",      "dxr_ClassifyWater.h",       "dxrreflections.hlsl"),
     @("cs_6_5", "TraceWater",          "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=7",                          "DxrTraceWaterShader",         "dxr_TraceWater.h",          "dxrreflections.hlsl"),
-    @("cs_6_5", "TraceSunShadows",     "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=6",                          "DxrTraceSunShadowsShader",    "dxr_TraceSunShadows.h",     "dxrreflections.hlsl"),
-    @("cs_6_5", "TraceLocalShadows",   "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=6",                          "DxrTraceLocalShadowsShader",  "dxr_TraceLocalShadows.h",   "dxrreflections.hlsl"),
-    @("cs_6_5", "ShadeLighting",       "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=6",                          "DxrNoBounceLightingShader",   "dxr_NoBounceLighting.h",    "dxrreflections.hlsl"),
-    @("cs_6_5", "TraceDiffuseHits",    "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=6",                          "DxrTraceDiffuseHitsShader",   "dxr_TraceDiffuseHits.h",    "dxrreflections.hlsl"),
-    @("cs_6_5", "ShadeLighting",       "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=6 -D DEFERRED_DIFFUSE=1",    "DxrShadeLightingShader",      "dxr_ShadeLighting.h",       "dxrreflections.hlsl"),
+    @("cs_6_5", "TraceSunShadows",     "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=7",                          "DxrTraceSunShadowsShader",    "dxr_TraceSunShadows.h",     "dxrreflections.hlsl"),
+    @("cs_6_5", "TraceLocalShadows",   "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=7",                          "DxrTraceLocalShadowsShader",  "dxr_TraceLocalShadows.h",   "dxrreflections.hlsl"),
+    @("cs_6_5", "ShadeLighting",       "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=7",                          "DxrNoBounceLightingShader",   "dxr_NoBounceLighting.h",    "dxrreflections.hlsl"),
+    @("cs_6_5", "TraceDiffuseHits",    "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=7",                          "DxrTraceDiffuseHitsShader",   "dxr_TraceDiffuseHits.h",    "dxrreflections.hlsl"),
+    @("cs_6_5", "ShadeLighting",       "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=7 -D DEFERRED_DIFFUSE=1",    "DxrShadeLightingShader",      "dxr_ShadeLighting.h",       "dxrreflections.hlsl"),
     @("cs_6_5", "ResolveLighting",     "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=8",                          "DxrResolveLightingShader",    "dxr_ResolveLighting.h",     "dxrreflections.hlsl")
 )
 

@@ -140,7 +140,21 @@ float VertexDamage(uint row, uint data)
 
 bool TraceShadowAny(float3 origin, float3 dir, float maxDist);
 
-float FoamNoise(float2 p);
+float FoamNoise(float2 p)
+{
+    const int2 cell = int2(floor(p));
+    const float2 f = smoothstep(0.0,1.0,frac(p));
+    float result = 0.0;
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        const int2 corner = int2(i & 1,i >> 1);
+        const uint2 key = asuint(cell + corner);
+        const float2 w = lerp(1.0 - f,f,float2(corner));
+        result += w.x * w.y * float(Hash(key.x * 73856093u ^ key.y * 19349663u) >> 8) * (1.0 / 16777216.0);
+    }
+    return result;
+}
 
 
 float PixelCone()

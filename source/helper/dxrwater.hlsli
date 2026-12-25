@@ -184,22 +184,6 @@ float WaterFocus(float3 relativePos, float drop)
     return focus * smoothstep(2.0,5.5,support) * (1.0 - smoothstep(2.0,6.0,drop));
 }
 
-float FoamNoise(float2 p)
-{
-    const int2 cell = int2(floor(p));
-    const float2 f = smoothstep(0.0,1.0,frac(p));
-    float result = 0.0;
-    [unroll]
-    for (int i = 0; i < 4; ++i)
-    {
-        const int2 corner = int2(i & 1,i >> 1);
-        const uint2 key = asuint(cell + corner);
-        const float2 w = lerp(1.0 - f,f,float2(corner));
-        result += w.x * w.y * float(Hash(key.x * 73856093u ^ key.y * 19349663u) >> 8) * (1.0 / 16777216.0);
-    }
-    return result;
-}
-
 // Look across the water plane in metres. Only accept a break in the mask
 // with nearby static solid geometry, so screen edges, swimmers and boats stay clear.
 float WaterContact(float3 relativePos, float4 clip)
