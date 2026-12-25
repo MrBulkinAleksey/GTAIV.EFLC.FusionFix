@@ -949,12 +949,19 @@ void TraceGlass(uint3 id : SV_DispatchThreadID)
     if (passOptions.w & StoreGlassDistance) glassHitDistance[id.xy] = remoteDepth;
 }
 
+#if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 1
 #include "dxrclassify.hlsli"
+#endif
 
+#if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 2
 #include "dxrtrace.hlsli"
+#endif
 
+#if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 3
 #include "dxrreflectionfilter.hlsli"
+#endif
 
+#if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 4
 #include "dxrlightinghistory.hlsli"
 
 #include "dxrshadow.hlsli"
@@ -974,15 +981,24 @@ RWTexture2D<uint> reservoirs : register(u18);
 RWTexture2D<uint> oldReservoirs : register(u19);
 
 #include "dxrprobes.hlsli"
+#endif
 
+#if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 5
 #include "dxrvolume.hlsli"
+#endif
 
+#if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 6
 #include "dxrlocallights.hlsli"
 
 #include "dxrgi.hlsli"
 
 #include "dxrlighting.hlsli"
+#endif
 
+#if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 7
 #include "dxrwater.hlsli"
+#endif
 
+#if !defined(DXR_STAGE_LEVEL) || DXR_STAGE_LEVEL >= 8
 #include "dxrresolve.hlsli"
+#endif
