@@ -199,7 +199,7 @@ namespace RenderScene::DX12
                     add(Format(desc->permanentPool[i].format),desc->permanentPool[i].downsampleFactor);
                 for (UINT i = 0; i < desc->transientPoolSize; ++i)
                     add(Format(desc->transientPool[i].format),desc->transientPool[i].downsampleFactor);
-                barriers.resize(textures.size()+1);
+                barriers.resize(textures.size()+2);
                 log("DXR NRD REBLUR_DIFFUSE + SIGMA_SHADOW %ux%u: %.2f MiB textures",unsigned(width),unsigned(height),double(bytes)/1048576.0);
             }
 
@@ -350,9 +350,19 @@ namespace RenderScene::DX12
                     }
                     t.written = false;
                 }
-                barriers[n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                barriers[n].UAV.pResource = nullptr;
-                cmd->ResourceBarrier(n + 1,barriers.data());
+                auto addUav = [&](size_t idx)
+                {
+                    if (idx < textures.size())
+                    {
+                        auto& barrier = barriers[n++];
+                        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                        barrier.UAV.pResource = textures[idx].resource.Get();
+                    }
+                };
+                // ResolveLighting reads OUT_DIFF_RADIANCE_HITDIST (4) and OUT_SHADOW_TRANSLUCENCY (6).
+                addUav(4);
+                if (lastSun) addUav(6);
+                if (n) cmd->ResourceBarrier(n,barriers.data());
             }
         };
 
