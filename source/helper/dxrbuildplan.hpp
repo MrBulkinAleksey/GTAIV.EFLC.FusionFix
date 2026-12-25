@@ -885,11 +885,36 @@ namespace DxrScene
             return true;
         }
 
-        bool SameWeightedPose(const uint8_t* palette, size_t bytes) const
+        static bool SameBone(const uint8_t* a, const uint8_t* b, float tolerance)
+        {
+            if (!std::memcmp(a, b, 48)) return true;
+            if (!(tolerance > 0.f)) return false;
+            float fa[12], fb[12];
+            std::memcpy(fa, a, 48);
+            std::memcpy(fb, b, 48);
+            const float linearTol = tolerance * 0.25f;
+            for (int i = 0; i < 9; ++i)
+                if (!(std::fabs(fa[i] - fb[i]) <= linearTol)) return false;
+            for (int i = 9; i < 12; ++i)
+                if (!(std::fabs(fa[i] - fb[i]) <= tolerance)) return false;
+            return true;
+        }
+
+        bool SamePose(const uint8_t* palette, size_t bytes, float tolerance = 0.f) const
+        {
+            if (pose.size() != bytes) return false;
+            if (!std::memcmp(pose.data(), palette, bytes)) return true;
+            if (deform || !(tolerance > 0.f) || (bytes % 48u)) return false;
+            for (size_t offset = 0; offset < bytes; offset += 48)
+                if (!SameBone(pose.data() + offset, palette + offset, tolerance)) return false;
+            return true;
+        }
+
+        bool SameWeightedPose(const uint8_t* palette, size_t bytes, float tolerance = 0.f) const
         {
             if (deform || pose.size() != bytes || bindPaletteBytes != bytes) return false;
             return VisitWeightedBones([&](size_t offset) {
-                return !std::memcmp(pose.data()+offset, palette+offset, 48);
+                return SameBone(pose.data()+offset, palette+offset, tolerance);
             });
         }
 
@@ -984,7 +1009,7 @@ namespace DxrScene
         }
 
         template<class Keep>
-        void Prepare(bool weighted, Keep keep, bool sharePalettes = true)
+        void Prepare(bool weighted, Keep keep, bool sharePalettes = true, float poseTolerance = 0.f)
         {
             size_t count = 0;
             for (const auto& job : jobs)
@@ -992,10 +1017,9 @@ namespace DxrScene
                 if (!keep(job.id)) continue;
                 const auto& mesh = *job.target;
                 const auto size = job.bones * 48u;
-                if (mesh.deform == job.deform && mesh.pose.size() == size &&
-                    !std::memcmp(mesh.pose.data(),job.palette,size))
+                if (mesh.deform == job.deform && mesh.SamePose(job.palette, size, poseTolerance))
                     ++unchanged;
-                else if (weighted && !job.deform && mesh.SameWeightedPose(job.palette,size))
+                else if (weighted && !job.deform && mesh.SameWeightedPose(job.palette, size, poseTolerance))
                     ++unweighted;
                 else
                 {

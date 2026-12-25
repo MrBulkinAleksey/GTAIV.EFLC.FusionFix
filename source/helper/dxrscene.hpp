@@ -3633,9 +3633,11 @@ namespace DxrScene
                     { return shared->Instances[i].Id == id; }) != InstanceIndex::Missing;
             };
             // Every pointer retained by the plan must survive the eviction loop.
+            const float poseTolerance = (disabled & Protocol::PerfDisable::PoseCopies) ? 0.f : 0.002f;
             poses.Prepare(options.weightedPoses,
                 [&](uint64_t id) { return !scanInstances || inUse(id); },
-                !(disabled & Protocol::PerfDisable::PoseCopies));
+                !(disabled & Protocol::PerfDisable::PoseCopies),
+                poseTolerance);
             const auto totalDynUploadBytes = poses.uploadBytes;
             const auto totalDynScratchBytes = poses.scratchBytes;
             reusedPoses += poses.unchanged;
