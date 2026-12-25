@@ -1096,6 +1096,7 @@ namespace DxrScene
             if (!subsetCounts[0] && !subsetCounts[1] && !shadowCount) return;
             auto address = gpuLists ? compactInstances->GetGPUVirtualAddress() :
                 instances->GetGPUVirtualAddress()+IndexOffset;
+            bool usedSubsetScratch = false;
             for (UINT i = 0; i < 3; ++i)
             {
                 const bool shadow = i == 2;
@@ -1130,9 +1131,14 @@ namespace DxrScene
                     }
                     else shadowRefits = 0;
                 }
+                else if (usedSubsetScratch)
+                {
+                    Barrier(subsetScratch.Get());
+                }
                 build.ScratchAccelerationStructureData = (shadow ? topScratch.Get() : subsetScratch.Get())->GetGPUVirtualAddress();
                 list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
-                Barrier(nullptr);
+                Barrier(shadow ? shadowTop.Get() : subsets[i].Get());
+                if (!shadow) usedSubsetScratch = true;
             }
         }
         ComPtr<ID3D12Resource> normalBuffer, metaBuffer, billboardBuffer, texturePool;
@@ -4135,8 +4141,30 @@ namespace DxrScene
                 const bool exposed = placed >= placedInstances;
                 constexpr size_t matrixBytes = sizeof(desc.Transform);
                 static_assert(matrixBytes == 48 && sizeof(desc) == matrixBytes + 16);
-                const bool transformChanged = exposed ||
-                    std::memcmp(previousDescs[placed].Transform,desc.Transform,matrixBytes) != 0;
+                auto transformChanged = exposed;
+                if (!transformChanged && std::memcmp(previousDescs[placed].Transform,desc.Transform,matrixBytes) != 0)
+                {
+                    // Ignore sub-millimeter physics jitter on resting actors; keep previousDescs
+                    // unchanged until cumulative motion crosses the threshold so drift cannot accrue.
+                    constexpr float posTolerance = 0.001f;
+                    constexpr float basisTolerance = 0.0005f;
+                    for (int r = 0; r < 3 && !transformChanged; ++r)
+                    {
+                        if (std::abs(previousDescs[placed].Transform[r][3] - desc.Transform[r][3]) > posTolerance)
+                        {
+                            transformChanged = true;
+                            break;
+                        }
+                        for (int c = 0; c < 3; ++c)
+                        {
+                            if (std::abs(previousDescs[placed].Transform[r][c] - desc.Transform[r][c]) > basisTolerance)
+                            {
+                                transformChanged = true;
+                                break;
+                            }
+                        }
+                    }
+                }
                 const bool tailChanged = exposed ||
                     std::memcmp(reinterpret_cast<const uint8_t*>(&previousDescs[placed])+matrixBytes,
                         reinterpret_cast<const uint8_t*>(&desc)+matrixBytes,sizeof(desc)-matrixBytes) != 0;
