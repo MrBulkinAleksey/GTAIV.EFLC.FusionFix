@@ -1395,7 +1395,7 @@ namespace DxrReflections
                 rememberGrid();
                 if (tiled || profile || tiledWater || detectWater)
                 {
-                    UavBarrier(cmd, tiledWater ? nullptr : workList.Get());
+                    UavBarriers(cmd, { workList.Get(), tiledWater ? waterDelta.Get() : nullptr });
                     cmd->SetPipelineState(resetTiles.Get());
                     cmd->Dispatch(1, 1, 1);
                     UavBarrier(cmd, workList.Get());
@@ -1406,16 +1406,26 @@ namespace DxrReflections
                     cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
                 }
                 mark(0);
+                // ClassifyWater and Classify write disjoint workList slots and separate
+                // target textures, so they can overlap without a barrier between them.
                 if (reflections || shadeSurface)
                 {
-                    UavBarrier(cmd, nullptr);
                     cmd->SetPipelineState(classify.Get());
                     if (reflections) cmd->Dispatch(gx, gy, 1);
                     else cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
                 }
-                // Also orders a lighting-only frame against the preceding frame.
-                // TileArgs reads the counts and transitions its own indirect buffer.
-                UavBarrier(cmd, nullptr);
+                // Order classification writes before TileArgs and tracing/lighting passes.
+                UavBarriers(cmd, {
+                    (tiled || profile || tiledWater || detectWater) ? workList.Get() : nullptr,
+                    (reflections || shadeSurface) ? rasterSurfaces.Get() : nullptr,
+                    ((reflections || shadeSurface) && receiverMaterials) ? receiverMaterials.Get() : nullptr,
+                    reflections ? output : nullptr,
+                    reflections ? reflectionGuide.Get() : nullptr,
+                    reflections ? reflectionMotion.Get() : nullptr,
+                    reflections ? currentReflectionColor.Get() : nullptr,
+                    reflections ? currentReflectionGeometry.Get() : nullptr,
+                    (tiledWater || detectWater) ? waterDelta.Get() : nullptr
+                });
                 mark(1);
                 if (tiled || tiledWater)
                 {
@@ -1423,27 +1433,30 @@ namespace DxrReflections
                     cmd->Dispatch(1, 1, 1);
                     BufferUse(cmd, dispatchArgs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, false);
                 }
-                auto dispatch = [&](ID3D12PipelineState* pipeline, ID3D12Resource* barrier = nullptr)
+                auto dispatch = [&](ID3D12PipelineState* pipeline, std::initializer_list<ID3D12Resource*> barriers)
                 {
                     if (!reflections) return;
                     cmd->SetPipelineState(pipeline);
                     if (tiled) cmd->ExecuteIndirect(indirect.Get(), 1, dispatchArgs.Get(), 0, nullptr, 0);
                     else cmd->Dispatch(gx, gy, 1);
-                    UavBarrier(cmd, barrier);
+                    UavBarriers(cmd, barriers);
                 };
                 const bool sorted = trace && trace == psoSorted.Get();
-                dispatch(trace);
+                dispatch(trace, { output, reflectionGuide.Get(), reflectionMotion.Get(),
+                    currentReflectionGeometry.Get(), mirrorLayer.Get() });
                 mark(2, reflections || tiledWater);
 
-                dispatch(psoFill.Get());
+                dispatch(psoFill.Get(), { output, reflectionGuide.Get(),
+                    currentReflectionGeometry.Get(), mirrorLayer.Get() });
                 mark(3, reflections);
 
-                dispatch(psoTemporal.Get());
+                dispatch(psoTemporal.Get(), { currentReflectionColor.Get(),
+                    currentReflectionGeometry.Get(), reflectionMotion.Get() });
                 mark(4, reflections);
 
                 // Lighting also reads reflection guides. Emit targeted UAV barriers
                 // rather than a global flush so independent passes can overlap.
-                dispatch(psoFilter.Get(), output);
+                dispatch(psoFilter.Get(), { output, reflectionMotion.Get() });
                 if (reflections && lighting)
                     UavBarriers(cmd, { reflectionGuide.Get(), reflectionMotion.Get(), radianceCache.Get(), lightGrid.Get() });
                 if (tiled && !tiledWater) BufferUse(cmd, dispatchArgs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, true);
@@ -1943,11 +1956,11 @@ namespace DxrReflections
 
         static void UavBarriers(ID3D12GraphicsCommandList* cmd, std::initializer_list<ID3D12Resource*> resources)
         {
-            D3D12_RESOURCE_BARRIER list[8]{};
+            D3D12_RESOURCE_BARRIER list[12]{};
             UINT count = 0;
             for (ID3D12Resource* resource : resources)
             {
-                if (!resource || count >= 8) continue;
+                if (!resource || count >= 12) continue;
                 list[count].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                 list[count].UAV.pResource = resource;
                 ++count;

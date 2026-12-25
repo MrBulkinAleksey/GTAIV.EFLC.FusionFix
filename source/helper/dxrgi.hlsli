@@ -563,9 +563,12 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         StoreScreenDiffuse(at,screen);
         return;
     }
+    const bool distantDiffuse = dot(ray.Origin,ray.Origin) > (35.0 * 35.0);
     ray.Origin += EyePosition();
+    const uint diffuseFlags = (distantDiffuse && !(passOptions.w & HasLodTransitions)) ?
+        RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-    q.TraceRayInline(scene,RAY_FLAG_NONE,WorldMask,ray);
+    q.TraceRayInline(scene,diffuseFlags,WorldMask,ray);
     while (q.Proceed())
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
             AcceptCandidateAlpha(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),q.WorldRayDirection(),q.CandidateTriangleRayT()))
