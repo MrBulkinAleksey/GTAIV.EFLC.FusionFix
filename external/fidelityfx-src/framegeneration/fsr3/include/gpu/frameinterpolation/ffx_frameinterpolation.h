@@ -112,7 +112,7 @@ void MatchScreenPlaceLighting(inout InterpolationSourceColor sampleColor, FfxFlo
     const FfxFloat32 fLuma = RawRGBToLuminance(sampleColor.fRaw);
     const FfxFloat32 fLogSample = log(ffxMax(fLuma, 1.0e-4f));
     const FfxFloat32 fDelta = fLogTarget - fLogSample;
-    const FfxFloat32 fMismatch = ffxSaturate((abs(fDelta) - 0.30f) / 0.45f) * fAgree;
+    const FfxFloat32 fMismatch = ffxSaturate((abs(fDelta) - 0.18f) / 0.35f) * fAgree;
     if (fMismatch <= 0.0f)
         return;
     // Allow darkening down to 1/128 (sunlit road entering vehicle shade) and brightening up to 16x.

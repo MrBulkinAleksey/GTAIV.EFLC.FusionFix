@@ -63,7 +63,7 @@ bool NearCaster(int2 p, float invZ)
 float EncodeCaster(float3 rgb, float delta)
 {
     const float y = dot(rgb,float3(0.2126,0.7152,0.0722));
-    return isfinite(y) ? f16tof32(PackCasterLight(delta,saturate(y/(0.18+y)))) : delta;
+    return isfinite(y) ? f16tof32(PackCasterLight(delta,saturate(sqrt(y/(0.12+y))))) : delta;
 }
 
 float ReadShadowLight(int2 p, float invZ)

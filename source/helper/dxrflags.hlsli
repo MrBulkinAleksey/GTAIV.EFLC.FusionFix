@@ -1472,9 +1472,9 @@ DXR_SHARED bool FarShadowReuse(float depth, float motionSq, DXR_UINT category)
 
 DXR_SHARED float ShadowHistoryWeight(float speed, float edge)
 {
-    const float t = (speed-1.f)/7.f;
+    const float t = (speed-0.75f)/4.25f;
     const float moving = t <= 0.f ? 0.f : (t < 1.f ? t : 1.f);
-    return 1.f - (0.55f + 0.35f*moving)*edge;
+    return 1.f - (0.55f + 0.43f*moving)*edge;
 }
 
 // Each hint is one plus a two-bit face index and a 15-bit instance

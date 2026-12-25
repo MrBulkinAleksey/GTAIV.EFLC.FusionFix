@@ -107,7 +107,7 @@ FfxFloat32 ComputeDepthClip(FfxUInt32 estimatedIndex, FfxFloat32x2 fUvSample, Ff
                     const FfxFloat32 fPower = ffxLerp(1.0f, 3.0f, fResolutionFactor);
 
                     FfxFloat32 fNotSeparated = FfxFloat32((fRequiredDepthSeparation / fDepthDiff) >= 1.0f);
-                    if (fNotSeparated > 0.0f && estimatedIndex == 0u)
+                    if (fNotSeparated > 0.0f)
                     {
                         // Separate foreground contact (e.g. rolling tyres on the road) where depth
                         // alone is within tolerance but the motion vector at the tap disagrees.

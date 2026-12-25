@@ -205,7 +205,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     {
         const float keep = nearestAlignment * trust * stable * shadowPersistence;
         // Visibility can change even on a stationary, uniformly lit receiver.
-        const float edge = smoothstep(0.12, 0.45, abs(sampleValue.w - history.w));
+        const float edge = smoothstep(0.08, 0.28, abs(sampleValue.w - history.w));
         if (isfinite(keep))
         {
             result.w = lerp(sampleValue.w,history.w,min(keep,shadowLimit)*ShadowHistoryWeight(velocity,edge));
@@ -285,7 +285,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         // Jitter can flip the nearest shadow tap every frame. Reuse the
         // validated GI footprint, with a short response at moving edges.
         const float priorShadow = sum.w / weight;
-        const float edge = smoothstep(0.12, 0.45, abs(sampleValue.w - priorShadow));
+        const float edge = smoothstep(0.08, 0.28, abs(sampleValue.w - priorShadow));
         const float keep = min(trust * shadowPersistence,shadowLimit);
         result.w = lerp(result.w, lerp(sampleValue.w, priorShadow, keep * ShadowHistoryWeight(velocity,edge)), confidence);
         if (separate)
