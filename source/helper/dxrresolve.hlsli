@@ -10,7 +10,6 @@ uint FlashWordMask(float3 relativePos, float distanceToEye, out uint cellBase)
     const LightIterator grid = LocateLights(EyePosition() + relativePos);
     if (!grid.inGrid) return flashWords;
     cellBase = grid.cellBase;
-    if (disabledOptimizations & DisableSparseLights) return flashWords;
     // This byte is built alongside the exact light masks.
     uint cell = grid.cellBase >> 1u;
     return (windowMasks[cell >> 2u][cell & 3u] >> 16u) & 255u;
@@ -200,7 +199,7 @@ void StoreResolvedHistory(uint2 home, uint state, float4 centre)
 {
     // ShadeLighting invalidates the guide on empty cells. Keep zero
     // stores on dark receivers so older light cannot reappear.
-    if (state != ResolveEmpty || (disabledOptimizations & DisableLightingStores))
+    if (state != ResolveEmpty)
         previousLighting[home] = centre;
 }
 
@@ -402,7 +401,7 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     const bool gi = FiltersLightingOutliers(flags,areaCount);
     const bool emitters = EmissiveReceiver((flags & FlagEmissive) != 0u, (flags & FlagHasEmissive) != 0u, areaCount);
     const float noiseFloor = ResolveNoiseFloor(emitters);
-    const bool tiled = surface && !(disabledOptimizations & DisableResolveTile);
+    const bool tiled = surface;
     // Only uniform constants control the barrier. Edge and water lanes
     // must finish their loads before taking any per-pixel exit.
     if (tiled)

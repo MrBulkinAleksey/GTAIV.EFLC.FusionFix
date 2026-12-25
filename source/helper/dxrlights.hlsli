@@ -262,15 +262,6 @@ void BuildLightGrid(uint3 id : SV_DispatchThreadID)
         uint at = SunHints + 4u*(id.x + 32u*(id.y + 32u*id.z));
         [unroll] for (uint j = 0; j < 4u; ++j) sharedLightGrid[at+j] = 0u;
     }
-    if (disabledOptimizations & DisableSparseLights)
-    {
-        uint word = id.z & 7u;
-        uint3 cell = uint3(id.xy, id.z >> 3u);
-        uint base = ClusterBase(cell);
-        if (gridState != 2u && word < 2u) sharedLightGrid[base+8u+word] = 0u;
-        sharedLightGrid[base+word] = ClusterLightMask(cell,word);
-        return;
-    }
 
     uint base = ClusterBase(id);
     if (gridState != 2u)
@@ -393,7 +384,7 @@ struct LightIterator
 
 bool HasPrimaryLamp(LightIterator iter)
 {
-    if (!iter.inGrid || (disabledOptimizations & DisableSparseLights)) return true;
+    if (!iter.inGrid) return true;
     const uint cell = iter.cellBase >> 1u;
     return (primaryShadowCells[cell >> 7u][(cell >> 5u) & 3u] & (1u << (cell & 31u))) != 0u;
 }
@@ -415,7 +406,7 @@ LightIterator LocateLights(float3 worldPos)
 // their word lists are immutable for the whole submission on both queues.
 LightIterator CoarseLights(LightIterator iter)
 {
-    if (iter.inGrid && !iter.tree && !(disabledOptimizations & DisableSparseLights))
+    if (iter.inGrid && !iter.tree)
         iter.pendingWords = CoarseLightWords(iter.cellBase >> 1u);
     else
         iter.pendingWords = AllLightWords(lightCount);
@@ -430,11 +421,10 @@ LightIterator BeginLights(float3 worldPos)
 LightIterator BeginSurfaceLights(float3 pos, bool primary = false)
 {
     LightIterator iter = LocateLights(pos);
-    bool legacy = (disabledOptimizations & DisableSparseLights) != 0u;
-    if (!iter.inGrid || (legacy && (primary || iter.tree))) return CoarseLights(iter);
+    if (!iter.inGrid) return CoarseLights(iter);
     uint offset = ClusterOffset(pos);
     if (!offset) return CoarseLights(iter);
-    if (!legacy && lightCount >= 16u)
+    if (lightCount >= 16u)
     {
         float3 relative = pos - FineClusterOrigin();
         int3 fine = int3(floor(relative/float3(1.5,1.5,2.0)));
@@ -442,16 +432,11 @@ LightIterator BeginSurfaceLights(float3 pos, bool primary = false)
             offset = ClusterBase(uint3(fine.xy,fine.z+8))+1u;
     }
     uint base = offset - 1u;
-    if (legacy)
-        iter.pendingWords = AllLightWords(lightCount);
-    else
-    {
-        uint header = sharedLightGrid[ClusterHeaders+base/10u];
-        // Fall back to the original iterator if the two grid resolutions
-        // rounded to different cell types at a boundary.
-        if (iter.tree != ((header & DenseCluster) != 0u)) return CoarseLights(iter);
-        iter.pendingWords = ClusterWords(header,primary);
-    }
+    uint header = sharedLightGrid[ClusterHeaders+base/10u];
+    // Fall back to the original iterator if the two grid resolutions
+    // rounded to different cell types at a boundary.
+    if (iter.tree != ((header & DenseCluster) != 0u)) return CoarseLights(iter);
+    iter.pendingWords = ClusterWords(header,primary);
     iter.cluster = offset;
     return iter;
 }

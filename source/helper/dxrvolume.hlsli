@@ -89,20 +89,5 @@ float4 FogAt(uint2 pixel, float distanceToEye)
     const float2 xy = clamp(uv * float2(160,90) - 0.5, 0.0, float2(159,89));
     const uint slices = fogSlices;
     const float z = sqrt(saturate(distanceToEye / 96.0)) * float(slices);
-    [branch]
-    if (!(disabledOptimizations & DisableFogFilter))
-        return fogVolume.SampleLevel(linearClamp,(float3(xy,z)+0.5)/float3(160,90,33),0.0);
-    const uint slice = min(slices - 1u, uint(z));
-    const uint2 a = uint2(xy), b = min(a + 1u, uint2(159,89));
-    const float2 f = frac(xy);
-    float4 sum = 0.0;
-    [unroll]
-    for (uint k = 0; k < 2; ++k)
-    {
-        const uint layer = slice + k;
-        const float4 top = lerp(fogVolume.Load(int4(a.x,a.y,layer,0)),fogVolume.Load(int4(b.x,a.y,layer,0)),f.x);
-        const float4 bottom = lerp(fogVolume.Load(int4(a.x,b.y,layer,0)),fogVolume.Load(int4(b.x,b.y,layer,0)),f.x);
-        sum += lerp(top,bottom,f.y) * (k == 0 ? 1.0 - (z - slice) : z - slice);
-    }
-    return sum;
+    return fogVolume.SampleLevel(linearClamp,(float3(xy,z)+0.5)/float3(160,90,33),0.0);
 }

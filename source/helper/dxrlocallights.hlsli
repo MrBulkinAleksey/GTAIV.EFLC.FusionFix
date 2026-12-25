@@ -289,7 +289,7 @@ float3 SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tail
         if (power < 0.002) continue;
         const uint index = rank == 0u ? best.x : rank == 1u ? best.y : chosen;
         LocalLight lamp = lights[index];
-        const bool cache = rank != 1u || !(disabledOptimizations & DisableSecondShadow);
+        const bool cache = true;
         uint key = rank == 0u ? hints.x : rank == 1u && hints.y ? hints.y : pairHint;
         float3 offset = 0.0;
         float weak = 0.0;
@@ -395,7 +395,7 @@ float3 LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, flo
     bool2 reserved = false;
     float windowSum = 0.0;
     [loop]
-    while (NextLight(iter,index,0.0,9u,!(disabledOptimizations & DisableSparseLights)))
+    while (NextLight(iter,index,0.0,9u,true))
     {
         if (lights[index].flags & LightFlagEmergency) continue;
         if ((flags & FlagLocalShadows) && (lights[index].flags & (LightFlagWindow | LightFlagOutdoorFill)))

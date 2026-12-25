@@ -73,7 +73,6 @@ bool OccludesSegment(uint key, float3 origin, float3 dir, float limit, float min
 bool FogSunBlocked(float3 p, float3 view, float limit, uint k, uint slices,
     inout uint hint, inout uint coveredThrough)
 {
-    if (disabledOptimizations & DisableFogBlockers) return TraceShadowAny(p,sunDirection,limit);
     CountEvent(42);
     if (k <= coveredThrough)
     {

@@ -516,7 +516,7 @@ SpriteStack GatherSprites(RayDesc ray, float solidDistance, float blocker, float
     stack.transmission = 1.0;
     if ((debugView && debugView != 6u && debugView != 8u) || (!particleCount && !distantCount)) return stack;
     uint localCount = min(particleCount,64u);
-    bool grouped = particleCount > 8u && particleCount <= 64u && !(disabledOptimizations & DisableEmptySegments);
+    bool grouped = particleCount > 8u && particleCount <= 64u;
     uint2 candidates = 0u;
     [branch] if (grouped)
     {

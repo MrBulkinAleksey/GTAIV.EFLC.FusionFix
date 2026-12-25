@@ -4,7 +4,6 @@ static const uint FlagFog = 1u << 29;
 // intersection can skip traversal, even if the brightest lamp changes.
 bool FogShadow(float3 p, float3 dir, float limit, inout uint hint)
 {
-    if (disabledOptimizations & DisableFogBlockers) return TraceShadowAny(p,dir,limit);
     CountEvent(42);
     bool building;
     if (OccludesSegment(hint,p,dir,limit,ShadowRayMin,building))
@@ -22,7 +21,7 @@ LightIterator BeginFogLights(float3 p, out uint fogSlice)
     // constants here. Dense tree nodes retain their original visit order.
     fogSlice = 9u;
 #ifndef DXR_DIRECT_TRACE
-    if (!(disabledOptimizations & DisableFogLights) && it.inGrid && !it.tree)
+    if (it.inGrid && !it.tree)
     {
         uint cell = it.cellBase >> 1u;
         uint packed = fogWordMasks[cell >> 4u][(cell >> 2u) & 3u];
@@ -66,11 +65,10 @@ float FogApertureAttenuation(LocalLight lamp, float3 delta)
 // individually, while sparse cells intersect whole words in NextLight.
 bool NextFogLight(inout LightIterator it, out uint index, float threshold, uint slab, uint stepIndex)
 {
-    const uint depth = (disabledOptimizations & DisableFogLights) ? 0u : stepIndex;
-    [loop] while (NextLight(it,index,threshold,slab,false,depth))
+    [loop] while (NextLight(it,index,threshold,slab,false,stepIndex))
     {
-        if (!depth || !it.tree) return true;
-        if (fogDepthMasks[2u*(depth-1u)+(index >> 7u)][(index >> 5u)&3u] & (1u << (index&31u))) return true;
+        if (!stepIndex || !it.tree) return true;
+        if (fogDepthMasks[2u*(stepIndex-1u)+(index >> 7u)][(index >> 5u)&3u] & (1u << (index&31u))) return true;
     }
     return false;
 }

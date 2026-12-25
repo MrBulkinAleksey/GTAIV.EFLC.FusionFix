@@ -274,7 +274,7 @@ void ClassifyWater(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uin
     {
         occupied = 0u;
         priorTileState = 0u;
-        [branch] if ((waterHistory & ReuseWaterHistory) && !(disabledOptimizations & DisableLightingStores))
+        [branch] if (waterHistory & ReuseWaterHistory)
             priorTileState = PreviousTileState(workList[stateIndex],frame);
     }
     GroupMemoryBarrierWithGroupSync();
