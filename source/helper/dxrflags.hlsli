@@ -924,6 +924,7 @@ static DXR_SHARED const DXR_UINT QuarticLights = 1u << 21;
 static DXR_SHARED const DXR_UINT SeparateGlossyGi = 1u << 22;
 static DXR_SHARED const DXR_UINT DenoiseDiffuseGi = 1u << 23;
 static DXR_SHARED const DXR_UINT NrdCheckerboard = 1u << 24;
+static DXR_SHARED const DXR_UINT DenoiseSunShadow = 1u << 25;
 
 // Matches NRD CheckerboardMode::BLACK: valid cells on even frames satisfy
 // (x + y) % 2 == 0, flipping each frame. Noisy inputs pack into the left half.

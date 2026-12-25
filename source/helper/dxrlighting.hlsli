@@ -172,6 +172,8 @@ RWTexture2D<float4> nrdNormal : register(u43);
 RWTexture2D<float4> nrdVelocity : register(u44);
 RWTexture2D<float4> nrdIncident : register(u45);
 RWTexture2D<float4> nrdFiltered : register(u46);
+RWTexture2D<float> nrdPenumbra : register(u47);
+RWTexture2D<float> nrdShadowOut : register(u48);
 
 void ClearNrdDiffuse(uint2 cell)
 {
@@ -183,6 +185,8 @@ void ClearNrdDiffuse(uint2 cell)
     const bool checkerboard = (passOptions.w & NrdCheckerboard) != 0u;
     if (!checkerboard || NrdDiffuseActiveCell(cell.x, cell.y, frame))
         nrdIncident[uint2(NrdIncidentX(cell.x, checkerboard), cell.y)] = 0.0;
+    if (passOptions.w & DenoiseSunShadow)
+        nrdPenumbra[cell] = 65504.0;
 }
 
 void StoreNrdDiffuse(uint2 cell, LightingReceiver r, float3 rgb, float distanceToHit, bool writeIncident)
@@ -402,6 +406,8 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
         StoreNrdDiffuse(id.xy,r,max(indirect,0.0)*fade,bounceDistance,
             !checkerboard || NrdDiffuseActiveCell(id.x,id.y,frame));
         indirect = 0.0;
+        if (passOptions.w & DenoiseSunShadow)
+            nrdPenumbra[id.xy] = sunShadow > 0.0 ? (building ? 0.25 : 0.04) : 65504.0;
     }
 #endif
     const bool separateGloss = (passOptions.w & SeparateGlossyGi) != 0u;

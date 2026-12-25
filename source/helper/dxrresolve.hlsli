@@ -181,6 +181,17 @@ ResolveTap LoadResolveTap(int2 cell)
         if (all(isfinite(bounce)) && any(bounce > 0.0))
             sampleData.glossy = PackCacheHdr10(UnpackCacheHdr10(sampleData.glossy) + max(bounce,0.0));
     }
+    [branch] if (passOptions.w & DenoiseSunShadow)
+    {
+        if (nrdDepth[cell] < 1000.0)
+        {
+            const float sunVis = saturate(nrdShadowOut[cell]);
+            const float direct = RadiancePeak(sunColor) * sunIntensity * saturate(dot(sampleData.normal, sunDirection));
+            const float maxSunShadow = direct > 0.0 ? 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05) : 0.0;
+            const float sigmaShadow = min(maxSunShadow * (1.0 - sunVis), 0.65);
+            sampleData.delta.w = max(sampleData.delta.w * (1.0 - sunVis), sigmaShadow);
+        }
+    }
     sampleData.state = ResolveReady;
     return sampleData;
 }

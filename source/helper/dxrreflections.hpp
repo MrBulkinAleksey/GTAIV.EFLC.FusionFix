@@ -1054,15 +1054,17 @@ namespace DxrReflections
                     cb.sunIntensity, plannedShadows, cb.flashWords, lastSurface && (cb.flags & F::HistoryValid)) : 0u;
                 const bool shadeSurface = (surfaceOptions & HasSurfaceDispatch) != 0u;
                 const bool nrdCheckerboard = (cb.flags & F::FastChecker) != 0u;
+                const bool denoiseSun = (plannedShadows & SunShadowPass) != 0u;
                 const bool denoiseGi = nrdDiffuse.Prepare(diffuseGi && shadeSurface && (frame->Flags & F::NrdDiffuse),
-                    nrdCheckerboard,device,slot,*frame,width,height,texWidth,texHeight,
+                    nrdCheckerboard,denoiseSun,device,slot,*frame,width,height,texWidth,texHeight,
                     resetCache || !sameRaster || !(cb.flags & F::HistoryValid) || (extras.changedCoverage & F::ScreenGI),
                     [&](UINT w, UINT h, DXGI_FORMAT fmt) { return CreateUavTexture(w,h,fmt); },log);
                 // The built-in histories exclude the bounce while NRD is active.
                 if (denoiseGi != lastNrd) surfaceOptions &= ~HasSurfaceHistory;
                 if (denoiseGi)
                 {
-                    surfaceOptions |= DenoiseDiffuseGi | (nrdCheckerboard ? NrdCheckerboard : 0u);
+                    surfaceOptions |= DenoiseDiffuseGi | (nrdCheckerboard ? NrdCheckerboard : 0u) |
+                        (denoiseSun ? DenoiseSunShadow : 0u);
                     // REBLUR handles diffuse GI spatiotemporal accumulation; skip ReSTIR GI
                     // reservoir resampling, validation rays and history buffer swaps.
                     cb.giMode = RasterGiHitsOnly;
@@ -1650,7 +1652,7 @@ namespace DxrReflections
         static constexpr UINT RadianceHeight = 1280; // final 256 rows hold surface samples
         static constexpr UINT SrvCount = 33;
         static constexpr UINT UavBase = SrvCount;
-        static constexpr UINT UavCount = 47;
+        static constexpr UINT UavCount = 49;
         static constexpr UINT BindlessBase = UavBase + UavCount;
         static constexpr UINT BindlessCount = Protocol::MaxBindlessTextures;
         static constexpr UINT RadianceCacheSlot = UavBase + 6;

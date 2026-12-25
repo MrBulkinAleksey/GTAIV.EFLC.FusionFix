@@ -21,10 +21,13 @@ namespace RenderScene::DX12
         template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
         using Type = nrd::ResourceType;
         static constexpr nrd::Identifier Id = 1;
+        static constexpr nrd::Identifier ShadowId = 2;
         static constexpr std::array Types{ Type::IN_VIEWZ, Type::IN_NORMAL_ROUGHNESS, Type::IN_MV,
-            Type::IN_DIFF_RADIANCE_HITDIST, Type::OUT_DIFF_RADIANCE_HITDIST };
+            Type::IN_DIFF_RADIANCE_HITDIST, Type::OUT_DIFF_RADIANCE_HITDIST,
+            Type::IN_PENUMBRA, Type::OUT_SHADOW_TRANSLUCENCY };
         static constexpr std::array Formats{ DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R10G10B10A2_UNORM,
-            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT };
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT };
 
         static void Require(bool ok, const char* message)
         {
@@ -38,10 +41,15 @@ namespace RenderScene::DX12
             {
             case F::R8_UNORM: return DXGI_FORMAT_R8_UNORM;
             case F::R8_UINT: return DXGI_FORMAT_R8_UINT;
+            case F::RG8_UNORM: return DXGI_FORMAT_R8G8_UNORM;
+            case F::RGBA8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM;
+            case F::R16_UNORM: return DXGI_FORMAT_R16_UNORM;
             case F::R16_UINT: return DXGI_FORMAT_R16_UINT;
             case F::R16_SFLOAT: return DXGI_FORMAT_R16_FLOAT;
+            case F::RG16_SFLOAT: return DXGI_FORMAT_R16G16_FLOAT;
             case F::R32_SFLOAT: return DXGI_FORMAT_R32_FLOAT;
             case F::R10_G10_B10_A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
+            case F::R11_G11_B10_UFLOAT: return DXGI_FORMAT_R11G11B10_FLOAT;
             case F::RGBA16_SFLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
             default: throw std::runtime_error("unsupported REBLUR pool format");
             }
@@ -74,6 +82,7 @@ namespace RenderScene::DX12
             const nrd::DispatchDesc* jobs = nullptr;
             uint32_t count = 0;
             bool lastCheckerboard = false;
+            bool lastSun = false;
             NrdCamera previous{};
 
             ~Runtime()
@@ -104,10 +113,13 @@ namespace RenderScene::DX12
                 settings = Symbol<decltype(settings)>("SetCommonSettings");
                 denoiserSettings = Symbol<decltype(denoiserSettings)>("SetDenoiserSettings");
                 dispatches = Symbol<decltype(dispatches)>("GetComputeDispatches");
-                const nrd::DenoiserDesc denoiser{Id,nrd::Denoiser::REBLUR_DIFFUSE};
-                const nrd::InstanceCreationDesc create{{},&denoiser,1};
+                const nrd::DenoiserDesc denoisers[] = {
+                    {Id,nrd::Denoiser::REBLUR_DIFFUSE},
+                    {ShadowId,nrd::Denoiser::SIGMA_SHADOW},
+                };
+                const nrd::InstanceCreationDesc create{{},denoisers,2};
                 Require(Symbol<decltype(&nrd::CreateInstance)>("CreateInstance")(create,instance) == nrd::Result::SUCCESS,
-                    "cannot create REBLUR_DIFFUSE");
+                    "cannot create REBLUR_DIFFUSE + SIGMA_SHADOW");
                 desc = Symbol<decltype(&nrd::GetInstanceDesc)>("GetInstanceDesc")(*instance);
             }
 
@@ -188,7 +200,7 @@ namespace RenderScene::DX12
                 for (UINT i = 0; i < desc->transientPoolSize; ++i)
                     add(Format(desc->transientPool[i].format),desc->transientPool[i].downsampleFactor);
                 barriers.resize(textures.size()+1);
-                log("DXR NRD REBLUR_DIFFUSE %ux%u: %.2f MiB textures",unsigned(width),unsigned(height),double(bytes)/1048576.0);
+                log("DXR NRD REBLUR_DIFFUSE + SIGMA_SHADOW %ux%u: %.2f MiB textures",unsigned(width),unsigned(height),double(bytes)/1048576.0);
             }
 
             Texture* Resource(const nrd::ResourceDesc& r)
@@ -205,11 +217,11 @@ namespace RenderScene::DX12
             }
 
             void Prepare(ID3D12Device* device, UINT slot, const FrameData& frame, UINT w, UINT h, bool reset,
-                bool checkerboard)
+                bool checkerboard, bool denoiseSun)
             {
                 NrdCamera camera;
                 Require(camera.Read(frame,w,h),"invalid camera");
-                if (checkerboard != lastCheckerboard) reset = true;
+                if (checkerboard != lastCheckerboard || denoiseSun != lastSun) reset = true;
                 if (reset) previous = camera;
                 nrd::CommonSettings common{};
                 common.frameIndex = frame.FrameIndex;
@@ -230,11 +242,23 @@ namespace RenderScene::DX12
                 }
                 nrd::ReblurSettings reblur{};
                 reblur.checkerboardMode = checkerboard ? nrd::CheckerboardMode::BLACK : nrd::CheckerboardMode::OFF;
+                const nrd::Identifier ids[2] = {Id, ShadowId};
+                const uint32_t idCount = denoiseSun ? 2u : 1u;
                 Require(settings(*instance,common) == nrd::Result::SUCCESS &&
-                    denoiserSettings(*instance,Id,&reblur) == nrd::Result::SUCCESS &&
-                    dispatches(*instance,&Id,1,jobs,count) == nrd::Result::SUCCESS && count &&
-                    count <= desc->descriptorPoolDesc.setsMaxNum,"invalid REBLUR dispatch plan");
+                    denoiserSettings(*instance,Id,&reblur) == nrd::Result::SUCCESS,"invalid REBLUR settings");
+                if (denoiseSun)
+                {
+                    nrd::SigmaSettings sigma{};
+                    sigma.lightDirection[0] = frame.SunDirection[0];
+                    sigma.lightDirection[1] = frame.SunDirection[1];
+                    sigma.lightDirection[2] = frame.SunDirection[2];
+                    Require(denoiserSettings(*instance,ShadowId,&sigma) == nrd::Result::SUCCESS,
+                        "invalid SIGMA settings");
+                }
+                Require(dispatches(*instance,ids,idCount,jobs,count) == nrd::Result::SUCCESS && count &&
+                    count <= desc->descriptorPoolDesc.setsMaxNum,"invalid NRD dispatch plan");
                 lastCheckerboard = checkerboard;
+                lastSun = denoiseSun;
                 previous = camera;
                 for (UINT i = 0; i < count; ++i)
                 {
@@ -344,7 +368,7 @@ namespace RenderScene::DX12
         }
 
         template<class Create>
-        bool Prepare(bool enabled, bool checkerboard, ID3D12Device* device, UINT slot, const FrameData& frame,
+        bool Prepare(bool enabled, bool checkerboard, bool denoiseSun, ID3D12Device* device, UINT slot, const FrameData& frame,
             UINT w, UINT h, UINT capacityW, UINT capacityH, bool reset, Create create, Log log)
         {
             // This descriptor slice has passed its fence. Other slices
@@ -360,10 +384,10 @@ namespace RenderScene::DX12
                         next->Init(device,capacityW,capacityH,create,log);
                         runtime = std::move(next);
                     }
-                    const bool changedMode = active && runtime->lastCheckerboard != checkerboard;
-                    runtime->Prepare(device,slot,frame,w,h,reset || !active,checkerboard);
-                    if (!active) log("DXR NRD REBLUR_DIFFUSE enabled (checkerboard %u)",unsigned(checkerboard));
-                    else if (changedMode) log("DXR NRD REBLUR_DIFFUSE checkerboard %u",unsigned(checkerboard));
+                    const bool changedMode = active && (runtime->lastCheckerboard != checkerboard || runtime->lastSun != denoiseSun);
+                    runtime->Prepare(device,slot,frame,w,h,reset || !active,checkerboard,denoiseSun);
+                    if (!active) log("DXR NRD REBLUR_DIFFUSE enabled (checkerboard %u, sigma sun %u)",unsigned(checkerboard),unsigned(denoiseSun));
+                    else if (changedMode) log("DXR NRD REBLUR_DIFFUSE checkerboard %u, sigma sun %u",unsigned(checkerboard),unsigned(denoiseSun));
                     inFlight[slot] = active = true;
                     return true;
                 }
