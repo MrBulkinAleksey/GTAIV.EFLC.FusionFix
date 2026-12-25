@@ -1,10 +1,4 @@
 // The previous buffer uses last frame's ranking. Zero decodes to UINT_MAX.
-uint CurrentLightIndex(uint oldIndex)
-{
-    const uint pair = previousToCurrent[oldIndex >> 3u][(oldIndex >> 1u) & 3u];
-    return RemappedLightIndex(pair,oldIndex);
-}
-
 float AperturePower(LocalLight lamp, float3 delta, float3 n)
 {
     const float d2 = dot(delta,delta);

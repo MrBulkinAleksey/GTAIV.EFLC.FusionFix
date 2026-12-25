@@ -954,7 +954,11 @@ float3 SurfaceSkySpecular(float3 normal, float3 viewDir, float hitRoughness, flo
     return environment * fresnel * (1.0 - 0.75 * rough);
 }
 
-uint CurrentLightIndex(uint oldIndex);
+uint CurrentLightIndex(uint oldIndex)
+{
+    const uint pair = previousToCurrent[oldIndex >> 3u][(oldIndex >> 1u) & 3u];
+    return RemappedLightIndex(pair,oldIndex);
+}
 
 // Clear disc half-angle. The wider overcast lobe approximates diffuse cloud light.
 float SunTangent() { return lerp(0.00465,0.036,saturate(gridOrigin.z)); }
