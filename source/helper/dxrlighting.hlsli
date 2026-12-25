@@ -357,7 +357,7 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
                 {
                     float t, diffuseWeight;
                     const float4 emission = TraceLightingEmission(ray,solid ? hit.t : ray.TMax,t,false);
-                    const bool needWeight = (disabledOptimizations & DisableSignWeights) || t >= 0.0;
+                    const bool needWeight = t >= 0.0;
                     float3 guided = SampleSign(pixel, origin, n, ray.Direction, state, diffuseWeight, needWeight);
                     if (t >= 0.0)
                     {
@@ -373,7 +373,7 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
             {
                 float t, diffuseWeight;
                 const float4 emission = TraceLightingEmission(ray,solid ? hit.t : ray.TMax,t,false);
-                const bool needWeight = (disabledOptimizations & DisableSignWeights) || t >= 0.0;
+                const bool needWeight = t >= 0.0;
                 float3 guided = SampleSign(pixel, origin, n, ray.Direction, state, diffuseWeight, needWeight);
                 if (t >= 0.0)
                 {

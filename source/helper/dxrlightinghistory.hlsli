@@ -182,7 +182,6 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     const float trust = 1.0 - reprojection.reactive;
     const float2 nearest = reprojection.nearest;
     const float stable = LightingStability(nearest.y,luma);
-    const bool reuseTaps = !(disabledOptimizations & DisableLightingTaps);
     const float shadowPersistence = lerp(0.84, 0.46, saturate(velocity / 16.0));
     float4 history = 0.0;
     float4 result = sampleValue;
@@ -194,8 +193,7 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
     // has zero weight, the same tap also contributes nothing below.
     const float nearestAlignment = smoothstep(0.82,0.97,nearest.x);
     // Empty cells invalidate the surface without clearing their payload.
-    // The comparison path must also respect this validity check.
-    const bool useNearest = nearest.x > InvalidAlignment && (!reuseTaps || (nearestAlignment > 0.0 && stable > 0.0));
+    const bool useNearest = nearest.x > InvalidAlignment && nearestAlignment > 0.0 && stable > 0.0;
     [branch] if (useNearest)
     {
         history = previousLighting[tap];
@@ -236,11 +234,10 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
                                 ((i & 2) ? otherWeight.y : nearWeight.y);
         // LightingCoordinate clamps to [0,last]. Only the zero-weight
         // neighbour above the last cell can be out of bounds.
-        if (i != 0 && (reuseTaps ? footprint == 0.0 : any(at * 2 >= int2(renderSize)))) continue;
-        const bool sameTap = reuseTaps && i == 0;
+        if (i != 0 && footprint == 0.0) continue;
         float alignment = nearest.x;
         float stability = stable;
-        [branch] if (!sameTap)
+        if (i != 0)
         {
             float2 other = MatchLightingSurface(at,reprojection.depth,n,reprojection.category);
             alignment = other.x;
@@ -248,15 +245,14 @@ float4 AccumulateLighting(uint2 cell, uint2 pixel, float3 relativePos, float3 n,
         }
         if (alignment <= InvalidAlignment) continue;
         const float k = footprint * smoothstep(0.86,0.98,alignment) * stability;
-        [branch] if (reuseTaps && k == 0.0) continue;
-        float4 priorTap = history;
-        [branch] if (!sameTap) priorTap = previousLighting[at];
+        if (k == 0.0) continue;
+        float4 priorTap = i == 0 ? history : previousLighting[at];
         if (!all(isfinite(priorTap))) continue;
         sum += priorTap * k;
         if (separate)
         {
-            float4 loss = lastOcclusion;
-            [branch] if (!sameTap) loss = UnpackRgba8(receiverMaterials[VisibilityIndex(uint2(at),parity ^ 1u)]);
+            float4 loss = i == 0 ? lastOcclusion :
+                UnpackRgba8(receiverMaterials[VisibilityIndex(uint2(at),parity ^ 1u)]);
             priorOcclusion += loss*k;
         }
         if (useShort)

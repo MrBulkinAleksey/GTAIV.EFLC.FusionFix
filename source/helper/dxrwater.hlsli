@@ -577,7 +577,7 @@ void TraceWater(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint l
     if ((waterHistory & ReuseWaterHistory) && (flags & FlagHistoryValid))
     {
         float3 virtualHit = projection.virtualHit;
-        if ((waterFlags & WaterReflection) && !(disabledOptimizations & DisableTemporalTile))
+        if (waterFlags & WaterReflection)
         {
             const bool donor = projection.reuse && projection.remote && projection.travel > 0.0;
             waterTravel[lane] = donor ? float4(projection.travel,value.w,projection.normalXY) : 0.0;

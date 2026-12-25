@@ -156,21 +156,16 @@ float4 CacheTemporalTap(int index, float4 color, float4 guide)
 
 float4 CurrentTap(int2 pixel, int index)
 {
-    [branch]
-    if (disabledOptimizations & DisableTemporalTile) return outputReflection[pixel];
     return temporalColor[index];
 }
 
 float4 CurrentGuide(int2 pixel, int index)
 {
-    [branch]
-    if (disabledOptimizations & DisableTemporalTile) return reflectionGuide[pixel];
     return temporalGuide[index];
 }
 
 float3 CurrentNormal(float2 xy, int index)
 {
-    if (disabledOptimizations & DisableTemporalTile) return UnpackOctNormal(xy);
     return float3(xy,temporalNormalZ[index]);
 }
 
@@ -219,7 +214,6 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     const bool dispatched = RemapTile(id);
     const int centreIndex = int(lane / 8u + 1u) * 10 + int(lane % 8u + 1u);
-    const bool tiled = !(disabledOptimizations & DisableTemporalTile);
     const uint2 coord = id.xy;
     const bool inside = dispatched && all(coord < renderSize);
     float4 current = 0.0, guide = 0.0;
@@ -229,18 +223,15 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         guide = reflectionGuide[coord];
     }
     const float2 encodedNormal = guide.xy;
-    if (tiled)
+    if (inside) guide = CacheTemporalTap(centreIndex,current,guide);
+    if (dispatched && lane < 36u)
     {
-        if (inside) guide = CacheTemporalTap(centreIndex,current,guide);
-        if (dispatched && lane < 36u)
-        {
-            const TileBorderTap tap = ReflectionBorder(lane,1u);
-            const int2 p = int2(coord & ~7u) - 1 + int2(tap.x,tap.y);
-            if (all(p >= 0) && all(p < int2(renderSize)))
-                CacheTemporalTap(int(tap.y * 10u + tap.x),outputReflection[p],reflectionGuide[p]);
-        }
-        GroupMemoryBarrierWithGroupSync();
+        const TileBorderTap tap = ReflectionBorder(lane,1u);
+        const int2 p = int2(coord & ~7u) - 1 + int2(tap.x,tap.y);
+        if (all(p >= 0) && all(p < int2(renderSize)))
+            CacheTemporalTap(int(tap.y * 10u + tap.x),outputReflection[p],reflectionGuide[p]);
     }
+    GroupMemoryBarrierWithGroupSync();
     if (!inside) return;
     const bool transientHit = guide.w < -1.0;
     const bool movingHit = guide.w < 0.0;
@@ -315,7 +306,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             const float3 relativePos = RelativeWorldAt(int2(coord), valid);
             const bool exportHit = (flags & FlagEnhancedInputs) && ExportsHitMotion(guide.z,guide.w,transientHit);
             float travel = guide.z;
-            [branch] if (tiled && valid && !movingHit && (virtualImage || exportHit))
+            [branch] if (valid && !movingHit && (virtualImage || exportHit))
                 travel = FilterVirtualTravel(int2(coord),centreIndex,length(relativePos),current.a,guide,receiverNormal);
             const float3 mirrored = valid && (virtualImage || exportHit) ?
                 PreviousMirrorPoint(relativePos,travel,receiverNormal,objectMotion) : relativePos;
@@ -435,7 +426,7 @@ void Temporal(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         // A fresh smooth or moving hit uses neither the history clamp nor
         // the rough-surface outlier limit.
         [branch]
-        if (!tiled || !fresh || (!movingHit && guide.w >= 0.25 && !debugView))
+        if (!fresh || (!movingHit && guide.w >= 0.25 && !debugView))
         {
             [unroll]
             for (int y = -1; y <= 1; ++y)
@@ -524,7 +515,7 @@ bool LoadFilterTap(uint index, int2 q)
     float4 guide = reflectionGuide[q];
     const bool hit = color.a > 0.08 && depth > 0.0;
     float normalZ = 0.0;
-    [branch] if (!(disabledOptimizations & DisableFilterTile) && hit && SpatialNormalNeeded(guide.w))
+    [branch] if (hit && SpatialNormalNeeded(guide.w))
     {
         const float3 normal = UnpackOctNormal(guide.xy);
         guide.xy = normal.xy;
@@ -537,7 +528,6 @@ bool LoadFilterTap(uint index, int2 q)
 
 float3 FilterNormal(float2 xy, int index)
 {
-    if (disabledOptimizations & DisableFilterTile) return UnpackOctNormal(xy);
     return float3(xy,tileDepthNormalZ[index].y);
 }
 
@@ -563,8 +553,7 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     bool spatial = false;
     if (dispatched) spatial = LoadFilterTap(uint(centreIndex), int2(id.xy));
     GroupMemoryBarrierWithGroupSync();
-    const uint footprint = (disabledOptimizations & DisableFilterTile) ? 0xffffffu :
-        FilterBorderMask(lane % 8u, lane / 8u);
+    const uint footprint = FilterBorderMask(lane % 8u, lane / 8u);
     const uint waveEdges = WaveActiveBitOr(spatial ? footprint : 0u);
     if (waveEdges && WaveIsFirstLane()) InterlockedOr(needHalo,waveEdges);
     GroupMemoryBarrierWithGroupSync();
