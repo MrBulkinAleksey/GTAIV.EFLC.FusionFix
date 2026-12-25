@@ -347,11 +347,15 @@ static const uint JobScreen = 128u;
 
 struct ReflectionJob
 {
-    uint2 pixel;
-    RayDesc ray;
+    uint pixel;
+    float3 rayOrigin;
+    float3 rayDirection;
+    uint rayRange;
     SurfaceHit surfaceHit;
-    float3 shading, mapped;
-    float viewDepth, rough, remote;
+    uint shadingOct;
+    uint2 mappedHalf;
+    float viewDepth;
+    uint roughRemote;
     uint options;
 };
 
@@ -617,17 +621,19 @@ void GatherReflection(uint3 id, out ReflectionJob job)
             }
             else CountEvent(31);
         }
-        job.pixel = id.xy;
-        job.ray = ray;
-        job.shading = shading;
+        job.pixel = (id.x & 0xffffu) | (id.y << 16u);
+        job.rayOrigin = ray.Origin;
+        job.rayDirection = ray.Direction;
+        job.rayRange = f32tof16(ray.TMin) | (f32tof16(ray.TMax) << 16u);
+        const float2 shadingOct = PackOctNormal(shading);
+        job.shadingOct = f32tof16(shadingOct.x) | (f32tof16(shadingOct.y) << 16u);
         job.viewDepth = viewDepth;
-        job.rough = rough;
+        job.roughRemote = f32tof16(rough) | (f32tof16(remote) << 16u);
         bool coarse = savings > 0.25;
         job.options = (paint ? JobPaint : 0u) | (mirror ? JobMirror : 0u) | (mappedHit ? JobMapped : 0u) |
             (foreground ? JobForeground : 0u) | (coarse ? JobCoarse : 0u) | (vehicle ? JobVehicle : 0u) |
             (fromScreen ? JobScreen : 0u);
-        job.remote = remote;
-        job.mapped = mapped;
+        job.mappedHalf = uint2(f32tof16(mapped.r) | (f32tof16(mapped.g) << 16u), f32tof16(mapped.b));
         if (!mappedHit || foreground)
         {
             CountEvent(2);
@@ -646,10 +652,10 @@ void GatherReflection(uint3 id, out ReflectionJob job)
 
 void FinishReflection(ReflectionJob job)
 {
-    uint2 id = job.pixel;
-    float3 shading = job.shading;
+    uint2 id = uint2(job.pixel & 0xffffu, job.pixel >> 16u);
+    float3 shading = UnpackOctNormal(float2(f16tof32(job.shadingOct), f16tof32(job.shadingOct >> 16u)));
     float viewDepth = job.viewDepth;
-    float rough = job.rough;
+    float rough = f16tof32(job.roughRemote);
     float4 motion = 0.0;
     uint sharpWord = 0u;
     float hitDist = -1.0;
@@ -659,10 +665,14 @@ void FinishReflection(ReflectionJob job)
 
     {
         float3 eye = EyePosition();
-        RayDesc ray = job.ray;
+        RayDesc ray;
+        ray.Origin = job.rayOrigin;
+        ray.Direction = job.rayDirection;
+        ray.TMin = f16tof32(job.rayRange);
+        ray.TMax = f16tof32(job.rayRange >> 16u);
         float3 reflDir = ray.Direction;
-        float remote = job.remote;
-        float3 mapped = job.mapped;
+        float remote = f16tof32(job.roughRemote >> 16u);
+        float3 mapped = float3(f16tof32(job.mappedHalf.x), f16tof32(job.mappedHalf.x >> 16u), f16tof32(job.mappedHalf.y));
         bool mappedHit = (job.options & JobMapped) != 0u, foreground = (job.options & JobForeground) != 0u;
         bool paint = (job.options & JobPaint) != 0u, mirror = (job.options & JobMirror) != 0u;
         bool solid = (job.options & JobSurface) != 0u;
