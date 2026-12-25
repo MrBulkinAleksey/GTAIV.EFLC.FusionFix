@@ -1415,15 +1415,17 @@ namespace DxrReflections
                     else cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
                 }
                 // Order classification writes before TileArgs and tracing/lighting passes.
+                const auto& currentHistory = reflectionHistory[parity ^ 1u];
+                ID3D12Resource* const surfaceBuffer = gbuffer ? gbuffer.Get() : lightingGbuffer.Get();
                 UavBarriers(cmd, {
                     (tiled || profile || tiledWater || detectWater) ? workList.Get() : nullptr,
-                    (reflections || shadeSurface) ? rasterSurfaces.Get() : nullptr,
+                    (reflections || shadeSurface) ? surfaceBuffer : nullptr,
                     ((reflections || shadeSurface) && receiverMaterials) ? receiverMaterials.Get() : nullptr,
                     reflections ? output : nullptr,
                     reflections ? reflectionGuide.Get() : nullptr,
                     reflections ? reflectionMotion.Get() : nullptr,
-                    reflections ? currentReflectionColor.Get() : nullptr,
-                    reflections ? currentReflectionGeometry.Get() : nullptr,
+                    reflections ? currentHistory.color.Get() : nullptr,
+                    reflections ? currentHistory.geometry.Get() : nullptr,
                     (tiledWater || detectWater) ? waterDelta.Get() : nullptr
                 });
                 mark(1);
@@ -1443,15 +1445,15 @@ namespace DxrReflections
                 };
                 const bool sorted = trace && trace == psoSorted.Get();
                 dispatch(trace, { output, reflectionGuide.Get(), reflectionMotion.Get(),
-                    currentReflectionGeometry.Get(), mirrorLayer.Get() });
+                    currentHistory.geometry.Get(), mirrorLayer.Get() });
                 mark(2, reflections || tiledWater);
 
                 dispatch(psoFill.Get(), { output, reflectionGuide.Get(),
-                    currentReflectionGeometry.Get(), mirrorLayer.Get() });
+                    currentHistory.geometry.Get(), mirrorLayer.Get() });
                 mark(3, reflections);
 
-                dispatch(psoTemporal.Get(), { currentReflectionColor.Get(),
-                    currentReflectionGeometry.Get(), reflectionMotion.Get() });
+                dispatch(psoTemporal.Get(), { currentHistory.color.Get(),
+                    currentHistory.geometry.Get(), reflectionMotion.Get() });
                 mark(4, reflections);
 
                 // Lighting also reads reflection guides. Emit targeted UAV barriers
