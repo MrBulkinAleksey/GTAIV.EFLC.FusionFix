@@ -678,10 +678,13 @@ void Filter(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             }
         }
     }
+    // Preserve thin geometry when very few neighbours match the centre tap.
+    const float neighbourTrust = saturate((weight - 1.0) * 2.0);
+    const float3 filtered = lerp(centre.rgb, sum / weight, neighbourTrust);
     // Bound each sample before the game reprojects it. Ordinary surfaces
     // retain the SSR ceiling. Native stop lamps can exceed 20 in this buffer.
     const float ceiling = overlay && displacement.w == 0.0 ? clamp(displacement.y, 8.0, 32.0) : 8.0;
     float3 sharp = 0.0;
     [branch] if (guide.z > 0.0) sharp = SharpRadiance(coord, guide.w);
-    outputReflection[coord] = float4(min(sum / weight + sharp, ceiling), depthC);
+    outputReflection[coord] = float4(min(filtered + sharp, ceiling), depthC);
 }

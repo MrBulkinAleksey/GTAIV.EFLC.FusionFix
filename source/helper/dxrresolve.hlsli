@@ -581,6 +581,8 @@ void ResolveLighting(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         float ao = occlusion.a;
         if (!(flags & FlagScreenAO) && !(qualityFlags & DisableContactGI))
             ao = AmbientBounceLoss(ao,saturate(dot(tint,float3(0.2126,0.7152,0.0722))));
+        const float directLuma = dot(max(shadowable, 0.0), float3(0.2126, 0.7152, 0.0722));
+        ao *= 1.0 - 0.65 * smoothstep(0.35, 1.2, directLuma);
         ambientLoss = ambient * ao;
     }
     else if ((flags & FlagHasDiffuse) && (flags & (FlagSunShadows | FlagLocalShadows)))
