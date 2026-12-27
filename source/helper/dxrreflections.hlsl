@@ -242,6 +242,7 @@ RaytracingAccelerationStructure scene : register(t0);
 RaytracingAccelerationStructure shadowScene : register(t19);
 RaytracingAccelerationStructure paneScene : register(t17);
 RaytracingAccelerationStructure emitterScene : register(t18);
+RaytracingAccelerationStructure dynamicScene : register(t22);
 Texture2D<float> depthTex : register(t1);
 Texture2D<float4> sceneColor : register(t2);
 Texture2D<float4> gbufferNormal : register(t3);
@@ -746,30 +747,38 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     float3 toEye = origin - EyePosition();
     const bool distant = dot(toEye,toEye) > 35.0*35.0;
     uint extraFlags = distant && !(passOptions.w & HasLodTransitions) ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> masked;
-    masked.TraceRayInline(shadowScene, extraFlags, WorldMask, ray);
-    while (masked.Proceed())
+    const uint passes = (passOptions.w & HasDynamicScene) ? 2u : 1u;
+    [loop] for (uint passIdx = 0u; passIdx < passes; ++passIdx)
     {
-        if (masked.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-        const float t = masked.CandidateTriangleRayT();
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> masked;
+        if (passIdx == 0u) masked.TraceRayInline(shadowScene, extraFlags, WorldMask, ray);
+        else masked.TraceRayInline(dynamicScene, extraFlags, WorldMask, ray);
+        while (masked.Proceed())
+        {
+            if (masked.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+            const float t = masked.CandidateTriangleRayT();
 #if defined(DXR_DIRECT_TRACE) || defined(DXR_COMPACT_TRACE)
-        // These reflection kernels inline a shadow query at every secondary
-        // light. Keep the base-mip cutout path there. The reflected surface
-        // itself and the primary lighting pass retain projected filtering.
-        const float footprintDistance = 0.0;
+            // These reflection kernels inline a shadow query at every secondary
+            // light. Keep the base-mip cutout path there. The reflected surface
+            // itself and the primary lighting pass retain projected filtering.
+            const float footprintDistance = 0.0;
 #else
-        const float footprintDistance = t;
+            const float footprintDistance = t;
 #endif
-        if (AcceptCandidateAlpha(masked.CandidateInstanceID(),masked.CandidatePrimitiveIndex(),
-                masked.CandidateTriangleBarycentrics(),dir,footprintDistance,distant || t > 18.0))
-            masked.CommitNonOpaqueTriangleHit();
+            if (AcceptCandidateAlpha(masked.CandidateInstanceID(),masked.CandidatePrimitiveIndex(),
+                    masked.CandidateTriangleBarycentrics(),dir,footprintDistance,distant || t > 18.0))
+                masked.CommitNonOpaqueTriangleHit();
+        }
+        if (masked.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            uint instanceId = masked.CommittedInstanceID();
+            uint info = instanceMeta.Load(instanceId * MetaStride + MetaBlockerInfo);
+            building = (info & 1u) != 0u;
+            if (info >> 1u) key = 1u + 4u*instanceId + (masked.CommittedPrimitiveIndex() & 3u);
+            return true;
+        }
     }
-    if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-    uint instanceId = masked.CommittedInstanceID();
-    uint info = instanceMeta.Load(instanceId * MetaStride + MetaBlockerInfo);
-    building = (info & 1u) != 0u;
-    if (info >> 1u) key = 1u + 4u*instanceId + (masked.CommittedPrimitiveIndex() & 3u);
-    return true;
+    return false;
 }
 
 bool TraceShadowAny(float3 origin, float3 dir, float maxDist)

@@ -459,6 +459,8 @@ namespace DxrScene
         }
         ID3D12Device5* Device5() const { return device.Get(); }
         ID3D12Resource* Top() const { return top.Get(); }
+        ID3D12Resource* DynamicTop() const { return splitTop ? dynamicTop.Get() : nullptr; }
+        bool HasDynamicTop() const { return splitTop && dynamicTop != nullptr; }
         ID3D12Resource* ShadowTop() const { return shadowCount ? shadowTop.Get() : Top(); }
         ID3D12Resource* PaneTop() const { return subsetCounts[0] ? subsets[0].Get() : Top(); }
         ID3D12Resource* EmitterTop() const { return subsetCounts[1] ? subsets[1].Get() : Top(); }
@@ -951,6 +953,11 @@ namespace DxrScene
             return batch.count;
         }
         ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload;
+        static constexpr UINT DynamicTlasCapacity = 4096;
+        ComPtr<ID3D12Resource> dynamicTop, dynamicScratch;
+        UINT dynamicTlasCount = 0, staticTlasCount = 0, dynamicRefits = 0;
+        bool splitTop = false;
+        uint32_t staticRebuilds = 0, staticSkipped = 0, dynamicRebuilds = 0, dynamicUpdates = 0;
         static constexpr UINT SubsetCapacity = 2048;
         static constexpr UINT64 InstanceBytes = (Protocol::MaxInstances + 2 * SubsetCapacity) *
             sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
@@ -1010,14 +1017,14 @@ namespace DxrScene
 
         // Reuse the rotating upload tail for block offsets. Only build a
         // shadow hierarchy when removing non-casters saves at least 1/8.
-        void GatherSubsets(D3D12_RAYTRACING_INSTANCE_DESC* mapped, UINT count)
+        void GatherSubsets(D3D12_RAYTRACING_INSTANCE_DESC* mapped, UINT count, bool splitWorld = false)
         {
             const bool wasCompact = worldCount != 0;
             subsetCounts[0] = subsetCounts[1] = shadowCount = worldCount = 0;
             gpuLists = false;
             if (count < 512) return;
             const bool gatherGlassAndEmitters = !subsetsDisabled && subsetScratch;
-            const bool shadow = !(subsetMode & Protocol::PerfDisable::ShadowTop) && !shadowFailed;
+            const bool shadow = !splitWorld && !(subsetMode & Protocol::PerfDisable::ShadowTop) && !shadowFailed;
             if (!gatherGlassAndEmitters && !shadow) return;
             static_assert(SubsetCapacity <= 65535);
             auto* offsets = reinterpret_cast<uint32_t*>(mapped + Protocol::MaxInstances);
@@ -1028,7 +1035,7 @@ namespace DxrScene
                 *offsets++ = shadowCount;
                 *offsets++ = UINT(InstanceBytes/64) + worldCount;
                 const auto& block = subsetBlocks[i/64];
-                worldCount += block.world;
+                if (!splitWorld) worldCount += block.world;
                 if (gatherGlassAndEmitters)
                 {
                     subsetCounts[0] += block.panes;
@@ -1038,7 +1045,7 @@ namespace DxrScene
             }
             // Remove special-only draws only when all of their queries
             // have dedicated acceleration structures. Preserve InstanceID.
-            if (!gatherGlassAndEmitters || (subsetMode & FullWorld) ||
+            if (splitWorld || !gatherGlassAndEmitters || (subsetMode & FullWorld) ||
                 subsetCounts[0] > SubsetCapacity || subsetCounts[1] > SubsetCapacity ||
                 !TopPlan::CompactWorld(count,worldCount,(subsetMode & StableTop) != 0,wasCompact))
                 worldCount = 0;
@@ -1631,10 +1638,36 @@ namespace DxrScene
             inputs.NumDescs = static_cast<UINT>(Protocol::MaxInstances);
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
             device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &sizes);
-            if (!sizes.ResultDataMaxSizeInBytes || !sizes.ScratchDataSizeInBytes)
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO fastTraceSizes{};
+            inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &fastTraceSizes);
+            const UINT64 topResultBytes = (std::max)(sizes.ResultDataMaxSizeInBytes, fastTraceSizes.ResultDataMaxSizeInBytes);
+            const UINT64 topScratchBytes = (std::max)({sizes.ScratchDataSizeInBytes, sizes.UpdateScratchDataSizeInBytes,
+                fastTraceSizes.ScratchDataSizeInBytes});
+            if (!topResultBytes || !topScratchBytes)
                 throw std::runtime_error("could not size the top-level acceleration structure");
-            top = Buffer(sizes.ResultDataMaxSizeInBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true, L"DxrWorldTlas");
-            topScratch = Buffer((std::max)(sizes.ScratchDataSizeInBytes, sizes.UpdateScratchDataSizeInBytes), false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            top = Buffer(topResultBytes, false, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true, L"DxrWorldTlas");
+            topScratch = Buffer(topScratchBytes, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+            inputs.NumDescs = DynamicTlasCapacity;
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO dynSizes{};
+            device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &dynSizes);
+            if (dynSizes.ResultDataMaxSizeInBytes && dynSizes.ScratchDataSizeInBytes)
+            {
+                try
+                {
+                    dynamicTop = Buffer(dynSizes.ResultDataMaxSizeInBytes, false,
+                        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true, L"DxrDynamicTlas");
+                    dynamicScratch = Buffer((std::max)(dynSizes.ScratchDataSizeInBytes, dynSizes.UpdateScratchDataSizeInBytes),
+                        false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
+                catch (const std::exception&)
+                {
+                    dynamicTop.Reset();
+                    dynamicScratch.Reset();
+                }
+            }
             inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
             inputs.NumDescs = SubsetCapacity;
             device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &sizes);
@@ -3300,6 +3333,10 @@ namespace DxrScene
             matchedSlots = examinedSlots = staticReuses = shiftedTails = 0;
             log("DXR TLAS decisions: %u full packet updates, %u size rebuilds, %u high churn rebuilds",
                 fullRefits,sizeRebuilds,churnRebuilds);
+            if (staticRebuilds || staticSkipped || dynamicRebuilds || dynamicUpdates)
+                log("DXR split TLAS: static %u rebuilds / %u skipped (%u inst), dynamic %u rebuilds / %u updates (%u inst)",
+                    staticRebuilds, staticSkipped, staticTlasCount, dynamicRebuilds, dynamicUpdates, dynamicTlasCount);
+            staticRebuilds = staticSkipped = dynamicRebuilds = dynamicUpdates = 0;
             log("DXR TLAS compact: %u layout switches, %u compact size rebuilds, %u compact updates, %u with count changes",
                 layoutSwitches,compactResizes,compactRefits,compactCountRefits);
             layoutSwitches = compactResizes = compactRefits = compactCountRefits = 0;
@@ -3450,6 +3487,8 @@ namespace DxrScene
             residentBytes = residentStorefrontBytes = 0;
             placedInstances = placedStorefronts = placedEmissive = 0;
             tlasPoolSize = 0;
+            splitTop = false;
+            dynamicTlasCount = staticTlasCount = dynamicRefits = 0;
             subsetCounts[0] = subsetCounts[1] = shadowCount = worldCount = shadowRefits = 0;
             gpuLists = false;
             textures.Clear();
@@ -3984,6 +4023,8 @@ namespace DxrScene
             if (known < total) residentMeta.resize(total);
             MetadataUpdates updates;
             uint32_t placed = 0;
+            uint32_t placedDynamic = 0;
+            bool dynamicChanged = false, staticChanged = false;
             uint32_t storefronts = 0;
             uint32_t emissives = 0;
             reflectors[1].clear();
@@ -4167,6 +4208,15 @@ namespace DxrScene
                     std::memcmp(reinterpret_cast<const uint8_t*>(&previousDescs[placed])+matrixBytes,
                         reinterpret_cast<const uint8_t*>(&desc)+matrixBytes,sizeof(desc)-matrixBytes) != 0;
                 const bool different = replaced || transformChanged || tailChanged;
+                if (i < dynamic)
+                {
+                    ++placedDynamic;
+                    if (different) dynamicChanged = true;
+                }
+                else if (different)
+                {
+                    staticChanged = true;
+                }
                 if (different)
                 {
                     previousMeshes[placed] = instance.Id;
@@ -4463,6 +4513,14 @@ namespace DxrScene
             if (membershipChanged) ++subsetRevision;
             subsetMode = nextMode;
             subsetsDisabled = (subsetMode & Protocol::PerfDisable::Subsets) != 0;
+            const uint32_t staticCount = count > placedDynamic ? count - placedDynamic : 0u;
+            const bool nextSplit = count >= 512u && placedDynamic > 0u && placedDynamic <= DynamicTlasCapacity &&
+                staticCount > 0u && dynamicTop && dynamicScratch && !subsetsDisabled && subsets[0] && subsets[1];
+            const bool splitModeChanged = nextSplit != splitTop;
+            const bool staticTlasDirty = nextSplit && (!splitTop || !comparable || staticChanged ||
+                staticCount != staticTlasCount || placedDynamic != dynamicTlasCount);
+            const bool dynamicTlasDirty = nextSplit && (!splitTop || !comparable || dynamicChanged ||
+                !updatedBottoms.empty() || placedDynamic != dynamicTlasCount);
             const auto priorWorldCount = worldCount;
             const auto priorShadowCount = shadowCount;
             const bool stableTop = options.stableTop && !warmingUp;
@@ -4470,31 +4528,33 @@ namespace DxrScene
                 priorWorldCount ? 0u : tlasPoolSize);
             // A compact main list and its subsets reside in GPU memory across
             // packet rotation. Pose-only refits do not need the upload heap.
-            const bool residentLists = gpuLists && worldCount && !membershipChanged && !changed;
+            const bool residentLists = !nextSplit && gpuLists && worldCount && !membershipChanged && !changed;
             if (!count)
             {
                 subsetCounts[0] = subsetCounts[1] = shadowCount = worldCount = shadowRefits = 0;
                 gpuLists = false;
                 tlasPoolSize = 0;
+                splitTop = false;
+                dynamicTlasCount = staticTlasCount = dynamicRefits = 0;
             }
-            else if (dirty && !residentLists)
+            else if ((dirty || splitModeChanged) && !residentLists)
             {
                 Check(instances->Map(0, &noRead, &mapped), "could not map scene instances");
                 auto* descs = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(mapped);
                 // GPU lists store block offsets. A matching packet can use them
                 // with fresh transforms. CPU lists contain full descriptors.
-                if (gpuLists && uploadedSubsetRevision == subsetRevision && subsetRevision)
+                if (gpuLists && uploadedSubsetRevision == subsetRevision && subsetRevision && !splitModeChanged)
                     ++reusedIndices;
                 else
                 {
-                    GatherSubsets(descs,count);
+                    GatherSubsets(descs,count,nextSplit);
                     uploadedSubsetRevision = gpuLists ? subsetRevision : 0;
                     instanceBytes += gpuLists ? 16ull*((count+63)/64) :
                         uint64_t(subsetCounts[0]+subsetCounts[1])*sizeof(*descs);
                 }
-                UploadDescriptors(descs,count,dynamic,reuseStatic,
+                UploadDescriptors(descs,count,dynamic,reuseStatic && !staticTlasDirty && !splitModeChanged,
                     !(disabled & Protocol::PerfDisable::DescriptorBlocks));
-                if (!worldCount && count < fullCapacity)
+                if (!nextSplit && !worldCount && count < fullCapacity)
                 {
                     // Masked descriptors must still refer to a live BLAS:
                     // inactive (null) entries cannot become active on refit.
@@ -4572,8 +4632,76 @@ namespace DxrScene
             }
             const char* mainAction = "skip";
             bool refitShadow = false;
-            if (placed && buildMain)
+            if (placed && nextSplit)
             {
+                if (staticTlasDirty)
+                {
+                    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+                    build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+                    build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+                    build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+                    build.Inputs.NumDescs = staticCount;
+                    build.Inputs.InstanceDescs = instances->GetGPUVirtualAddress() +
+                        uint64_t(placedDynamic) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+                    build.DestAccelerationStructureData = top->GetGPUVirtualAddress();
+                    build.ScratchAccelerationStructureData = topScratch->GetGPUVirtualAddress();
+                    list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+                    Barrier(top.Get());
+                    ++staticRebuilds;
+                    ++rebuilt;
+                    mainAction = "static-rebuild";
+                }
+                else
+                {
+                    ++staticSkipped;
+                }
+                if (dynamicTlasDirty)
+                {
+                    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+                    build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+                    build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+                    const bool canRefitDynamic = splitTop && comparable && placedDynamic == dynamicTlasCount &&
+                        !membershipChanged && dynamicRefits < 64 &&
+                        !TopPlan::HighChurn(placedDynamic, replacements, changed);
+                    if (canRefitDynamic)
+                    {
+                        build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+                        build.SourceAccelerationStructureData = dynamicTop->GetGPUVirtualAddress();
+                        ++dynamicRefits;
+                        ++dynamicUpdates;
+                        ++updated;
+                        if (!staticTlasDirty) mainAction = "dyn-refit";
+                    }
+                    else
+                    {
+                        dynamicRefits = 0;
+                        ++dynamicRebuilds;
+                        if (!staticTlasDirty) mainAction = "dyn-rebuild";
+                    }
+                    build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+                    build.Inputs.NumDescs = placedDynamic;
+                    build.Inputs.InstanceDescs = instances->GetGPUVirtualAddress();
+                    build.DestAccelerationStructureData = dynamicTop->GetGPUVirtualAddress();
+                    build.ScratchAccelerationStructureData = dynamicScratch->GetGPUVirtualAddress();
+                    list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+                    Barrier(dynamicTop.Get());
+                }
+                splitTop = true;
+                dynamicTlasCount = placedDynamic;
+                staticTlasCount = staticCount;
+                tlasPoolSize = staticCount;
+                drift = 0;
+                refits = 0;
+            }
+            else if (placed && (buildMain || splitModeChanged))
+            {
+                if (splitTop)
+                {
+                    splitTop = false;
+                    tlasPoolSize = 0;
+                    dynamicTlasCount = staticTlasCount = dynamicRefits = 0;
+                }
                 // A replacement across town should not force a global rebuild
                 // for every streaming packet. Accumulate displacement over the
                 // changed population and guard against mass replacements.
@@ -4641,7 +4769,7 @@ namespace DxrScene
                     TimestampsPerPacket, buildResults.Get(), queryBase * sizeof(uint64_t));
             }
             Check(list->Close(), "could not close scene build");
-            if (atlasUpload || pageUpload || (placed && dirty) || dirtyBytes || newBottoms ||
+            if (atlasUpload || pageUpload || (placed && (dirty || splitModeChanged)) || dirtyBytes || newBottoms ||
                 !updatedBottoms.empty() || evicted || !textureUploads.empty())
             {
                 ID3D12CommandList* lists[] = { list.Get() };

@@ -31,43 +31,65 @@ bool RefractMedia(inout RayDesc ray, bool knownOpaque, out float firstT, out flo
     [loop] for (uint stepId=0u; stepId<12u; ++stepId)
     {
         if (ray.TMax <= ray.TMin) break;
-        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-        // The camera already knows the first opaque distance.
-        q.TraceRayInline(scene,RAY_FLAG_NONE,0x80u | ((stepId || !knownOpaque) ? WorldMask : 0u),ray);
-        while (q.Proceed())
+        bool hasHit = false;
+        float t = ray.TMax;
+        uint id = 0u, hitPrim = 0u;
+        bool hitFront = false;
+        float2 hitBary = 0.0;
+        float3 hitLocal = 0.0;
+        const uint stepMask = 0x80u | ((stepId || !knownOpaque) ? WorldMask : 0u);
+        const uint mediaPasses = (passOptions.w & HasDynamicScene) ? 2u : 1u;
+        RayDesc stepRay = ray;
+        [loop] for (uint passIdx = 0u; passIdx < mediaPasses; ++passIdx)
         {
-            if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-            uint id = q.CandidateInstanceID();
-            if (instanceMeta.Load(id*MetaStride+MetaExtraFlags) & 8u)
-                q.CommitNonOpaqueTriangleHit();
-            else if (AcceptCandidateAlpha(id,q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),
-                ray.Direction,q.CandidateTriangleRayT())) q.CommitNonOpaqueTriangleHit();
+            RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+            // The camera already knows the first opaque distance.
+            if (passIdx == 0u) q.TraceRayInline(scene,RAY_FLAG_NONE,stepMask,stepRay);
+            else q.TraceRayInline(dynamicScene,RAY_FLAG_NONE,stepMask,stepRay);
+            while (q.Proceed())
+            {
+                if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+                uint candId = q.CandidateInstanceID();
+                if (instanceMeta.Load(candId*MetaStride+MetaExtraFlags) & 8u)
+                    q.CommitNonOpaqueTriangleHit();
+                else if (AcceptCandidateAlpha(candId,q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),
+                    ray.Direction,q.CandidateTriangleRayT())) q.CommitNonOpaqueTriangleHit();
+            }
+            if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            {
+                hasHit = true;
+                t = q.CommittedRayT();
+                stepRay.TMax = t;
+                id = q.CommittedInstanceID();
+                hitPrim = q.CommittedPrimitiveIndex();
+                hitFront = q.CommittedTriangleFrontFace();
+                hitBary = q.CommittedTriangleBarycentrics();
+                hitLocal = mul(q.CommittedWorldToObject3x4(),float4(ray.Origin+ray.Direction*t,1));
+            }
         }
-        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+        if (!hasHit)
         {
             if (any(activeMedia)) return false;
             resolved = stepId != 0u || !knownOpaque;
             break;
         }
         uint before = DominantMedium(activeMedia);
-        float t = q.CommittedRayT();
         if (before)
         {
             float3 transmittance = UnpackRgba8(instanceMeta.Load(MediumAddress(before)+MetaAlbedoAndFlags)).rgb;
             throughput *= pow(max(transmittance,1e-6),t);
         }
-        uint id = q.CommittedInstanceID();
         uint address = id*MetaStride;
         if (!(instanceMeta.Load(address+MetaExtraFlags)&8u))
         {
             // The final segment already used the same mask and cutout test
             // as IntersectMaterial with pane bending disabled.
             endpoint.instanceId = id;
-            endpoint.primitiveId = q.CommittedPrimitiveIndex();
-            endpoint.front = q.CommittedTriangleFrontFace();
+            endpoint.primitiveId = hitPrim;
+            endpoint.front = hitFront;
             endpoint.t = t;
-            endpoint.bary = q.CommittedTriangleBarycentrics();
-            endpoint.local = mul(q.CommittedWorldToObject3x4(),float4(ray.Origin+ray.Direction*t,1));
+            endpoint.bary = hitBary;
+            endpoint.local = hitLocal;
             resolved = true;
             break;
         }

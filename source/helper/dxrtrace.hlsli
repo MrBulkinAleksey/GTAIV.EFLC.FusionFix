@@ -176,14 +176,33 @@ bool ProbeInset(bool mirrorTile, float3 direction, float reach, out RayDesc ray,
     probe.TMin = max(nearClip,reach-0.045);
     probe.TMax = reach+0.006;
     if (!(reach > nearClip) || !isfinite(reach) || !all(isfinite(direction)) || probe.TMin >= probe.TMax) return false;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-    q.TraceRayInline(scene,RAY_FLAG_NONE,0x40u,probe);
-    while (q.Proceed()) {}
-    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-    normal = normalize(mul((float3x3)q.CommittedObjectToWorld3x4(),float3(0,0,1)));
+    bool hasHit = false;
+    float bestT = probe.TMax;
+    uint hitInstance = 0u;
+    float3x4 hitObjectToWorld = (float3x4)0;
+    float3x4 hitWorldToObject = (float3x4)0;
+    const uint probePasses = (passOptions.w & HasDynamicScene) ? 2u : 1u;
+    [loop] for (uint passIdx = 0u; passIdx < probePasses; ++passIdx)
+    {
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+        if (passIdx == 0u) q.TraceRayInline(scene,RAY_FLAG_NONE,0x40u,probe);
+        else q.TraceRayInline(dynamicScene,RAY_FLAG_NONE,0x40u,probe);
+        while (q.Proceed()) {}
+        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            hasHit = true;
+            bestT = q.CommittedRayT();
+            probe.TMax = bestT;
+            hitInstance = q.CommittedInstanceID();
+            hitObjectToWorld = q.CommittedObjectToWorld3x4();
+            hitWorldToObject = q.CommittedWorldToObject3x4();
+        }
+    }
+    if (!hasHit) return false;
+    normal = normalize(mul((float3x3)hitObjectToWorld,float3(0,0,1)));
     if (dot(normal,direction) >= 0.0) return false;
-    contact = probe.Origin + direction*q.CommittedRayT();
-    uint address = q.CommittedInstanceID()*MetaStride;
+    contact = probe.Origin + direction*bestT;
+    uint address = hitInstance*MetaStride;
     uint motionKind = CurrentInstanceMotion(passOptions.w,instanceMeta.Load(address+MetaMotionKind));
     owner = instanceMeta.Load(address+MetaHistoryOwner);
     tracked = motionKind != 0u;
@@ -196,7 +215,7 @@ bool ProbeInset(bool mirrorTile, float3 direction, float reach, out RayDesc ray,
         float4 c = asfloat(instanceMeta.Load4(address+MetaPrevious+32u));
         // The optical axis can differ from the physical plane normal.
         // Reproject the same point on the moving outline in that case.
-        float2 xy = mul(q.CommittedWorldToObject3x4(),float4(contact,1.0)).xy;
+        float2 xy = mul(hitWorldToObject,float4(contact,1.0)).xy;
         oldCentre = float3(a.w,b.w,c.w) + xy.x*float3(a.x,b.x,c.x) + xy.y*float3(a.y,b.y,c.y);
         oldNormal = normalize(float3(a.z,b.z,c.z));
     }

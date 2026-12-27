@@ -567,31 +567,51 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     ray.Origin += EyePosition();
     const uint diffuseFlags = (distantDiffuse && !(passOptions.w & HasLodTransitions)) ?
         RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-    q.TraceRayInline(scene,diffuseFlags,WorldMask,ray);
-    while (q.Proceed())
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            AcceptCandidateAlpha(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),q.WorldRayDirection(),q.CandidateTriangleRayT()))
-            q.CommitNonOpaqueTriangleHit();
-    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+    bool hasHit = false;
+    float t = ray.TMax;
+    float2 bary = 0.0;
+    uint hitInstance = 0u, hitPrimitive = 0u;
+    bool hitFront = false, needLocal = false;
+    float3 hitLocal = 0.0;
+    const uint passes = (passOptions.w & HasDynamicScene) ? 2u : 1u;
+    [loop] for (uint passIdx = 0u; passIdx < passes; ++passIdx)
+    {
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+        if (passIdx == 0u) q.TraceRayInline(scene,diffuseFlags,WorldMask,ray);
+        else q.TraceRayInline(dynamicScene,diffuseFlags,WorldMask,ray);
+        while (q.Proceed())
+            if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+                AcceptCandidateAlpha(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),q.WorldRayDirection(),q.CandidateTriangleRayT()))
+                q.CommitNonOpaqueTriangleHit();
+        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            hasHit = true;
+            t = q.CommittedRayT();
+            ray.TMax = t;
+            bary = q.CommittedTriangleBarycentrics();
+            hitInstance = q.CommittedInstanceID();
+            hitPrimitive = q.CommittedPrimitiveIndex();
+            hitFront = q.CommittedTriangleFrontFace();
+            needLocal = (q.CommittedInstanceContributionToHitGroupIndex() & LocalHitPosition) != 0u;
+            [branch] if (needLocal)
+                hitLocal = mul(q.CommittedWorldToObject3x4(),float4(ray.Origin+ray.Direction*t,1));
+        }
+    }
+    if (!hasHit)
     {
         giReservoirs[at+uint2(3,0)] = 0u;
         return;
     }
-    float t = q.CommittedRayT();
-    float2 bary = q.CommittedTriangleBarycentrics();
-    const bool needLocal = (q.CommittedInstanceContributionToHitGroupIndex() & LocalHitPosition) != 0u;
     giReservoirs[at] = asuint(t);
     giReservoirs[at+uint2(1,0)] = asuint(bary.x);
     giReservoirs[at+uint2(2,0)] = asuint(bary.y);
-    giReservoirs[at+uint2(3,0)] = DiffuseHitTag(q.CommittedInstanceID(),q.CommittedTriangleFrontFace(),needLocal);
-    giReservoirs[at+uint2(0,1)] = q.CommittedPrimitiveIndex();
+    giReservoirs[at+uint2(3,0)] = DiffuseHitTag(hitInstance,hitFront,needLocal);
+    giReservoirs[at+uint2(0,1)] = hitPrimitive;
     [branch] if (needLocal)
     {
-        float3 local = mul(q.CommittedWorldToObject3x4(),float4(ray.Origin+ray.Direction*t,1));
-        giReservoirs[at+uint2(1,1)] = asuint(local.x);
-        giReservoirs[at+uint2(2,1)] = asuint(local.y);
-        giReservoirs[at+uint2(3,1)] = asuint(local.z);
+        giReservoirs[at+uint2(1,1)] = asuint(hitLocal.x);
+        giReservoirs[at+uint2(2,1)] = asuint(hitLocal.y);
+        giReservoirs[at+uint2(3,1)] = asuint(hitLocal.z);
     }
 }
 

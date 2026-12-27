@@ -252,18 +252,33 @@ float EmitterAlpha(bool controlled, uint slots, float coverage, float vertexAlph
 // needs material maps, geometric normals or previous transforms after the hit.
 bool TraceDistance(RayDesc ray, out float distanceHit, bool staticOnly = false, uint rayFlags = RAY_FLAG_NONE)
 {
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-    q.TraceRayInline(scene, rayFlags, WorldMask, ray);
-    while (q.Proceed())
+    bool hasHit = false;
+    uint hitInstance = 0u;
+    float bestT = ray.TMax;
+    const uint passes = (!staticOnly && (passOptions.w & HasDynamicScene)) ? 2u : 1u;
+    [loop] for (uint passIdx = 0u; passIdx < passes; ++passIdx)
     {
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            AcceptCandidateAlpha(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),
-                q.WorldRayDirection(),q.CandidateTriangleRayT(),q.CandidateTriangleRayT() > 25.0))
-            q.CommitNonOpaqueTriangleHit();
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+        if (passIdx == 0u) q.TraceRayInline(scene, rayFlags, WorldMask, ray);
+        else q.TraceRayInline(dynamicScene, rayFlags, WorldMask, ray);
+        while (q.Proceed())
+        {
+            if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+                AcceptCandidateAlpha(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),
+                    q.WorldRayDirection(),q.CandidateTriangleRayT(),q.CandidateTriangleRayT() > 25.0))
+                q.CommitNonOpaqueTriangleHit();
+        }
+        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            hasHit = true;
+            bestT = q.CommittedRayT();
+            ray.TMax = bestT;
+            hitInstance = q.CommittedInstanceID();
+        }
     }
     distanceHit = -1.0;
-    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-    if (staticOnly && !(instanceMeta.Load(q.CommittedInstanceID()*MetaStride + MetaBlockerInfo) & 1u)) return false;
-    distanceHit = q.CommittedRayT();
+    if (!hasHit) return false;
+    if (staticOnly && !(instanceMeta.Load(hitInstance*MetaStride + MetaBlockerInfo) & 1u)) return false;
+    distanceHit = bestT;
     return true;
 }
