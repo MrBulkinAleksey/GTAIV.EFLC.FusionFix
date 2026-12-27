@@ -1426,7 +1426,9 @@ namespace DxrReflections
                     reflections ? reflectionMotion.Get() : nullptr,
                     reflections ? currentHistory.color.Get() : nullptr,
                     reflections ? currentHistory.geometry.Get() : nullptr,
-                    (tiledWater || detectWater) ? waterDelta.Get() : nullptr
+                    reflections ? mirrorLayer.Get() : nullptr,
+                    (tiledWater || detectWater) ? waterDelta.Get() : nullptr,
+                    (tiledWater || detectWater) ? waterNormals.Get() : nullptr
                 });
                 mark(1);
                 if (tiled || tiledWater)
@@ -1542,6 +1544,8 @@ namespace DxrReflections
                     mark(14);
                     cmd->SetPipelineState(psoResolve.Get());
                     cmd->Dispatch(gx, gy, 1);
+                    if (shadeSurface && previousLighting && FiltersLightingOutliers(cb.flags, frame->Fx.Areas))
+                        UavBarrier(cmd, previousLighting.Get());
                     mark(15);
                     litColor = nativeOutput ? nativeOutput : litComposite.Get();
                     RenderScene::DX12::TransitionCompute(cmd, {

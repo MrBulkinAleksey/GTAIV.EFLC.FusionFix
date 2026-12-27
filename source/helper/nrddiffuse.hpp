@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #include "nrd/NRD.h"
 #include "nrdcamera.hpp"
@@ -40,18 +41,50 @@ namespace RenderScene::DX12
             switch (format)
             {
             case F::R8_UNORM: return DXGI_FORMAT_R8_UNORM;
+            case F::R8_SNORM: return DXGI_FORMAT_R8_SNORM;
             case F::R8_UINT: return DXGI_FORMAT_R8_UINT;
+            case F::R8_SINT: return DXGI_FORMAT_R8_SINT;
             case F::RG8_UNORM: return DXGI_FORMAT_R8G8_UNORM;
+            case F::RG8_SNORM: return DXGI_FORMAT_R8G8_SNORM;
+            case F::RG8_UINT: return DXGI_FORMAT_R8G8_UINT;
+            case F::RG8_SINT: return DXGI_FORMAT_R8G8_SINT;
             case F::RGBA8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM;
+            case F::RGBA8_SNORM: return DXGI_FORMAT_R8G8B8A8_SNORM;
+            case F::RGBA8_UINT: return DXGI_FORMAT_R8G8B8A8_UINT;
+            case F::RGBA8_SINT: return DXGI_FORMAT_R8G8B8A8_SINT;
+            case F::RGBA8_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
             case F::R16_UNORM: return DXGI_FORMAT_R16_UNORM;
+            case F::R16_SNORM: return DXGI_FORMAT_R16_SNORM;
             case F::R16_UINT: return DXGI_FORMAT_R16_UINT;
+            case F::R16_SINT: return DXGI_FORMAT_R16_SINT;
             case F::R16_SFLOAT: return DXGI_FORMAT_R16_FLOAT;
+            case F::RG16_UNORM: return DXGI_FORMAT_R16G16_UNORM;
+            case F::RG16_SNORM: return DXGI_FORMAT_R16G16_SNORM;
+            case F::RG16_UINT: return DXGI_FORMAT_R16G16_UINT;
+            case F::RG16_SINT: return DXGI_FORMAT_R16G16_SINT;
             case F::RG16_SFLOAT: return DXGI_FORMAT_R16G16_FLOAT;
-            case F::R32_SFLOAT: return DXGI_FORMAT_R32_FLOAT;
-            case F::R10_G10_B10_A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
-            case F::R11_G11_B10_UFLOAT: return DXGI_FORMAT_R11G11B10_FLOAT;
+            case F::RGBA16_UNORM: return DXGI_FORMAT_R16G16B16A16_UNORM;
+            case F::RGBA16_SNORM: return DXGI_FORMAT_R16G16B16A16_SNORM;
+            case F::RGBA16_UINT: return DXGI_FORMAT_R16G16B16A16_UINT;
+            case F::RGBA16_SINT: return DXGI_FORMAT_R16G16B16A16_SINT;
             case F::RGBA16_SFLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-            default: throw std::runtime_error("unsupported REBLUR pool format");
+            case F::R32_UINT: return DXGI_FORMAT_R32_UINT;
+            case F::R32_SINT: return DXGI_FORMAT_R32_SINT;
+            case F::R32_SFLOAT: return DXGI_FORMAT_R32_FLOAT;
+            case F::RG32_UINT: return DXGI_FORMAT_R32G32_UINT;
+            case F::RG32_SINT: return DXGI_FORMAT_R32G32_SINT;
+            case F::RG32_SFLOAT: return DXGI_FORMAT_R32G32_FLOAT;
+            case F::RGB32_UINT: return DXGI_FORMAT_R32G32B32_UINT;
+            case F::RGB32_SINT: return DXGI_FORMAT_R32G32B32_SINT;
+            case F::RGB32_SFLOAT: return DXGI_FORMAT_R32G32B32_FLOAT;
+            case F::RGBA32_UINT: return DXGI_FORMAT_R32G32B32A32_UINT;
+            case F::RGBA32_SINT: return DXGI_FORMAT_R32G32B32A32_SINT;
+            case F::RGBA32_SFLOAT: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+            case F::R10_G10_B10_A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
+            case F::R10_G10_B10_A2_UINT: return DXGI_FORMAT_R10G10B10A2_UINT;
+            case F::R11_G11_B10_UFLOAT: return DXGI_FORMAT_R11G11B10_FLOAT;
+            case F::R9_G9_B9_E5_UFLOAT: return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+            default: throw std::runtime_error("unsupported NRD pool format " + std::to_string(uint32_t(format)));
             }
         }
 
@@ -339,8 +372,9 @@ namespace RenderScene::DX12
                     cmd->Dispatch(job.gridWidth,job.gridHeight,1);
                 }
                 UINT n = 0;
-                for (auto& t : textures)
+                for (size_t idx = 0; idx < textures.size(); ++idx)
                 {
+                    auto& t = textures[idx];
                     if (t.state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                     {
                         auto& barrier = barriers[n++];
@@ -348,20 +382,14 @@ namespace RenderScene::DX12
                         barrier.Transition = {t.resource.Get(),0,t.state,D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
                         t.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                     }
-                    t.written = false;
-                }
-                auto addUav = [&](size_t idx)
-                {
-                    if (idx < textures.size())
+                    else if (t.written || idx == 4 || (lastSun && idx == 6))
                     {
                         auto& barrier = barriers[n++];
                         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                        barrier.UAV.pResource = textures[idx].resource.Get();
+                        barrier.UAV.pResource = t.resource.Get();
                     }
-                };
-                // ResolveLighting reads OUT_DIFF_RADIANCE_HITDIST (4) and OUT_SHADOW_TRANSLUCENCY (6).
-                addUav(4);
-                if (lastSun) addUav(6);
+                    t.written = false;
+                }
                 if (n) cmd->ResourceBarrier(n,barriers.data());
             }
         };

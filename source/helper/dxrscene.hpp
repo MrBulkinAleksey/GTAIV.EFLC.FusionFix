@@ -1096,7 +1096,6 @@ namespace DxrScene
             if (!subsetCounts[0] && !subsetCounts[1] && !shadowCount) return;
             auto address = gpuLists ? compactInstances->GetGPUVirtualAddress() :
                 instances->GetGPUVirtualAddress()+IndexOffset;
-            bool usedSubsetScratch = false;
             for (UINT i = 0; i < 3; ++i)
             {
                 const bool shadow = i == 2;
@@ -1131,14 +1130,13 @@ namespace DxrScene
                     }
                     else shadowRefits = 0;
                 }
-                else if (usedSubsetScratch)
+                else
                 {
                     Barrier(subsetScratch.Get());
                 }
                 build.ScratchAccelerationStructureData = (shadow ? topScratch.Get() : subsetScratch.Get())->GetGPUVirtualAddress();
                 list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
                 Barrier(shadow ? shadowTop.Get() : subsets[i].Get());
-                if (!shadow) usedSubsetScratch = true;
             }
         }
         ComPtr<ID3D12Resource> normalBuffer, metaBuffer, billboardBuffer, texturePool;
