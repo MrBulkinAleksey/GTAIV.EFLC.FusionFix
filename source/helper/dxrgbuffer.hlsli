@@ -266,7 +266,9 @@ uint ConfirmReceiver(uint request, float3 relative, float3 host, float distanceT
     ray.TMax = distanceToEye + radius;
     SurfaceHit surface;
     float3x4 transform;
-    if (!IntersectMaterial(ray,RAY_FLAG_NONE,false,false,surface,transform,CameraMask)) return 0u;
+    const uint queryFlags = (request == LightSurface && distanceToEye > 35.0 &&
+        !(passOptions.w & HasLodTransitions)) ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
+    if (!IntersectMaterial(ray,queryFlags,false,false,surface,transform,CameraMask)) return 0u;
     uint address = surface.instanceId * MetaStride;
     // The triangle base and material header occupy four consecutive words.
     // Keep the scalar path for queries that only need the normal.
