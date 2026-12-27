@@ -224,7 +224,7 @@ bool ProbeInset(bool mirrorTile, float3 direction, float reach, out RayDesc ray,
         // Static placements have no transform history. Their current plane
         // is valid in both frames, even when the camera moves.
         tracked = true;
-        owner = Hash(q.CommittedInstanceID()+1u);
+        owner = Hash(hitInstance+1u);
     }
     float bias = OriginBias(contact,reach);
     ray.Origin = contact + normal*bias;
@@ -237,8 +237,8 @@ bool ProbeInset(bool mirrorTile, float3 direction, float reach, out RayDesc ray,
         float scale = clamp(float(optics & 65535u) / 1024.0,1.0,4.0);
         // Subtract the eye before adding the short ray. Subtracting two
         // world-space points quantizes the inset as the vehicle moves.
-        float3 centre = mul(q.CommittedObjectToWorld3x4(),float4(0,0,0,1));
-        float3 segment = direction*q.CommittedRayT();
+        float3 centre = mul(hitObjectToWorld,float4(0,0,0,1));
+        float3 segment = direction*bestT;
         float3 widened = segment + (scale-1.0)*(segment-(centre-probe.Origin));
         if (scale > 1.0 && dot(widened,normal) < -1e-5)
         {

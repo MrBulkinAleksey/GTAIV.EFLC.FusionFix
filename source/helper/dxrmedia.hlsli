@@ -37,6 +37,7 @@ bool RefractMedia(inout RayDesc ray, bool knownOpaque, out float firstT, out flo
         bool hitFront = false;
         float2 hitBary = 0.0;
         float3 hitLocal = 0.0;
+        float3x4 hitObjectToWorld = (float3x4)0;
         const uint stepMask = 0x80u | ((stepId || !knownOpaque) ? WorldMask : 0u);
         const uint mediaPasses = (passOptions.w & HasDynamicScene) ? 2u : 1u;
         RayDesc stepRay = ray;
@@ -65,6 +66,7 @@ bool RefractMedia(inout RayDesc ray, bool knownOpaque, out float firstT, out flo
                 hitFront = q.CommittedTriangleFrontFace();
                 hitBary = q.CommittedTriangleBarycentrics();
                 hitLocal = mul(q.CommittedWorldToObject3x4(),float4(ray.Origin+ray.Direction*t,1));
+                hitObjectToWorld = q.CommittedObjectToWorld3x4();
             }
         }
         if (!hasHit)
@@ -108,8 +110,8 @@ bool RefractMedia(inout RayDesc ray, bool knownOpaque, out float firstT, out flo
             }
         }
         uint after = DominantMedium(proposed);
-        float3 n = TriangleNormal(instanceMeta.Load(address)+q.CommittedPrimitiveIndex(),
-            q.CommittedObjectToWorld3x4(),ray.Direction);
+        float3 n = TriangleNormal(instanceMeta.Load(address)+hitPrim,
+            hitObjectToWorld,ray.Direction);
         float3 pos = ray.Origin+t*ray.Direction;
         float3 next = ray.Direction;
         bool tir = false;
