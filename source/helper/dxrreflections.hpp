@@ -1186,7 +1186,6 @@ namespace DxrReflections
                     (scene.HasLodTransitions() ? HasLodTransitions : 0u) | (useMaterials ? HasReceiverMaterials : 0u) |
                     (glossyRows && StoresGiReservoirs(cb.giMode) ? SeparateGlossyGi : 0u) |
                     (scene.HasCurrentMotion(cb.frame) ? HasCurrentSceneMotion : 0u) |
-                    (scene.HasDynamicTop() ? HasDynamicScene : 0u) |
                     receiverGuides | (storefrontEmission ? HasStorefrontEmission : 0u) |
                     (reuseReservoirs ? HasLocalShadowHistory : 0u) | surfaceOptions |
                     (reuseEnvironment ? HasEnvironmentHistory : 0u) | (storeGlass ? StoreGlassDistance : 0u) |
@@ -2799,8 +2798,6 @@ namespace DxrReflections
             device->CreateShaderResourceView(nullptr, &tlasSrv, CpuHandle(17));
             tlasSrv.RaytracingAccelerationStructure.Location = scene.EmitterTop()->GetGPUVirtualAddress();
             device->CreateShaderResourceView(nullptr, &tlasSrv, CpuHandle(18));
-            tlasSrv.RaytracingAccelerationStructure.Location = (scene.HasDynamicTop() ? scene.DynamicTop() : scene.Top())->GetGPUVirtualAddress();
-            device->CreateShaderResourceView(nullptr, &tlasSrv, CpuHandle(22));
 
             tlasSrv.RaytracingAccelerationStructure.Location = scene.ShadowTop()->GetGPUVirtualAddress();
             device->CreateShaderResourceView(nullptr, &tlasSrv, CpuHandle(19));

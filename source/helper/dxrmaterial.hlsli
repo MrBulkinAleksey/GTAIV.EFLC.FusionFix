@@ -88,45 +88,39 @@ float3 ApplyDecal(RayDesc ray, float depth, float3 normal, float3 base)
     ray.TMin = max(ray.TMin, depth - before);
     ray.TMax = min(ray.TMax, depth + after);
     if (EmptySegment(ray,2u)) return base;
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 16u, ray);
     float4 overlay = 0;
-    const uint decalPasses = (passOptions.w & HasDynamicScene) ? 2u : 1u;
-    [loop] for (uint passIdx = 0u; passIdx < decalPasses; ++passIdx)
+    while (q.Proceed())
     {
-        RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-        if (passIdx == 0u) q.TraceRayInline(scene, RAY_FLAG_NONE, 16u, ray);
-        else q.TraceRayInline(dynamicScene, RAY_FLAG_NONE, 16u, ray);
-        while (q.Proceed())
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        uint address = q.CandidateInstanceID() * MetaStride;
+        uint slot = instanceMeta.Load(address + MetaDiffuseTexSlot);
+        if (!slot) continue;
+        uint2 streams = instanceMeta.Load2(address + MetaUvOffset);
+        uint2 flags = instanceMeta.Load2(address + MetaExtraFlags);
+        bool masked = (flags.x & 2u) != 0u;
+        if ((masked && !streams.y) || !AcceptDecalDepth(masked,depth,q.CandidateTriangleRayT())) continue;
+        float2 b = q.CandidateTriangleBarycentrics();
+        float3 bary = float3(1.0-b.x-b.y,b);
+        uint tri = q.CandidatePrimitiveIndex();
+        float4 tint = SampleTextureRGBA(slot,SurfaceUV(streams.x,tri,bary));
+        if (flags.y & 2u) tint.a = 1.0;
+        if (streams.y)
         {
-            if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-            uint address = q.CandidateInstanceID() * MetaStride;
-            uint slot = instanceMeta.Load(address + MetaDiffuseTexSlot);
-            if (!slot) continue;
-            uint2 streams = instanceMeta.Load2(address + MetaUvOffset);
-            uint2 flags = instanceMeta.Load2(address + MetaExtraFlags);
-            bool masked = (flags.x & 2u) != 0u;
-            if ((masked && !streams.y) || !AcceptDecalDepth(masked,depth,q.CandidateTriangleRayT())) continue;
-            float2 b = q.CandidateTriangleBarycentrics();
-            float3 bary = float3(1.0-b.x-b.y,b);
-            uint tri = q.CandidatePrimitiveIndex();
-            float4 tint = SampleTextureRGBA(slot,SurfaceUV(streams.x,tri,bary));
-            if (flags.y & 2u) tint.a = 1.0;
-            if (streams.y)
+            uint3 rgba = surfaceUvs.Load3(streams.y*4u + tri*12u);
+            if (masked)
             {
-                uint3 rgba = surfaceUvs.Load3(streams.y*4u + tri*12u);
-                if (masked)
-                {
-                    float4 vertex = UnpackRgba8(rgba.x)*bary.x + UnpackRgba8(rgba.y)*bary.y + UnpackRgba8(rgba.z)*bary.z;
-                    uint weights = instanceMeta.Load(address + MetaTint);
-                    tint = float4(vertex.rgb,DecalMaskCoverage(weights,tint.r,tint.g,tint.b,vertex.a));
-                }
-                else
-                    tint.a *= dot(float3(rgba >> 24u)/255.0,bary);
+                float4 vertex = UnpackRgba8(rgba.x)*bary.x + UnpackRgba8(rgba.y)*bary.y + UnpackRgba8(rgba.z)*bary.z;
+                uint weights = instanceMeta.Load(address + MetaTint);
+                tint = float4(vertex.rgb,DecalMaskCoverage(weights,tint.r,tint.g,tint.b,vertex.a));
             }
-            if (tint.a < 0.02) continue;
-            q.CommitNonOpaqueTriangleHit();
-            overlay = tint;
+            else
+                tint.a *= dot(float3(rgba >> 24u)/255.0,bary);
         }
-        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ray.TMax = q.CommittedRayT();
+        if (tint.a < 0.02) continue;
+        q.CommitNonOpaqueTriangleHit();
+        overlay = tint;
     }
     return lerp(base, overlay.rgb, saturate(overlay.a));
 }
@@ -750,116 +744,86 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
     bool layered = !(qualityFlags & DisableLayeredGlass) && budgetPressure < 0.35;
     bool secondMoving = false;
     bool movingPane = false;
-    bool hasHit = false;
-    const uint scenePasses = (passOptions.w & HasDynamicScene) ? 2u : 1u;
-    RayDesc searchRay = ray;
-    [loop] for (uint passIdx = 0u; passIdx < scenePasses; ++passIdx)
+    query.TraceRayInline(scene, rayFlags, solidMask | (panes ? ThinPaneMask : 0u), ray);
+    while (query.Proceed())
     {
-        if (passIdx == 0u) query.TraceRayInline(scene, rayFlags, solidMask | (panes ? ThinPaneMask : 0u), searchRay);
-        else query.TraceRayInline(dynamicScene, rayFlags, solidMask | (panes ? ThinPaneMask : 0u), searchRay);
-        while (query.Proceed())
+        if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        const uint address = query.CandidateInstanceID()*MetaStride;
+        if (panes && (instanceMeta.Load(address + MetaExtraFlags) & 131072u))
         {
-            if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
-            const uint address = query.CandidateInstanceID()*MetaStride;
-            if (panes && (instanceMeta.Load(address + MetaExtraFlags) & 131072u))
+            float paneT = query.CandidateTriangleRayT();
+            if (paneT >= (layered ? secondPane : nearestPane)) continue;
+            bool rigid = (instanceMeta.Load(address+MetaAlbedoAndFlags) & 0x04000000u) != 0u;
+            float2 optics = PaneOptics(address,rigid).xy;
+            // A diffuse sheet cannot bend the ray or consume a refraction slot.
+            if (optics.y == 1.0) continue;
+            uint slot = instanceMeta.Load(address+MetaDiffuseTexSlot);
+            float coverage = 1.0;
+            if (slot)
             {
-                float paneT = query.CandidateTriangleRayT();
-                if (paneT >= (layered ? secondPane : nearestPane)) continue;
-                bool rigid = (instanceMeta.Load(address+MetaAlbedoAndFlags) & 0x04000000u) != 0u;
-                float2 optics = PaneOptics(address,rigid).xy;
-                // A diffuse sheet cannot bend the ray or consume a refraction slot.
-                if (optics.y == 1.0) continue;
-                uint slot = instanceMeta.Load(address+MetaDiffuseTexSlot);
-                float coverage = 1.0;
-                if (slot)
-                {
-                    float2 b = query.CandidateTriangleBarycentrics();
-                    coverage = SampleTextureAlpha(slot, SurfaceUV(instanceMeta.Load(address+MetaUvOffset),query.CandidatePrimitiveIndex(),float3(1.0-b.x-b.y,b)));
-                }
-                if (coverage < 0.02) continue;
-                const uint tri = instanceMeta.Load(address) + query.CandidatePrimitiveIndex();
-                const float3 normal = TriangleNormal(tri,query.CandidateObjectToWorld3x4(),ray.Direction);
-                // Parallel-sided pane. The exiting ray is parallel to the incident
-                // ray and displaced by its refracted path through the glass.
-                float3 offset = GlassExitOffset(ray.Direction,normal,optics) *
-                    smoothstep(0.02,0.28,coverage);
-                // Candidates arrive in traversal order. Retain the nearest two
-                // distinct sheets without counting a laminated back face twice.
-                if (paneT < nearestPane)
-                {
-                    if (layered && nearestPane-paneT > 0.02)
-                    {
-                        secondPane = nearestPane;
-                        secondShift = shift;
-                        secondMoving = movingPane;
-                    }
-                    nearestPane = paneT;
-                    shift = offset;
-                    movingPane = rigid;
-                }
-                else if (paneT-nearestPane > 0.02)
-                {
-                    secondPane = paneT;
-                    secondShift = offset;
-                    secondMoving = rigid;
-                }
-                continue;
+                float2 b = query.CandidateTriangleBarycentrics();
+                coverage = SampleTextureAlpha(slot, SurfaceUV(instanceMeta.Load(address+MetaUvOffset),query.CandidatePrimitiveIndex(),float3(1.0-b.x-b.y,b)));
             }
-            if (AcceptCandidateAlpha(query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics(),
-                query.WorldRayDirection(),query.CandidateTriangleRayT(),coarse && query.CandidateTriangleRayT() > 25.0))
-                query.CommitNonOpaqueTriangleHit();
+            if (coverage < 0.02) continue;
+            const uint tri = instanceMeta.Load(address) + query.CandidatePrimitiveIndex();
+            const float3 normal = TriangleNormal(tri,query.CandidateObjectToWorld3x4(),ray.Direction);
+            // Parallel-sided pane. The exiting ray is parallel to the incident
+            // ray and displaced by its refracted path through the glass.
+            float3 offset = GlassExitOffset(ray.Direction,normal,optics) *
+                smoothstep(0.02,0.28,coverage);
+            // Candidates arrive in traversal order. Retain the nearest two
+            // distinct sheets without counting a laminated back face twice.
+            if (paneT < nearestPane)
+            {
+                if (layered && nearestPane-paneT > 0.02)
+                {
+                    secondPane = nearestPane;
+                    secondShift = shift;
+                    secondMoving = movingPane;
+                }
+                nearestPane = paneT;
+                shift = offset;
+                movingPane = rigid;
+            }
+            else if (paneT-nearestPane > 0.02)
+            {
+                secondPane = paneT;
+                secondShift = offset;
+                secondMoving = rigid;
+            }
+            continue;
         }
-        if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-        {
-            hasHit = true;
-            surfaceHit.t = query.CommittedRayT();
-            searchRay.TMax = surfaceHit.t;
-            surfaceHit.front = query.CommittedTriangleFrontFace();
-            surfaceHit.instanceId = query.CommittedInstanceID();
-            surfaceHit.primitiveId = query.CommittedPrimitiveIndex();
-            surfaceHit.bary = query.CommittedTriangleBarycentrics();
-            surfaceHit.local = mul(query.CommittedWorldToObject3x4(),float4(ray.Origin + ray.Direction*surfaceHit.t,1.0));
-            transform = query.CommittedObjectToWorld3x4();
-        }
+        if (AcceptCandidateAlpha(query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics(),
+            query.WorldRayDirection(),query.CandidateTriangleRayT(),coarse && query.CandidateTriangleRayT() > 25.0))
+            query.CommitNonOpaqueTriangleHit();
     }
-    if (!hasHit) return false;
-    if (panes && layered && secondPane + 0.015 < surfaceHit.t)
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    if (panes && layered && secondPane + 0.015 < query.CommittedRayT())
     {
         shift += secondShift;
         movingPane = movingPane || secondMoving;
     }
-    if (panes && nearestPane + 0.015 < surfaceHit.t && dot(shift,shift) > 1e-6)
+    if (panes && nearestPane + 0.015 < query.CommittedRayT() && dot(shift,shift) > 1e-6)
     {
         surfaceHit.shift = shift;
         surfaceHit.moving = movingPane;
         ray.Origin += shift;
         ray.TMin = nearestPane + 0.001;
-        hasHit = false;
-        searchRay = ray;
-        [loop] for (uint passIdx = 0u; passIdx < scenePasses; ++passIdx)
-        {
-            if (passIdx == 0u) query.TraceRayInline(scene, rayFlags, solidMask, searchRay);
-            else query.TraceRayInline(dynamicScene, rayFlags, solidMask, searchRay);
-            while (query.Proceed())
-                if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-                    AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection(),query.CandidateTriangleRayT()))
-                    query.CommitNonOpaqueTriangleHit();
-            if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-            {
-                hasHit = true;
-                surfaceHit.t = query.CommittedRayT();
-                searchRay.TMax = surfaceHit.t;
-                surfaceHit.front = query.CommittedTriangleFrontFace();
-                surfaceHit.instanceId = query.CommittedInstanceID();
-                surfaceHit.primitiveId = query.CommittedPrimitiveIndex();
-                surfaceHit.bary = query.CommittedTriangleBarycentrics();
-                surfaceHit.local = mul(query.CommittedWorldToObject3x4(),float4(ray.Origin + ray.Direction*surfaceHit.t,1.0));
-                transform = query.CommittedObjectToWorld3x4();
-            }
-        }
-        if (!hasHit) return false;
+        query.TraceRayInline(scene, rayFlags, solidMask, ray);
+        while (query.Proceed())
+            if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+                AcceptCandidateAlpha(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.WorldRayDirection(),query.CandidateTriangleRayT()))
+                query.CommitNonOpaqueTriangleHit();
+        if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     }
 
+    surfaceHit.t = query.CommittedRayT();
+    surfaceHit.front = query.CommittedTriangleFrontFace();
+    surfaceHit.instanceId = query.CommittedInstanceID();
+    surfaceHit.primitiveId = query.CommittedPrimitiveIndex();
+    surfaceHit.bary = query.CommittedTriangleBarycentrics();
+    surfaceHit.local = mul(query.CommittedWorldToObject3x4(),float4(ray.Origin + ray.Direction*surfaceHit.t,1.0));
+    transform = query.CommittedObjectToWorld3x4();
     return true;
 }
 
