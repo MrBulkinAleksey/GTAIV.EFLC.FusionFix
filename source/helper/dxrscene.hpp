@@ -954,7 +954,7 @@ namespace DxrScene
         }
         ComPtr<ID3D12Resource> top, topScratch, instances, metaUpload;
         static constexpr UINT DynamicTlasCapacity = 4096;
-        ComPtr<ID3D12Resource> dynamicTop, dynamicScratch;
+        ComPtr<ID3D12Resource> dynamicTop, dynamicTopScratch;
         UINT dynamicTlasCount = 0, staticTlasCount = 0, dynamicRefits = 0;
         bool splitTop = false;
         uint32_t staticRebuilds = 0, staticSkipped = 0, dynamicRebuilds = 0, dynamicUpdates = 0;
@@ -1659,13 +1659,13 @@ namespace DxrScene
                 {
                     dynamicTop = Buffer(dynSizes.ResultDataMaxSizeInBytes, false,
                         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true, L"DxrDynamicTlas");
-                    dynamicScratch = Buffer((std::max)(dynSizes.ScratchDataSizeInBytes, dynSizes.UpdateScratchDataSizeInBytes),
+                    dynamicTopScratch = Buffer((std::max)(dynSizes.ScratchDataSizeInBytes, dynSizes.UpdateScratchDataSizeInBytes),
                         false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 }
                 catch (const std::exception&)
                 {
                     dynamicTop.Reset();
-                    dynamicScratch.Reset();
+                    dynamicTopScratch.Reset();
                 }
             }
             inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
@@ -4515,7 +4515,7 @@ namespace DxrScene
             subsetsDisabled = (subsetMode & Protocol::PerfDisable::Subsets) != 0;
             const uint32_t staticCount = count > placedDynamic ? count - placedDynamic : 0u;
             const bool nextSplit = count >= 512u && placedDynamic > 0u && placedDynamic <= DynamicTlasCapacity &&
-                staticCount > 0u && dynamicTop && dynamicScratch && !subsetsDisabled && subsets[0] && subsets[1];
+                staticCount > 0u && dynamicTop && dynamicTopScratch && !subsetsDisabled && subsets[0] && subsets[1];
             const bool splitModeChanged = nextSplit != splitTop;
             const bool staticTlasDirty = nextSplit && (!splitTop || !comparable || staticChanged ||
                 staticCount != staticTlasCount || placedDynamic != dynamicTlasCount);
@@ -4683,7 +4683,7 @@ namespace DxrScene
                     build.Inputs.NumDescs = placedDynamic;
                     build.Inputs.InstanceDescs = instances->GetGPUVirtualAddress();
                     build.DestAccelerationStructureData = dynamicTop->GetGPUVirtualAddress();
-                    build.ScratchAccelerationStructureData = dynamicScratch->GetGPUVirtualAddress();
+                    build.ScratchAccelerationStructureData = dynamicTopScratch->GetGPUVirtualAddress();
                     list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
                     Barrier(dynamicTop.Get());
                 }
