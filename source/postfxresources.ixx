@@ -1141,6 +1141,14 @@ public:
         return (RTFeatureFlags() & required) &&
             (Upscaler::ConfirmedScreenEffects(FrameHistory::Frame()) & required);
     }
+    bool RTLocalShadowsConfirmed() const
+    {
+        if (SSRDebugMode() || Upscaler::RayReflectionView.load() ||
+            !Upscaler::ConfirmedScreenEffects || !FrameHistory::CanReproject(nRTEvaluationFrame)) return false;
+        constexpr auto kLocal = RayTracingSceneProtocol::ReflectionFlags::LocalShadows;
+        return (RTFeatureFlags() & kLocal) &&
+            (Upscaler::ConfirmedScreenEffects(FrameHistory::Frame()) & kLocal);
+    }
     uint32_t RTFeatureFlags() const
     {
         static auto pAmbientOcclusion = FusionFixSettings.GetRef("PREF_RT_AO");

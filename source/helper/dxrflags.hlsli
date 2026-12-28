@@ -1518,6 +1518,7 @@ static DXR_SHARED const DXR_UINT LightFlagFill = 2u;
 static DXR_SHARED const DXR_UINT LightFlagEmergency = 16u;
 static DXR_SHARED const DXR_UINT LightFlagWindow = 32u;
 static DXR_SHARED const DXR_UINT LightFlagOutdoorFill = 128u;
+static DXR_SHARED const DXR_UINT LightFlagOccludeFill = 1024u;
 static DXR_SHARED const DXR_UINT LightFlagWrappedFill = 2048u;
 static DXR_SHARED const DXR_UINT LightFlagAsymmetricBeam = 4096u;
 
@@ -1557,7 +1558,7 @@ DXR_SHARED float ClippedFillWeight(float range, float cosine, float slope)
 // Window and outdoor fills also feed separate visibility paths.
 DXR_SHARED bool ShortLightBounds(DXR_UINT kind, bool refine)
 {
-    const DXR_UINT fills = LightFlagFill | LightFlagWrappedFill | LightFlagWindow | LightFlagOutdoorFill;
+    const DXR_UINT fills = LightFlagFill | LightFlagWrappedFill | LightFlagWindow | LightFlagOutdoorFill | LightFlagOccludeFill;
     return (kind & LightFlagSpot) || (refine && (kind & fills) == LightFlagFill);
 }
 
@@ -1610,7 +1611,7 @@ DXR_SHARED float WeakerAperture(float stronger, float weaker, float power)
 DXR_SHARED bool PrimaryShadowLight(DXR_UINT lightFlags)
 {
     return !(lightFlags & LightFlagEmergency) && (!(lightFlags & LightFlagFill) ||
-        (lightFlags & (LightFlagWindow | LightFlagOutdoorFill)));
+        (lightFlags & (LightFlagWindow | LightFlagOutdoorFill | LightFlagOccludeFill)));
 }
 
 // Build and address both cluster resolutions from the same world anchor.

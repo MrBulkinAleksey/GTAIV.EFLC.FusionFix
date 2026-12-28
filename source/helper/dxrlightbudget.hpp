@@ -119,7 +119,7 @@ namespace DxrReflections
         {
             const auto kind = lights[i].Flags;
             if (!PrimaryShadowLight(kind)) continue;
-            const bool window = (flags & F::LocalShadows) && (kind & (L::Window | L::OutdoorFill));
+            const bool window = (flags & F::LocalShadows) && (kind & (L::Window | L::OutdoorFill | L::OccludeFill));
             if (!window && (kind & L::Fill)) continue;
             work.dispatch = true;
             if (!(flags & F::Reservoirs)) break;
@@ -356,7 +356,7 @@ namespace DxrReflections
             const auto& l = lights[i];
             // Only range, cone and primary-shadow selection affect these
             // masks. LightCellKey still tracks the full shading response.
-            uint32_t flags = l.Flags & (F::Spot | F::Fill | F::Window | F::OutdoorFill | F::WrappedFill | F::Emergency);
+            uint32_t flags = l.Flags & (F::Spot | F::Fill | F::Window | F::OutdoorFill | F::OccludeFill | F::WrappedFill | F::Emergency);
             // Volume gain only multiplies leaf power by a positive factor.
             if (dense && (l.Color[0] > 0.f || l.Color[1] > 0.f || l.Color[2] > 0.f))
                 flags |= 0x80000000u;

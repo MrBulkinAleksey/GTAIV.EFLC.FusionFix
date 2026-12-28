@@ -1421,10 +1421,11 @@ export struct VehicleBoxShadows
         const auto& R = PostFxResources;
         if (!drawn || (!drawn->propCount && !drawn->bodyCount))
             return 0;
-        // A filler light inside a room (zz_z_zz_filler_body_shadows.patch): shapes only with FillerBodyShadows
+        // A filler light inside a room (zz_z_zz_filler_body_shadows.patch): shapes only with FillerBodyShadows,
+        // and skipped when DXR local shadows already trace exact skinned geometry for room fills.
         constexpr uint32_t kRoomFillerMask = rage::LF_FILLER | rage::LF_INTERIOR | rage::LF_EXTERIOR;
         const bool roomFiller = (light.mFlags & kRoomFillerMask) == (rage::LF_FILLER | rage::LF_INTERIOR);
-        if (roomFiller && !R.bFillerBodyShadows)
+        if (roomFiller && (!R.bFillerBodyShadows || R.RTLocalShadowsConfirmed()))
             return 0;
         // Its light far from the camera: none, as the boxes
         if (R.fVehicleBoxShadowsMaxDistance > 0.0f)
