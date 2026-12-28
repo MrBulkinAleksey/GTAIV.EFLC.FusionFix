@@ -99,8 +99,50 @@ namespace
 
     ID3D12Device* gDredDevice = nullptr;
 
+    enum class GpuStage : uint32_t
+    {
+        Idle = 0,
+        DxrRender,
+        UpscaleInputs,
+        Upscaler,
+        ShadowMotion,
+        FrameGenPrepare,
+        CopyOutput,
+        FrameDone,
+        Count
+    };
+
+    const char* GpuStageName(uint32_t stage)
+    {
+        switch (static_cast<GpuStage>(stage))
+        {
+        case GpuStage::Idle: return "idle";
+        case GpuStage::DxrRender: return "DXR";
+        case GpuStage::UpscaleInputs: return "upscale inputs";
+        case GpuStage::Upscaler: return "upscaler";
+        case GpuStage::ShadowMotion: return "shadow motion";
+        case GpuStage::FrameGenPrepare: return "FG prepare";
+        case GpuStage::CopyOutput: return "copy output";
+        case GpuStage::FrameDone: return "frame done";
+        default: return "unknown";
+        }
+    }
+
+    std::atomic<const volatile uint32_t*> gGpuTrailData{nullptr};
+    std::atomic<uint32_t> gGpuTrailSubmitted{0};
+    std::atomic<uint64_t> gGpuTrailFrame{0};
+
     void LogDredDiagnostics()
     {
+        if (const auto* trail = gGpuTrailData.load(std::memory_order_acquire))
+        {
+            const uint32_t completed = *trail;
+            const uint32_t submitted = gGpuTrailSubmitted.load(std::memory_order_relaxed);
+            const uint64_t frame = gGpuTrailFrame.load(std::memory_order_relaxed);
+            Log("GPU stage breadcrumb: last completed '%s' (%u), last recorded '%s' (%u), frame %llu",
+                GpuStageName(completed), completed, GpuStageName(submitted), submitted,
+                static_cast<unsigned long long>(frame));
+        }
         if (!gDredDevice) return;
         const HRESULT reason = gDredDevice->GetDeviceRemovedReason();
         Log("D3D12 DeviceRemovedReason: 0x%08X", unsigned(reason));
@@ -333,7 +375,95 @@ namespace
         };
         RenderScene::DX12::AsyncFog<Frames> fog;
         ComPtr<ID3D12GraphicsCommandList> inputBarriers;
+        ComPtr<ID3D12GraphicsCommandList> splitList;
         bool stagedInputs = false;
+        bool splitFrame = false;
+        ComPtr<ID3D12Resource> trailUpload;
+        ComPtr<ID3D12Resource> trailReadback;
+        const volatile uint32_t* trailData = nullptr;
+
+        ~Device()
+        {
+            gGpuTrailData.store(nullptr, std::memory_order_release);
+        }
+
+        void CreateStageTrail()
+        {
+            constexpr uint32_t count = static_cast<uint32_t>(GpuStage::Count);
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Width = 256;
+            desc.Height = 1;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.SampleDesc.Count = 1;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+            D3D12_HEAP_PROPERTIES uploadHeap{};
+            uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            D3D12_HEAP_PROPERTIES readbackHeap{};
+            readbackHeap.Type = D3D12_HEAP_TYPE_READBACK;
+
+            void* upMapped = nullptr;
+            void* rbMapped = nullptr;
+            if (FAILED(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&trailUpload))) ||
+                FAILED(trailUpload->Map(0, nullptr, &upMapped)) || !upMapped)
+            {
+                trailUpload.Reset();
+                return;
+            }
+            auto* ids = static_cast<uint32_t*>(upMapped);
+            for (uint32_t i = 0; i < count; ++i) ids[i] = i;
+            trailUpload->Unmap(0, nullptr);
+
+            if (FAILED(device->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&trailReadback))) ||
+                FAILED(trailReadback->Map(0, nullptr, &rbMapped)) || !rbMapped)
+            {
+                trailUpload.Reset();
+                trailReadback.Reset();
+                return;
+            }
+            std::memset(rbMapped, 0, sizeof(uint32_t));
+            trailData = static_cast<const volatile uint32_t*>(rbMapped);
+            gGpuTrailData.store(trailData, std::memory_order_release);
+        }
+
+        void MarkStage(ID3D12GraphicsCommandList* cmd, GpuStage stage, uint64_t frameId = 0)
+        {
+            if (!cmd || !trailUpload || !trailReadback) return;
+            const uint32_t id = static_cast<uint32_t>(stage);
+            cmd->CopyBufferRegion(trailReadback.Get(), 0, trailUpload.Get(),
+                static_cast<UINT64>(id) * sizeof(uint32_t), sizeof(uint32_t));
+            gGpuTrailSubmitted.store(id, std::memory_order_relaxed);
+            if (frameId) gGpuTrailFrame.store(frameId, std::memory_order_relaxed);
+        }
+
+        ID3D12GraphicsCommandList* ActiveList(Ring& r) const
+        {
+            return fog.pending ? fog.tail.Get() : splitFrame ? splitList.Get() : r.list.Get();
+        }
+
+        // Split a long direct-queue Evaluate submission between DXR and
+        // Upscaler/FrameGen so AMD's single graphics ring can preempt for
+        // the compositor/Present between the two halves without extra fences.
+        ID3D12GraphicsCommandList* SplitFrameList(ID3D12GraphicsCommandList* cmd)
+        {
+            if (!cmd || fog.pending || splitFrame || current != &direct) return cmd;
+            auto& r = *current;
+            auto* allocator = r.allocators[r.frame].Get();
+            const HRESULT hr = splitList ? splitList->Reset(allocator, nullptr) :
+                device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&splitList));
+            if (FAILED(hr)) return cmd;
+            if (FAILED(cmd->Close()))
+            {
+                splitList->Close();
+                return cmd;
+            }
+            splitFrame = true;
+            return splitList.Get();
+        }
         Ring direct;
         Ring compute;                       // its queue is empty when it could not be made
         Ring* current = &direct;            // the ring of the frame being recorded
@@ -441,7 +571,7 @@ namespace
             auto count = r.stampCounts[r.frame];
             if (!count) return;
             const auto first = r.stampBase + r.frame * StampsPerFrame;
-            auto* last = fog.pending ? fog.tail.Get() : r.list.Get();
+            auto* last = ActiveList(r);
             // Append the diagnostic end directly after the valid stages. Resolve
             // once without crossing an unwritten Prepare or Generate slot.
             if (r.trace[r.frame].id)
@@ -576,6 +706,7 @@ namespace
                 return false;
 
             CreateTimestamps();
+            CreateStageTrail();
             fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
             return fenceEvent != nullptr;
         }
@@ -616,6 +747,7 @@ namespace
             bool stageInputs = false)
         {
             fog.pending = false;
+            splitFrame = false;
             ownRecording = false;
             current = work == Work::Generate && asyncGeneration && compute.queue ? &compute : &direct;
             auto& r = *current;
@@ -671,9 +803,14 @@ namespace
             ID3D12CommandList* prefix[] = { inputBarriers.Get(), r.list.Get() };
             if (!fog.pending)
             {
-                // A pipeline may still be warming up. Keep a single submission.
                 if (stagedInputs) r.queue->ExecuteCommandLists(2, prefix);
                 else r.queue->ExecuteCommandLists(1, prefix + 1);
+                if (splitFrame)
+                {
+                    ID3D12CommandList* tail[] = { splitList.Get() };
+                    r.queue->ExecuteCommandLists(1, tail);
+                    splitFrame = false;
+                }
                 if (ownRecording)
                 {
                     RequireGpu(SUCCEEDED(r.queue->Signal(ownFence.Get(), ++ownValue)), "own interpolation signal");
@@ -710,6 +847,7 @@ namespace
             RequireGpu(SUCCEEDED(cmd->Close()), stage);
             current->stampCounts[current->frame] = 0;
             fog.pending = false;
+            splitFrame = false;
             stagedInputs = false;
             ownRecording = false;
         }
@@ -719,7 +857,7 @@ namespace
         {
             auto& r = *current;
             ResolveStamps();
-            const HRESULT hr = (fog.pending ? fog.tail.Get() : r.list.Get())->Close();
+            const HRESULT hr = ActiveList(r)->Close();
             if (FAILED(hr))
             {
                 Log("CPU sync failed to close %s command list (0x%08X)",
@@ -742,7 +880,7 @@ namespace
             auto& r = *current;
             if (execute) ResolveStamps();
             else r.stampCounts[r.frame] = 0;
-            RequireGpu(SUCCEEDED((fog.pending ? fog.tail.Get() : r.list.Get())->Close()), "queue submission");
+            RequireGpu(SUCCEEDED(ActiveList(r)->Close()), "queue submission");
             if (execute && r.trace[r.frame].id) MarkBeforeInput(r);
             RequireGpu(SUCCEEDED(r.queue->Wait(inputFence.Get(), waitValue)), "queue submission");
             if (execute) ExecuteFrameLists(r);
@@ -1741,6 +1879,7 @@ namespace
 
         // Pacing, the present thread's
         RenderScene::PresentationCadence cadence;
+        RenderScene::RefreshGrid refreshGrid;
         CpuInterval untilShow;
 
         // Logged every 300 frames
@@ -1948,6 +2087,12 @@ namespace
             // interval, including across two successful rendered calls.
             const auto presented = hr == S_OK ? start : 0;
             const auto frequency = Win32FrameClock::Frequency();
+            if (hr == S_OK && !amd)
+            {
+                DXGI_FRAME_STATISTICS fs{};
+                if (SUCCEEDED(swapChain->GetFrameStatistics(&fs)))
+                    refreshGrid.Observe(fs.SyncQPCTime.QuadPart, fs.SyncRefreshCount, frequency);
+            }
             stats.intervals.Record(presented,frequency,job.visibility,source == presentTexture);
             if (!amd) cadence.FinishFlip(job.pairStart,presented,returned,frequency);
             stats.presentMs += ms;
@@ -1983,6 +2128,7 @@ namespace
                 RequireGpu(SUCCEEDED(queue->Wait(readyFence, readyValue)), "wait for cancelled frame");
             RequireGpu(SUCCEEDED(queue->Signal(presentFence, job.presentValue)), "release cancelled frame");
             cadence = {};
+            refreshGrid.Reset();
             return true;
         }
 
@@ -2038,10 +2184,11 @@ namespace
                 const auto previous = stats.intervals.visibility == job.visibility ? stats.intervals.last : 0;
                 const auto generated = Show(job, generatedTexture, readyFence, readyValue, nullptr, 0);
                 if (RetireIfStale(job)) return;
-                const auto aim = std::clamp(frameMs * job.delay, 0.0, 50.0);
+                const auto frequency = Win32FrameClock::Frequency();
+                const auto rawAim = std::clamp(frameMs * job.delay, 0.0, 50.0);
+                const auto aim = refreshGrid.AlignDelayMs(rawAim, frameMs, generated.presentStart, frequency, job.syncInterval);
                 // Queue order protects both copies. Only pacing needs a CPU
                 // wait for the first one, and only while its flip is useful.
-                const auto frequency = Win32FrameClock::Frequency();
                 // Show resets cadence on an occluded or stalled flip.
                 const bool pace = aim > 0.0 && cadence.milliseconds > 0.0;
                 bool cut = pace && interruptPacing.load(std::memory_order_relaxed);
@@ -2095,6 +2242,10 @@ namespace
                 if (s.latencyTimeouts || s.latencyFailures)
                     Log("Present latency: %u waits timed out, %u failed, %u generated frames skipped",
                         s.latencyTimeouts, s.latencyFailures, s.skippedForLatency);
+                if (refreshGrid.locked)
+                    Log("Present refresh grid: %.2f Hz (%s)",
+                        refreshGrid.RefreshHz(Win32FrameClock::Frequency()),
+                        refreshGrid.variable ? "VRR" : "fixed");
                 const auto& b = s.balance;
                 if (b.samples)
                     Log("Manual rendered to generated Present: %.2f ms (peak %.2f, %u measured), back to rendered %.2f ms, "
@@ -3018,6 +3169,7 @@ namespace
                 };
                 transition(true);
                 if (device.stagedInputs) cmd = device.OpenFrameList();
+                device.MarkStage(cmd, GpuStage::DxrRender, frame.frameId);
                 rendered = renderer.Render(cmd,evaluateSlot,targets,Log,
                     screen,device.compute.queue ? &device.fog : nullptr,&screenSubmission);
                 frame.litColor = rendered.color;
@@ -3026,10 +3178,15 @@ namespace
                 transition(false);
             }
             const bool generationRequested = fsr.HasFrameGeneration() && shared.HudLess;
+            if (dxrFrame && generationRequested && !device.fog.pending && !device.cpuSync)
+                cmd = device.SplitFrameList(cmd);
             if (generationRequested && !frame.partialMotion && !frame.reset)
                 frame.caster = shared.Caster;
             if (enhance)
+            {
+                device.MarkStage(cmd, GpuStage::UpscaleInputs, frame.frameId);
                 inputs.Dispatch(device, cmd, frame, rendered.reflectionMotion, rtFrame, generationRequested);
+            }
             device.Stamp(cmd);
             if (logDxrEvaluate) Log("DXR first Evaluate: inputs recorded, starting backend dispatch");
             // ScreenSerial is published only after SubmitFrame. Keep the
@@ -3039,8 +3196,11 @@ namespace
             const auto upscalerStart = FrameQpc();
             bool evaluated = true;
             if (!native)
+            {
+                device.MarkStage(cmd, GpuStage::Upscaler, frame.frameId);
                 evaluated = backend == Protocol::Backend::DLSS ?
                     dlss.Evaluate(cmd, frame.ForUpscale(device), Log) : fsr.Evaluate(cmd, device, frame);
+            }
             device.Stamp(cmd);
             // A failed preparation leaves the upscaled frame: Generate of this frame fails instead
             // Recorded into the same command list, which is not executed when the upscaler failed
@@ -3051,6 +3211,7 @@ namespace
                     !RenderScene::ConsecutiveFrames(preparation.frameId, frame.frameId);
                 preparation.Begin(frame.frameId, frame.reset || shared.GenerateReset != 0 || PairExpired(pairStart));
                 const bool sharedMotion = frame.motion != nullptr;
+                device.MarkStage(cmd, GpuStage::ShadowMotion, frame.frameId);
                 const bool refined = inputs.RefineShadowMotion(device, cmd, frame, dxrFrame ? rtFrame : nullptr, preparation.reset);
                 // Track gaps without enabling per-frame timestamp tracing.
                 // A dedicated dispatch with no output motion only seeded history.
@@ -3073,6 +3234,7 @@ namespace
                         device.Stamp(cmd);
                     }
                 }
+                device.MarkStage(cmd, GpuStage::FrameGenPrepare, frame.frameId);
                 preparation.ready = fsr.PrepareFrame(cmd, device, frame.ForGeneration(device, shared, preparation.reset));
                 if (fsr.IsOwnInterpolation() && fsr.OwnFailed()) evaluated = false;
                 device.Stamp(cmd);
@@ -3117,6 +3279,7 @@ namespace
             if (copyScene) device.CopyToShared(cmd,T::Output,device.Texture(T::Color));
             if (cmd && device.wine)
             {
+                device.MarkStage(cmd, GpuStage::CopyOutput, frame.frameId);
                 if (!sideOutputs && !copyScene) device.CopyFromUav(cmd, T::Output);
                 // Only the active render rectangle will be copied back by DXVK.
                 const bool partial = frame.width != maxWidth || frame.height != maxHeight;
@@ -3126,6 +3289,7 @@ namespace
                 if (evaluated && rendered.glassWritten)
                     device.CopyFromUav(cmd,T::RtGlassReflection,w,h);
             }
+            if (cmd) device.MarkStage(cmd, GpuStage::FrameDone, frame.frameId);
 
             if (logDxrEvaluate)
                 Log("DXR first Evaluate: backend result %d, %s", int(evaluated), cmd ? "submitting frame" : "discarded frame");

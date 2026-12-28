@@ -1464,11 +1464,18 @@ namespace DxrScene
             size_t Hash() const { return InstanceIndex::Hash(id,owner,location); }
         };
         std::vector<SlotKey> slotKeys;
+        std::vector<std::array<float, 3>> slotPositions;
         std::vector<uint32_t> slotOrder, pendingSlots;
+        std::vector<std::pair<float, uint32_t>> spatialCandidates;
         std::vector<uint8_t> assigned;
         std::vector<Protocol::Instance> staticPacket;
         uint64_t matchedSlots = 0, examinedSlots = 0;
         uint32_t staticReuses = 0, shiftedTails = 0, staticStorefronts = 0, staticEmissives = 0;
+
+        static std::array<float, 3> SlotPosition(const Protocol::Instance& item)
+        {
+            return { item.Transform[0][3], item.Transform[1][3], item.Transform[2][3] };
+        }
 
         void OrderRange(uint32_t begin, uint32_t end, uint32_t oldBegin, uint32_t oldEnd, bool fixed)
         {
@@ -1488,6 +1495,7 @@ namespace DxrScene
                 if (slot >= oldBegin && slot < oldEnd && input != UINT32_MAX && slotKeys[slot] == key(input))
                 {
                     slotOrder[slot] = input;
+                    slotPositions[slot] = SlotPosition(sceneInput[input]);
                     assigned[input] = 1;
                 }
                 else
@@ -1510,9 +1518,81 @@ namespace DxrScene
                 auto j = orderIndex.Find(identity.Hash(),true,[&](size_t k)
                     { return slotKeys[pendingSlots[k]] == identity; });
                 if (j == InstanceIndex::Missing) continue;
-                slotOrder[pendingSlots[j]] = i;
+                const auto slot = pendingSlots[j];
+                slotOrder[slot] = i;
+                slotPositions[slot] = SlotPosition(sceneInput[i]);
                 assigned[i] = 1;
                 ++matchedSlots;
+            }
+            // For dynamic instances that did not match by identity (spawns, despawns,
+            // or ownerless duplicates), place each replacement into the spatially
+            // nearest vacated slot along the dominant spread axis so in-place TLAS
+            // refits keep leaf AABBs tight and reduce drift.
+            if (!fixed && oldEnd > oldBegin)
+            {
+                spatialCandidates.clear();
+                float lo[3]{ 1e30f, 1e30f, 1e30f }, hi[3]{ -1e30f, -1e30f, -1e30f };
+                for (auto i = begin; i < end; ++i)
+                {
+                    if (assigned[i]) continue;
+                    const auto p = SlotPosition(sceneInput[i]);
+                    if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
+                    for (int a = 0; a < 3; ++a)
+                    {
+                        if (p[a] < lo[a]) lo[a] = p[a];
+                        if (p[a] > hi[a]) hi[a] = p[a];
+                    }
+                    spatialCandidates.push_back({ 0.f, i });
+                }
+                if (spatialCandidates.size() > 1)
+                {
+                    int axis = 0;
+                    if (hi[1] - lo[1] > hi[axis] - lo[axis]) axis = 1;
+                    if (hi[2] - lo[2] > hi[axis] - lo[axis]) axis = 2;
+                    for (auto& c : spatialCandidates)
+                        c.first = sceneInput[c.second].Transform[axis][3];
+                    std::sort(spatialCandidates.begin(), spatialCandidates.end(),
+                        [](const auto& a, const auto& b) { return a.first < b.first; });
+
+                    constexpr float MaxMatchDistSq = 64.f * 64.f;
+                    constexpr size_t Window = 32;
+                    for (auto slot : pendingSlots)
+                    {
+                        if (slotOrder[slot] != UINT32_MAX || slot < oldBegin || slot >= oldEnd) continue;
+                        const auto oldPos = slotPositions[slot];
+                        if (!std::isfinite(oldPos[0]) || !std::isfinite(oldPos[1]) || !std::isfinite(oldPos[2])) continue;
+                        const float target = oldPos[axis];
+                        const auto it = std::lower_bound(spatialCandidates.begin(), spatialCandidates.end(), target,
+                            [](const auto& c, float v) { return c.first < v; });
+                        const size_t mid = size_t(it - spatialCandidates.begin());
+                        const size_t start = mid > Window ? mid - Window : 0;
+                        const size_t stop = (std::min)(spatialCandidates.size(), mid + Window);
+                        uint32_t bestInput = UINT32_MAX;
+                        float bestDistSq = MaxMatchDistSq;
+                        for (size_t k = start; k < stop; ++k)
+                        {
+                            const uint32_t cand = spatialCandidates[k].second;
+                            if (assigned[cand]) continue;
+                            const float da = spatialCandidates[k].first - target;
+                            if (da * da >= bestDistSq) continue;
+                            const auto p = SlotPosition(sceneInput[cand]);
+                            const float dx = p[0] - oldPos[0], dy = p[1] - oldPos[1], dz = p[2] - oldPos[2];
+                            const float d2 = dx * dx + dy * dy + dz * dz;
+                            if (d2 < bestDistSq)
+                            {
+                                bestDistSq = d2;
+                                bestInput = cand;
+                            }
+                        }
+                        if (bestInput != UINT32_MAX)
+                        {
+                            slotOrder[slot] = bestInput;
+                            slotKeys[slot] = key(bestInput);
+                            slotPositions[slot] = SlotPosition(sceneInput[bestInput]);
+                            assigned[bestInput] = 1;
+                        }
+                    }
+                }
             }
             auto free = begin;
             for (auto slot : pendingSlots)
@@ -1521,7 +1601,9 @@ namespace DxrScene
                 while (free < end && assigned[free]) ++free;
                 if (free == end) throw std::runtime_error("invalid DXR instance permutation");
                 slotOrder[slot] = free;
-                slotKeys[slot] = key(free++);
+                slotKeys[slot] = key(free);
+                slotPositions[slot] = SlotPosition(sceneInput[free]);
+                ++free;
             }
         }
         // Mirrors the single GPU metadata table, independent of upload packet rotation.
@@ -3410,6 +3492,7 @@ namespace DxrScene
             previousMeshes.clear();
             slotOrder.clear();
             slotKeys.clear();
+            slotPositions.clear();
             staticPacket.clear();
             previousDynamicCount = 0;
             previousStaticPins = 0;
@@ -3915,12 +3998,14 @@ namespace DxrScene
                         reuseFootprints = sameKeys && sameLayout && !staticTexturesChanged &&
                             !newBottoms && !pageUpload && !evicted && placedInstances + previousStaticPins == oldSize;
                         MoveWorldSlots(slotOrder,slotKeys,previousDynamicCount,dynamic);
+                        slotPositions.resize(total);
                         ++shiftedTails;
                     }
                     else
                     {
                         slotOrder.resize(total);
                         slotKeys.resize(total);
+                        slotPositions.resize(total);
                     }
                     assigned.resize(total);
                     OrderRange(0,dynamic,0,(std::min)(previousDynamicCount,oldSize),false);
@@ -3935,6 +4020,7 @@ namespace DxrScene
                 {
                     slotOrder.clear();
                     slotKeys.clear();
+                    slotPositions.clear();
                     staticPacket.clear();
                 }
             }

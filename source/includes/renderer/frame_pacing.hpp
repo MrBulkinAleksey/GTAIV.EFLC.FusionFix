@@ -748,4 +748,96 @@ namespace RenderScene
             return true;
         }
     };
+
+    // Track actual display refresh timing from presentation feedback
+    // (such as DXGI_FRAME_STATISTICS SyncQPCTime / SyncRefreshCount).
+    // Distinguishes fixed-refresh displays from VRR over a 64-sample window
+    // and snaps manual FrameGen pacing targets to the fixed refresh grid so
+    // paced flips do not drift across vblank boundaries.
+    struct RefreshGrid
+    {
+        static constexpr uint32_t Window = 64;
+        int64_t lastSyncTime = 0;
+        uint32_t lastSyncCount = 0;
+        double periodTicks = 0.0;
+        int64_t anchorTime = 0;
+        uint32_t samples = 0, offGrid = 0;
+        bool variable = false;
+        bool locked = false;
+
+        void Reset() { *this = {}; }
+
+        void Observe(int64_t syncTime, uint32_t syncCount, int64_t frequency)
+        {
+            if (syncTime <= 0 || frequency <= 0) return;
+            if (lastSyncTime <= 0 || syncTime <= lastSyncTime || syncCount <= lastSyncCount)
+            {
+                lastSyncTime = syncTime;
+                lastSyncCount = syncCount;
+                return;
+            }
+            const uint32_t deltaCount = syncCount - lastSyncCount;
+            const int64_t deltaTicks = syncTime - lastSyncTime;
+            lastSyncTime = syncTime;
+            lastSyncCount = syncCount;
+            if (deltaTicks > frequency / 4) return;
+            const double samplePeriod = static_cast<double>(deltaTicks) / static_cast<double>(deltaCount);
+            const double minPeriod = static_cast<double>(frequency) / 1000.0;
+            const double maxPeriod = static_cast<double>(frequency) / 20.0;
+            if (samplePeriod < minPeriod || samplePeriod > maxPeriod) return;
+
+            if (!locked)
+            {
+                periodTicks = periodTicks > 0.0 ? periodTicks + (samplePeriod - periodTicks) * 0.25 : samplePeriod;
+                anchorTime = syncTime;
+                if (++samples >= 8)
+                {
+                    locked = true;
+                    samples = 0;
+                    offGrid = 0;
+                }
+                return;
+            }
+
+            const double refreshes = static_cast<double>(syncTime - anchorTime) / periodTicks;
+            const double nearest = static_cast<double>(static_cast<int64_t>(refreshes + (refreshes >= 0.0 ? 0.5 : -0.5)));
+            const double error = refreshes - nearest;
+            const double absError = error < 0.0 ? -error : error;
+            if (absError > 0.12) ++offGrid;
+            else
+            {
+                periodTicks += (samplePeriod - periodTicks) * 0.02;
+                anchorTime = syncTime;
+            }
+            if (++samples >= Window)
+            {
+                variable = offGrid >= Window / 8;
+                if (!variable && offGrid == 0) anchorTime = syncTime;
+                samples = 0;
+                offGrid = 0;
+            }
+        }
+
+        double RefreshHz(int64_t frequency) const
+        {
+            return locked && periodTicks > 0.0 && frequency > 0
+                ? static_cast<double>(frequency) / periodTicks : 0.0;
+        }
+
+        double AlignDelayMs(double delayMs, double frameMs, int64_t originTime, int64_t frequency, uint32_t syncInterval) const
+        {
+            if (!locked || variable || !syncInterval || !(periodTicks > 0.0) || frequency <= 0 || originTime <= 0)
+                return delayMs;
+            const double periodMs = periodTicks * 1000.0 / static_cast<double>(frequency);
+            if (frameMs < periodMs * 1.9 || !(delayMs > 0.0)) return delayMs;
+
+            const double desiredTime = static_cast<double>(originTime) + delayMs * static_cast<double>(frequency) / 1000.0;
+            const double refreshes = (desiredTime - static_cast<double>(anchorTime)) / periodTicks;
+            const double targetRefresh = static_cast<double>(static_cast<int64_t>(refreshes + (refreshes >= 0.0 ? 0.5 : -0.5)));
+            const double alignedTime = static_cast<double>(anchorTime) + (targetRefresh - 0.25) * periodTicks;
+            const double alignedMs = (alignedTime - static_cast<double>(originTime)) * 1000.0 / static_cast<double>(frequency);
+            if (alignedMs <= 0.0 || alignedMs > frameMs * 0.9) return delayMs;
+            return alignedMs;
+        }
+    };
 }
