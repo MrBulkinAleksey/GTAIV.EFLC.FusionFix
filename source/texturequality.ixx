@@ -93,6 +93,7 @@ class TextureQuality
     struct SeenShader
     {
         int kind = 0;
+        bool reflective = false;
         // The number every shader of the pack carries in def c219 (snippets/AddShadersSignature2.lua),
         // after which its .asm says "// <number>"; 0 for none.
         uint32_t signature = 0;
@@ -102,6 +103,8 @@ class TextureQuality
     static inline uint64_t groundBinds[4] = {};
     static inline uint32_t groundFrames = 0;
     static inline bool bLastGround = false;
+    static inline bool bDetailActive = false;
+    static inline bool bDetailBound = false;
 
     // Props lying on the ground (boxes, bags, bins) are drawn with the same world shaders and
     // materials as the ground, so Ground Surfaces is kept to the map's own geometry: b15 is turned
@@ -876,9 +879,64 @@ private:
                     if (code[i] == sign[0] && code[i + 1] == sign[1] && code[i + 2] == sign[2])
                         info.signature = code[i + 3];
                 }
+                // Identify reflective world shaders (windows, storefronts, smooth glass)
+                // by their sampler declarations so Detail Textures (b12) does not add
+                // rough micro-bumps onto smooth reflective surfaces.
+                bool hasCube = false, hasS1 = false, hasS2 = false, hasS4 = false, hasS12 = false;
+                for (size_t i = 1; i < code.size();)
+                {
+                    const uint32_t tok = code[i];
+                    const uint32_t op = tok & 0xFFFFu;
+                    if (op == 0xFFFFu) break;
+                    if (op == 0xFFFEu)
+                    {
+                        i += 1u + ((tok >> 16) & 0x7FFFu);
+                        continue;
+                    }
+                    const uint32_t len = (tok >> 24) & 0x0Fu;
+                    if (op == 0x001Fu && len >= 2u && i + 2u < code.size())
+                    {
+                        const uint32_t usage = code[i + 1u];
+                        const uint32_t dst = code[i + 2u];
+                        const uint32_t regType = ((dst >> 28) & 0x7u) | ((dst >> 8) & 0x18u);
+                        if (regType == 10u)
+                        {
+                            const uint32_t regNum = dst & 0x7FFu;
+                            const uint32_t texType = (usage >> 27) & 0xFu;
+                            if (texType == 3u) hasCube = true;
+                            else if (texType == 2u)
+                            {
+                                if (regNum == 1u) hasS1 = true;
+                                else if (regNum == 2u) hasS2 = true;
+                                else if (regNum == 4u) hasS4 = true;
+                                else if (regNum == 12u) hasS12 = true;
+                            }
+                        }
+                    }
+                    i += 1u + len;
+                }
+                if (info.kind == 0 && hasS12)
+                {
+                    const auto layout = GtaIV::MaterialLayout(info.signature);
+                    info.reflective = hasCube || hasS4 ||
+                        (hasS2 && layout != GtaIV::MapLayout::NormalSpec) ||
+                        (hasS1 && !hasS2 && layout == GtaIV::MapLayout::Default);
+                }
             }
         }
         return shaderKinds.emplace(shader, info).first->second;
+    }
+
+    static void SetDetailForShader(IDirect3DDevice9* device, IDirect3DPixelShader9* shader)
+    {
+        if (!bDetailActive) return;
+        const bool want = !shader || !GroundShaderInfo(shader).reflective;
+        if (want != bDetailBound)
+        {
+            const BOOL flag = want;
+            device->SetPixelShaderConstantB(12, &flag, 1);
+            bDetailBound = want;
+        }
     }
 
     static inline float colourBias{};
@@ -904,8 +962,11 @@ private:
             ++groundBinds[info.kind];
         }
         const HRESULT result = shSetPixelShader.unsafe_stdcall<HRESULT>(pDevice, shader);
-        if (bInGBuffer && bLodBiasSet && SUCCEEDED(result))
-            SetMaterialBias(pDevice, shader);
+        if (bInGBuffer && SUCCEEDED(result))
+        {
+            if (bLodBiasSet) SetMaterialBias(pDevice, shader);
+            if (bDetailActive) SetDetailForShader(pDevice, shader);
+        }
         return result;
     }
 
@@ -1025,7 +1086,7 @@ private:
         pDevice->SetPixelShaderConstantF(180, windowParallax, 1);
         SetWindowFilter(pDevice, 1.0f);
         windowGradientScale = 1.0f;
-        BeginShaderTracking(pDevice, bias < 0.0f);
+        BeginShaderTracking(pDevice, bias < 0.0f || detail);
         if (bias < 0.0f)
         {
             for (DWORD i = 0; i < kMaterialStages; ++i)
@@ -1170,6 +1231,17 @@ private:
 
         const BOOL flags[4] = { detail, bBicubic, specularAA, ground };
         pDevice->SetPixelShaderConstantB(12, flags, 4);
+        bDetailActive = detail;
+        bDetailBound = detail;
+        if (detail && shSetPixelShader)
+        {
+            IDirect3DPixelShader9* bound = nullptr;
+            if (SUCCEEDED(pDevice->GetPixelShader(&bound)) && bound)
+            {
+                SetDetailForShader(pDevice, bound);
+                bound->Release();
+            }
+        }
     }
 
     // Last command of the G-buffer pass: lighting, post fx and the other render phases see the
@@ -1180,6 +1252,8 @@ private:
         if (!pDevice || !bInGBuffer)
             return;
         bInGBuffer = false;
+        bDetailActive = false;
+        bDetailBound = false;
         SetWindowFilter(pDevice, windowGradientScale);
 
         if (bLodBiasSet)
@@ -1242,6 +1316,8 @@ public:
         {
             // The textures and states are the device's own again after a reset.
             bInGBuffer = false;
+            bDetailActive = false;
+            bDetailBound = false;
             bLodBiasSet = false;
             restoreDetailBias = false;
             memset(bRaisedMinFilter, 0, sizeof(bRaisedMinFilter));

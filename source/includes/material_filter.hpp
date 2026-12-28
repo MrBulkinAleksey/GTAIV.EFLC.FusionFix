@@ -24,9 +24,14 @@ namespace GtaIV
         return layouts;
     }();
 
+    constexpr MapLayout MaterialLayout(unsigned id)
+    {
+        return id < WorldLayouts.size() ? WorldLayouts[id] : MapLayout::Default;
+    }
+
     constexpr std::array<float,2> MaterialBias(unsigned id, float colour)
     {
-        const auto layout = id < WorldLayouts.size() ? WorldLayouts[id] : MapLayout::Default;
+        const auto layout = MaterialLayout(id);
         const float spec = colour < -1.0f ? -0.5f : colour * 0.5f;
         switch (layout)
         {
