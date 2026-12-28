@@ -355,10 +355,14 @@ jobs:
         ln -s "$PWD/../src/artifacts/ref/DLSS5-Feeder/external/minhook" artifacts/ref/DLSS5-Feeder/external/minhook
         NR_GPU=rdna3 bash linux/build/build_optiscaler_nr.sh artifacts/optiscaler/nr
         x86_64-w64-mingw32-objdump -p artifacts/optiscaler/nr/nvngx.dll_dlssnr.dll | grep -q 'dlssnr_call_evaluate_v2'
-        NR_GPU=rdna3 bash linux/build/assemble_product_data.sh /tmp/dlssnr-rdna3-data
-        mkdir -p ../../dlssnr-out/dlssnr-amd/rdna3-linux/dlssnr-amd
+        python3 linux/build/build_network.py rdna3 --out build/linux/rdna3/network
+        dst=../../dlssnr-out/dlssnr-amd/rdna3-linux/dlssnr-amd/shaders
+        mkdir -p "$dst/runtime" "$dst/temporal"
         cp artifacts/optiscaler/nr/nvngx.dll_dlssnr.dll ../../dlssnr-out/dlssnr-amd/rdna3-linux/nvngx.dll_dlssnr.dll
-        cp -r /tmp/dlssnr-rdna3-data/dlssnr-amd/shaders ../../dlssnr-out/dlssnr-amd/rdna3-linux/dlssnr-amd/shaders
+        cp build/linux/rdna3/network/g_*.spv "$dst/"
+        cp build/linux/rdna3/network/accumulation.txt build/linux/rdna3/network/swin-bias-storage.txt build/linux/rdna3/network/coherent-act.txt build/linux/rdna3/network/shader-constants.txt "$dst/"
+        cp -r build/linux/rdna3/network/runtime/* "$dst/runtime/"
+        cp -r build/linux/rdna3/network/temporal/* "$dst/temporal/"
 
     - name: Upload DLSSNR-AMD wrapper
       uses: actions/upload-artifact@v7
