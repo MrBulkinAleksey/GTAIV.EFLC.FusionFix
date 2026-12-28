@@ -309,8 +309,10 @@ namespace UpscalerProtocol
         float LocalTone = 1.0f;
         float SkinStructure = 0.35f;
         uint32_t UseAutoMask = 1;
+        uint32_t Passes = 1;
+        uint32_t Reserved = 0;
     };
-    static_assert(sizeof(NeuralRenderingParams) == 24);
+    static_assert(sizeof(NeuralRenderingParams) == 32);
 
 #pragma pack(push, 8)
     struct Shared
@@ -457,7 +459,7 @@ namespace UpscalerProtocol
     static_assert(offsetof(Shared, LocalBudgetBytes) == 4264);
     static_assert(offsetof(Shared, Caster) == 4272);
     static_assert(offsetof(Shared, NeuralRendering) == 4352);
-    static_assert(sizeof(Shared) == 4376, "The layout must be identical in the x86 and x64 builds");
+    static_assert(sizeof(Shared) == 4384, "The layout must be identical in the x86 and x64 builds");
 
     inline const wchar_t* MappingSuffix = L".Mapping";
     inline const wchar_t* RequestSuffix = L".Request";

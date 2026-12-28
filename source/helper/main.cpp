@@ -2872,6 +2872,7 @@ namespace
                     nrControls.localTone = shared.NeuralRendering.LocalTone;
                     nrControls.skinStructure = shared.NeuralRendering.SkinStructure;
                     nrControls.useAutoMask = shared.NeuralRendering.UseAutoMask != 0;
+                    nrControls.passes = shared.NeuralRendering.Passes;
                     auto cmd = device.BeginImmediate();
                     createdNr = nr.Create(device.device.Get(), cmd, device.Texture(T::Output), outputWidth, outputHeight, nrControls, Log);
                     createdNr = device.SubmitImmediate() && createdNr;
@@ -3257,6 +3258,7 @@ namespace
                 nrControls.localTone = shared.NeuralRendering.LocalTone;
                 nrControls.skinStructure = shared.NeuralRendering.SkinStructure;
                 nrControls.useAutoMask = shared.NeuralRendering.UseAutoMask != 0;
+                nrControls.passes = shared.NeuralRendering.Passes;
                 const auto up = frame.ForUpscale(device);
                 nr.Evaluate(cmd, device.Texture(T::Output), up.depth, up.motion,
                     frame.width, frame.height, frame.motionScaleX, frame.motionScaleY,
