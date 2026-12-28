@@ -2329,6 +2329,8 @@ namespace
             Log("Frame generation could not be set up, the upscaler works without it");
         else if ((flags & Protocol::ConfigureFlags::OwnInterpolation) && !(shared.Flags & Protocol::ConfigureFlags::OwnInterpolation))
             Log("Own interpolation unavailable, using stock frame generation");
+        if ((flags & Protocol::ConfigureFlags::NeuralRendering) && !(shared.Flags & Protocol::ConfigureFlags::NeuralRendering))
+            Log("Neural rendering (DLSSNR-AMD) could not be set up, running without it");
         if ((flags & Protocol::ConfigureFlags::HelperPresent) && !(shared.Flags & Protocol::ConfigureFlags::HelperPresent))
             Log("The helper could not set up its presentation, the game presents");
         else if ((flags & Protocol::ConfigureFlags::AmdPacing) && !(shared.Flags & Protocol::ConfigureFlags::AmdPacing))
@@ -2429,6 +2431,7 @@ export namespace Upscaler
         bool SceneChanged = false;       // Output: the scene publisher detected a temporal cut.
         // Frame generation: prepared with this frame's depth and motion vectors, Generate follows
         bool FrameGeneration = false;
+        bool NeuralRendering = false;
         bool ResetGeneration = false;     // the display transfer changed after the last frame
         bool HighDynamicRange = false;    // the frame given to Generate is scRGB
         bool HudLess = false;             // Generate of this frame comes with the frame before the HUD
@@ -2642,6 +2645,8 @@ export namespace Upscaler
             flags |= Protocol::ConfigureFlags::RayTargetsFor(frame.RtFeatures, frame.RtWaterModes);
         if (bridge->wine)
             flags |= Protocol::ConfigureFlags::Wine;
+        if (frame.NeuralRendering)
+            flags |= Protocol::ConfigureFlags::NeuralRendering;
         // Without HDR the frames are the 8-bit back buffer's: 8-bit textures halve what the frame generation's copies move
         if (frame.FrameGeneration && frameGenerationAvailable)
             flags |= Protocol::ConfigureFlags::FrameGeneration |

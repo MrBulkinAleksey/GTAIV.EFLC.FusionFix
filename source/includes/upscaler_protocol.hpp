@@ -249,6 +249,8 @@ namespace UpscalerProtocol
         constexpr uint32_t OptionalReactive = 1u << 17;
         // Frame generation uses the helper's own interpolation library beside it; cleared if unavailable.
         constexpr uint32_t OwnInterpolation = 1u << 18;
+        // Optional neural rendering pass (DLSSNR-AMD, nvngx.dll_dlssnr.dll); cleared if unavailable.
+        constexpr uint32_t NeuralRendering = 1u << 19;
         constexpr uint32_t RayTracingScene = RayTracingSceneDebug | RayTracingReflections;
         constexpr uint32_t RayTargets = RayTracingReflections | RayTracingDiffuse | RayTracingWater |
             OmitWorldReflections | OmitPreFog | OmitMaterial;

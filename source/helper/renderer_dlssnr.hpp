@@ -1,0 +1,363 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <d3d12.h>
+#include <wrl/client.h>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "NrProxyEncode.h"
+#include "NrProxyDecode.h"
+
+namespace RenderScene::DX12
+{
+    using DlssNrLog = void (*)(const char*, ...);
+
+    // Optional D3D12 wrapper for DLSSNR-AMD (nvngx.dll_dlssnr.dll).
+    // Loads dynamically if present beside the helper or in the game/plugins directories;
+    // bridges scene-referred linear HDR outputs to display-referred sRGB proxy buffers
+    // and back, leaving the caller's resource states unchanged across Evaluate().
+    class DlssNrRuntime
+    {
+        using PfnCreate = void* (*)(const wchar_t* snippetPath, const wchar_t* dataPath,
+            ID3D12Device* device, ID3D12GraphicsCommandList* cmd, void* capabilityParams,
+            unsigned int width, unsigned int height, int preset, float intensity, int style,
+            float localStructure, float localTone, float skinStructure, int useAutoMask,
+            int uiCorrection);
+        using PfnEvaluateV2 = int (*)(ID3D12GraphicsCommandList* cmd, void* feature,
+            void* capabilityParams, ID3D12Resource* color, ID3D12Resource* depth,
+            ID3D12Resource* motion, ID3D12Resource* output, unsigned int width,
+            unsigned int height, unsigned int guideWidth, unsigned int guideHeight,
+            unsigned int motionWidth, unsigned int motionHeight, unsigned int depthBaseX,
+            unsigned int depthBaseY, unsigned int motionBaseX, unsigned int motionBaseY,
+            int depthInverted, int reset, float intensity, int style, float localStructure,
+            float localTone, float skinStructure, int useAutoMask, float mvScaleX, float mvScaleY);
+        using PfnRelease = void (*)(void* feature);
+        using PfnError = const char* (*)();
+
+        static constexpr int kNgxResultSuccess = 1;
+
+        HMODULE module = nullptr;
+        PfnCreate fnCreate = nullptr;
+        PfnEvaluateV2 fnEvaluateV2 = nullptr;
+        PfnRelease fnRelease = nullptr;
+        PfnError fnError = nullptr;
+
+        void* feature = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        bool failed = false;
+
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> proxyRoot;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> encodePso;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> decodePso;
+        Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+        UINT descriptorStride = 0;
+        Microsoft::WRL::ComPtr<ID3D12Resource> proxyInput;
+        Microsoft::WRL::ComPtr<ID3D12Resource> proxyOutput;
+
+        static void Transition(ID3D12GraphicsCommandList* cmd, ID3D12Resource* res,
+            D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+        {
+            if (before == after) return;
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = res;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore = before;
+            b.Transition.StateAfter = after;
+            cmd->ResourceBarrier(1, &b);
+        }
+
+        bool EnsurePipeline(ID3D12Device* d3d)
+        {
+            if (proxyRoot && encodePso && decodePso && heap) return true;
+
+            D3D12_DESCRIPTOR_RANGE ranges[2]{};
+            ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            ranges[0].NumDescriptors = 1;
+            ranges[0].BaseShaderRegister = 0;
+            ranges[0].OffsetInDescriptorsFromTableStart = 0;
+            ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            ranges[1].NumDescriptors = 1;
+            ranges[1].BaseShaderRegister = 0;
+            ranges[1].OffsetInDescriptorsFromTableStart = 1;
+
+            D3D12_ROOT_PARAMETER params[2]{};
+            params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            params[0].Constants.ShaderRegister = 0;
+            params[0].Constants.Num32BitValues = 2;
+            params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[1].DescriptorTable.NumDescriptorRanges = 2;
+            params[1].DescriptorTable.pDescriptorRanges = ranges;
+            params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+            rsDesc.NumParameters = 2;
+            rsDesc.pParameters = params;
+
+            Microsoft::WRL::ComPtr<ID3DBlob> sig, err;
+            if (FAILED(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
+                FAILED(d3d->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&proxyRoot))))
+                return false;
+
+            auto makePso = [&](const void* bytecode, SIZE_T size, Microsoft::WRL::ComPtr<ID3D12PipelineState>& out) -> bool
+            {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+                desc.pRootSignature = proxyRoot.Get();
+                desc.CS = { bytecode, size };
+                return SUCCEEDED(d3d->CreateComputePipelineState(&desc, IID_PPV_ARGS(&out)));
+            };
+            if (!makePso(NrProxyEncodeShader, sizeof(NrProxyEncodeShader), encodePso) ||
+                !makePso(NrProxyDecodeShader, sizeof(NrProxyDecodeShader), decodePso))
+                return false;
+
+            D3D12_DESCRIPTOR_HEAP_DESC hd{};
+            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            hd.NumDescriptors = 4;
+            hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            if (FAILED(d3d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))))
+                return false;
+            descriptorStride = d3d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            return true;
+        }
+
+        void DispatchProxy(ID3D12GraphicsCommandList* cmd, ID3D12PipelineState* pso, UINT descriptorOffset)
+        {
+            ID3D12DescriptorHeap* heaps[] = { heap.Get() };
+            cmd->SetDescriptorHeaps(1, heaps);
+            cmd->SetComputeRootSignature(proxyRoot.Get());
+            cmd->SetPipelineState(pso);
+            const UINT dims[2] = { width, height };
+            cmd->SetComputeRoot32BitConstants(0, 2, dims, 0);
+            auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
+            gpu.ptr += SIZE_T(descriptorOffset) * descriptorStride;
+            cmd->SetComputeRootDescriptorTable(1, gpu);
+            cmd->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1);
+        }
+
+        static std::wstring JoinPath(const std::wstring& dir, const wchar_t* file)
+        {
+            if (dir.empty()) return {};
+            std::wstring out = dir;
+            if (out.back() != L'\\' && out.back() != L'/') out.push_back(L'\\');
+            out += file;
+            return out;
+        }
+
+    public:
+        DlssNrRuntime() = default;
+        DlssNrRuntime(const DlssNrRuntime&) = delete;
+        DlssNrRuntime& operator=(const DlssNrRuntime&) = delete;
+        ~DlssNrRuntime() { Shutdown(); }
+
+        bool Available() const { return module && fnCreate && fnEvaluateV2 && fnRelease; }
+        bool Ready() const { return Available() && feature && proxyInput && proxyOutput && !failed; }
+
+        bool Init(const std::vector<std::wstring>& searchPaths, std::string& message)
+        {
+            Shutdown();
+            std::vector<std::wstring> dirs;
+            wchar_t self[MAX_PATH]{};
+            if (const DWORD n = GetModuleFileNameW(nullptr, self, MAX_PATH); n && n < MAX_PATH)
+            {
+                if (wchar_t* slash = wcsrchr(self, L'\\'))
+                {
+                    *slash = L'\0';
+                    dirs.emplace_back(self);
+                }
+            }
+            for (const auto& d : searchPaths)
+                if (!d.empty()) dirs.push_back(d);
+
+            constexpr wchar_t kDllName[] = L"nvngx.dll_dlssnr.dll";
+            for (const auto& dir : dirs)
+            {
+                const std::wstring full = JoinPath(dir, kDllName);
+                if (full.empty() || GetFileAttributesW(full.c_str()) == INVALID_FILE_ATTRIBUTES)
+                    continue;
+                HMODULE lib = LoadLibraryExW(full.c_str(), nullptr,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+                if (!lib) continue;
+
+                auto c = reinterpret_cast<PfnCreate>(GetProcAddress(lib, "dlssnr_call_create"));
+                auto e = reinterpret_cast<PfnEvaluateV2>(GetProcAddress(lib, "dlssnr_call_evaluate_v2"));
+                auto r = reinterpret_cast<PfnRelease>(GetProcAddress(lib, "dlssnr_call_release"));
+                auto err = reinterpret_cast<PfnError>(GetProcAddress(lib, "dlssnr_call_error"));
+                if (!c || !e || !r)
+                {
+                    FreeLibrary(lib);
+                    continue;
+                }
+                module = lib;
+                fnCreate = c;
+                fnEvaluateV2 = e;
+                fnRelease = r;
+                fnError = err;
+                message = "DLSSNR-AMD available (nvngx.dll_dlssnr.dll)";
+                return true;
+            }
+            message = "DLSSNR-AMD not found (optional nvngx.dll_dlssnr.dll absent)";
+            return false;
+        }
+
+        bool Create(ID3D12Device* d3d, ID3D12GraphicsCommandList* cmd, ID3D12Resource* outputTex,
+            uint32_t outW, uint32_t outH, DlssNrLog log = nullptr)
+        {
+            Release();
+            if (!Available() || !d3d || !cmd || !outputTex || !outW || !outH) return false;
+            if (!EnsurePipeline(d3d))
+            {
+                if (log) log("DLSSNR-AMD proxy pipeline creation failed");
+                return false;
+            }
+
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Width = outW;
+            desc.Height = outH;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            desc.SampleDesc.Count = 1;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+            D3D12_HEAP_PROPERTIES props{};
+            props.Type = D3D12_HEAP_TYPE_DEFAULT;
+            if (FAILED(d3d->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&proxyInput))) ||
+                FAILED(d3d->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&proxyOutput))))
+            {
+                Release();
+                if (log) log("DLSSNR-AMD proxy texture allocation failed at %ux%u", outW, outH);
+                return false;
+            }
+
+            // Populate static descriptor table:
+            // [0] outputTex SRV, [1] proxyInput UAV (Encode)
+            // [2] proxyOutput SRV, [3] outputTex UAV (Decode)
+            auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Texture2D.MipLevels = 1;
+
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+            uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+
+            d3d->CreateShaderResourceView(outputTex, &srv, cpu);
+            cpu.ptr += descriptorStride;
+            d3d->CreateUnorderedAccessView(proxyInput.Get(), nullptr, &uav, cpu);
+            cpu.ptr += descriptorStride;
+            d3d->CreateShaderResourceView(proxyOutput.Get(), &srv, cpu);
+            cpu.ptr += descriptorStride;
+            d3d->CreateUnorderedAccessView(outputTex, nullptr, &uav, cpu);
+
+            // Default controls match DLSSNR-AMD's nr::dlssnr::Controls6 defaults;
+            // model selection and overrides remain controlled via dlssnr-amd.ini / NR Control.
+            feature = fnCreate(nullptr, nullptr, d3d, cmd, nullptr,
+                outW, outH, 0 /* preset */, 1.0f /* intensity */, 0 /* style */,
+                1.0f /* localStructure */, 1.0f /* localTone */, -1.0f /* skinStructure */,
+                1 /* useAutoMask */, 0 /* uiCorrection */);
+            if (!feature)
+            {
+                const char* err = fnError ? fnError() : nullptr;
+                if (log) log("DLSSNR-AMD feature creation failed at %ux%u: %s", outW, outH, err && *err ? err : "unknown error");
+                Release();
+                return false;
+            }
+            width = outW;
+            height = outH;
+            failed = false;
+            if (log) log("DLSSNR-AMD ready at %ux%u", outW, outH);
+            return true;
+        }
+
+        // Expects outputTex in UNORDERED_ACCESS, depthTex and motionTex in NON_PIXEL_SHADER_RESOURCE.
+        // Restores all three to their entry states before returning.
+        bool Evaluate(ID3D12GraphicsCommandList* cmd, ID3D12Resource* outputTex,
+            ID3D12Resource* depthTex, ID3D12Resource* motionTex,
+            uint32_t renderW, uint32_t renderH, float mvScaleX, float mvScaleY,
+            bool reset, DlssNrLog log = nullptr)
+        {
+            if (!Ready() || !cmd || !outputTex || !renderW || !renderH) return false;
+
+            // 1. Encode linear HDR outputTex -> sRGB proxyInput
+            Transition(cmd, outputTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Transition(cmd, proxyInput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            DispatchProxy(cmd, encodePso.Get(), 0);
+            Transition(cmd, proxyInput.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+            // 2. Run DLSSNR-AMD: proxyInput (SRV) -> proxyOutput (UAV)
+            const int rc = fnEvaluateV2(
+                cmd, feature, nullptr,
+                proxyInput.Get(), depthTex, motionTex, proxyOutput.Get(),
+                width, height,
+                renderW, renderH,
+                renderW, renderH,
+                0, 0, 0, 0,
+                0 /* depthInverted: standard [0, 1] depth */,
+                reset ? 1 : 0,
+                1.0f /* intensity */, 0 /* style */,
+                1.0f /* localStructure */, 1.0f /* localTone */, -1.0f /* skinStructure */,
+                1 /* useAutoMask */,
+                mvScaleX, mvScaleY);
+
+            if (rc == kNgxResultSuccess)
+            {
+                // 3. Decode sRGB proxyOutput -> linear HDR outputTex
+                Transition(cmd, proxyOutput.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Transition(cmd, outputTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                DispatchProxy(cmd, decodePso.Get(), 2);
+                Transition(cmd, proxyOutput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                return true;
+            }
+
+            // Hard failure: restore outputTex to UNORDERED_ACCESS intact and latch failure.
+            Transition(cmd, outputTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            const char* err = fnError ? fnError() : nullptr;
+            if (log) log("DLSSNR-AMD evaluate failed (0x%08X): %s; disabling until next Configure",
+                static_cast<uint32_t>(rc), err && *err ? err : "unknown error");
+            failed = true;
+            return false;
+        }
+
+        void Release()
+        {
+            if (feature && fnRelease) fnRelease(feature);
+            feature = nullptr;
+            proxyInput.Reset();
+            proxyOutput.Reset();
+            width = height = 0;
+            failed = false;
+        }
+
+        void Shutdown()
+        {
+            Release();
+            heap.Reset();
+            encodePso.Reset();
+            decodePso.Reset();
+            proxyRoot.Reset();
+            descriptorStride = 0;
+            if (module) FreeLibrary(module);
+            module = nullptr;
+            fnCreate = nullptr;
+            fnEvaluateV2 = nullptr;
+            fnRelease = nullptr;
+            fnError = nullptr;
+        }
+    };
+}

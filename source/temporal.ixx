@@ -2622,6 +2622,8 @@ public:
 
         // The camera in world space: rows of the inverse view, which looks along -z
         frame.FrameGeneration = !native && FrameGeneration::IsEnabled();
+        static auto neuralRendering = FusionFixSettings.GetRef("PREF_NEURAL_RENDERING");
+        frame.NeuralRendering = neuralRendering && neuralRendering->get() != 0;
         frame.HighDynamicRange = HDROutput::IsActive();
         frame.HudLess = frame.FrameGeneration && FrameGeneration::UsesHudLess();
         frame.ResetGeneration = frame.HudLess && HDROutput::BeginCaptureNeedsReset();

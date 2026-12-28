@@ -2142,6 +2142,7 @@ public:
             { 0, "PREF_SPECULAR_AA",            "TEXTURES",   "SpecularAntiAliasing",               "",                           0, nullptr, 0, 1 },
             { 0, "PREF_UPSCALER_QUALITY",       "ANTIALIASING", "UpscalerQuality",                  "MENU_DISPLAY_UPSCALER_QUALITY", 0, nullptr, 0, 4 },
             { 0, "PREF_FRAME_GENERATION",       "ANTIALIASING", "FrameGeneration",                  "",                           0, nullptr, 0, 1 },
+            { 0, "PREF_NEURAL_RENDERING",       "ANTIALIASING", "NeuralRendering",                  "",                           0, nullptr, 0, 1 },
             { 0, "PREF_VOLUMETRIC_CLOUDS",      "WEATHER",    "VolumetricClouds",                   "",                           1, nullptr, 0, 1 },
             { 0, "PREF_GGX_LIGHTING",           "LIGHTING",   "GGX",                                "",                           1, nullptr, 0, 1 },
             { 0, "PREF_WET_WEATHER",            "WEATHER",    "WetWeather",                         "",                           1, nullptr, 0, 1 },
@@ -2476,6 +2477,8 @@ public:
             AddRow(category, "DynResolution", "PREF_DYNAMIC_RESOLUTION", 2, toggle);
             // AMD frame generation, with DLAA or FSR and AMD's frame generation library
             AddRow(category, "FrameGeneration", "PREF_FRAME_GENERATION", 2, toggle);
+            // Optional DLSSNR-AMD neural rendering pass (requires nvngx.dll_dlssnr.dll + extracted model weights)
+            AddRow(category, "NeuralRendering", "PREF_NEURAL_RENDERING", 2, toggle);
             AddEmptyLine(category);
             AddRow(category, "Tone Mapping", "PREF_TONEMAPPING", 2, toggle);
             AddRow(category, "AO", "PREF_SAO", 3, "MENU_DISPLAY_AO");
@@ -2499,6 +2502,7 @@ public:
             return aa && aa->get() == AntialiasingText.eFSR && quality && quality->get() > 0;
         });
         SetRowCondition("PREF_FRAME_GENERATION", upscalerAntialiasing);
+        SetRowCondition("PREF_NEURAL_RENDERING", upscalerAntialiasing);
 
         // Lighting and ray tracing use the same compact layout in the pause and title menus.
         for (auto screen : { MenuScreen::Graphics, MenuScreen::TitleGraphics })

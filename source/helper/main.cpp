@@ -64,6 +64,7 @@
 #include "renderer/retry.hpp"
 #include "renderer/view.hpp"
 #include "renderer_dx12.hpp"
+#include "renderer_dlssnr.hpp"
 
 using Microsoft::WRL::ComPtr;
 using RenderScene::GenerationDispatch;
@@ -105,6 +106,7 @@ namespace
         DxrRender,
         UpscaleInputs,
         Upscaler,
+        NeuralRendering,
         ShadowMotion,
         FrameGenPrepare,
         CopyOutput,
@@ -120,6 +122,7 @@ namespace
         case GpuStage::DxrRender: return "DXR";
         case GpuStage::UpscaleInputs: return "upscale inputs";
         case GpuStage::Upscaler: return "upscaler";
+        case GpuStage::NeuralRendering: return "neural rendering";
         case GpuStage::ShadowMotion: return "shadow motion";
         case GpuStage::FrameGenPrepare: return "FG prepare";
         case GpuStage::CopyOutput: return "copy output";
@@ -2619,6 +2622,7 @@ namespace
         RenderScene::DX12::Renderer<Device::Frames> renderer;
         bool rayTracingFailed = false;
         RenderScene::DX12::DlssRuntime dlss;
+        RenderScene::DX12::DlssNrRuntime nr;
         FSR fsr;
         Display display;
         Protocol::Backend backend = Protocol::Backend::None;
@@ -2692,6 +2696,7 @@ namespace
             dlss.Release();
             fsr.Release();
             fsr.ReleaseFrameGeneration();
+            nr.Release();
             inputs = {};
             renderer.InvalidateHistory();
             device.ReleaseTextures();
@@ -2853,6 +2858,23 @@ namespace
             {
                 connection.Message("The upscaler could not be created at %ux%u -> %ux%u", width, height, outputWidth, outputHeight);
                 return false;
+            }
+
+            if (flags & Protocol::ConfigureFlags::NeuralRendering)
+            {
+                bool createdNr = false;
+                if (nr.Available())
+                {
+                    auto cmd = device.BeginImmediate();
+                    createdNr = nr.Create(device.device.Get(), cmd, device.Texture(T::Output), outputWidth, outputHeight, Log);
+                    createdNr = device.SubmitImmediate() && createdNr;
+                    if (!createdNr) nr.Release();
+                }
+                if (!createdNr)
+                {
+                    flags &= ~Protocol::ConfigureFlags::NeuralRendering;
+                    shared.Flags = flags;
+                }
             }
 
             // Frame generation, with either upscaler. Without it the upscaler works on, and the flag is cleared.
@@ -3219,6 +3241,15 @@ namespace
                     dlss.Evaluate(cmd, frame.ForUpscale(device), Log) : fsr.Evaluate(cmd, device, frame);
             }
             device.Stamp(cmd);
+            if (evaluated && nr.Ready() && (!native || frame.litColor))
+            {
+                device.MarkStage(cmd, GpuStage::NeuralRendering, frame.frameId);
+                const auto up = frame.ForUpscale(device);
+                nr.Evaluate(cmd, device.Texture(T::Output), up.depth, up.motion,
+                    frame.width, frame.height, frame.motionScaleX, frame.motionScaleY,
+                    frame.reset, Log);
+                device.Stamp(cmd);
+            }
             // A failed preparation leaves the upscaled frame: Generate of this frame fails instead
             // Recorded into the same command list, which is not executed when the upscaler failed
             const bool prepareGeneration = evaluated && generationRequested;
@@ -3623,9 +3654,12 @@ namespace
             else
                 dlssMessage = "DLSS is not available: not an NVIDIA GPU";
             fsr.Init(device.device.Get(), searchPaths, fsrMessage);
+            std::string nrMessage;
+            nr.Init(searchPaths, nrMessage);
 
             Log("%s", dlssMessage.c_str());
             Log("%s", fsrMessage.c_str());
+            Log("%s", nrMessage.c_str());
             D3D12_FEATURE_DATA_D3D12_OPTIONS5 options{};
             shared.DXRAvailable = SUCCEEDED(device.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options, sizeof(options))) &&
                 options.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
@@ -3727,6 +3761,7 @@ namespace
             display.Release();
             RequireGpu(device.Flush(), "queue drain");
             dlss.Shutdown();
+            nr.Shutdown();
             fsr.Shutdown();
             inputs = {};
             device.ReleaseTextures();
