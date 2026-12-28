@@ -16,9 +16,12 @@ float LampPower(LocalLight lamp, float3 position, float3 n)
         const float3 delta = lamp.position - position;
         const float d2 = dot(delta, delta);
         const float range = 1.0 - d2 * lamp.inverseRadius * lamp.inverseRadius;
-        if (d2 <= 0.04 || range <= 0.0) return 0.0;
-        const float cosine = dot(n, delta) * rsqrt(max(0.01, d2));
-        return max(0.0, RadiancePeak(lamp.color) * PointFillAttenuation(range, cosine));
+        if (d2 <= 0.04 || !InApertureRange(lamp.flags, range, false)) return 0.0;
+        const float3 dir = delta * rsqrt(d2);
+        const float atten = (lamp.flags & LightFlagSpot)
+            ? DirectAttenuation(lamp, n, dir, RangeAttenuation(lamp, range))
+            : PointFillAttenuation(range, dot(n, dir));
+        return max(0.0, RadiancePeak(lamp.color) * atten);
     }
     return AperturePower(lamp,lamp.position-position,n);
 }
