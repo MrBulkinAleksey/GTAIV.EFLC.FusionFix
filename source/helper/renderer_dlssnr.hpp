@@ -316,7 +316,7 @@ namespace RenderScene::DX12
             // model selection and overrides remain controlled via dlssnr-amd.ini / NR Control.
             feature = fnCreate(nullptr, nullptr, d3d, cmd, nullptr,
                 outW, outH, 0 /* preset */, 1.0f /* intensity */, 0 /* style */,
-                1.0f /* localStructure */, 1.0f /* localTone */, -1.0f /* skinStructure */,
+                1.0f /* localStructure */, 1.0f /* localTone */, 0.35f /* skinStructure */,
                 1 /* useAutoMask */, 0 /* uiCorrection */);
             if (!feature)
             {
@@ -358,7 +358,7 @@ namespace RenderScene::DX12
                 0 /* depthInverted: standard [0, 1] depth */,
                 reset ? 1 : 0,
                 1.0f /* intensity */, 0 /* style */,
-                1.0f /* localStructure */, 1.0f /* localTone */, -1.0f /* skinStructure */,
+                1.0f /* localStructure */, 1.0f /* localTone */, 0.35f /* skinStructure */,
                 1 /* useAutoMask */,
                 mvScaleX, mvScaleY);
 

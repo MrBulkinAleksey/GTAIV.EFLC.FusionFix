@@ -3240,7 +3240,6 @@ namespace
                 evaluated = backend == Protocol::Backend::DLSS ?
                     dlss.Evaluate(cmd, frame.ForUpscale(device), Log) : fsr.Evaluate(cmd, device, frame);
             }
-            device.Stamp(cmd);
             if (evaluated && nr.Ready() && (!native || frame.litColor))
             {
                 device.MarkStage(cmd, GpuStage::NeuralRendering, frame.frameId);
@@ -3248,8 +3247,8 @@ namespace
                 nr.Evaluate(cmd, device.Texture(T::Output), up.depth, up.motion,
                     frame.width, frame.height, frame.motionScaleX, frame.motionScaleY,
                     frame.reset, Log);
-                device.Stamp(cmd);
             }
+            device.Stamp(cmd);
             // A failed preparation leaves the upscaled frame: Generate of this frame fails instead
             // Recorded into the same command list, which is not executed when the upscaler failed
             const bool prepareGeneration = evaluated && generationRequested;

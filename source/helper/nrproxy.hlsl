@@ -21,8 +21,11 @@ float3 SrgbToLinear(float3 c)
     return lerp(lo, hi, step(0.04045, c));
 }
 
+static const float kProxyExposure = 2.5;
+
 // Reversible scene-referred linear HDR -> display-referred sRGB proxy for
-// neural rendering networks that expect encoded [0, 1] colour.
+// neural rendering networks that expect encoded [0, 1] colour. The exposure
+// lift keeps dark interiors out of the FP8 shadow noise floor.
 [numthreads(8, 8, 1)]
 void NrProxyEncode(uint3 id : SV_DispatchThreadID)
 {
@@ -32,7 +35,8 @@ void NrProxyEncode(uint3 id : SV_DispatchThreadID)
         isfinite(c.x) ? max(c.x, 0.0) : 0.0,
         isfinite(c.y) ? max(c.y, 0.0) : 0.0,
         isfinite(c.z) ? max(c.z, 0.0) : 0.0);
-    float3 mapped = c / (1.0 + c);
+    float3 scaled = c * kProxyExposure;
+    float3 mapped = scaled / (1.0 + scaled);
     dst[id.xy] = float4(LinearToSrgb(mapped), 1.0);
 }
 
@@ -48,7 +52,7 @@ void NrProxyDecode(uint3 id : SV_DispatchThreadID)
         isfinite(srgb.y) ? saturate(srgb.y) : 0.0,
         isfinite(srgb.z) ? saturate(srgb.z) : 0.0);
     float3 mapped = min(SrgbToLinear(srgb), 0.998);
-    float3 hdr = mapped / max(1.0 - mapped, 1e-4);
+    float3 hdr = mapped / (kProxyExposure * max(1.0 - mapped, 1e-4));
     float a = dst[id.xy].a;
     dst[id.xy] = float4(hdr, a);
 }
