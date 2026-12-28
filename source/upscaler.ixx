@@ -2432,6 +2432,7 @@ export namespace Upscaler
         // Frame generation: prepared with this frame's depth and motion vectors, Generate follows
         bool FrameGeneration = false;
         bool NeuralRendering = false;
+        UpscalerProtocol::NeuralRenderingParams NeuralRenderingParams{};
         bool ResetGeneration = false;     // the display transfer changed after the last frame
         bool HighDynamicRange = false;    // the frame given to Generate is scRGB
         bool HudLess = false;             // Generate of this frame comes with the frame before the HUD
@@ -2685,6 +2686,7 @@ export namespace Upscaler
             shared.OutputHeight = outputHeight;
             shared.DLSSPreset = frame.DLSSPreset;
             shared.Flags = flags;
+            shared.NeuralRendering = frame.NeuralRenderingParams;
             shared.PresentWindow = reinterpret_cast<uint64_t>(frame.PresentWindow);
             PostConfiguration();
             return false;
@@ -2790,6 +2792,7 @@ export namespace Upscaler
             shared.CameraForward[i] = frame.CameraForward[i];
         }
         shared.Caster = frame.Caster;
+        shared.NeuralRendering = frame.NeuralRenderingParams;
         shared.FrameId = ++frameId;
         if (generationFailed && GetTickCount64() >= generationRetryAt)
             generationFailed = false;

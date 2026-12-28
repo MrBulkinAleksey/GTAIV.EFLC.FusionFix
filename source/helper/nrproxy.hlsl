@@ -2,10 +2,12 @@ cbuffer Constants : register(b0)
 {
     uint width;
     uint height;
+    uint reset;
 };
 
 Texture2D<float4> src : register(t0);
 RWTexture2D<float4> dst : register(u0);
+RWStructuredBuffer<float> exposureBuf : register(u1);
 
 float3 LinearToSrgb(float3 c)
 {
@@ -21,11 +23,40 @@ float3 SrgbToLinear(float3 c)
     return lerp(lo, hi, step(0.04045, c));
 }
 
-static const float kProxyExposure = 2.5;
+groupshared float sLogLuma[256];
 
-// Reversible scene-referred linear HDR -> display-referred sRGB proxy for
-// neural rendering networks that expect encoded [0, 1] colour. The exposure
-// lift keeps dark interiors out of the FP8 shadow noise floor.
+// Estimates smoothed frame exposure from a 16x16 log-luminance grid so the
+// neural network always sees a well-exposed mid-range image in dark interiors
+// and bright daylight alike.
+[numthreads(16, 16, 1)]
+void NrProxyExposure(uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
+{
+    uint2 p = uint2(((tid.x * 2u + 1u) * width) / 32u, ((tid.y * 2u + 1u) * height) / 32u);
+    p = min(p, uint2(max(width, 1u) - 1u, max(height, 1u) - 1u));
+    float3 c = src.Load(int3(p, 0)).rgb;
+    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    luma = isfinite(luma) ? clamp(luma, 1e-4, 64.0) : 0.18;
+    sLogLuma[gi] = log2(luma);
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint s = 128u; s > 0u; s >>= 1u)
+    {
+        if (gi < s) sLogLuma[gi] += sLogLuma[gi + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (gi == 0u)
+    {
+        float avgLuma = exp2(sLogLuma[0] / 256.0);
+        float target = clamp(0.18 / max(avgLuma, 0.015), 0.25, 8.0);
+        float prev = exposureBuf[0];
+        exposureBuf[0] = (reset != 0u || !isfinite(prev) || prev <= 0.0) ? target : lerp(prev, target, 0.12);
+    }
+}
+
+// Reversible hue-preserving (max-channel Reinhard) linear HDR -> display-referred
+// sRGB proxy for neural rendering networks that expect encoded [0, 1] colour.
 [numthreads(8, 8, 1)]
 void NrProxyEncode(uint3 id : SV_DispatchThreadID)
 {
@@ -35,13 +66,15 @@ void NrProxyEncode(uint3 id : SV_DispatchThreadID)
         isfinite(c.x) ? max(c.x, 0.0) : 0.0,
         isfinite(c.y) ? max(c.y, 0.0) : 0.0,
         isfinite(c.z) ? max(c.z, 0.0) : 0.0);
-    float3 scaled = c * kProxyExposure;
-    float3 mapped = scaled / (1.0 + scaled);
+    float exposure = clamp(exposureBuf[0], 0.05, 16.0);
+    float3 scaled = c * exposure;
+    float peak = max(scaled.r, max(scaled.g, scaled.b));
+    float3 mapped = scaled / (1.0 + peak);
     dst[id.xy] = float4(LinearToSrgb(mapped), 1.0);
 }
 
-// Inverse of NrProxyEncode: maps the network's sRGB output back to linear HDR
-// while preserving the destination alpha channel.
+// Exact inverse of NrProxyEncode: maps the network's sRGB output back to linear
+// HDR using the same frame exposure while preserving destination alpha.
 [numthreads(8, 8, 1)]
 void NrProxyDecode(uint3 id : SV_DispatchThreadID)
 {
@@ -51,8 +84,10 @@ void NrProxyDecode(uint3 id : SV_DispatchThreadID)
         isfinite(srgb.x) ? saturate(srgb.x) : 0.0,
         isfinite(srgb.y) ? saturate(srgb.y) : 0.0,
         isfinite(srgb.z) ? saturate(srgb.z) : 0.0);
-    float3 mapped = min(SrgbToLinear(srgb), 0.998);
-    float3 hdr = mapped / (kProxyExposure * max(1.0 - mapped, 1e-4));
+    float exposure = clamp(exposureBuf[0], 0.05, 16.0);
+    float3 mapped = SrgbToLinear(srgb);
+    float peak = max(mapped.r, max(mapped.g, mapped.b));
+    float3 hdr = mapped / (exposure * max(1.0 - peak, 2e-3));
     float a = dst[id.xy].a;
     dst[id.xy] = float4(hdr, a);
 }

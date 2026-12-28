@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "NrProxyExposure.h"
 #include "NrProxyEncode.h"
 #include "NrProxyDecode.h"
 
@@ -20,10 +21,21 @@ namespace RenderScene::DX12
 {
     using DlssNrLog = void (*)(const char*, ...);
 
+    struct DlssNrControls
+    {
+        float intensity = 0.85f;
+        int32_t style = 0;
+        float localStructure = 1.0f;
+        float localTone = 1.0f;
+        float skinStructure = 0.35f;
+        bool useAutoMask = true;
+    };
+
     // Optional D3D12 wrapper for DLSSNR-AMD (nvngx.dll_dlssnr.dll).
     // Loads dynamically if present beside the helper or in the game/plugins directories;
     // bridges scene-referred linear HDR outputs to display-referred sRGB proxy buffers
-    // and back, leaving the caller's resource states unchanged across Evaluate().
+    // with smoothed auto-exposure and hue-preserving Reinhard, leaving the caller's
+    // resource states unchanged across Evaluate().
     class DlssNrRuntime
     {
         using PfnCreate = void* (*)(const wchar_t* snippetPath, const wchar_t* dataPath,
@@ -54,14 +66,17 @@ namespace RenderScene::DX12
         uint32_t width = 0;
         uint32_t height = 0;
         bool failed = false;
+        bool exposureReset = true;
 
         Microsoft::WRL::ComPtr<ID3D12RootSignature> proxyRoot;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> exposurePso;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> encodePso;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> decodePso;
         Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
         UINT descriptorStride = 0;
         Microsoft::WRL::ComPtr<ID3D12Resource> proxyInput;
         Microsoft::WRL::ComPtr<ID3D12Resource> proxyOutput;
+        Microsoft::WRL::ComPtr<ID3D12Resource> exposureBuf;
 
         static void Transition(ID3D12GraphicsCommandList* cmd, ID3D12Resource* res,
             D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
@@ -76,9 +91,17 @@ namespace RenderScene::DX12
             cmd->ResourceBarrier(1, &b);
         }
 
+        static void UavBarrier(ID3D12GraphicsCommandList* cmd, ID3D12Resource* res)
+        {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            b.UAV.pResource = res;
+            cmd->ResourceBarrier(1, &b);
+        }
+
         bool EnsurePipeline(ID3D12Device* d3d)
         {
-            if (proxyRoot && encodePso && decodePso && heap) return true;
+            if (proxyRoot && exposurePso && encodePso && decodePso && heap && exposureBuf) return true;
 
             D3D12_DESCRIPTOR_RANGE ranges[2]{};
             ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -86,14 +109,14 @@ namespace RenderScene::DX12
             ranges[0].BaseShaderRegister = 0;
             ranges[0].OffsetInDescriptorsFromTableStart = 0;
             ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-            ranges[1].NumDescriptors = 1;
+            ranges[1].NumDescriptors = 2;
             ranges[1].BaseShaderRegister = 0;
             ranges[1].OffsetInDescriptorsFromTableStart = 1;
 
             D3D12_ROOT_PARAMETER params[2]{};
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
             params[0].Constants.ShaderRegister = 0;
-            params[0].Constants.Num32BitValues = 2;
+            params[0].Constants.Num32BitValues = 3;
             params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             params[1].DescriptorTable.NumDescriptorRanges = 2;
@@ -116,13 +139,29 @@ namespace RenderScene::DX12
                 desc.CS = { bytecode, size };
                 return SUCCEEDED(d3d->CreateComputePipelineState(&desc, IID_PPV_ARGS(&out)));
             };
-            if (!makePso(NrProxyEncodeShader, sizeof(NrProxyEncodeShader), encodePso) ||
+            if (!makePso(NrProxyExposureShader, sizeof(NrProxyExposureShader), exposurePso) ||
+                !makePso(NrProxyEncodeShader, sizeof(NrProxyEncodeShader), encodePso) ||
                 !makePso(NrProxyDecodeShader, sizeof(NrProxyDecodeShader), decodePso))
+                return false;
+
+            D3D12_RESOURCE_DESC bufDesc{};
+            bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bufDesc.Width = sizeof(float);
+            bufDesc.Height = 1;
+            bufDesc.DepthOrArraySize = 1;
+            bufDesc.MipLevels = 1;
+            bufDesc.SampleDesc.Count = 1;
+            bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            bufDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            D3D12_HEAP_PROPERTIES props{};
+            props.Type = D3D12_HEAP_TYPE_DEFAULT;
+            if (FAILED(d3d->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&exposureBuf))))
                 return false;
 
             D3D12_DESCRIPTOR_HEAP_DESC hd{};
             hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            hd.NumDescriptors = 4;
+            hd.NumDescriptors = 6;
             hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             if (FAILED(d3d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))))
                 return false;
@@ -130,18 +169,17 @@ namespace RenderScene::DX12
             return true;
         }
 
-        void DispatchProxy(ID3D12GraphicsCommandList* cmd, ID3D12PipelineState* pso, UINT descriptorOffset)
+        void BindProxy(ID3D12GraphicsCommandList* cmd, ID3D12PipelineState* pso, UINT descriptorOffset, bool resetExposure)
         {
             ID3D12DescriptorHeap* heaps[] = { heap.Get() };
             cmd->SetDescriptorHeaps(1, heaps);
             cmd->SetComputeRootSignature(proxyRoot.Get());
             cmd->SetPipelineState(pso);
-            const UINT dims[2] = { width, height };
-            cmd->SetComputeRoot32BitConstants(0, 2, dims, 0);
+            const UINT constants[3] = { width, height, resetExposure ? 1u : 0u };
+            cmd->SetComputeRoot32BitConstants(0, 3, constants, 0);
             auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
             gpu.ptr += SIZE_T(descriptorOffset) * descriptorStride;
             cmd->SetComputeRootDescriptorTable(1, gpu);
-            cmd->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1);
         }
 
         static std::wstring JoinPath(const std::wstring& dir, const wchar_t* file)
@@ -159,9 +197,7 @@ namespace RenderScene::DX12
             const std::wstring dstDir = JoinPath(dir, L"dlssnr-amd\\rdna3-linux\\dlssnr-amd");
             if (GetFileAttributesW(dstDir.c_str()) == INVALID_FILE_ATTRIBUTES)
                 CreateDirectoryW(dstDir.c_str(), nullptr);
-            // DLSSNR-RDNA3 0.0.6 uses the pre-0.0.7 filenames:
-            //   CC_SMALL_FP8.bin       -> dlssnr-small.bin
-            //   CC_SILVER_AARDWOLD.bin -> dlssnr.bin
+            // Map both modern (0.0.7+) and legacy (0.0.6) model filenames into rdna3-linux.
             struct Mapping { const wchar_t* srcName; const wchar_t* dstName; };
             constexpr Mapping kMap[] = {
                 { L"CC_SMALL_FP8.bin",       L"dlssnr-small.bin" },
@@ -257,7 +293,7 @@ namespace RenderScene::DX12
         }
 
         bool Create(ID3D12Device* d3d, ID3D12GraphicsCommandList* cmd, ID3D12Resource* outputTex,
-            uint32_t outW, uint32_t outH, DlssNrLog log = nullptr)
+            uint32_t outW, uint32_t outH, const DlssNrControls& controls = {}, DlssNrLog log = nullptr)
         {
             Release();
             if (!Available() || !d3d || !cmd || !outputTex || !outW || !outH) return false;
@@ -290,9 +326,9 @@ namespace RenderScene::DX12
                 return false;
             }
 
-            // Populate static descriptor table:
-            // [0] outputTex SRV, [1] proxyInput UAV (Encode)
-            // [2] proxyOutput SRV, [3] outputTex UAV (Decode)
+            // Static descriptor tables:
+            // [0] outputTex SRV, [1] proxyInput UAV, [2] exposureBuf UAV (Exposure + Encode)
+            // [3] proxyOutput SRV, [4] outputTex UAV, [5] exposureBuf UAV (Decode)
             auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
             D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
             srv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -304,20 +340,28 @@ namespace RenderScene::DX12
             uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
             uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
 
+            D3D12_UNORDERED_ACCESS_VIEW_DESC expUav{};
+            expUav.Format = DXGI_FORMAT_UNKNOWN;
+            expUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            expUav.Buffer.NumElements = 1;
+            expUav.Buffer.StructureByteStride = sizeof(float);
+
             d3d->CreateShaderResourceView(outputTex, &srv, cpu);
             cpu.ptr += descriptorStride;
             d3d->CreateUnorderedAccessView(proxyInput.Get(), nullptr, &uav, cpu);
             cpu.ptr += descriptorStride;
+            d3d->CreateUnorderedAccessView(exposureBuf.Get(), nullptr, &expUav, cpu);
+            cpu.ptr += descriptorStride;
             d3d->CreateShaderResourceView(proxyOutput.Get(), &srv, cpu);
             cpu.ptr += descriptorStride;
             d3d->CreateUnorderedAccessView(outputTex, nullptr, &uav, cpu);
+            cpu.ptr += descriptorStride;
+            d3d->CreateUnorderedAccessView(exposureBuf.Get(), nullptr, &expUav, cpu);
 
-            // Default controls match DLSSNR-AMD's nr::dlssnr::Controls6 defaults;
-            // model selection and overrides remain controlled via dlssnr-amd.ini / NR Control.
             feature = fnCreate(nullptr, nullptr, d3d, cmd, nullptr,
-                outW, outH, 0 /* preset */, 1.0f /* intensity */, 0 /* style */,
-                1.0f /* localStructure */, 1.0f /* localTone */, 0.35f /* skinStructure */,
-                1 /* useAutoMask */, 0 /* uiCorrection */);
+                outW, outH, 0 /* preset */, controls.intensity, controls.style,
+                controls.localStructure, controls.localTone, controls.skinStructure,
+                controls.useAutoMask ? 1 : 0, 0 /* uiCorrection */);
             if (!feature)
             {
                 const char* err = fnError ? fnError() : nullptr;
@@ -328,6 +372,7 @@ namespace RenderScene::DX12
             width = outW;
             height = outH;
             failed = false;
+            exposureReset = true;
             if (log) log("DLSSNR-AMD ready at %ux%u", outW, outH);
             return true;
         }
@@ -337,14 +382,21 @@ namespace RenderScene::DX12
         bool Evaluate(ID3D12GraphicsCommandList* cmd, ID3D12Resource* outputTex,
             ID3D12Resource* depthTex, ID3D12Resource* motionTex,
             uint32_t renderW, uint32_t renderH, float mvScaleX, float mvScaleY,
-            bool reset, DlssNrLog log = nullptr)
+            bool reset, const DlssNrControls& controls = {}, DlssNrLog log = nullptr)
         {
             if (!Ready() || !cmd || !outputTex || !renderW || !renderH) return false;
+            if (controls.intensity <= 0.0f) return true;
 
-            // 1. Encode linear HDR outputTex -> sRGB proxyInput
+            // 1. Update smoothed auto-exposure and encode linear HDR outputTex -> sRGB proxyInput
             Transition(cmd, outputTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             Transition(cmd, proxyInput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            DispatchProxy(cmd, encodePso.Get(), 0);
+            const bool resetExp = reset || exposureReset;
+            exposureReset = false;
+            BindProxy(cmd, exposurePso.Get(), 0, resetExp);
+            cmd->Dispatch(1, 1, 1);
+            UavBarrier(cmd, exposureBuf.Get());
+            BindProxy(cmd, encodePso.Get(), 0, false);
+            cmd->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1);
             Transition(cmd, proxyInput.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
             // 2. Run DLSSNR-AMD: proxyInput (SRV) -> proxyOutput (UAV)
@@ -357,17 +409,18 @@ namespace RenderScene::DX12
                 0, 0, 0, 0,
                 0 /* depthInverted: standard [0, 1] depth */,
                 reset ? 1 : 0,
-                1.0f /* intensity */, 0 /* style */,
-                1.0f /* localStructure */, 1.0f /* localTone */, 0.35f /* skinStructure */,
-                1 /* useAutoMask */,
+                controls.intensity, controls.style,
+                controls.localStructure, controls.localTone, controls.skinStructure,
+                controls.useAutoMask ? 1 : 0,
                 mvScaleX, mvScaleY);
 
             if (rc == kNgxResultSuccess)
             {
-                // 3. Decode sRGB proxyOutput -> linear HDR outputTex
+                // 3. Decode sRGB proxyOutput -> linear HDR outputTex using the same frame exposure
                 Transition(cmd, proxyOutput.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 Transition(cmd, outputTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                DispatchProxy(cmd, decodePso.Get(), 2);
+                BindProxy(cmd, decodePso.Get(), 3, false);
+                cmd->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1);
                 Transition(cmd, proxyOutput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 return true;
             }
@@ -389,12 +442,15 @@ namespace RenderScene::DX12
             proxyOutput.Reset();
             width = height = 0;
             failed = false;
+            exposureReset = true;
         }
 
         void Shutdown()
         {
             Release();
             heap.Reset();
+            exposureBuf.Reset();
+            exposurePso.Reset();
             encodePso.Reset();
             decodePso.Reset();
             proxyRoot.Reset();

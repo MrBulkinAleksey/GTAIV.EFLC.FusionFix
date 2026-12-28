@@ -2865,8 +2865,15 @@ namespace
                 bool createdNr = false;
                 if (nr.Available())
                 {
+                    RenderScene::DX12::DlssNrControls nrControls{};
+                    nrControls.intensity = shared.NeuralRendering.Intensity;
+                    nrControls.style = shared.NeuralRendering.Style;
+                    nrControls.localStructure = shared.NeuralRendering.LocalStructure;
+                    nrControls.localTone = shared.NeuralRendering.LocalTone;
+                    nrControls.skinStructure = shared.NeuralRendering.SkinStructure;
+                    nrControls.useAutoMask = shared.NeuralRendering.UseAutoMask != 0;
                     auto cmd = device.BeginImmediate();
-                    createdNr = nr.Create(device.device.Get(), cmd, device.Texture(T::Output), outputWidth, outputHeight, Log);
+                    createdNr = nr.Create(device.device.Get(), cmd, device.Texture(T::Output), outputWidth, outputHeight, nrControls, Log);
                     createdNr = device.SubmitImmediate() && createdNr;
                     if (!createdNr) nr.Release();
                 }
@@ -3243,10 +3250,17 @@ namespace
             if (evaluated && nr.Ready() && (!native || frame.litColor))
             {
                 device.MarkStage(cmd, GpuStage::NeuralRendering, frame.frameId);
+                RenderScene::DX12::DlssNrControls nrControls{};
+                nrControls.intensity = shared.NeuralRendering.Intensity;
+                nrControls.style = shared.NeuralRendering.Style;
+                nrControls.localStructure = shared.NeuralRendering.LocalStructure;
+                nrControls.localTone = shared.NeuralRendering.LocalTone;
+                nrControls.skinStructure = shared.NeuralRendering.SkinStructure;
+                nrControls.useAutoMask = shared.NeuralRendering.UseAutoMask != 0;
                 const auto up = frame.ForUpscale(device);
                 nr.Evaluate(cmd, device.Texture(T::Output), up.depth, up.motion,
                     frame.width, frame.height, frame.motionScaleX, frame.motionScaleY,
-                    frame.reset, Log);
+                    frame.reset, nrControls, Log);
             }
             device.Stamp(cmd);
             // A failed preparation leaves the upscaled frame: Generate of this frame fails instead

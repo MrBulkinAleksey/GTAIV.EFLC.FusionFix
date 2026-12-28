@@ -346,12 +346,19 @@ jobs:
         cp -r /tmp/dlssnr-rel/dlssnr-amd/* ../../dlssnr-out/dlssnr-amd/
         cp /tmp/dlssnr-rel/model-tools/dlssnr_extract_model.exe ../../dlssnr-out/dlssnr-amd/dlssnr_extract_model.exe
 
-        mkdir -p /tmp/dlssnr-rdna3 ../../dlssnr-out/dlssnr-amd/rdna3-linux/dlssnr-amd
-        curl -sSL -o /tmp/dlssnr-rdna3.tar.gz \
-          "https://github.com/mauri870/DLSSNR-RDNA3/releases/download/0.0.6/DLSSNR-AMD-Vulkan-Linux-0.0.6-linux-preview-54-gaa39228-x86_64-rdna3.tar.gz"
-        tar -xzf /tmp/dlssnr-rdna3.tar.gz -C /tmp/dlssnr-rdna3 ./optiscaler/nvngx.dll_dlssnr.dll ./dlssnr-amd/shaders
-        cp /tmp/dlssnr-rdna3/optiscaler/nvngx.dll_dlssnr.dll ../../dlssnr-out/dlssnr-amd/rdna3-linux/nvngx.dll_dlssnr.dll
-        cp -r /tmp/dlssnr-rdna3/dlssnr-amd/shaders ../../dlssnr-out/dlssnr-amd/rdna3-linux/dlssnr-amd/shaders
+        cd ..
+        git clone --depth 1 --branch rdna3-rebased https://github.com/mauri870/DLSSNR-RDNA3.git rdna3-src
+        cd rdna3-src
+        mkdir -p toolchain/glslang/bin artifacts/ref/DLSS5-Feeder/external
+        ln -sf "$(command -v glslangValidator)" toolchain/glslang/bin/glslang
+        ln -s "$PWD/../src/toolchain/Vulkan-Headers" toolchain/Vulkan-Headers
+        ln -s "$PWD/../src/artifacts/ref/DLSS5-Feeder/external/minhook" artifacts/ref/DLSS5-Feeder/external/minhook
+        NR_GPU=rdna3 bash linux/build/build_optiscaler_nr.sh artifacts/optiscaler/nr
+        x86_64-w64-mingw32-objdump -p artifacts/optiscaler/nr/nvngx.dll_dlssnr.dll | grep -q 'dlssnr_call_evaluate_v2'
+        NR_GPU=rdna3 bash linux/build/assemble_product_data.sh /tmp/dlssnr-rdna3-data
+        mkdir -p ../../dlssnr-out/dlssnr-amd/rdna3-linux/dlssnr-amd
+        cp artifacts/optiscaler/nr/nvngx.dll_dlssnr.dll ../../dlssnr-out/dlssnr-amd/rdna3-linux/nvngx.dll_dlssnr.dll
+        cp -r /tmp/dlssnr-rdna3-data/dlssnr-amd/shaders ../../dlssnr-out/dlssnr-amd/rdna3-linux/dlssnr-amd/shaders
 
     - name: Upload DLSSNR-AMD wrapper
       uses: actions/upload-artifact@v7

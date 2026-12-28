@@ -67,6 +67,7 @@ $shaders = @(
     @("cs_6_0", "ShadowMotion",        "-O3",                                                                   "ShadowMotionShader",          "ShadowMotion.h",            "upscaleinputs.hlsl"),
     @("cs_6_0", "ShadowMotion",        "-O3 -D STORE_SHADOW_INPUTS=1",                                          "StoreShadowMotionShader",     "StoreShadowMotion.h",       "upscaleinputs.hlsl"),
     @("cs_6_0", "SpatialFallback",     "-O3",                                                                   "SpatialFallbackShader",       "SpatialFallback.h",         "upscaleinputs.hlsl"),
+    @("cs_6_0", "NrProxyExposure",     "-O3",                                                                   "NrProxyExposureShader",       "NrProxyExposure.h",         "nrproxy.hlsl"),
     @("cs_6_0", "NrProxyEncode",       "-O3",                                                                   "NrProxyEncodeShader",         "NrProxyEncode.h",           "nrproxy.hlsl"),
     @("cs_6_0", "NrProxyDecode",       "-O3",                                                                   "NrProxyDecodeShader",         "NrProxyDecode.h",           "nrproxy.hlsl"),
     @("cs_6_5", "UpdateProbes",        "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=0",                          "DxrUpdateProbesShader",       "dxr_UpdateProbes.h",        "dxrreflections.hlsl"),

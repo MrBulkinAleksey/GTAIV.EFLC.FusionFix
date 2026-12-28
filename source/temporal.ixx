@@ -382,6 +382,12 @@ public:
     static inline bool bSkinnedMotionVectors = true;
     static inline float fCameraCutDistance = 25.0f;
     static inline int32_t nDLSSPreset = 0;
+    static inline float fNeuralRenderingIntensity = 0.85f;
+    static inline int32_t nNeuralRenderingStyle = 0;
+    static inline float fNeuralRenderingLocalStructure = 1.0f;
+    static inline float fNeuralRenderingLocalTone = 1.0f;
+    static inline float fNeuralRenderingSkinStructure = 0.35f;
+    static inline bool bNeuralRenderingAutoMask = true;
     static inline float sharpnessByScale[3]{};
     static inline bool bReactiveMask = true;
     static inline float fReactiveScale = 2.0f;
@@ -2624,6 +2630,12 @@ public:
         frame.FrameGeneration = !native && FrameGeneration::IsEnabled();
         static auto neuralRendering = FusionFixSettings.GetRef("PREF_NEURAL_RENDERING");
         frame.NeuralRendering = neuralRendering && neuralRendering->get() != 0;
+        frame.NeuralRenderingParams.Intensity = fNeuralRenderingIntensity;
+        frame.NeuralRenderingParams.Style = nNeuralRenderingStyle;
+        frame.NeuralRenderingParams.LocalStructure = fNeuralRenderingLocalStructure;
+        frame.NeuralRenderingParams.LocalTone = fNeuralRenderingLocalTone;
+        frame.NeuralRenderingParams.SkinStructure = fNeuralRenderingSkinStructure;
+        frame.NeuralRenderingParams.UseAutoMask = bNeuralRenderingAutoMask ? 1u : 0u;
         frame.HighDynamicRange = HDROutput::IsActive();
         frame.HudLess = frame.FrameGeneration && FrameGeneration::UsesHudLess();
         frame.ResetGeneration = frame.HudLess && HDROutput::BeginCaptureNeedsReset();
@@ -3091,6 +3103,12 @@ public:
         fVarianceClipGamma = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "VarianceClipGamma", 1.25f), 0.5f, 4.0f);
         fLumaWeight = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "LumaWeight", 1.0f), 0.0f, 16.0f);
         fObjectDepthBias = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "ObjectDepthBias", 0.00002f), 0.0f, 0.01f);
+        fNeuralRenderingIntensity = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "NeuralRenderingIntensity", 0.85f), 0.0f, 1.0f);
+        nNeuralRenderingStyle = std::clamp(iniReader.ReadInteger("ANTIALIASING", "NeuralRenderingStyle", 0), 0, 10);
+        fNeuralRenderingLocalStructure = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "NeuralRenderingLocalStructure", 1.0f), 0.0f, 2.0f);
+        fNeuralRenderingLocalTone = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "NeuralRenderingLocalTone", 1.0f), 0.0f, 2.0f);
+        fNeuralRenderingSkinStructure = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "NeuralRenderingSkinStructure", 0.35f), -1.0f, 2.0f);
+        bNeuralRenderingAutoMask = iniReader.ReadInteger("ANTIALIASING", "NeuralRenderingAutoMask", 1) != 0;
         bObjectMotionVectors = iniReader.ReadInteger("ANTIALIASING", "ObjectMotionVectors", 1) != 0;
         fCameraCutDistance = std::max(IniReload::ReadFinite(iniReader, "ANTIALIASING", "CameraCutDistance", 25.0f), 1.0f);
         nDLSSPreset = std::clamp(iniReader.ReadInteger("ANTIALIASING", "DLSSPreset", 0), 0, 15);

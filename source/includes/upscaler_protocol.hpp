@@ -301,6 +301,17 @@ namespace UpscalerProtocol
         return (!reset && !expired) || output != GenerationOutput::InterpolatedOnly;
     }
 
+    struct NeuralRenderingParams
+    {
+        float Intensity = 0.85f;
+        int32_t Style = 0;
+        float LocalStructure = 1.0f;
+        float LocalTone = 1.0f;
+        float SkinStructure = 0.35f;
+        uint32_t UseAutoMask = 1;
+    };
+    static_assert(sizeof(NeuralRenderingParams) == 24);
+
 #pragma pack(push, 8)
     struct Shared
     {
@@ -400,6 +411,7 @@ namespace UpscalerProtocol
         // Startup response for the adapter opened by LUID. Zero if unavailable.
         uint64_t LocalBudgetBytes;
         RenderScene::CasterMotion Caster; // Evaluate, independent of the DXR scene
+        NeuralRenderingParams NeuralRendering; // Configure + Evaluate, hot-reloadable controls
 
         void PublishRequest(Command command, uint32_t serial)
         {
@@ -444,7 +456,8 @@ namespace UpscalerProtocol
     static_assert(offsetof(Shared, Trace) == 4256);
     static_assert(offsetof(Shared, LocalBudgetBytes) == 4264);
     static_assert(offsetof(Shared, Caster) == 4272);
-    static_assert(sizeof(Shared) == 4352, "The layout must be identical in the x86 and x64 builds");
+    static_assert(offsetof(Shared, NeuralRendering) == 4352);
+    static_assert(sizeof(Shared) == 4376, "The layout must be identical in the x86 and x64 builds");
 
     inline const wchar_t* MappingSuffix = L".Mapping";
     inline const wchar_t* RequestSuffix = L".Request";
