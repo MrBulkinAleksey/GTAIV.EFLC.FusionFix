@@ -3195,7 +3195,7 @@ namespace
                         frame.casterSunView[0] = sx * shared.CameraRight[0] + sy * shared.CameraRight[1] + sz * shared.CameraRight[2];
                         frame.casterSunView[1] = -(sx * shared.CameraUp[0] + sy * shared.CameraUp[1] + sz * shared.CameraUp[2]);
                         frame.casterSunView[2] = sx * shared.CameraForward[0] + sy * shared.CameraForward[1] + sz * shared.CameraForward[2];
-                        frame.casterSunView[3] = frame.caster.hint.centre[3] >= 10.0f ? 2.3f : 1.0f;
+                        frame.casterSunView[3] = frame.caster.hint.centre[3] >= 10.0f ? 2.8f : 1.2f;
                     }
                 }
             }

@@ -323,7 +323,7 @@ float CasterForwardFallback(bool hasLit, float2 light, float2 prior, float2 matc
     return saturate((ev - 0.075) / 0.065);
 }
 
-bool InCasterSunShadow(int2 p, float invZ, float2 light, float2 matched, bool hasLit)
+bool InCasterSunShadow(int2 p, float invZ, float2 light, bool hasMatched, float2 matched, bool hasLit)
 {
     if (!(casterSunView.w > 0.0) || !(casterDisplacement.w > 0.0) || !(invZ > 0.0)) return false;
     const float2 origin = float2(renderSize) * 0.5;
@@ -331,14 +331,16 @@ bool InCasterSunShadow(int2 p, float invZ, float2 light, float2 matched, bool ha
     const float3 d = float3(xy, (1.0 - casterCentre.z * invZ) * casterDisplacement.w);
     const float3 toCar = -d / (casterDisplacement.w * invZ);
     const float along = dot(toCar, casterSunView.xyz);
-    if (along < -0.6 || along > 22.0) return false;
+    if (along < -0.8 || along > 22.0) return false;
     const float3 perp = toCar - casterSunView.xyz * max(along, 0.0);
     const float r = casterSunView.w;
     const float distSq = dot(perp, perp);
     if (distSq > r * r) return false;
-    if (abs(light.x - matched.x) > 0.06) return false;
+    if (!hasMatched)
+        return distSq <= (r * 0.85) * (r * 0.85);
+    if (abs(light.x - matched.x) > 0.08) return false;
     if (hasLit && light.y < -0.05 && matched.y < -0.05) return true;
-    return distSq <= (r * 0.8) * (r * 0.8);
+    return true;
 }
 
 // A forward test pairs a changed receiver with the opposite colour in
@@ -348,16 +350,17 @@ float2 CasterVelocity(int2 p, float2 now, float2 mv, float2 old, float3 camera,
     float3 follow, float2 tracked, float2 shift, out uint reason)
 {
     reason = 2u;
-    float2 matched;
-    if (!CasterHistoryTap(tracked,follow.z,now.y,matched)) return mv;
     const uint nowBits = f32tof16(now.x);
     const float2 light = float2(CasterBrightness(nowBits), UnpackLightingDelta(nowBits));
     const bool hasLit = (features & InputLighting) != 0u;
-    if (InCasterSunShadow(p, now.y, light, matched, hasLit))
+    float2 matched;
+    const bool hasMatched = CasterHistoryTap(tracked,follow.z,now.y,matched);
+    if (InCasterSunShadow(p, now.y, light, hasMatched, matched, hasLit))
     {
         reason = 4u;
         return mv - shift / float2(renderSize);
     }
+    if (!hasMatched) return mv;
     float2 prior;
     const bool valid = CasterHistoryTap(old,camera.z,now.y,prior);
     const bool reverse = CasterReverseSweep(valid,light.x,prior.x,matched.x) &&
@@ -461,9 +464,14 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv, out uint reason)
     reason = 0u;
     const bool caster = now.x <= -2.0;
     if (!(features & (caster ? InputCasterHistory : InputSunMotion))) return mv;
+#ifndef STORE_SHADOW_INPUTS
+    const float2 roadMv = caster ? velocity[p] : mv;
+#else
+    const float2 roadMv = mv;
+#endif
     const float2 centre = float2(p) + sampleOffset;
-    const float2 old = centre + mv * float2(renderSize);
-    if (!MotionWithinViewport(mv.x,mv.y) || !MotionVisible(old.x,old.y,motionWindow)) return mv;
+    const float2 old = centre + roadMv * float2(renderSize);
+    if (!MotionWithinViewport(roadMv.x,roadMv.y) || !MotionVisible(old.x,old.y,motionWindow)) return mv;
     float2 prior = 0.0;
     [branch] if (!caster)
     {
@@ -488,13 +496,17 @@ float2 ShadowVelocity(int2 p, float2 now, float2 mv, out uint reason)
     const float pixelsSq = dot(shift,shift);
     if (!(pixelsSq >= 2.25 && pixelsSq < ShadowMaxRadiusSq) || !MotionVisible(tracked.x,tracked.y,motionWindow)) return mv;
 #ifndef STORE_SHADOW_INPUTS
-    // Keep reflected motion and repaired inputs intact.
-    [branch] if (any(velocity[p] != mv)) return mv;
+    // Keep reflected motion and repaired inputs intact on non-caster pixels.
+    // On caster pixels, glossy asphalt still needs shadow velocity stabilization.
+    [branch] if (!caster && any(velocity[p] != mv)) return mv;
 #endif
     [branch] if (features & InputTransparency)
         if (InputAlpha(p) >= 0.1) return mv;
     [branch] if (caster)
-        return CasterVelocity(p,now,mv,old,camera,follow,tracked,shift,reason);
+    {
+        const float2 adjusted = CasterVelocity(p,now,roadMv,old,camera,follow,tracked,shift,reason);
+        return any(adjusted != roadMv) ? adjusted : mv;
+    }
 
     const float2 trackRaster = tracked * previousScale + previousRasterOffset;
     [branch] if (!InsideRaster(trackRaster.x,trackRaster.y,previousSize.x,previousSize.y)) return mv;
