@@ -1,0 +1,216 @@
+diff --git a/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS3.asm b/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS3.asm
+index 7ef6658..b51c151 100644
+--- a/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS3.asm
++++ b/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS3.asm
+@@ -139,10 +139,6 @@
+     add r0.w, -r3.x, r0.w
+     cmp r1.yz, r0.w, r3.xwyw, r3.xxyw
+     add r2.xw, r1.yyzz, c0.x
+-    if b12
+-      mad r25.xy, r24, c191.x, c191.y // FusionFix detail texture: its bumps on the normal map's
+-      add r2.xw, r2, r25.xxxy
+-    endif
+     mul r2.xw, r2, c66.x
+     dp2add r0.w, r1.yzzw, -r1.yzzw, c1.w
+     rsq r0.w, r0.w
+diff --git a/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS4.asm b/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS4.asm
+index 476d88b..2e3b859 100644
+--- a/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS4.asm
++++ b/win32_30_nv8/gta_normal_cubemap_reflect/gta_normal_cubemap_reflectPS4.asm
+@@ -129,10 +129,6 @@
+       mul r1.xyz, r1, r25.x
+     endif
+     add r0.zw, r0.xyxy, c0.x
+-    if b12
+-      mad r25.xy, r24, c191.x, c191.y // FusionFix detail texture: its bumps on the normal map's
+-      add r0.zw, r0, r25.xxxy
+-    endif
+     mul r0.zw, r0, c66.x
+     dp2add r0.x, r0, -r0, c2.w
+     rsq r0.x, r0.x
+diff --git a/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS3.asm b/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS3.asm
+index bdd7760..72baa65 100644
+--- a/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS3.asm
++++ b/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS3.asm
+@@ -139,10 +139,6 @@
+     add r0.w, -r3.x, r0.w
+     cmp r1.yz, r0.w, r3.xwyw, r3.xxyw
+     add r2.xw, r1.yyzz, c0.x
+-    if b12
+-      mad r25.xy, r24, c191.x, c191.y // FusionFix detail texture: its bumps on the normal map's
+-      add r2.xw, r2, r25.xxxy
+-    endif
+     mul r2.xw, r2, c66.x
+     dp2add r0.w, r1.yzzw, -r1.yzzw, c1.w
+     rsq r0.w, r0.w
+diff --git a/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS4.asm b/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS4.asm
+index 5e1a7f1..efdb2ae 100644
+--- a/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS4.asm
++++ b/win32_30_nv8/gta_normal_reflect/gta_normal_reflectPS4.asm
+@@ -129,10 +129,6 @@
+       mul r1.xyz, r1, r25.x
+     endif
+     add r0.zw, r0.xyxy, c0.x
+-    if b12
+-      mad r25.xy, r24, c191.x, c191.y // FusionFix detail texture: its bumps on the normal map's
+-      add r0.zw, r0, r25.xxxy
+-    endif
+     mul r0.zw, r0, c66.x
+     dp2add r0.x, r0, -r0, c2.w
+     rsq r0.x, r0.x
+diff --git a/win32_30_nv8/gta_normal_spec/gta_normal_specPS3.asm b/win32_30_nv8/gta_normal_spec/gta_normal_specPS3.asm
+index efc5d77..bd61b34 100644
+--- a/win32_30_nv8/gta_normal_spec/gta_normal_specPS3.asm
++++ b/win32_30_nv8/gta_normal_spec/gta_normal_specPS3.asm
+@@ -288,8 +288,12 @@
+     cmp r1.yz, r0.w, r3.xwyw, r3.xxyw
+     add r2.xw, r1.yyzz, c0.x
+     if b12
++      texld r25, v0, s2 // FusionFix detail texture: dampen bumps on smooth glossy/glass surfaces
++      dp3 r25.w, r25, c73
++      mul r25.w, r25.w, c72.x
++      mad_sat r25.w, r25.w, -c194.w, c194.y
+       mad r25.xy, r24, c191.x, c191.y // FusionFix detail texture: its bumps on the normal map's
+-      add r2.xw, r2, r25.xxxy
++      mad r2.xw, r25.xxxy, r25.w, r2
+     endif
+     mul r2.xw, r2, c74.x
+     dp2add r0.w, r1.yzzw, -r1.yzzw, c1.w
+diff --git a/win32_30_nv8/gta_normal_spec/gta_normal_specPS4.asm b/win32_30_nv8/gta_normal_spec/gta_normal_specPS4.asm
+index 31f4f36..bb48c83 100644
+--- a/win32_30_nv8/gta_normal_spec/gta_normal_specPS4.asm
++++ b/win32_30_nv8/gta_normal_spec/gta_normal_specPS4.asm
+@@ -278,8 +278,12 @@
+     endif
+     add r0.zw, r0.xyxy, c0.x
+     if b12
++      texld r25, v0, s2 // FusionFix detail texture: dampen bumps on smooth glossy/glass surfaces
++      dp3 r25.w, r25, c73
++      mul r25.w, r25.w, c72.x
++      mad_sat r25.w, r25.w, -c194.w, c194.y
+       mad r25.xy, r24, c191.x, c191.y // FusionFix detail texture: its bumps on the normal map's
+-      add r0.zw, r0, r25.xxxy
++      mad r0.zw, r25.xxxy, r25.w, r0
+     endif
+     mul r0.zw, r0, c74.x
+     dp2add r0.x, r0, -r0, c2.w
+diff --git a/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS3.asm b/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS3.asm
+index bfb4dcd..6a94e3c 100644
+--- a/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS3.asm
++++ b/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS3.asm
+@@ -146,10 +146,6 @@
+     add r0.w, -r3.x, r0.w
+     cmp r1.yz, r0.w, r3.xwyw, r3.xxyw
+     add r2.xw, r1.yyzz, c0.x
+-    if b12
+-      mad r25.xy, r24, c191.x, c191.y // FusionFix detail texture: its bumps on the normal map's
+-      add r2.xw, r2, r25.xxxy
+-    endif
+     mul r2.xw, r2, c74.x
+     dp2add r0.w, r1.yzzw, -r1.yzzw, c1.w
+     rsq r0.w, r0.w
+diff --git a/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS4.asm b/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS4.asm
+index 0c90468..ceebab7 100644
+--- a/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS4.asm
++++ b/win32_30_nv8/gta_normal_spec_cubemap_reflect/gta_normal_spec_cubemap_reflectPS4.asm
+@@ -136,10 +136,6 @@
+       mul r1.xyz, r1, r25.x
+     endif
+     add r0.zw, r0.xyxy, c0.x
+-    if b12
+-      mad r25.xy, r24, c191.x, c191.y // FusionFix detail texture: its bumps on the normal map's
+-      add r0.zw, r0, r25.xxxy
+-    endif
+     mul r0.zw, r0, c74.x
+     dp2add r0.x, r0, -r0, c2.w
+     rsq r0.x, r0.x
+diff --git a/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS3.asm b/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS3.asm
+index 2d7b4fb..7e91dc9 100644
+--- a/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS3.asm
++++ b/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS3.asm
+@@ -146,10 +146,6 @@
+     add r0.w, -r3.x, r0.w
+     cmp r1.yz, r0.w, r3.xwyw, r3.xxyw
+     add r2.xw, r1.yyzz, c0.x
+-    if b12
+-      mad r25.xy, r24, c191.x, c191.y // FusionFix detail texture: its bumps on the normal map's
+-      add r2.xw, r2, r25.xxxy
+-    endif
+     mul r2.xw, r2, c74.x
+     dp2add r0.w, r1.yzzw, -r1.yzzw, c1.w
+     rsq r0.w, r0.w
+diff --git a/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS4.asm b/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS4.asm
+index aab7fd4..d7bea82 100644
+--- a/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS4.asm
++++ b/win32_30_nv8/gta_normal_spec_reflect/gta_normal_spec_reflectPS4.asm
+@@ -136,10 +136,6 @@
+       mul r1.xyz, r1, r25.x
+     endif
+     add r0.zw, r0.xyxy, c0.x
+-    if b12
+-      mad r25.xy, r24, c191.x, c191.y // FusionFix detail texture: its bumps on the normal map's
+-      add r0.zw, r0, r25.xxxy
+-    endif
+     mul r0.zw, r0, c74.x
+     dp2add r0.x, r0, -r0, c2.w
+     rsq r0.x, r0.x
+diff --git a/win32_30_nv8/gta_normal_spec_reflect_emissive/gta_normal_spec_reflect_emissivePS3.asm b/win32_30_nv8/gta_normal_spec_reflect_emissive/gta_normal_spec_reflect_emissivePS3.asm
+index bfc31ed..dbdcaf4 100644
+--- a/win32_30_nv8/gta_normal_spec_reflect_emissive/gta_normal_spec_reflect_emissivePS3.asm
++++ b/win32_30_nv8/gta_normal_spec_reflect_emissive/gta_normal_spec_reflect_emissivePS3.asm
+@@ -148,10 +148,6 @@
+       mul r1.xyz, r1, r25.x
+     endif
+     add r0.zw, r0.xyxy, c0.x
+-    if b12
+-      mad r25.xy, r24, c191.x, c191.y // FusionFix detail texture: its bumps on the normal map's
+-      add r0.zw, r0, r25.xxxy
+-    endif
+     mul r0.zw, r0, c74.x
+     dp2add r0.x, r0, -r0, c2.w
+     rsq r0.x, r0.x
+diff --git a/win32_30_nv8/gta_normal_spec_reflect_emissive/gta_normal_spec_reflect_emissivePS4.asm b/win32_30_nv8/gta_normal_spec_reflect_emissive/gta_normal_spec_reflect_emissivePS4.asm
+index d5db874..0244d7c 100644
+--- a/win32_30_nv8/gta_normal_spec_reflect_emissive/gta_normal_spec_reflect_emissivePS4.asm
++++ b/win32_30_nv8/gta_normal_spec_reflect_emissive/gta_normal_spec_reflect_emissivePS4.asm
+@@ -138,10 +138,6 @@
+       mul r1.xyz, r1, r25.x
+     endif
+     add r0.zw, r0.xyxy, c0.x
+-    if b12
+-      mad r25.xy, r24, c191.x, c191.y // FusionFix detail texture: its bumps on the normal map's
+-      add r0.zw, r0, r25.xxxy
+-    endif
+     mul r0.zw, r0, c74.x
+     dp2add r0.x, r0, -r0, c2.w
+     rsq r0.x, r0.x
+diff --git a/win32_30_nv8/gta_normal_spec_reflect_emissivenight/gta_normal_spec_reflect_emissivenightPS3.asm b/win32_30_nv8/gta_normal_spec_reflect_emissivenight/gta_normal_spec_reflect_emissivenightPS3.asm
+index 39df00e..24df84d 100644
+--- a/win32_30_nv8/gta_normal_spec_reflect_emissivenight/gta_normal_spec_reflect_emissivenightPS3.asm
++++ b/win32_30_nv8/gta_normal_spec_reflect_emissivenight/gta_normal_spec_reflect_emissivenightPS3.asm
+@@ -148,10 +148,6 @@
+       mul r1.xyz, r1, r25.x
+     endif
+     add r0.zw, r0.xyxy, c0.x
+-    if b12
+-      mad r25.xy, r24, c191.x, c191.y // FusionFix detail texture: its bumps on the normal map's
+-      add r0.zw, r0, r25.xxxy
+-    endif
+     mul r0.zw, r0, c74.x
+     dp2add r0.x, r0, -r0, c2.w
+     rsq r0.x, r0.x
+diff --git a/win32_30_nv8/gta_normal_spec_reflect_emissivenight/gta_normal_spec_reflect_emissivenightPS4.asm b/win32_30_nv8/gta_normal_spec_reflect_emissivenight/gta_normal_spec_reflect_emissivenightPS4.asm
+index 960ad74..5a61501 100644
+--- a/win32_30_nv8/gta_normal_spec_reflect_emissivenight/gta_normal_spec_reflect_emissivenightPS4.asm
++++ b/win32_30_nv8/gta_normal_spec_reflect_emissivenight/gta_normal_spec_reflect_emissivenightPS4.asm
+@@ -138,10 +138,6 @@
+       mul r1.xyz, r1, r25.x
+     endif
+     add r0.zw, r0.xyxy, c0.x
+-    if b12
+-      mad r25.xy, r24, c191.x, c191.y // FusionFix detail texture: its bumps on the normal map's
+-      add r0.zw, r0, r25.xxxy
+-    endif
+     mul r0.zw, r0, c74.x
+     dp2add r0.x, r0, -r0, c2.w
+     rsq r0.x, r0.x

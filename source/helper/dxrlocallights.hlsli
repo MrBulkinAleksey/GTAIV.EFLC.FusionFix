@@ -9,7 +9,17 @@ float AperturePower(LocalLight lamp, float3 delta, float3 n)
 
 float LampPower(LocalLight lamp, float3 position, float3 n)
 {
-    if (lamp.flags & LightFlagFill) return 0.0;
+    if (lamp.flags & LightFlagFill)
+    {
+        if (!(lamp.flags & LightFlagOccludeFill) || (lamp.flags & (LightFlagWindow | LightFlagOutdoorFill)))
+            return 0.0;
+        const float3 delta = lamp.position - position;
+        const float d2 = dot(delta, delta);
+        const float range = 1.0 - d2 * lamp.inverseRadius * lamp.inverseRadius;
+        if (d2 <= 0.04 || range <= 0.0) return 0.0;
+        const float cosine = dot(n, delta) * rsqrt(max(0.01, d2));
+        return max(0.0, RadiancePeak(lamp.color) * PointFillAttenuation(range, cosine));
+    }
     return AperturePower(lamp,lamp.position-position,n);
 }
 
@@ -107,7 +117,7 @@ float WindowPower(LocalLight lamp, float3 position, float3 n)
 {
     const float3 toBulb = lamp.position - position;
     const float range = 1.0 - dot(toBulb, toBulb) * lamp.inverseRadius * lamp.inverseRadius;
-    if ((lamp.flags & LightFlagOutdoorFill) || ((lamp.flags & LightFlagOccludeFill) && !(lamp.flags & LightFlagWindow)))
+    if (lamp.flags & LightFlagOutdoorFill)
     {
         const float cosine = dot(n,toBulb) * rsqrt(max(0.01,dot(toBulb,toBulb)));
         return RadiancePeak(lamp.color) * PointFillAttenuation(range, cosine);
@@ -150,23 +160,19 @@ float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed, bool 
 float4 EvaluateStorefront(LocalLight lamp, float power, float3 position, float3 origin, float3 n,
     uint seed, bool split, inout StorefrontLighting result, inout StorefrontEmission radiance)
 {
-    if ((lamp.flags & LightFlagOutdoorFill) || ((lamp.flags & LightFlagOccludeFill) && !(lamp.flags & LightFlagWindow)))
+    if (lamp.flags & LightFlagOutdoorFill)
     {
         // The game already shaded this pixel. Remove only the occluded
         // fraction and keep the same two-light budget as the panel path.
         const float3 delta = lamp.position - origin;
         const float dist = length(delta);
-        const bool roomFill = (lamp.flags & LightFlagOccludeFill) != 0u;
-        if (dist > (roomFill ? 0.25 : 0.4))
+        if (dist > 0.4)
         {
             float3 dir = delta / dist;
             if (flags & FlagLightingHistory)
-            {
-                const float radius = roomFill ? 0.08 : LampRadius(lamp);
-                dir = normalize(delta + radius * LightDisk(dir,seed));
-            }
-            if (TraceShadowAny(origin,dir,dist - (roomFill ? 0.12 : 0.15)))
-                result.shadow += power * ((lamp.flags & (LightFlagDxrContact | LightFlagOccludeFill)) ? 1.0 : 0.72);
+                dir = normalize(delta + LampRadius(lamp) * LightDisk(dir,seed));
+            if (TraceShadowAny(origin,dir,dist-0.15))
+                result.shadow += power * ((lamp.flags & LightFlagDxrContact) ? 1.0 : 0.72);
         }
         return 0.0;
     }
@@ -328,9 +334,10 @@ float3 SelectedLampShadows(uint2 best, float2 powerPair, uint chosen, float tail
         {
             const float3 sampleDelta = centre + (side ? -offset : offset);
             const float dist = length(sampleDelta);
-            if (!(dist > 0.4)) continue;
+            const bool roomFill = (lamp.flags & LightFlagOccludeFill) != 0u && !(lamp.flags & LightFlagOutdoorFill);
+            if (!(dist > (roomFill ? 0.25 : 0.4))) continue;
             const float3 dir = sampleDelta / dist;
-            const float limit = dist - 0.35;
+            const float limit = dist - (roomFill ? 0.12 : 0.35);
             if (LocalShadowSegment(key,origin,dir,limit,cache))
             {
                 occluded += side ? weak : 1.0-weak;
@@ -396,7 +403,7 @@ float3 LocalOcclusion(uint2 cell, uint2 pixel, float3 relativePos, float3 n, flo
     while (NextLight(iter,index,0.0,9u,true))
     {
         if (lights[index].flags & LightFlagEmergency) continue;
-        if ((flags & FlagLocalShadows) && (lights[index].flags & (LightFlagWindow | LightFlagOutdoorFill | LightFlagOccludeFill)))
+        if ((flags & FlagLocalShadows) && (lights[index].flags & (LightFlagWindow | LightFlagOutdoorFill)))
         {
             const float fill = WindowPower(lights[index], position, n);
             windowSum += fill;

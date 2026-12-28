@@ -330,14 +330,21 @@ bool InCasterSunShadow(int2 p, float invZ, float2 light, bool hasMatched, float2
     const float2 xy = float2(p) + sampleOffset - origin - (casterCentre.xy - origin) * (casterCentre.z * invZ);
     const float3 d = float3(xy, (1.0 - casterCentre.z * invZ) * casterDisplacement.w);
     const float3 toCar = -d / (casterDisplacement.w * invZ);
-    const float along = dot(toCar, casterSunView.xyz);
-    if (along < -0.8 || along > 22.0) return false;
-    const float3 perp = toCar - casterSunView.xyz * max(along, 0.0);
     const float r = casterSunView.w;
-    const float distSq = dot(perp, perp);
-    if (distSq > r * r) return false;
+    // Include the chassis contact shadow footprint around the base of the car,
+    // which sits directly beneath the bumpers/tires regardless of sun angle.
+    const bool underChassis = dot(toCar, toCar) <= (r * 1.15) * (r * 1.15);
+    const float along = dot(toCar, casterSunView.xyz);
+    float distSq = 0.0;
+    if (!underChassis)
+    {
+        if (along < -0.8 || along > 22.0) return false;
+        const float3 perp = toCar - casterSunView.xyz * max(along, 0.0);
+        distSq = dot(perp, perp);
+        if (distSq > r * r) return false;
+    }
     if (!hasMatched)
-        return distSq <= (r * 0.85) * (r * 0.85);
+        return underChassis || distSq <= (r * 0.85) * (r * 0.85);
     if (abs(light.x - matched.x) > 0.08) return false;
     if (hasLit && light.y < -0.05 && matched.y < -0.05) return true;
     return true;

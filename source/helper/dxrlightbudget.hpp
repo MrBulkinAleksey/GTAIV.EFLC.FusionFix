@@ -119,8 +119,9 @@ namespace DxrReflections
         {
             const auto kind = lights[i].Flags;
             if (!PrimaryShadowLight(kind)) continue;
-            const bool window = (flags & F::LocalShadows) && (kind & (L::Window | L::OutdoorFill | L::OccludeFill));
-            if (!window && (kind & L::Fill)) continue;
+            const bool window = (flags & F::LocalShadows) && (kind & (L::Window | L::OutdoorFill));
+            const bool roomFill = (flags & F::LocalShadows) && (kind & L::OccludeFill) && !(kind & L::Window);
+            if (!window && !roomFill && (kind & L::Fill)) continue;
             work.dispatch = true;
             if (!(flags & F::Reservoirs)) break;
             if (!window && ++ranked > 2)

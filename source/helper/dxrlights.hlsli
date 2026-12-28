@@ -969,6 +969,7 @@ float LampRadius(LocalLight light)
     if (light.flags & LightFlagWindow)
         return clamp(sqrt(abs(light.halfSpacing*light.pad.x)),0.12,1.5);
     if (light.flags & LightFlagVehicle) return 0.085;
+    if ((light.flags & LightFlagOccludeFill) && !(light.flags & LightFlagOutdoorFill)) return 0.08;
     return ((light.flags & LightFlagSpot) || light.outerCos > 0.0) ? 0.14 : 0.22;
 }
 
