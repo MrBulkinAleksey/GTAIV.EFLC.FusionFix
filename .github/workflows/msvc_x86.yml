@@ -278,9 +278,64 @@ jobs:
         path: bin
         retention-days: 1
 
+  # Parallel Job 3: Optional MIT-licensed DLSSNR-AMD Windows D3D12 wrapper (no NVIDIA weights).
+  build-dlssnr:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Install MinGW and shader tools
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq g++-mingw-w64-x86-64 glslang-tools fonts-inter python3 curl unzip
+
+    - name: Build nvngx.dll_dlssnr.dll from DLSSNR-AMD (MIT)
+      run: |
+        set -euo pipefail
+        mkdir -p dlssnr-build && cd dlssnr-build
+        git clone --depth 1 --branch v0.1.2-alpha-hotfix https://gitlab.com/mochizuki0323/DLSSNR-AMD.git src
+        cd src
+        mkdir -p toolchain/fonts/inter-4.1 toolchain/imgui-nr artifacts/ref/DLSS5-Feeder/external
+        git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git toolchain/Vulkan-Headers
+        git clone --depth 1 https://github.com/TsudaKageyu/minhook.git artifacts/ref/DLSS5-Feeder/external/minhook
+        git clone --depth 1 --branch v1.91.9 https://github.com/ocornut/imgui.git /tmp/imgui
+        cp /tmp/imgui/*.h /tmp/imgui/*.cpp toolchain/imgui-nr/
+        cp /tmp/imgui/backends/imgui_impl_dx11.* /tmp/imgui/backends/imgui_impl_dx12.* /tmp/imgui/backends/imgui_impl_vulkan.* toolchain/imgui-nr/
+        cp "$(find /usr/share/fonts -name 'Inter-Regular.ttf' -o -name 'InterVariable.ttf' | head -n 1)" toolchain/fonts/inter-4.1/Inter-Regular.ttf
+
+        NR_GLSLANG="$(command -v glslangValidator)" bash windows/build/build_asi.sh artifacts/windows/asi
+
+        out=artifacts/windows/asi
+        stamp=$(bash windows/build/version.sh)
+        x86_64-w64-mingw32-g++ -std=c++17 -O2 -DNDEBUG -DNR_BUILD_STAMP="\"$stamp\"" -DNR_INT4=1 \
+          -Itoolchain/Vulkan-Headers/include -Iwindows/src -Iwindows/src/core -Iwindows/src/pe -I"$out" \
+          -c windows/src/pe/nr_dlssnr_forwarder.cpp -o "$out/forwarder.o"
+
+        mapfile -t objs < <(find "$out" -maxdepth 1 -name '*.o' ! -name 'asi_main.o' ! -name 'vulkan_lazy_*.o' | sort)
+        ldflags=(-ld3d12 -ld3d11 -ldxgi -lole32 -lversion -static -static-libgcc -static-libstdc++)
+        bash windows/build/vulkan_lazy.sh "$out" x86_64-w64-mingw32-g++ -shared "${objs[@]}" "${ldflags[@]}"
+        x86_64-w64-mingw32-g++ -shared -o "$out/nvngx.dll_dlssnr.dll" "${objs[@]}" "$out/vulkan_lazy_s.o" "$out/vulkan_lazy_c.o" "${ldflags[@]}"
+        x86_64-w64-mingw32-objdump -p "$out/nvngx.dll_dlssnr.dll" | grep -q 'dlssnr_call_evaluate_v2'
+
+        mkdir -p ../../dlssnr-out/dlssnr-amd
+        cp "$out/nvngx.dll_dlssnr.dll" ../../dlssnr-out/nvngx.dll_dlssnr.dll
+        cp LICENSE ../../dlssnr-out/dlssnr-amd/LICENSE-DLSSNR-AMD.txt
+
+        curl -sSL -o /tmp/dlssnr-win64.zip \
+          "https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.2-alpha-hotfix/downloads/DLSSNR-AMD-Vulkan-Windows-0.1.2-alpha-hotfix-x86_64.zip"
+        unzip -q /tmp/dlssnr-win64.zip "dlssnr-amd/shaders/*" "dlssnr-amd/aco/*" "dlssnr-amd/lang/*" "model-tools/dlssnr_extract_model.exe" -d /tmp/dlssnr-rel
+        cp -r /tmp/dlssnr-rel/dlssnr-amd/* ../../dlssnr-out/dlssnr-amd/
+        cp /tmp/dlssnr-rel/model-tools/dlssnr_extract_model.exe ../../dlssnr-out/dlssnr-amd/dlssnr_extract_model.exe
+
+    - name: Upload DLSSNR-AMD wrapper
+      uses: actions/upload-artifact@v7
+      with:
+        name: dlssnr-amd-bin
+        path: dlssnr-out
+        retention-days: 1
+
   # Stage 2: Package outputs once all parallel build jobs succeed.
   package:
-    needs: [shaders, build-plugin, build-helper]
+    needs: [shaders, build-plugin, build-helper, build-dlssnr]
     runs-on: windows-2025-vs2026
 
     steps:
@@ -306,6 +361,12 @@ jobs:
       with:
         name: helper-bin
         path: bin
+
+    - name: Download DLSSNR-AMD wrapper
+      uses: actions/download-artifact@v4
+      with:
+        name: dlssnr-amd-bin
+        path: data/plugins
 
     - name: Download Ultimate ASI Loader x86
       uses: robinraju/release-downloader@v1.13
