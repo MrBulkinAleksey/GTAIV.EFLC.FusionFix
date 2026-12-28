@@ -286,7 +286,7 @@ jobs:
     - name: Install MinGW and shader tools
       run: |
         sudo apt-get update -qq
-        sudo apt-get install -y -qq g++-mingw-w64-x86-64 glslang-tools fonts-inter python3 curl unzip
+        sudo apt-get install -y -qq g++-mingw-w64-x86-64 glslang-tools fonts-inter fonts-dejavu-core python3 curl unzip
 
     - name: Build nvngx.dll_dlssnr.dll from DLSSNR-AMD (MIT)
       run: |
@@ -300,7 +300,8 @@ jobs:
         git clone --depth 1 --branch v1.91.9 https://github.com/ocornut/imgui.git /tmp/imgui
         cp /tmp/imgui/*.h /tmp/imgui/*.cpp toolchain/imgui-nr/
         cp /tmp/imgui/backends/imgui_impl_dx11.* /tmp/imgui/backends/imgui_impl_dx12.* /tmp/imgui/backends/imgui_impl_vulkan.* toolchain/imgui-nr/
-        cp "$(find /usr/share/fonts -name 'Inter-Regular.ttf' -o -name 'InterVariable.ttf' | head -n 1)" toolchain/fonts/inter-4.1/Inter-Regular.ttf
+        FONT_FILE=$(find /usr/share/fonts -iname '*inter*regular*.ttf' -o -iname '*inter*.ttf' -o -iname 'DejaVuSans.ttf' | head -n 1)
+        cp "$FONT_FILE" toolchain/fonts/inter-4.1/Inter-Regular.ttf
 
         NR_GLSLANG="$(command -v glslangValidator)" bash windows/build/build_asi.sh artifacts/windows/asi
 
