@@ -297,7 +297,7 @@ jobs:
         mkdir -p toolchain/fonts/inter-4.1 toolchain/imgui-nr artifacts/ref/DLSS5-Feeder/external
         git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git toolchain/Vulkan-Headers
         git clone --depth 1 https://github.com/TsudaKageyu/minhook.git artifacts/ref/DLSS5-Feeder/external/minhook
-        git clone --depth 1 --branch v1.91.9 https://github.com/ocornut/imgui.git /tmp/imgui
+        git clone --depth 1 --branch v1.92.9b https://github.com/ocornut/imgui.git /tmp/imgui
         cp /tmp/imgui/*.h /tmp/imgui/*.cpp toolchain/imgui-nr/
         cp /tmp/imgui/backends/imgui_impl_dx11.* /tmp/imgui/backends/imgui_impl_dx12.* /tmp/imgui/backends/imgui_impl_vulkan.* toolchain/imgui-nr/
         FONT_FILE=$(find /usr/share/fonts -iname '*inter*regular*.ttf' -o -iname '*inter*.ttf' -o -iname 'DejaVuSans.ttf' | head -n 1)
