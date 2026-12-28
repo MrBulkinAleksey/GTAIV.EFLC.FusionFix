@@ -159,10 +159,22 @@ namespace RenderScene::DX12
             const std::wstring dstDir = JoinPath(dir, L"dlssnr-amd\\rdna3-linux\\dlssnr-amd");
             if (GetFileAttributesW(dstDir.c_str()) == INVALID_FILE_ATTRIBUTES)
                 CreateDirectoryW(dstDir.c_str(), nullptr);
-            for (const wchar_t* model : { L"CC_SMALL_FP8.bin", L"CC_SILVER_AARDWOLD.bin" })
+            // DLSSNR-RDNA3 0.0.6 uses the pre-0.0.7 filenames:
+            //   CC_SMALL_FP8.bin       -> dlssnr-small.bin
+            //   CC_SILVER_AARDWOLD.bin -> dlssnr.bin
+            struct Mapping { const wchar_t* srcName; const wchar_t* dstName; };
+            constexpr Mapping kMap[] = {
+                { L"CC_SMALL_FP8.bin",       L"dlssnr-small.bin" },
+                { L"CC_SMALL_FP8.bin",       L"CC_SMALL_FP8.bin" },
+                { L"dlssnr-small.bin",       L"dlssnr-small.bin" },
+                { L"CC_SILVER_AARDWOLD.bin", L"dlssnr.bin" },
+                { L"CC_SILVER_AARDWOLD.bin", L"CC_SILVER_AARDWOLD.bin" },
+                { L"dlssnr.bin",             L"dlssnr.bin" },
+            };
+            for (const auto& m : kMap)
             {
-                const std::wstring src = JoinPath(srcDir, model);
-                const std::wstring dst = JoinPath(dstDir, model);
+                const std::wstring src = JoinPath(srcDir, m.srcName);
+                const std::wstring dst = JoinPath(dstDir, m.dstName);
                 if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
                 if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
                 if (!CreateHardLinkW(dst.c_str(), src.c_str(), nullptr))
