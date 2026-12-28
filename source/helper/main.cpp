@@ -3654,8 +3654,25 @@ namespace
             else
                 dlssMessage = "DLSS is not available: not an NVIDIA GPU";
             fsr.Init(device.device.Get(), searchPaths, fsrMessage);
+            auto isRdna3 = [](const DXGI_ADAPTER_DESC1& desc) -> bool
+            {
+                if (desc.VendorId != 0x1002) return false;
+                switch (desc.DeviceId)
+                {
+                case 0x7448: case 0x744C: case 0x745E: case 0x7460: case 0x7461:
+                case 0x7470: case 0x747E: case 0x7480: case 0x7483: case 0x7489:
+                case 0x15BF: case 0x15C8: case 0x150E: case 0x1586:
+                    return true;
+                default: break;
+                }
+                const std::wstring_view name(desc.Description);
+                return name.find(L"NAVI31") != std::wstring_view::npos ||
+                    name.find(L"NAVI32") != std::wstring_view::npos ||
+                    name.find(L"NAVI33") != std::wstring_view::npos ||
+                    name.find(L"GFX11") != std::wstring_view::npos;
+            };
             std::string nrMessage;
-            nr.Init(searchPaths, nrMessage);
+            nr.Init(searchPaths, nrMessage, radv && isRdna3(adapterDesc));
 
             Log("%s", dlssMessage.c_str());
             Log("%s", fsrMessage.c_str());

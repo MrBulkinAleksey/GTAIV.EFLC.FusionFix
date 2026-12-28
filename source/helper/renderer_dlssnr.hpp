@@ -153,6 +153,49 @@ namespace RenderScene::DX12
             return out;
         }
 
+        static void SyncRdna3LinuxModels(const std::wstring& dir)
+        {
+            const std::wstring srcDir = JoinPath(dir, L"dlssnr-amd");
+            const std::wstring dstDir = JoinPath(dir, L"dlssnr-amd\\rdna3-linux\\dlssnr-amd");
+            if (GetFileAttributesW(dstDir.c_str()) == INVALID_FILE_ATTRIBUTES)
+                CreateDirectoryW(dstDir.c_str(), nullptr);
+            for (const wchar_t* model : { L"CC_SMALL_FP8.bin", L"CC_SILVER_AARDWOLD.bin" })
+            {
+                const std::wstring src = JoinPath(srcDir, model);
+                const std::wstring dst = JoinPath(dstDir, model);
+                if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+                if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+                if (!CreateHardLinkW(dst.c_str(), src.c_str(), nullptr))
+                    CopyFileW(src.c_str(), dst.c_str(), TRUE);
+            }
+        }
+
+        bool TryLoad(const std::wstring& full, const char* label, std::string& message)
+        {
+            if (full.empty() || GetFileAttributesW(full.c_str()) == INVALID_FILE_ATTRIBUTES)
+                return false;
+            HMODULE lib = LoadLibraryExW(full.c_str(), nullptr,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            if (!lib) return false;
+
+            auto c = reinterpret_cast<PfnCreate>(GetProcAddress(lib, "dlssnr_call_create"));
+            auto e = reinterpret_cast<PfnEvaluateV2>(GetProcAddress(lib, "dlssnr_call_evaluate_v2"));
+            auto r = reinterpret_cast<PfnRelease>(GetProcAddress(lib, "dlssnr_call_release"));
+            auto err = reinterpret_cast<PfnError>(GetProcAddress(lib, "dlssnr_call_error"));
+            if (!c || !e || !r)
+            {
+                FreeLibrary(lib);
+                return false;
+            }
+            module = lib;
+            fnCreate = c;
+            fnEvaluateV2 = e;
+            fnRelease = r;
+            fnError = err;
+            message = label;
+            return true;
+        }
+
     public:
         DlssNrRuntime() = default;
         DlssNrRuntime(const DlssNrRuntime&) = delete;
@@ -162,7 +205,7 @@ namespace RenderScene::DX12
         bool Available() const { return module && fnCreate && fnEvaluateV2 && fnRelease; }
         bool Ready() const { return Available() && feature && proxyInput && proxyOutput && !failed; }
 
-        bool Init(const std::vector<std::wstring>& searchPaths, std::string& message)
+        bool Init(const std::vector<std::wstring>& searchPaths, std::string& message, bool preferRdna3Linux = false)
         {
             Shutdown();
             std::vector<std::wstring> dirs;
@@ -178,32 +221,24 @@ namespace RenderScene::DX12
             for (const auto& d : searchPaths)
                 if (!d.empty()) dirs.push_back(d);
 
-            constexpr wchar_t kDllName[] = L"nvngx.dll_dlssnr.dll";
+            if (preferRdna3Linux)
+            {
+                for (const auto& dir : dirs)
+                {
+                    const std::wstring rdna3Dll = JoinPath(dir, L"dlssnr-amd\\rdna3-linux\\nvngx.dll_dlssnr.dll");
+                    if (GetFileAttributesW(rdna3Dll.c_str()) != INVALID_FILE_ATTRIBUTES)
+                    {
+                        SyncRdna3LinuxModels(dir);
+                        if (TryLoad(rdna3Dll, "DLSSNR-AMD available (RDNA3 Linux SPIR-V)", message))
+                            return true;
+                    }
+                }
+            }
+
             for (const auto& dir : dirs)
             {
-                const std::wstring full = JoinPath(dir, kDllName);
-                if (full.empty() || GetFileAttributesW(full.c_str()) == INVALID_FILE_ATTRIBUTES)
-                    continue;
-                HMODULE lib = LoadLibraryExW(full.c_str(), nullptr,
-                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-                if (!lib) continue;
-
-                auto c = reinterpret_cast<PfnCreate>(GetProcAddress(lib, "dlssnr_call_create"));
-                auto e = reinterpret_cast<PfnEvaluateV2>(GetProcAddress(lib, "dlssnr_call_evaluate_v2"));
-                auto r = reinterpret_cast<PfnRelease>(GetProcAddress(lib, "dlssnr_call_release"));
-                auto err = reinterpret_cast<PfnError>(GetProcAddress(lib, "dlssnr_call_error"));
-                if (!c || !e || !r)
-                {
-                    FreeLibrary(lib);
-                    continue;
-                }
-                module = lib;
-                fnCreate = c;
-                fnEvaluateV2 = e;
-                fnRelease = r;
-                fnError = err;
-                message = "DLSSNR-AMD available (nvngx.dll_dlssnr.dll)";
-                return true;
+                if (TryLoad(JoinPath(dir, L"nvngx.dll_dlssnr.dll"), "DLSSNR-AMD available (nvngx.dll_dlssnr.dll)", message))
+                    return true;
             }
             message = "DLSSNR-AMD not found (optional nvngx.dll_dlssnr.dll absent)";
             return false;

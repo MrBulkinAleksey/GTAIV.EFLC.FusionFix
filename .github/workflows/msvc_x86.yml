@@ -346,6 +346,13 @@ jobs:
         cp -r /tmp/dlssnr-rel/dlssnr-amd/* ../../dlssnr-out/dlssnr-amd/
         cp /tmp/dlssnr-rel/model-tools/dlssnr_extract_model.exe ../../dlssnr-out/dlssnr-amd/dlssnr_extract_model.exe
 
+        mkdir -p /tmp/dlssnr-rdna3 ../../dlssnr-out/dlssnr-amd/rdna3-linux/dlssnr-amd
+        curl -sSL -o /tmp/dlssnr-rdna3.tar.gz \
+          "https://github.com/mauri870/DLSSNR-RDNA3/releases/download/0.0.6/DLSSNR-AMD-Vulkan-Linux-0.0.6-linux-preview-54-gaa39228-x86_64-rdna3.tar.gz"
+        tar -xzf /tmp/dlssnr-rdna3.tar.gz -C /tmp/dlssnr-rdna3 ./optiscaler/nvngx.dll_dlssnr.dll ./dlssnr-amd/shaders
+        cp /tmp/dlssnr-rdna3/optiscaler/nvngx.dll_dlssnr.dll ../../dlssnr-out/dlssnr-amd/rdna3-linux/nvngx.dll_dlssnr.dll
+        cp -r /tmp/dlssnr-rdna3/dlssnr-amd/shaders ../../dlssnr-out/dlssnr-amd/rdna3-linux/dlssnr-amd/shaders
+
     - name: Upload DLSSNR-AMD wrapper
       uses: actions/upload-artifact@v7
       with:
