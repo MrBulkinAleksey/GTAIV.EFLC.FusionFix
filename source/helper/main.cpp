@@ -3259,8 +3259,10 @@ namespace
                 nrControls.skinStructure = shared.NeuralRendering.SkinStructure;
                 nrControls.useAutoMask = shared.NeuralRendering.UseAutoMask != 0;
                 nrControls.passes = shared.NeuralRendering.Passes;
-                const auto up = frame.ForUpscale(device);
-                nr.Evaluate(cmd, device.Texture(T::Output), up.depth, up.motion,
+                // Pass raw undilated T::Motion so DLSSNR-AMD's own depth-guided
+                // motion sampling doesn't double-dilate foreground car/ped edges
+                // into the background (which causes trailing halos).
+                nr.Evaluate(cmd, device.Texture(T::Output), device.Texture(T::Depth), device.Texture(T::Motion),
                     frame.width, frame.height, frame.motionScaleX, frame.motionScaleY,
                     frame.reset, nrControls, Log);
             }
