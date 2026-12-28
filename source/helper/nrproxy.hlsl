@@ -73,21 +73,32 @@ void NrProxyEncode(uint3 id : SV_DispatchThreadID)
     dst[id.xy] = float4(LinearToSrgb(mapped), 1.0);
 }
 
-// Exact inverse of NrProxyEncode: maps the network's sRGB output back to linear
-// HDR using the same frame exposure while preserving destination alpha.
+// Highlight-safe inverse of NrProxyEncode: reconstructs linear HDR from the
+// network's delta in mapped space using a capped inverse-Reinhard Jacobian so
+// midtones keep full neural contrast while bright sky/highlights never amplify
+// the network's internal noise field by 1/(1 - peak)^2.
 [numthreads(8, 8, 1)]
 void NrProxyDecode(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= width || id.y >= height) return;
+    float4 origPx = dst[id.xy];
+    float3 origSafe = float3(
+        isfinite(origPx.x) ? max(origPx.x, 0.0) : 0.0,
+        isfinite(origPx.y) ? max(origPx.y, 0.0) : 0.0,
+        isfinite(origPx.z) ? max(origPx.z, 0.0) : 0.0);
     float3 srgb = src.Load(int3(id.xy, 0)).rgb;
     srgb = float3(
         isfinite(srgb.x) ? saturate(srgb.x) : 0.0,
         isfinite(srgb.y) ? saturate(srgb.y) : 0.0,
         isfinite(srgb.z) ? saturate(srgb.z) : 0.0);
     float exposure = clamp(exposureBuf[0], 0.05, 16.0);
-    float3 mapped = SrgbToLinear(srgb);
-    float peak = max(mapped.r, max(mapped.g, mapped.b));
-    float3 hdr = mapped / (exposure * max(1.0 - peak, 2e-3));
-    float a = dst[id.xy].a;
-    dst[id.xy] = float4(hdr, a);
+    float3 origScaled = origSafe * exposure;
+    float origPeak = max(origScaled.r, max(origScaled.g, origScaled.b));
+    float3 origMapped = origScaled / (1.0 + origPeak);
+    float3 nrMapped = SrgbToLinear(srgb);
+    float3 delta = nrMapped - origMapped;
+    float p = min(origPeak, 1.5);
+    float gain = (1.0 + p) * (1.0 + p);
+    float3 hdr = max(origSafe + (delta / exposure) * gain, 0.0);
+    dst[id.xy] = float4(hdr, origPx.a);
 }
