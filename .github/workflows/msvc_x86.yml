@@ -307,6 +307,25 @@ jobs:
 
         out=artifacts/windows/asi
         stamp=$(bash windows/build/version.sh)
+        python3 - <<'PY'
+        p = "windows/src/pe/nr_dlssnr_forwarder.cpp"
+        s = open(p, "r", encoding="utf-8").read()
+        assert '#include "nr_pe_log.hpp"' in s
+        s = s.replace('#include "nr_pe_log.hpp"', '#include "nr_pe_log.hpp"\n#include "nr_pe_config.hpp"', 1)
+        needle = '    void* feature = nr::dlssnr::create_d3d12('
+        assert needle in s
+        init_aco = (
+            '    {\n'
+            '        const char* mf = nr::pe::module_folder();\n'
+            '        const std::string folder = mf ? mf : "";\n'
+            '        nr::pe::restore_ini(folder);\n'
+            '        nr::pe::apply_debug_env(folder);\n'
+            '        nr::pe::configure_network(folder);\n'
+            '    }\n'
+        )
+        s = s.replace(needle, init_aco + needle, 1)
+        open(p, "w", encoding="utf-8").write(s)
+        PY
         x86_64-w64-mingw32-g++ -std=c++17 -O2 -DNDEBUG -DNR_BUILD_STAMP="\"$stamp\"" -DNR_INT4=1 \
           -Itoolchain/Vulkan-Headers/include -Iwindows/src -Iwindows/src/core -Iwindows/src/pe -I"$out" \
           -c windows/src/pe/nr_dlssnr_forwarder.cpp -o "$out/forwarder.o"
