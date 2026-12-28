@@ -63,7 +63,11 @@ bool NearCaster(int2 p, float invZ)
 float EncodeCaster(float3 rgb, float delta)
 {
     const float y = dot(rgb,float3(0.2126,0.7152,0.0722));
-    return isfinite(y) ? f16tof32(PackCasterLight(delta,saturate(sqrt(y/(0.12+y))))) : delta;
+    // Log-luminance over 11 stops [1/128, 16] keeps a 2x-4x shadow drop
+    // (0.09-0.18) uniform across night and bright HDR daylight, whereas
+    // sqrt(y / (0.12 + y)) compresses HDR daylight shadows below 0.0375.
+    const float brightness = saturate((log2(max(y, 1.0 / 128.0)) + 7.0) / 11.0);
+    return isfinite(y) ? f16tof32(PackCasterLight(delta,brightness)) : delta;
 }
 
 float ReadShadowLight(int2 p, float invZ)
