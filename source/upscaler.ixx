@@ -1858,6 +1858,7 @@ namespace
     uint32_t configuredOutputWidth = 0;
     uint32_t configuredOutputHeight = 0;
     uint32_t configuredPreset = 0;
+    float configuredNrScale = 1.0f;
     uint32_t configuredFlags = 0;
     HWND configuredWindow = nullptr;
     RenderScene::DxrRetry dxrRetry;
@@ -2257,6 +2258,7 @@ namespace
         configuredOutputWidth = shared.OutputWidth;
         configuredOutputHeight = shared.OutputHeight;
         configuredPreset = shared.DLSSPreset;
+        configuredNrScale = shared.NeuralRendering.Scale;
         configuredFlags = shared.Flags;
         configuredWindow = reinterpret_cast<HWND>(shared.PresentWindow);
         if (shared.ConfigureBackend != Protocol::Backend::None && bridge->PrepareGameFence(shared, helper.process))
@@ -2666,7 +2668,8 @@ export namespace Upscaler
         const bool retry = retryConfigureAt && GetTickCount64() >= retryConfigureAt;
         const bool resize = configuredMaxWidth != maxWidth || configuredMaxHeight != maxHeight ||
             configuredOutputWidth != outputWidth || configuredOutputHeight != outputHeight;
-        const bool preset = backend == Backend::DLSS && configuredPreset != frame.DLSSPreset;
+        const bool preset = (backend == Backend::DLSS && configuredPreset != frame.DLSSPreset) ||
+            ((flags & Protocol::ConfigureFlags::NeuralRendering) && configuredNrScale != frame.NeuralRenderingParams.Scale);
         const bool window = (flags & Protocol::ConfigureFlags::HelperPresent) && configuredWindow != frame.PresentWindow;
         const uint32_t changed = configuredFlags ^ flags;
         if (retry || configuredBackend != backendId || resize || preset || changed || window)

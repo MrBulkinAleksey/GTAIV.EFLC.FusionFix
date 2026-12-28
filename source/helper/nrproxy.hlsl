@@ -1,13 +1,27 @@
 cbuffer Constants : register(b0)
 {
-    uint width;
-    uint height;
+    uint outWidth;
+    uint outHeight;
+    uint nrWidth;
+    uint nrHeight;
+    uint guideWidth;
+    uint guideHeight;
     uint reset;
+    float haloGuard;
+    float mvScaleX;
+    float mvScaleY;
 };
 
 Texture2D<float4> src : register(t0);
+Texture2D<float4> baseTex : register(t1);
+Texture2D<float> depthTex : register(t2);
+Texture2D<float2> motionTex : register(t3);
+
 RWTexture2D<float4> dst : register(u0);
-RWStructuredBuffer<float> exposureBuf : register(u1);
+RWTexture2D<float4> dstBase : register(u1);
+RWStructuredBuffer<float> exposureBuf : register(u2);
+
+SamplerState linClamp : register(s0);
 
 float3 LinearToSrgb(float3 c)
 {
@@ -23,6 +37,14 @@ float3 SrgbToLinear(float3 c)
     return lerp(lo, hi, step(0.04045, c));
 }
 
+float3 SanitizeRgb(float3 c)
+{
+    return float3(
+        isfinite(c.x) ? max(c.x, 0.0) : 0.0,
+        isfinite(c.y) ? max(c.y, 0.0) : 0.0,
+        isfinite(c.z) ? max(c.z, 0.0) : 0.0);
+}
+
 groupshared float sLogLuma[256];
 
 // Estimates smoothed frame exposure from a 16x16 log-luminance grid so the
@@ -31,8 +53,8 @@ groupshared float sLogLuma[256];
 [numthreads(16, 16, 1)]
 void NrProxyExposure(uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
-    uint2 p = uint2(((tid.x * 2u + 1u) * width) / 32u, ((tid.y * 2u + 1u) * height) / 32u);
-    p = min(p, uint2(max(width, 1u) - 1u, max(height, 1u) - 1u));
+    uint2 p = uint2(((tid.x * 2u + 1u) * outWidth) / 32u, ((tid.y * 2u + 1u) * outHeight) / 32u);
+    p = min(p, uint2(max(outWidth, 1u) - 1u, max(outHeight, 1u) - 1u));
     float3 c = src.Load(int3(p, 0)).rgb;
     float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
     luma = isfinite(luma) ? clamp(luma, 1e-4, 64.0) : 0.18;
@@ -56,47 +78,109 @@ void NrProxyExposure(uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 }
 
 // Reversible hue-preserving (max-channel Reinhard) linear HDR -> display-referred
-// sRGB proxy for neural rendering networks that expect encoded [0, 1] colour.
+// sRGB proxy at nrWidth x nrHeight. Writes both dst (network input) and dstBase
+// (unmodified encoded baseline for band-separated scaled decode).
 [numthreads(8, 8, 1)]
 void NrProxyEncode(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= width || id.y >= height) return;
-    float3 c = src.Load(int3(id.xy, 0)).rgb;
-    c = float3(
-        isfinite(c.x) ? max(c.x, 0.0) : 0.0,
-        isfinite(c.y) ? max(c.y, 0.0) : 0.0,
-        isfinite(c.z) ? max(c.z, 0.0) : 0.0);
+    if (id.x >= nrWidth || id.y >= nrHeight) return;
+    float3 c;
+    if (nrWidth == outWidth && nrHeight == outHeight)
+    {
+        c = SanitizeRgb(src.Load(int3(id.xy, 0)).rgb);
+    }
+    else
+    {
+        float2 invNr = 1.0 / float2(nrWidth, nrHeight);
+        float2 uv = (float2(id.xy) + 0.5) * invNr;
+        float2 d = 0.25 * invNr;
+        float3 s0 = SanitizeRgb(src.SampleLevel(linClamp, uv + float2(-d.x, -d.y), 0).rgb);
+        float3 s1 = SanitizeRgb(src.SampleLevel(linClamp, uv + float2( d.x, -d.y), 0).rgb);
+        float3 s2 = SanitizeRgb(src.SampleLevel(linClamp, uv + float2(-d.x,  d.y), 0).rgb);
+        float3 s3 = SanitizeRgb(src.SampleLevel(linClamp, uv + float2( d.x,  d.y), 0).rgb);
+        c = 0.25 * (s0 + s1 + s2 + s3);
+    }
     float exposure = clamp(exposureBuf[0], 0.05, 16.0);
     float3 scaled = c * exposure;
     float peak = max(scaled.r, max(scaled.g, scaled.b));
     float3 mapped = scaled / (1.0 + peak);
-    dst[id.xy] = float4(LinearToSrgb(mapped), 1.0);
+    float4 encoded = float4(LinearToSrgb(mapped), 1.0);
+    dst[id.xy] = encoded;
+    dstBase[id.xy] = encoded;
 }
 
-// Highlight-safe inverse of NrProxyEncode: reconstructs linear HDR from the
-// network's delta in mapped space using a capped inverse-Reinhard Jacobian so
-// midtones keep full neural contrast while bright sky/highlights never amplify
-// the network's internal noise field by 1/(1 - peak)^2.
+// Highlight-safe, band-separated inverse of NrProxyEncode with Silhouette Halo Guard:
+// - When nrWidth < outWidth, transfers only the network's edit (nrMapped - baseMapped)
+//   onto full-resolution origSafe, preserving 100% of native sharpness.
+// - On moving object silhouettes (simultaneous depth + motion discontinuity), damps
+//   the network's temporal delta to eliminate trailing halos behind vehicles and peds.
+// - Caps the inverse-Reinhard Jacobian in bright highlights/sky to prevent noise amplification.
 [numthreads(8, 8, 1)]
 void NrProxyDecode(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= width || id.y >= height) return;
+    if (id.x >= outWidth || id.y >= outHeight) return;
     float4 origPx = dst[id.xy];
-    float3 origSafe = float3(
-        isfinite(origPx.x) ? max(origPx.x, 0.0) : 0.0,
-        isfinite(origPx.y) ? max(origPx.y, 0.0) : 0.0,
-        isfinite(origPx.z) ? max(origPx.z, 0.0) : 0.0);
-    float3 srgb = src.Load(int3(id.xy, 0)).rgb;
-    srgb = float3(
-        isfinite(srgb.x) ? saturate(srgb.x) : 0.0,
-        isfinite(srgb.y) ? saturate(srgb.y) : 0.0,
-        isfinite(srgb.z) ? saturate(srgb.z) : 0.0);
+    float3 origSafe = SanitizeRgb(origPx.rgb);
     float exposure = clamp(exposureBuf[0], 0.05, 16.0);
     float3 origScaled = origSafe * exposure;
     float origPeak = max(origScaled.r, max(origScaled.g, origScaled.b));
     float3 origMapped = origScaled / (1.0 + origPeak);
-    float3 nrMapped = SrgbToLinear(srgb);
-    float3 delta = nrMapped - origMapped;
+
+    float3 delta;
+    if (nrWidth == outWidth && nrHeight == outHeight)
+    {
+        float3 srgb = src.Load(int3(id.xy, 0)).rgb;
+        srgb = float3(
+            isfinite(srgb.x) ? saturate(srgb.x) : 0.0,
+            isfinite(srgb.y) ? saturate(srgb.y) : 0.0,
+            isfinite(srgb.z) ? saturate(srgb.z) : 0.0);
+        delta = SrgbToLinear(srgb) - origMapped;
+    }
+    else
+    {
+        float2 uv = (float2(id.xy) + 0.5) / float2(outWidth, outHeight);
+        float3 nrSrgb = src.SampleLevel(linClamp, uv, 0).rgb;
+        float3 baseSrgb = baseTex.SampleLevel(linClamp, uv, 0).rgb;
+        nrSrgb = float3(
+            isfinite(nrSrgb.x) ? saturate(nrSrgb.x) : 0.0,
+            isfinite(nrSrgb.y) ? saturate(nrSrgb.y) : 0.0,
+            isfinite(nrSrgb.z) ? saturate(nrSrgb.z) : 0.0);
+        baseSrgb = float3(
+            isfinite(baseSrgb.x) ? saturate(baseSrgb.x) : 0.0,
+            isfinite(baseSrgb.y) ? saturate(baseSrgb.y) : 0.0,
+            isfinite(baseSrgb.z) ? saturate(baseSrgb.z) : 0.0);
+        delta = SrgbToLinear(nrSrgb) - SrgbToLinear(baseSrgb);
+    }
+
+    if (haloGuard > 0.0 && guideWidth > 0u && guideHeight > 0u)
+    {
+        int2 maxG = int2(guideWidth - 1u, guideHeight - 1u);
+        int2 gp = min(int2((float2(id.xy) + 0.5) * float2(guideWidth, guideHeight) / float2(outWidth, outHeight)), maxG);
+        float d0 = depthTex.Load(int3(gp, 0));
+        float2 mScale = float2(mvScaleX, mvScaleY);
+        float2 m0 = motionTex.Load(int3(gp, 0)) * mScale;
+        float maxDepthDiff = 0.0;
+        float maxMotionDiff = 0.0;
+        static const int2 kOffsets[8] = {
+            int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2),
+            int2(-2, -2), int2(2, -2), int2(-2, 2), int2(2, 2)
+        };
+        [unroll]
+        for (uint i = 0u; i < 8u; ++i)
+        {
+            int2 np = clamp(gp + kOffsets[i], int2(0, 0), maxG);
+            float dn = depthTex.Load(int3(np, 0));
+            float2 mn = motionTex.Load(int3(np, 0)) * mScale;
+            float denom = max(1.0 - min(d0, dn), 1e-3);
+            maxDepthDiff = max(maxDepthDiff, abs(dn - d0) / denom);
+            maxMotionDiff = max(maxMotionDiff, length(mn - m0));
+        }
+        float depthEdge = smoothstep(0.015, 0.08, maxDepthDiff);
+        float motionEdge = smoothstep(0.5, 2.5, maxMotionDiff);
+        float silhouette = depthEdge * motionEdge;
+        delta *= (1.0 - saturate(haloGuard) * 0.85 * silhouette);
+    }
+
     float p = min(origPeak, 1.5);
     float gain = (1.0 + p) * (1.0 + p);
     float3 hdr = max(origSafe + (delta / exposure) * gain, 0.0);

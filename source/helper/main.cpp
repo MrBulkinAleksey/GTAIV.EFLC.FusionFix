@@ -2873,8 +2873,12 @@ namespace
                     nrControls.skinStructure = shared.NeuralRendering.SkinStructure;
                     nrControls.useAutoMask = shared.NeuralRendering.UseAutoMask != 0;
                     nrControls.passes = shared.NeuralRendering.Passes;
+                    nrControls.scale = shared.NeuralRendering.Scale;
+                    nrControls.haloGuard = shared.NeuralRendering.HaloGuard;
                     auto cmd = device.BeginImmediate();
-                    createdNr = nr.Create(device.device.Get(), cmd, device.Texture(T::Output), outputWidth, outputHeight, nrControls, Log);
+                    createdNr = nr.Create(device.device.Get(), cmd,
+                        device.Texture(T::Output), device.Texture(T::Depth), device.Texture(T::Motion),
+                        outputWidth, outputHeight, nrControls, Log);
                     createdNr = device.SubmitImmediate() && createdNr;
                     if (!createdNr) nr.Release();
                 }
@@ -3259,6 +3263,8 @@ namespace
                 nrControls.skinStructure = shared.NeuralRendering.SkinStructure;
                 nrControls.useAutoMask = shared.NeuralRendering.UseAutoMask != 0;
                 nrControls.passes = shared.NeuralRendering.Passes;
+                nrControls.scale = shared.NeuralRendering.Scale;
+                nrControls.haloGuard = shared.NeuralRendering.HaloGuard;
                 // Pass raw undilated T::Motion so DLSSNR-AMD's own depth-guided
                 // motion sampling doesn't double-dilate foreground car/ped edges
                 // into the background (which causes trailing halos).
