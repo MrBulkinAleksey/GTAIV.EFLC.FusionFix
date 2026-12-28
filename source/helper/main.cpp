@@ -1167,6 +1167,7 @@ namespace
         bool partialMotion = false;
         RenderScene::SunShadowInput sunShadow{};
         RenderScene::CasterMotion caster{};
+        float casterSunView[4]{};
         bool TracksShadow() const { return sunShadow.moving || caster.hint.Active(); }
         uint64_t frameId = 0;
 
@@ -3181,7 +3182,23 @@ namespace
             if (dxrFrame && generationRequested && !device.fog.pending && !device.cpuSync)
                 cmd = device.SplitFrameList(cmd);
             if (generationRequested && !frame.partialMotion && !frame.reset)
+            {
                 frame.caster = shared.Caster;
+                if (frame.caster.hint.Active() && dxrFrame && rtFrame && rtFrame->SunIntensity > 0.05f)
+                {
+                    const auto& sun = rtFrame->SunDirection;
+                    const float sunLen2 = sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2];
+                    if (sunLen2 > 1e-4f && sun[2] > 0.02f)
+                    {
+                        const float invLen = 1.0f / std::sqrt(sunLen2);
+                        const float sx = sun[0] * invLen, sy = sun[1] * invLen, sz = sun[2] * invLen;
+                        frame.casterSunView[0] = sx * shared.CameraRight[0] + sy * shared.CameraRight[1] + sz * shared.CameraRight[2];
+                        frame.casterSunView[1] = -(sx * shared.CameraUp[0] + sy * shared.CameraUp[1] + sz * shared.CameraUp[2]);
+                        frame.casterSunView[2] = sx * shared.CameraForward[0] + sy * shared.CameraForward[1] + sz * shared.CameraForward[2];
+                        frame.casterSunView[3] = frame.caster.hint.centre[3] >= 10.0f ? 2.3f : 1.0f;
+                    }
+                }
+            }
             if (enhance)
             {
                 device.MarkStage(cmd, GpuStage::UpscaleInputs, frame.frameId);

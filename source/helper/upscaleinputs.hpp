@@ -13,8 +13,9 @@ class UpscaleInputs
         RenderScene::LightingDepthProjection depth;
         UpscaleInput::MotionWindow motionWindow;
         RenderScene::CasterHint caster;
+        float casterSunView[4];
     };
-    static_assert(sizeof(Constants) == 40 * sizeof(UINT));
+    static_assert(sizeof(Constants) == 44 * sizeof(UINT));
     static constexpr UINT SizeConstants = sizeof(Constants) / sizeof(UINT);
     static constexpr UINT SrvCount = 9, ProfileSlot = SrvCount + 5, Count = ProfileSlot + 1;
     UINT inputPages = 0; // the immutable fallback page follows the temporal ring
@@ -525,7 +526,8 @@ public:
         const Constants constants{frame.width,frame.height,frame.outputWidth,frame.outputHeight,features,0u,
             {0.5f - frame.rasterOffsetX,0.5f - frame.rasterOffsetY},
             {prior.offsetX,prior.offsetY},{scaleX,scaleY},prior.width,prior.height,depth,
-            PreviousMotionWindow(frame.width,frame.height,scaleX,scaleY,prior.offsetX,prior.offsetY),frame.caster.hint};
+            PreviousMotionWindow(frame.width,frame.height,scaleX,scaleY,prior.offsetX,prior.offsetY),frame.caster.hint,
+            {frame.casterSunView[0],frame.casterSunView[1],frame.casterSunView[2],frame.casterSunView[3]}};
         if (pass == ShadowPass::Dedicated)
         {
             // Leave motion and the lighting field untouched until the SDK

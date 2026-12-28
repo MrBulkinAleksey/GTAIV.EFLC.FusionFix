@@ -16,6 +16,7 @@ cbuffer Sizes : register(b0)
     MotionWindow motionWindow;
     float4 casterCentre;
     float4 casterDisplacement;
+    float4 casterSunView;
 };
 Texture2D<float4> scene : register(t0);
 Texture2D<float> depth : register(t1);
@@ -322,6 +323,24 @@ float CasterForwardFallback(bool hasLit, float2 light, float2 prior, float2 matc
     return saturate((ev - 0.075) / 0.065);
 }
 
+bool InCasterSunShadow(int2 p, float invZ, float2 light, float2 matched, bool hasLit)
+{
+    if (!(casterSunView.w > 0.0) || !(casterDisplacement.w > 0.0) || !(invZ > 0.0)) return false;
+    const float2 origin = float2(renderSize) * 0.5;
+    const float2 xy = float2(p) + sampleOffset - origin - (casterCentre.xy - origin) * (casterCentre.z * invZ);
+    const float3 d = float3(xy, (1.0 - casterCentre.z * invZ) * casterDisplacement.w);
+    const float3 toCar = -d / (casterDisplacement.w * invZ);
+    const float along = dot(toCar, casterSunView.xyz);
+    if (along < -0.6 || along > 22.0) return false;
+    const float3 perp = toCar - casterSunView.xyz * max(along, 0.0);
+    const float r = casterSunView.w;
+    const float distSq = dot(perp, perp);
+    if (distSq > r * r) return false;
+    if (abs(light.x - matched.x) > 0.06) return false;
+    if (hasLit && light.y < -0.05 && matched.y < -0.05) return true;
+    return distSq <= (r * 0.8) * (r * 0.8);
+}
+
 // A forward test pairs a changed receiver with the opposite colour in
 // this frame. On the unchanged side, invert the projection to find the
 // changed pixel. Check its actual road motion after rounding to a texel.
@@ -334,6 +353,11 @@ float2 CasterVelocity(int2 p, float2 now, float2 mv, float2 old, float3 camera,
     const uint nowBits = f32tof16(now.x);
     const float2 light = float2(CasterBrightness(nowBits), UnpackLightingDelta(nowBits));
     const bool hasLit = (features & InputLighting) != 0u;
+    if (InCasterSunShadow(p, now.y, light, matched, hasLit))
+    {
+        reason = 4u;
+        return mv - shift / float2(renderSize);
+    }
     float2 prior;
     const bool valid = CasterHistoryTap(old,camera.z,now.y,prior);
     const bool reverse = CasterReverseSweep(valid,light.x,prior.x,matched.x) &&
