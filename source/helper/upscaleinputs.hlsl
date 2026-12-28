@@ -301,15 +301,25 @@ bool ShadowRoadTap(int2 tap, float inverseZ)
     return true;
 }
 
-bool CasterHistoryTap(float2 position, float w, float inverseZ, out float value)
+bool CasterHistoryTap(float2 position, float w, float inverseZ, out float2 value)
 {
     value = 0.0;
     const float2 raster = position * previousScale + previousRasterOffset;
     if (!(w > 0.0) || !InsideRaster(raster.x,raster.y,previousSize.x,previousSize.y)) return false;
     const float2 tap = previousLighting[int2(raster)];
     if (!(tap.x <= -2.0 && abs(tap.y*w-inverseZ) <= 0.04*inverseZ)) return false;
-    value = CasterBrightness(f32tof16(tap.x));
+    const uint bits = f32tof16(tap.x);
+    value = float2(CasterBrightness(bits), UnpackLightingDelta(bits));
     return true;
+}
+
+float CasterForwardFallback(bool hasLit, float2 light, float2 prior, float2 matched)
+{
+    float ev = abs(prior.x - light.x) - ShadowMismatch(light.x, matched.x);
+    if (hasLit)
+        ev = max(ev, abs(prior.y - light.y) - ShadowMismatch(light.y, matched.y));
+    if (!(ev > 0.075)) return 0.0;
+    return saturate((ev - 0.075) / 0.065);
 }
 
 // A forward test pairs a changed receiver with the opposite colour in
@@ -319,41 +329,107 @@ float2 CasterVelocity(int2 p, float2 now, float2 mv, float2 old, float3 camera,
     float3 follow, float2 tracked, float2 shift, out uint reason)
 {
     reason = 2u;
-    float matched;
+    float2 matched;
     if (!CasterHistoryTap(tracked,follow.z,now.y,matched)) return mv;
-    const float light = CasterBrightness(f32tof16(now.x));
-    float prior;
+    const uint nowBits = f32tof16(now.x);
+    const float2 light = float2(CasterBrightness(nowBits), UnpackLightingDelta(nowBits));
+    const bool hasLit = (features & InputLighting) != 0u;
+    float2 prior;
     const bool valid = CasterHistoryTap(old,camera.z,now.y,prior);
-    const bool reverse = CasterReverseSweep(valid,light,prior,matched);
+    const bool reverse = CasterReverseSweep(valid,light.x,prior.x,matched.x) &&
+        (!hasLit || CasterReverseSweep(valid,light.y,prior.y,matched.y));
     const float2 target = reverse ? tracked : old;
     const float2 offset = reverse ? -shift : shift;
     const ShadowEndpoint sweep = ProjectShadowEndpoint(previousXYW,target.x,target.y,offset.x,offset.y,
         reverse ? camera.z : follow.z,reverse ? follow.z : camera.z);
-    const int2 other = p + int2(round(float2(sweep.dx,sweep.dy)));
-    if (!(sweep.depthRatio > 0.0) || all(other == p)) return mv;
+    const float2 sweepVec = float2(sweep.dx, sweep.dy);
+    const int2 other = p + int2(round(sweepVec));
     const float expected = now.y*sweep.depthRatio;
-    float2 side;
-    if (!ShadowNeighbour(other,expected,0.04*expected,side) || !(side.x <= -2.0)) return mv;
-    reason = 3u;
-    const float opposite = CasterBrightness(f32tof16(side.x));
-    // Reject flat neighbourhoods before doing a third history lookup.
-    if (abs(opposite-light) <= 0.0375) return mv;
-    float weight;
-    [branch] if (reverse)
+    float2 side = 0.0;
+    const bool haveSide = sweep.depthRatio > 0.0 && any(other != p) &&
+        ShadowNeighbour(other,expected,0.04*expected,side) && side.x <= -2.0;
+    if (!haveSide)
     {
-        const float3 otherCamera = mul(previousXYW,float4(float2(other)+sampleOffset,side.y,1.0));
-        const float3 otherFollow = otherCamera + casterDisplacement.xyz*side.y;
-        if (!(otherCamera.z > 0.0 && otherFollow.z > 0.0)) return mv;
-        float oldRoad, oldSide;
-        if (!CasterHistoryTap(otherCamera.xy/otherCamera.z,otherCamera.z,side.y,oldRoad)) return mv;
-        if (!CasterHistoryTap(otherFollow.xy/otherFollow.z,otherFollow.z,side.y,oldSide)) return mv;
-        weight = CasterReverseWeight(light,opposite,matched,oldRoad,oldSide);
+        // When the sweep endpoint lands on the car body/wheel or off-screen,
+        // a forward-confirmed receiver still carries strong shadow motion.
+        if (valid && !reverse)
+        {
+            const float fallbackWeight = CasterForwardFallback(hasLit, light, prior, matched);
+            if (fallbackWeight > 0.0)
+            {
+                reason = 4u;
+                return mv - shift * fallbackWeight / float2(renderSize);
+            }
+        }
+        return mv;
     }
-    else weight = CasterEdgeWeight(light,opposite,prior,matched);
+    reason = 3u;
+    const uint sideBits = f32tof16(side.x);
+    const float2 opposite = float2(CasterBrightness(sideBits), UnpackLightingDelta(sideBits));
+    float weight = 0.0;
+    if (abs(opposite.x - light.x) > 0.0375 || (hasLit && abs(opposite.y - light.y) > 0.0375))
+    {
+        [branch] if (reverse)
+        {
+            const float3 otherCamera = mul(previousXYW,float4(float2(other)+sampleOffset,side.y,1.0));
+            const float3 otherFollow = otherCamera + casterDisplacement.xyz*side.y;
+            if (otherCamera.z > 0.0 && otherFollow.z > 0.0)
+            {
+                float2 oldRoad, oldSide;
+                if (CasterHistoryTap(otherCamera.xy/otherCamera.z,otherCamera.z,side.y,oldRoad) &&
+                    CasterHistoryTap(otherFollow.xy/otherFollow.z,otherFollow.z,side.y,oldSide))
+                {
+                    weight = CasterReverseWeight(light.x,opposite.x,matched.x,oldRoad.x,oldSide.x);
+                    if (hasLit)
+                        weight = max(weight, CasterReverseWeight(light.y,opposite.y,matched.y,oldRoad.y,oldSide.y));
+                }
+            }
+        }
+        else
+        {
+            weight = CasterEdgeWeight(light.x,opposite.x,prior.x,matched.x);
+            if (hasLit)
+                weight = max(weight, CasterEdgeWeight(light.y,opposite.y,prior.y,matched.y));
+        }
+    }
+    // On fast motion a long sweep can overshoot a narrow shadow or land on
+    // different road albedo; try a local 3-pixel tap before giving up.
+    const float sweepLenSq = dot(sweepVec, sweepVec);
+    if (!reverse && !(weight > 0.0) && sweepLenSq > 9.0)
+    {
+        const int2 nearTap = p + int2(round(sweepVec * (3.0 * rsqrt(sweepLenSq))));
+        float2 nearSide;
+        if (any(nearTap != p) && ShadowNeighbour(nearTap,now.y,0.04*now.y,nearSide) && nearSide.x <= -2.0 &&
+            ShadowRoadTap(nearTap,nearSide.y))
+        {
+            const uint nearBits = f32tof16(nearSide.x);
+            const float2 nearOpp = float2(CasterBrightness(nearBits), UnpackLightingDelta(nearBits));
+            weight = CasterEdgeWeight(light.x,nearOpp.x,prior.x,matched.x);
+            if (hasLit)
+                weight = max(weight, CasterEdgeWeight(light.y,nearOpp.y,prior.y,matched.y));
+            if (weight > 0.0)
+            {
+                reason = 4u;
+                return mv - shift * saturate(weight * 1.5) / float2(renderSize);
+            }
+        }
+    }
     if (!(weight > 0.0)) return mv;
-    if (!ShadowRoadTap(other,side.y)) return mv;
+    if (!ShadowRoadTap(other,side.y))
+    {
+        if (valid && !reverse)
+        {
+            const float fallbackWeight = CasterForwardFallback(hasLit, light, prior, matched);
+            if (fallbackWeight > 0.0)
+            {
+                reason = 4u;
+                return mv - shift * fallbackWeight / float2(renderSize);
+            }
+        }
+        return mv;
+    }
     reason = reverse ? 5u : 4u;
-    return mv - shift * weight / float2(renderSize);
+    return mv - shift * saturate(weight * 1.5) / float2(renderSize);
 }
 
 float2 ShadowVelocity(int2 p, float2 now, float2 mv, out uint reason)
