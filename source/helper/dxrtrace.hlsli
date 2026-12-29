@@ -770,7 +770,7 @@ void FinishReflection(ReflectionJob job)
         }
         float paneDistance = 0.0;
         bool useNativeSky = false;
-        const bool tracePanes = paint || (rough <= 0.25 && dist <= 25.0);
+        const bool tracePanes = paint || (rough <= 0.25 && job.viewDepth <= 25.0);
         if ((hitDist > 0.0 || paint) && showLayers && tracePanes)
         {
             VehiclePane pane;
