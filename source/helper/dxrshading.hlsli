@@ -294,9 +294,13 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     // All off-screen caches use the same epoch-keyed static stamp so traffic movement
     // does not orphan the hash table every frame.
     const bool screenCache = !hit.customPbr && !hit.dynamic && screenCacheWeight > 0.0;
+    // Keep nearest-cell 0.5 m distantCache active unconditionally for diffuse GI (NRD-denoised),
+    // but only under adaptive/budget pressure for reflections so glossy building reflections
+    // never show popping 0.5 m cache squares.
     const bool distantCache = !onScreen && !hit.dynamic &&
-        hit.t > (storefront ? 28.0 : (reflection ? 14.0 : 4.0)) &&
-        hit.roughness > (reflection ? 0.25 : 0.15);
+        ((!reflection && !storefront && hit.t > 4.0 && hit.roughness > 0.15) ||
+         (reflection && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
+          hit.t > (storefront ? 35.0 : 25.0) && hit.roughness > 0.40));
     bool inGrid = false;
     uint lightingStamp = cacheEpoch;
     if (distantCache) LightingStamp(hitPos, inGrid);
