@@ -767,7 +767,7 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
             masked.CommitNonOpaqueTriangleHit();
     }
     if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-    uint instanceId = masked.CommittedInstanceID();
+    uint instanceId = masked.CommittedInstanceID() + masked.CommittedGeometryIndex();
     uint info = instanceMeta.Load(instanceId * MetaStride + MetaBlockerInfo);
     building = (info & 1u) != 0u;
     if (info >> 1u) key = 1u + 4u*instanceId + (masked.CommittedPrimitiveIndex() & 3u);
@@ -869,9 +869,12 @@ float4 TraceStorefrontPixel(float2 samplePosition, uint2 texel, uint2 size, out 
             }
         }
     }
-    const uint address = receiver.CommittedInstanceID() * MetaStride;
+    const uint recvId = receiver.CommittedInstanceID() + receiver.CommittedGeometryIndex();
+    const uint address = recvId * MetaStride;
     const uint triangleIndex = instanceMeta.Load(address) + receiver.CommittedPrimitiveIndex();
-    const float3 normal = TriangleNormal(triangleIndex, receiver.CommittedObjectToWorld3x4(), viewRay.Direction);
+    const float3x4 recvTm = (receiver.CommittedInstanceContributionToHitGroupIndex() & 2u)
+        ? InstanceTransform(recvId) : receiver.CommittedObjectToWorld3x4();
+    const float3 normal = TriangleNormal(triangleIndex, recvTm, viewRay.Direction);
     RayDesc reflected;
     reflected.Origin = eye + (relativePos + normal * 0.03);
     reflected.Direction = reflect(viewRay.Direction, normal);

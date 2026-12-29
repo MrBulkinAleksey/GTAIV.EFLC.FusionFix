@@ -818,6 +818,9 @@ namespace DxrScene
             ComPtr<ID3D12Resource> vertexBuffer;
             D3D12_RESOURCE_STATES vertexState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             ComPtr<ID3D12Resource> indexBuffer;
+            ComPtr<ID3D12Resource> staticGeom;
+            uint64_t staticIndexOffset = 0;
+            bool rigidOpaque = false;
             uint64_t updateScratchBytes = 0;
         };
         Protocol::Packet* shared = nullptr;
@@ -1339,6 +1342,35 @@ namespace DxrScene
         uint32_t previousStaticPins = 0;
         std::vector<D3D12_RAYTRACING_INSTANCE_DESC> previousDescs;
         std::vector<uint64_t> previousMeshes;
+        struct StaticChunk
+        {
+            ComPtr<ID3D12Resource> blas;
+            uint64_t bytes = 0;
+            uint32_t lastUsedTick = 0;
+            uint32_t count = 0;
+        };
+        std::unordered_map<uint64_t, StaticChunk> staticChunks;
+        ComPtr<ID3D12Resource> chunkScratch;
+        uint64_t chunkScratchCapacity = 0;
+        ComPtr<ID3D12Resource> chunkInstances;
+        uint64_t chunkInstancesCapacity = 0;
+        std::vector<D3D12_RAYTRACING_INSTANCE_DESC> chunkedDescs;
+        std::vector<uint8_t> staticChunkable;
+        uint32_t lastPlacedDynamic = 0;
+        uint32_t chunkedDynamicCount = 0;
+        uint32_t lastChunkedCount = 0;
+        bool chunkedValid = false;
+
+        void ClearStaticChunks()
+        {
+            for (auto& [k, c] : staticChunks)
+                if (c.blas) RetireResource(std::move(c.blas), c.bytes, MeshBuffer::None,
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+            staticChunks.clear();
+            chunkedDescs.clear();
+            chunkedValid = false;
+            lastChunkedCount = 0;
+        }
         struct BuildTrace
         {
             uint32_t frame{},epoch{},serial{};
@@ -2828,8 +2860,14 @@ namespace DxrScene
             }
             else std::memcpy(dst, data, vertexBytes + indexBytes);
             upload.Finish();
-            ComPtr<ID3D12Resource> persistentVb, persistentIb;
+            ComPtr<ID3D12Resource> persistentVb, persistentIb, staticGeom;
             auto vertexState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            if (!dynamic && rigidOpaque && !detailPage && vertexBytes && indexBytes)
+            {
+                staticGeom = Buffer(vertexBytes + indexBytes, false, D3D12_RESOURCE_STATE_COPY_DEST, true, L"DxrStaticGeom");
+                list->CopyBufferRegion(staticGeom.Get(), 0, upload.buffer, upload.offset, vertexBytes + indexBytes);
+                Transition(staticGeom.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
             if (dynamic)
             {
                 LARGE_INTEGER start{}, finish{};
@@ -3005,6 +3043,9 @@ namespace DxrScene
             entry.vertexBuffer = std::move(persistentVb);
             entry.vertexState = vertexState;
             entry.indexBuffer = std::move(persistentIb);
+            entry.staticGeom = std::move(staticGeom);
+            entry.staticIndexOffset = vertexBytes;
+            entry.rigidOpaque = rigidOpaque && !detailPage;
             entry.updateScratchBytes = (std::max)(sizes.UpdateScratchDataSizeInBytes, UINT64(256));
             if (detailPage)
             {
@@ -3543,6 +3584,14 @@ namespace DxrScene
             normalWords = 0;
             normalCapacityBytes = 0;
             bottomScratch.Reset();
+            staticChunks.clear();
+            chunkScratch.Reset();
+            chunkInstances.Reset();
+            chunkedDescs.clear();
+            staticChunkable.clear();
+            chunkScratchCapacity = chunkInstancesCapacity = 0;
+            lastPlacedDynamic = chunkedDynamicCount = lastChunkedCount = 0;
+            chunkedValid = false;
             dynamicUpload.Reset();
             dynamicScratch.Reset();
             normalPatchUpload.Reset();
@@ -3809,12 +3858,15 @@ namespace DxrScene
                         RetireResource(std::move(bottom.vertexBuffer),0,MeshBuffer::Vertices,bottom.vertexState);
                         RetireResource(std::move(bottom.indexBuffer),0,MeshBuffer::Bind,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     }
+                    if (bottom.staticGeom)
+                        RetireResource(std::move(bottom.staticGeom),0,MeshBuffer::None,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     FreeWords(bottom.triangleOffset, bottom.Words());
                     ++evictions;
                     ForgetDetailAsset(it->first);
                     it = bottoms.erase(it);
                 }
                 evicted = bottoms.size() != beforeEvict;
+                if (evicted) ClearStaticChunks();
             }
             evicted |= TrimDetail();
             QueryPerformanceCounter(&stages.residency);
@@ -4051,6 +4103,22 @@ namespace DxrScene
                     if (!sameTail && !movedTail)
                     {
                         OrderRange(dynamic,total,previousDynamicCount,oldSize,true);
+                        // Group static instances by 96 m world cell so rigid-opaque meshes
+                        // in the same block occupy contiguous residentMeta slots for chunk BLASes.
+                        if (total > dynamic + 8)
+                        {
+                            std::stable_sort(slotOrder.begin() + dynamic, slotOrder.begin() + total,
+                                [&](uint32_t a, uint32_t b)
+                                {
+                                    const int32_t ax = int32_t(std::floor(sceneInput[a].Transform[0][3] / 96.f));
+                                    const int32_t ay = int32_t(std::floor(sceneInput[a].Transform[1][3] / 96.f));
+                                    const int32_t bx = int32_t(std::floor(sceneInput[b].Transform[0][3] / 96.f));
+                                    const int32_t by = int32_t(std::floor(sceneInput[b].Transform[1][3] / 96.f));
+                                    return ax != bx ? ax < bx : ay < by;
+                                });
+                            for (uint32_t k = dynamic; k < total; ++k)
+                                slotPositions[slotOrder[k]] = k;
+                        }
                         staticPacket.assign(fixed,fixed+(total-dynamic));
                     }
                 }
@@ -4075,6 +4143,7 @@ namespace DxrScene
                 previousStaticPins = 0;
                 previousDescs.resize(total);
                 previousMeshes.resize(total);
+                staticChunkable.assign(total, 0u);
             }
             uint32_t changed = 0, changedMasks = 0;
             uint32_t poseMasks = 0;
@@ -4108,6 +4177,7 @@ namespace DxrScene
             if (known < total) residentMeta.resize(total);
             MetadataUpdates updates;
             uint32_t placed = 0;
+            uint32_t placedDynamic = 0;
             uint32_t storefronts = 0;
             uint32_t emissives = 0;
             reflectors[1].clear();
@@ -4583,8 +4653,15 @@ namespace DxrScene
                     g.dirty+=rowChanged;
                     g.stationary += meta.motionKind == MotionStationary;
                 }
+                if (i < dynamic) ++placedDynamic;
+                if (placed < staticChunkable.size())
+                    staticChunkable[placed] = (i >= dynamic && bottom.rigidOpaque && bottom.staticGeom &&
+                        desc.InstanceMask == 1u && desc.InstanceContributionToHitGroupIndex == 0u &&
+                        !fading && !page) ? 1u : 0u;
                 ++placed;
             }
+            if (!reuseStatic) lastPlacedDynamic = placedDynamic;
+            else placedDynamic = lastPlacedDynamic;
             UpdateTexturePriorities(!reuseStatic);
             if (!reuseStatic)
             {
@@ -4734,8 +4811,185 @@ namespace DxrScene
             }
             const char* mainAction = "skip";
             bool refitShadow = false;
-            if (placed && buildMain)
+            // Build or update chunked multi-geometry static BLASes for the main TLAS.
+            // Rigid-opaque static runs (8..128 meshes in the same 96 m cell) collapse into
+            // a single TLAS instance with InstanceContributionToHitGroupIndex = 2u.
+            uint32_t chunksBuilt = 0;
+            bool chunksChanged = false;
+            if (placed > 0)
             {
+                if (reuseStatic && chunkedValid && chunkedDynamicCount == placedDynamic &&
+                    chunkedDescs.size() >= placedDynamic)
+                {
+                    if (placedDynamic > 0)
+                        std::memcpy(chunkedDescs.data(), previousDescs.data(),
+                            size_t(placedDynamic) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+                }
+                else
+                {
+                    chunkedDescs.clear();
+                    chunkedDescs.reserve(placedDynamic + (count > placedDynamic ? (count - placedDynamic) / 4 + 64 : 0));
+                    for (uint32_t k = 0; k < placedDynamic; ++k)
+                        chunkedDescs.push_back(previousDescs[k]);
+                    bool allBuilt = true;
+                    constexpr uint32_t MaxChunksPerFrame = 4u;
+                    constexpr uint32_t MinChunkSize = 8u;
+                    constexpr uint32_t MaxChunkSize = 128u;
+                    uint32_t s = placedDynamic;
+                    while (s < count)
+                    {
+                        if (s >= staticChunkable.size() || !staticChunkable[s])
+                        {
+                            chunkedDescs.push_back(previousDescs[s++]);
+                            continue;
+                        }
+                        const int32_t cx = int32_t(std::floor(previousDescs[s].Transform[0][3] / 96.f));
+                        const int32_t cy = int32_t(std::floor(previousDescs[s].Transform[1][3] / 96.f));
+                        uint32_t e = s + 1;
+                        while (e < count && e < staticChunkable.size() && staticChunkable[e] && (e - s) < MaxChunkSize)
+                        {
+                            const int32_t nx = int32_t(std::floor(previousDescs[e].Transform[0][3] / 96.f));
+                            const int32_t ny = int32_t(std::floor(previousDescs[e].Transform[1][3] / 96.f));
+                            if (nx != cx || ny != cy) break;
+                            ++e;
+                        }
+                        const uint32_t len = e - s;
+                        if (len < MinChunkSize)
+                        {
+                            for (uint32_t k = s; k < e; ++k) chunkedDescs.push_back(previousDescs[k]);
+                            s = e;
+                            continue;
+                        }
+                        uint64_t hash = 14695981039346656037ull;
+                        auto mix = [&](uint64_t v) { hash ^= v; hash *= 1099511628211ull; };
+                        mix(s); mix(len);
+                        for (uint32_t k = s; k < e; ++k)
+                        {
+                            mix(previousMeshes[k]);
+                            uint32_t tx[12];
+                            std::memcpy(tx, previousDescs[k].Transform, sizeof(tx));
+                            for (int m = 0; m < 12; ++m) mix(tx[m]);
+                        }
+                        auto cIt = staticChunks.find(hash);
+                        if (cIt == staticChunks.end() && chunksBuilt < MaxChunksPerFrame)
+                        {
+                            const auto txUpload = AllocateUpload<16>(uint64_t(len) * 48ull, L"DxrChunkTx", false);
+                            std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geoms;
+                            geoms.reserve(len);
+                            bool ok = txUpload.data != nullptr;
+                            for (uint32_t j = 0; ok && j < len; ++j)
+                            {
+                                const uint32_t k = s + j;
+                                auto bIt = bottoms.find(previousMeshes[k]);
+                                if (bIt == bottoms.end() || !bIt->second.staticGeom) { ok = false; break; }
+                                const auto& b = bIt->second;
+                                std::memcpy(txUpload.data + size_t(j) * 48u, previousDescs[k].Transform, 48u);
+                                D3D12_RAYTRACING_GEOMETRY_DESC g{};
+                                g.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+                                g.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+                                g.Triangles.Transform3x4 = txUpload.Address() + uint64_t(j) * 48ull;
+                                g.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+                                g.Triangles.VertexCount = b.vertices;
+                                g.Triangles.VertexBuffer = { b.staticGeom->GetGPUVirtualAddress(), 3u * sizeof(float) };
+                                g.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+                                g.Triangles.IndexCount = b.indices;
+                                g.Triangles.IndexBuffer = b.staticGeom->GetGPUVirtualAddress() + b.staticIndexOffset;
+                                geoms.push_back(g);
+                            }
+                            txUpload.Finish();
+                            if (ok && geoms.size() == len)
+                            {
+                                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC cb{};
+                                cb.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+                                cb.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+                                cb.Inputs.NumDescs = len;
+                                cb.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+                                cb.Inputs.pGeometryDescs = geoms.data();
+                                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
+                                device->GetRaytracingAccelerationStructurePrebuildInfo(&cb.Inputs, &info);
+                                if (info.ResultDataMaxSizeInBytes && info.ScratchDataSizeInBytes)
+                                {
+                                    if (!chunkScratch || info.ScratchDataSizeInBytes > chunkScratchCapacity)
+                                    {
+                                        if (chunkScratch) staging.push_back(std::move(chunkScratch));
+                                        chunkScratchCapacity = (std::max)(info.ScratchDataSizeInBytes, (std::max)(chunkScratchCapacity * 2, uint64_t(4ull << 20)));
+                                        chunkScratch = Buffer(chunkScratchCapacity, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                    }
+                                    else if (chunksBuilt > 0)
+                                        Barrier(chunkScratch.Get());
+                                    StaticChunk chunk{};
+                                    chunk.bytes = info.ResultDataMaxSizeInBytes;
+                                    chunk.count = len;
+                                    chunk.lastUsedTick = buildTick;
+                                    chunk.blas = Buffer(chunk.bytes, false,
+                                        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true, L"DxrStaticChunkBlas");
+                                    cb.DestAccelerationStructureData = chunk.blas->GetGPUVirtualAddress();
+                                    cb.ScratchAccelerationStructureData = chunkScratch->GetGPUVirtualAddress();
+                                    list->BuildRaytracingAccelerationStructure(&cb, 0, nullptr);
+                                    cIt = staticChunks.emplace(hash, std::move(chunk)).first;
+                                    ++chunksBuilt;
+                                    chunksChanged = true;
+                                }
+                            }
+                        }
+                        if (cIt != staticChunks.end())
+                        {
+                            cIt->second.lastUsedTick = buildTick;
+                            D3D12_RAYTRACING_INSTANCE_DESC cd{};
+                            cd.Transform[0][0] = cd.Transform[1][1] = cd.Transform[2][2] = 1.f;
+                            cd.InstanceID = s;
+                            cd.InstanceMask = 1u;
+                            cd.InstanceContributionToHitGroupIndex = 2u; // ChunkedInstance
+                            cd.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE |
+                                D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE;
+                            cd.AccelerationStructure = cIt->second.blas->GetGPUVirtualAddress();
+                            chunkedDescs.push_back(cd);
+                        }
+                        else
+                        {
+                            allBuilt = false;
+                            for (uint32_t k = s; k < e; ++k) chunkedDescs.push_back(previousDescs[k]);
+                        }
+                        s = e;
+                    }
+                    if (chunksBuilt > 0) Barrier(nullptr);
+                    chunkedDynamicCount = placedDynamic;
+                    chunkedValid = allBuilt;
+                    if (staticChunks.size() > 256)
+                    {
+                        for (auto it = staticChunks.begin(); it != staticChunks.end();)
+                        {
+                            if (buildTick - it->second.lastUsedTick > 300)
+                            {
+                                if (it->second.blas)
+                                    RetireResource(std::move(it->second.blas), it->second.bytes, MeshBuffer::None,
+                                        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+                                it = staticChunks.erase(it);
+                            }
+                            else ++it;
+                        }
+                    }
+                }
+            }
+            const bool useChunkedTop = !chunkedDescs.empty();
+            const bool buildMainChunked = useChunkedTop && (buildMain || chunksChanged || chunkedDescs.size() != lastChunkedCount);
+            if (placed && (buildMain || buildMainChunked))
+            {
+                if (useChunkedTop)
+                {
+                    const uint64_t needBytes = uint64_t(chunkedDescs.size()) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+                    if (!chunkInstances || needBytes > chunkInstancesCapacity)
+                    {
+                        if (chunkInstances) staging.push_back(std::move(chunkInstances));
+                        chunkInstancesCapacity = (std::max)(needBytes, (std::max)(chunkInstancesCapacity * 2, uint64_t(256ull << 10)));
+                        chunkInstances = Buffer(chunkInstancesCapacity, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrChunkInstances");
+                    }
+                    void* cMapped = nullptr;
+                    Check(chunkInstances->Map(0, &noRead, &cMapped), "could not map chunked TLAS instances");
+                    std::memcpy(cMapped, chunkedDescs.data(), size_t(needBytes));
+                    const D3D12_RANGE cWritten{ 0, size_t(needBytes) };
+                    chunkInstances->Unmap(0, &cWritten);
+                }
                 // A replacement across town should not force a global rebuild
                 // for every streaming packet. Accumulate displacement over the
                 // changed population and guard against mass replacements.
@@ -4752,8 +5006,10 @@ namespace DxrScene
                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
                 // Removed, unreferenced BLAS do not change the descriptor layout.
                 // Keep the original descriptor count for PERFORM_UPDATE.
-                const bool canUpdate = stableTop ? sameLayout && !churn :
-                    motion && !membershipChanged && priorWorldCount == worldCount && previousSize == nextSize;
+                const bool canUpdate = useChunkedTop
+                    ? (reuseStatic && !chunksChanged && !evicted && chunkedDescs.size() == lastChunkedCount)
+                    : (stableTop ? sameLayout && !churn :
+                        motion && !membershipChanged && priorWorldCount == worldCount && previousSize == nextSize);
                 if (canUpdate && drift < 32.0f && refits < 120)
                 {
                     build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
@@ -4785,11 +5041,13 @@ namespace DxrScene
                     drift = 0;
                     refits = 0;
                 }
-                tlasPoolSize = nextSize;
+                tlasPoolSize = useChunkedTop ? uint32_t(chunkedDescs.size()) : nextSize;
+                lastChunkedCount = useChunkedTop ? uint32_t(chunkedDescs.size()) : 0u;
                 build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-                build.Inputs.NumDescs = nextSize;
-                build.Inputs.InstanceDescs = worldCount ?
-                    compactInstances->GetGPUVirtualAddress() + InstanceBytes : instances->GetGPUVirtualAddress();
+                build.Inputs.NumDescs = tlasPoolSize;
+                build.Inputs.InstanceDescs = useChunkedTop
+                    ? chunkInstances->GetGPUVirtualAddress()
+                    : (worldCount ? compactInstances->GetGPUVirtualAddress() + InstanceBytes : instances->GetGPUVirtualAddress());
                 build.DestAccelerationStructureData = top->GetGPUVirtualAddress();
                 build.ScratchAccelerationStructureData = topScratch->GetGPUVirtualAddress();
                 list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
@@ -4803,8 +5061,8 @@ namespace DxrScene
                     TimestampsPerPacket, buildResults.Get(), queryBase * sizeof(uint64_t));
             }
             Check(list->Close(), "could not close scene build");
-            if (atlasUpload || pageUpload || (placed && dirty) || dirtyBytes || newBottoms ||
-                !updatedBottoms.empty() || evicted || !textureUploads.empty())
+            if (atlasUpload || pageUpload || (placed && (dirty || buildMainChunked)) || dirtyBytes || newBottoms ||
+                !updatedBottoms.empty() || evicted || !textureUploads.empty() || chunksBuilt)
             {
                 ID3D12CommandList* lists[] = { list.Get() };
                 queue->ExecuteCommandLists(1, lists);

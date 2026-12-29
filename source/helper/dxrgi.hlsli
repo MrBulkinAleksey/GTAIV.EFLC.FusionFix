@@ -587,7 +587,7 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     giReservoirs[at] = asuint(t);
     giReservoirs[at+uint2(1,0)] = asuint(bary.x);
     giReservoirs[at+uint2(2,0)] = asuint(bary.y);
-    giReservoirs[at+uint2(3,0)] = DiffuseHitTag(q.CommittedInstanceID(),q.CommittedTriangleFrontFace(),needLocal);
+    giReservoirs[at+uint2(3,0)] = DiffuseHitTag(q.CommittedInstanceID() + q.CommittedGeometryIndex(), q.CommittedTriangleFrontFace(), needLocal);
     giReservoirs[at+uint2(0,1)] = q.CommittedPrimitiveIndex();
     [branch] if (needLocal)
     {
