@@ -4186,7 +4186,10 @@ namespace DxrScene
                         if (radiusSq < 0.65f * 0.65f ||
                             (staticDistSq > 70.f * 70.f && radiusSq < 1.4f * 1.4f) ||
                             (staticDistSq > 110.f * 110.f && radiusSq < 3.5f * 3.5f))
+                        {
+                            ++previousStaticPins;
                             continue;
+                        }
                     }
                 }
                 if (preserveSlots && slotNumber != placed) ++slotFills;
