@@ -4663,7 +4663,7 @@ namespace DxrScene
                 if (placed < staticChunkable.size())
                     staticChunkable[placed] = (i >= dynamic && bottom.rigidOpaque && bottom.staticGeom &&
                         desc.InstanceMask == 1u && desc.InstanceContributionToHitGroupIndex == 0u &&
-                        !fading && !page) ? 1u : 0u;
+                        desc.Flags == 0u && !fading && !page) ? 1u : 0u;
                 ++placed;
             }
             if (!reuseStatic) lastPlacedDynamic = placedDynamic;
@@ -4946,8 +4946,7 @@ namespace DxrScene
                             cd.InstanceID = s;
                             cd.InstanceMask = 1u;
                             cd.InstanceContributionToHitGroupIndex = 2u; // ChunkedInstance
-                            cd.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE |
-                                D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE;
+                            cd.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE;
                             cd.AccelerationStructure = cIt->second.blas->GetGPUVirtualAddress();
                             chunkedDescs.push_back(cd);
                         }
