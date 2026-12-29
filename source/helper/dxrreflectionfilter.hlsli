@@ -132,7 +132,22 @@ void FillReflection(uint3 id : SV_DispatchThreadID)
     [branch] if (RetryCheckerFill(id.x,id.y,stride,preserve,sparseNeighbour))
     {
         bool ignored;
-        FillFromLattice(id.xy,2,rough,request.y,true,normal,ignored);
+        if (FillFromLattice(id.xy,2,rough,request.y,true,normal,ignored)) return;
+    }
+    // Temporal fallback: if spatial lattice reconstruction finds no compatible neighbour
+    // (e.g. thin window frames on a building facade), reuse depth-matched prior frame
+    // instead of leaving a black hole that flickers across checkerboard phases.
+    if (flags & FlagHistoryValid)
+    {
+        const float4 prevGuide = previousReflectionGeometry[id.xy];
+        const float4 prevColor = previousReflectionColor[id.xy];
+        if (all(isfinite(prevGuide)) && all(isfinite(prevColor)) &&
+            prevGuide.z > 0.0 && abs(prevGuide.z - request.y) < max(0.12, 0.03 * request.y))
+        {
+            outputReflection[id.xy] = float4(prevColor.rgb, request.y);
+            reflectionGuide[id.xy] = float4(preserve ? normal : prevGuide.xy, prevGuide.w,
+                PackGuideRoughness(rough, false, false));
+        }
     }
 }
 

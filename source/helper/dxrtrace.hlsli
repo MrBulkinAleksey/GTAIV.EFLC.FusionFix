@@ -715,8 +715,9 @@ void FinishReflection(ReflectionJob job)
         }
         float emissionDistance;
         const float backgroundDistance = hitDist > 0.0 ? hitDist : ray.TMax;
+        const float emissionReach = rough > 0.30 ? min(backgroundDistance, 45.0) : backgroundDistance;
         uint spriteKind;
-        const float4 emission = SurfaceEmission(ray,backgroundDistance,emissionDistance,dynamicEmission,
+        const float4 emission = SurfaceEmission(ray,emissionReach,emissionDistance,dynamicEmission,
             EmitterCoverOwner(hit),ThinPaneMask,true,float4(0,0,0,-1),spriteKind);
         if ((passOptions.w & CaptureLensReport) && dynamicEmission >= FirstControlTag && dynamicEmission < FirstBandTag)
         {
@@ -769,7 +770,8 @@ void FinishReflection(ReflectionJob job)
         }
         float paneDistance = 0.0;
         bool useNativeSky = false;
-        if ((hitDist > 0.0 || paint) && showLayers)
+        const bool tracePanes = paint || (rough <= 0.25 && dist <= 25.0);
+        if ((hitDist > 0.0 || paint) && showLayers && tracePanes)
         {
             VehiclePane pane;
             float3 sourceTint;
@@ -820,6 +822,19 @@ void FinishReflection(ReflectionJob job)
                 movingHit = true;
             }
             else radiance *= through;
+        }
+        else if ((hitDist > 0.0 || paint) && showLayers)
+        {
+            [branch] if (openSky)
+            {
+                useNativeSky = CanOverlaySky(passOptions.w,openSky,emission.a,false);
+                if (!useNativeSky)
+                {
+                    float3 sky;
+                    radiance = (EnvironmentSky(ray.Direction,sky) ? sky : SkyRadiance(ray.Direction)) * emission.a;
+                }
+            }
+            sharp += max(0.0,foregroundEmission);
         }
         const float4 air = ReflectedLayerAir(ray,hitDist,emission.a,openSky);
         // Keep extinction on the foreground even for additive glows.

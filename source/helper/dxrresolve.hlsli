@@ -271,6 +271,8 @@ LightingCorrection GatherLighting(uint2 id, float3 relativePos, float3 n, float 
     [unroll]
     for (int i = 0; i < 9; ++i)
     {
+        // When NRD already denoises diffuse GI, a 5-tap cross avoids 4 corner fetches/weights.
+        if ((passOptions.w & DenoiseDiffuseGi) && (i & 1) == 0 && i != 4) continue;
         ResolveTap sampleData;
         if (i == 4) sampleData = owner;
         else

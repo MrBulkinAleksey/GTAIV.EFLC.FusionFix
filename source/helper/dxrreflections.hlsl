@@ -560,7 +560,9 @@ bool IsRoughSkipped(uint2 coord, float roughness)
 
 bool IsCheckerSkipped(uint2 coord, float roughness)
 {
-    if ((flags & FlagFastChecker) == 0u || IsAnchor(coord)) return false;
+    const bool allowChecker = ((flags & FlagFastChecker) != 0u) ||
+        (roughness >= 0.22 && ((flags & FlagHistoryValid) != 0u) && !(qualityFlags & DisableSparseSampling));
+    if (!allowChecker || IsAnchor(coord)) return false;
     if (!CheckerHole(coord.x,coord.y,frame)) return false;
     return roughness < fullRoughness;
 }

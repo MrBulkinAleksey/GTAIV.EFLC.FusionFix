@@ -104,13 +104,13 @@ void TraceSunShadows(uint3 id : SV_DispatchThreadID)
             if (blocked) CountEvent(67);
         }
         if (!blocked && sampleCosine > 0.0)
-            blocked = SunShadowSegment(sunHint, origin, direction, min(120.0, maxRayDistance), building);
+            blocked = SunShadowSegment(sunHint, origin, direction, min(55.0, maxRayDistance), building);
         if (blocked)
         {
             const float shadow = 0.40 * direct / (direct + RadiancePeak(ambientColor) * ambientScale + 0.05);
             result = BlockedSunLighting(asuint(shadow),building,result.shadowState);
         }
-        else if (sampleCosine > 0.0 && budgetPressure < 0.75)
+        else if (sampleCosine > 0.0 && distanceToEye < 20.0 && budgetPressure < 0.75)
         {
             RayDesc paneRay;
             paneRay.Origin = origin;

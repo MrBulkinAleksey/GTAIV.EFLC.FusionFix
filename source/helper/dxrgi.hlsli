@@ -473,8 +473,11 @@ bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
         inactiveTag = ReusedDiffuseTag;
         return false;
     }
+    const bool checkerInactive = (passOptions.w & NrdCheckerboard) && !NrdDiffuseActiveCell(cell.x, cell.y, frame);
     // Keep the queue camera-relative through sorting and the screen test.
-    ray = DiffuseRay(cell,RelativeLightingOrigin(relative,n,dist),n);
+    // Inactive NRD checkerboard cells only need receiver position/normal for direct shadows.
+    if (!checkerInactive)
+        ray = DiffuseRay(cell,RelativeLightingOrigin(relative,n,dist),n);
     if (!(qualityFlags & DisablePreparedReceivers))
     {
         PreparedReceiver receiver;
@@ -483,7 +486,7 @@ bool GatherDiffuseRay(uint2 cell, out RayDesc ray, out uint inactiveTag)
         receiver.direction = ray.Direction;
         preparedReceivers[ReceiverIndex(cell)] = receiver;
     }
-    if ((passOptions.w & NrdCheckerboard) && !NrdDiffuseActiveCell(cell.x, cell.y, frame))
+    if (checkerInactive)
     {
         inactiveTag = CheckerboardDiffuseTag;
         return false;
