@@ -3406,8 +3406,9 @@ namespace DxrScene
                 log("DXR scene upload per build: metadata %.1f KiB in %.1f spans, instances %.1f KiB, %.1f changed rows, %.1f unchanged rows copied",
                     double(metaBytes)/1024/buildCount, double(metaCopies)/buildCount, double(instanceBytes)/1024/buildCount,
                     double(metaChanged)/buildCount, double(metaBytes/sizeof(InstanceMeta)-metaChanged)/buildCount);
-            log("DXR subset reuse: %u prefix packets, %u TLAS builds avoided, main instances %u/%u, %u GPU offset tables reused",
-                prefixPackets, reusedStructures, worldCount ? worldCount : placedInstances, placedInstances, reusedIndices);
+            log("DXR subset reuse: %u prefix packets, %u TLAS builds avoided, main instances %u/%u (chunked %u, %zu chunks), %u GPU offset tables reused",
+                prefixPackets, reusedStructures, worldCount ? worldCount : placedInstances, placedInstances,
+                lastChunkedCount, staticChunks.size(), reusedIndices);
             log("DXR TLAS work: %u compact world updates avoided, %u GPU gathers avoided, %u shadow refits",
                 skippedWorld, skippedGathers, shadowUpdates);
             reusedIndices = reusedStructures = skippedWorld = skippedGathers = shadowUpdates = 0;
@@ -3826,6 +3827,7 @@ namespace DxrScene
             if (scanInstances)
             {
                 const size_t beforeEvict = bottoms.size();
+                bool staticEvicted = false;
                 for (auto it = bottoms.begin(); it != bottoms.end();)
                 {
                     auto& bottom = it->second;
@@ -3856,14 +3858,17 @@ namespace DxrScene
                         RetireResource(std::move(bottom.indexBuffer),0,MeshBuffer::Bind,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     }
                     if (bottom.staticGeom)
+                    {
+                        staticEvicted = true;
                         RetireResource(std::move(bottom.staticGeom),0,MeshBuffer::None,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    }
                     FreeWords(bottom.triangleOffset, bottom.Words());
                     ++evictions;
                     ForgetDetailAsset(it->first);
                     it = bottoms.erase(it);
                 }
                 evicted = bottoms.size() != beforeEvict;
-                if (evicted) ClearStaticChunks();
+                if (staticEvicted) ClearStaticChunks();
             }
             evicted |= TrimDetail();
             QueryPerformanceCounter(&stages.residency);
