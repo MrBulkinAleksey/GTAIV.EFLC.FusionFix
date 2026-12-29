@@ -3720,9 +3720,47 @@ namespace DxrScene
                     { return shared->Instances[i].Id == id; }) != InstanceIndex::Missing;
             };
             // Every pointer retained by the plan must survive the eviction loop.
+            // Throttle dynamic BLAS refits for distant peds/vehicles (already posed at least once):
+            // full rate within 25 m, half rate 25..55 m, quarter rate beyond 55 m.
+            std::unordered_map<uint64_t, float> dynamicMinDistSq;
+            if (!poses.jobs.empty() && !(disabled & Protocol::PerfDisable::PoseCopies))
+            {
+                const float ex = shared->Frame.EyePosition[0];
+                const float ey = shared->Frame.EyePosition[1];
+                const float ez = shared->Frame.EyePosition[2];
+                dynamicMinDistSq.reserve(shared->DynamicCount);
+                for (uint32_t i = 0; i < shared->DynamicCount; ++i)
+                {
+                    const auto& inst = shared->Instances[i];
+                    const float dx = inst.Transform[0][3] - ex;
+                    const float dy = inst.Transform[1][3] - ey;
+                    const float dz = inst.Transform[2][3] - ez;
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    auto [it, inserted] = dynamicMinDistSq.emplace(inst.Id, d2);
+                    if (!inserted && d2 < it->second) it->second = d2;
+                }
+            }
             const float poseTolerance = (disabled & Protocol::PerfDisable::PoseCopies) ? 0.f : 0.002f;
             poses.Prepare(options.weightedPoses,
-                [&](uint64_t id) { return !scanInstances || inUse(id); },
+                [&](uint64_t id)
+                {
+                    if (scanInstances && !inUse(id)) return false;
+                    if (!dynamicMinDistSq.empty())
+                    {
+                        if (auto bIt = bottoms.find(id); bIt != bottoms.end() && !bIt->second.pose.empty())
+                        {
+                            if (auto dIt = dynamicMinDistSq.find(id); dIt != dynamicMinDistSq.end())
+                            {
+                                const float d2 = dIt->second;
+                                if (d2 > 55.f * 55.f)
+                                    return ((buildTick + static_cast<uint32_t>(id)) & 3u) == 0u;
+                                if (d2 > 25.f * 25.f)
+                                    return ((buildTick + static_cast<uint32_t>(id)) & 1u) == 0u;
+                            }
+                        }
+                    }
+                    return true;
+                },
                 !(disabled & Protocol::PerfDisable::PoseCopies),
                 poseTolerance);
             const auto totalDynUploadBytes = poses.uploadBytes;

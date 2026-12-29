@@ -55,10 +55,14 @@ float4 SamplePane(WindowEmitter pane, float3 origin, float3 n, uint seed, bool s
     // intersect an opaque triangle before its own endpoint.
     uint hint = 0u;
     float4 sum = 0.0;
+    // With temporal accumulation or NRD active, two alternating stratified samples
+    // cover all four quadrants across two frames at half the ray cost.
+    const bool twoTap = split || ((flags & FlagLightingHistory) != 0u);
+    const uint phase = twoTap && !split ? (frame & 1u) : 0u;
     [loop]
-    for (uint k = 0; k < (split ? 2u : 4u); ++k)
+    for (uint k = 0; k < (twoTap ? 2u : 4u); ++k)
     {
-        const float2 q = PaneSample(k,split,0.8,seed);
+        const float2 q = PaneSample(twoTap && !split ? (k * 2u + phase) : k, split, 0.8, seed);
         const float3 delta = pane.center - origin + float3(pane.axis*q.x,pane.halfHeight*q.y);
         const float dist = length(delta);
         if (dist <= 0.15 || dist >= 8.0) continue;
@@ -76,7 +80,7 @@ float4 SamplePane(WindowEmitter pane, float3 origin, float3 n, uint seed, bool s
         const float weight = cosine * area / (3.141593*dist*dist + area*0.25);
         sum.rgb += texel.rgb * texel.a * weight * (1.0 - smoothstep(5.0,8.0,dist));
     }
-    return sum * (split ? 0.5 : 0.25);
+    return sum * (twoTap ? 0.5 : 0.25);
 }
 
 // A native fill is optional. Estimate direct irradiance from the visible
@@ -144,15 +148,17 @@ float WindowOcclusion(LocalLight lamp, float3 origin, float3 n, uint seed, bool 
     const float halfHeight = min(lamp.pad.x, 0.18);
     uint hint = 0u;
     float blocked = 0.0;
+    const bool twoTap = split || ((flags & FlagLightingHistory) != 0u);
+    const uint phase = twoTap && !split ? (frame & 1u) : 0u;
     [loop]
-    for (uint i = 0; i < (split ? 2u : 4u); ++i)
+    for (uint i = 0; i < (twoTap ? 2u : 4u); ++i)
     {
-        const float2 uv = PaneSample(i,split,1.0,seed);
+        const float2 uv = PaneSample(twoTap && !split ? (i * 2u + phase) : i, split, 1.0, seed);
         const float3 target = lamp.direction + float3(halfAxis * uv.x, halfHeight * uv.y);
         const float3 delta = target - origin;
         const float dist = length(delta);
         if (dist <= 0.2 || dot(n, delta) <= 0.0) continue;
-        if (LocalShadowSegment(hint, origin, delta / dist, dist - 0.12)) blocked += split ? 0.5 : 0.25;
+        if (LocalShadowSegment(hint, origin, delta / dist, dist - 0.12)) blocked += twoTap ? 0.5 : 0.25;
     }
     return blocked;
 }

@@ -69,7 +69,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         bool visible = false;
         [branch] if (nl > 0.0 || backlit)
             visible = !SecondaryShadow(backlit ? worldPos-normal*0.04 : sunOrigin, sunDirection,
-                min(maxRayDistance,120.0),0u,probePass,backlit ? 0.04 : sunMinT);
+                min(maxRayDistance, (reflection || storefront) ? 120.0 : 48.0), 0u, probePass, backlit ? 0.04 : sunMinT);
         if (visible && !backlit)
         {
             float3 sunLight = sunColor * sunIntensity * TerminatorWeight(hit,sunDirection);
@@ -78,27 +78,35 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
                 sunLight *= LightTransmission(sunOrigin,sunDirection,shadowMin,min(8.0,maxRayDistance),
                     LightingDetailWeight(hit.t,InteriorSunTintLimit));
 #endif
-            // The game adds the sun after the shadow test, outside the
-            // generic local-light rolloff and metallic diffuse attenuation.
-            float glint = MicroGlint(worldPos,normal,viewDir,sunDirection,hit.family,hit.flakes);
-            float baseEnergy = CoatTransmission(hit,normal,viewDir,sunDirection);
-            float3 coat = ClearcoatLobe(hit,viewDir,sunDirection);
-            if (nativePaint)
+            if (!reflection && !storefront)
             {
-                float3 base = albedo*saturate(nl*paintCurve.x+paintCurve.y) +
-                    PaintSunHighlight(normal,viewDir,hitRoughness,hit.specular) + glint;
-                float3 pSun = sunLight * (base*baseEnergy + coat);
-                separateLight += pSun;
+                // Diffuse GI secondary bounces only need diffuse irradiance; skip specular lobes and microglint.
+                diffuse += albedo * sunLight * max(nl, 0.0);
             }
             else
             {
-                float cosine = nativeWorld ? saturate(nl*paintCurve.x+paintCurve.y) : max(nl,0.0);
-                float3 sDiff = albedo * sunLight * (cosine*baseEnergy);
-                if (hit.family & 1u)
-                    sDiff += SkinSubsurface(normal, viewDir, sunDirection, sunLight, albedo);
-                float3 sSpec = sunLight * (baseEnergy*(GgxHighlight(normal,viewDir,sunDirection,f0,hitRoughness) + glint) + coat);
-                diffuse += sDiff;
-                highlight += sSpec;
+                // The game adds the sun after the shadow test, outside the
+                // generic local-light rolloff and metallic diffuse attenuation.
+                float glint = MicroGlint(worldPos,normal,viewDir,sunDirection,hit.family,hit.flakes);
+                float baseEnergy = CoatTransmission(hit,normal,viewDir,sunDirection);
+                float3 coat = ClearcoatLobe(hit,viewDir,sunDirection);
+                if (nativePaint)
+                {
+                    float3 base = albedo*saturate(nl*paintCurve.x+paintCurve.y) +
+                        PaintSunHighlight(normal,viewDir,hitRoughness,hit.specular) + glint;
+                    float3 pSun = sunLight * (base*baseEnergy + coat);
+                    separateLight += pSun;
+                }
+                else
+                {
+                    float cosine = nativeWorld ? saturate(nl*paintCurve.x+paintCurve.y) : max(nl,0.0);
+                    float3 sDiff = albedo * sunLight * (cosine*baseEnergy);
+                    if (hit.family & 1u)
+                        sDiff += SkinSubsurface(normal, viewDir, sunDirection, sunLight, albedo);
+                    float3 sSpec = sunLight * (baseEnergy*(GgxHighlight(normal,viewDir,sunDirection,f0,hitRoughness) + glint) + coat);
+                    diffuse += sDiff;
+                    highlight += sSpec;
+                }
             }
         }
         else if (visible)
@@ -224,8 +232,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
 #ifndef DXR_COMPACT_TRACE
     // The reservoir sample follows the four exact ranks. Keep its original
     // roughness, reach and estimator weight, sharing the material and shadow code.
+    // Diffuse GI bounces already trace emission directly in ShadeLighting.
+    const bool diffuseOnly = !reflection && !storefront;
     float3 emitter = 0.0;
-    if ((flags & FlagEmissive) && (flags & FlagHasEmissive))
+    if (!diffuseOnly && (flags & FlagEmissive) && (flags & FlagHasEmissive))
     {
         float unused;
         emitter = albedo * SampleEmitter(worldPos+lift,normal,0.0,state,unused,false);
@@ -245,7 +255,10 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         const float3 toLight = light.position - worldPos;
         const float dist = length(toLight);
         float3 rad = light.color * (sampled ? SampledLampScale(reservoirTotal,RadiancePeak(light.color)) : bestAtten[slot]);
-        if ((rank == 0u && hit.t < 50.0) || (sampled && hit.t < 35.0) || (rank == 1u && secondShadow > 0.0))
+        const bool traceShadow = diffuseOnly
+            ? (rank == 0u && hit.t < 20.0)
+            : ((rank == 0u && hit.t < 50.0) || (sampled && hit.t < 35.0) || (rank == 1u && secondShadow > 0.0));
+        if (traceShadow)
         {
             float3 shadowOrigin = worldPos + lift;
             float3 toSample = sampled ? toLight-lift : light.position-shadowOrigin;
@@ -257,11 +270,17 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
                 if (rank != 1u || secondShadow >= 1.0) continue;
                 rad *= 1.0 - secondShadow;
             }
-            if (rank == 0u && hit.t < LampTintLimit && sampleDist > 0.4 && hitRoughness < 0.35 && budgetPressure < 0.5)
+            if (!diffuseOnly && rank == 0u && hit.t < LampTintLimit && sampleDist > 0.4 && hitRoughness < 0.35 && budgetPressure < 0.5)
                 rad *= LightTransmission(shadowOrigin,shadowDir,shadowMin,limit,LightingDetailWeight(hit.t,LampTintLimit));
         }
-        float roughness = sampled ? hitRoughness : saturate(hitRoughness + LampRadius(light) / max(2.0 * dist, 0.5));
-        ShadeLocalMaterial(hit,worldPos,viewDir,toLight/max(dist,1e-4),rad,f0,roughness,diffuse,highlight);
+        const float3 lDir = toLight / max(dist, 1e-4);
+        if (diffuseOnly)
+            diffuse += albedo * rad * TerminatorWeight(hit, lDir);
+        else
+        {
+            float roughness = sampled ? hitRoughness : saturate(hitRoughness + LampRadius(light) / max(2.0 * dist, 0.5));
+            ShadeLocalMaterial(hit,worldPos,viewDir,lDir,rad,f0,roughness,diffuse,highlight);
+        }
     }
     diffuse += emitter;
 #endif
@@ -271,6 +290,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         uint areaSeed = Hash(asuint(worldPos.x) ^ Hash(asuint(worldPos.y)) ^ asuint(worldPos.z) ^ frame);
         diffuse += albedo * EditedLight(worldPos+lift,normal,areaSeed,shadowMin);
     }
+
+    if (!reflection && !storefront)
+        return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic), 0.0);
 
     // Hue-preserving specular rolloff (FEAR 6ed9d59 / 0605663)
     float specScale = 0.15 / (1.0 + RadiancePeak(highlight) * 0.18);

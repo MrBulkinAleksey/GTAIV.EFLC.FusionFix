@@ -1053,7 +1053,9 @@ namespace DxrReflections
                 auto surfaceOptions = surfaceLighting ? SurfaceFrameOptions(cb.flags, frame->Fx.Areas,
                     cb.sunIntensity, plannedShadows, cb.flashWords, lastSurface && (cb.flags & F::HistoryValid)) : 0u;
                 const bool shadeSurface = (surfaceOptions & HasSurfaceDispatch) != 0u;
-                const bool nrdCheckerboard = (cb.flags & F::FastChecker) != 0u;
+                // NRD REBLUR natively reconstructs checkerboard diffuse inputs; keep it active
+                // regardless of the reflection FastChecker menu setting unless sparse sampling is disabled.
+                const bool nrdCheckerboard = !(cb.qualityFlags & DisableSparseSampling);
                 const bool denoiseSun = (plannedShadows & SunShadowPass) != 0u;
                 const bool denoiseGi = nrdDiffuse.Prepare(diffuseGi && shadeSurface && (frame->Flags & F::NrdDiffuse),
                     nrdCheckerboard,denoiseSun,device,slot,*frame,width,height,texWidth,texHeight,

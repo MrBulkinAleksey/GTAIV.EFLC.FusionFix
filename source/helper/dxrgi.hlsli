@@ -563,7 +563,7 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         StoreScreenDiffuse(at,screen);
         return;
     }
-    const bool distantDiffuse = dot(ray.Origin,ray.Origin) > (35.0 * 35.0);
+    const bool distantDiffuse = dot(ray.Origin,ray.Origin) > (12.0 * 12.0);
     ray.Origin += EyePosition();
     const uint diffuseFlags = (distantDiffuse && !(passOptions.w & HasLodTransitions)) ?
         RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;

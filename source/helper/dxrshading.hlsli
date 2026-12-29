@@ -277,10 +277,12 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     if (onScreen && confidence >= 1.0)
     {
         // Cache approximate irradiance on static surfaces. Restore local texture detail at lookup.
+        // Key by cacheEpoch rather than per-cell movingKeys so passing traffic does not orphan
+        // every static surface in a 24 m cell; short per-entry lifetimes handle local light changes.
         if (!storefront && !hit.dynamic && screenCacheWeight > 0.0)
         {
             const int3 cell = int3(round(gridPos));
-            StoreRadiance(RadianceKey(cell, surfaceSlot ^ LightingStamp(hitPos), hit.worldNormal, hit.frontFace), screenLight / CacheAlbedo(hit.albedo));
+            StoreRadiance(RadianceKey(cell, surfaceSlot ^ cacheEpoch, hit.worldNormal, hit.frontFace), screenLight / CacheAlbedo(hit.albedo));
         }
         return screenLight;
     }
@@ -289,13 +291,14 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     // uncovered fraction can borrow cached illumination. Never publish a blend.
     float3 cachedLight = onScreen ? screenLight : 0.0;
     float cacheBlend = onScreen ? confidence : 0.0;
-    // All off-screen caches use the same local light state at this hit.
+    // All off-screen caches use the same epoch-keyed static stamp so traffic movement
+    // does not orphan the hash table every frame.
     const bool screenCache = !hit.customPbr && !hit.dynamic && screenCacheWeight > 0.0;
     const bool distantCache = !onScreen && !hit.dynamic && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
         hit.t > (storefront ? 35.0 : 20.0) && hit.roughness > 0.3;
     bool inGrid = false;
-    uint lightingStamp = 0u;
-    if (screenCache || distantCache) lightingStamp = LightingStamp(hitPos,inGrid);
+    uint lightingStamp = cacheEpoch;
+    if (distantCache) LightingStamp(hitPos, inGrid);
     if (screenCache)
     {
         // Tetrahedral interpolation is continuous across cell faces with
@@ -316,7 +319,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
             if (weights[i] == 0.0) continue;
             float3 cached;
             uint age;
-            const uint lifetime = road ? 12u : 45u;
+            const uint lifetime = road ? 8u : 45u;
             if (ReadRadiance(Hash(keys[i]), cached, lifetime, age))
             {
                 const float trust = ScreenCacheTrust(age,lifetime,hit.roughness);

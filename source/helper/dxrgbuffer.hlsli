@@ -266,7 +266,7 @@ uint ConfirmReceiver(uint request, float3 relative, float3 host, float distanceT
     ray.TMax = distanceToEye + radius;
     SurfaceHit surface;
     float3x4 transform;
-    const uint queryFlags = (request == LightSurface && distanceToEye > 35.0 &&
+    const uint queryFlags = (request == LightSurface && distanceToEye > 12.0 &&
         !(passOptions.w & HasLodTransitions)) ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
     if (!IntersectMaterial(ray,queryFlags,false,false,surface,transform,CameraMask)) return 0u;
     uint address = surface.instanceId * MetaStride;
@@ -332,6 +332,16 @@ uint ResolveVisibility(uint2 p, uint2 nominal, bool inside, bool sharedMask, boo
     const bool pending = share && !anchor && request == LightSurface;
     uint result = 0u;
     material = 0u;
+    // Mid/far lighting-only receivers already have a valid G-buffer depth and normal;
+    // avoid tracing a primary TLAS camera ray when no reflection or close-range emission check is needed.
+    const bool skipCameraRay = request == LightSurface && !debugView && (flags & FlagHasDiffuse) && distanceToEye > 12.0;
+    if (skipCameraRay)
+    {
+        uint2 oct = uint2(round(saturate(PackOctNormal(host)*0.5+0.5)*2047.0));
+        result = LightSurface | (oct.y << 11u) | oct.x;
+        if (capture) material = uint2(0u, PackReceiverFinish(0u, 0.45, 0.0, 0.04));
+        request = 0u;
+    }
 
     // One traversal and material decoder for both phases. Every lane runs
     // the same iteration count. Only rejected borrowers trace in phase two.
@@ -341,12 +351,12 @@ uint ResolveVisibility(uint2 p, uint2 nominal, bool inside, bool sharedMask, boo
         if (phase == 1u)
         {
             GroupMemoryBarrierWithGroupSync();
-            if (pending)
+            if (pending && request != 0u)
             {
                 result = PatchReceiver(p,patchIndex,relative,host,distanceToEye);
                 if (capture && result) material = patchFinish[patchIndex];
             }
-            trace = pending && !result;
+            trace = pending && request != 0u && !result;
         }
         bool planar = false;
         [branch] if (trace)
