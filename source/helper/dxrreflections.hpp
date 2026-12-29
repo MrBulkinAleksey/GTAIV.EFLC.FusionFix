@@ -499,7 +499,7 @@ namespace DxrReflections
                         if (wantsSurface)
                         {
                             const bool shadowsReady = PrepareShadows(cb.flags, frame->SunIntensity, localWork.dispatch, log);
-                            surfacePipeline = PrepareSurfaceLighting(cb.flags, log);
+                            surfacePipeline = PrepareSurfaceLighting(cb.flags, (frame->Flags & F::NrdDiffuse) != 0, log);
                             if (!shadowsReady) surfacePipeline = nullptr;
                         }
                         lighting = resolveReady && (!wantsSurface || surfacePipeline);
@@ -2142,7 +2142,7 @@ namespace DxrReflections
             }
         }
 
-        ID3D12PipelineState* PrepareSurfaceLighting(uint32_t& flags, LogFunction log)
+        ID3D12PipelineState* PrepareSurfaceLighting(uint32_t& flags, bool wantNrd, LogFunction log)
         {
             constexpr auto gi = Protocol::ReflectionFlags::DiffuseGI;
             if ((flags & gi) && !giPipelineFailed) PrepareGiHistory(log);
@@ -2153,10 +2153,10 @@ namespace DxrReflections
                 {
                     // Queue both on the first poll. Only a failure switches to NoBounceLighting.
                     const bool hits = Pipeline(psoDiffuseHits, log, "TraceDiffuseHits", DxrTraceDiffuseHitsShader);
-                    if (flags & Protocol::ReflectionFlags::NrdDiffuse)
+                    if (wantNrd)
                     {
                         const bool nrdShade = Pipeline(psoNrdShade, log, "NrdShadeLighting", DxrNrdShadeLightingShader);
-                        if (hits && nrdShade) return psoNrdShade.Get();
+                        return hits && nrdShade ? psoNrdShade.Get() : nullptr;
                     }
                     const bool shade = Pipeline(psoShadeLighting, log, "ShadeLighting", DxrShadeLightingShader);
                     return hits && shade ? psoShadeLighting.Get() : nullptr;
