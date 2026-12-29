@@ -4117,7 +4117,11 @@ namespace DxrScene
                                     return ax != bx ? ax < bx : ay < by;
                                 });
                             for (uint32_t k = dynamic; k < total; ++k)
-                                slotPositions[slotOrder[k]] = k;
+                            {
+                                const auto& item = sceneInput[slotOrder[k]];
+                                slotKeys[k] = SlotKey{ item.Id, item.Owner, SlotLocation(item) };
+                                slotPositions[k] = SlotPosition(item);
+                            }
                         }
                         staticPacket.assign(fixed,fixed+(total-dynamic));
                     }
