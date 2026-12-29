@@ -4156,7 +4156,8 @@ namespace DxrScene
                 const auto role = detail.active ? detail.roles[i] : 0;
                 const bool page = role==1 || role==2;
                 auto& bottom = *mesh;
-                // Cull tiny distant static non-emissive/non-glass props from the TLAS to keep BVH shallow.
+                // Cull tiny/medium distant static non-emissive/non-glass props from the TLAS to keep BVH shallow.
+                float staticDistSq = 0.f;
                 if (i >= dynamic && !bottom.dynamic && !bottom.storefront && !bottom.emissive &&
                     !(instance.Flags & (Protocol::InstanceFlags::ThinTransmissive | Protocol::InstanceFlags::Emissive |
                         Protocol::InstanceFlags::EmissiveOnly | Protocol::InstanceFlags::ThinGlass | Protocol::InstanceFlags::Layer)) &&
@@ -4175,14 +4176,16 @@ namespace DxrScene
                     const float wx = tm[0][0] * lx + tm[0][1] * ly + tm[0][2] * lz + tm[0][3] - ex;
                     const float wy = tm[1][0] * lx + tm[1][1] * ly + tm[1][2] * lz + tm[1][3] - ey;
                     const float wz = tm[2][0] * lx + tm[2][1] * ly + tm[2][2] * lz + tm[2][3] - ez;
-                    const float distSq = wx * wx + wy * wy + wz * wz;
-                    if (distSq > 35.f * 35.f)
+                    staticDistSq = wx * wx + wy * wy + wz * wz;
+                    if (staticDistSq > 35.f * 35.f)
                     {
                         const float sx = tm[0][0] * tm[0][0] + tm[1][0] * tm[1][0] + tm[2][0] * tm[2][0];
                         const float sy = tm[0][1] * tm[0][1] + tm[1][1] * tm[1][1] + tm[2][1] * tm[2][1];
                         const float sz = tm[0][2] * tm[0][2] + tm[1][2] * tm[1][2] + tm[2][2] * tm[2][2];
                         const float radiusSq = hx * hx * sx + hy * hy * sy + hz * hz * sz;
-                        if (radiusSq < 0.65f * 0.65f || (distSq > 70.f * 70.f && radiusSq < 1.4f * 1.4f))
+                        if (radiusSq < 0.65f * 0.65f ||
+                            (staticDistSq > 70.f * 70.f && radiusSq < 1.4f * 1.4f) ||
+                            (staticDistSq > 110.f * 110.f && radiusSq < 3.5f * 3.5f))
                             continue;
                     }
                 }
@@ -4276,6 +4279,8 @@ namespace DxrScene
                 if (fading) lodTransitions[i < dynamic] = true;
                 if ((desc.InstanceMask & ThinPaneMask) || fading)
                     desc.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
+                else if (i >= dynamic && bottom.cutout && staticDistSq > 45.f * 45.f)
+                    desc.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE;
 #ifdef FF_DXR_OMM
                 const auto omm=bottom.opacitySlot;
                 if (omm && (instance.DiffuseTextureSlot!=omm || coverage[omm-1].version!=bottom.opacityVersion ||

@@ -79,6 +79,7 @@ $shaders = @(
     @("cs_6_5", "ShadeLighting",       "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=7",                          "DxrNoBounceLightingShader",   "dxr_NoBounceLighting.h",    "dxrreflections.hlsl"),
     @("cs_6_5", "TraceDiffuseHits",    "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=7",                          "DxrTraceDiffuseHitsShader",   "dxr_TraceDiffuseHits.h",    "dxrreflections.hlsl"),
     @("cs_6_5", "ShadeLighting",       "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=7 -D DEFERRED_DIFFUSE=1",    "DxrShadeLightingShader",      "dxr_ShadeLighting.h",       "dxrreflections.hlsl"),
+    @("cs_6_5", "ShadeLighting",       "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=7 -D DEFERRED_DIFFUSE=1 -D DXR_NRD_DIFFUSE=1", "DxrNrdShadeLightingShader", "dxr_NrdShadeLighting.h", "dxrreflections.hlsl"),
     @("cs_6_5", "ResolveLighting",     "-O3 -enable-16bit-types -D DXR_STAGE_LEVEL=8",                          "DxrResolveLightingShader",    "dxr_ResolveLighting.h",     "dxrreflections.hlsl")
 )
 

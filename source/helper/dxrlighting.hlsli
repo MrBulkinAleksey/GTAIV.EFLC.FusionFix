@@ -334,7 +334,9 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
                 indirect = bounce * (gain * residual);
                 // The glossy path subtracts light already present at the hit.
                 // Keep the original incident colour for that comparison.
+#ifndef DXR_NRD_DIFFUSE
                 if (!screenHit) glossy = GlossyTransfer(hit,at,ray.Direction,hitFacing,bounce)*attenuation;
+#endif
             }
 #endif
         }
@@ -355,8 +357,18 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
                 directEmission = radiance.area - radiance.nativeFill;
                 if (!skippedDiffuse)
                 {
-                    float t, diffuseWeight;
+                    float t;
                     const float4 emission = TraceLightingEmission(ray,solid ? hit.t : ray.TMax,t,false);
+#ifdef DXR_NRD_DIFFUSE
+                    float3 guided = 0.0;
+                    if (t >= 0.0)
+                    {
+                        indirect *= emission.a;
+                        guided = emission.rgb;
+                    }
+                    indirect += max(max(guided, radiance.area) - radiance.area, 0.0);
+#else
+                    float diffuseWeight;
                     const bool needWeight = t >= 0.0;
                     float3 guided = SampleSign(pixel, origin, n, ray.Direction, state, diffuseWeight, needWeight);
                     if (t >= 0.0)
@@ -367,6 +379,7 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
                     }
                     const float3 direct = radiance.area + WindowLight(origin, n, state, shop.covered);
                     indirect += max(max(guided, direct) - radiance.area, 0.0);
+#endif
                 }
             }
             else
@@ -389,16 +402,18 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
                 directEmission = max(guided, direct) - radiance.nativeFill;
             }
         }
-#ifdef DEFERRED_DIFFUSE
+#if defined(DEFERRED_DIFFUSE) && !defined(DXR_NRD_DIFFUSE)
         resample = StoresGiReservoirs(giMode) && solid && !screenHit;
 #endif
     }
     const LightingProjection prior = ProjectLighting(pixel,relativePos,n,resample);
-#ifdef DEFERRED_DIFFUSE
+#if defined(DEFERRED_DIFFUSE) && !defined(DXR_NRD_DIFFUSE)
     // Only the diffuse bounce participates. Emissive sampling and native
     // storefront corrections stay current even when the bounce is reused.
     if (resample)
         indirect = ResampleGi(id.xy,prior,origin,n,ray,hit,indirect,state,bounceDistance);
+#endif
+#ifdef DEFERRED_DIFFUSE
     [branch] if (passOptions.w & DenoiseDiffuseGi)
     {
         if (!all(isfinite(indirect)) || !isfinite(bounceDistance)) return false;

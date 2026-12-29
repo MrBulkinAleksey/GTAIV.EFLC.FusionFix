@@ -50,6 +50,7 @@
 #include "dxr_NoBounceLighting.h"
 #include "dxr_TraceDiffuseHits.h"
 #include "dxr_ShadeLighting.h"
+#include "dxr_NrdShadeLighting.h"
 #include "dxr_ResolveLighting.h"
 
 namespace DxrReflections
@@ -252,6 +253,7 @@ namespace DxrReflections
             psoNoBounce.Reset();
             psoDiffuseHits.Reset();
             psoShadeLighting.Reset();
+            psoNrdShade.Reset();
             giPipelineFailed = false;
             psoProbes.Reset();
             psoFog.Reset();
@@ -1070,6 +1072,7 @@ namespace DxrReflections
                     // REBLUR handles diffuse GI spatiotemporal accumulation; skip ReSTIR GI
                     // reservoir resampling, validation rays and history buffer swaps.
                     cb.giMode = RasterGiHitsOnly;
+                    if (psoNrdShade) surfacePipeline = psoNrdShade.Get();
                 }
                 const auto shadowPasses = shadeSurface ? plannedShadows : 0u;
                 if (shadowPasses && !(disabled & Protocol::PerfDisable::Blockers) && !blockers && !blockersFailed)
@@ -1782,7 +1785,7 @@ namespace DxrReflections
         bool lastFeedback = false;
         ComPtr<ID3D12PipelineState> psoTrace, psoFill, psoTemporal, psoFilter, psoGlass, psoResolve;
         ComPtr<ID3D12PipelineState> psoSunShadows, psoLocalShadows;
-        ComPtr<ID3D12PipelineState> psoDiffuseHits, psoShadeLighting, psoNoBounce;
+        ComPtr<ID3D12PipelineState> psoDiffuseHits, psoShadeLighting, psoNrdShade, psoNoBounce;
         ComPtr<ID3D12PipelineState> psoSorted;
         bool gridFailed = false;
         UINT lastPaths = ~0u;
@@ -2150,6 +2153,11 @@ namespace DxrReflections
                 {
                     // Queue both on the first poll. Only a failure switches to NoBounceLighting.
                     const bool hits = Pipeline(psoDiffuseHits, log, "TraceDiffuseHits", DxrTraceDiffuseHitsShader);
+                    if (flags & Protocol::ReflectionFlags::NrdDiffuse)
+                    {
+                        const bool nrdShade = Pipeline(psoNrdShade, log, "NrdShadeLighting", DxrNrdShadeLightingShader);
+                        if (hits && nrdShade) return psoNrdShade.Get();
+                    }
                     const bool shade = Pipeline(psoShadeLighting, log, "ShadeLighting", DxrShadeLightingShader);
                     return hits && shade ? psoShadeLighting.Get() : nullptr;
                 }

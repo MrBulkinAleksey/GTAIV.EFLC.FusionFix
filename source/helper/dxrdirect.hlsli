@@ -73,6 +73,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         if (visible && !backlit)
         {
             float3 sunLight = sunColor * sunIntensity * TerminatorWeight(hit,sunDirection);
+#if defined(DXR_NRD_DIFFUSE)
+            diffuse += albedo * sunLight * max(nl, 0.0);
+#else
 #ifndef DXR_COMPACT_TRACE
             if (!(qualityFlags & DisableVehicleTransmission) && hit.vehicleOwner && !nativePaint && reflection && hit.t < InteriorSunTintLimit)
                 sunLight *= LightTransmission(sunOrigin,sunDirection,shadowMin,min(8.0,maxRayDistance),
@@ -108,6 +111,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
                     highlight += sSpec;
                 }
             }
+#endif
         }
         else if (visible)
         {
@@ -235,11 +239,13 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     // Diffuse GI bounces already trace emission directly in ShadeLighting.
     const bool diffuseOnly = !reflection && !storefront;
     float3 emitter = 0.0;
+#ifndef DXR_NRD_DIFFUSE
     if (!diffuseOnly && (flags & FlagEmissive) && (flags & FlagHasEmissive))
     {
         float unused;
         emitter = albedo * SampleEmitter(worldPos+lift,normal,0.0,state,unused,false);
     }
+#endif
     const bool tail = chosen != 0xffffffffu;
     float secondShadow = 0.0;
     [branch] if (options.facadeWeight > 0.0)
@@ -270,10 +276,15 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
                 if (rank != 1u || secondShadow >= 1.0) continue;
                 rad *= 1.0 - secondShadow;
             }
+#ifndef DXR_NRD_DIFFUSE
             if (!diffuseOnly && rank == 0u && hit.t < LampTintLimit && sampleDist > 0.4 && hitRoughness < 0.35 && budgetPressure < 0.5)
                 rad *= LightTransmission(shadowOrigin,shadowDir,shadowMin,limit,LightingDetailWeight(hit.t,LampTintLimit));
+#endif
         }
         const float3 lDir = toLight / max(dist, 1e-4);
+#ifdef DXR_NRD_DIFFUSE
+        diffuse += albedo * rad * TerminatorWeight(hit, lDir);
+#else
         if (diffuseOnly)
             diffuse += albedo * rad * TerminatorWeight(hit, lDir);
         else
@@ -281,6 +292,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
             float roughness = sampled ? hitRoughness : saturate(hitRoughness + LampRadius(light) / max(2.0 * dist, 0.5));
             ShadeLocalMaterial(hit,worldPos,viewDir,lDir,rad,f0,roughness,diffuse,highlight);
         }
+#endif
     }
     diffuse += emitter;
 #endif
@@ -291,6 +303,9 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         diffuse += albedo * EditedLight(worldPos+lift,normal,areaSeed,shadowMin);
     }
 
+#ifdef DXR_NRD_DIFFUSE
+    return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic), 0.0);
+#else
     if (!reflection && !storefront)
         return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic), 0.0);
 
@@ -299,4 +314,5 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
     highlight *= specScale;
     const float3 ibl = SurfaceSkySpecular(normal,viewDir,hitRoughness,f0);
     return max(diffuse * (1.0 - f0) * (1.0 - hit.metallic) + highlight + ibl + separateLight, 0.0);
+#endif
 }

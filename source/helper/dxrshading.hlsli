@@ -380,8 +380,25 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         const uint key = RadianceKey(int3(round(hitPos * 2.0)), hit.slot ^ rebuiltStamp, hit.worldNormal, hit.frontFace);
         float3 cached;
         uint age;
-        if (ReadRadiance(key, cached, hit.t > 60.0 ? 6u : 3u, age))
+        if (ReadRadiance(key, cached, hit.t > 30.0 ? 12u : 8u, age))
             return lerp(RestoreCachedLight(cached,hit.albedo,world),cachedLight,cacheBlend);
+        // Amortized World-Space Radiance Cache population: for diffuse GI and rough
+        // distant reflections, only 1 in 4 cache misses per cell refreshes RebuiltLight
+        // and populates the cache; the other 3 use a fast probe/ambient/sun proxy.
+        const bool amortize = ((!reflection && !storefront) || (reflection && hit.roughness >= 0.35 && hit.t > 18.0)) &&
+            !(qualityFlags & DisableSparseSampling);
+        if (amortize && (((Hash(key) + frame) & 3u) != 0u))
+        {
+            const float hemiDown = saturate(-hit.worldNormal.z * 0.5 + 0.5);
+            float3 proxy = hit.albedo * ambientColor * lerp(1.0, 0.85, hemiDown) * ambientScale * (1.0 - hit.ambientLoss);
+            if (probeHistory && !(qualityFlags & DisableProbeReturn) && hit.t < 36.0)
+                proxy += ProbeBounceWeight * (1.0 - hit.metallic) * saturate(hit.albedo) * CachedBounce(hitPos, hit.worldNormal);
+            if (sunIntensity > 0.0)
+                proxy += hit.albedo * sunColor * (sunIntensity * max(dot(hit.worldNormal, sunDirection), 0.0) * 0.5);
+            proxy *= (1.0 - hit.metallic);
+            if (world) proxy = min(proxy, ScreenRadianceLimit);
+            return lerp(max(proxy, 0.0), cachedLight, cacheBlend);
+        }
         writeMode = 1u;
         writeKey = key;
     }
