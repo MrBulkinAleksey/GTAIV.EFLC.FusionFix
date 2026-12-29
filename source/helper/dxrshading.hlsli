@@ -382,11 +382,10 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
         uint age;
         if (ReadRadiance(key, cached, hit.t > 30.0 ? 12u : 8u, age))
             return lerp(RestoreCachedLight(cached,hit.albedo,world),cachedLight,cacheBlend);
-        // Amortized World-Space Radiance Cache population: for diffuse GI and rough
-        // distant reflections, only 1 in 4 cache misses per cell refreshes RebuiltLight
-        // and populates the cache; the other 3 use a fast probe/ambient/sun proxy.
-        const bool amortize = ((!reflection && !storefront) || (reflection && hit.roughness >= 0.35 && hit.t > 18.0)) &&
-            !(qualityFlags & DisableSparseSampling);
+        // Amortized World-Space Radiance Cache population for diffuse GI bounces only
+        // (denoised smoothly by NRD REBLUR; reflections always evaluate exact RebuiltLight on misses
+        // to avoid flickering between proxy and shadowed radiance on building facades).
+        const bool amortize = !reflection && !storefront && !(qualityFlags & DisableSparseSampling);
         if (amortize && (((Hash(key) + frame) & 3u) != 0u))
         {
             const float hemiDown = saturate(-hit.worldNormal.z * 0.5 + 0.5);
