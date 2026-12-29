@@ -1352,8 +1352,6 @@ namespace DxrScene
         std::unordered_map<uint64_t, StaticChunk> staticChunks;
         ComPtr<ID3D12Resource> chunkScratch;
         uint64_t chunkScratchCapacity = 0;
-        ComPtr<ID3D12Resource> chunkInstances;
-        uint64_t chunkInstancesCapacity = 0;
         std::vector<D3D12_RAYTRACING_INSTANCE_DESC> chunkedDescs;
         std::vector<uint8_t> staticChunkable;
         uint32_t lastPlacedDynamic = 0;
@@ -3586,10 +3584,9 @@ namespace DxrScene
             bottomScratch.Reset();
             staticChunks.clear();
             chunkScratch.Reset();
-            chunkInstances.Reset();
             chunkedDescs.clear();
             staticChunkable.clear();
-            chunkScratchCapacity = chunkInstancesCapacity = 0;
+            chunkScratchCapacity = 0;
             lastPlacedDynamic = chunkedDynamicCount = lastChunkedCount = 0;
             chunkedValid = false;
             dynamicUpload.Reset();
@@ -4979,20 +4976,15 @@ namespace DxrScene
             const bool buildMainChunked = useChunkedTop && (buildMain || chunksChanged || chunkedDescs.size() != lastChunkedCount);
             if (placed && (buildMain || buildMainChunked))
             {
+                D3D12_GPU_VIRTUAL_ADDRESS chunkedInstanceAddress = 0;
                 if (useChunkedTop)
                 {
                     const uint64_t needBytes = uint64_t(chunkedDescs.size()) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
-                    if (!chunkInstances || needBytes > chunkInstancesCapacity)
-                    {
-                        if (chunkInstances) staging.push_back(std::move(chunkInstances));
-                        chunkInstancesCapacity = (std::max)(needBytes, (std::max)(chunkInstancesCapacity * 2, uint64_t(256ull << 10)));
-                        chunkInstances = Buffer(chunkInstancesCapacity, true, D3D12_RESOURCE_STATE_GENERIC_READ, true, L"DxrChunkInstances");
-                    }
-                    void* cMapped = nullptr;
-                    Check(chunkInstances->Map(0, &noRead, &cMapped), "could not map chunked TLAS instances");
-                    std::memcpy(cMapped, chunkedDescs.data(), size_t(needBytes));
-                    const D3D12_RANGE cWritten{ 0, size_t(needBytes) };
-                    chunkInstances->Unmap(0, &cWritten);
+                    const auto instUpload = AllocateUpload<16>(needBytes, L"DxrChunkInstances", false);
+                    if (!instUpload.data) throw std::runtime_error("could not allocate chunked TLAS instances");
+                    std::memcpy(instUpload.data, chunkedDescs.data(), size_t(needBytes));
+                    instUpload.Finish();
+                    chunkedInstanceAddress = instUpload.Address();
                 }
                 // A replacement across town should not force a global rebuild
                 // for every streaming packet. Accumulate displacement over the
@@ -5010,8 +5002,10 @@ namespace DxrScene
                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
                 // Removed, unreferenced BLAS do not change the descriptor layout.
                 // Keep the original descriptor count for PERFORM_UPDATE.
+                // On RX 7600M XT (!stableTop), restrict refits strictly to motion packets.
                 const bool canUpdate = useChunkedTop
-                    ? (reuseStatic && !chunksChanged && !evicted && chunkedDescs.size() == lastChunkedCount)
+                    ? ((stableTop ? reuseStatic : (motion && !membershipChanged)) &&
+                        !chunksChanged && !evicted && chunkedDescs.size() == lastChunkedCount)
                     : (stableTop ? sameLayout && !churn :
                         motion && !membershipChanged && priorWorldCount == worldCount && previousSize == nextSize);
                 if (canUpdate && drift < 32.0f && refits < 120)
@@ -5050,7 +5044,7 @@ namespace DxrScene
                 build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
                 build.Inputs.NumDescs = tlasPoolSize;
                 build.Inputs.InstanceDescs = useChunkedTop
-                    ? chunkInstances->GetGPUVirtualAddress()
+                    ? chunkedInstanceAddress
                     : (worldCount ? compactInstances->GetGPUVirtualAddress() + InstanceBytes : instances->GetGPUVirtualAddress());
                 build.DestAccelerationStructureData = top->GetGPUVirtualAddress();
                 build.ScratchAccelerationStructureData = topScratch->GetGPUVirtualAddress();
