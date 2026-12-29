@@ -4156,6 +4156,36 @@ namespace DxrScene
                 const auto role = detail.active ? detail.roles[i] : 0;
                 const bool page = role==1 || role==2;
                 auto& bottom = *mesh;
+                // Cull tiny distant static non-emissive/non-glass props from the TLAS to keep BVH shallow.
+                if (i >= dynamic && !bottom.dynamic && !bottom.storefront && !bottom.emissive &&
+                    !(instance.Flags & (Protocol::InstanceFlags::ThinTransmissive | Protocol::InstanceFlags::Emissive |
+                        Protocol::InstanceFlags::EmissiveOnly | Protocol::InstanceFlags::ThinGlass | Protocol::InstanceFlags::Layer)) &&
+                    !instance.PlanarReflector() && !instance.ResidencyOnly())
+                {
+                    const float ex = shared->Frame.EyePosition[0];
+                    const float ey = shared->Frame.EyePosition[1];
+                    const float ez = shared->Frame.EyePosition[2];
+                    const float lx = 0.5f * (bottom.bounds[0][0] + bottom.bounds[1][0]);
+                    const float ly = 0.5f * (bottom.bounds[0][1] + bottom.bounds[1][1]);
+                    const float lz = 0.5f * (bottom.bounds[0][2] + bottom.bounds[1][2]);
+                    const float hx = 0.5f * (bottom.bounds[1][0] - bottom.bounds[0][0]);
+                    const float hy = 0.5f * (bottom.bounds[1][1] - bottom.bounds[0][1]);
+                    const float hz = 0.5f * (bottom.bounds[1][2] - bottom.bounds[0][2]);
+                    const auto& tm = instance.Transform;
+                    const float wx = tm[0][0] * lx + tm[0][1] * ly + tm[0][2] * lz + tm[0][3] - ex;
+                    const float wy = tm[1][0] * lx + tm[1][1] * ly + tm[1][2] * lz + tm[1][3] - ey;
+                    const float wz = tm[2][0] * lx + tm[2][1] * ly + tm[2][2] * lz + tm[2][3] - ez;
+                    const float distSq = wx * wx + wy * wy + wz * wz;
+                    if (distSq > 35.f * 35.f)
+                    {
+                        const float sx = tm[0][0] * tm[0][0] + tm[1][0] * tm[1][0] + tm[2][0] * tm[2][0];
+                        const float sy = tm[0][1] * tm[0][1] + tm[1][1] * tm[1][1] + tm[2][1] * tm[2][1];
+                        const float sz = tm[0][2] * tm[0][2] + tm[1][2] * tm[1][2] + tm[2][2] * tm[2][2];
+                        const float radiusSq = hx * hx * sx + hy * hy * sy + hz * hz * sz;
+                        if (radiusSq < 0.65f * 0.65f || (distSq > 70.f * 70.f && radiusSq < 1.4f * 1.4f))
+                            continue;
+                    }
+                }
                 if (preserveSlots && slotNumber != placed) ++slotFills;
                 D3D12_RAYTRACING_INSTANCE_DESC desc{};
                 std::memcpy(desc.Transform, instance.Transform, sizeof(desc.Transform));

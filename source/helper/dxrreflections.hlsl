@@ -554,12 +554,15 @@ bool IsAnchor(uint2 coord)
 
 bool IsRoughSkipped(uint2 coord, float roughness)
 {
-    return !IsAnchor(coord) && roughness >= fullRoughness;
+    const float cutoff = (qualityFlags & DisableSparseSampling) ? fullRoughness : min(fullRoughness, 0.28);
+    return !IsAnchor(coord) && roughness >= cutoff;
 }
 
 bool IsCheckerSkipped(uint2 coord, float roughness)
 {
-    if ((flags & FlagFastChecker) == 0u || IsAnchor(coord)) return false;
+    const bool allowChecker = ((flags & FlagFastChecker) != 0u) ||
+        (((flags & FlagHistoryValid) != 0u) && !(qualityFlags & DisableSparseSampling));
+    if (!allowChecker || IsAnchor(coord)) return false;
     if (!CheckerHole(coord.x,coord.y,frame)) return false;
     return roughness < fullRoughness;
 }

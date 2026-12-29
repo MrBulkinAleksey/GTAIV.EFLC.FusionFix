@@ -640,7 +640,7 @@ void GatherReflection(uint3 id, out ReflectionJob job)
             float3x4 unused;
             SurfaceHit endpoint;
             const bool bendPanes = rough < 0.3;
-            const uint traceFlags = (!bendPanes && (coarse || (rough >= 0.4 && viewDepth > 20.0)) &&
+            const uint traceFlags = (!bendPanes && (coarse || rough >= 0.22 || viewDepth > 18.0) &&
                 !(passOptions.w & HasLodTransitions)) ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
             if (IntersectMaterial(primary,traceFlags,coarse,bendPanes,endpoint,unused)) job.options |= JobSurface;
             job.surfaceHit = endpoint;

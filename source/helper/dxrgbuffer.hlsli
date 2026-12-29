@@ -332,14 +332,19 @@ uint ResolveVisibility(uint2 p, uint2 nominal, bool inside, bool sharedMask, boo
     const bool pending = share && !anchor && request == LightSurface;
     uint result = 0u;
     material = 0u;
-    // Mid/far lighting-only receivers already have a valid G-buffer depth and normal;
-    // avoid tracing a primary TLAS camera ray when no reflection or close-range emission check is needed.
-    const bool skipCameraRay = request == LightSurface && !debugView && (flags & FlagHasDiffuse) && distanceToEye > 12.0;
+    // Skip primary TLAS camera rays when G-buffer depth/normal suffice:
+    // - lighting-only receivers beyond 8 m
+    // - reflection receivers beyond 14 m or with roughness > 0.15 (non-mirror surfaces)
+    // Keep exact ConfirmReceiver for close sharp mirrors (cars/glass) and close lighting.
+    const bool skipLightOnly = request == LightSurface && distanceToEye > 8.0;
+    const bool skipReflect = (request & ReflectSurface) != 0u &&
+        (distanceToEye > 14.0 || ReceiverRoughnessByte(request) > 38u);
+    const bool skipCameraRay = (skipLightOnly || skipReflect) && !debugView && (flags & FlagHasDiffuse);
     if (skipCameraRay)
     {
         uint2 oct = uint2(round(saturate(PackOctNormal(host)*0.5+0.5)*2047.0));
-        result = LightSurface | (oct.y << 11u) | oct.x;
-        if (capture) material = uint2(0u, PackReceiverFinish(0u, 0.45, 0.0, 0.04));
+        result = (request & ~0x3fffffu) | (oct.y << 11u) | oct.x;
+        if (capture && (request & LightSurface)) material = uint2(0u, PackReceiverFinish(0u, 0.45, 0.0, 0.04));
         request = 0u;
     }
 

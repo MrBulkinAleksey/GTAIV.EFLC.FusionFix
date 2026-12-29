@@ -338,7 +338,7 @@ bool WriteLightingSample(uint3 id, LightingReceiver r)
             }
 #endif
         }
-        else if (ao)
+        else if (ao && !(passOptions.w & DenoiseDiffuseGi))
         {
             float contact = ContactHorizon(pixel,relativePos,n,distanceToEye,contactFade,0.0);
             occlusion.a = ResidualOcclusion(0.0,contact,visibility);
