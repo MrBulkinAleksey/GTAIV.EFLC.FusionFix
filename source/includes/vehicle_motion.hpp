@@ -193,18 +193,18 @@ namespace GtaIV
         // A rigid tyre replays today's vertices at both endpoints. A buffer
         // or LOD change can reuse the transform only in the same hub frame.
         // Allow small suspension and steering changes, and arbitrary spin.
-        bool CompatibleHub(const WheelPose& previous) const
+        bool CompatibleHub(const WheelPose& previous, float maxTravel = 0.15f, float minAxleCosSq = 0.95f) const
         {
             const auto* old = previous.data;
             const float dx = data[12]-old[12], dy = data[13]-old[13], dz = data[14]-old[14];
-            if (!(dx*dx + dy*dy + dz*dz <= 0.15f*0.15f) || data[42] != old[42]) return false;
+            if (!(dx*dx + dy*dy + dz*dz <= maxTravel*maxTravel) || data[42] != old[42]) return false;
             for (int i = 0; i < 12; i += 4)
             {
                 const float a = Dot3(data+i,data+i), b = Dot3(old+i,old+i);
                 if (!(a >= 0.98f*b && b >= 0.98f*a)) return false;
             }
             const float axle = Dot3(data,old);
-            return axle > 0.f && axle*axle >= 0.95f*Dot3(data,data)*Dot3(old,old) &&
+            return axle > 0.f && axle*axle >= minAxleCosSq*Dot3(data,data)*Dot3(old,old) &&
                 RenderScene::BasisDeterminant(data,data+4,data+8) *
                 RenderScene::BasisDeterminant(old,old+4,old+8) > 0.f;
         }
@@ -246,7 +246,7 @@ namespace GtaIV
                     for (int k = 0; k < 3; ++k) axes[row][k] = v[k]/length;
                 }
                 for (int row = 0; row < 3; ++row)
-                    if (std::abs(Dot3(axes[row],axes[(row+1)%3])) > 0.001f) return false;
+                    if (std::abs(Dot3(axes[row],axes[(row+1)%3])) > 0.02f) return false;
             }
             const auto& old = basis[0];
             const auto& now = basis[1];
@@ -260,10 +260,13 @@ namespace GtaIV
             const float c = Dot3(old[1],now[1]) + Dot3(old[2],now[2]);
             const float s = Dot3(old[2],now[1]) - Dot3(old[1],now[2]);
             const float norm = std::sqrt(c*c+s*s);
-            if (!(norm > 1e-6f) || c >= 0.98f*norm) return false;
-            // Leave slow tread motion intact. Fade out the twist by 22 degrees
-            // so normal driving speeds keep a steady silhouette during FG.
-            const float t = (std::min)(1.f,(0.98f-c/norm)/(0.98f-0.92718385f));
+            // Leave only very slow creep (< 3 deg/frame) intact. Fade out the
+            // twist by 8 degrees so FG keeps a steady wheel silhouette at all
+            // driving speeds without mid-speed twitching.
+            constexpr float cosStart = 0.99862953f; // cos(3 deg)
+            constexpr float cosFull  = 0.99026807f; // cos(8 deg)
+            if (!(norm > 1e-6f) || c >= cosStart*norm) return false;
+            const float t = (std::min)(1.f,(cosStart-c/norm)/(cosStart-cosFull));
             const float blend = t*t*(3.f-2.f*t);
             const float x = norm + blend*(c-norm), y = blend*s;
             const float inv = 1.f / std::sqrt(x*x+y*y);
@@ -336,7 +339,7 @@ namespace GtaIV
                     old.data[4*row+k] = replay[i+4*k+row];
                     now.data[4*row+k] = current[i+4*k+row];
                 }
-            if (!now.CompatibleHub(old) || !old.StabilizeSpin(now)) continue;
+            if (!now.CompatibleHub(old, 0.35f, 0.75f) || !old.StabilizeSpin(now)) continue;
             for (int k = 0; k < 3; ++k)
             {
                 replay[i+4*k+1] = old.data[4+k];
