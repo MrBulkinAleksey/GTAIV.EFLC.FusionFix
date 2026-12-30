@@ -298,7 +298,7 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     // but only under adaptive/budget pressure for reflections so glossy building reflections
     // never show popping 0.5 m cache squares.
     const bool distantCache = !onScreen && !hit.dynamic &&
-        ((!reflection && !storefront && hit.t > 4.0 && hit.roughness > 0.15) ||
+        ((!reflection && !storefront && hit.t > 2.0) ||
          (reflection && ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
           hit.t > (storefront ? 35.0 : 25.0) && hit.roughness > 0.40));
     bool inGrid = false;
@@ -306,32 +306,51 @@ float3 ShadeHit(inout HitInfo hit, float3 hitPos, float3 eye, float3 viewDir, fl
     if (distantCache) LightingStamp(hitPos, inGrid);
     if (screenCache)
     {
-        // Tetrahedral interpolation is continuous across cell faces with
-        // four lookups. Sort the fractional coordinates, breaking ties XYZ.
-        const int3 cell = int3(floor(gridPos));
-        // Stepping an axis toggles only its contribution to the hash.
-        // Derive all four keys from three multiplies and one surface tag.
-        uint3 xyz = asuint(cell) * RadiancePrimes;
-        uint3 stride = xyz ^ (xyz + RadiancePrimes);
-        const float4 weights = TetrahedralWeights(frac(gridPos),stride);
-        uint base = xyz.x ^ xyz.y ^ xyz.z ^ RadianceSurface(surfaceSlot ^ lightingStamp, hit.worldNormal, hit.frontFace);
-        uint4 keys = base ^ uint4(0u,stride.x,stride.x ^ stride.y,stride.x ^ stride.y ^ stride.z);
         float3 cachedSum = 0.0;
         float cachedWeight = 0.0;
-        [unroll]
-        for (int i = 0; i < 4; ++i)
+        const uint lifetime = road ? 8u : 45u;
+        if (!reflection)
         {
-            if (weights[i] == 0.0) continue;
+            // Diffuse GI bounces are denoised by NRD, so a single nearest-cell
+            // lookup saves 3/4 of global radianceCache reads without visible seams.
+            const int3 cell = int3(round(gridPos));
+            const uint key = RadianceKey(cell, surfaceSlot ^ lightingStamp, hit.worldNormal, hit.frontFace);
             float3 cached;
             uint age;
-            const uint lifetime = road ? 8u : 45u;
-            if (ReadRadiance(Hash(keys[i]), cached, lifetime, age))
+            if (ReadRadiance(Hash(key), cached, lifetime, age))
             {
                 const float trust = ScreenCacheTrust(age,lifetime,hit.roughness);
                 if ((flags & FlagProfile) && trust < 1.0) CountEvent(94);
-                const float weight = weights[i] * trust;
-                cachedSum += cached * weight;
-                cachedWeight += weight;
+                cachedSum = cached * trust;
+                cachedWeight = trust;
+            }
+        }
+        else
+        {
+            // Tetrahedral interpolation is continuous across cell faces with
+            // four lookups. Sort the fractional coordinates, breaking ties XYZ.
+            const int3 cell = int3(floor(gridPos));
+            // Stepping an axis toggles only its contribution to the hash.
+            // Derive all four keys from three multiplies and one surface tag.
+            uint3 xyz = asuint(cell) * RadiancePrimes;
+            uint3 stride = xyz ^ (xyz + RadiancePrimes);
+            const float4 weights = TetrahedralWeights(frac(gridPos),stride);
+            uint base = xyz.x ^ xyz.y ^ xyz.z ^ RadianceSurface(surfaceSlot ^ lightingStamp, hit.worldNormal, hit.frontFace);
+            uint4 keys = base ^ uint4(0u,stride.x,stride.x ^ stride.y,stride.x ^ stride.y ^ stride.z);
+            [unroll]
+            for (int i = 0; i < 4; ++i)
+            {
+                if (weights[i] == 0.0) continue;
+                float3 cached;
+                uint age;
+                if (ReadRadiance(Hash(keys[i]), cached, lifetime, age))
+                {
+                    const float trust = ScreenCacheTrust(age,lifetime,hit.roughness);
+                    if ((flags & FlagProfile) && trust < 1.0) CountEvent(94);
+                    const float weight = weights[i] * trust;
+                    cachedSum += cached * weight;
+                    cachedWeight += weight;
+                }
             }
         }
         if (cachedWeight > 0.0)
