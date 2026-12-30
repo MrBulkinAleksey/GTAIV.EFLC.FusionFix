@@ -79,6 +79,9 @@ namespace RenderScene::DX12
         static constexpr UINT kTableSize = 9; // 4 SRVs + 5 UAVs
 
         HMODULE module = nullptr;
+        std::wstring loadedPath;
+        uint32_t moduleNrWidth = 0;
+        uint32_t moduleNrHeight = 0;
         PfnCreate fnCreate = nullptr;
         PfnEvaluateV2 fnEvaluateV2 = nullptr;
         PfnRelease fnRelease = nullptr;
@@ -284,6 +287,8 @@ namespace RenderScene::DX12
                 return false;
             }
             module = lib;
+            loadedPath = full;
+            moduleNrWidth = moduleNrHeight = 0;
             fnCreate = c;
             fnEvaluateV2 = e;
             fnRelease = r;
@@ -354,6 +359,25 @@ namespace RenderScene::DX12
 
             const uint32_t nrW = AlignNrDim(outW, controls.scale);
             const uint32_t nrH = AlignNrDim(outH, controls.scale);
+            // dlssnr-amd caches internal tensor state for its first created
+            // resolution inside DLL globals; reload the module on resize so
+            // hot-reloading NeuralRenderingScale never corrupts channels.
+            if (moduleNrWidth && (moduleNrWidth != nrW || moduleNrHeight != nrH) && !loadedPath.empty())
+            {
+                const std::wstring path = loadedPath;
+                if (module) FreeLibrary(module);
+                module = nullptr;
+                fnCreate = nullptr;
+                fnEvaluateV2 = nullptr;
+                fnRelease = nullptr;
+                fnError = nullptr;
+                std::string reloadMsg;
+                if (!TryLoad(path, "DLSSNR-AMD reloaded", reloadMsg))
+                {
+                    if (log) log("DLSSNR-AMD reload failed for %ux%u", nrW, nrH);
+                    return false;
+                }
+            }
 
             D3D12_RESOURCE_DESC desc{};
             desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -480,6 +504,8 @@ namespace RenderScene::DX12
             outHeight = outH;
             nrWidth = nrW;
             nrHeight = nrH;
+            moduleNrWidth = nrW;
+            moduleNrHeight = nrH;
             lastPasses = 0;
             failed = false;
             exposureReset = true;
