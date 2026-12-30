@@ -3112,7 +3112,7 @@ public:
         fLumaWeight = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "LumaWeight", 1.0f), 0.0f, 16.0f);
         fObjectDepthBias = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "ObjectDepthBias", 0.00002f), 0.0f, 0.01f);
         fNeuralRenderingIntensity = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "NeuralRenderingIntensity", 0.85f), 0.0f, 1.0f);
-        nNeuralRenderingStyle = std::clamp(iniReader.ReadInteger("ANTIALIASING", "NeuralRenderingStyle", 0), 0, 10);
+        nNeuralRenderingStyle = std::clamp(iniReader.ReadInteger("ANTIALIASING", "NeuralRenderingStyle", 0), 0, 2);
         fNeuralRenderingLocalStructure = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "NeuralRenderingLocalStructure", 1.15f), 0.0f, 2.0f);
         fNeuralRenderingLocalTone = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "NeuralRenderingLocalTone", 1.1f), 0.0f, 2.0f);
         fNeuralRenderingSkinStructure = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "NeuralRenderingSkinStructure", 0.45f), -1.0f, 2.0f);
