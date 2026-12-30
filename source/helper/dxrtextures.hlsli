@@ -263,7 +263,7 @@ bool TraceDistance(RayDesc ray, out float distanceHit, bool staticOnly = false, 
     }
     distanceHit = -1.0;
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-    if (staticOnly && !(instanceMeta.Load((q.CommittedInstanceID() + q.CommittedGeometryIndex())*MetaStride + MetaBlockerInfo) & 1u)) return false;
+    if (staticOnly && !(instanceMeta.Load(q.CommittedInstanceID()*MetaStride + MetaBlockerInfo) & 1u)) return false;
     distanceHit = q.CommittedRayT();
     return true;
 }

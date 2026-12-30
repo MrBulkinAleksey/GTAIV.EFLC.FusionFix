@@ -817,15 +817,13 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
         if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     }
 
-    const uint geomIndex = query.CommittedGeometryIndex();
-    const bool chunked = (query.CommittedInstanceContributionToHitGroupIndex() & 2u) != 0u;
     surfaceHit.t = query.CommittedRayT();
     surfaceHit.front = query.CommittedTriangleFrontFace();
-    surfaceHit.instanceId = query.CommittedInstanceID() + geomIndex;
+    surfaceHit.instanceId = query.CommittedInstanceID();
     surfaceHit.primitiveId = query.CommittedPrimitiveIndex();
     surfaceHit.bary = query.CommittedTriangleBarycentrics();
-    surfaceHit.local = chunked ? 0.0 : mul(query.CommittedWorldToObject3x4(),float4(ray.Origin + ray.Direction*surfaceHit.t,1.0));
-    transform = chunked ? InstanceTransform(surfaceHit.instanceId) : query.CommittedObjectToWorld3x4();
+    surfaceHit.local = mul(query.CommittedWorldToObject3x4(),float4(ray.Origin + ray.Direction*surfaceHit.t,1.0));
+    transform = query.CommittedObjectToWorld3x4();
     return true;
 }
 
