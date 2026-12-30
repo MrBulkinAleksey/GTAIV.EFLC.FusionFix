@@ -166,42 +166,76 @@ void NrProxyDecode(uint3 id : SV_DispatchThreadID)
     {
         float2 uv = (float2(id.xy) + 0.5) / float2(outWidth, outHeight);
         float2 sampleUv = uv;
-        bool validSample = true;
+        float2 mUv = 0.0;
         if (reproject && guideWidth > 0u && guideHeight > 0u)
         {
             int2 maxG = int2(guideWidth - 1u, guideHeight - 1u);
             int2 gp = min(int2(uv * float2(guideWidth, guideHeight)), maxG);
             float2 m = motionTex.Load(int3(gp, 0)) * float2(mvScaleX, mvScaleY);
-            sampleUv = uv + m / float2(guideWidth, guideHeight);
-            if (!all(isfinite(sampleUv)) || any(sampleUv < 0.0) || any(sampleUv > 1.0))
-                validSample = false;
+            mUv = m / float2(guideWidth, guideHeight);
+            if (all(isfinite(mUv)))
+                sampleUv = saturate(uv + mUv);
         }
 
-        if (!validSample)
+        float3 nrSrgb = src.SampleLevel(linClamp, sampleUv, 0).rgb;
+        float3 baseSrgb = baseTex.SampleLevel(linClamp, sampleUv, 0).rgb;
+        nrSrgb = float3(
+            isfinite(nrSrgb.x) ? saturate(nrSrgb.x) : 0.0,
+            isfinite(nrSrgb.y) ? saturate(nrSrgb.y) : 0.0,
+            isfinite(nrSrgb.z) ? saturate(nrSrgb.z) : 0.0);
+        baseSrgb = float3(
+            isfinite(baseSrgb.x) ? saturate(baseSrgb.x) : 0.0,
+            isfinite(baseSrgb.y) ? saturate(baseSrgb.y) : 0.0,
+            isfinite(baseSrgb.z) ? saturate(baseSrgb.z) : 0.0);
+        float3 baseLin = SrgbToLinear(baseSrgb);
+        delta = SrgbToLinear(nrSrgb) - baseLin;
+
+        if (reproject)
         {
-            delta = 0.0;
-        }
-        else
-        {
-            float3 nrSrgb = src.SampleLevel(linClamp, sampleUv, 0).rgb;
-            float3 baseSrgb = baseTex.SampleLevel(linClamp, sampleUv, 0).rgb;
-            nrSrgb = float3(
-                isfinite(nrSrgb.x) ? saturate(nrSrgb.x) : 0.0,
-                isfinite(nrSrgb.y) ? saturate(nrSrgb.y) : 0.0,
-                isfinite(nrSrgb.z) ? saturate(nrSrgb.z) : 0.0);
-            baseSrgb = float3(
-                isfinite(baseSrgb.x) ? saturate(baseSrgb.x) : 0.0,
-                isfinite(baseSrgb.y) ? saturate(baseSrgb.y) : 0.0,
-                isfinite(baseSrgb.z) ? saturate(baseSrgb.z) : 0.0);
-            float3 baseLin = SrgbToLinear(baseSrgb);
-            delta = SrgbToLinear(nrSrgb) - baseLin;
-            if (reproject)
+            // Compare in perceptually uniform sRGB so dark silhouettes over dark
+            // asphalt (night/evening) are reliably detected as disocclusions.
+            // When disoccluded, search nearby donors for a matching background pixel
+            // so the NR tone transfers without copying the foreground silhouette.
+            float3 origSrgb = LinearToSrgb(origMapped);
+            float3 diff = abs(baseSrgb - origSrgb);
+            float bestDiff = max(diff.r, max(diff.g, diff.b));
+            if (bestDiff > 0.05)
             {
-                // Fade out reprojected delta on disoccluded pixels where the
-                // previous frame's encoded baseline disagrees with current color.
-                float3 diff = abs(baseLin - origMapped);
-                float maxDiff = max(diff.r, max(diff.g, diff.b));
-                float conf = 1.0 - smoothstep(0.10, 0.30, maxDiff);
+                float2 px = 1.0 / float2(outWidth, outHeight);
+                float2 donorUvs[6] = {
+                    saturate(sampleUv + float2( 20.0 * px.x, 0.0)),
+                    saturate(sampleUv + float2(-20.0 * px.x, 0.0)),
+                    saturate(sampleUv + float2( 48.0 * px.x, 0.0)),
+                    saturate(sampleUv + float2(-48.0 * px.x, 0.0)),
+                    saturate(sampleUv + float2(0.0,  32.0 * px.y)),
+                    saturate(sampleUv + float2(0.0, -32.0 * px.y))
+                };
+                float3 bestDelta = delta;
+                [unroll]
+                for (uint i = 0u; i < 6u; ++i)
+                {
+                    float3 dBase = baseTex.SampleLevel(linClamp, donorUvs[i], 0).rgb;
+                    dBase = float3(
+                        isfinite(dBase.x) ? saturate(dBase.x) : 0.0,
+                        isfinite(dBase.y) ? saturate(dBase.y) : 0.0,
+                        isfinite(dBase.z) ? saturate(dBase.z) : 0.0);
+                    float3 dd = abs(dBase - origSrgb);
+                    float dMax = max(dd.r, max(dd.g, dd.b));
+                    if (dMax < bestDiff)
+                    {
+                        bestDiff = dMax;
+                        float3 dNr = src.SampleLevel(linClamp, donorUvs[i], 0).rgb;
+                        dNr = float3(
+                            isfinite(dNr.x) ? saturate(dNr.x) : 0.0,
+                            isfinite(dNr.y) ? saturate(dNr.y) : 0.0,
+                            isfinite(dNr.z) ? saturate(dNr.z) : 0.0);
+                        bestDelta = SrgbToLinear(dNr) - SrgbToLinear(dBase);
+                    }
+                }
+                delta = bestDelta;
+                // If no matching background donor exists, fade delta cleanly to zero
+                // so a foreground silhouette can never ghost onto the background.
+                float conf = 1.0 - smoothstep(0.06, 0.16, bestDiff);
                 delta *= conf;
             }
         }

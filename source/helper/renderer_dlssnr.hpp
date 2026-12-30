@@ -33,7 +33,7 @@ namespace RenderScene::DX12
         bool useAutoMask = true;
         uint32_t passes = 1;
         float scale = 1.0f;
-        float haloGuard = 0.85f;
+        float haloGuard = 0.0f;
         bool interleave = false;
     };
 
@@ -604,8 +604,8 @@ namespace RenderScene::DX12
             ID3D12Resource* evalMotion = scaled ? proxyMotion.Get() : motionTex;
             const uint32_t evalGuideW = scaled ? nrWidth : renderW;
             const uint32_t evalGuideH = scaled ? nrHeight : renderH;
-            const float evalMvScaleX = (scaled ? mvScaleX * (float(nrWidth) / float(renderW)) : mvScaleX) * mvStep;
-            const float evalMvScaleY = (scaled ? mvScaleY * (float(nrHeight) / float(renderH)) : mvScaleY) * mvStep;
+            const float evalMvScaleX = mvScaleX * (float(nrWidth) / float(renderW)) * mvStep;
+            const float evalMvScaleY = mvScaleY * (float(nrHeight) / float(renderH)) * mvStep;
 
             // 2. Run 1..kMaxPasses of DLSSNR-AMD ping-ponging between proxyInput and proxyOutput.
             // Taper macro-tone and intensity on subsequent passes so stacking adds
