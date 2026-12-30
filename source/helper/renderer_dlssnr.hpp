@@ -76,7 +76,7 @@ namespace RenderScene::DX12
 
         static constexpr int kNgxResultSuccess = 1;
         static constexpr uint32_t kMaxPasses = 4;
-        static constexpr UINT kTableSize = 7; // 4 SRVs + 3 UAVs
+        static constexpr UINT kTableSize = 9; // 4 SRVs + 5 UAVs
 
         HMODULE module = nullptr;
         PfnCreate fnCreate = nullptr;
@@ -103,6 +103,8 @@ namespace RenderScene::DX12
         Microsoft::WRL::ComPtr<ID3D12Resource> proxyInput;
         Microsoft::WRL::ComPtr<ID3D12Resource> proxyOutput;
         Microsoft::WRL::ComPtr<ID3D12Resource> proxyBase;
+        Microsoft::WRL::ComPtr<ID3D12Resource> proxyDepth;
+        Microsoft::WRL::ComPtr<ID3D12Resource> proxyMotion;
         Microsoft::WRL::ComPtr<ID3D12Resource> exposureBuf;
 
         static void Transition(ID3D12GraphicsCommandList* cmd, ID3D12Resource* res,
@@ -131,7 +133,7 @@ namespace RenderScene::DX12
             if (scale >= 0.99f) return fullDim;
             const float s = (std::clamp)(scale, 0.5f, 1.0f);
             const uint32_t raw = static_cast<uint32_t>((std::max)(64.0f, std::round(float(fullDim) * s)));
-            const uint32_t aligned = (raw + 4u) & ~7u;
+            const uint32_t aligned = (raw + 8u) & ~15u;
             return (std::clamp)(aligned, 64u, fullDim);
         }
 
@@ -145,7 +147,7 @@ namespace RenderScene::DX12
             ranges[0].BaseShaderRegister = 0;
             ranges[0].OffsetInDescriptorsFromTableStart = 0;
             ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-            ranges[1].NumDescriptors = 3;
+            ranges[1].NumDescriptors = 5;
             ranges[1].BaseShaderRegister = 0;
             ranges[1].OffsetInDescriptorsFromTableStart = 4;
 
@@ -377,11 +379,28 @@ namespace RenderScene::DX12
                 if (log) log("DLSSNR-AMD proxy texture allocation failed at %ux%u", nrW, nrH);
                 return false;
             }
+            const bool scaled = (nrW != outW || nrH != outH);
+            if (scaled)
+            {
+                D3D12_RESOURCE_DESC dDesc = desc;
+                dDesc.Format = DXGI_FORMAT_R32_FLOAT;
+                D3D12_RESOURCE_DESC mDesc = desc;
+                mDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
+                if (FAILED(d3d->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &dDesc,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&proxyDepth))) ||
+                    FAILED(d3d->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &mDesc,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&proxyMotion))))
+                {
+                    Release();
+                    if (log) log("DLSSNR-AMD scaled guide texture allocation failed at %ux%u", nrW, nrH);
+                    return false;
+                }
+            }
 
-            // Static descriptor tables (7 descriptors each: t0..t3 SRVs + u0..u2 UAVs):
-            // Table 0 (Exposure + Encode): t0=outputTex, t1=outputTex, t2=depth, t3=motion | u0=proxyInput, u1=proxyBase, u2=exposure
-            // Table 1 (Decode odd passes): t0=proxyOutput, t1=proxyBase, t2=depth, t3=motion | u0=outputTex, u1=outputTex, u2=exposure
-            // Table 2 (Decode even passes): t0=proxyInput, t1=proxyBase, t2=depth, t3=motion | u0=outputTex, u1=outputTex, u2=exposure
+            // Static descriptor tables (9 descriptors each: t0..t3 SRVs + u0..u4 UAVs):
+            // Table 0 (Exposure + Encode): t0=outputTex, t1=outputTex, t2=depth, t3=motion | u0=proxyInput, u1=proxyBase, u2=exposure, u3=proxyDepth, u4=proxyMotion
+            // Table 1 (Decode odd passes): t0=proxyOutput, t1=proxyBase, t2=depth, t3=motion | u0=outputTex, u1=outputTex, u2=exposure, u3=null, u4=null
+            // Table 2 (Decode even passes): t0=proxyInput, t1=proxyBase, t2=depth, t3=motion | u0=outputTex, u1=outputTex, u2=exposure, u3=null, u4=null
             auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
             auto writeSrv = [&](ID3D12Resource* res, DXGI_FORMAT fmt)
             {
@@ -393,10 +412,10 @@ namespace RenderScene::DX12
                 d3d->CreateShaderResourceView(res, &srv, cpu);
                 cpu.ptr += descriptorStride;
             };
-            auto writeTexUav = [&](ID3D12Resource* res)
+            auto writeTexUav = [&](ID3D12Resource* res, DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT)
             {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-                uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                uav.Format = fmt;
                 uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 d3d->CreateUnorderedAccessView(res, nullptr, &uav, cpu);
                 cpu.ptr += descriptorStride;
@@ -422,6 +441,8 @@ namespace RenderScene::DX12
             writeTexUav(proxyInput.Get());
             writeTexUav(proxyBase.Get());
             writeExpUav();
+            writeTexUav(proxyDepth.Get(), DXGI_FORMAT_R32_FLOAT);
+            writeTexUav(proxyMotion.Get(), DXGI_FORMAT_R16G16_FLOAT);
             // Table 1
             writeSrv(proxyOutput.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             writeSrv(proxyBase.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -430,6 +451,8 @@ namespace RenderScene::DX12
             writeTexUav(outputTex);
             writeTexUav(outputTex);
             writeExpUav();
+            writeTexUav(nullptr, DXGI_FORMAT_R32_FLOAT);
+            writeTexUav(nullptr, DXGI_FORMAT_R16G16_FLOAT);
             // Table 2
             writeSrv(proxyInput.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             writeSrv(proxyBase.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -438,6 +461,8 @@ namespace RenderScene::DX12
             writeTexUav(outputTex);
             writeTexUav(outputTex);
             writeExpUav();
+            writeTexUav(nullptr, DXGI_FORMAT_R32_FLOAT);
+            writeTexUav(nullptr, DXGI_FORMAT_R16G16_FLOAT);
 
             device = d3d;
             features[0] = fnCreate(nullptr, nullptr, d3d, cmd, nullptr,
@@ -487,10 +512,16 @@ namespace RenderScene::DX12
             pc.mvScaleX = mvScaleX;
             pc.mvScaleY = mvScaleY;
 
+            const bool scaled = (nrWidth != outWidth || nrHeight != outHeight) && proxyDepth && proxyMotion;
             // 1. Update smoothed auto-exposure and encode linear HDR outputTex -> sRGB proxyInput + proxyBase
             Transition(cmd, outputTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             Transition(cmd, proxyInput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             Transition(cmd, proxyBase.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (scaled)
+            {
+                Transition(cmd, proxyDepth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                Transition(cmd, proxyMotion.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
             BindProxy(cmd, exposurePso.Get(), 0, pc);
             cmd->Dispatch(1, 1, 1);
             UavBarrier(cmd, exposureBuf.Get());
@@ -499,6 +530,18 @@ namespace RenderScene::DX12
             cmd->Dispatch((nrWidth + 7u) / 8u, (nrHeight + 7u) / 8u, 1);
             Transition(cmd, proxyInput.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             Transition(cmd, proxyBase.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if (scaled)
+            {
+                Transition(cmd, proxyDepth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Transition(cmd, proxyMotion.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+
+            ID3D12Resource* evalDepth = scaled ? proxyDepth.Get() : depthTex;
+            ID3D12Resource* evalMotion = scaled ? proxyMotion.Get() : motionTex;
+            const uint32_t evalGuideW = scaled ? nrWidth : renderW;
+            const uint32_t evalGuideH = scaled ? nrHeight : renderH;
+            const float evalMvScaleX = scaled ? mvScaleX * (float(nrWidth) / float(renderW)) : mvScaleX;
+            const float evalMvScaleY = scaled ? mvScaleY * (float(nrHeight) / float(renderH)) : mvScaleY;
 
             // 2. Run 1..kMaxPasses of DLSSNR-AMD ping-ponging between proxyInput and proxyOutput
             uint32_t completedPasses = 0;
@@ -539,17 +582,17 @@ namespace RenderScene::DX12
                 const bool passReset = reset || (p >= lastPasses);
                 const int rc = fnEvaluateV2(
                     cmd, features[p], nullptr,
-                    passSrc, depthTex, motionTex, passDst,
+                    passSrc, evalDepth, evalMotion, passDst,
                     nrWidth, nrHeight,
-                    renderW, renderH,
-                    renderW, renderH,
+                    evalGuideW, evalGuideH,
+                    evalGuideW, evalGuideH,
                     0, 0, 0, 0,
                     0 /* depthInverted: standard [0, 1] depth */,
                     passReset ? 1 : 0,
                     controls.intensity, controls.style,
                     controls.localStructure, controls.localTone, controls.skinStructure,
                     controls.useAutoMask ? 1 : 0,
-                    mvScaleX, mvScaleY);
+                    evalMvScaleX, evalMvScaleY);
                 if (rc != kNgxResultSuccess)
                 {
                     const char* err = fnError ? fnError() : nullptr;
@@ -616,6 +659,8 @@ namespace RenderScene::DX12
             proxyInput.Reset();
             proxyOutput.Reset();
             proxyBase.Reset();
+            proxyDepth.Reset();
+            proxyMotion.Reset();
             outWidth = outHeight = nrWidth = nrHeight = lastPasses = 0;
             failed = false;
             exposureReset = true;

@@ -745,10 +745,10 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     // here also expands every inlined shadow path in reflection shaders.
     float3 toEye = origin - EyePosition();
     const bool distant = dot(toEye,toEye) > 25.0*25.0;
-#ifdef DXR_NRD_DIFFUSE
-    // Secondary shadows for 1-spp NRD-denoised diffuse GI bounces never need
-    // per-leaf alpha cutout testing; a compile-time FORCE_OPAQUE query keeps
-    // traversal purely in hardware and eliminates AcceptCandidateAlpha VGPRs.
+#if defined(DXR_NRD_DIFFUSE) || defined(DXR_OPAQUE_SHADOWS)
+    // Secondary shadows for 1-spp NRD-denoised diffuse GI bounces, coarse volume
+    // fog, and irradiance probes never need per-leaf alpha cutout testing; a
+    // compile-time FORCE_OPAQUE query keeps traversal purely in hardware.
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_OPAQUE> masked;
     masked.TraceRayInline(shadowScene, RAY_FLAG_NONE, WorldMask, ray);
     masked.Proceed();

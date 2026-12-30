@@ -20,6 +20,8 @@ Texture2D<float2> motionTex : register(t3);
 RWTexture2D<float4> dst : register(u0);
 RWTexture2D<float4> dstBase : register(u1);
 RWStructuredBuffer<float> exposureBuf : register(u2);
+RWTexture2D<float> dstDepth : register(u3);
+RWTexture2D<float2> dstMotion : register(u4);
 
 SamplerState linClamp : register(s0);
 
@@ -99,6 +101,29 @@ void NrProxyEncode(uint3 id : SV_DispatchThreadID)
         float3 s2 = SanitizeRgb(src.SampleLevel(linClamp, uv + float2(-d.x,  d.y), 0).rgb);
         float3 s3 = SanitizeRgb(src.SampleLevel(linClamp, uv + float2( d.x,  d.y), 0).rgb);
         c = 0.25 * (s0 + s1 + s2 + s3);
+
+        // Downsample depth and motion to nrWidth x nrHeight using closest-depth
+        // selection so foreground silhouettes stay crisp for DLSSNR-AMD.
+        if (guideWidth > 0u && guideHeight > 0u)
+        {
+            int2 maxG = int2(guideWidth - 1u, guideHeight - 1u);
+            float2 gPos = uv * float2(guideWidth, guideHeight) - 0.5;
+            int2 g0 = clamp(int2(floor(gPos)), int2(0, 0), maxG);
+            int2 g1 = min(g0 + int2(1, 0), maxG);
+            int2 g2 = min(g0 + int2(0, 1), maxG);
+            int2 g3 = min(g0 + int2(1, 1), maxG);
+            float d0 = depthTex.Load(int3(g0, 0));
+            float d1 = depthTex.Load(int3(g1, 0));
+            float d2 = depthTex.Load(int3(g2, 0));
+            float d3 = depthTex.Load(int3(g3, 0));
+            int2 bestG = g0;
+            float bestD = d0;
+            if (d1 < bestD) { bestD = d1; bestG = g1; }
+            if (d2 < bestD) { bestD = d2; bestG = g2; }
+            if (d3 < bestD) { bestD = d3; bestG = g3; }
+            dstDepth[id.xy] = bestD;
+            dstMotion[id.xy] = motionTex.Load(int3(bestG, 0));
+        }
     }
     float exposure = clamp(exposureBuf[0], 0.05, 16.0);
     float3 scaled = c * exposure;
