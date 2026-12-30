@@ -495,7 +495,7 @@ float4 ReflectedAir(RayDesc ray, float reach, bool transmissionOnly = false)
     float4 air = float4(0,0,0,1);
     if (!HasSegmentFog(reach)) return air;
     float span = min(reach, 96.0);
-    uint steps = budgetPressure < 0.35 && span > 18.0 ? 2u : 1u;
+    uint steps = budgetPressure < 0.35 && span > 48.0 ? 2u : 1u;
     float ds = span / float(steps);
     float3 sunlight = sunIntensity > 0.0 ? sunColor * (sunIntensity * FogSunPhase(dot(ray.Direction,sunDirection))) : 0.0;
     [loop]
@@ -516,22 +516,23 @@ float4 ReflectedAir(RayDesc ray, float reach, bool transmissionOnly = false)
         float4 incident;
         bool cached = ReflectedFogSample(p,ray.Direction,incident);
         if (cached) CountEvent(47);
+        const bool traceUncached = !cached && budgetPressure < 0.6 && opacity > 0.04;
         if (sunIntensity > 0.0)
         {
             float visibility = cached ? incident.a : 0.5;
-            if (!cached && budgetPressure < 0.6 && opacity > 0.015)
-                visibility = TraceShadowAny(p,sunDirection,min(maxRayDistance,120.0)) ? 0.0 : 1.0;
+            if (traceUncached)
+                visibility = TraceShadowAny(p,sunDirection,min(maxRayDistance,64.0)) ? 0.0 : 1.0;
             if (visibility > 0.0) sun = sunlight * (visibility * FogSunTransmission(p));
         }
         if (cached) lamp = incident.rgb;
-        else if (budgetPressure < 0.6 && opacity > 0.015 && lightCount)
+        else if (traceUncached && lightCount)
         {
             uint unused = 0u;
             lamp = FogLamp(p,unused,false);
         }
         // Never amplify the half-visible fallback outside the old volume.
         float3 light = ambientColor * ambientScale + sun + lamp;
-        float3 extra = (cached || (budgetPressure < 0.6 && opacity > 0.015)) ?
+        float3 extra = (cached || traceUncached) ?
             BeamScatter(lamp,sun,weights.y) : 0.0;
         air.rgb += air.a * (opacity * LimitRadiance(light, 4.0) + extra);
         air.a *= 1.0 - opacity;
