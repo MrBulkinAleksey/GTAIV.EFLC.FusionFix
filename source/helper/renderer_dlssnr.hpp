@@ -569,16 +569,26 @@ namespace RenderScene::DX12
             const float evalMvScaleX = scaled ? mvScaleX * (float(nrWidth) / float(renderW)) : mvScaleX;
             const float evalMvScaleY = scaled ? mvScaleY * (float(nrHeight) / float(renderH)) : mvScaleY;
 
-            // 2. Run 1..kMaxPasses of DLSSNR-AMD ping-ponging between proxyInput and proxyOutput
+            // 2. Run 1..kMaxPasses of DLSSNR-AMD ping-ponging between proxyInput and proxyOutput.
+            // Taper macro-tone and intensity on subsequent passes so stacking adds
+            // micro-detail without compounding S-curve contrast or face grain.
+            static constexpr float kIntensityScale[kMaxPasses] = { 1.0f, 0.55f, 0.40f, 0.30f };
+            static constexpr float kStructureScale[kMaxPasses] = { 1.0f, 0.85f, 0.75f, 0.65f };
+            static constexpr float kToneScale[kMaxPasses]      = { 1.0f, 0.00f, 0.00f, 0.00f };
+            static constexpr float kSkinScale[kMaxPasses]      = { 1.0f, 0.50f, 0.35f, 0.25f };
             uint32_t completedPasses = 0;
             bool inputIsSrv = true; // invariant: proxyInput == SRV, proxyOutput == UAV
             for (uint32_t p = 0; p < targetPasses; ++p)
             {
+                const float passIntensity = controls.intensity * kIntensityScale[p];
+                const float passStructure = controls.localStructure * kStructureScale[p];
+                const float passTone      = controls.localTone * kToneScale[p];
+                const float passSkin      = controls.skinStructure * kSkinScale[p];
                 if (!features[p])
                 {
                     features[p] = fnCreate(nullptr, nullptr, device, cmd, nullptr,
-                        nrWidth, nrHeight, 0 /* preset */, controls.intensity, controls.style,
-                        controls.localStructure, controls.localTone, controls.skinStructure,
+                        nrWidth, nrHeight, 0 /* preset */, passIntensity, controls.style,
+                        passStructure, passTone, passSkin,
                         controls.useAutoMask ? 1 : 0, 0 /* uiCorrection */);
                     if (!features[p])
                     {
@@ -615,8 +625,8 @@ namespace RenderScene::DX12
                     0, 0, 0, 0,
                     0 /* depthInverted: standard [0, 1] depth */,
                     passReset ? 1 : 0,
-                    controls.intensity, controls.style,
-                    controls.localStructure, controls.localTone, controls.skinStructure,
+                    passIntensity, controls.style,
+                    passStructure, passTone, passSkin,
                     controls.useAutoMask ? 1 : 0,
                     evalMvScaleX, evalMvScaleY);
                 if (rc != kNgxResultSuccess)
