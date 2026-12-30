@@ -186,24 +186,31 @@ void NrProxyDecode(uint3 id : SV_DispatchThreadID)
         float2 m0 = motionTex.Load(int3(gp, 0)) * mScale;
         float maxDepthDiff = 0.0;
         float maxMotionDiff = 0.0;
-        static const int2 kOffsets[8] = {
+        // Three-ring silhouette + disoccluded-wake check (2 px, 5 px, 10 px) so
+        // fast-moving cars under multi-pass DLSSNR don't leave a trailing wake.
+        static const int2 kOffsets[12] = {
             int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2),
-            int2(-2, -2), int2(2, -2), int2(-2, 2), int2(2, 2)
+            int2(-5, -5), int2(5, -5), int2(-5, 5), int2(5, 5),
+            int2(-10, 0), int2(10, 0), int2(0, -10), int2(0, 10)
         };
         [unroll]
-        for (uint i = 0u; i < 8u; ++i)
+        for (uint i = 0u; i < 12u; ++i)
         {
             int2 np = clamp(gp + kOffsets[i], int2(0, 0), maxG);
             float dn = depthTex.Load(int3(np, 0));
             float2 mn = motionTex.Load(int3(np, 0)) * mScale;
             float denom = max(1.0 - min(d0, dn), 1e-3);
-            maxDepthDiff = max(maxDepthDiff, abs(dn - d0) / denom);
-            maxMotionDiff = max(maxMotionDiff, length(mn - m0));
+            float dDiff = abs(dn - d0) / denom;
+            float mDiff = length(mn - m0);
+            // Weight outer rings slightly less so distant background edges don't trigger.
+            float ringW = i < 4u ? 1.0 : (i < 8u ? 0.85 : 0.7);
+            maxDepthDiff = max(maxDepthDiff, dDiff * ringW);
+            maxMotionDiff = max(maxMotionDiff, mDiff * ringW);
         }
         float depthEdge = smoothstep(0.015, 0.08, maxDepthDiff);
-        float motionEdge = smoothstep(0.5, 2.5, maxMotionDiff);
+        float motionEdge = smoothstep(0.35, 2.0, maxMotionDiff);
         float silhouette = depthEdge * motionEdge;
-        delta *= (1.0 - saturate(haloGuard) * 0.85 * silhouette);
+        delta *= (1.0 - saturate(haloGuard) * 0.95 * silhouette);
     }
 
     float p = min(origPeak, 1.5);
