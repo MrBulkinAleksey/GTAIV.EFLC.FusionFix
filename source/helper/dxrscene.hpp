@@ -4116,7 +4116,9 @@ namespace DxrScene
                                     const int32_t ay = int32_t(std::floor(sceneInput[a].Transform[1][3] / 96.f));
                                     const int32_t bx = int32_t(std::floor(sceneInput[b].Transform[0][3] / 96.f));
                                     const int32_t by = int32_t(std::floor(sceneInput[b].Transform[1][3] / 96.f));
-                                    return ax != bx ? ax < bx : ay < by;
+                                    if (ax != bx) return ax < bx;
+                                    if (ay != by) return ay < by;
+                                    return sceneInput[a].CameraVisible() < sceneInput[b].CameraVisible();
                                 });
                             for (uint32_t k = dynamic; k < total; ++k)
                             {
@@ -4662,8 +4664,9 @@ namespace DxrScene
                 if (i < dynamic) ++placedDynamic;
                 if (placed < staticChunkable.size())
                     staticChunkable[placed] = (i >= dynamic && bottom.rigidOpaque && bottom.staticGeom &&
-                        desc.InstanceMask == 1u && desc.InstanceContributionToHitGroupIndex == 0u &&
-                        desc.Flags == 0u && !fading && !page) ? 1u : 0u;
+                        (desc.InstanceMask == 1u || desc.InstanceMask == (1u | CameraMask)) &&
+                        desc.InstanceContributionToHitGroupIndex == 0u &&
+                        desc.Flags == 0u && !fading && !page) ? uint8_t(desc.InstanceMask) : 0u;
                 ++placed;
             }
             if (!reuseStatic) lastPlacedDynamic = placedDynamic;
@@ -4844,7 +4847,8 @@ namespace DxrScene
                     uint32_t s = placedDynamic;
                     while (s < count)
                     {
-                        if (s >= staticChunkable.size() || !staticChunkable[s])
+                        const uint8_t mask = s < staticChunkable.size() ? staticChunkable[s] : 0u;
+                        if (!mask)
                         {
                             chunkedDescs.push_back(previousDescs[s++]);
                             continue;
@@ -4852,7 +4856,7 @@ namespace DxrScene
                         const int32_t cx = int32_t(std::floor(previousDescs[s].Transform[0][3] / 96.f));
                         const int32_t cy = int32_t(std::floor(previousDescs[s].Transform[1][3] / 96.f));
                         uint32_t e = s + 1;
-                        while (e < count && e < staticChunkable.size() && staticChunkable[e] && (e - s) < MaxChunkSize)
+                        while (e < count && e < staticChunkable.size() && staticChunkable[e] == mask && (e - s) < MaxChunkSize)
                         {
                             const int32_t nx = int32_t(std::floor(previousDescs[e].Transform[0][3] / 96.f));
                             const int32_t ny = int32_t(std::floor(previousDescs[e].Transform[1][3] / 96.f));
@@ -4868,7 +4872,7 @@ namespace DxrScene
                         }
                         uint64_t hash = 14695981039346656037ull;
                         auto mix = [&](uint64_t v) { hash ^= v; hash *= 1099511628211ull; };
-                        mix(s); mix(len);
+                        mix(len);
                         for (uint32_t k = s; k < e; ++k)
                         {
                             mix(previousMeshes[k]);
@@ -4944,7 +4948,7 @@ namespace DxrScene
                             D3D12_RAYTRACING_INSTANCE_DESC cd{};
                             cd.Transform[0][0] = cd.Transform[1][1] = cd.Transform[2][2] = 1.f;
                             cd.InstanceID = s;
-                            cd.InstanceMask = 1u;
+                            cd.InstanceMask = mask;
                             cd.InstanceContributionToHitGroupIndex = 2u; // ChunkedInstance
                             cd.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE;
                             cd.AccelerationStructure = cIt->second.blas->GetGPUVirtualAddress();
