@@ -105,6 +105,7 @@ workspace "GTAIV.EFLC.FusionFix"
 
    includedirs { "source" }
    includedirs { "source/includes" }
+   includedirs { "source/helper/include" }
    includedirs { "source/ledsdk" }
    includedirs { "source/dxsdk" }
    libdirs { "source/ledsdk" }
@@ -311,11 +312,12 @@ project "GTAIV.EFLC.FusionFix.Helper"
    -- Must not overwrite the plugin's GTAIV.EFLC.FusionFix.pdb in the same folder
    symbolspath "$(OutDir)GTAIV.EFLC.FusionFix.Helper.pdb"
 
-   files { "source/helper/*.cpp", "source/helper/*.hpp", "source/includes/renderer/*.hpp", "source/helper/*.inl" }
-   files { "source/includes/upscaler_protocol.hpp", "source/includes/raytracing_scene_protocol.hpp" }
+   files { "source/helper/*.cpp", "source/helper/*.hpp", "source/helper/include/renderer/*.hpp", "source/helper/*.inl" }
+   files { "source/helper/include/upscaler_protocol.hpp", "source/helper/include/raytracing_scene_protocol.hpp" }
    files { "source/resources/Versioninfo.rc" }
 
    includedirs { "build" }
+   includedirs { "source/helper/include" }
    includedirs { "source/includes" }
    includedirs { "external/dlss/include" }
    includedirs { "external/fidelityfx/api/include" }
