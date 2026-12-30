@@ -30,10 +30,11 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     // The central 8x8x4 cells are exactly one eighth of the grid.
     bool nearEye = all(id.xy >= 4u) && all(id.xy < 12u) && id.z >= 2u && id.z < 6u;
     float skipRate = (flags & FlagAdaptive) ? (nearEye ? 0.40 : 0.80) : 0.75;
-    bool update = !valid || Random(state) >= skipRate * budgetPressure;
+    const float probePressure = (flags & FlagAdaptive) ? max(budgetPressure, 0.55) : budgetPressure;
+    bool update = !valid || Random(state) >= skipRate * probePressure;
     // Transfer slots from unchanged probes to changed neighbours. Keep
     // newly exposed cells and the exact per-wave ray budget even in traffic.
-    if ((flags & FlagAdaptive) && budgetPressure > 0.0)
+    if ((flags & FlagAdaptive) && probePressure > 0.0)
     {
         // Periodically protect each unchanged cell from starvation.
         bool donate = valid && update && !changed && ((lane + frame) & 3u) != 0u;
@@ -95,7 +96,7 @@ void UpdateProbes(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         HitInfo hit;
         float3 incident = lerp(skyHorizonColor, skyZenithColor, saturate(ray.Direction.z)) * saturate(ray.Direction.z);
         float d = ray.TMax;
-        if (TraceMaterial(ray, RAY_FLAG_NONE, true, hit))
+        if (TraceMaterial(ray, RAY_FLAG_FORCE_OPAQUE, true, hit))
         {
             d = hit.t;
             LightEvalOptions probe = SurfaceLightOptions();
