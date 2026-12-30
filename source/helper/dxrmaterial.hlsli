@@ -727,12 +727,27 @@ bool IntersectMaterial(RayDesc ray, uint rayFlags, bool coarse, bool bend,
 {
     surfaceHit = (SurfaceHit)0;
     transform = (float3x4)0;
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
 #ifdef DXR_COMPACT_TRACE
     bend = false;
 #endif
     float nearestPane = min(24.0,ray.TMax);
     bool panes = bend && !coarse && (!debugView || debugView == 8u) && budgetPressure < 0.5 && nearestPane > ray.TMin;
+    [branch] if ((rayFlags & RAY_FLAG_FORCE_OPAQUE) && !panes)
+    {
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_OPAQUE> oq;
+        oq.TraceRayInline(scene, rayFlags, solidMask, ray);
+        oq.Proceed();
+        if (oq.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+        surfaceHit.t = oq.CommittedRayT();
+        surfaceHit.front = oq.CommittedTriangleFrontFace();
+        surfaceHit.instanceId = oq.CommittedInstanceID();
+        surfaceHit.primitiveId = oq.CommittedPrimitiveIndex();
+        surfaceHit.bary = oq.CommittedTriangleBarycentrics();
+        surfaceHit.local = mul(oq.CommittedWorldToObject3x4(), float4(ray.Origin + ray.Direction * surfaceHit.t, 1.0));
+        transform = oq.CommittedObjectToWorld3x4();
+        return true;
+    }
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     [branch] if (panes)
     {
         RayDesc segment = ray;

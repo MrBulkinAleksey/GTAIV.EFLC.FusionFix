@@ -566,12 +566,37 @@ void TraceDiffuseHits(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         StoreScreenDiffuse(at,screen);
         return;
     }
-    const bool distantDiffuse = dot(ray.Origin,ray.Origin) > (12.0 * 12.0);
+    const bool distantDiffuse = dot(ray.Origin,ray.Origin) > (8.0 * 8.0);
     ray.Origin += EyePosition();
-    const uint diffuseFlags = (distantDiffuse && !(passOptions.w & HasLodTransitions)) ?
-        RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
+    [branch] if (distantDiffuse)
+    {
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_OPAQUE> q;
+        q.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
+        q.Proceed();
+        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+        {
+            giReservoirs[at+uint2(3,0)] = 0u;
+            return;
+        }
+        float t = q.CommittedRayT();
+        float2 bary = q.CommittedTriangleBarycentrics();
+        const bool needLocal = (q.CommittedInstanceContributionToHitGroupIndex() & LocalHitPosition) != 0u;
+        giReservoirs[at] = asuint(t);
+        giReservoirs[at+uint2(1,0)] = asuint(bary.x);
+        giReservoirs[at+uint2(2,0)] = asuint(bary.y);
+        giReservoirs[at+uint2(3,0)] = DiffuseHitTag(q.CommittedInstanceID(),q.CommittedTriangleFrontFace(),needLocal);
+        giReservoirs[at+uint2(0,1)] = q.CommittedPrimitiveIndex();
+        [branch] if (needLocal)
+        {
+            float3 local = mul(q.CommittedWorldToObject3x4(),float4(ray.Origin+ray.Direction*t,1));
+            giReservoirs[at+uint2(1,1)] = asuint(local.x);
+            giReservoirs[at+uint2(2,1)] = asuint(local.y);
+            giReservoirs[at+uint2(3,1)] = asuint(local.z);
+        }
+        return;
+    }
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-    q.TraceRayInline(scene,diffuseFlags,WorldMask,ray);
+    q.TraceRayInline(scene, RAY_FLAG_NONE, WorldMask, ray);
     while (q.Proceed())
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
             AcceptCandidateAlpha(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),q.WorldRayDirection(),q.CandidateTriangleRayT()))
