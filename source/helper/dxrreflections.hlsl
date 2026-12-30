@@ -743,11 +743,17 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
     ray.TMax = maxDist;
     // Keep a single traversal at each call site. A second TraceRayInline
     // here also expands every inlined shadow path in reflection shaders.
-    // During transitions the TLAS exposes both LODs as candidates. Distant
-    // queries still skip alpha textures and just select the active side.
     float3 toEye = origin - EyePosition();
-    const bool distant = dot(toEye,toEye) > 35.0*35.0;
-    uint extraFlags = distant && !(passOptions.w & HasLodTransitions) ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
+    const bool distant = dot(toEye,toEye) > 25.0*25.0;
+#ifdef DXR_NRD_DIFFUSE
+    // Secondary shadows for 1-spp NRD-denoised diffuse GI bounces never need
+    // per-leaf alpha cutout testing; a compile-time FORCE_OPAQUE query keeps
+    // traversal purely in hardware and eliminates AcceptCandidateAlpha VGPRs.
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_OPAQUE> masked;
+    masked.TraceRayInline(shadowScene, RAY_FLAG_NONE, WorldMask, ray);
+    masked.Proceed();
+#else
+    uint extraFlags = distant ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> masked;
     masked.TraceRayInline(shadowScene, extraFlags, WorldMask, ray);
     while (masked.Proceed())
@@ -766,6 +772,7 @@ bool QueryBlocker(float3 origin, float3 dir, float maxDist, out bool building, o
                 masked.CandidateTriangleBarycentrics(),dir,footprintDistance,distant || t > 18.0))
             masked.CommitNonOpaqueTriangleHit();
     }
+#endif
     if (masked.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     uint instanceId = masked.CommittedInstanceID();
     uint info = instanceMeta.Load(instanceId * MetaStride + MetaBlockerInfo);

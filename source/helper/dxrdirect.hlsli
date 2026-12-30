@@ -69,7 +69,7 @@ float3 RebuiltLight(HitInfo hit, float3 worldPos, float3 viewDir, LightEvalOptio
         bool visible = false;
         [branch] if (nl > 0.0 || backlit)
             visible = !SecondaryShadow(backlit ? worldPos-normal*0.04 : sunOrigin, sunDirection,
-                min(maxRayDistance, (reflection || storefront) ? 120.0 : 48.0), 0u, probePass, backlit ? 0.04 : sunMinT);
+                min(maxRayDistance, (reflection || storefront) ? 96.0 : 32.0), 0u, probePass, backlit ? 0.04 : sunMinT);
         if (visible && !backlit)
         {
             float3 sunLight = sunColor * sunIntensity * TerminatorWeight(hit,sunDirection);
