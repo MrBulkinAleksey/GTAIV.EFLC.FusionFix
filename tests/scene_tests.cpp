@@ -454,8 +454,8 @@ TEST(interpolated_tire_limits_radial_shrinkage_and_rejects_unrelated_bases)
         current.data[9] = -current.data[6];
         auto replay = old;
         const bool changed = replay.StabilizeSpin(current);
-        if (std::abs(degrees) <= 10) CHECK(!changed && replay.SameUpload(old));
-        if (std::abs(degrees) >= 46) CHECK(changed);
+        if (std::abs(degrees) <= 2) CHECK(!changed && replay.SameUpload(old));
+        if (std::abs(degrees) >= 9) CHECK(changed);
         const float y = (current.data[5]+replay.data[5])*0.5f;
         const float z = (current.data[6]+replay.data[6])*0.5f;
         CHECK(y*y+z*z > 0.95f);
