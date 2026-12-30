@@ -496,7 +496,8 @@ void GatherReflection(uint3 id, out ReflectionJob job)
         // changes per pixel even on tiles classified as calm last frame.
         bool refresh = ((id.x & 3u) | ((id.y & 3u) << 2u)) == (frame & 15u);
         if ((tileRate & 128u) && stable && !contact && variance < 0.075 && speedSquared < 1.25 * 1.25 &&
-            viewDepth > 18.0 && rough > 0.34 && contribution < 0.28 && budgetPressure > 0.0 &&
+            viewDepth > 18.0 && rough > 0.34 && contribution < 0.28 &&
+            ((flags & FlagAdaptive) || budgetPressure > 0.0) &&
             !refresh && any(id.xy & 3u) && skip != 4 && !vehicle)
         {
             if (!skip) CountEvent(56);
