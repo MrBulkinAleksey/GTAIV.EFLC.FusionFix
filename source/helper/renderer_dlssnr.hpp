@@ -34,6 +34,7 @@ namespace RenderScene::DX12
         uint32_t passes = 1;
         float scale = 1.0f;
         float haloGuard = 0.85f;
+        bool interleave = false;
     };
 
     // Optional D3D12 wrapper for DLSSNR-AMD (nvngx.dll_dlssnr.dll).
@@ -96,6 +97,8 @@ namespace RenderScene::DX12
         uint32_t lastPasses = 0;
         bool failed = false;
         bool exposureReset = true;
+        bool interleaveSkipNext = false;
+        bool prevFrameSkipped = false;
 
         Microsoft::WRL::ComPtr<ID3D12RootSignature> proxyRoot;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> exposurePso;
@@ -509,6 +512,8 @@ namespace RenderScene::DX12
             lastPasses = 0;
             failed = false;
             exposureReset = true;
+            interleaveSkipNext = false;
+            prevFrameSkipped = false;
             if (log) log("DLSSNR-AMD ready at %ux%u (output %ux%u)", nrW, nrH, outW, outH);
             return true;
         }
@@ -521,11 +526,14 @@ namespace RenderScene::DX12
             bool reset, const DlssNrControls& controls = {}, DlssNrLog log = nullptr)
         {
             if (!Ready() || !cmd || !outputTex || !renderW || !renderH) return false;
-            if (controls.intensity <= 0.0f) return true;
+            if (controls.intensity <= 0.0f)
+            {
+                interleaveSkipNext = false;
+                prevFrameSkipped = false;
+                return true;
+            }
             const uint32_t targetPasses = controls.passes < 1u ? 1u : (controls.passes > kMaxPasses ? kMaxPasses : controls.passes);
 
-            const bool resetExp = reset || exposureReset;
-            exposureReset = false;
             ProxyConstants pc{};
             pc.outWidth = outWidth;
             pc.outHeight = outHeight;
@@ -533,10 +541,36 @@ namespace RenderScene::DX12
             pc.nrHeight = nrHeight;
             pc.guideWidth = renderW;
             pc.guideHeight = renderH;
-            pc.reset = resetExp ? 1u : 0u;
             pc.haloGuard = controls.haloGuard;
             pc.mvScaleX = mvScaleX;
             pc.mvScaleY = mvScaleY;
+
+            // Interleaved mode: on alternate frames skip DLSSNR-AMD completely and
+            // motion-reproject the previous frame's neural detail delta onto outputTex.
+            if (controls.interleave && interleaveSkipNext && !reset && !exposureReset &&
+                lastPasses == targetPasses && lastPasses > 0u)
+            {
+                interleaveSkipNext = false;
+                prevFrameSkipped = true;
+                pc.reset = 2u; // bit 1 = reproject previous frame's NR delta
+                if (lastPasses % 2u == 1u)
+                {
+                    Transition(cmd, proxyOutput.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    BindProxy(cmd, decodePso.Get(), 1, pc);
+                    cmd->Dispatch((outWidth + 7u) / 8u, (outHeight + 7u) / 8u, 1);
+                    Transition(cmd, proxyOutput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
+                else
+                {
+                    BindProxy(cmd, decodePso.Get(), 2, pc);
+                    cmd->Dispatch((outWidth + 7u) / 8u, (outHeight + 7u) / 8u, 1);
+                }
+                return true;
+            }
+
+            const bool resetExp = reset || exposureReset;
+            exposureReset = false;
+            pc.reset = resetExp ? 1u : 0u;
 
             const bool scaled = (nrWidth != outWidth || nrHeight != outHeight) && proxyDepth && proxyMotion;
             // 1. Update smoothed auto-exposure and encode linear HDR outputTex -> sRGB proxyInput + proxyBase
@@ -562,12 +596,16 @@ namespace RenderScene::DX12
                 Transition(cmd, proxyMotion.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
 
+            // When the previous frame was skipped, DLSSNR's internal temporal history is
+            // 2 frames old; scale MVs by 2x so static world camera motion stays aligned.
+            const float mvStep = (!reset && prevFrameSkipped) ? 2.0f : 1.0f;
+            prevFrameSkipped = false;
             ID3D12Resource* evalDepth = scaled ? proxyDepth.Get() : depthTex;
             ID3D12Resource* evalMotion = scaled ? proxyMotion.Get() : motionTex;
             const uint32_t evalGuideW = scaled ? nrWidth : renderW;
             const uint32_t evalGuideH = scaled ? nrHeight : renderH;
-            const float evalMvScaleX = scaled ? mvScaleX * (float(nrWidth) / float(renderW)) : mvScaleX;
-            const float evalMvScaleY = scaled ? mvScaleY * (float(nrHeight) / float(renderH)) : mvScaleY;
+            const float evalMvScaleX = (scaled ? mvScaleX * (float(nrWidth) / float(renderW)) : mvScaleX) * mvStep;
+            const float evalMvScaleY = (scaled ? mvScaleY * (float(nrHeight) / float(renderH)) : mvScaleY) * mvStep;
 
             // 2. Run 1..kMaxPasses of DLSSNR-AMD ping-ponging between proxyInput and proxyOutput.
             // Taper macro-tone and intensity on subsequent passes so stacking adds
@@ -641,6 +679,7 @@ namespace RenderScene::DX12
                 completedPasses = p + 1;
             }
             lastPasses = completedPasses;
+            interleaveSkipNext = controls.interleave && completedPasses > 0u;
 
             // 3. Decode the last completed pass back to full-res linear HDR outputTex and restore states
             //    (outputTex = UAV, proxyInput = SRV, proxyOutput = UAV, proxyBase = SRV)
@@ -700,6 +739,8 @@ namespace RenderScene::DX12
             outWidth = outHeight = nrWidth = nrHeight = lastPasses = 0;
             failed = false;
             exposureReset = true;
+            interleaveSkipNext = false;
+            prevFrameSkipped = false;
         }
 
         void Shutdown()

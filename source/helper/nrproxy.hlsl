@@ -151,8 +151,9 @@ void NrProxyDecode(uint3 id : SV_DispatchThreadID)
     float origPeak = max(origScaled.r, max(origScaled.g, origScaled.b));
     float3 origMapped = origScaled / (1.0 + origPeak);
 
+    const bool reproject = (reset & 2u) != 0u;
     float3 delta;
-    if (nrWidth == outWidth && nrHeight == outHeight)
+    if (!reproject && nrWidth == outWidth && nrHeight == outHeight)
     {
         float3 srgb = src.Load(int3(id.xy, 0)).rgb;
         srgb = float3(
@@ -164,17 +165,46 @@ void NrProxyDecode(uint3 id : SV_DispatchThreadID)
     else
     {
         float2 uv = (float2(id.xy) + 0.5) / float2(outWidth, outHeight);
-        float3 nrSrgb = src.SampleLevel(linClamp, uv, 0).rgb;
-        float3 baseSrgb = baseTex.SampleLevel(linClamp, uv, 0).rgb;
-        nrSrgb = float3(
-            isfinite(nrSrgb.x) ? saturate(nrSrgb.x) : 0.0,
-            isfinite(nrSrgb.y) ? saturate(nrSrgb.y) : 0.0,
-            isfinite(nrSrgb.z) ? saturate(nrSrgb.z) : 0.0);
-        baseSrgb = float3(
-            isfinite(baseSrgb.x) ? saturate(baseSrgb.x) : 0.0,
-            isfinite(baseSrgb.y) ? saturate(baseSrgb.y) : 0.0,
-            isfinite(baseSrgb.z) ? saturate(baseSrgb.z) : 0.0);
-        delta = SrgbToLinear(nrSrgb) - SrgbToLinear(baseSrgb);
+        float2 sampleUv = uv;
+        bool validSample = true;
+        if (reproject && guideWidth > 0u && guideHeight > 0u)
+        {
+            int2 maxG = int2(guideWidth - 1u, guideHeight - 1u);
+            int2 gp = min(int2(uv * float2(guideWidth, guideHeight)), maxG);
+            float2 m = motionTex.Load(int3(gp, 0)) * float2(mvScaleX, mvScaleY);
+            sampleUv = uv + m / float2(guideWidth, guideHeight);
+            if (!all(isfinite(sampleUv)) || any(sampleUv < 0.0) || any(sampleUv > 1.0))
+                validSample = false;
+        }
+
+        if (!validSample)
+        {
+            delta = 0.0;
+        }
+        else
+        {
+            float3 nrSrgb = src.SampleLevel(linClamp, sampleUv, 0).rgb;
+            float3 baseSrgb = baseTex.SampleLevel(linClamp, sampleUv, 0).rgb;
+            nrSrgb = float3(
+                isfinite(nrSrgb.x) ? saturate(nrSrgb.x) : 0.0,
+                isfinite(nrSrgb.y) ? saturate(nrSrgb.y) : 0.0,
+                isfinite(nrSrgb.z) ? saturate(nrSrgb.z) : 0.0);
+            baseSrgb = float3(
+                isfinite(baseSrgb.x) ? saturate(baseSrgb.x) : 0.0,
+                isfinite(baseSrgb.y) ? saturate(baseSrgb.y) : 0.0,
+                isfinite(baseSrgb.z) ? saturate(baseSrgb.z) : 0.0);
+            float3 baseLin = SrgbToLinear(baseSrgb);
+            delta = SrgbToLinear(nrSrgb) - baseLin;
+            if (reproject)
+            {
+                // Fade out reprojected delta on disoccluded pixels where the
+                // previous frame's encoded baseline disagrees with current color.
+                float3 diff = abs(baseLin - origMapped);
+                float maxDiff = max(diff.r, max(diff.g, diff.b));
+                float conf = 1.0 - smoothstep(0.10, 0.30, maxDiff);
+                delta *= conf;
+            }
+        }
     }
 
     if (haloGuard > 0.0 && guideWidth > 0u && guideHeight > 0u)

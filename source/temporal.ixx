@@ -391,6 +391,7 @@ public:
     static inline uint32_t nNeuralRenderingPasses = 1;
     static inline float fNeuralRenderingScale = 1.0f;
     static inline float fNeuralRenderingHaloGuard = 0.85f;
+    static inline bool bNeuralRenderingInterleave = false;
     static inline float sharpnessByScale[3]{};
     static inline bool bReactiveMask = true;
     static inline float fReactiveScale = 2.0f;
@@ -2642,6 +2643,7 @@ public:
         frame.NeuralRenderingParams.Passes = nNeuralRenderingPasses;
         frame.NeuralRenderingParams.Scale = fNeuralRenderingScale;
         frame.NeuralRenderingParams.HaloGuard = fNeuralRenderingHaloGuard;
+        frame.NeuralRenderingParams.Interleave = bNeuralRenderingInterleave ? 1u : 0u;
         frame.HighDynamicRange = HDROutput::IsActive();
         frame.HudLess = frame.FrameGeneration && FrameGeneration::UsesHudLess();
         frame.ResetGeneration = frame.HudLess && HDROutput::BeginCaptureNeedsReset();
@@ -3118,6 +3120,7 @@ public:
         nNeuralRenderingPasses = static_cast<uint32_t>(std::clamp(iniReader.ReadInteger("ANTIALIASING", "NeuralRenderingPasses", 1), 1, 4));
         fNeuralRenderingScale = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "NeuralRenderingScale", 1.0f), 0.5f, 1.0f);
         fNeuralRenderingHaloGuard = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "NeuralRenderingHaloGuard", 0.85f), 0.0f, 1.0f);
+        bNeuralRenderingInterleave = iniReader.ReadInteger("ANTIALIASING", "NeuralRenderingInterleave", 0) != 0;
         bObjectMotionVectors = iniReader.ReadInteger("ANTIALIASING", "ObjectMotionVectors", 1) != 0;
         fCameraCutDistance = std::max(IniReload::ReadFinite(iniReader, "ANTIALIASING", "CameraCutDistance", 25.0f), 1.0f);
         nDLSSPreset = std::clamp(iniReader.ReadInteger("ANTIALIASING", "DLSSPreset", 0), 0, 15);

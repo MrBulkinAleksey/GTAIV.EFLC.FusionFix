@@ -2967,6 +2967,7 @@ namespace
                     nrControls.passes = shared.NeuralRendering.Passes;
                     nrControls.scale = shared.NeuralRendering.Scale;
                     nrControls.haloGuard = shared.NeuralRendering.HaloGuard;
+                    nrControls.interleave = shared.NeuralRendering.Interleave != 0;
                     auto cmd = device.BeginImmediate();
                     createdNr = nr.Create(device.device.Get(), cmd,
                         device.Texture(T::Output), device.Texture(T::Depth), device.Texture(T::Motion),
@@ -3357,6 +3358,7 @@ namespace
                 nrControls.passes = shared.NeuralRendering.Passes;
                 nrControls.scale = shared.NeuralRendering.Scale;
                 nrControls.haloGuard = shared.NeuralRendering.HaloGuard;
+                nrControls.interleave = shared.NeuralRendering.Interleave != 0;
                 // Pass raw undilated T::Motion so DLSSNR-AMD's own depth-guided
                 // motion sampling doesn't double-dilate foreground car/ped edges
                 // into the background (which causes trailing halos).

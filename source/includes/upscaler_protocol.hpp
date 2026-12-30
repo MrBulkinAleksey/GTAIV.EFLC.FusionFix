@@ -312,7 +312,7 @@ namespace UpscalerProtocol
         uint32_t Passes = 1;
         float Scale = 1.0f;
         float HaloGuard = 0.85f;
-        uint32_t Reserved = 0;
+        uint32_t Interleave = 0;
     };
     static_assert(sizeof(NeuralRenderingParams) == 40);
 
