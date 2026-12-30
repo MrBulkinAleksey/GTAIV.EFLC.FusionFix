@@ -1348,6 +1348,7 @@ namespace DxrScene
             uint64_t bytes = 0;
             uint32_t lastUsedTick = 0;
             uint32_t count = 0;
+            std::vector<uint64_t> meshes;
         };
         std::unordered_map<uint64_t, StaticChunk> staticChunks;
         ComPtr<ID3D12Resource> chunkScratch;
@@ -1368,6 +1369,35 @@ namespace DxrScene
             chunkedDescs.clear();
             chunkedValid = false;
             lastChunkedCount = 0;
+        }
+
+        bool EvictStaticChunks(const std::vector<uint64_t>& sortedEvictedMeshes)
+        {
+            if (sortedEvictedMeshes.empty() || staticChunks.empty()) return false;
+            bool removed = false;
+            for (auto it = staticChunks.begin(); it != staticChunks.end();)
+            {
+                bool hit = false;
+                for (uint64_t id : it->second.meshes)
+                {
+                    if (std::binary_search(sortedEvictedMeshes.begin(), sortedEvictedMeshes.end(), id))
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit)
+                {
+                    if (it->second.blas)
+                        RetireResource(std::move(it->second.blas), it->second.bytes, MeshBuffer::None,
+                            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+                    it = staticChunks.erase(it);
+                    removed = true;
+                }
+                else ++it;
+            }
+            if (removed) chunkedValid = false;
+            return removed;
         }
         struct BuildTrace
         {
@@ -3824,10 +3854,11 @@ namespace DxrScene
             descriptorMeshes.BeginPacket(0);
             stages.releases = ReclaimRetired(releaseHeadroom);
             QueryPerformanceCounter(&stages.reclaimed);
+            bool staticChunksEvicted = false;
             if (scanInstances)
             {
                 const size_t beforeEvict = bottoms.size();
-                bool staticEvicted = false;
+                std::vector<uint64_t> evictedStaticMeshes;
                 for (auto it = bottoms.begin(); it != bottoms.end();)
                 {
                     auto& bottom = it->second;
@@ -3859,7 +3890,7 @@ namespace DxrScene
                     }
                     if (bottom.staticGeom)
                     {
-                        staticEvicted = true;
+                        evictedStaticMeshes.push_back(it->first);
                         RetireResource(std::move(bottom.staticGeom),0,MeshBuffer::None,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     }
                     FreeWords(bottom.triangleOffset, bottom.Words());
@@ -3868,7 +3899,11 @@ namespace DxrScene
                     it = bottoms.erase(it);
                 }
                 evicted = bottoms.size() != beforeEvict;
-                if (staticEvicted) ClearStaticChunks();
+                if (!evictedStaticMeshes.empty())
+                {
+                    std::sort(evictedStaticMeshes.begin(), evictedStaticMeshes.end());
+                    staticChunksEvicted = EvictStaticChunks(evictedStaticMeshes);
+                }
             }
             evicted |= TrimDetail();
             QueryPerformanceCounter(&stages.residency);
@@ -4105,20 +4140,42 @@ namespace DxrScene
                     if (!sameTail && !movedTail)
                     {
                         OrderRange(dynamic,total,previousDynamicCount,oldSize,true);
-                        // Group static instances by 96 m world cell so rigid-opaque meshes
+                        // Group static instances by 96 m world cell and chunkability so rigid-opaque meshes
                         // in the same block occupy contiguous residentMeta slots for chunk BLASes.
                         if (total > dynamic + 8)
                         {
+                            struct CellSortKey { int32_t x, y; uint8_t group; };
+                            std::vector<CellSortKey> cellKeys(total);
+                            for (uint32_t k = dynamic; k < total; ++k)
+                            {
+                                const uint32_t idx = slotOrder[k];
+                                const auto& item = sceneInput[idx];
+                                uint8_t group = 0u;
+                                if ((item.Flags & (Protocol::InstanceFlags::StaticArchitecture | Protocol::InstanceFlags::StaticProp)) != 0 &&
+                                    (item.Surface & Protocol::SurfaceFlags::LodTransition) == 0 &&
+                                    !item.PlanarReflector() && !Protocol::ClosedMedium(item) &&
+                                    TopPlan::SurfaceMask(item.Flags) == 1u &&
+                                    RenderScene::BasisDeterminant(item.Transform[0], item.Transform[1], item.Transform[2]) >= 0.0f)
+                                {
+                                    auto bIt = bottoms.find(item.Id);
+                                    if (bIt != bottoms.end() && bIt->second.rigidOpaque && bIt->second.staticGeom &&
+                                        !bIt->second.storefront && !bIt->second.emissive && !bIt->second.cutout)
+                                        group = item.CameraVisible() ? 2u : 1u;
+                                }
+                                cellKeys[idx] = {
+                                    int32_t(std::floor(item.Transform[0][3] / 96.f)),
+                                    int32_t(std::floor(item.Transform[1][3] / 96.f)),
+                                    group
+                                };
+                            }
                             std::stable_sort(slotOrder.begin() + dynamic, slotOrder.begin() + total,
                                 [&](uint32_t a, uint32_t b)
                                 {
-                                    const int32_t ax = int32_t(std::floor(sceneInput[a].Transform[0][3] / 96.f));
-                                    const int32_t ay = int32_t(std::floor(sceneInput[a].Transform[1][3] / 96.f));
-                                    const int32_t bx = int32_t(std::floor(sceneInput[b].Transform[0][3] / 96.f));
-                                    const int32_t by = int32_t(std::floor(sceneInput[b].Transform[1][3] / 96.f));
-                                    if (ax != bx) return ax < bx;
-                                    if (ay != by) return ay < by;
-                                    return sceneInput[a].CameraVisible() < sceneInput[b].CameraVisible();
+                                    const auto& ka = cellKeys[a];
+                                    const auto& kb = cellKeys[b];
+                                    if (ka.x != kb.x) return ka.x < kb.x;
+                                    if (ka.y != kb.y) return ka.y < kb.y;
+                                    return ka.group < kb.group;
                                 });
                             for (uint32_t k = dynamic; k < total; ++k)
                             {
@@ -4843,7 +4900,7 @@ namespace DxrScene
                     bool allBuilt = true;
                     constexpr uint32_t MaxChunksPerFrame = 4u;
                     constexpr uint32_t MinChunkSize = 8u;
-                    constexpr uint32_t MaxChunkSize = 128u;
+                    constexpr uint32_t MaxChunkSize = 64u;
                     uint32_t s = placedDynamic;
                     while (s < count)
                     {
@@ -4931,6 +4988,8 @@ namespace DxrScene
                                     chunk.bytes = info.ResultDataMaxSizeInBytes;
                                     chunk.count = len;
                                     chunk.lastUsedTick = buildTick;
+                                    chunk.meshes.reserve(len);
+                                    for (uint32_t j = 0; j < len; ++j) chunk.meshes.push_back(previousMeshes[s + j]);
                                     chunk.blas = Buffer(chunk.bytes, false,
                                         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true, L"DxrStaticChunkBlas");
                                     cb.DestAccelerationStructureData = chunk.blas->GetGPUVirtualAddress();
@@ -4968,7 +5027,7 @@ namespace DxrScene
                     {
                         for (auto it = staticChunks.begin(); it != staticChunks.end();)
                         {
-                            if (buildTick - it->second.lastUsedTick > 300)
+                            if (buildTick - it->second.lastUsedTick > 60)
                             {
                                 if (it->second.blas)
                                     RetireResource(std::move(it->second.blas), it->second.bytes, MeshBuffer::None,
@@ -5013,7 +5072,7 @@ namespace DxrScene
                 // On RX 7600M XT (!stableTop), restrict refits strictly to motion packets.
                 const bool canUpdate = useChunkedTop
                     ? ((stableTop ? reuseStatic : (motion && !membershipChanged)) &&
-                        !chunksChanged && !evicted && chunkedDescs.size() == lastChunkedCount)
+                        !chunksChanged && !staticChunksEvicted && chunkedDescs.size() == lastChunkedCount)
                     : (stableTop ? sameLayout && !churn :
                         motion && !membershipChanged && priorWorldCount == worldCount && previousSize == nextSize);
                 if (canUpdate && drift < 32.0f && refits < 120)
