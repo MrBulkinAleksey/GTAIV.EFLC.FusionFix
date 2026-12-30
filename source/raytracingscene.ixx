@@ -3004,15 +3004,17 @@ namespace
                     const bool lightLayer = emissive && (forward || strong || additiveBlend) && !reflectiveFixture && !vehicleLamp;
                     const bool pedPropForward = (selection == DrawableMeshes::PedProp || selection == DrawableMeshes::Ped) &&
                         forward && !opaqueFixture;
+                    const bool foliageCutout = names.Matches("gta_trees", true) || names.Matches("gta_trees_extended", true) ||
+                        names.Matches("gta_grass", true) || names.Matches("gta_cutout_fence", true);
                     if (selection == DrawableMeshes::Storefronts && !storefront && !lightLayer)
                         continue;
-                    if (forward && !badge && !storefront && !keepFixture && !emissive && !overlay && !pedPropForward &&
+                    if (forward && !badge && !foliageCutout && !storefront && !keepFixture && !emissive && !overlay && !pedPropForward &&
                         !(MaterialFamily(names, 0, true) & (Protocol::InstanceFlags::ThinGlass | Protocol::InstanceFlags::Hair)))
                     {
                         ++skipped;
                         continue;
                     }
-                    result.push_back({ geometry, shader, badge || bucket == 2 || bucket == 3 || pedPropForward || (emissive && !reflectiveFixture),
+                    result.push_back({ geometry, shader, badge || foliageCutout || bucket == 2 || bucket == 3 || pedPropForward || (emissive && !reflectiveFixture),
                         (bucket == 2 || overlay) && !lightLayer, storefront, emissive, nightEmission, lightLayer, additiveBlend, signal, bone });
                 }
             }
