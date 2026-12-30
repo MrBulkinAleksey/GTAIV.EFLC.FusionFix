@@ -98,6 +98,98 @@ namespace
         fflush(gLog);
     }
 
+    LONG WINAPI UnhandledCrashFilter(EXCEPTION_POINTERS* info)
+    {
+        static std::atomic<bool> crashing{ false };
+        if (crashing.exchange(true))
+            return EXCEPTION_CONTINUE_SEARCH;
+
+        std::unique_lock lock(logMutex, std::try_to_lock);
+        if (!gLog)
+            return EXCEPTION_CONTINUE_SEARCH;
+
+        auto describeAddress = [](const void* addr, char* buf, size_t size)
+        {
+            HMODULE mod = nullptr;
+            if (addr && GetModuleHandleExA(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    reinterpret_cast<LPCSTR>(addr), &mod) && mod)
+            {
+                char path[MAX_PATH]{};
+                const DWORD n = GetModuleFileNameA(mod, path, MAX_PATH);
+                const char* name = path;
+                if (n)
+                {
+                    if (const char* slash = strrchr(path, '\\')) name = slash + 1;
+                    else if (const char* fslash = strrchr(path, '/')) name = fslash + 1;
+                }
+                else
+                {
+                    name = "<unknown>";
+                }
+                const auto offset = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod);
+                snprintf(buf, size, "%s+0x%llX (0x%016llX)", name,
+                    static_cast<unsigned long long>(offset),
+                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(addr)));
+            }
+            else
+            {
+                snprintf(buf, size, "0x%016llX",
+                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(addr)));
+            }
+        };
+
+        SYSTEMTIME time{};
+        GetLocalTime(&time);
+        const auto* rec = info ? info->ExceptionRecord : nullptr;
+        const auto* ctx = info ? info->ContextRecord : nullptr;
+        char where[320]{};
+        describeAddress(rec ? rec->ExceptionAddress : nullptr, where, sizeof(where));
+
+        fprintf(gLog, "[%02d:%02d:%02d.%03d] [UpscalerHelper] CRASH: exception 0x%08X at %s (tid %lu)\n",
+            time.wHour, time.wMinute, time.wSecond, time.wMilliseconds,
+            rec ? static_cast<unsigned>(rec->ExceptionCode) : 0u,
+            where, static_cast<unsigned long>(GetCurrentThreadId()));
+
+        if (rec && rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2)
+        {
+            const char* op = rec->ExceptionInformation[0] == 0 ? "read" :
+                (rec->ExceptionInformation[0] == 1 ? "write" :
+                (rec->ExceptionInformation[0] == 8 ? "execute" : "access"));
+            fprintf(gLog, "[%02d:%02d:%02d.%03d] [UpscalerHelper] CRASH: AV %s 0x%016llX\n",
+                time.wHour, time.wMinute, time.wSecond, time.wMilliseconds,
+                op, static_cast<unsigned long long>(rec->ExceptionInformation[1]));
+        }
+
+#if defined(_M_X64) || defined(__x86_64__)
+        if (ctx)
+        {
+            fprintf(gLog,
+                "[%02d:%02d:%02d.%03d] [UpscalerHelper] CRASH: RIP=0x%016llX RSP=0x%016llX RBP=0x%016llX "
+                "RAX=0x%016llX RBX=0x%016llX RCX=0x%016llX RDX=0x%016llX\n",
+                time.wHour, time.wMinute, time.wSecond, time.wMilliseconds,
+                static_cast<unsigned long long>(ctx->Rip), static_cast<unsigned long long>(ctx->Rsp),
+                static_cast<unsigned long long>(ctx->Rbp), static_cast<unsigned long long>(ctx->Rax),
+                static_cast<unsigned long long>(ctx->Rbx), static_cast<unsigned long long>(ctx->Rcx),
+                static_cast<unsigned long long>(ctx->Rdx));
+        }
+#endif
+
+        void* frames[16]{};
+        const USHORT captured = RtlCaptureStackBackTrace(0, 16, frames, nullptr);
+        for (USHORT i = 0; i < captured; ++i)
+        {
+            char frameBuf[320]{};
+            describeAddress(frames[i], frameBuf, sizeof(frameBuf));
+            fprintf(gLog, "[%02d:%02d:%02d.%03d] [UpscalerHelper] CRASH:   #%02u %s\n",
+                time.wHour, time.wMinute, time.wSecond, time.wMilliseconds,
+                static_cast<unsigned>(i), frameBuf);
+        }
+
+        fflush(gLog);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
     ID3D12Device* gDredDevice = nullptr;
 
     enum class GpuStage : uint32_t
@@ -3644,6 +3736,7 @@ namespace
 
             auto& shared = *connection.shared;
             gLog = _wfopen(shared.LogPath, L"w");
+            SetUnhandledExceptionFilter(UnhandledCrashFilter);
             Log("GTAIV.EFLC.FusionFix upscaler helper started for process %u", shared.GameProcessId);
 
             // The game's GPU work waits for what this submits: a helper that gets the CPU late, behind the game's own
