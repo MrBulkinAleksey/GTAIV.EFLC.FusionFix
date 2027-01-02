@@ -40,7 +40,7 @@ void ReadSceneRules(CIniReader& reader)
         rule.end = std::clamp(reader.ReadInteger(name,"EndHour",0),0,23);
         rule.gain = reader.ReadFloat(name,"Gain",1.f);
         if (!(rule.gain >= 0 && rule.gain <= 16)) continue;
-        rule.family=uint32_t(std::clamp(reader.ReadInteger(name,"Family",0),0,5));
+        rule.family=uint32_t(std::clamp(reader.ReadInteger(name,"Family",0),0,7));
         rule.edited = reader.ReadInteger(name,"Editor",0)==1;
         rule.hide = reader.ReadInteger(name,"Hide",0)!=0;
         rule.dry = reader.ReadInteger(name,"Dry",0)!=0;
@@ -190,7 +190,7 @@ void SceneEditor()
         bool change=false;
         if (material)
         {
-            if (pressed('M')) { selected.family=(selected.family+1)%6; change=true; }
+            if (pressed('M')) { selected.family=(selected.family+1)%8; change=true; }
             if (pressed('H')) { selected.hide=!selected.hide; change=true; }
             if (pressed('D')) { selected.dry=!selected.dry; change=true; }
             if (pressed('B')) { selected.removeBake=!selected.removeBake; change=true; }
@@ -262,7 +262,7 @@ void SceneEditor()
     Natives::DrawRect(0.5f,0.5f,0.005f,0.008f,255,190,20,255);
     Natives::DrawRect(0.32f,0.13f,0.58f,0.11f,0,0,0,185);
     line(0.08f,"DXR  Tab mode  MMB/Enter pick  Ins save  Backspace reset");
-    constexpr const char* families[]={"auto","metal","masonry","fabric","plastic","road"};
+    constexpr const char* families[]={"auto","metal","masonry","fabric","plastic","road","foliage","fence"};
     line(0.11f,material ? std::format("M {}   H hide   D dry   B remove bake",families[selected.family]) :
         std::string("Light   Num +/- intensity"));
     if (!status.empty()) line(0.18f,status);

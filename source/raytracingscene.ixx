@@ -8605,11 +8605,15 @@ namespace
                 out.Surface = instance.surfaceOverride & Protocol::SurfaceFlags::LodTransition ?
                     (mesh.surface & 0xffffu) | instance.surfaceOverride : mesh.surface | instance.surfaceOverride;
                 const auto family=(out.Surface>>Protocol::SurfaceFlags::FamilyShift)&7u;
-                if (family && family<=5 && !mesh.storefront && !mesh.decal && !mesh.emissive)
+                if (family && !mesh.storefront && !mesh.decal && !mesh.emissive && !mesh.reflector)
                 {
                     namespace I=Protocol::InstanceFlags;
-                    constexpr uint32_t families[]={0,I::Metal,I::Masonry,I::Fabric,I::Plastic,I::Road};
-                    out.Flags=(out.Flags & ~(I::Metal|I::Masonry|I::Fabric|I::Plastic|I::Road)) | families[family];
+                    constexpr uint32_t families[]={0,I::Metal,I::Masonry,I::Fabric,I::Plastic,I::Road,I::Foliage,I::Fence};
+                    constexpr auto mask = I::Metal|I::Masonry|I::Fabric|I::Plastic|I::Road|I::Foliage|I::Fence|I::Grass;
+                    // Placement overrides affect shading and cutout filtering.
+                    // Preserve authored transparency, layer and pane geometry.
+                    if (!(out.Flags & (I::ThinGlass|I::CarPaint|I::Hair|I::VehicleLamp)))
+                        out.Flags = (out.Flags & ~mask) | families[family];
                 }
                 Protocol::SetTintProperties(out);
                 out.Tint = mesh.paintShader && (mesh.surface & Protocol::SurfaceFlags::Tint) ?
