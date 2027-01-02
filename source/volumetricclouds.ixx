@@ -831,7 +831,10 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         // in scene exposure for directions outside the camera frustum.
         if (rayClouds && EnsureRayCloudMap(pDevice) && R.nRayCloudFrame != FrameHistory::Frame())
         {
-            const bool tile = R.nRayCloudFrame && FrameHistory::CanReproject(R.nRayCloudFrame);
+            static GtaIV::RayCloudHistory history;
+            const unsigned now = FrameHistory::Frame();
+            const bool tile = R.nRayCloudFrame && FrameHistory::CanReproject(R.nRayCloudFrame) &&
+                !history.Discontinuous(layer.w,shape.x,lightStrength);
             // Clouds drift slowly; once the hemisphere is seeded, refresh tiles
             // on alternating frames while keeping the hemisphere frame valid.
             if (tile && R.rayCloudFullUpdates > 0 && (FrameHistory::Frame() & 1u))
@@ -840,8 +843,12 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
             }
             else
             {
+                const unsigned index = tile ? history.Pick(now,R.rayCloudSize/R.RayCloudTileSize(),
+                    worldX.z,worldY.z,worldZ.z,sun.x,sun.y,sun.z,R.Cloud.wind,
+                    R.waterGuideFrame && now-R.waterGuideFrame <= 2u,
+                    R.vehicleGlassRequestFrame && now-R.vehicleGlassRequestFrame <= 2u) : 0u;
                 update = GtaIV::RayCloudUpdate::Plan(R.rayCloudSize, R.RayCloudTileSize(),
-                    tile ? R.rayCloudTileUpdates : FrameHistory::Frame(), tile, clouds.width, clouds.height);
+                    index, tile, clouds.width, clouds.height);
                 const float extent = float(update.extent);
                 auto drawHemisphere = [&]
                 {
@@ -875,6 +882,7 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
                 R.nRayCloudFrame = drawHemisphere() ? FrameHistory::Frame() : 0;
                 if (R.nRayCloudFrame)
                 {
+                    history.Commit(now,tile,index,layer.w,shape.x,lightStrength);
                     R.rayCloudEye[0] = worldX.w;
                     R.rayCloudEye[1] = worldY.w;
                     R.rayCloudEye[2] = worldZ.w;

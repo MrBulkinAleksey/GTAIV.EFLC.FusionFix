@@ -176,3 +176,20 @@ TEST(exterior_cloud_direction_round_trips_through_the_dxr_capture)
     view[1][0]=0.f;
     CHECK(!sky.Read(view));
 }
+
+TEST(reflected_clouds_prefer_visible_water_and_bound_age_even_across_wrap)
+{
+    GtaIV::RayCloudHistory h{};
+    unsigned start=~0u-8;
+    h.Commit(start,false,0,0.2f,1.f,0.f);
+    CHECK(h.Discontinuous(0.7f,1.f,0.f));
+    CHECK(!h.Discontinuous(0.25f,1.f,0.f));
+    CHECK(h.Pick(start+2,3,1,0,0,1,0,0,2,true,false)==5);
+    for (unsigned i=1;i<=200;++i)
+    {
+        unsigned now=start+i*2;
+        unsigned index=h.Pick(now,3,i%2 ? 1.f : -1.f,0,0,1,0,0,2,true,true);
+        h.Commit(now,true,index,0.2f,1.f,0.f);
+        for (auto time : h.stamp) CHECK(now-time<36);
+    }
+}
