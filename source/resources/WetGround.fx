@@ -33,6 +33,7 @@ float4 vec4WorldY;
 float4 vec4WorldZ;
 float4 vec4Wet;     // wetness 0..1, the share of flat ground under puddles, rain now 0..1, seconds
 float2 puddleMaterial; // gloss and specular intensity
+float2 vec2Weather; // wind strength and optional world-space noise variation
 float4 vec4Shape;   // 1 / puddle tile in metres, ripple strength, ripples' far end in metres, darkening
 float4 vec4Allow0;  // material categories 0..3 that get wet (1) or not (0)
 float4 vec4Allow1;  // and 4..7
@@ -153,6 +154,8 @@ Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
     float depthGap = max(abs(tangentX.z), abs(tangentY.z)) / max(z, 0.01);
     float slope = area2 > 1e-20 && depthGap < 0.08 ? up : N.z;
     float ground = smoothstep(0.7, 0.95, N.z);
+    float driven = saturate(-dot(N.xy,float2(0.93,0.37)))*saturate(vec2Weather.x)*vec4Wet.z;
+    wet = saturate(wet*(1.0+0.35*driven*(1.0-ground)));
     float flat = smoothstep(0.988, 0.9986, slope) * smoothstep(0.65, 0.88, N.z);
 
     // Use gradients from before the divergent exits for both octaves.
@@ -164,8 +167,23 @@ Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
         float2 tile = P.xy * vec4Shape.x;
         float2 dx = float2(dot(tangentX, vec4WorldX.xyz), dot(tangentX, vec4WorldY.xyz)) * vec4Shape.x;
         float2 dy = float2(dot(tangentY, vec4WorldX.xyz), dot(tangentY, vec4WorldY.xyz)) * vec4Shape.x;
-        n = tex2Dgrad(NoiseTex, tile, dx, dy).r * 0.8 +
-            tex2Dgrad(NoiseTex, tile * 3.7 + 0.31, dx * 3.7, dy * 3.7).r * 0.2;
+        float broad = tex2Dgrad(NoiseTex,tile,dx,dy).r;
+        [branch] if (vec2Weather.y>0.5)
+        {
+            // Interpolate random UV offsets across world cells
+            // with explicit gradients for stable mip selection.
+            float2 cell = floor(tile);
+            float2 weight = smoothstep(0.0,1.0,frac(tile));
+            float2 offset = float2(Hash(cell),Hash(cell+7.0));
+            float2 offsetX = float2(Hash(cell+float2(1,0)),Hash(cell+float2(8,7)));
+            float2 offsetY = float2(Hash(cell+float2(0,1)),Hash(cell+float2(7,8)));
+            float2 offsetXY = float2(Hash(cell+1.0),Hash(cell+8.0));
+            float2 a = lerp(offset,offsetX,weight.x);
+            float2 b = lerp(offsetY,offsetXY,weight.x);
+            float2 shift = lerp(a,b,weight.y);
+            broad = lerp(broad,tex2Dgrad(NoiseTex,tile+shift,dx,dy).r,0.55);
+        }
+        n = broad * 0.8 + tex2Dgrad(NoiseTex, tile * 3.7 + 0.31, dx * 3.7, dy * 3.7).r * 0.2;
         [branch]
         if (distance < 35.0 && vec4TrackGrid.w < 1.0)
         {

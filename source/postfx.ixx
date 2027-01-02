@@ -477,6 +477,7 @@ private:
                 out.RequestedFeatures = R.RTFeatureFlags();
                 out.FeatureFlags = out.RequestedFeatures;
                 out.WaterFlags = R.RTWaterFlags();
+                if (out.WaterFlags && R.nWaterPlanar) out.WaterFlags |= RayTracingSceneProtocol::WaterFlags::Planar;
                 if (out.WaterFlags && R.nWorldShore) out.WaterFlags |= RayTracingSceneProtocol::WaterFlags::Coast;
                 if (out.WaterFlags && R.nOceanFFT) out.WaterFlags |= RayTracingSceneProtocol::WaterFlags::Ocean;
                 if (bDeviceLost || !R.mNormalRT || !R.mNormalRT->mD3DTexture ||

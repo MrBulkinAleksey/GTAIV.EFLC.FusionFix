@@ -1405,7 +1405,7 @@ public:
     float fRTReflectionsFullRoughness = 0.28f;
     float fRTReflectionsRadius = 300.0f;
     float fRTGlassRoughness = 0.12f;
-    int32_t nWorldShore = 0, nOceanFFT = 0;
+    int32_t nWorldShore = 0, nOceanFFT = 0, nWaterPlanar = 0, nWetVariation = 0;
     float fRTWaterIntensity = 1.0f;
     bool RTReflectionHistoryEnabled() const
     {
@@ -2300,6 +2300,8 @@ public:
             IniFloat("REFLECTIONS", "RayTracedReflectionsRadius", &PostFxResource::fRTReflectionsRadius, 200.0f, 25.0f, 600.0f),
             IniFloat("REFLECTIONS", "RayTracedGlassRoughness", &PostFxResource::fRTGlassRoughness, 0.12f, 0.0f, 1.0f),
             IniFloat("REFLECTIONS", "RayTracedVolumeLightBoost", &PostFxResource::fRTVolumeLightBoost, 2.0f, 0.0f, 5.0f),
+            IniInt("REFLECTIONS", "RayTracedWaterPlanar", &PostFxResource::nWaterPlanar, 0, 0, 1),
+            IniInt("WEATHER", "WetGroundVariation", &PostFxResource::nWetVariation, 0, 0, 1),
             IniInt("REFLECTIONS", "RayTracedWorldShore", &PostFxResource::nWorldShore, 0, 0, 1),
             IniInt("REFLECTIONS", "RayTracedOceanFFT", &PostFxResource::nOceanFFT, 0, 0, 1),
             IniFloat("REFLECTIONS", "RayTracedWaterIntensity", &PostFxResource::fRTWaterIntensity, 1.0f, 0.0f, 1.0f),
