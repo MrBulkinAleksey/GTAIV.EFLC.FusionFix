@@ -37,7 +37,7 @@ module;
 #include <renderer/acceleration.hpp>
 #include <renderer/emission.hpp>
 #include <renderer/sprites.hpp>
-#include <renderer/water.hpp>
+#include <coast_survey.hpp>
 #include <dxr_instance_index.hpp>
 #include <surface_atlas.hpp>
 #include <surface_catalog.hpp>
@@ -8057,6 +8057,9 @@ namespace
         // Leave the adapter policy, material flags and saved INI intact.
         if (exactCounts) shared.Frame.Fx.Paint.DisabledQuality |= RenderScene::AccelerationOptions::StableTop;
         shared.WaterMap.eyeHeight = waterEyeHeight;
+        if (shared.Frame.Water & RenderScene::WaterFlags::Coast)
+            GtaIV::coastSurvey.Read(shared.NearWaterMap);
+        else shared.NearWaterMap.count = 0;
         if (profileRays.load()) shared.Frame.Flags |= Protocol::ReflectionFlags::Profile;
         shared.Frame.BlasBudgetMiB = link.blasBudgetMiB;
         shared.Frame.SceneEpoch = epoch;

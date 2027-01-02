@@ -19,6 +19,7 @@ module;
 #include <vector>
 #include <unordered_map>
 #include "FusionLog.hpp"
+#include "coast_survey.hpp"
 #include "raytracing_scene_protocol.hpp"
 
 export module waterreflections;
@@ -131,6 +132,26 @@ export void UpdateReflectionWaterLevel()
         }
     }
     localWaterLevel.store(found ? height : kUnknownWaterLevel, std::memory_order_relaxed);
+    if (PostFxResources.nWorldShore && PostFxResources.RTWaterFlags())
+    {
+        static RenderScene::WaterSampler sampler;
+        RenderScene::WaterGrid next{};
+        if (found && haveEye && std::isfinite(eye[0]) && std::isfinite(eye[1]) &&
+            std::abs(eye[0])<100000.f && std::abs(eye[1])<100000.f)
+        {
+            // Survey a bounded number of new cells per game tick. Look just
+            // above sea level so a high bridge does not become a beach.
+            sampler.Update(eye,next,GetTickCount64(),1.f,32,[&](float x,float y,float& z) {
+                float ground = kUnknownWaterLevel;
+                Natives::GetGroundZFor3dCoord(x,y,height+3.f,&ground);
+                const bool liquid = Natives::GetWaterHeightNoWaves(x,y,height+1.f,&z) && std::isfinite(z);
+                if (liquid && (!std::isfinite(ground) || ground<z+0.07f)) return true;
+                z = !std::isfinite(ground) ? kUnknownWaterLevel : ground>height+0.6f ? -65503.f : 0.f;
+                return false;
+            });
+        }
+        GtaIV::coastSurvey.Publish(next);
+    }
 }
 
 static constexpr RenderStateValue kWaterSSRRenderStates[] =
