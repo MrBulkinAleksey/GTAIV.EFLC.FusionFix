@@ -3551,6 +3551,16 @@ TEST(raster_shadow_tracks_body_displacement_independently_of_the_camera)
     CHECK(!project().hint.Active());
 }
 
+TEST(motion_repair_history_does_not_cross_a_reset_or_masquerade_as_a_caster)
+{
+    RS::DX12::InputHistory grid{42,1280,720,0,0,true,false,false,true,true};
+    const auto previous = grid.Previous(43,false);
+    CHECK(previous.flow && !previous.ReuseCaster(true,true));
+    CHECK(!grid.Previous(43,true).flow);
+    CHECK(!grid.Previous(44,false).flow);
+    CHECK(!(UpscaleInput::ProfileCaster & UpscaleInput::InputColorMask));
+}
+
 TEST(caster_history_resets_on_cuts_gaps_and_lighting_source_changes)
 {
     RS::DX12::InputHistory h{14,1280,800,0,0,true,false,true,false};
@@ -3889,7 +3899,8 @@ TEST(interpolation_bypasses_only_an_empty_motion_refinement)
     {
         CHECK(CanSkipInputDispatch(flags,false));
         CHECK(!CanSkipInputDispatch(flags,true));
-        for (unsigned extra : {InputReflection, OutputMasks, InputLighting, OutputLighting, InputLightingHistory})
+        for (unsigned extra : {InputReflection, OutputMasks, InputLighting, OutputLighting, InputLightingHistory,
+                               InputColorMask, InputFlowHistory, InputRepair, InputMotionDebug, OutputFlow})
             CHECK(!CanSkipInputDispatch(flags | extra,false));
     }
     CHECK(!CanSkipInputDispatch(0u,false));
@@ -6015,6 +6026,11 @@ TEST(scene_receiver_patches_do_not_copy_uv_dependent_finishes)
     CHECK(ShareReceiverMaterial(ReceiverIdentity(17,0,false),false,0));
     CHECK(!ShareReceiverMaterial(ReceiverIdentity(17,0,true),true,0));
     CHECK(!ShareReceiverMaterial(ReceiverIdentity(17,42,true),false,0));
+    for (unsigned film = 1; film <= 31; ++film)
+    {
+        CHECK(!PbrMapAffectsFinish(film << 27u));
+        CHECK(PbrMapAffectsFinish((film << 27u) | 0xff00u));
+    }
     for (unsigned profile = 0; profile < 8; ++profile)
     {
         const unsigned base = (profile << 24u) | 0x00ff0000u;

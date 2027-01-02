@@ -340,7 +340,7 @@ Saving uses zones 2–64 and a 0.5 m radius. Multiple fixtures in that radius sh
 
 ## Manual rules
 
-Use DXRZONE1 through DXRZONE64 in the plugin INI. A positive Radius activates the sphere centered at X, Y, Z. Equal StartHour and EndHour select all hours. The interval 20 to 6 includes midnight. Model = -1 applies Gain to lights. CutLight optionally filters by a case-insensitive scene/light name when a named cutscene source was matched. A nonnegative Model selects a map model by index. The Family values are documented in the INI. Reserve Editor = 1 for the live editor.
+Use DXRZONE1 through DXRZONE64 in the plugin INI. A positive Radius activates the sphere centered at X, Y, Z. Equal StartHour and EndHour select all hours. The interval 20 to 6 includes midnight. Model = -1 applies Gain to lights. CutLight optionally filters by a case-insensitive scene/light name when a named cutscene source was matched. A nonnegative Model selects a map model by index. Family 6 selects foliage and 7 selects fencing. Use 7 for thin grates whose holes must survive the foliage alpha-test limit. These classifications preserve the original geometry and require an alpha-tested source material to expose openings. Reserve Editor = 1 for the live editor.
 
 RemoveBake estimates a local illumination factor from four neighbouring diffuse samples. It can flatten intentional broad colour changes. Use it selectively. The same key under DXRMATERIALS takes exact comma-separated texture names at startup.
 
@@ -379,7 +379,7 @@ Compare the same road, kerb and wall in regular view and DXR reflection albedo v
 
 ### Individual overrides
 
-Use sections `[DXRPBR1]` through `[DXRPBR64]` in the FusionFix INI. Set `Texture` to the exact base diffuse texture name, ignoring case, and restart. The prefix `pack:/` and extension `.dds` are optional. The shipped tyre rule sets only F0, preserving the original gloss map. Clear its Texture field to disable it. Leave any channel at -1 to keep its existing response. `Roughness` runs from smooth to rough with a minimum of 0.045. `Metallic` blends from dielectric (0) to metal (1), tinting reflections with the base colour and reducing diffuse light. `F0` sets dielectric reflectance at normal incidence from 0 to 1. A typical dielectric uses 0.04.
+Use sections `[DXRPBR1]` through `[DXRPBR64]` in the FusionFix INI. Set `Texture` to one or more comma-separated base diffuse names, ignoring case, and restart. `CoatRoughness` controls the DXR clearcoat lobe from 0 to 1 in 31 steps. Use -1 to inherit it. Pane, reflector and emissive metadata take priority. The prefix `pack:/` and extension `.dds` are optional. The shipped tyre rule sets only F0, preserving the original gloss map. Clear its Texture field to disable it. Leave any channel at -1 to keep its existing response. `Roughness` runs from smooth to rough with a minimum of 0.045. `Metallic` blends from dielectric (0) to metal (1), tinting reflections with the base colour and reducing diffuse light. `F0` sets dielectric reflectance at normal incidence from 0 to 1. A typical dielectric uses 0.04.
 
 These settings affect DXR shading on non-emissive surfaces outside storefronts. DXR evaluates these materials with its own lighting even when the hit is visible on screen. Wetness and dirt still apply. The deferred path matches the diffuse texture on sampler zero for entity and fragment draws in the main G-buffer. The patch covers common opaque world, terrain and vehicle shaders. It converts roughness to the game’s gloss encoding and approximates metal reflectance with a scalar derived from the base colour. Only DXR supports coloured metal F0. Forward effects, separate character draws and unsupported shaders retain their original response. Use GGX Lighting for the deferred GGX highlights. SSR reads the resulting G-buffer.
 
@@ -478,6 +478,12 @@ Face a parked car from just above the bonnet in first person. Keep a bright buil
 With G-buffer normals enabled, both passes filter paint normals in world space before following the ray. Rotate the camera past a windscreen reflected in a bonnet. Check the four axial taps at a distance and the eight taps on nearby panels with fine reflections enabled. Cross the 12 m transition while watching the seam between the paint and trim.
 
 Both paths limit pane intersections to five metres from the reflecting paint on nearby vehicles. Check `Vehicle glass replay` with **Ctrl+Shift+F10**. Local SSR requests a replay after a successful trace. The first marked window draw then allocates one render-size RGBA16F target. A cut, resize or switch from helper tracing can leave one frame without a matching replay. Watch for old window silhouettes during that transition. The helper can retain an earlier allocation for fallback. Switching off SSR or `SSRCarWindows` frees it.
+
+## Motion and timing checks
+
+Use enhanced upscaler inputs with FSR or DLSS. Set `MotionRepair = 1` under `[ANTIALIASING]` to test local matching on incomplete motion frames. Full object motion remains the preferred source. To inspect the inputs, turn off frame generation, set `DX12_HELPER_MOTION_DEBUG=1` in the launch environment and restart. Red and green show the incoming and prepared log-luminance errors. Blue marks rejected history. Clear the variable before measuring performance.
+
+Save `GTAIV.EFLC.FusionFix.UpscalerHelper.log` after each run. Run `python source/helper/tools/compare_dxr.py --skip 1 before.log after.log` from the checkout. Compare at the same resolution and weather. Each timing column is a median across complete 300-frame windows. Check the rendered interval separately from DXR time.
 
 ## Reflection and water regression route
 
@@ -623,7 +629,7 @@ Use the ASI and helper from the same package. Set `RayTracingQualityDisable` in 
 | 262144 | Stable dynamic and static slots, including gap filling | Compare `DXR scene slots`, `DXR TLAS packing`, metadata uploads and scene CPU time while driving. |
 | 524288 | Full-packet TLAS updates, capacity retention and the relative compaction threshold | Compare `DXR TLAS decisions`, rebuilds, updates, build and trace time with traffic at the instance cap. |
 | 1048576 | One-frame surface lighting reuse | Enable adaptive GI and ray counters in the normal view. Compare `lighting skips`, diffuse traversal and surface shading while panning past sunlit walls and moving shadows. |
-| 2097152 | Variance-guided GI | Enable adaptive GI and inspect `DXR adaptive GI per frame`. Check convergence on a wall and near moving shadows. |
+| 2097152 | Variance-guided GI, probe cascades, relocation and skyline | Enable adaptive GI and inspect `DXR adaptive GI per frame`. Check convergence on a wall and near moving shadows. |
 | 4194304 | World-space sun blockers | Move around a building corner. Compare `world sun hits` and total shadow rays. |
 | 8388608 | Paired diffuse queues | Enable deferred traversal and sorting. Compare diffuse time on sparse and dense streets. Each group can sort its two 8 × 8 tiles independently. |
 | 16777216 | Plain opaque material path | Compare dry roads and masonry in coarse reflections and diffuse hits. Wet surfaces and custom materials retain their own paths. |
@@ -859,7 +865,7 @@ Replace a texture in the same slot on an opaque wall. Its lighting revision shou
 
 Stream a static blocker 24 to 32 m from a probe. Its depth history must refresh even beyond the 16 m diffuse ray range. The 16 × 16 geometry table groups two probe columns per axis in each 8 m tile. Move through a 24 m lighting grid boundary in both directions. The table scrolls by three tiles and overlapping world positions should preserve the same tags when the geometry is unchanged.
 
-With fog off, move slowly past successive 4 m grid boundaries. Watch the indirect contribution on walls 26 to 28 m away horizontally and on floors 10 to 12 m away vertically. Both the single-probe bounce and the eight-probe interpolation should fade continuously with the camera that produced the completed atlas. Check both directions and repeat with fog on.
+The 1.5, 4 and 8 m probe grids share a maximum of 2,048 scheduled slots per frame in a 4:2:1 ratio over seven frames. Check both sides of a thin wall, doorway corners and the underside of an elevated roadway. Compare with `RayTracingQualityDisable = 2097152` under `[DEBUG]` for the single-grid path. This switch also changes variance-guided GI. With fog off, move slowly past successive 4 m grid boundaries. Watch the indirect contribution on walls 26 to 28 m away horizontally and on floors 10 to 12 m away vertically. Both the single-probe bounce and the eight-probe interpolation should fade continuously with the camera that produced the completed atlas. Check both directions and repeat with fog on.
 
 Load a second world after driving through a dense area. Compare `DXR scene reset` with the matching `Slow Evaluate` frame. A reset with `deferred 1` transfers old geometry and textures to a background job after the queues drain. `DXR scene background release` reports its separate duration. Geometry and texture times in the reset line then measure only work left on the frame thread. With asynchronous builds enabled, `retained spares` counts the additional command allocators and fixed upload pairs kept after the scene fence drains. Variable-size uploads and descriptor revisions expire. Check the first three packets after a reset with both full and compact TLAS lists. Disabling asynchronous builds should release the spares.
 
