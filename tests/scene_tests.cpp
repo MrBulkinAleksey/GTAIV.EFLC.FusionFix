@@ -2653,7 +2653,8 @@ TEST(water_tile_state_is_disjoint_from_both_indirect_lists_at_dynamic_resolution
             const unsigned water = (1u + (w-1u)/16u) * (1u + (h-1u)/16u);
             CHECK(WaterTileBase(w,h) == HeaderWords + 2u * GuideTiles + 2u * reflection);
             CHECK(WaterTileStateBase(w,h) == WaterTileBase(w,h) + water);
-            CHECK(WorkListWords(w,h) == WaterTileStateBase(w,h) + water);
+            CHECK(FillTileBase(w,h) == WaterTileStateBase(w,h) + water);
+            CHECK(WorkListWords(w,h) == FillTileBase(w,h) + reflection);
             CHECK(WorkListWords(w,h) <= WorkListWords(1920u,1080u));
         }
 }
@@ -5590,18 +5591,36 @@ TEST(scene_lighting_drops_only_diffuse_gi_when_unavailable)
 TEST(compact_probe_atlas_preserves_wrapping_and_ray_sequence)
 {
     using namespace DxrReflections;
-    static_assert(ProbeAtlasWidth == 144 && ProbeAtlasHeight == 128 && ProbeSpacing == 4.f);
-    CHECK(ProbeColumn(~0u) + 8u == ProbeAtlasWidth - 1u);
-    CHECK(ProbeRow(~0u, ~0u) == ProbeAtlasHeight - 1u);
+    static_assert(ProbeAtlasWidth == 176 && ProbeAtlasHeight == 384 && ProbeSpacing == 4.f);
+    CHECK(ProbeColumn(~0u) + 10u == ProbeAtlasWidth - 1u);
+    CHECK(ProbeLayer(2) + ProbeRow(~0u, ~0u) == ProbeAtlasHeight - 1u);
     CHECK(ProbeColumn(16u) == 0u && ProbeRow(16u, 8u) == 0u);
     for (unsigned z = 0; z < 8; ++z)
         for (unsigned y = 0; y < 16; ++y)
             for (unsigned x = 0; x < 16; ++x)
             {
                 const auto col = ProbeColumn(x), row = ProbeRow(y,z);
-                CHECK(col + 8u < ProbeAtlasWidth && row < ProbeAtlasHeight);
+                CHECK(col + 10u < ProbeAtlasWidth && row < ProbeAtlasHeight);
                 CHECK(ProbeSampleIndex(col,row) == x*9u + (128u + 16u*z + y)*144u);
             }
+}
+
+TEST(probe_levels_partition_the_cold_start_ray_budget)
+{
+    using namespace DxrReflections;
+    CHECK(ProbeStep(1u) < ProbeStep(0u) && ProbeStep(0u) < ProbeStep(2u));
+    for (unsigned slot = 0; slot < 2048; ++slot)
+    {
+        unsigned count[3]{};
+        for (unsigned tick = 0; tick < 7; ++tick)
+        {
+            const unsigned level = ProbeTurn(slot,tick);
+            CHECK(level < 3);
+            ++count[level];
+            CHECK(ProbeLayer(level) + ProbeRow(slot/16u,slot/256u) < ProbeAtlasHeight);
+        }
+        CHECK(count[0] == 2 && count[1] == 4 && count[2] == 1);
+    }
 }
 
 TEST(probe_corner_tags_match_single_cell_reads_across_zero_and_wrapped_columns)
@@ -8273,6 +8292,21 @@ TEST(scene_timing_window_rejects_isolated_stalls_in_any_position)
     CHECK(sustained.Trimmed() == 0);
     for (int i = 0; i < 28; ++i) sustained.Add(24);
     CHECK(sustained.Trimmed() == 24);
+}
+
+TEST(pass_pressure_respects_host_floor_and_charges_only_the_join)
+{
+    using B = RenderScene::PassBudget;
+    B b;
+    double stage[18]{};
+    stage[2]=7; stage[9]=1; stage[14]=0.5;
+    for (unsigned i=0; i<16; ++i) b.Observe(stage,10);
+    CHECK(b.Pressure(B::Reflection,0.5f,0.f)>0.5f);
+    CHECK(b.Pressure(B::Surface,0.5f,0.f)<0.5f);
+    CHECK(b.Pressure(B::Water,0.5f,0.6f)==0.6f);
+    CHECK(b.Pressure(B::Volume,0.f,0.f)==0.f);
+    CHECK(b.Pressure(B::Reflection,1.f,0.f)==1.f);
+    CHECK(b.share[B::Volume]==0.05f);
 }
 
 TEST(ray_pressure_trims_load_against_each_submitted_target)
