@@ -2033,9 +2033,8 @@ namespace
         namespace I = Protocol::InstanceFlags;
         namespace S = Protocol::SurfaceFlags;
         atlasMode = std::clamp(int(ini.ReadInteger("DXRMATERIALS", "SurfaceAtlas", 1)), 0, 2);
-        const auto read = [&](const char* key, uint32_t family, uint32_t flags, unsigned slice = 0)
+        const auto forTextures = [&](const std::string& names, auto apply)
         {
-            auto names = ini.ReadString("DXRMATERIALS",key,"");
             size_t start = 0;
             while (start < names.size())
             {
@@ -2044,15 +2043,19 @@ namespace
                 name.erase(0,name.find_first_not_of(" \t"));
                 name.erase(name.find_last_not_of(" \t")+1);
                 if (!name.empty())
-                {
-                    auto& rule = materialRules[MaterialName(name)];
-                    if (family) rule.family = family;
-                    if (slice) rule.slice = slice;
-                    rule.flags |= flags;
-                }
+                    apply(materialRules[MaterialName(name)]);
                 if (end == std::string::npos) break;
                 start = end+1;
             }
+        };
+        const auto read = [&](const char* key, uint32_t family, uint32_t flags, unsigned slice = 0)
+        {
+            forTextures(ini.ReadString("DXRMATERIALS",key,""), [&](TextureRule& rule)
+            {
+                if (family) rule.family = family;
+                if (slice) rule.slice = slice;
+                rule.flags |= flags;
+            });
         };
         // Seed the existing lookup once. Explicit INI lists below replace
         // the defaults, including exclusions and individual PBR profiles.
@@ -2088,11 +2091,16 @@ namespace
                 const float v = ini.ReadFloat(section.c_str(), key, -1.0f);
                 return v >= 0.0f && v <= 1.0f ? 1u + uint32_t(v * 254.0f + 0.5f) : 0u;
             };
-            const auto packed = encode("Roughness") | (encode("Metallic") << 8) | (encode("F0") << 16);
+            auto packed = encode("Roughness") | (encode("Metallic") << 8) | (encode("F0") << 16);
+            const float film = ini.ReadFloat(section.c_str(), "CoatRoughness", -1.0f);
+            if (film >= 0.f && film <= 1.f)
+                packed |= (1u + uint32_t(film * 30.f + 0.5f)) << 27;
             if (!packed) continue;
-            auto& rule = materialRules[MaterialName(name)];
-            rule.flags |= S::Pbr;
-            rule.pbr = packed;
+            forTextures(name, [&](TextureRule& rule)
+            {
+                rule.flags |= S::Pbr;
+                rule.pbr = packed;
+            });
         }
     }
 
@@ -2271,7 +2279,7 @@ namespace
         mesh.pbr = rule.pbr;
         // DXR only. Bits 24..26 hold the profile, 27..28 the channel
         // (0 absent, 1..3 RGB), and 31 the inspection switch.
-        if (mesh.specTexture && (mesh.pbr >> 24))
+        if (mesh.specTexture && ((mesh.pbr >> 24) & 7u))
             mesh.pbr |= finish.Channel() << 27;
         if (rule.family && !(mesh.materialFlags & (I::ThinGlass|I::CarPaint|I::Hair|I::VehicleLamp)))
             mesh.materialFlags = rule.family;
@@ -8705,6 +8713,10 @@ namespace
                     }
                 }
                 out.Reserved = mesh.emissive ? std::bit_cast<uint32_t>(mesh.emissiveMultiplier) : mesh.pbr;
+                if ((out.Surface & Protocol::SurfaceFlags::Pbr) && !(mesh.pbr & (7u << 24)) &&
+                    (mesh.pbr >> 27) && !mesh.reflector && !mesh.emissive && !mesh.printedSheet &&
+                    !(out.Flags & Protocol::InstanceFlags::ThinGlass))
+                    out.Flags |= Protocol::InstanceFlags::Clearcoat;
                 // The deferred facade shaders write half the weighted
                 // intensity to G-buffer 2 R. Keep dull areas unchanged.
                 if (mesh.maskedFinish && (out.Flags & Protocol::InstanceFlags::Building) &&
