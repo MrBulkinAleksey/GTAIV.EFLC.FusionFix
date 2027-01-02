@@ -379,6 +379,7 @@ public:
     static inline float fLumaWeight = 1.0f;
     static inline float fObjectDepthBias = 0.00002f;
     static inline bool bObjectMotionVectors = true;
+    static inline bool bMotionRepair = false;
     static inline bool bSkinnedMotionVectors = true;
     static inline float fCameraCutDistance = 25.0f;
     static inline int32_t nDLSSPreset = 0;
@@ -2616,6 +2617,7 @@ public:
         frame.OutputHeight = native ? frame.Height : RenderScale::GetDisplayHeight();
         // Dynamic resolution: the inputs are shared at the max render size, this frame at HistoryWidth/Height
         static auto enhanced = FusionFixSettings.GetRef("PREF_UPSCALER_INPUTS");
+        frame.MotionRepair = bMotionRepair;
         frame.EnhancedInputs = !native && enhanced && enhanced->get() != 0;
         frame.DynamicResolution = backend == Upscaler::Backend::FSR && RenderScale::IsDynamic();
         frame.MaxWidth = RenderScale::GetMaxRenderWidth();
@@ -3121,6 +3123,7 @@ public:
         fNeuralRenderingScale = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "NeuralRenderingScale", 1.0f), 0.5f, 1.0f);
         fNeuralRenderingHaloGuard = std::clamp(IniReload::ReadFinite(iniReader, "ANTIALIASING", "NeuralRenderingHaloGuard", 0.0f), 0.0f, 1.0f);
         bNeuralRenderingInterleave = iniReader.ReadInteger("ANTIALIASING", "NeuralRenderingInterleave", 0) != 0;
+        bMotionRepair = iniReader.ReadInteger("ANTIALIASING", "MotionRepair", 0) != 0;
         bObjectMotionVectors = iniReader.ReadInteger("ANTIALIASING", "ObjectMotionVectors", 1) != 0;
         fCameraCutDistance = std::max(IniReload::ReadFinite(iniReader, "ANTIALIASING", "CameraCutDistance", 25.0f), 1.0f);
         nDLSSPreset = std::clamp(iniReader.ReadInteger("ANTIALIASING", "DLSSPreset", 0), 0, 15);

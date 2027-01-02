@@ -10,6 +10,7 @@
 #include "static_pool_scan.hpp"
 #include "interior_visibility.hpp"
 #include "renderer/half.hpp"
+#include "renderer/skyline.hpp"
 #include "renderer/emission.hpp"
 #include "renderer/materials.hpp"
 #include "renderer/ray_budget.hpp"
@@ -5451,6 +5452,36 @@ TEST(scene_raster_guides_follow_active_ray_consumers)
     CHECK(!RS::ScreenGuides::UseEnvironment(probes, 0.f));
     CHECK(!RS::ScreenGuides::UseEnvironment(probes, 4.f));
     CHECK(!RS::ScreenGuides::UseEnvironment(probes, std::numeric_limits<float>::quiet_NaN()));
+}
+
+TEST(skyline_keeps_elevated_intervals_and_rejects_level_sized_bounds)
+{
+    RenderScene::Skyline skyline{};
+    skyline.Add(-2,-2,10,12,12,30);
+    CHECK(skyline.spans[0] == skyline.spans[65]);
+    CHECK((skyline.spans[0] >> 16u) == 8u*4126u);
+    CHECK(skyline.spans[2] == 0);
+    skyline.Add(0,0,-10,12,12,0);
+    CHECK((skyline.spans[0] & 65535u) == 8u*4106u);
+    skyline.Add(0,0,0,384,384,100);
+    skyline.Add(0,0,30,60,60,33);
+    CHECK(skyline.spans[2] == 0);
+    skyline.Add(380,380,0,390,390,30);
+    CHECK(skyline.spans[4095] != 0);
+}
+
+TEST(environment_age_limits_translation_but_preserves_turns)
+{
+    float capture[4]{0.f,0.f,0.f,2.f};
+    float eye[3]{2.f,0.f,0.f};
+    CHECK(RS::ScreenGuides::FreshEnvironment(eye,capture,false));
+    CHECK(!RS::ScreenGuides::FreshEnvironment(eye,capture,true));
+    capture[3]=3.f;
+    CHECK(!RS::ScreenGuides::FreshEnvironment(eye,capture,false));
+    eye[0]=0.f;
+    CHECK(RS::ScreenGuides::FreshEnvironment(eye,capture,false));
+    capture[3]=4.f;
+    CHECK(!RS::ScreenGuides::FreshEnvironment(eye,capture,false));
 }
 
 TEST(environment_sky_never_crosses_a_cut_on_either_half_rate_frame)

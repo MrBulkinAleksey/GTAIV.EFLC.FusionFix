@@ -2418,6 +2418,7 @@ export namespace Upscaler
         // Dynamic resolution (FSR): the inputs are shared at MaxWidth x MaxHeight and this frame renders at
         // Width x Height (no larger), the helper's context kept across sizes. 0 max = the render size.
         bool EnhancedInputs = false;
+        bool MotionRepair = false;
         bool DynamicResolution = false;
         uint32_t MaxWidth = 0;
         uint32_t MaxHeight = 0;
@@ -2625,6 +2626,7 @@ export namespace Upscaler
 
         auto backendId = static_cast<uint32_t>(backend);
         uint32_t flags = frame.EnhancedInputs ? Protocol::ConfigureFlags::EnhancedInputs : 0u;
+        if (frame.EnhancedInputs && frame.MotionRepair) flags |= Protocol::ConfigureFlags::MotionRepair;
         if (backend == Backend::DLSS)
             flags |= Protocol::ConfigureFlags::OptionalReactive;
         if (frame.DynamicResolution && backend == Backend::FSR)
@@ -2726,7 +2728,8 @@ export namespace Upscaler
             if (helper.shared->TextureSizes[materialIndex])
                 inputs[materialIndex] = frame.RtMaterial;
             hasEnvironment = frame.RtEnvironment && helper.shared->TextureSizes[environmentIndex] &&
-                RenderScene::ScreenGuides::UseEnvironment(frame.RtFeatures, frame.EnvironmentView[3]);
+                RenderScene::ScreenGuides::UseEnvironment(frame.RtFeatures, frame.EnvironmentView[3]) &&
+                RenderScene::ScreenGuides::FreshEnvironment(frame.CameraPosition, frame.EnvironmentView, frame.Reset);
             if (hasEnvironment && !Protocol::ReuseEnvironment(uploadedEnvironmentFrame, frame.EnvironmentFrame,
                 frame.EnvironmentView[3], frame.Reset))
                 inputs[environmentIndex] = frame.RtEnvironment;
