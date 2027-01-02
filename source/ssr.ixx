@@ -106,10 +106,19 @@ export void CaptureRayEnvironment(IDirect3DTexture9* color, const GtaIV::Exterio
     ScreenSpacePass state(device, kSSRRenderStates);
     constexpr float side = float(Upscaler::EnvironmentSide);
     const float depthSide = GtaIV::ExteriorHemisphere::DepthFootprintSide(c.Width, Upscaler::EnvironmentSide);
+    const bool haveTable = R.SkyViewTex && R.rayTableFrame && R.nSkyViewFrame &&
+        FrameHistory::Frame()-R.rayTableFrame <= 1u && FrameHistory::Frame()-R.nSkyViewFrame <= 2u &&
+        R.CloudLastSkyUnits > 0.f && R.CloudLastPbrShare > 0.f;
+    D3DXVECTOR4 table(R.rayTableSun[0],R.rayTableSun[1],R.CloudLastSkyUnits,0.f);
+    if (haveTable && SUCCEEDED(effect->SetTexture("RayTableTex2D",R.SkyViewTex->mD3DTexture)) &&
+        SUCCEEDED(effect->SetFloatArray("RayTableClamp",R.rayTableClamp,3)))
+        table.w = R.CloudLastPbrShare;
+    effect->SetVector("RayTableParams",&table);
     const bool ok = state && SUCCEEDED(effect->SetFloat(h.fEnvironmentDepthSide, depthSide)) &&
         SUCCEEDED(effect->SetTexture(h.EnvironmentColorTex2D, color)) &&
         SUCCEEDED(effect->SetTexture(h.EnvironmentDepthTex2D, radial)) &&
         DrawEffectPass(device, effect, h.techEnvironment, R.RTEnvironmentSurf, side, side);
+    effect->SetTexture("RayTableTex2D",nullptr);
     effect->SetTexture(h.EnvironmentColorTex2D, nullptr);
     effect->SetTexture(h.EnvironmentDepthTex2D, nullptr);
     radial->Release();

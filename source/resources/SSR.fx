@@ -1213,6 +1213,10 @@ float4 SSRGuide_PS(float2 vPos : VPOS) : COLOR0
         confidence = min(confidence, min(TraceConfidence(uv + 2.0 * dy), TraceConfidence(third - dx)));
     [branch] if (extraX && extraY)
         confidence = min(confidence, TraceConfidence(third));
+    // Coverage stays in alpha. The helper validates this corner's
+    // position and normal before borrowing puddle and film coverage.
+    if (wetReflectionScale.z > 0.0)
+        return float4(tex2Dlod(WetMaskTex,float4(uv,0,0)).rg,-2.0,confidence);
     return float4(0.0, 0.0, 0.0, confidence);
 }
 
@@ -2948,8 +2952,32 @@ sampler2D EnvironmentDepthTex
     MipFilter = NONE;
 };
 
-float4 Environment_PS(float2 uv : TEXCOORD0) : COLOR0
+texture RayTableTex2D;
+sampler2D RayTableTex
 {
+    Texture = <RayTableTex2D>;
+    AddressU = Clamp;
+    AddressV = Clamp;
+    MinFilter = LINEAR;
+    MagFilter = LINEAR;
+    MipFilter = NONE;
+};
+float4 RayTableParams; // world sun XY, radiance units, physical sky share
+float3 RayTableClamp;
+
+float4 Environment_PS(float2 uv : TEXCOORD0, float2 pixel : VPOS) : COLOR0
+{
+    // 16x8 world directions outside the 256x256 stereographic disk.
+    // Duplicate the seam. Alpha below -2 distinguishes this from sky (-1).
+    [branch] if (RayTableParams.w > 0.0 && pixel.x < 16 && pixel.y < 8)
+    {
+        float angle = (pixel.x/15.0-0.5)*6.2831853;
+        float2 sun = RayTableParams.xy * rsqrt(max(dot(RayTableParams.xy,RayTableParams.xy),1e-8));
+        float u = acos(clamp(dot(float2(cos(angle),sin(angle)),sun),-1.0,1.0))*0.318309886;
+        float v = 0.5-0.5*pixel.y/7.0;
+        float3 rgb = tex2Dlod(RayTableTex,float4(u,v,0,0)).rgb*RayTableParams.z;
+        return float4(min(rgb,RayTableClamp),-2.0-RayTableParams.w);
+    }
     float z;
     [branch] if (fEnvironmentDepthSide > 0.0)
     {

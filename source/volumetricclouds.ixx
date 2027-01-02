@@ -612,6 +612,10 @@ export void RenderVolumetricClouds(IDirect3DDevice9* pDevice, IDirect3DBaseTextu
         {
             R.CloudLastPbrShare = skyTable.x;
             R.CloudLastSkyUnits = units;
+            R.rayTableFrame = FrameHistory::Frame();
+            R.rayTableSun[0] = tableSun.x;
+            R.rayTableSun[1] = tableSun.y;
+            std::memcpy(R.rayTableClamp,tableClamp,sizeof(tableClamp));
         }
     }
     const D3DXVECTOR4 layer(R.Cloud.base, R.Cloud.thickness, 1.0f / R.fCloudShadowsScale, R.Cloud.coverage);

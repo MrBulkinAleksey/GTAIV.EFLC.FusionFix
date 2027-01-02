@@ -121,7 +121,10 @@ Targets Wet_PS(float2 uv : TEXCOORD0, float2 vpos : VPOS)
     }
 
     float sky = smoothstep(0.25, 0.6, o.specular.z);
-    float wet = vec4Wet.x * allow * sky;
+    // Shaded pavement retains water longer as precipitation recedes.
+    float drying = saturate(vec4Wet.x-vec4Wet.z);
+    float retained = (1.0-sky)*drying*(1.0-saturate(vec4Wet.x))*0.45;
+    float wet = saturate(vec4Wet.x+retained) * allow * sky;
     [branch]
     if (wet <= 0.0)
     {
